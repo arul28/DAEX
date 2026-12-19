@@ -4,7 +4,14 @@ import { spawn } from "node:child_process";
 import type { FilesQuickOpenItem, FilesSearchTextMatch } from "../../../shared/types";
 import { rankQuickOpenPaths } from "../../../shared/quickOpenScore";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
-import { destroyChildProcessStreams, hasNullByte, normalizeNativeRelative } from "../shared/utils";
+import {
+  destroyChildProcessStreams,
+  hasNullByte,
+  isWithinDir,
+  normalizeNativeRelative,
+  realpathExistingAsync,
+  sameFileIdentity,
+} from "../shared/utils";
 import { terminateProcessTree } from "../shared/processExecution";
 import { pathKey } from "../shared/pathCompare";
 import { resolveGitExecutable, runGit } from "../git/git";
@@ -15,6 +22,7 @@ import { isVolatileAdeRuntimePath, volatileAdeRuntimePaths } from "../../../shar
 
 const MAX_INDEXED_FILES = 25_000;
 const MAX_TEXT_FILE_BYTES = 1_000_000;
+const SEARCH_READ_BATCH_SIZE = 4;
 const QUICK_OPEN_QUERY_CACHE_MAX = 50;
 const YIELD_EVERY_FILES = 120;
 const PREVIEW_MAX_CHARS = 240;
@@ -45,14 +53,7 @@ const ALWAYS_SKIPPED_DIRECTORY_NAMES = new Set([
  * millions of small JS strings) and crashed the app once "include ignored
  * files" widened the pile. Content search reads, scans, and discards.
  */
-type IndexedFile = {
-  path: string;
-  lowerPath: string;
-  size: number | null;
-  mtimeMs: number | null;
-};
-
-type IndexedDirectory = {
+type IndexedPath = {
   path: string;
   lowerPath: string;
 };
@@ -61,13 +62,9 @@ type WorkspaceIndex = {
   workspaceId: string;
   rootPath: string;
   includeIgnored: boolean;
-  files: Map<string, IndexedFile>;
-  /**
-   * Directories the walk visited. Kept apart from `files` so nothing that
-   * scans file contents (text search, size limits, mtime) can ever pick a
-   * directory up by accident; only name-matching reads this map.
-   */
-  directories: Map<string, IndexedDirectory>;
+  files: Map<string, IndexedPath>;
+  /** Only name searches can include directories. */
+  directories: Map<string, IndexedPath>;
   quickOpenCache: Map<string, FilesQuickOpenItem[]>;
   buildingPromise: Promise<void> | null;
   pendingWrites: Set<Promise<void>>;
@@ -366,6 +363,38 @@ async function searchTextWithGitGrep(args: {
   });
 }
 
+/**
+ * A cached name can now point at a link or a different, much larger file.
+ * Verify the open file against its canonical path before reading any bytes.
+ * Keep this asynchronous even for a full scan without Git.
+ */
+async function readSearchFile(rootReal: string, relPath: string): Promise<Buffer | null> {
+  const candidate = path.join(rootReal, relPath);
+  if (!isWithinDir(rootReal, candidate)) return null;
+  const { promises, constants } = nonAsarFs;
+  const [current, real] = await Promise.all([promises.lstat(candidate), realpathExistingAsync(candidate)]);
+  if (!current.isFile() || current.size > MAX_TEXT_FILE_BYTES
+    || !isWithinDir(rootReal, real) || path.relative(candidate, real) !== "") return null;
+
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const file = await promises.open(real, flags);
+  try {
+    const opened = await file.stat();
+    if (!opened.isFile() || opened.size > MAX_TEXT_FILE_BYTES || !sameFileIdentity(opened, current)) return null;
+    // A concurrent append must not lift the scan limit.
+    const buffer = Buffer.allocUnsafe(opened.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    return buffer.subarray(0, offset);
+  } finally {
+    await file.close();
+  }
+}
+
 export function createFileSearchIndexService() {
   const byWorkspace = new Map<string, WorkspaceIndex>();
   // `git rev-parse` per keystroke would be absurd, so the answer is cached per
@@ -493,13 +522,8 @@ export function createFileSearchIndexService() {
     }
   };
 
-  const setFileEntry = (index: WorkspaceIndex, normalized: string, stat: fs.Stats | null): void => {
-    index.files.set(normalized, {
-      path: normalized,
-      lowerPath: normalized.toLowerCase(),
-      size: stat ? stat.size : null,
-      mtimeMs: stat ? stat.mtimeMs : null,
-    });
+  const setFileEntry = (index: WorkspaceIndex, normalized: string): void => {
+    index.files.set(normalized, { path: normalized, lowerPath: normalized.toLowerCase() });
   };
 
   const upsertFile = (index: WorkspaceIndex, relPath: string): void => {
@@ -509,7 +533,7 @@ export function createFileSearchIndexService() {
 
     let stat: fs.Stats;
     try {
-      stat = nonAsarFs.statSync(absPath);
+      stat = nonAsarFs.lstatSync(absPath);
     } catch {
       removePath(index, normalized);
       return;
@@ -518,59 +542,39 @@ export function createFileSearchIndexService() {
     if (stat.isDirectory()) {
       // A folder created after the build lands here; record it so it is
       // suggestable immediately rather than only after the next rebuild.
+      index.files.delete(normalized);
       addAncestorDirectories(index, normalized, true);
       return;
     }
-    if (!stat.isFile()) return;
-    setFileEntry(index, normalized, stat);
+    if (!stat.isFile()) {
+      removePath(index, normalized);
+      return;
+    }
+    if (index.directories.has(normalized)) removePath(index, normalized);
+    setFileEntry(index, normalized);
     addAncestorDirectories(index, normalized, false);
   };
 
-  /**
-   * Scan one file for `queryLower` and return its matches. The buffer and the
-   * decoded text are local on purpose — they must be collectable the moment
-   * this returns.
-   */
-  const scanFileForMatches = async (args: {
-    index: WorkspaceIndex;
-    entry: IndexedFile;
+  /** Decode one file at a time. Never retain decoded text in the index. */
+  const appendFileMatches = (args: {
+    relPath: string;
+    buffer: Buffer;
     queryLower: string;
-    remaining: number;
-  }): Promise<FilesSearchTextMatch[]> => {
-    const absPath = toAbsolute(args.index.rootPath, args.entry.path);
-    let fileSize = args.entry.size;
-    if (fileSize === null) {
-      try {
-        const stat = await nonAsarFs.promises.lstat(absPath);
-        if (stat.isSymbolicLink() || !stat.isFile()) return [];
-        fileSize = stat.size;
-        args.entry.size = stat.size;
-        args.entry.mtimeMs = stat.mtimeMs;
-      } catch {
-        return [];
-      }
-    }
-    if (fileSize > MAX_TEXT_FILE_BYTES) return [];
-    let buf: Buffer;
-    try {
-      buf = await nonAsarFs.promises.readFile(absPath);
-    } catch {
-      return [];
-    }
-    if (hasNullByte(buf)) return [];
-
-    const text = buf.toString("utf8");
-    const out: FilesSearchTextMatch[] = [];
+    limit: number;
+    out: FilesSearchTextMatch[];
+  }): void => {
+    if (hasNullByte(args.buffer)) return;
+    const text = args.buffer.toString("utf8");
     let lineStart = 0;
     let lineNumber = 1;
-    while (lineStart <= text.length && out.length < args.remaining) {
+    while (lineStart <= text.length && args.out.length < args.limit) {
       const newline = text.indexOf("\n", lineStart);
       const lineEnd = newline < 0 ? text.length : newline;
       const line = text.slice(lineStart, lineEnd);
       const column = line.toLowerCase().indexOf(args.queryLower);
       if (column >= 0) {
-        out.push({
-          path: args.entry.path,
+        args.out.push({
+          path: args.relPath,
           line: lineNumber,
           column: column + 1,
           preview: cutTextAtCodePoint(line, PREVIEW_MAX_CHARS)
@@ -580,7 +584,6 @@ export function createFileSearchIndexService() {
       lineStart = newline + 1;
       lineNumber += 1;
     }
-    return out;
   };
 
   const quickOpenCacheKey = (
@@ -648,7 +651,7 @@ export function createFileSearchIndexService() {
         }
 
         if (!entry.isFile()) continue;
-        upsertFile(index, relPath);
+        setFileEntry(index, relPath);
         visitedFiles += 1;
         if (visitedFiles >= MAX_INDEXED_FILES) return;
         if (visitedFiles % YIELD_EVERY_FILES === 0) {
@@ -726,7 +729,7 @@ export function createFileSearchIndexService() {
         continue;
       }
       if (!stat.isFile()) continue;
-      setFileEntry(index, relPath, stat);
+      setFileEntry(index, relPath);
       addAncestorDirectories(index, relPath, false);
       visitedFiles += 1;
       if (visitedFiles >= MAX_INDEXED_FILES) return;
@@ -738,7 +741,7 @@ export function createFileSearchIndexService() {
     for (const raw of verifiedRegularFiles) {
       const relPath = normalizeGitRelPath(raw);
       if (!relPath || !isSearchableRelPath(relPath, index.includeIgnored)) continue;
-      setFileEntry(index, relPath, null);
+      setFileEntry(index, relPath);
       addAncestorDirectories(index, relPath, false);
       visitedFiles += 1;
       if (visitedFiles >= MAX_INDEXED_FILES) return;
@@ -778,7 +781,7 @@ export function createFileSearchIndexService() {
       });
     }
     if (index.buildingPromise) await index.buildingPromise;
-    // An immediate search after a save must see the new size and visibility.
+    // An immediate search after a save must see the new name and visibility.
     // Watcher traffic from unrelated builds is never part of this wait.
     if (index.pendingWrites.size) await Promise.all(index.pendingWrites);
     return index;
@@ -893,21 +896,22 @@ export function createFileSearchIndexService() {
         listVisibleFiles: args.listVisibleFiles,
       });
 
+      const rootReal = await realpathExistingAsync(index.rootPath).catch(() => null);
+      if (!rootReal) return [];
       const out: FilesSearchTextMatch[] = [];
       const queryLower = args.query.toLowerCase();
-      let scannedFiles = 0;
-      for (const entry of index.files.values()) {
-        if (out.length >= args.limit) break;
-        const matches = await scanFileForMatches({
-          index,
-          entry,
-          queryLower,
-          remaining: args.limit - out.length
-        });
-        for (const match of matches) out.push(match);
-        scannedFiles += 1;
-        if (scannedFiles % YIELD_EVERY_FILES === 0) {
-          await cooperativeYield();
+      // Overlap filesystem checks, retaining at most four 1 MB buffers.
+      // Consume each batch in index order regardless of which read finishes first.
+      const paths = Array.from(index.files.keys());
+      for (let i = 0; i < paths.length && out.length < args.limit; i += SEARCH_READ_BATCH_SIZE) {
+        const batch = paths.slice(i, i + SEARCH_READ_BATCH_SIZE);
+        const files = await Promise.all(batch.map(async (relPath) => ({
+          relPath,
+          buffer: await readSearchFile(rootReal, relPath).catch(() => null),
+        })));
+        for (const { relPath, buffer } of files) {
+          if (buffer) appendFileMatches({ relPath, buffer, queryLower, limit: args.limit, out });
+          if (out.length >= args.limit) break;
         }
       }
       return out;

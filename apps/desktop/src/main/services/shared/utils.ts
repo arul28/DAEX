@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import { nonAsarFs } from "./nonAsarFs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawnAsync } from "./childProcessTree";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
@@ -220,6 +221,16 @@ function realpathExisting(filePath: string): string {
       return nonAsarFs.realpathSync(filePath);
     }
     throw error;
+  }
+}
+
+/** The same Windows reparse-point fallback for nonblocking callers. */
+export async function realpathExistingAsync(filePath: string): Promise<string> {
+  try {
+    return await nonAsarFs.promises.realpath(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== "UNKNOWN") throw error;
+    return promisify(nonAsarFs.realpath)(filePath);
   }
 }
 
@@ -712,6 +723,14 @@ export class FileTooLargeError extends Error {
   }
 }
 
+/** Check that an open descriptor still names the file at the checked path. */
+export function sameFileIdentity(opened: fs.Stats, current: fs.Stats): boolean {
+  // On Windows Node can report dev as 0 from stat and a volume serial from
+  // fstat. A zero on either side proves nothing. The file index must match.
+  const sameDevice = opened.dev === current.dev || opened.dev === 0 || current.dev === 0;
+  return sameDevice && opened.ino === current.ino;
+}
+
 /**
  * Read a regular file inside `root`, refusing symlinks out of it and a path
  * swapped during the open. `maxBytes` refuses a larger file with
@@ -744,11 +763,7 @@ export function readFileWithinRootSecure(
     }
     const currentPath = resolvePathWithinRoot(root, expectedPath, { allowMissing: false });
     const currentStat = nonAsarFs.statSync(currentPath);
-    // Node 22.13 on Windows reports `dev` as 0 from statSync but the volume
-    // serial from fstatSync, so a zero `dev` on either side proves nothing;
-    // the file index (`ino`) still has to match.
-    const sameDevice = openStat.dev === currentStat.dev || openStat.dev === 0 || currentStat.dev === 0;
-    if (!sameDevice || openStat.ino !== currentStat.ino) {
+    if (!sameFileIdentity(openStat, currentStat)) {
       throw new Error("Path changed during open");
     }
     if (options?.headBytes != null) {
