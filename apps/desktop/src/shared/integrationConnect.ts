@@ -35,7 +35,7 @@ export const INTEGRATION_CONNECT_METADATA_KEY = "integrationConnectRequest" as c
 /** Which way of connecting the person used. Always asked, so any client can answer. */
 export const CONNECT_METHOD_QUESTION_ID = "connect_method" as const;
 
-export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app" | "apple_id" | "p8_key";
+export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app" | "apple_id" | "p8_key" | "local_asc";
 
 export type ConnectFieldKind = "secret" | "text" | "url" | "email";
 
@@ -183,6 +183,12 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
           { id: CONNECT_FIELD_IDS.ascIssuerId, label: "Issuer ID", kind: "text", placeholder: "69a6de7f-…-5b8c7c11a4d1" },
         ],
         help: { label: "Get a key", url: APP_STORE_CONNECT_KEYS_URL },
+      },
+      {
+        id: "local_asc",
+        label: "Use local asc login",
+        hint: "Opt in on this computer so daex asc can use your local asc login, Keychain, and Apple web session (off by default).",
+        fields: [],
       },
     ],
   },

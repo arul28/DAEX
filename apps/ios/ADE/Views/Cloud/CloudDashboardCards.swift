@@ -466,11 +466,30 @@ struct CloudHero: View {
       )
       // Keep the zero-balance explanation and the safety of running work together.
       let held = account.freeRulesApply && (account.freePlan?.state == "refused" || cloudFreeGithubLine(account) != nil)
+      let githubHoldState = account.freeRulesApply ? account.freePlan?.github?.state : nil
+      let canSwitchGithub = githubHoldState == "too_new" || githubHoldState == "used"
       ForEach(notes.filter { $0.tone == .warn }, id: \.self) { note in
         Text(account.outOfHours && !held ? "\(note.text) Running work is saved before computers stop." : note.text)
           .font(.system(size: 12))
           .foregroundStyle(Color(red: 0.988, green: 0.827, blue: 0.302))
           .fixedSize(horizontal: false, vertical: true)
+      }
+      if canSwitchGithub && github.state != .signedOut && github.state != .unsupported {
+        Button(github.connecting ? "Switching…" : "Switch GitHub account") {
+          Task { @MainActor in
+            await github.switchAccount(forCloudLaunch: true)
+            await store.refresh()
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle())
+        .disabled(github.connecting)
+        .accessibilityIdentifier("Cloud.Hero.SwitchGitHub")
+        if let problem = github.problem {
+          Text(problem)
+            .font(.footnote)
+            .foregroundStyle(CloudBrandColor.skyText2)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
       // Bonus credits: a plain line, never a pill.
       let facts = notes.filter { $0.tone != .warn }

@@ -536,7 +536,7 @@ const SERVICE_SIGN_IN_ACTIONS: ReadonlyMap<string, ReadonlySet<string> | true> =
   ["linear_oauth", true],
   ["jira", new Set(["connect", "disconnect"])],
   ["app_store_connect", new Set([
-    "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam", "setAllowLocalAscLogin",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
   ])],
   // The connect card and the MCP server cards change what the account holds.

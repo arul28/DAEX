@@ -6065,6 +6065,10 @@ declare global {
         setDefaultTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         removeTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        /** User-only, machine-local opt-in (default OFF) allowing `daex asc` to use this computer's local `asc` login/Keychain. */
+        setAllowLocalAscLogin?: (enabled: boolean) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        /** Read-only local Apple web-session status/expiry probe (`asc web auth status`), returns null when opted out. */
+        getLocalWebSessionStatus?: (args?: { fresh?: boolean }) => Promise<import("../shared/appStoreConnect").AppStoreConnectLocalWebSessionStatus | null>;
         /** Local-only 1-click Apple ID onboarding (absent in remote webclient mode so passwords never leave this computer). */
         appleIdStart?: (args: import("../shared/appStoreConnect").AppleIdSignInStartArgs) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
         appleIdStatus?: (sessionId: string) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;

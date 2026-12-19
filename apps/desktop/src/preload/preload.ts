@@ -29,6 +29,7 @@ import type { MessagesIntegrationSettings, MessagesIntegrationStatus } from "../
 import type { MacAppId, MacAppSettings, MacAppStatus } from "../shared/types/macAppsIntegration";
 import type {
   AppStoreConnectConnectArgs,
+  AppStoreConnectLocalWebSessionStatus,
   AppStoreConnectStatus,
   AppleIdSignInSnapshot,
   AppleIdSignInStartArgs,
@@ -15468,6 +15469,10 @@ const adeBridge = {
     removeTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("removeTeam", { teamId }),
     setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }): Promise<AppStoreConnectStatus> =>
       callAppStoreConnect("setProjectTeam", { ...args }),
+    setAllowLocalAscLogin: (enabled: boolean): Promise<AppStoreConnectStatus> =>
+      callAppStoreConnect("setAllowLocalAscLogin", { enabled }),
+    getLocalWebSessionStatus: (args?: { fresh?: boolean }): Promise<AppStoreConnectLocalWebSessionStatus | null> =>
+      callAppStoreConnect("getLocalWebSessionStatus", args ? { ...args } : {}),
     appleIdStart: (args: AppleIdSignInStartArgs): Promise<AppleIdSignInSnapshot> =>
       callAppStoreConnect("appleIdStart", { ...args }),
     appleIdStatus: (sessionId: string): Promise<AppleIdSignInSnapshot> =>

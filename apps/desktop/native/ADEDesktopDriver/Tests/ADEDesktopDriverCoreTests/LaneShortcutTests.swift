@@ -67,6 +67,17 @@ final class LaneShortcutTests: XCTestCase {
             windowIsFocusedInLane: false,
             hasKeyResponder: false
         ))
+        // Out-of-process macOS Open/Save panels (openAndSavePanelService XPC)
+        // never report `NSRunningApplication.isActive == true`, so Command
+        // shortcuts like ⇧⌘G (Go to Folder) must be allowed to route to them.
+        XCTAssertNil(LaneShortcut.commandShortcutRefusal(
+            key: "g",
+            modifiers: ["cmd", "shift"],
+            appIsActive: false,
+            windowIsFocusedInLane: false,
+            hasKeyResponder: false,
+            isOpenSavePanel: true
+        ))
     }
 
     func testCommandQQuitsOnlyAnAppTheLaneLaunchedAndHoldsWhole() {
