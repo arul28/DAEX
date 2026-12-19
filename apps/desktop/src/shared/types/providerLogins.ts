@@ -219,6 +219,8 @@ export type ProviderLoginChange = {
   chats?: number;
   /** For `other_account`: the account that is there now. */
   otherAccount?: string | null;
+  /** For `other_account`: true when the existing login is an untracked local sign-in not saved in the account. */
+  otherAccountUntracked?: boolean;
   /** For `signOutEverywhere`: the provider ended the login itself, not only DAEX's copies. */
   ended?: boolean;
 };
