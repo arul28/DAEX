@@ -504,8 +504,11 @@ describe("ProjectRegistry", () => {
     });
     registry.add(projectRoot);
     // git's answer stands until a config file it reads changes; this one gains
-    // a config (no origin in it, so git is asked again).
-    fs.writeFileSync(path.join(projectRoot, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+    // a quoted origin config (which needs git's own decoding, so git is asked again).
+    fs.writeFileSync(
+      path.join(projectRoot, ".git", "config"),
+      '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = "git@github.com:arul28/ADE.git"\n',
+    );
     spawnSyncMock.mockClear();
     spawnSyncMock.mockReturnValueOnce({
       status: 0,
@@ -516,6 +519,47 @@ describe("ProjectRegistry", () => {
 
     expect(spawnSyncMock).toHaveBeenCalledTimes(1);
     expect(updated.gitOriginUrl).toBe("git@github.com:arul28/ADE.git");
+  });
+
+  it("returns null without spawning git for a self-contained local-only repo when global gitconfig has no remote section", () => {
+    const homeDir = makeTempRoot("ade-project-registry-local-only-");
+    const projectRoot = path.join(homeDir, "LocalOnly");
+    const registryDir = path.join(homeDir, ".ade-runtime");
+    fs.mkdirSync(path.join(projectRoot, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(projectRoot, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+    const prevHome = process.env.HOME;
+    const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevSystem = process.env.GIT_CONFIG_SYSTEM;
+    const prevNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+    process.env.HOME = homeDir;
+    process.env.GIT_CONFIG_GLOBAL = path.join(homeDir, ".gitconfig");
+    process.env.XDG_CONFIG_HOME = path.join(homeDir, ".config");
+    delete process.env.GIT_CONFIG_SYSTEM;
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, "[user]\n\tname = Test\n");
+    try {
+      const registry = new ProjectRegistry({
+        adeDir: registryDir,
+        projectsPath: path.join(registryDir, "projects.json"),
+        secretsDir: path.join(registryDir, "secrets"),
+        sockDir: path.join(registryDir, "sock"),
+        socketPath: path.join(registryDir, "sock", "ade.sock"),
+        desktopBridgeSocketPath: path.join(registryDir, "sock", "desktop-bridge.sock"),
+        binDir: path.join(registryDir, "bin"),
+        runtimeDir: path.join(registryDir, "runtime"),
+      });
+      spawnSyncMock.mockClear();
+      const registered = registry.add(projectRoot);
+      expect(registered.gitOriginUrl).toBeNull();
+      expect(spawnSyncMock).not.toHaveBeenCalled();
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+      if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
+      if (prevSystem === undefined) delete process.env.GIT_CONFIG_SYSTEM; else process.env.GIT_CONFIG_SYSTEM = prevSystem;
+      if (prevNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = prevNoSystem;
+    }
   });
 
   it("lists the origin from the config file alone, for a project saved without one or with an origin that changed since", async () => {

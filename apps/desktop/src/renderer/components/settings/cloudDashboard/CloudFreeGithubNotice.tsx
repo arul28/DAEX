@@ -249,6 +249,14 @@ export function cloudFreeCreditsHoldActions(hold: CloudFreeGithubHoldFacts, hand
   if (hold.canUnlockWithCard) {
     actions.push({ label: "Add a card (no charge)", variant: connect ? "secondary" : "primary", icon: <CreditCard />, busy: handlers.cardBusy, onClick: handlers.addCard });
   }
+  if (hold.reason === "too_new" || hold.reason === "used") {
+    actions.push({
+      label: handlers.connecting ? "Finish on GitHub…" : "Switch GitHub account",
+      variant: "secondary",
+      icon: <GithubLogo />,
+      onClick: handlers.connectGithub,
+    });
+  }
   if (hold.reason === "used") actions.push({ label: "See plans", variant: "secondary", onClick: handlers.seePlans });
   if (hold.reason === "checking") actions.push({ label: "Check again", variant: "secondary", onClick: handlers.checkAgain });
   return actions;

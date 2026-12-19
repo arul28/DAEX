@@ -12,7 +12,7 @@ import { GITHUB_APP_INSTALL_URL } from "../../shared/github/githubAppIdentity";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 import { refreshCloudAccountNow } from "../state/cloudAccountStore";
 import { clearGithubCloudConnectIntent, hasGithubCloudConnectIntent, setGithubCloudReady } from "./githubCloudReturn";
-import { refreshAccountGithubRepositories } from "./useAccountGithubReads";
+import { refreshAccountGithubRepositoriesDetailed } from "./useAccountGithubReads";
 import { openExternalUrl } from "./openExternal";
 import { captureError, captureProblem } from "../../shared/sentry/capture";
 import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../components/app/toast/toastStore";
@@ -401,16 +401,45 @@ function settleFromSignInRead(read: SignInRead, signInId: string) {
 
 const safeCode = (value: unknown): string => (typeof value === "string" && /^[a-z0-9_]{1,32}$/.test(value) ? value : "other");
 
+function isTransientGithubConnectNetworkError(error: unknown, errorCode?: string | null): boolean {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
+  if (
+    errorCode === "github_unavailable"
+    || errorCode === "rate_limited"
+    || errorCode?.startsWith("github_unavailable_")
+  ) {
+    return true;
+  }
+  if (error instanceof Error) {
+    if (error.name === "AbortError") return true;
+    if (/failed to fetch|load failed|networkerror|network request failed|offline|err_internet_disconnected/i.test(error.message)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * An unexpected failure on the way to GitHub or back, to error tracking with
- * a closed `stage` only: never a token, a sign-in id, a login or a repository.
+ * a closed `stage` (and optional closed `errorCode`) only: never a token, a
+ * sign-in id, a login or a repository. Skips offline / transient network blips.
  */
-function reportGithubConnectError(stage: string, error: unknown): void {
+function reportGithubConnectError(stage: string, error: unknown, errorCode?: string | null): void {
+  if (isTransientGithubConnectNetworkError(error, errorCode)) return;
   const code = safeCode(stage);
-  const context = { level: "warning" as const, tags: { area: "github_connect", "github_connect.stage": code }, fingerprint: ["github_connect", code] };
+  const detailCode = errorCode ? safeCode(errorCode) : null;
+  const context = {
+    level: "warning" as const,
+    tags: {
+      area: "github_connect",
+      "github_connect.stage": code,
+      ...(detailCode ? { "github_connect.error_code": detailCode } : {}),
+    },
+    fingerprint: detailCode ? ["github_connect", code, detailCode] : ["github_connect", code],
+  };
   try {
     if (error instanceof Error) captureError(error, context);
-    else captureProblem(`github_connect: ${code}`, context);
+    else captureProblem(detailCode ? `github_connect: ${code} (${detailCode})` : `github_connect: ${code}`, context);
   } catch {
     // Reporting never blocks a connect.
   }
@@ -443,12 +472,10 @@ const HELD_REASONS = { no_github: "github_missing", too_new: "github_too_new", u
 /** Sign-ins whose grant was already followed up (the web's return page and the status read can both see it). */
 const finishedSignIns = new Set<string>();
 
-/** A read after a grant: a throw (or a null that means the read failed) is reported, then counts as unknown. */
-async function readAfterGrant<T>(stage: string, read: () => Promise<T | null>, nullIsFailure: boolean): Promise<T | null> {
+/** A read after a grant: a throw is reported, then counts as unknown. */
+async function readAfterGrant<T>(stage: string, read: () => Promise<T | null>): Promise<T | null> {
   try {
-    const value = await read();
-    if (value === null && nullIsFailure) reportGithubConnectError(stage, null);
-    return value;
+    return await read();
   } catch (error) {
     reportGithubConnectError(stage, error);
     return null;
@@ -478,12 +505,37 @@ export async function finishGithubConnect(input: {
   }
   dismissToast(GITHUB_UNFINISHED_TOAST_ID);
   const generation = store.generation;
-  const [, freshAccount, reposCount] = await Promise.all([
+  // Await `refreshGithubAccountApp()` BEFORE refreshing repositories so
+  // `onGrantChanged("connected")` clears any cached negative `"not_connected"`
+  // credential state before the direct GitHub read executes.
+  const [, freshAccount] = await Promise.all([
     refreshGithubAccountApp().catch(() => null),
-    // No cloud account (no access, signed out) is a state, not a failure; a repository read that ends with nothing failed.
-    readAfterGrant("account_refresh_failed", refreshCloudAccountNow, false),
-    readAfterGrant("repos_refresh_failed", refreshAccountGithubRepositories, Boolean(window.ade?.githubDirect)),
+    // No cloud account (no access, signed out) is a state, not a failure.
+    readAfterGrant("account_refresh_failed", refreshCloudAccountNow),
   ]);
+  if (store.generation !== generation) return;
+  let reposCount: number | null = null;
+  if (window.ade?.githubDirect) {
+    try {
+      const repos = await refreshAccountGithubRepositoriesDetailed();
+      if (store.generation !== generation) return;
+      if (repos.ok) {
+        reposCount = repos.count;
+      } else if (!repos.unsupported) {
+        const directError = repos.error;
+        if (directError?.reason !== "signed_out" && directError?.reason !== "account_changed") {
+          const reason = directError?.reason && /^[a-z0-9_]{1,16}$/.test(directError.reason) ? directError.reason : null;
+          const errorCode = directError
+            ? (reason && `${directError.kind}_${reason}`.length <= 32 ? `${directError.kind}_${reason}` : directError.kind)
+            : null;
+          reportGithubConnectError("repos_refresh_failed", null, errorCode);
+        }
+      }
+    } catch (error) {
+      if (store.generation !== generation) return;
+      reportGithubConnectError("repos_refresh_failed", error);
+    }
+  }
   if (store.generation !== generation) return;
   const hold = freshAccount?.rules === "free" ? cloudFreePlanOf(freshAccount).github : null;
   const stillHeld = hold != null && hold.state !== "ok";

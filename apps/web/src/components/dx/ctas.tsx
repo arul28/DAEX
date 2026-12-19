@@ -1,10 +1,10 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowRight, Check, Cloud, Copy, Globe, Mail, Smartphone } from "lucide-react";
+import { ArrowRight, Check, Cloud, Copy, Globe, Mail } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { LINKS } from "../../lib/links";
 import type { InstallPlatform } from "../../lib/installTargets";
-import { CLOUD_SIGNUP_ENTRY } from "../../lib/signupSource";
+import { CLOUD_SIGNUP_HREF } from "../../lib/planLinks";
 import { MARKETING_CTA_LABELS, MARKETING_FEATURES, type MarketingCtaLabel, type MarketingCtaPosition } from "../../lib/marketingAnalytics";
 import { PLATFORM_NAMES, usePhone, usePlatform } from "../../lib/usePlatform";
 import { useInstallDialog } from "../install/InstallDialogProvider";
@@ -38,12 +38,27 @@ const CLOUD_TONE = {
 
 /**
  * "Download · macOS" (or Windows, Linux): opens the install dialog with
- * the real installers. A phone or tablet opens the phone dialog instead.
+ * the real installers. On iPhone it opens the phone dialog; on Android it
+ * links straight to the web app ("Open Web") instead of a misleading app modal.
  */
 export function DownloadButton({ position, className, tone = "violet" }: { position: MarketingCtaPosition; className?: string; tone?: "violet" | "ink" }) {
   const { openInstall, openPhone } = useInstallDialog();
   const platform = usePlatform();
   const phone = usePhone();
+  if (phone === "android") {
+    return (
+      <a
+        href={CLOUD_SIGNUP_HREF}
+        data-ade-analytics-feature={MARKETING_FEATURES.OPEN_WEB_CLIENT}
+        data-ade-analytics-cta={MARKETING_CTA_LABELS.OPEN_WEB_CLIENT}
+        data-ade-analytics-position={position}
+        className={cn("dx-btn", tone === "ink" ? "dx-btn-ink" : "dx-btn-violet", className)}
+      >
+        <Globe className="h-[15px] w-[15px]" strokeWidth={2.1} />
+        Open Web
+      </a>
+    );
+  }
   const Mark = MARKS[platform];
   return (
     <button
@@ -53,9 +68,9 @@ export function DownloadButton({ position, className, tone = "violet" }: { posit
       data-ade-analytics-position={position}
       className={cn("dx-btn", tone === "ink" ? "dx-btn-ink" : "dx-btn-violet", className)}
     >
-      {phone === "android" ? <Smartphone className="h-[15px] w-[15px]" /> : <Mark className="h-[15px] w-[15px]" />}
-      {phone === "android" ? "Get the app" : "Download"}
-      {phone !== "android" && <span className="dx-btn-os">{phone === "ios" ? "iPhone" : PLATFORM_NAMES[platform]}</span>}
+      <Mark className="h-[15px] w-[15px]" />
+      Download
+      <span className="dx-btn-os">{phone === "ios" ? "iPhone" : PLATFORM_NAMES[platform]}</span>
     </button>
   );
 }
@@ -84,8 +99,7 @@ export function OpenWebButton({
   );
 }
 
-/** The web app, signed out: its sign-in card makes the account, and the free plan's cloud computer comes with it. */
-export const CLOUD_SIGNUP_HREF = `${LINKS.webClient}/?daex_entry=${CLOUD_SIGNUP_ENTRY}`;
+export { CLOUD_SIGNUP_HREF };
 
 /**
  * "Get free cloud computers": sign-up in the web app. It records `cloud_signup`

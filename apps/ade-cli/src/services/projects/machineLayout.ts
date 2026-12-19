@@ -83,7 +83,12 @@ export function resolveMachineAdeDir(env: NodeJS.ProcessEnv = process.env): stri
  * window ends. Remembered per path; forgotten with the resolved folders.
  */
 const currentSpellingMemo = new Map<string, string>();
-onForgetResolvedAdeDirs(() => currentSpellingMemo.clear());
+const CANONICAL_WINDOWS_PATH_MEMO_LIMIT = 256;
+const canonicalWindowsPathMemo = new Map<string, string>();
+onForgetResolvedAdeDirs(() => {
+  currentSpellingMemo.clear();
+  canonicalWindowsPathMemo.clear();
+});
 
 function currentSpellingOfDefaultHome(explicit: string): string {
   const home = os.homedir();
@@ -309,11 +314,23 @@ function windowsChannelIdentity(adeDir: string, env: NodeJS.ProcessEnv, legacyNa
  */
 export function canonicalWindowsPath(value: string): string {
   const original = path.win32.resolve(value).replace(/\//g, "\\");
+  const cached = canonicalWindowsPathMemo.get(original);
+  if (cached !== undefined) return cached;
   const missingParts: string[] = [];
   let cursor = original;
   for (;;) {
     try {
-      return path.win32.join(fs.realpathSync.native(cursor), ...missingParts);
+      const resolved = path.win32.join(fs.realpathSync.native(cursor), ...missingParts);
+      // Only cache paths that already exist on disk; paths with missing tails
+      // can change casing/targets once created.
+      if (missingParts.length === 0) {
+        if (canonicalWindowsPathMemo.size >= CANONICAL_WINDOWS_PATH_MEMO_LIMIT) {
+          const oldest = canonicalWindowsPathMemo.keys().next().value;
+          if (oldest !== undefined) canonicalWindowsPathMemo.delete(oldest);
+        }
+        canonicalWindowsPathMemo.set(original, resolved);
+      }
+      return resolved;
     } catch {
       const parent = path.win32.dirname(cursor);
       if (parent === cursor) return original;
@@ -352,13 +369,37 @@ function windowsPipeName(prefix: WindowsPipePrefix, base: WindowsPipeIdentityBas
   return `\\\\.\\pipe\\${prefix}-${base.channel.label}-${hash}`;
 }
 
-function windowsPipePath(
-  prefix: WindowsPipePrefix,
-  adeDir: string,
-  env: NodeJS.ProcessEnv,
-): string {
-  const base = windowsPipeIdentityBase(adeDir, env);
-  return windowsPipeName(prefix, base, windowsPipeHash(base, windowsUserIdentity(env)));
+/**
+ * Maximum UTF-8 byte length of a POSIX Unix domain socket path (`sockaddr_un.sun_path`
+ * excluding the trailing NUL byte): 103 bytes on macOS/BSD (`sizeof(sun_path) == 104`),
+ * 107 bytes on Linux (`sizeof(sun_path) == 108`). Windows uses named pipes instead.
+ */
+export function posixUnixSocketMaxBytes(platform: NodeJS.Platform = process.platform): number | null {
+  if (platform === "win32") return null;
+  return platform === "linux" ? 107 : 103;
+}
+
+/**
+ * Validates that a POSIX Unix domain socket path fits within the OS `sun_path`
+ * byte limit (`103` on macOS/BSD, `107` on Linux). Throws an actionable error
+ * suggesting a shorter `--socket` or `ADE_HOME` outside long lane worktree
+ * paths instead of failing later with an opaque `EINVAL`.
+ */
+export function assertPosixSocketPathWithinLimit(
+  socketPath: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform === "win32" || isAdeRuntimeNamedPipePath(socketPath) || socketPath.startsWith("tcp://")) {
+    return;
+  }
+  const maxBytes = posixUnixSocketMaxBytes(platform);
+  if (maxBytes === null) return;
+  const byteLength = Buffer.byteLength(socketPath, "utf8");
+  if (byteLength <= maxBytes) return;
+  const osLabel = platform === "linux" ? "Linux" : "macOS/POSIX";
+  throw new Error(
+    `Unix socket path is ${byteLength} bytes, exceeding the ${osLabel} sun_path limit of ${maxBytes} bytes (${socketPath}). Pass a shorter --socket path (e.g. /tmp/daex-runtime.sock) or move ADE_HOME to a shorter path outside long lane worktree directories.`,
+  );
 }
 
 export function resolveMachineAdeLayout(
@@ -369,12 +410,17 @@ export function resolveMachineAdeLayout(
   const pipeAdeDir = env.ADE_HOME?.trim() || adeDir;
   const secretsDir = path.join(adeDir, "secrets");
   const sockDir = path.join(adeDir, "sock");
-  const socketPath = platform === "win32"
-    ? windowsPipePath("ade-runtime", pipeAdeDir, env)
-    : path.join(sockDir, "ade.sock");
-  const desktopBridgeSocketPath = platform === "win32"
-    ? windowsPipePath("ade-desktop-bridge", pipeAdeDir, env)
-    : path.join(sockDir, "desktop-bridge.sock");
+  let socketPath: string;
+  let desktopBridgeSocketPath: string;
+  if (platform === "win32") {
+    const base = windowsPipeIdentityBase(pipeAdeDir, env);
+    const hash = windowsPipeHash(base, windowsUserIdentity(env));
+    socketPath = windowsPipeName("ade-runtime", base, hash);
+    desktopBridgeSocketPath = windowsPipeName("ade-desktop-bridge", base, hash);
+  } else {
+    socketPath = path.join(sockDir, "ade.sock");
+    desktopBridgeSocketPath = path.join(sockDir, "desktop-bridge.sock");
+  }
   return {
     adeDir,
     projectsPath: path.join(adeDir, "projects.json"),
@@ -426,7 +472,10 @@ export function resolveMachineEndpointNames(
   // DAEX-WINDOW: the names a build from before the folder rename computes for
   // this home once it has moved (see `inferChannelFromHomeName`). Delete when
   // the window ends.
-  const legacyNamesBase = windowsPipeIdentityBase(home, env, true);
+  const legacyNamesBase: WindowsPipeIdentityBase = {
+    canonicalAdeDir: base.canonicalAdeDir,
+    channel: windowsChannelIdentity(base.canonicalAdeDir, env, true),
+  };
   if (legacyNamesBase.channel.identity !== base.channel.identity || legacyNamesBase.channel.label !== base.channel.label) {
     add(legacyNamesBase, windowsUserIdentity(env));
     for (const identity of legacyWindowsUserIdentities(env)) add(legacyNamesBase, identity);
@@ -514,7 +563,9 @@ export function resolveReachableMachineRuntimeSocketPath(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
-  return resolveReachableMachineEndpoint(resolveMachineEndpointNames(env, platform).runtime);
+  const endpoint = resolveReachableMachineEndpoint(resolveMachineEndpointNames(env, platform).runtime);
+  assertPosixSocketPathWithinLimit(endpoint, platform);
+  return endpoint;
 }
 
 /** `resolveReachableMachineRuntimeSocketPath` for the desktop app's bridge. */
