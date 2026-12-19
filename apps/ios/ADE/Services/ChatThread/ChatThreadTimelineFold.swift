@@ -69,6 +69,178 @@ struct ChatThreadTimelineFold {
     var reasoning: ChatThreadReasoningCoalescer
     /// Reasoning card durations over `transcript[..<count]`.
     var reasoningTiming: WorkReasoningTimingFold
+    /// Incrementally maintained pending-input sweep & request state over `transcript[..<count]`.
+    var pendingInputs: WorkPendingInputFold
+    /// Incrementally maintained activity-indicator turn/ledger sets over `transcript[..<count]`.
+    var activityEndedTurnIds: Set<String>
+    var activityHiddenLedgerItemIds: Set<String>
+  }
+
+  /// Incremental left-fold equivalent of `deriveWorkPendingInputQueue(from:)`
+  /// over an already time-sorted transcript.
+  private struct WorkPendingInputFold {
+    struct RequestRecord {
+      let item: WorkPendingInputItem
+      let subagent: WorkPendingSubagent?
+      let wrappedQuestionTexts: Set<String>?
+      let rawToolCallQuestionTexts: Set<String>?
+    }
+
+    var approvals: [String: String?] = [:]
+    var questions: [String: String?] = [:]
+    var swept: Set<String> = []
+    /// First-seen order of candidate request itemIds (matches `seen` in
+    /// `deriveWorkPendingInputQueue`).
+    var firstRequestOrder: [String] = []
+    var firstRequestById: [String: RequestRecord] = [:]
+
+    private mutating func sweep(_ itemId: String) {
+      guard approvals.keys.contains(itemId) || questions.keys.contains(itemId) else { return }
+      swept.insert(itemId)
+    }
+
+    mutating func consume(_ envelope: WorkChatEnvelope) {
+      switch envelope.event {
+      case .approvalRequest(let description, let detail, let itemId, let turnId):
+        let question = pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId)
+        if question != nil {
+          questions.updateValue(turnId, forKey: itemId)
+        } else {
+          approvals.updateValue(turnId, forKey: itemId)
+        }
+        swept.remove(itemId)
+        if firstRequestById[itemId] == nil {
+          let subagent = workPendingSubagent(detail: detail)
+          let item: WorkPendingInputItem
+          var wrappedTexts: Set<String>? = nil
+          if let modelSelection = pendingWorkModelSelectionFromApproval(description: description, detail: detail, itemId: itemId) {
+            item = .modelSelection(modelSelection)
+          } else if let planApproval = pendingWorkPlanApprovalFromApproval(description: description, detail: detail, itemId: itemId) {
+            item = .planApproval(planApproval)
+          } else if let question {
+            if workPendingQuestionWrapsAskUserTool(detail: detail) {
+              wrappedTexts = workPendingQuestionTexts(question)
+            }
+            item = .question(question)
+          } else if let permission = pendingWorkPermissionFromApproval(description: description, detail: detail, itemId: itemId) {
+            item = .permission(permission)
+          } else {
+            item = .approval(WorkPendingApprovalModel(
+              id: itemId,
+              description: description,
+              detail: detail,
+              title: workPendingApprovalTitle(detail: detail),
+              agentCard: workReadApproveAgentCard(detail: detail)
+            ))
+          }
+          firstRequestOrder.append(itemId)
+          firstRequestById[itemId] = RequestRecord(
+            item: item,
+            subagent: subagent,
+            wrappedQuestionTexts: wrappedTexts,
+            rawToolCallQuestionTexts: nil
+          )
+        }
+      case .structuredQuestion(let question, let options, let itemId, let turnId):
+        questions.updateValue(turnId, forKey: itemId)
+        swept.remove(itemId)
+        if firstRequestById[itemId] == nil {
+          let entry = WorkPendingQuestion(
+            questionId: "response",
+            question: question,
+            options: options,
+            allowsFreeform: true
+          )
+          let model = WorkPendingQuestionModel(id: itemId, questions: [entry])
+          firstRequestOrder.append(itemId)
+          firstRequestById[itemId] = RequestRecord(
+            item: .question(model),
+            subagent: nil,
+            wrappedQuestionTexts: nil,
+            rawToolCallQuestionTexts: nil
+          )
+        }
+      case .toolCall(let tool, let argsText, let itemId, _, let turnId):
+        guard isQuestionInputToolName(tool),
+              let question = pendingWorkQuestionFromAskUserToolCall(argsText: argsText, itemId: itemId)
+        else { return }
+        questions.updateValue(turnId, forKey: itemId)
+        swept.remove(itemId)
+        if firstRequestById[itemId] == nil {
+          firstRequestOrder.append(itemId)
+          firstRequestById[itemId] = RequestRecord(
+            item: .question(question),
+            subagent: nil,
+            wrappedQuestionTexts: nil,
+            rawToolCallQuestionTexts: workPendingQuestionTexts(question)
+          )
+        }
+      case .pendingInputResolved(let itemId, _, _):
+        approvals.removeValue(forKey: itemId)
+        questions.removeValue(forKey: itemId)
+        swept.remove(itemId)
+      case .toolResult(_, _, let itemId, _, _, _, _, _),
+           .command(_, _, _, _, let itemId, _, _, _),
+           .fileChange(_, _, _, _, let itemId, _):
+        sweep(itemId)
+      case .done(let status, _, _, let turnId, _, _, _):
+        if status == "completed" {
+          for (itemId, itemTurnId) in approvals where itemTurnId == turnId {
+            guard !questions.keys.contains(itemId) else { continue }
+            sweep(itemId)
+          }
+        } else {
+          for itemId in approvals.keys { sweep(itemId) }
+          for itemId in questions.keys { sweep(itemId) }
+        }
+      default:
+        break
+      }
+    }
+
+    func finish() -> WorkPendingInputQueue {
+      guard !approvals.isEmpty || !questions.isEmpty else { return .empty }
+      var results: [WorkPendingInputItem] = []
+      var wrappedQuestionTexts = Set<String>()
+      var rawToolCallQuestionTexts: [String: Set<String>] = [:]
+      var subagentByItemId: [String: WorkPendingSubagent] = [:]
+
+      for itemId in firstRequestOrder {
+        guard approvals.keys.contains(itemId) || questions.keys.contains(itemId),
+              let record = firstRequestById[itemId]
+        else { continue }
+        if let subagent = record.subagent {
+          subagentByItemId[itemId] = subagent
+        }
+        if let wrapped = record.wrappedQuestionTexts {
+          wrappedQuestionTexts.formUnion(wrapped)
+        }
+        if let rawTexts = record.rawToolCallQuestionTexts {
+          rawToolCallQuestionTexts[itemId] = rawTexts
+        }
+        results.append(record.item)
+      }
+
+      let items: [WorkPendingInputItem]
+      if rawToolCallQuestionTexts.isEmpty || wrappedQuestionTexts.isEmpty {
+        items = results
+      } else {
+        items = results.filter { item in
+          guard case .question(let model) = item,
+                let rawTexts = rawToolCallQuestionTexts[model.id]
+          else { return true }
+          return rawTexts.isDisjoint(with: wrappedQuestionTexts)
+        }
+      }
+      guard !swept.isEmpty else {
+        return WorkPendingInputQueue(items: items, sweptItemIds: [], subagentByItemId: subagentByItemId)
+      }
+      return WorkPendingInputQueue(
+        items: items,
+        sweptItemIds: swept.intersection(items.map(\.itemId)),
+        subagentByItemId: subagentByItemId
+      )
+    }
   }
 
   private struct SubagentOutputs {
@@ -99,11 +271,18 @@ struct ChatThreadTimelineFold {
   private var subagentOutputs: SubagentOutputs?
   private var pendingDropReason: String?
   private(set) var lastPass: Pass = .full(reason: "initial")
+  /// Activity indicator presentation derived during the last non-delegated
+  /// `snapshot(...)` pass. Reused by `ChatThreadEngine.buildFrame` so it does
+  /// not re-scan the entire transcript a second time.
+  private(set) var lastActivityPresentation: WorkActivityIndicator.Presentation?
+  private(set) var hasLastActivityPresentation = false
 
   /// Forget the checkpoint: the transcript was replaced wholesale.
   mutating func invalidate(reason: String = "invalidated") {
     if checkpoint != nil { pendingDropReason = reason }
     checkpoint = nil
+    lastActivityPresentation = nil
+    hasLastActivityPresentation = false
   }
 
   /// The transcript changed at `index` or later (a merge into an existing
@@ -137,6 +316,8 @@ struct ChatThreadTimelineFold {
       checkpoint = nil
       stampCache.removeAll()
       subagentOutputs = nil
+      lastActivityPresentation = nil
+      hasLastActivityPresentation = false
       lastPass = .delegated(reason: "transcript not time-sorted")
       return buildWorkChatTimelineSnapshot(
         transcript: transcript,
@@ -147,20 +328,45 @@ struct ChatThreadTimelineFold {
       )
     }
 
-    // Sparse subsequence of the whole transcript.
-    var sparse = resume?.sparse ?? []
-    var sparseIndices = resume?.sparseIndices ?? []
-    for index in (resume?.count ?? 0)..<count where chatThreadEnvelopeIsSparse(transcript[index]) {
-      sparse.append(transcript[index])
-      sparseIndices.append(index)
+    let start = resume?.count ?? 0
+
+    // Where the next checkpoint goes: before the latest assistant text when it
+    // is near the end (it may still be streaming), else at the end.
+    var nextCheckpointAt = count
+    var probe = count - 1
+    while probe >= max(start, count - Self.openAssistantWindow) {
+      if case .assistantText = transcript[probe].event {
+        nextCheckpointAt = probe
+        break
+      }
+      probe -= 1
     }
 
-    // Whole-transcript inputs.
-    let pendingInputQueue = deriveWorkPendingInputQueue(from: transcript)
+    // Sparse subsequence + incremental pending-input fold over `start..<count`.
+    var sparse = resume?.sparse ?? []
+    var sparseIndices = resume?.sparseIndices ?? []
+    var pendingInputs = resume?.pendingInputs ?? WorkPendingInputFold()
+    var checkpointPendingInputs: WorkPendingInputFold?
+    for index in start..<count {
+      if index == nextCheckpointAt {
+        checkpointPendingInputs = pendingInputs
+      }
+      let envelope = transcript[index]
+      if chatThreadEnvelopeIsSparse(envelope) {
+        sparse.append(envelope)
+        sparseIndices.append(index)
+      }
+      pendingInputs.consume(envelope)
+    }
+    if nextCheckpointAt == count {
+      checkpointPendingInputs = pendingInputs
+    }
+
+    // Whole-transcript inputs derived in O(delta) from incremental folds.
+    let pendingInputQueue = pendingInputs.finish()
     let suppressedItemIds = Set(pendingInputQueue.liveItems.map(\.itemId))
     let hiddenSteerIds = workSteerIdsWithLatestQueuedRow(from: sparse)
 
-    let start = resume?.count ?? 0
     var componentRefolds: [String] = []
     defer {
       lastPass = resume == nil
@@ -196,18 +402,8 @@ struct ChatThreadTimelineFold {
     var latestTimestamp = resume?.latestTimestamp
     var sourceIndices = resume?.sourceIndices ?? []
     var assistantTextIndicesByTurn = resume?.assistantTextIndicesByTurn ?? [:]
-
-    // Where the next checkpoint goes: before the latest assistant text when it
-    // is near the end (it may still be streaming), else at the end.
-    var nextCheckpointAt = count
-    var probe = count - 1
-    while probe >= max(start, count - Self.openAssistantWindow) {
-      if case .assistantText = transcript[probe].event {
-        nextCheckpointAt = probe
-        break
-      }
-      probe -= 1
-    }
+    var activityEndedTurnIds = resume?.activityEndedTurnIds ?? []
+    var activityHiddenLedgerItemIds = resume?.activityHiddenLedgerItemIds ?? []
 
     // Event-card input: resume the reasoning merge from the checkpoint, feed
     // the sparse rows up to the next checkpoint (saved with it), then the rest.
@@ -236,7 +432,10 @@ struct ChatThreadTimelineFold {
         sparse: Array(sparse.prefix(sparseCount)),
         sparseIndices: Array(sparseIndices.prefix(sparseCount)),
         reasoning: checkpointReasoning,
-        reasoningTiming: reasoningTiming
+        reasoningTiming: reasoningTiming,
+        pendingInputs: checkpointPendingInputs ?? pendingInputs,
+        activityEndedTurnIds: activityEndedTurnIds,
+        activityHiddenLedgerItemIds: activityHiddenLedgerItemIds
       )
     }
     for index in start..<count {
@@ -248,6 +447,12 @@ struct ChatThreadTimelineFold {
       signature.combine(envelope)
       reasoningTiming.consume(envelope)
       latestTimestamp = workLatestTranscriptTimestamp(latestTimestamp, envelope.timestamp)
+      if let endedTurnId = WorkActivityIndicator.endedTurnId(from: envelope) {
+        activityEndedTurnIds.insert(endedTurnId)
+      }
+      if let hiddenLedgerId = WorkActivityIndicator.hiddenLedgerItemId(from: envelope) {
+        activityHiddenLedgerItemIds.insert(hiddenLedgerId)
+      }
       switch envelope.event {
       case .sources:
         sourceIndices.append(index)
@@ -263,6 +468,14 @@ struct ChatThreadTimelineFold {
     }
     if nextCheckpointAt == count { nextCheckpoint = makeCheckpoint(at: count) }
     checkpoint = nextCheckpoint
+
+    let activityPresentation = WorkActivityIndicator.derivePresentation(
+      fromSortedTranscript: transcript,
+      endedTurnIds: activityEndedTurnIds,
+      hiddenLedgerItemIds: activityHiddenLedgerItemIds
+    )
+    lastActivityPresentation = activityPresentation
+    hasLastActivityPresentation = true
 
     // Messages: resolutions are whole-transcript (sparse) input to the finish.
     let assistantReactions = workAssistantMessageReactionStatesByKey(from: sparse)
@@ -324,7 +537,7 @@ struct ChatThreadTimelineFold {
       scheduledWorkSnapshots: subagent.scheduled,
       transcriptIndicatesActiveTurn: workTranscriptIndicatesActiveTurn(sparse),
       transcriptLatestTurnEnded: workTranscriptLatestTurnEnded(sparse),
-      transcriptHasInterruptibleActivity: WorkActivityIndicator.derivePresentation(from: transcript) != nil,
+      transcriptHasInterruptibleActivity: activityPresentation != nil,
       latestTranscriptTimestamp: latestTimestamp,
       sourceList: sourceList,
       taskList: taskList,

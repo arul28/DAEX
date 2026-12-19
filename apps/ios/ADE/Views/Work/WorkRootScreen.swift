@@ -32,6 +32,7 @@ func workChatPrefetchSessionIds(
 /// build.
 /// Bookkeeping the list keeps across renders that must never invalidate it
 /// (a reference, so writes are not state changes).
+@MainActor
 final class WorkRootBookkeeping {
   /// Last set handed to `warmChatThreads`, so the prefetch fires only when the
   /// set of chats worth warming changes.
@@ -45,6 +46,17 @@ final class WorkRootBookkeeping {
   /// Which lanes came back out of the Working shelf, handed from one
   /// presentation build to the next so returned lanes keep floating.
   var laneReturnState = WorkLaneReturnState.empty
+  /// Active bounded drain loop for `listChatSessions` refreshes; cancelled and
+  /// reset only when switching projects so overlapping ticks for the same
+  /// project never discard in-flight lane results.
+  var chatSummaryRefreshTask: Task<Void, Never>?
+  var chatSummaryRefreshProjectId: String?
+  var chatSummaryRefreshGeneration = 0
+  /// Lanes currently executing `listChatSessions` (at most 4 concurrent).
+  var inFlightSummaryLaneIds: Set<String> = []
+  /// Ordered deduplicated queue of lanes awaiting the next bounded sweep batch.
+  var queuedSummaryLaneIds: [String] = []
+  var queuedSummaryLaneIdSet: Set<String> = []
 }
 
 /// Mirrors `terminalBufferRevision` into the list only while a search is

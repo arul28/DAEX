@@ -6365,6 +6365,14 @@ struct WorkSelfHealedFold {
   let hiddenIds: Set<String>
 }
 
+/// True when `envelope` can trigger `workFoldSelfHealedFailures` (either a
+/// continuity notice or a Claude keychain-retry notice). Lets `ChatThreadEngine`
+/// track self-heal presence in O(delta) and skip scanning the whole transcript
+/// on every streaming token for the vast majority of chats that have neither.
+func workEnvelopeHasSelfHealedSignal(_ envelope: WorkChatEnvelope) -> Bool {
+  envelope.continuityNotice != nil || workIsKeychainRetryNotice(envelope.event)
+}
+
 func workFoldSelfHealedFailures(_ transcript: [WorkChatEnvelope]) -> WorkSelfHealedFold {
   // Almost every chat has none of this: one cheap pass, no copy.
   var hasContinuity = false

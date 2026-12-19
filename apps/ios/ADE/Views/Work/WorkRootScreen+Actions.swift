@@ -94,181 +94,74 @@ extension WorkRootListScreen {
     let activeProjectId = syncService.activeProjectId
     let localProjectionIsCurrent = activeProjectId != nil
       && loadedProjectionProjectId == activeProjectId
-    let localSessions = localProjectionIsCurrent ? sessions : []
-    let localLanes = localProjectionIsCurrent ? lanes : []
-    var chatSummariesSnapshot = localProjectionIsCurrent ? chatSummaries : [:]
-    let knownChatSummaries = syncService.chatSummaryCache.merging(chatSummariesSnapshot) { _, current in current }
-    var identitySessionIds = Set<String>(knownChatSummaries.compactMap { sessionId, summary in
-      guard let identityKey = summary.identityKey?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !identityKey.isEmpty else { return nil }
-      return sessionId
-    })
-    var identityDescendantAdded = true
-    while identityDescendantAdded {
-      identityDescendantAdded = false
-      for session in localSessions {
-        guard let parentId = session.chatSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !parentId.isEmpty,
-              identitySessionIds.contains(parentId) else { continue }
-        if identitySessionIds.insert(session.id).inserted {
-          identityDescendantAdded = true
-        }
-      }
-    }
-    // The all-project roster usually learns about a newly-created chat before
-    // the active project's CRDT replica does. Overlay only the active roster
-    // here, at the detached presentation boundary: local hydrated rows win,
-    // while missing roster rows make Work live immediately without adding a
-    // second database or per-lane network fan-out.
-    let activeRoster = syncService.activeProject.flatMap { syncService.rosterProject(for: $0) }
-    let activeRosterProjection = overlayActiveProjectRoster(
-      localSessions: localSessions,
-      localLanes: localLanes,
-      roster: activeRoster,
-      identitySessionIds: identitySessionIds
-    )
-    // The same repository's chats on the other paired machines (the desktop
-    // Work board's union). Their row actions route to their own machine.
-    // The focused machine off past its reconnect window (or disconnected):
-    // its chats, sessions and lanes are not listed until it is back.
     let focusedListed = inputs.primaryListsWork
-    // The account view (no computer's copy open) has no local projection; its
-    // rows are all other computers' (ADE Cloud lanes asleep or awake), taken
-    // while `inputs` still names the open project (a rebuild that resumes
-    // after a switch must not list the old project's rows).
+    let activeRoster = syncService.activeProject.flatMap { syncService.rosterProject(for: $0) }
     let remoteRowsAreCurrent = (localProjectionIsCurrent || syncService.isAccountProjectScope)
       && inputs.remoteMachineReposProjectId == syncService.activeProject?.id
-    let remoteMerge = workMergeRemoteMachineRows(
-      sessions: focusedListed ? activeRosterProjection.sessions : [],
-      lanes: focusedListed ? activeRosterProjection.lanes : [],
-      remote: remoteRowsAreCurrent ? inputs.remoteMachineRepos : [],
-      focused: activeRoster
-    )
-    syncService.setWorkListRemoteChats(remoteMerge.remoteChats)
-    // A chat started here on another computer: once that computer's roster
-    // lists it, its roster row is the live one. The row and summary kept from
-    // its start go, because nothing refreshes them (summaries are read from
-    // the focused computer's lanes): the row kept the first title, such as
-    // "Claude Chat", for minutes after the chat was named.
-    let startedElsewhere = optimisticSessions.keys.filter { remoteMerge.remoteChats[$0] != nil }
-    if !startedElsewhere.isEmpty {
-      for sessionId in startedElsewhere {
-        optimisticSessions[sessionId] = nil
-        chatSummaries[sessionId] = nil
-        chatSummariesSnapshot[sessionId] = nil
-      }
-    }
-    let rosterProjection = (sessions: remoteMerge.sessions, lanes: remoteMerge.lanes)
-    // Chats launched into a lane that is still being set up: a row under the
-    // launch's lane until the real session row lands, then only the status line.
-    let launchProjection = workOverlayChatLaunches(
-      sessions: rosterProjection.sessions,
-      lanes: rosterProjection.lanes,
-      launches: localProjectionIsCurrent && focusedListed ? syncService.activeProjectChatLaunches() : []
-    )
-    // Side chats live inside their main chat: never a row, and the main
-    // chat's row wears the side-chat mark while it has one.
-    let sideChatSessions = workApplySideChats(
-      sessions: launchProjection.sessions,
-      chatSummaries: knownChatSummaries,
-      rosterPointers: workRosterSideChatPointers(activeRoster),
-      overrides: syncService.sideChatPointerOverrides,
-      knownSideChatIds: syncService.knownSideChatSessionIds
-    )
-    let deletingLaneIds = syncService.pendingLaneDeletionIds
-    // Rows whose lane no computer has: filed under an archived lane by name,
-    // or left out once the focused computer's live roster says the lane is
-    // gone (see `workFileSessionsWithoutLane`).
-    let laneFiling = workFileSessionsWithoutLane(
-      sessions: sideChatSessions,
-      lanes: launchProjection.lanes,
-      rosterLanes: activeRoster?.lanes.map { $0.asLaneSummary() } ?? [],
-      archivedLanes: localProjectionIsCurrent ? archivedLanes : [],
-      deletingLaneIds: deletingLaneIds,
-      // Live: a roster this connection received, not the copy saved at launch
-      // or kept from before a reconnect.
-      focusedRosterLive: localProjectionIsCurrent && focusedListed && activeRoster != nil
-        && syncService.connectionState == .connected && syncService.rosterLiveOnConnection
-    )
-    let sessionsSnapshot = laneFiling.sessions
-    let lanesSnapshot = laneFiling.lanes.filter { !deletingLaneIds.contains($0.id) }
-    let archivedLanesSnapshot = laneFiling.archivedLanes
-    let pullRequestsSnapshot = localProjectionIsCurrent ? pullRequests : []
-    let githubPrsSnapshot = localProjectionIsCurrent ? syncService.laneGithubPrItems : []
-    // Fold offline "Pending sync" chat-creation rows into the optimistic set so
-    // they render through the same machinery; committed rows win on id collision.
-    // Keep pending creations visible even when the focused machine is offline so
-    // the user can always view, copy, or discard queued prompts.
-    let pendingCreationsSnapshot = pendingChatCreationOptimisticSessions
-    let baseOptimistic = localProjectionIsCurrent && focusedListed ? optimisticSessions : [:]
-    let optimisticSessionsSnapshot = baseOptimistic.merging(pendingCreationsSnapshot) { current, _ in current }
-    let archivedSessionIdsSnapshot = resolvedWorkArchivedSessionIds(
-      localStorage: archivedSessionIdsStorage,
-      chatSummaries: chatSummariesSnapshot,
-      sessions: sessionsSnapshot + Array(optimisticSessionsSnapshot.values)
-    )
-    let selectedStatusSnapshot = selectedStatus
-    let selectedLaneIdSnapshot = selectedLaneId
-    let machineFilterSnapshot = workExpandMachineFilter(
-      workParseMachineFilter(machineFilterStorage),
-      options: inputs.machineFilterOptions
-    )
     let searchTextSnapshot = searchText
-    let outputSearchBySessionId = workSessionOutputSearchIndexBySessionId(
-      buffers: searchTextSnapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [:] : syncService.terminalBuffers
+    let input = WorkRootPresentationBuildInput(
+      localSessions: localProjectionIsCurrent ? sessions : [],
+      localLanes: localProjectionIsCurrent ? lanes : [],
+      localArchivedLanes: localProjectionIsCurrent ? archivedLanes : [],
+      localChatSummaries: localProjectionIsCurrent ? chatSummaries : [:],
+      syncChatSummaryCache: syncService.chatSummaryCache,
+      activeRoster: activeRoster,
+      focusedListed: focusedListed,
+      remoteMachineRepos: remoteRowsAreCurrent ? inputs.remoteMachineRepos : [],
+      activeLaunches: localProjectionIsCurrent && focusedListed ? syncService.activeProjectChatLaunches() : [],
+      sideChatPointerOverrides: syncService.sideChatPointerOverrides,
+      knownSideChatSessionIds: syncService.knownSideChatSessionIds,
+      deletingLaneIds: syncService.pendingLaneDeletionIds,
+      focusedRosterLive: localProjectionIsCurrent && focusedListed && activeRoster != nil
+        && syncService.connectionState == .connected && syncService.rosterLiveOnConnection,
+      pullRequests: localProjectionIsCurrent ? pullRequests : [],
+      githubPrs: localProjectionIsCurrent ? syncService.laneGithubPrItems : [],
+      optimisticSessions: optimisticSessions,
+      includeFocusedOptimistic: localProjectionIsCurrent && focusedListed,
+      pendingCreationOptimisticSessions: pendingChatCreationOptimisticSessions,
+      archivedSessionIdsStorage: archivedSessionIdsStorage,
+      selectedStatus: selectedStatus,
+      selectedLaneId: selectedLaneId,
+      machineFilterStorage: machineFilterStorage,
+      machineFilterOptions: inputs.machineFilterOptions,
+      searchText: searchTextSnapshot,
+      terminalBuffers: searchTextSnapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [:] : syncService.terminalBuffers,
+      organization: WorkSessionOrganization(rawValue: sessionOrganizationRaw) ?? .byLane,
+      pinnedLaneIds: workPinnedLaneIds,
+      foldBusyLanes: foldBusyLanes,
+      laneReturnState: bookkeeping.laneReturnState
     )
-    // `.byLane` is the real default (`WorkProjectViewState.organization`); an
-    // unparseable value must land on the same one the filter chip shows, or the
-    // rendered groups and the chip disagree until the next write.
-    let organization = WorkSessionOrganization(rawValue: sessionOrganizationRaw) ?? .byLane
-    // A pin is an explicit "keep this where I can see it": it lifts the lane to
-    // the top tier and keeps its header, singleton or not. Same store the Lanes
-    // tab writes, so one pin means one thing across both surfaces.
-    let pinnedLaneIdsSnapshot = workPinnedLaneIds
-    let foldBusyLanesSnapshot = foldBusyLanes
-    let seenAtSnapshot = WorkSeenStore.load()
-    let laneReturnStateSnapshot = bookkeeping.laneReturnState
 
     sessionPresentationRebuildTask = Task.detached(priority: .utility) {
       try? await Task.sleep(for: .milliseconds(40))
       guard !Task.isCancelled else { return }
-      let nextPresentation = buildWorkRootSessionPresentation(
-        sessions: sessionsSnapshot,
-        optimisticSessions: optimisticSessionsSnapshot,
-        chatSummaries: chatSummariesSnapshot,
-        archivedSessionIds: archivedSessionIdsSnapshot,
-        selectedStatus: selectedStatusSnapshot,
-        selectedLaneId: selectedLaneIdSnapshot,
-        machineFilter: machineFilterSnapshot,
-        searchText: searchTextSnapshot,
-        outputSearchBySessionId: outputSearchBySessionId,
-        organization: organization,
-        orderedLanes: lanesSnapshot,
-        archivedLanes: archivedLanesSnapshot,
-        pullRequests: pullRequestsSnapshot,
-        githubPrs: githubPrsSnapshot,
-        deletingLaneIds: deletingLaneIds,
-        pinnedLaneIds: pinnedLaneIdsSnapshot,
-        foldBusyLanes: foldBusyLanesSnapshot,
-        seenAtBySessionId: seenAtSnapshot,
-        laneReturnState: laneReturnStateSnapshot
-      )
+      let built = workPrepareAndBuildRootSessionPresentation(input: input)
+      guard !Task.isCancelled else { return }
       await MainActor.run {
-        guard generation == sessionPresentationRebuildGeneration, !Task.isCancelled else { return }
-        bookkeeping.laneReturnState = nextPresentation.laneReturnState
-        if sessionPresentation != nextPresentation {
-          sessionPresentation = nextPresentation
+        guard generation == sessionPresentationRebuildGeneration,
+              !Task.isCancelled,
+              syncService.activeProjectId == activeProjectId else { return }
+        syncService.setWorkListRemoteChats(built.remoteChats)
+        if !built.startedElsewhereIds.isEmpty {
+          for sessionId in built.startedElsewhereIds {
+            optimisticSessions[sessionId] = nil
+            chatSummaries[sessionId] = nil
+          }
         }
-        pruneSelection(toVisible: nextPresentation.mergedSessions)
-        prefetchChatThreads(for: nextPresentation.displaySessions)
-        pruneStaleQuietOpenMarkers(sessions: nextPresentation.mergedSessions)
+        bookkeeping.laneReturnState = built.presentation.laneReturnState
+        if sessionPresentation != built.presentation {
+          sessionPresentation = built.presentation
+        }
+        pruneSelection(toVisible: built.presentation.mergedSessions)
+        prefetchChatThreads(for: built.presentation.displaySessions)
+        pruneStaleQuietOpenMarkers(sessions: built.presentation.mergedSessions)
         sessionPresentationRebuildTask = nil
         // Re-arm unconditionally, even when the presentation was unchanged: the
         // deadline this rebuild just crossed is gone, and the next one has to be
         // scheduled off the rows that are actually on screen.
         armSnoozeRegroupRefresh(
-          sessions: nextPresentation.mergedSessions,
-          chatSummaries: chatSummariesSnapshot
+          sessions: built.presentation.mergedSessions,
+          chatSummaries: built.effectiveChatSummaries
         )
       }
     }
@@ -619,45 +512,99 @@ extension WorkRootListScreen {
       }
       return Array(prioritized.prefix(6))
     }()
-    var updated: [String: AgentChatSessionSummary] = [:]
-    await withTaskGroup(of: [(String, AgentChatSessionSummary)].self) { group in
-      for lane in lanesToRefresh {
-        group.addTask {
-          do {
-            let summaries = try await syncService.listChatSessions(laneId: lane.id)
-            return summaries.map { ($0.sessionId, $0) }
-          } catch {
-            return []
+
+    let bk = bookkeeping
+    if bk.chatSummaryRefreshProjectId != projectId {
+      bk.chatSummaryRefreshTask?.cancel()
+      bk.chatSummaryRefreshTask = nil
+      bk.chatSummaryRefreshGeneration += 1
+      bk.chatSummaryRefreshProjectId = projectId
+      bk.inFlightSummaryLaneIds.removeAll()
+      bk.queuedSummaryLaneIds.removeAll()
+      bk.queuedSummaryLaneIdSet.removeAll()
+    }
+
+    // Deduplicate and enqueue requested lanes onto the project's single bounded
+    // drain loop. Overlapping ticks for the same project never cancel in-flight
+    // RPCs (which would drop their summaries) and never issue duplicate
+    // concurrent RPCs for the same lane; any lane re-requested while in flight
+    // runs once in the immediately following batch.
+    for lane in lanesToRefresh {
+      if bk.queuedSummaryLaneIdSet.insert(lane.id).inserted {
+        bk.queuedSummaryLaneIds.append(lane.id)
+      }
+    }
+    guard !bk.queuedSummaryLaneIds.isEmpty || bk.chatSummaryRefreshTask != nil else { return }
+
+    if bk.chatSummaryRefreshTask == nil {
+      let generation = bk.chatSummaryRefreshGeneration
+      let service = syncService
+      bk.chatSummaryRefreshTask = Task { @MainActor in
+        defer {
+          if bk.chatSummaryRefreshGeneration == generation {
+            bk.chatSummaryRefreshTask = nil
           }
         }
-      }
-      for await pairs in group {
-        for (sessionId, summary) in pairs {
-          updated[sessionId] = summary
+        while !Task.isCancelled,
+              bk.chatSummaryRefreshGeneration == generation,
+              !bk.queuedSummaryLaneIds.isEmpty {
+          let batch = bk.queuedSummaryLaneIds
+          bk.queuedSummaryLaneIds.removeAll(keepingCapacity: true)
+          bk.queuedSummaryLaneIdSet.removeAll(keepingCapacity: true)
+
+          let updated = await workFetchLaneChatSummariesBounded(
+            laneIds: batch,
+            maxConcurrent: workChatSummaryRefreshMaxConcurrency
+          ) { laneId in
+            let acquired = await MainActor.run { () -> Bool in
+              guard bk.chatSummaryRefreshGeneration == generation else { return false }
+              return bk.inFlightSummaryLaneIds.insert(laneId).inserted
+            }
+            guard acquired else { return [] }
+            let pairs: [(String, AgentChatSessionSummary)]
+            do {
+              let summaries = try await service.listChatSessions(laneId: laneId)
+              pairs = summaries.map { ($0.sessionId, $0) }
+            } catch {
+              pairs = []
+            }
+            await MainActor.run {
+              if bk.chatSummaryRefreshGeneration == generation {
+                bk.inFlightSummaryLaneIds.remove(laneId)
+              }
+            }
+            return pairs
+          }
+
+          guard !Task.isCancelled,
+                bk.chatSummaryRefreshGeneration == generation,
+                projectId == service.activeProjectId,
+                loadedProjectionProjectId == projectId
+          else { return }
+
+          // Keep the currently-open session(s) in the relevant set even when this
+          // partial refresh (prefix(6) lanes, or a lane whose listChatSessions threw)
+          // didn't return them. `subscribedChatSessionIds` reflects the open
+          // WorkSessionDestinationView(s); without this the open chat's summary is
+          // filtered out of `nextSummaries`, which reseeds a nil `initialChatSummary`
+          // on the next navigation rebuild and blanks the composer controls.
+          let relevantSessionIds = Set((sessions + Array(optimisticSessions.values)).map(\.id))
+            .union(updated.keys)
+            .union(service.subscribedChatSessionIds)
+          var nextSummaries = chatSummaries.filter { relevantSessionIds.contains($0.key) }
+          for (sessionId, summary) in updated {
+            nextSummaries[sessionId] = summary
+          }
+          if chatSummaries != nextSummaries {
+            chatSummaries = nextSummaries
+          }
+          service.cacheChatSummaries(nextSummaries)
         }
       }
     }
-    guard projectId == syncService.activeProjectId,
-          loadedProjectionProjectId == projectId
-    else { return }
-
-    // Keep the currently-open session(s) in the relevant set even when this
-    // partial refresh (prefix(6) lanes, or a lane whose listChatSessions threw)
-    // didn't return them. `subscribedChatSessionIds` reflects the open
-    // WorkSessionDestinationView(s); without this the open chat's summary is
-    // filtered out of `nextSummaries`, which reseeds a nil `initialChatSummary`
-    // on the next navigation rebuild and blanks the composer controls.
-    let relevantSessionIds = Set((sessions + Array(optimisticSessions.values)).map(\.id))
-      .union(updated.keys)
-      .union(syncService.subscribedChatSessionIds)
-    var nextSummaries = chatSummaries.filter { relevantSessionIds.contains($0.key) }
-    for (sessionId, summary) in updated {
-      nextSummaries[sessionId] = summary
+    if let task = bk.chatSummaryRefreshTask {
+      await task.value
     }
-    if chatSummaries != nextSummaries {
-      chatSummaries = nextSummaries
-    }
-    syncService.cacheChatSummaries(nextSummaries)
   }
 
   func toggleArchive(_ session: TerminalSessionSummary) {
@@ -1869,4 +1816,209 @@ extension WorkRootListScreen {
     }
     if next != autoHandoffRuleIdsBySession { autoHandoffRuleIdsBySession = next }
   }
+}
+
+/// Immutable value snapshot captured on `@MainActor` before handing all pre-merge
+/// passes and presentation grouping to `Task.detached(priority: .utility)`.
+struct WorkRootPresentationBuildInput: @unchecked Sendable {
+  var localSessions: [TerminalSessionSummary]
+  var localLanes: [LaneSummary]
+  var localArchivedLanes: [LaneSummary]
+  var localChatSummaries: [String: AgentChatSessionSummary]
+  var syncChatSummaryCache: [String: AgentChatSessionSummary]
+  var activeRoster: RemoteRosterProject?
+  var focusedListed: Bool
+  var remoteMachineRepos: [WorkRemoteMachineRepo]
+  var activeLaunches: [ChatLaunchEntry]
+  var sideChatPointerOverrides: [String: SyncSideChatPointer]
+  var knownSideChatSessionIds: Set<String>
+  var deletingLaneIds: Set<String>
+  var focusedRosterLive: Bool
+  var pullRequests: [PullRequestListItem]
+  var githubPrs: [GitHubPrListItem]
+  var optimisticSessions: [String: TerminalSessionSummary]
+  var includeFocusedOptimistic: Bool
+  var pendingCreationOptimisticSessions: [String: TerminalSessionSummary]
+  var archivedSessionIdsStorage: String
+  var selectedStatus: WorkSessionStatusFilter
+  var selectedLaneId: String
+  var machineFilterStorage: String
+  var machineFilterOptions: [WorkMachineFilterOption]
+  var searchText: String
+  var terminalBuffers: [String: String]
+  var organization: WorkSessionOrganization
+  var pinnedLaneIds: Set<String>
+  var foldBusyLanes: Bool
+  var laneReturnState: WorkLaneReturnState
+  var seenAtBySessionIdOverride: [String: Date]? = nil
+}
+
+struct WorkRootPreparedPresentationResult: @unchecked Sendable {
+  let presentation: WorkRootSessionPresentation
+  let remoteChats: [String: SyncRemoteMachineChat]
+  let startedElsewhereIds: [String]
+  let effectiveChatSummaries: [String: AgentChatSessionSummary]
+}
+
+/// Runs the full Work list pre-merge pipeline (`overlayActiveProjectRoster`,
+/// `workMergeRemoteMachineRows`, `workOverlayChatLaunches`, `workApplySideChats`,
+/// `workFileSessionsWithoutLane`, `resolvedWorkArchivedSessionIds`, filter/search
+/// indexing, `WorkSeenStore.load()`) plus `buildWorkRootSessionPresentation` off
+/// `@MainActor`, keeping main-thread rebuild setup O(1).
+func workPrepareAndBuildRootSessionPresentation(
+  input: WorkRootPresentationBuildInput
+) -> WorkRootPreparedPresentationResult {
+  var chatSummariesSnapshot = input.localChatSummaries
+  let knownChatSummaries = input.syncChatSummaryCache.merging(chatSummariesSnapshot) { _, current in current }
+  var identitySessionIds = Set<String>(knownChatSummaries.compactMap { sessionId, summary in
+    guard let identityKey = summary.identityKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !identityKey.isEmpty else { return nil }
+    return sessionId
+  })
+  var identityDescendantAdded = true
+  while identityDescendantAdded {
+    identityDescendantAdded = false
+    for session in input.localSessions {
+      guard let parentId = session.chatSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !parentId.isEmpty,
+            identitySessionIds.contains(parentId) else { continue }
+      if identitySessionIds.insert(session.id).inserted {
+        identityDescendantAdded = true
+      }
+    }
+  }
+
+  let activeRosterProjection = overlayActiveProjectRoster(
+    localSessions: input.localSessions,
+    localLanes: input.localLanes,
+    roster: input.activeRoster,
+    identitySessionIds: identitySessionIds
+  )
+  let remoteMerge = workMergeRemoteMachineRows(
+    sessions: input.focusedListed ? activeRosterProjection.sessions : [],
+    lanes: input.focusedListed ? activeRosterProjection.lanes : [],
+    remote: input.remoteMachineRepos,
+    focused: input.activeRoster
+  )
+  var optimisticSessions = input.optimisticSessions
+  let startedElsewhere = optimisticSessions.keys.filter { remoteMerge.remoteChats[$0] != nil }
+  if !startedElsewhere.isEmpty {
+    for sessionId in startedElsewhere {
+      optimisticSessions[sessionId] = nil
+      chatSummariesSnapshot[sessionId] = nil
+    }
+  }
+  let launchProjection = workOverlayChatLaunches(
+    sessions: remoteMerge.sessions,
+    lanes: remoteMerge.lanes,
+    launches: input.activeLaunches
+  )
+  let sideChatSessions = workApplySideChats(
+    sessions: launchProjection.sessions,
+    chatSummaries: knownChatSummaries,
+    rosterPointers: workRosterSideChatPointers(input.activeRoster),
+    overrides: input.sideChatPointerOverrides,
+    knownSideChatIds: input.knownSideChatSessionIds
+  )
+  let laneFiling = workFileSessionsWithoutLane(
+    sessions: sideChatSessions,
+    lanes: launchProjection.lanes,
+    rosterLanes: input.activeRoster?.lanes.map { $0.asLaneSummary() } ?? [],
+    archivedLanes: input.localArchivedLanes,
+    deletingLaneIds: input.deletingLaneIds,
+    focusedRosterLive: input.focusedRosterLive
+  )
+  let sessionsSnapshot = laneFiling.sessions
+  let lanesSnapshot = laneFiling.lanes.filter { !input.deletingLaneIds.contains($0.id) }
+  let archivedLanesSnapshot = laneFiling.archivedLanes
+  let baseOptimistic = input.includeFocusedOptimistic ? optimisticSessions : [:]
+  let optimisticSessionsSnapshot = baseOptimistic.merging(input.pendingCreationOptimisticSessions) { current, _ in current }
+  let archivedSessionIdsSnapshot = resolvedWorkArchivedSessionIds(
+    localStorage: input.archivedSessionIdsStorage,
+    chatSummaries: chatSummariesSnapshot,
+    sessions: sessionsSnapshot + Array(optimisticSessionsSnapshot.values)
+  )
+  let machineFilterSnapshot = workExpandMachineFilter(
+    workParseMachineFilter(input.machineFilterStorage),
+    options: input.machineFilterOptions
+  )
+  let outputSearchBySessionId = workSessionOutputSearchIndexBySessionId(
+    buffers: input.terminalBuffers
+  )
+  let seenAtSnapshot = input.seenAtBySessionIdOverride ?? WorkSeenStore.load()
+
+  let presentation = buildWorkRootSessionPresentation(
+    sessions: sessionsSnapshot,
+    optimisticSessions: optimisticSessionsSnapshot,
+    chatSummaries: chatSummariesSnapshot,
+    archivedSessionIds: archivedSessionIdsSnapshot,
+    selectedStatus: input.selectedStatus,
+    selectedLaneId: input.selectedLaneId,
+    machineFilter: machineFilterSnapshot,
+    searchText: input.searchText,
+    outputSearchBySessionId: outputSearchBySessionId,
+    organization: input.organization,
+    orderedLanes: lanesSnapshot,
+    archivedLanes: archivedLanesSnapshot,
+    pullRequests: input.pullRequests,
+    githubPrs: input.githubPrs,
+    deletingLaneIds: input.deletingLaneIds,
+    pinnedLaneIds: input.pinnedLaneIds,
+    foldBusyLanes: input.foldBusyLanes,
+    seenAtBySessionId: seenAtSnapshot,
+    laneReturnState: input.laneReturnState
+  )
+  return WorkRootPreparedPresentationResult(
+    presentation: presentation,
+    remoteChats: remoteMerge.remoteChats,
+    startedElsewhereIds: startedElsewhere,
+    effectiveChatSummaries: chatSummariesSnapshot
+  )
+}
+
+/// Hard cap on simultaneous `listChatSessions` RPCs per summary refresh tick.
+let workChatSummaryRefreshMaxConcurrency = 4
+
+/// Executes per-lane summary fetches over unique `laneIds` (preserving order)
+/// with at most `maxConcurrent` in-flight tasks at once.
+func workFetchLaneChatSummariesBounded(
+  laneIds: [String],
+  maxConcurrent: Int = workChatSummaryRefreshMaxConcurrency,
+  fetch: @escaping @Sendable (String) async -> [(String, AgentChatSessionSummary)]
+) async -> [String: AgentChatSessionSummary] {
+  var uniqueLaneIds: [String] = []
+  uniqueLaneIds.reserveCapacity(laneIds.count)
+  var seen = Set<String>()
+  for laneId in laneIds where seen.insert(laneId).inserted {
+    uniqueLaneIds.append(laneId)
+  }
+  guard !uniqueLaneIds.isEmpty else { return [:] }
+  let limit = max(1, min(maxConcurrent, uniqueLaneIds.count))
+  var updated: [String: AgentChatSessionSummary] = [:]
+
+  await withTaskGroup(of: [(String, AgentChatSessionSummary)].self) { group in
+    var nextIndex = 0
+    while nextIndex < limit {
+      let laneId = uniqueLaneIds[nextIndex]
+      nextIndex += 1
+      group.addTask {
+        guard !Task.isCancelled else { return [] }
+        return await fetch(laneId)
+      }
+    }
+    for await pairs in group {
+      for (sessionId, summary) in pairs {
+        updated[sessionId] = summary
+      }
+      if !Task.isCancelled, nextIndex < uniqueLaneIds.count {
+        let laneId = uniqueLaneIds[nextIndex]
+        nextIndex += 1
+        group.addTask {
+          guard !Task.isCancelled else { return [] }
+          return await fetch(laneId)
+        }
+      }
+    }
+  }
+  return updated
 }
