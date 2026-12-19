@@ -28142,11 +28142,8 @@ export function createAgentChatService(args: {
     // defeat write coalescing on every active chat. Write boundaries,
     // `readPersistedState`, and shutdown still flush coalesced persists.
     const pending = pendingCoalescedPersists.get(sessionId);
-    if (pending) {
-      if (!pending.managed.deleted && !pending.managed.draftWarm) {
-        return hydratePersistedChatStateRecord(sessionId, pending.payload, scope);
-      }
-      pendingCoalescedPersists.delete(sessionId);
+    if (pending && !pending.managed.deleted && !pending.managed.draftWarm) {
+      return hydratePersistedChatStateRecord(sessionId, pending.payload, scope);
     }
     const filePath = metadataPathFor(sessionId);
     const fact = persistedReadOnlyStateFacts.read(filePath, () => {
@@ -89360,6 +89357,18 @@ export function createAgentChatService(args: {
     emitTransientChatEnvelope(sessionId, { type: "session_meta_updated", toolUse: toolUse ?? [] });
   };
 
+  /**
+   * Projects a chat session's canonical `active | idle | ended` status.
+   * Open chats remain `row.status === "running"` in SQLite while at rest, so an
+   * unloaded row maps `running` → `idle` (matching `rosterBuilder.diskChatStatus`);
+   * only a live in-memory turn carries `liveSession.status === "active"`.
+   */
+  const projectSessionRowStatus = (
+    liveSession: Pick<AgentChatSession, "status"> | null | undefined,
+    row: { status?: string | null },
+  ): "active" | "idle" | "ended" =>
+    liveSession?.status ?? (row.status === "running" ? "idle" : "ended");
+
   const resolveSummaryModel = (
     provider: AgentChatProvider,
     liveSession: Pick<AgentChatSessionSummary, "model" | "modelId"> | null | undefined,
@@ -89486,9 +89495,7 @@ export function createAgentChatService(args: {
       const sessionSchedules = scheduledWorkScheduler?.list(row.id) ?? [];
       // ADE's own resume after a restart is not a wake the user scheduled: the
       // Work row shows no wake time and the drawer no Schedule row for it.
-      const next = sessionSchedules.length > 0
-        ? scheduledWorkScheduler?.nextWakeAt(row.id, scheduledWorkPaused, isUpdateResumeScheduledWork) ?? null
-        : null;
+      const next = scheduledWorkScheduler?.nextWakeAt(row.id, scheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
       nextWakeAt = next == null ? null : new Date(next).toISOString();
       scheduledWorkPaused =
         scheduledWorkScheduler?.isSessionPaused(row.id) === true
@@ -89588,8 +89595,9 @@ export function createAgentChatService(args: {
     );
     // The live chat's chain when it is loaded, else the saved one.
     const chainSource = liveSession ?? persisted;
+    const projectedStatus = projectSessionRowStatus(liveSession, row);
     const toolUse = chatToolUse(row.id, {
-      status: liveSession?.status ?? (row.status === "running" ? "idle" : "ended"),
+      status: projectedStatus,
       currentTurnStartedAt: liveSession?.status === "active" ? liveSession.currentTurnStartedAt ?? null : null,
       turnAcceptedAt: liveSession?.status === "idle" ? liveManaged?.turnAcceptedAt ?? null : null,
       archived: Boolean(row.archivedAt),
@@ -89776,7 +89784,7 @@ export function createAgentChatService(args: {
       ...(liveSession?.importedFrom || persisted?.importedFrom
         ? { importedFrom: liveSession?.importedFrom ?? persisted?.importedFrom }
         : {}),
-      status: liveSession?.status ?? (row.status === "running" ? "idle" : "ended"),
+      status: projectedStatus,
       currentTurnStartedAt: liveSession?.status === "active"
         ? liveSession.currentTurnStartedAt ?? null
         : null,
@@ -89785,11 +89793,11 @@ export function createAgentChatService(args: {
         : {}),
       // Resting, whether idle or ended (a restart ends a resting chat's row):
       // a stopped last turn reads Stopped until the next turn starts.
-      ...((liveSession?.status ?? (row.status === "running" ? "idle" : "ended")) !== "active"
+      ...(projectedStatus !== "active"
         && (liveManaged ? liveManaged.lastTurnInterrupted === true : persisted?.lastTurnInterrupted === true)
         ? { lastTurnInterrupted: true }
         : {}),
-      idleSinceAt: (liveSession?.status ?? (row.status === "running" ? "idle" : "ended")) === "idle"
+      idleSinceAt: projectedStatus === "idle"
         ? liveSession?.idleSinceAt ?? persisted?.idleSinceAt ?? null
         : null,
       promptCache: liveSession?.promptCache ?? persisted?.promptCache ?? null,
@@ -90187,7 +90195,7 @@ export function createAgentChatService(args: {
           || liveManaged.awaitingInputAtLoad === true
           || (pending != null && !pending.managed.deleted && pending.payload.awaitingInput === true)
         : persisted?.awaitingInput === true;
-      const status: "active" | "idle" | "ended" = liveSession?.status ?? (row.status === "running" ? "idle" : "ended");
+      const status = projectSessionRowStatus(liveSession, row);
       const activeBackgroundTaskCount = liveManaged
         ? totalBackgroundWork(runtimeBackgroundWork(liveManaged.runtime ?? null))
         : 0;

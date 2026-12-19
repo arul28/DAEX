@@ -739,6 +739,7 @@ function stableRemoteActionValue(value: unknown): unknown {
 
 function coalescedRemoteActionKey(
   projectId: string,
+  writeGeneration: number,
   request: RemoteRuntimeActionRequest,
   follow?: { jobId: string },
 ): string | null {
@@ -752,6 +753,7 @@ function coalescedRemoteActionKey(
   try {
     return JSON.stringify({
       projectId,
+      writeGeneration,
       domain: request.domain,
       action: request.action,
       hasArg: Object.prototype.hasOwnProperty.call(request, "arg"),
@@ -777,6 +779,10 @@ export class RemoteConnectionPool {
   private readonly coalescedActionCalls = new WeakMap<
     PoolEntry,
     Map<string, Promise<RemoteRuntimeActionResult>>
+  >();
+  private readonly writeGenerationByEntry = new WeakMap<
+    PoolEntry,
+    Map<string, number>
   >();
   private readonly pendingDisconnects = new Set<string>();
   private readonly resolvedEntryPromises = new Set<Promise<PoolEntry>>();
@@ -1688,15 +1694,37 @@ export class RemoteConnectionPool {
     return project;
   }
 
+  private projectWriteGeneration(entry: PoolEntry, projectId: string): number {
+    return this.writeGenerationByEntry.get(entry)?.get(projectId) ?? 0;
+  }
+
+  private bumpProjectWriteGeneration(entry: PoolEntry, projectId: string): void {
+    let byProject = this.writeGenerationByEntry.get(entry);
+    if (!byProject) {
+      byProject = new Map();
+      this.writeGenerationByEntry.set(entry, byProject);
+    }
+    byProject.set(projectId, (byProject.get(projectId) ?? 0) + 1);
+  }
+
   private async callActionWithEntry(
     entry: PoolEntry,
     projectId: string,
     request: RemoteRuntimeActionRequest,
     follow?: { jobId: string },
   ): Promise<RemoteRuntimeActionResult> {
-    const coalescedKey = coalescedRemoteActionKey(projectId, request, follow);
+    const isRead = adeActionAccess(request.domain, request.action) === "read";
+    const writeGen = this.projectWriteGeneration(entry, projectId);
+    const coalescedKey = coalescedRemoteActionKey(projectId, writeGen, request, follow);
     if (!coalescedKey) {
-      return await this.callActionWithEntryUncoalesced(entry, projectId, request, follow);
+      // Fence non-read actions at both start and completion so reads issued
+      // during or after a write can never join a pre-write in-flight read.
+      if (!isRead) this.bumpProjectWriteGeneration(entry, projectId);
+      try {
+        return await this.callActionWithEntryUncoalesced(entry, projectId, request, follow);
+      } finally {
+        if (!isRead) this.bumpProjectWriteGeneration(entry, projectId);
+      }
     }
     let entryCalls = this.coalescedActionCalls.get(entry);
     if (!entryCalls) {

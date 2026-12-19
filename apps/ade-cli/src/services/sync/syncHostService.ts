@@ -317,6 +317,7 @@ import {
 import {
   createSyncPairedChannelService,
   isPairedRuntimeEnvelopeType,
+  type SyncPairedChannelService,
 } from "./syncPairedChannelService";
 import type { SyncPinStore } from "./syncPinStore";
 import type { SyncRuntimeNameStore } from "./syncRuntimeNameStore";
@@ -2510,31 +2511,70 @@ export type ChatEventReplayBuffer = {
 
 const MOBILE_PROGRESS_REPAIR_MAX_AGENTS = 256;
 
+function jsonEscapedStringLength(str: string): number {
+  let len = str.length + 2;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (
+      code === 0x22 // "
+      || code === 0x5c // \
+      || code === 0x08 // \b
+      || code === 0x0c // \f
+      || code === 0x0a // \n
+      || code === 0x0d // \r
+      || code === 0x09 // \t
+    ) {
+      len += 1;
+    } else if (code < 0x20) {
+      len += 5; // \u00XX
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      if (code <= 0xdbff && i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
+      len += 5; // lone surrogate -> \uXXXX
+    }
+  }
+  return len;
+}
+
+/**
+ * Allocation-free upper-bound estimator for `JSON.stringify(value).length`.
+ * Guaranteed never to undercount strings (exact JSON escape length), numbers
+ * (24-char IEEE-754 ceiling), or keys; returns `null` for deep nesting
+ * (`depth >= 6`) or custom `toJSON()` objects so callers fall back to exact
+ * `JSON.stringify(value).length`.
+ */
 function estimateJsonValueBytes(value: unknown, depth = 0): number | null {
   if (value === null || value === undefined) return 4;
-  if (typeof value === "string") return value.length + 2;
-  if (typeof value === "number" || typeof value === "boolean") return 8;
+  if (typeof value === "string") return jsonEscapedStringLength(value);
+  if (typeof value === "number") return Number.isFinite(value) ? 24 : 4;
+  if (typeof value === "boolean") return value ? 4 : 5;
   if (depth >= 6) return null;
-  if (Array.isArray(value)) {
-    let total = 2;
-    for (let i = 0; i < value.length; i += 1) {
-      const child = estimateJsonValueBytes(value[i], depth + 1);
-      if (child === null) return null;
-      total += child + 1;
-    }
-    return total;
-  }
   if (typeof value === "object") {
+    if (typeof (value as { toJSON?: unknown }).toJSON === "function") return null;
+    if (Array.isArray(value)) {
+      let total = 2;
+      for (let i = 0; i < value.length; i += 1) {
+        const child = estimateJsonValueBytes(value[i], depth + 1);
+        if (child === null) return null;
+        total += child + 1;
+      }
+      return total;
+    }
     let total = 2;
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
       if (entry === undefined) continue;
       const child = estimateJsonValueBytes(entry, depth + 1);
       if (child === null) return null;
-      total += key.length + 4 + child;
+      total += jsonEscapedStringLength(key) + 2 + child;
     }
     return total;
   }
-  return 16;
+  return null;
 }
 
 function replayBufferRingAt(buffer: ChatEventReplayBuffer, logicalIndex: number): ChatEventReplayBufferEntry {
@@ -3669,6 +3709,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   let disposed = false;
   /** The scouts host's event subscription (`ensureBotsEvents`); declared early: a handoff adopts peers during construction. */
   let stopBotsEvents: (() => void) | null = null;
+  /** Declared early for the same reason: a handoff sends envelopes during construction before `pairedChannelService` is initialized. */
+  let pairedChannelServiceRef: SyncPairedChannelService<WebSocket> | null = null;
   let startupError: Error | null = null;
   // Timer ticks that touch the project database (the local device row is a
   // CRR write) must never throw out of the timer: an uncaught error there
@@ -5601,6 +5643,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   function send<TPayload>(target: WebSocket | PeerState, type: SyncEnvelope["type"], payload: TPayload, requestId?: string | null): boolean {
     const ws = target instanceof WebSocket ? target : target.ws;
     if (ws.readyState !== WebSocket.OPEN) return false;
+    // Preserve strict wire ordering: flush any same-tick coalesced `rpc_data`
+    // bytes on this peer before sending a non-`rpc_data` envelope.
+    if (type !== "rpc_data") {
+      pairedChannelServiceRef?.flushPendingPeerWrites(ws);
+      if (ws.readyState !== WebSocket.OPEN) return false;
+    }
     const guestPayload = laneShareGuestOutboundPayload(ws, type, payload);
     if (!guestPayload) return false;
     payload = guestPayload.payload;
@@ -5628,6 +5676,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   ): boolean {
     const ws = peer.ws;
     if (ws.readyState !== WebSocket.OPEN) return false;
+    if (type !== "rpc_data") {
+      pairedChannelServiceRef?.flushPendingPeerWrites(ws);
+      if (ws.readyState !== WebSocket.OPEN) return false;
+    }
     const guestPayload = laneShareGuestOutboundPayload(ws, type, payload);
     if (!guestPayload) return false;
     payload = guestPayload.payload;
@@ -5727,6 +5779,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       return peer ? sendRequired(peer, type, payload) : false;
     },
   });
+  pairedChannelServiceRef = pairedChannelService;
 
   function shouldDeferBackgroundChangesForChat(peer: PeerState): boolean {
     return shouldDeferSyncHostBackgroundChangesForChat({
@@ -5741,8 +5794,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     payload: TPayload,
     requestId?: string | null,
   ): Promise<void> {
-    if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+    const isClosingOrClosed = (): boolean =>
+      ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED;
+    if (isClosingOrClosed()) {
       return Promise.reject(new Error("Cannot send on closed WebSocket."));
+    }
+    if (type !== "rpc_data") {
+      pairedChannelServiceRef?.flushPendingPeerWrites(ws);
+      if (isClosingOrClosed()) {
+        return Promise.reject(new Error("Cannot send on closed WebSocket."));
+      }
     }
     const guestPayload = laneShareGuestOutboundPayload(ws, type, payload);
     if (!guestPayload) {
