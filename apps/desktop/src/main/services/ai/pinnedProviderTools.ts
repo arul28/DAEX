@@ -213,18 +213,15 @@ export function pinnedToolPresence(
 
 /**
  * The path of DAEX's copy of a tool a person asked to use now (App Store
- * Connect's `asc` on Connect or Verify): on disk, else downloaded first, past
- * a recent failure's hold-back like a Retry. Throws the sentence to show when
- * it cannot be had here (downloads off, no build for this machine, a failure).
+ * Connect's `asc` on Connect or Verify). Try the current pin before falling
+ * back to a previous install. Only bypass the retry delay on a cold cache.
+ * Throws a user-facing error when no copy is available.
  */
 export async function ensurePinnedToolPath(tool: string, label: string): Promise<string> {
   const have = resolvePinnedTool(tool);
-  if (have) return have.entryPath;
-  const pending = pinnedToolDownload(tool) ?? retryPinnedToolDownload(tool);
-  if (pending) {
-    const failure = await pending;
-    if (failure) throw pinnedToolNotReadyError(tool, label);
-  }
+  if (have && !have.previous) return have.entryPath;
+  const pending = pinnedToolDownload(tool) ?? (have ? null : retryPinnedToolDownload(tool));
+  if (pending) await pending;
   const after = resolvePinnedTool(tool);
   if (after) return after.entryPath;
   throw pinnedToolNotReadyError(tool, label);
