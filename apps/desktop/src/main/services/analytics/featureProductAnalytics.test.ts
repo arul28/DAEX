@@ -1,5 +1,20 @@
-import { describe, expect, it, vi } from "vitest";
-import { sanitizeProductAnalyticsProperties } from "./productAnalyticsPolicy";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  INTERNAL_ONLY_EVENTS,
+  productAnalyticsEventContext,
+  sanitizeProductAnalyticsProperties,
+} from "./productAnalyticsPolicy";
+import {
+  reportGithubAuthMethodSnapshot,
+  resetGithubAuthTelemetryForTests,
+} from "./githubAuthTelemetry";
+import {
+  resetAppBannerAnalyticsForTests,
+  sanitizeAppBannerId,
+  trackAppBannerClicked,
+  trackAppBannerDismissed,
+  trackAppBannerShown,
+} from "../../../renderer/lib/bannerAnalytics";
 import { cloudLaneLaunchOutcomes } from "../adeCloud/cloudLaneAnalytics";
 import {
   captureMcpServerSignInAnalytics,
@@ -306,5 +321,153 @@ describe("webhook, secret-card, provider CLI update, and custom notification ana
     const properties = (captured[0] as { properties: Record<string, unknown> }).properties;
     expect(properties).toEqual({ feature, action, outcome, ...(provider ? { provider } : {}) });
     expect(sanitizeProductAnalyticsProperties("ade_feature_used", properties as never)).toEqual(properties);
+  });
+});
+
+describe("reportGithubAuthMethodSnapshot", () => {
+  afterEach(() => {
+    resetGithubAuthTelemetryForTests();
+  });
+
+  it("emits once per resolved tuple, dedupes repeats, re-emits on field changes, and enforces closed policy boundaries", () => {
+    const { analytics, captured } = recorder();
+    expect(reportGithubAuthMethodSnapshot(analytics, {
+      authMethod: "gh",
+      writeMethod: "gh",
+      ghExpiring: true,
+      connectMode: "app_or_token",
+    })).toBe(true);
+    // Identical poll is deduplicated in-process (zero polling spam).
+    expect(reportGithubAuthMethodSnapshot(analytics, {
+      authMethod: "gh",
+      writeMethod: "gh",
+      ghExpiring: "true",
+      connectMode: "default",
+    })).toBe(false);
+    // Any field change emits a fresh snapshot.
+    expect(reportGithubAuthMethodSnapshot(analytics, {
+      authMethod: "account_app",
+      writeMethod: "account_app",
+      ghExpiring: null,
+      connectMode: "cli_only",
+    })).toBe(true);
+    expect(captured).toHaveLength(2);
+    expect(captured[0]).toMatchObject({
+      event: "ade_github_auth_resolved",
+      surface: "api",
+      properties: {
+        auth_method: "gh",
+        write_method: "gh",
+        gh_expiring: "true",
+        connect_mode: "default",
+      },
+    });
+    expect(captured[1]).toMatchObject({
+      event: "ade_github_auth_resolved",
+      properties: {
+        auth_method: "account_app",
+        write_method: "account_app",
+        gh_expiring: "unknown",
+        connect_mode: "cli_only",
+      },
+    });
+    for (const entry of captured) {
+      const properties = (entry as { properties: Record<string, unknown> }).properties;
+      expect(sanitizeProductAnalyticsProperties("ade_github_auth_resolved", properties as never)).toEqual(properties);
+    }
+    expect(INTERNAL_ONLY_EVENTS.has("ade_github_auth_resolved")).toBe(true);
+    expect(productAnalyticsEventContext("ade_github_auth_resolved", "api", null).interactive).toBe(false);
+    // connect_mode allowlists stay isolated between ade_github_auth_resolved and ade_feature_used.
+    expect(sanitizeProductAnalyticsProperties("ade_github_auth_resolved", {
+      auth_method: "ghp_secret_token",
+      write_method: "app",
+      gh_expiring: "maybe",
+      connect_mode: "install_and_auth",
+    })).toEqual({});
+    expect(sanitizeProductAnalyticsProperties("ade_feature_used", {
+      feature: "onboarding",
+      action: "free_plan_github_connect",
+      connect_mode: "cli_only",
+    })).toEqual({
+      feature: "onboarding",
+      action: "free_plan_github_connect",
+    });
+  });
+});
+
+describe("bannerAnalytics", () => {
+  afterEach(() => {
+    resetAppBannerAnalyticsForTests();
+    vi.unstubAllGlobals();
+  });
+
+  it("sanitizes banner ids, dedupes shown per banner_id per session, and passes the policy allowlist", () => {
+    const captured: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("window", {
+      ade: {
+        analytics: {
+          capture: vi.fn((payload: Record<string, unknown>) => {
+            captured.push(payload);
+            return Promise.resolve({ accepted: true, reason: "accepted" });
+          }),
+        },
+      },
+    });
+
+    expect(sanitizeAppBannerId("github-app-account")).toBe("github-app-account");
+    expect(sanitizeAppBannerId("project-move-old-copy:secret-move-42")).toBe("project-move-old-copy");
+    expect(sanitizeAppBannerId("github-cli:/Users/alice/private-repo")).toBe("other");
+
+    expect(trackAppBannerShown({ id: "github-cli", tone: "warning" })).toBe(true);
+    expect(trackAppBannerShown({ id: "github-cli", tone: "warning" })).toBe(false);
+    expect(trackAppBannerClicked({ id: "github-cli", tone: "warning" })).toBe(true);
+    expect(trackAppBannerDismissed({ id: "github-app-repo:org/private", tone: "info" })).toBe(true);
+
+    expect(captured).toHaveLength(3);
+    expect(captured[0]).toMatchObject({
+      event: "ade_feature_used",
+      properties: {
+        feature: "app_banner",
+        action: "banner_shown",
+        outcome: "shown",
+        mode: "automatic",
+        source: "renderer_route",
+        banner_id: "github-cli",
+        banner_action: "shown",
+        banner_tone: "warning",
+      },
+    });
+    expect(captured[1]).toMatchObject({
+      event: "ade_feature_used",
+      properties: {
+        feature: "app_banner",
+        action: "banner_clicked",
+        outcome: "completed",
+        mode: "manual",
+        banner_id: "github-cli",
+        banner_action: "clicked",
+        banner_tone: "warning",
+      },
+    });
+    expect(captured[2]).toMatchObject({
+      event: "ade_feature_used",
+      properties: {
+        feature: "app_banner",
+        action: "banner_dismissed",
+        outcome: "dismissed",
+        mode: "manual",
+        banner_id: "other",
+        banner_action: "dismissed",
+        banner_tone: "info",
+      },
+    });
+    expect(JSON.stringify(captured)).not.toContain("org/private");
+    for (const entry of captured) {
+      const properties = (entry as { properties: Record<string, unknown> }).properties;
+      expect(sanitizeProductAnalyticsProperties("ade_feature_used", properties as never)).toEqual(properties);
+    }
+    expect(productAnalyticsEventContext("ade_feature_used", "desktop", captured[0].properties as Record<string, unknown>).interactive).toBe(false);
+    expect(productAnalyticsEventContext("ade_feature_used", "desktop", captured[1].properties as Record<string, unknown>).interactive).toBe(true);
+    expect(productAnalyticsEventContext("ade_feature_used", "desktop", captured[2].properties as Record<string, unknown>).interactive).toBe(true);
   });
 });

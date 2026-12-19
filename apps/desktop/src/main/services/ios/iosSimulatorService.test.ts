@@ -755,7 +755,7 @@ describe("iosSimulatorService lane-correct build root", () => {
 
       // An explicit root is the documented escape hatch and outranks the lane,
       // so it still works even when the lane itself is unresolvable.
-      const rescued = await service.launch({ laneId: "lane-ghost", projectRoot, build: true });
+      const rescued = await service.launch({ laneId: "lane-ghost", projectRoot, scheme: "Prox", build: true });
       expect(rescued.buildRoot).toBe(projectRoot);
       expect(builds[0]?.cwd).toBe(projectRoot);
 
@@ -766,6 +766,9 @@ describe("iosSimulatorService lane-correct build root", () => {
       expect(nested.buildRoot).toBe(fs.realpathSync(mobile));
       expect(builds[1]?.cwd).toBe(fs.realpathSync(mobile));
       await expect(service.launch({ laneId: "lane-known", projectPath: "../", build: true })).rejects.toThrow();
+      expect(builds).toHaveLength(2);
+      writeMinimalXcodeProject(projectRoot, "Second", { schemeName: "Prox" });
+      await expect(service.launch({ projectRoot, scheme: "Prox", build: true })).rejects.toThrow(/--project/);
       expect(builds).toHaveLength(2);
     } finally {
       service.dispose();

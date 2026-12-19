@@ -470,6 +470,10 @@ final class GitHubDirectClient {
   /// Bumps on `clear()`: a read started under the sign-in that ended neither
   /// joins a new read nor fills the cache.
   private var signInEpoch = 0
+  /// Bumps on `clear()` and `invalidateDiagnoses()`: prevents an in-flight
+  /// diagnosis read that completed before invalidation from repopulating
+  /// cleared diagnosis caches with pre-change results.
+  private var diagnosisGeneration = 0
   private var diagnoses: [String: (at: Date, error: GitHubDirectError?)] = [:]
   private var batchDiagnoses: [String: (at: Date, diagnosis: GitHubDirectRepositoriesDiagnosis)] = [:]
   private var rateLimit: (limit: Int, remaining: Int, resetAt: Date?)?
@@ -498,6 +502,7 @@ final class GitHubDirectClient {
   /// Drops every stored page and diagnosis (sign-out, account switch, a new sign-in).
   func clear() {
     signInEpoch &+= 1
+    diagnosisGeneration &+= 1
     for task in inFlight.values { task.cancel() }
     inFlight = [:]
     pages = [:]
@@ -509,10 +514,20 @@ final class GitHubDirectClient {
     rateLimit = nil
   }
 
-  /// The person changed the App's installations on GitHub.
-  func forgetInstallations() {
+  /// Clears the 5-minute repository access diagnosis caches (and cancels any
+  /// pre-change in-flight page fetches) so the next read or permission check
+  /// reflects changes made on GitHub.
+  func invalidateDiagnoses() {
+    diagnosisGeneration &+= 1
+    for task in inFlight.values { task.cancel() }
+    inFlight = [:]
     diagnoses = [:]
     batchDiagnoses = [:]
+  }
+
+  /// The person changed the App's installations on GitHub.
+  func forgetInstallations() {
+    invalidateDiagnoses()
   }
 
   /// When background reads may run again, or nil when they may run now.
@@ -659,6 +674,7 @@ final class GitHubDirectClient {
       if !force, let cached = self.batchDiagnoses[cacheKey], Date().timeIntervalSince(cached.at) < Self.diagnosisTTL {
         return .success(cached.diagnosis)
       }
+      let generation = self.diagnosisGeneration
       let installationsResult = try await self.list(path: "/user/installations", query: ["per_page": "100"], maxPages: 3, token: token, scope: scope, repo: nil)
       let installationsPayload: [String: Any] = ["installations": installationsResult.items]
       var selectedInstallIds: Set<Int> = []
@@ -695,7 +711,9 @@ final class GitHubDirectClient {
       let diagnosis = reposTruncated && !baseDiagnosis.incomplete
         ? GitHubDirectRepositoriesDiagnosis(checkedCount: baseDiagnosis.checkedCount, issues: baseDiagnosis.issues, incomplete: true)
         : baseDiagnosis
-      self.batchDiagnoses[cacheKey] = (Date(), diagnosis)
+      if self.diagnosisGeneration == generation {
+        self.batchDiagnoses[cacheKey] = (Date(), diagnosis)
+      }
       return .success(diagnosis)
     }
   }
@@ -773,6 +791,7 @@ final class GitHubDirectClient {
   private func diagnose(_ repo: GitHubDirectRepoRef, token: String, scope: String) async throws -> GitHubDirectError? {
     let key = "\(scope)\n\(repo.key)"
     if let cached = diagnoses[key], Date().timeIntervalSince(cached.at) < Self.diagnosisTTL { return cached.error }
+    let generation = diagnosisGeneration
     let installations = try await single(path: "/user/installations", query: ["per_page": "100"], token: token, scope: scope, repo: nil)
     let grant = GitHubAppInstallationGrant.forOwner(installations, owner: repo.owner)
     var status = 200
@@ -786,7 +805,9 @@ final class GitHubDirectClient {
       sso = error.sso
     }
     let diagnosis = githubDiagnoseRepositoryAccess(repo: repo, grant: grant, repoStatus: status, repoIsPrivate: isPrivate, sso: sso)
-    diagnoses[key] = (Date(), diagnosis)
+    if diagnosisGeneration == generation {
+      diagnoses[key] = (Date(), diagnosis)
+    }
     return diagnosis
   }
 

@@ -21,6 +21,8 @@ export const WORK_TOOL_SHOW_SURFACES = [
   "floating-apple",
   /** The Browser tool in the Work tools pane. */
   "browser",
+  /** The chat's terminal drawer in the Work tools pane. */
+  "terminal",
   /** The chat's proof drawer. */
   "proof",
   /** The lane's Mac Desktop tool in the Work tools pane. */
@@ -51,6 +53,8 @@ export type WorkToolShowRequest = {
   surface: WorkToolShowSurface;
   chatSessionId: string;
   laneId: string | null;
+  /** Select only a terminal owned by this chat. */
+  terminalId?: string;
   /**
    * True when nobody asked: an agent drove the chat's Apple device, Mac
    * Desktop or App Control app, and the floating player or card may come up by itself. An auto request is never acked or

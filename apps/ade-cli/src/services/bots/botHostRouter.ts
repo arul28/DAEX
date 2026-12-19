@@ -357,14 +357,13 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   const homeIsHere = (home: BotHome | null): boolean => {
     if (!home) return false;
     const deviceId = deps.localDeviceId();
-    if (home.kind === "machine") return Boolean(deviceId && home.deviceId === deviceId);
-    const instanceId = deps.cloudInstanceId();
+    if (deviceId && home.deviceId === deviceId) return true;
+    // A home recorded with the stable machine key still belongs here when
+    // sync has no device id or has rotated it. Display names are not unique.
     const machineKey = deps.localMachineKey();
-    return Boolean(
-      (deviceId && home.deviceId === deviceId)
-      || (instanceId && home.instanceId === instanceId)
-      || (machineKey && home.machineKey === machineKey),
-    );
+    if (home.kind === "machine") return Boolean(machineKey && home.deviceId === machineKey);
+    const instanceId = deps.cloudInstanceId();
+    return Boolean((instanceId && home.instanceId === instanceId) || (machineKey && home.machineKey === machineKey));
   };
 
   /** Every checkout here of the repository a project's CTO is for; none for any other scout. */

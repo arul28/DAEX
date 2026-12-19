@@ -401,6 +401,15 @@ final class AccountCloudStore: ObservableObject {
     return account.flatMap { cloudOutOfCreditsRefusal($0, size: size) }
   }
 
+  /// True when launching `size` is specifically blocked because free credits
+  /// are waiting for the user to connect GitHub (not read-only/disabled).
+  func isBlockedByFreeCreditsGitHubHold(_ size: CloudStartSize) -> Bool {
+    let isAccountBlocked = access.map { $0.readOnly || !$0.enabled } ?? false
+    return !isAccountBlocked
+      && account?.needsGitHubForFreeCredits == true
+      && startRefusal(size) != nil
+  }
+
   /// The idle cleanup's warning for one computer, unless the person kept it.
   func deletingSoon(instanceId: String?) -> CloudPhoneAccount.IdleCleanup? {
     guard let instanceId, !keptInstanceIds.contains(instanceId) else { return nil }

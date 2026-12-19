@@ -63,7 +63,7 @@ Agent-focused command-line interface for DAEX.
                                                     DAEX MCP: let AI apps (claude.ai, ChatGPT, Cursor) use this machine
     $ daex prs list | create | show | checks         Manage PRs and their GitHub state
     $ daex shell start | write | resize | close     Launch and control tracked shell sessions
-    $ daex terminal list | resume | read | write | signal
+    $ daex terminal list | show | resume | read | write | signal | stop | kill | dispose
                                                     Control an attached session terminal
     $ daex history list | show | commits | export    Inspect DAEX operation timeline and lane commits
     $ daex chat list | create | send | ask | note | interrupt
@@ -96,7 +96,7 @@ Agent-focused command-line interface for DAEX.
     $ daex browser attach | detach                 The user's own browser, only when they ask
     $ daex work-tools state | actions              Read the desktop Work tools pane for a lane
     $ daex scene preview <file> --text             Check a ```scene before putting it in a reply
-    $ daex ui show apple | floating-apple | browser | proof | mac-desktop | floating-mac-desktop
+    $ daex ui show apple | floating-apple | browser | terminal | proof | mac-desktop | floating-mac-desktop
         | app-control | floating-app-control | android | floating-android
                                                     Show a surface of this chat to the user
     $ daex usage limits --text                      What's left of each subscription, per account
@@ -513,6 +513,8 @@ Pull requests
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
+    $ daex prs title <pr> "<new title>"            Rename the PR (or use --title)
+    $ daex prs body <pr> --body "" --allow-empty  Clear the PR description explicitly
     $ daex prs body <pr> --body-file <temp>/pr.md   Replace the PR text; same upload and same notes (--file works too)
     $ daex prs create --lane <lane> --label ready --label ship
                                                     Add labels once it exists (repeat, or a,b)
@@ -632,6 +634,9 @@ Attached terminal
     $ daex terminal write --terminal <session-id> --data "y" --submit
                                                     Type y and press Enter
     $ daex terminal write --terminal <session-id> --submit  Press Enter
+    $ daex terminal show [<id>]                     Open this chat's terminal pane or a specific tab
+    $ daex terminal stop <id>                       Send SIGTERM (kill sends SIGKILL)
+    $ daex terminal dispose <id>                    Close the terminal (also accepts --pty <id> or the close alias)
     $ daex terminal signal --terminal <session-id> --signal SIGINT
 
   terminal write types --data as keys. It reads \n, \r (Enter in a TUI), \t,
@@ -669,6 +674,7 @@ Work chats
 
     $ daex chat list --lane <lane> --text           List chat sessions (archived chats hidden)
     $ daex chat list --include-archived --text      Also list archived chats ('daex archive list' for all archived items)
+    $ daex chat list --limit 10 --text              Ten most recently active chats or CLI sessions (also works with --personal)
     $ daex chat list --personal --text              List machine personal chats (no project required)
     $ daex chat list --machine "Mac mini" --text    Chats on another machine on your account (this repo's checkout there)
     $ daex chat list --all-machines --text          Every machine in one table, with a machine column
@@ -1043,7 +1049,7 @@ Agent-focused command-line interface for DAEX.
                                                     DAEX MCP: let AI apps (claude.ai, ChatGPT, Cursor) use this machine
     $ daex prs list | create | show | checks         Manage PRs and their GitHub state
     $ daex shell start | write | resize | close     Launch and control tracked shell sessions
-    $ daex terminal list | resume | read | write | signal
+    $ daex terminal list | show | resume | read | write | signal | stop | kill | dispose
                                                     Control an attached session terminal
     $ daex history list | show | commits | export    Inspect DAEX operation timeline and lane commits
     $ daex chat list | create | send | ask | note | interrupt
@@ -1076,7 +1082,7 @@ Agent-focused command-line interface for DAEX.
     $ daex browser attach | detach                 The user's own browser, only when they ask
     $ daex work-tools state | actions              Read the desktop Work tools pane for a lane
     $ daex scene preview <file> --text             Check a ```scene before putting it in a reply
-    $ daex ui show apple | floating-apple | browser | proof | mac-desktop | floating-mac-desktop
+    $ daex ui show apple | floating-apple | browser | terminal | proof | mac-desktop | floating-mac-desktop
         | app-control | floating-app-control | android | floating-android
                                                     Show a surface of this chat to the user
     $ daex usage limits --text                      What's left of each subscription, per account
@@ -1375,7 +1381,7 @@ Agent-focused command-line interface for DAEX.
                                                     DAEX MCP: let AI apps (claude.ai, ChatGPT, Cursor) use this machine
     $ daex prs list | create | show | checks         Manage PRs and their GitHub state
     $ daex shell start | write | resize | close     Launch and control tracked shell sessions
-    $ daex terminal list | resume | read | write | signal
+    $ daex terminal list | show | resume | read | write | signal | stop | kill | dispose
                                                     Control an attached session terminal
     $ daex history list | show | commits | export    Inspect DAEX operation timeline and lane commits
     $ daex chat list | create | send | ask | note | interrupt
@@ -1408,7 +1414,7 @@ Agent-focused command-line interface for DAEX.
     $ daex browser attach | detach                 The user's own browser, only when they ask
     $ daex work-tools state | actions              Read the desktop Work tools pane for a lane
     $ daex scene preview <file> --text             Check a ```scene before putting it in a reply
-    $ daex ui show apple | floating-apple | browser | proof | mac-desktop | floating-mac-desktop
+    $ daex ui show apple | floating-apple | browser | terminal | proof | mac-desktop | floating-mac-desktop
         | app-control | floating-app-control | android | floating-android
                                                     Show a surface of this chat to the user
     $ daex usage limits --text                      What's left of each subscription, per account

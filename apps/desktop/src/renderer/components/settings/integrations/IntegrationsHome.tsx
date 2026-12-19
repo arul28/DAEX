@@ -21,7 +21,9 @@ import {
   Plus,
 } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../../shared/types";
+import { BRAND } from "../../../../shared/brand";
 import { captureError } from "../../../../shared/sentry/capture";
+import { isUnsupportedRemoteCommandError } from "../../../webclient/adapter/infra/commandCaller";
 import {
   matchMcpCatalogue,
   mcpCatalogueEntry,
@@ -83,6 +85,7 @@ export type IntegrationsPageId =
 const CHECKING: IntegrationSummary = { tone: "checking", label: "Checking…" };
 const UNKNOWN: IntegrationSummary = { tone: "neutral", label: "Couldn't check" };
 const OFFLINE: IntegrationSummary = { tone: "neutral", label: "Offline" };
+const UPDATE_REQUIRED: IntegrationSummary = { tone: "neutral", label: `Update ${BRAND.NAME}` };
 const TAB_GAP = 6;
 
 async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): Promise<IntegrationSummary> {
@@ -144,6 +147,10 @@ function useIntegrationSummaries(
       readSummary(id, pin)
         .then((summary) => { if (!cancelled) setSummaries((prev) => ({ ...prev, [id]: summary })); })
         .catch((error: unknown) => {
+          if (isUnsupportedRemoteCommandError(error)) {
+            if (!cancelled) setSummaries((prev) => ({ ...prev, [id]: UPDATE_REQUIRED }));
+            return;
+          }
           captureError(error, {
             tags: { feature: "integrations_settings", action: "read_status", integration: id },
             fingerprint: ["integrations_settings", "read_status", id],

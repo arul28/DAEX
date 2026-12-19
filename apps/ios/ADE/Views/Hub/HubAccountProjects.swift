@@ -751,6 +751,10 @@ struct HubGuidedStartCard: View {
           .disabled(github.connecting)
           .accessibilityIdentifier("Hub.StartCard.ConnectGitHub")
 
+          GitHubSignInInsteadButton {
+            await loadRepos()
+          }
+
           Button(action: onConnectComputer) {
             HStack(spacing: 12) {
               Image(systemName: "desktopcomputer")
@@ -795,9 +799,9 @@ struct HubGuidedStartCard: View {
         }
       }
 
-      if let errorText {
+      if let displayedError = errorText ?? github.problem {
         VStack(spacing: 6) {
-          Text(errorText)
+          Text(displayedError)
             .font(.caption)
             .foregroundStyle(ADEColor.dangerText)
             .multilineTextAlignment(.center)

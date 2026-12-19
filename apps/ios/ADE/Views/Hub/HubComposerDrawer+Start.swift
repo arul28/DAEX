@@ -25,6 +25,7 @@ extension HubInlineComposer {
     let rawText = rawOpener.trimmingCharacters(in: .whitespacesAndNewlines)
     let opener = workChatOutgoingText(rawOpener, attachmentCount: files.count)
     guard canStart, !opener.isEmpty, !modelId.isEmpty else { return false }
+    errorIsGitHubHold = false
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
@@ -92,6 +93,7 @@ extension HubInlineComposer {
     WorkComposerPreferences.save(composerSelection)
     busy = true
     errorMessage = nil
+    errorIsGitHubHold = false
     defer { busy = false }
 
     // A new lane and a plain chat: the machine owns the whole start in the
@@ -224,6 +226,7 @@ extension HubInlineComposer {
     case .refused(let sentence):
       ADEHaptics.error()
       errorMessage = sentence
+      errorIsGitHubHold = isCloudGitHubHoldActive
       return .done(false)
     }
   }
@@ -312,11 +315,13 @@ extension HubInlineComposer {
     attachments: [WorkChatInputAttachment],
     issues: [WorkLaunchIssue]
   ) async -> Bool {
+    errorIsGitHubHold = false
     // A Mac always uses credits, and so does a bigger size picked for a new
     // lane; otherwise the server picks the size and refuses one that needs credits itself.
     // Before anything starts: the time left, a CLI, or a sign-in only the desktop can make.
     if let refusal = cloudPick.refusal(opener: opener, cloudStore: cloudStore) {
       errorMessage = refusal
+      errorIsGitHubHold = isCloudGitHubHoldActive
       return false
     }
     guard let project = accountCloudProject else {
@@ -393,6 +398,7 @@ extension HubInlineComposer {
     if !isOnCloudFreeDefault { WorkComposerPreferences.save(composerSelection) }
     busy = true
     errorMessage = nil
+    errorIsGitHubHold = false
     // The issues go with the message in the desktop's shape; one that can't
     // be built stays in the text (Work's rule).
     let issueAttachments = issues.compactMap(\.contextAttachment)

@@ -191,11 +191,11 @@ describe("applePlanResolver topologies & safety contracts", () => {
     const release = resolveMobilePlan({ intent: "ship", facts, laneId: "mine" });
     expect(release.chosen?.optionId).toBe("stop");
     expect(release.options.filter((option) => !option.unavailable).map((option) => option.steps[0]?.argv)).toEqual([
-      ["daex", "apple", "release", "--lane", "mine", "--team", "TEAM1", "--text"],
-      ["daex", "apple", "release", "--machine", "studio", "--team", "TEAM1", "--text"],
-      ["daex", "apple", "release", "--machine", "cloud", "--text"],
-      ["daex", "apple", "release", "--lane", "mine", "--team", "TEAM2", "--text"],
-      ["daex", "apple", "release", "--machine", "studio", "--team", "TEAM2", "--text"],
+      ["daex", "apple", "release", "--upload", "--lane", "mine", "--team", "TEAM1", "--text"],
+      ["daex", "apple", "release", "--upload", "--machine", "studio", "--team", "TEAM1", "--text"],
+      ["daex", "apple", "release", "--upload", "--machine", "cloud", "--text"],
+      ["daex", "apple", "release", "--upload", "--lane", "mine", "--team", "TEAM2", "--text"],
+      ["daex", "apple", "release", "--upload", "--machine", "studio", "--team", "TEAM2", "--text"],
     ]);
     // The other team's cloud row stays on the card, unavailable: the cloud signs with the default only.
     expect(release.options.find((option) => option.id === "release-cloud:team:TEAM2")?.unavailable).toBe("Default team only");
@@ -699,7 +699,21 @@ describe("applePlanResolver topologies & safety contracts", () => {
       { machineKey: "cloud-mac", name: "DAEX Cloud Mac", online: false, isCloudMac: true, sleeping: true, ratePerMin: 2 },
     ];
     const ranked = rankPeerMacs(rawPeers, "26.0");
+    const facts = baseFacts({ fleet: { peers: ranked, ageMs: 10, stale: false } });
+    const preset = (targetPreference: string) => resolveMobilePlan({ intent: "preview", facts, targetPreference });
+    expect(preset("Mac Studio")).toMatchObject({ mode: "auto", chosen: { optionId: "peer-mac:studio" } });
+    expect(preset("here")).toMatchObject({ mode: "auto", chosen: { optionId: "local-mac" } });
+    for (const name of ["cloud", "DAEX Cloud Mac", "Asleep MacBook", "unknown"]) {
+      expect(preset(name)).toMatchObject({ mode: "ask", chosen: null, fallbackOptionId: "stop" });
+    }
 
+    const multi = resolveMobilePlan({ intent: "preview", targetPreference: "Mac Studio", facts: {
+      ...facts, app: { ...facts.app, stack: "monorepo-multi-target", candidateTargets: ["A", "B"].map((name) => ({ name, path: name, stack: facts.app.stack })) },
+    } });
+    expect(multi.targetPreference).toBe("Mac Studio");
+    expect(multi.options.map((o) => o.steps[0]?.argv.slice(-3))).toEqual([
+      ["--target", "Mac Studio", "--ask"], ["--target", "Mac Studio", "--ask"],
+    ]);
     expect(ranked[0]?.machineKey).toBe("sim-holder");
     expect(ranked[1]?.machineKey).toBe("studio");
     expect(ranked[2]?.machineKey).toBe("macbook");
@@ -842,6 +856,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
   it("NEVER offers Cloud iPhone takeover while a human holds the phone", () => {
     const plan = resolveMobilePlan({
       intent: "preview",
+      targetPreference: "cloud",
       facts: baseFacts({
         host: {
           readiness: "windows",
@@ -877,6 +892,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(plan.mode).toBe("ask");
     expect(plan.options.find((o) => o.id === "cloud-iphone")?.unavailable).toBe("In use");
     expect(plan.options.filter((o) => !o.unavailable).map((o) => o.id)).toEqual(["check-again"]);
+    expect(plan.options.find((o) => o.id === "check-again")?.steps[0]?.argv.slice(-3)).toEqual(["--target", "cloud", "--ask"]);
     expect(plan.chosen).toBeFalsy();
   });
 
@@ -1382,6 +1398,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         "daex",
         "apple",
         "release",
+        "--upload",
         "--lane",
         "lane-wt",
         "--team",

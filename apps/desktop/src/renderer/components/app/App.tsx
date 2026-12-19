@@ -320,7 +320,7 @@ import { useTabCopyPin } from "../../state/repositoryScope";
 import { useTabLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
 import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
 import { useHomeAppEffects } from "../home/useHomeAppEffects";
-import { BootSplashReveal, useBootSplashHold } from "./BootSplashReveal";
+import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplashReveal";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
 import { sameMachineKey } from "../../../shared/machineAddress";
@@ -409,8 +409,10 @@ const RouteLoadingFallback = (
  * website: it is a mock with nothing to start, and the reveal would hold the
  * splash for seconds after the page's poster has faded.
  */
-const GuardLoadingFallback =
-  isWebClientMode() || import.meta.env.MODE === "demo" ? RouteLoadingFallback : StartupSplashScreen;
+function StartupFallback() {
+  return isWebClientMode() || import.meta.env.MODE === "demo" || skipBootSplash() ? RouteLoadingFallback : StartupSplashScreen;
+}
+const GuardLoadingFallback = <StartupFallback />;
 
 const LazyFallback = RouteLoadingFallback;
 

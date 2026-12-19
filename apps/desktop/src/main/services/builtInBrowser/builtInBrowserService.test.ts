@@ -189,6 +189,9 @@ const fakes = vi.hoisted(() => {
     once = (event: string, fn: (...args: unknown[]) => void): void => {
       this.on(event, fn);
     };
+    removeListener = (event: string, fn: (...args: unknown[]) => void): void => {
+      this.listeners[event] = this.listeners[event]?.filter((listener) => listener !== fn) ?? [];
+    };
     emit = (event: string, ...args: unknown[]): void => {
       for (const listener of this.listeners[event] ?? []) {
         listener(...args);
@@ -1274,6 +1277,23 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     } finally {
       builtInBrowserAgentPresence.clearForChatSession("chat-alpha");
       builtInBrowserAgentPresence.clearForChatSession("chat-personal");
+    }
+  });
+
+  it("revokes a project preview when the owning tab closes", async () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "browser-preview-tab-"));
+    const { service, openWindow } = projectScopedService(collector.onEvent);
+    try {
+      const localFile = path.join(projectRoot, "index.html");
+      fs.writeFileSync(localFile, "preview");
+      service.attachToWindow(openWindow(projectRoot).browserWin);
+      const { url, targetTabId } = await service.navigate({ projectRoot, localFile, url: "about:blank", newTab: true });
+      expect(await (await fetch(url!)).text()).toBe("preview");
+      await service.closeTab({ projectRoot, tabId: targetTabId! });
+      await expect(fetch(url!)).rejects.toThrow();
+    } finally {
+      service.dispose();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
     }
   });
 
@@ -3338,6 +3358,32 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       const second = await service.createTab({ ...agent, url: "https://second.test" });
       expect(second.targetTabId).not.toBe(first.targetTabId);
       expect(service.getStatus().activeTabId).toBe(first.targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("reports a popup closing during touch release without waiting for a CDP reply", async () => {
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    try {
+      const { targetTabId: tabId } = await service.navigate({ url: "https://login.test", newTab: true });
+      await service.setEmulation({ tabId, width: 375, height: 812, mobile: true });
+      const wc = fakes.webContentsViewInstances.at(-1)!.webContents;
+      const touches: unknown[] = [];
+      fakes.setSendCommand(async (method, params) => {
+        if (method === "Input.dispatchTouchEvent") {
+          touches.push(params?.type);
+          if (params?.type === "touchEnd") {
+            wc.isDestroyed = () => true;
+            wc.emit("destroyed");
+            return new Promise(() => {});
+          }
+        }
+        return {};
+      });
+      const result = await service.click({ tabId, x: 30, y: 50 });
+      expect(touches).toEqual(["touchStart", "touchEnd"]);
+      expect(result).toMatchObject({ ok: true, observation: null, effect: { status: "observed" } });
     } finally {
       service.dispose();
     }

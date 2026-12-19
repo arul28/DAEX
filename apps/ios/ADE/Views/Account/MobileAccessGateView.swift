@@ -116,6 +116,10 @@ struct MobileAccessGateView: View {
       PrivacyPolicyNotice.markSeen()
       onContinue()
     }
+    .onChange(of: account.lastError) { _, newError in
+      guard newError != nil, presentedSheet == nil else { return }
+      ADEHaptics.error()
+    }
     .onChange(of: syncService.hasPairedHost) { _, isPaired in
       guard isPaired else { return }
       if presentedSheet == .pairMachine {
@@ -141,6 +145,7 @@ struct MobileAccessGateView: View {
       } else if accountSignedIn {
         Button {
           accountConnectionError = nil
+          account.lastError = nil
           openSignInWithEmail = false
           presentedSheet = .signIn
         } label: {
@@ -166,6 +171,7 @@ struct MobileAccessGateView: View {
 
           Button("Use email instead") {
             accountConnectionError = nil
+            account.lastError = nil
             openSignInWithEmail = true
             presentedSheet = .signIn
           }
@@ -229,12 +235,13 @@ struct MobileAccessGateView: View {
           .transition(.opacity)
       }
 
-      if let accountConnectionError {
+      if let displayedError = accountConnectionError ?? account.lastError {
         VStack(spacing: 8) {
-          Text(accountConnectionError)
+          Text(displayedError)
             .font(.footnote)
             .foregroundStyle(ADEColor.dangerText)
             .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
           if let fallbackHost = syncService.accountPairingPinFallbackHost {
             Button("Pair with PIN instead") {
               pinPreset = .discover(fallbackHost)
@@ -264,6 +271,7 @@ struct MobileAccessGateView: View {
     guard gateSignInBusy == nil else { return }
     gateSignInBusy = kind
     accountConnectionError = nil
+    account.lastError = nil
     do {
       try await operation()
       ADEHaptics.success()

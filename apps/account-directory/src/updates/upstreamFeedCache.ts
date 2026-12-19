@@ -33,6 +33,8 @@ export type UpstreamFetchResult = {
   contentType?: string;
   /** Upstream's `Retry-After`, in seconds, when it sent one. */
   retryAfterS?: number;
+  /** True when upstream signaled rate limiting via headers (e.g. GitHub 403 with `x-ratelimit-remaining: 0`). */
+  rateLimited?: boolean;
 };
 
 /**
@@ -285,7 +287,10 @@ export function createUpstreamFeedCache(deps: {
 
       const failedAt = now();
       const rateLimit = activeRateLimit(url, failedAt);
-      const refused = answer?.status === 429;
+      const refused = answer != null && (
+        answer.status === 429
+        || (answer.status === 403 && (answer.rateLimited === true || answer.retryAfterS !== undefined))
+      );
       const nextRest: Rest = {
         untilMs: Math.max(failedAt + backoffMs(answer?.retryAfterS), rateLimit?.untilMs ?? 0),
         rateLimited: refused || rateLimit != null,
@@ -321,7 +326,11 @@ export function createUpstreamFeedCache(deps: {
         return null;
       }
       return {
-        ...upstreamAnswer({ ...answer, retryAfterS: Math.ceil(restMs / 1000) }),
+        ...upstreamAnswer({
+          ...answer,
+          ...(refused ? { status: 429 } : {}),
+          retryAfterS: Math.ceil(restMs / 1000),
+        }),
         ...(rateLimitReported ? { rateLimitReported } : {}),
       };
     },
@@ -338,6 +347,16 @@ function parseRetryAfterSeconds(value: string | null, nowMs = Date.now()): numbe
   return Math.max(0, Math.ceil((at - nowMs) / 1000));
 }
 
+/** `x-ratelimit-reset` (Unix epoch seconds) converted to seconds from `nowMs`. */
+function parseRateLimitResetSeconds(value: string | null, nowMs = Date.now()): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const resetMs = Number(trimmed) * 1000;
+  if (!Number.isFinite(resetMs)) return undefined;
+  return Math.max(0, Math.ceil((resetMs - nowMs) / 1000));
+}
+
 /**
  * One upstream read with a timeout. Throws when upstream never answered: the
  * cache's `read` decides whether a kept copy covers that, and reports it if not.
@@ -350,11 +369,18 @@ export async function fetchUpstreamOnce(url: string, headers?: Record<string, st
   });
   const body = await response.text();
   const retryAfterS = parseRetryAfterSeconds(response.headers.get("retry-after"));
+  const rateLimitRemaining = response.headers.get("x-ratelimit-remaining")?.trim();
+  const rateLimited = response.status === 429
+    || (response.status === 403 && (rateLimitRemaining === "0" || retryAfterS !== undefined));
+  const effectiveRetryAfterS = retryAfterS ?? (
+    rateLimited ? parseRateLimitResetSeconds(response.headers.get("x-ratelimit-reset")) : undefined
+  );
   return {
     status: response.status,
     body,
     contentType: response.headers.get("content-type") ?? undefined,
-    ...(retryAfterS !== undefined ? { retryAfterS } : {}),
+    ...(effectiveRetryAfterS !== undefined ? { retryAfterS: effectiveRetryAfterS } : {}),
+    ...(rateLimited ? { rateLimited: true } : {}),
   };
 }
 

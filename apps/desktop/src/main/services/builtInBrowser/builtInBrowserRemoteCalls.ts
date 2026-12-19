@@ -125,6 +125,9 @@ export async function runRemoteAgentBrowserCall(args: {
       return { ok: false, error: error instanceof Error ? error.message : String(error), machineName: machineName() };
     }
   }
+  if (args.input.localFile != null) {
+    return { ok: false, error: "Browser --file must run on the machine with the worktree.", machineName: machineName() };
+  }
   if (!isBuiltInBrowserRemoteCallMethod(args.method)) {
     return {
       ok: false,

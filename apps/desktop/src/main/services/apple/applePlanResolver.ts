@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type { MachineMemoryStressLevel } from "../../../shared/types/machineStats";
 import {
   APPLE_PLAN_CARD_METADATA_KEY,
+  ASC_WEB_SESSION_NOTE,
   APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
   APPLE_PLAN_OPTION_QUESTION_ID,
   APPLE_PLAN_REMEMBER_QUESTION_ID,
@@ -721,7 +722,7 @@ function phoneUnavailable(devices: readonly ApplePlanPhysicalIphone[]): string {
 }
 
 const TESTFLIGHT_COST = { kind: "free" as const, label: "Paid Apple account", outsideAccount: true, requiresSpendConsent: false };
-const TESTFLIGHT_EXPLAINER = "TestFlight: Apple’s app for test builds.";
+const TESTFLIGHT_EXPLAINER = `TestFlight is Apple’s app for test builds. ${ASC_WEB_SESSION_NOTE}`;
 
 function cloudIphoneSupportsAppPlatform(app: MobilePlanFacts["app"]): boolean {
   if (app.platformTargets.length === 0) return true;
@@ -735,18 +736,22 @@ function laneFlags(laneId: string | null | undefined): string[] {
 /** An option that isn't ready but can be: it has setup steps to show. */
 const settable = (option: MobilePlanOption) => Boolean(option.unavailable && option.setup?.length);
 
+function targetFlags(preference?: string): string[] {
+  return preference ? ["--target", preference] : [];
+}
+
 /**
  * Nothing can run yet, but something can be set up: the card still posts,
  * every row with its Set it up steps, and Check again plans afresh so a row
  * that's ready by then can be picked. The agent waits on it as on any card.
  */
-function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | undefined, appPath: string | null | undefined): MobilePlanOption {
+function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | undefined, appPath: string | null | undefined, preference?: string): MobilePlanOption {
   return {
     id: "check-again", label: "Check again",
     subtitle: "Looks again for what’s ready.",
     eta: "A few seconds",
     cost: { kind: "free", label: "Free", requiresSpendConsent: false }, recommended: false, caveats: [], requires: [],
-    steps: [{ label: "Check what's ready again", argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), ...pathFlags(appPath), "--ask"] }],
+    steps: [{ label: "Check what's ready again", argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), ...pathFlags(appPath), ...targetFlags(preference), "--ask"] }],
   };
 }
 
@@ -1003,6 +1008,7 @@ export function resolveMobilePlan(input: {
   eligibility?: CloudPhoneEligibilityFacts;
   /** The person asked to change a remembered choice: ask, even with one saved. */
   change?: boolean;
+  targetPreference?: string;
   now?: Date;
 }): MobilePlan {
   const now = input.now ?? new Date();
@@ -1062,7 +1068,7 @@ export function resolveMobilePlan(input: {
     }
 
     // Headless fallback is ALWAYS $0 or "stop" — NEVER quietly spends.
-    const fallbackOptionId = resolveFreeFallbackId(intent, normalizedOptions);
+    const fallbackOptionId = input.targetPreference && draft.mode === "ask" ? "stop" : resolveFreeFallbackId(intent, normalizedOptions);
     let chosen = draft.chosen ?? null;
     if (!chosen && draft.mode === "ask" && !finalFacts.surface.interactive) {
       chosen = {
@@ -1086,6 +1092,7 @@ export function resolveMobilePlan(input: {
       generatedAt,
       validUntil,
       intent,
+      ...(input.targetPreference ? { targetPreference: input.targetPreference } : {}),
       mode: draft.mode,
       why: draft.why,
       facts: finalFacts,
@@ -1133,7 +1140,7 @@ export function resolveMobilePlan(input: {
       requires: [],
       steps: [{
         label: `Plan ${intent} for ${cand.name}`,
-        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, "--ask"],
+        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, ...targetFlags(input.targetPreference), "--ask"],
       }],
       prefWrite: { slot: "target_app", value: cand.path, label: cand.name },
     }));
@@ -1359,7 +1366,7 @@ export function resolveMobilePlan(input: {
     // Nothing usable yet, but something can be set up: the card shows how.
     if (available.length === 0 && options.some(settable)) {
       return finalize({
-        mode: "ask", why: SETUP_ONLY_WHY, options: [...options, checkAgainOption(intent, laneId, explicitSubpath)],
+        mode: "ask", why: SETUP_ONLY_WHY, options: [...options, checkAgainOption(intent, laneId, explicitSubpath, input.targetPreference)],
         rememberSlot: "sim_target", supportsSpendConsent: false,
       });
     }
@@ -1414,6 +1421,30 @@ export function resolveMobilePlan(input: {
     // The person asked to change their remembered choice: show the card.
     if (input.change) {
       return finalize({ mode: "ask", why: "Choose where to run your app.", options, rememberSlot: "sim_target", supportsSpendConsent });
+    }
+
+    // A target is for this run only. Include offline and paid rows when
+    // checking uniqueness so a duplicate name can never select the wrong Mac.
+    const target = input.targetPreference?.trim().toLowerCase();
+    if (target) {
+      const matches = options.filter((option) => target === "here"
+        ? option.id === "local-mac"
+        : target !== "cloud" && [option.machineKey, option.label, option.id].some((name) => name?.toLowerCase() === target));
+      const match = matches.length === 1 ? matches[0] : null;
+      const readyMac = match?.id === "local-mac"
+        ? facts.host.readiness === "ready" && !facts.host.isCloudHost && !facts.host.stale && !hostMemoryTight(facts.host)
+        : match?.id.startsWith("peer-mac:") && !facts.fleet.stale;
+      if (match && readyMac && !match.unavailable && match.cost.kind === "free" && !match.cost.requiresSpendConsent) {
+        return finalize({
+          mode: "auto", why: `Running on ${match.label} (free).`,
+          options: options.map((option) => ({ ...option, recommended: option === match })),
+          chosen: { optionId: match.id, source: "auto" }, rememberSlot: "sim_target", supportsSpendConsent,
+        });
+      }
+      return finalize({
+        mode: "ask", why: "Choose a target. Only a unique, ready, free Mac can run without confirmation.",
+        options, rememberSlot: "sim_target", supportsSpendConsent,
+      });
     }
 
     // Evaluate saved preference (chat override > lane default > project default)
@@ -1775,7 +1806,7 @@ export function resolveMobilePlan(input: {
     if (!available.length && options.some(settable)) {
       return finalize({
         mode: "ask", why: [...notices, SETUP_ONLY_WHY].join(" "),
-        options: options.some((o) => o.id === "check-again") ? options : [...options, checkAgainOption(intent, laneId, explicitSubpath)],
+        options: options.some((o) => o.id === "check-again") ? options : [...options, checkAgainOption(intent, laneId, explicitSubpath, input.targetPreference)],
         rememberSlot: slot, supportsSpendConsent: false,
       });
     }
@@ -1996,7 +2027,7 @@ export function resolveMobilePlan(input: {
             ? { unavailable: "Key refused", setup: ["Open Settings › Integrations.", "Reconnect App Store Connect.", "Then ask me again."] }
             : { unavailable: "Couldn’t check", setup: ["Couldn’t reach App Store Connect.", "Then ask me again."] };
       const argv = [
-        ...(machine ? peerCli : ["daex"]), "apple", "release",
+        ...(machine ? peerCli : ["daex"]), "apple", "release", "--upload",
         ...(machine ? ["--machine", machine] : laneFlags(laneId)), ...pathFlags(explicitSubpath),
         ...(!cloud && team.id ? ["--team", team.id] : []), "--text",
       ];
@@ -3118,6 +3149,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       cloudSupportsTests: cloudSnap.value.supportsTests,
       eligibility: cloudSnap.value.eligibility,
       change: rawArgs.change === true,
+      targetPreference: rawArgs.targetPreference,
       now: now(),
     });
 
@@ -3146,7 +3178,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     const replayPath = requestArgs.projectRoot ? requestArgs.path
       : !outside.root ? requestArgs.path ?? explicitSubpath ?? undefined
         : rawArgs.projectRoot ? rawArgs.path : rawArgs.path ?? outside.subpath;
-    const askKey = chatSessionId ? [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey].join("\u0000") : "";
+    const askKey = chatSessionId ? [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey, rawArgs.targetPreference ?? ""].join("\u0000") : "";
     // A pick already made on this request's card is read before anything else.
     const pendingAsk = rawArgs.ask && chatSessionId ? openPlanAsks.get(askKey) : undefined;
 
@@ -3174,7 +3206,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     }
 
     // Picked on this chat's card minutes ago and still offered as the same route: run it again, no second card.
-    const again = !pendingAsk && !rawArgs.change && askKey && rawArgs.intent !== "ship"
+    const again = !pendingAsk && !rawArgs.change && !rawArgs.targetPreference && askKey && rawArgs.intent !== "ship"
       ? recentPickStillOffered(askKey, resolved, now().getTime()) : null;
     if (again) return { ...resolved, mode: "auto", chosen: { optionId: again.id, source: "user-card", recentPick: true } };
 
@@ -3247,6 +3279,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           ...(laneId ? ["--lane", laneId] : []),
           ...(replayRoot ? ["--project-root", replayRoot] : []),
           ...(replayPath ? ["--path", replayPath] : []),
+          ...targetFlags(rawArgs.targetPreference),
           "--ask"].map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
         const tell = deps.tellAgent;
         // On the next tick: a run that read the answer from the open card meanwhile wins.

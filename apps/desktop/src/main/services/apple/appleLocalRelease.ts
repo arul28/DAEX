@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -30,6 +31,7 @@ import {
   EXPO_DYNAMIC_CONFIG_FILES,
   readJsonOrNull,
 } from "../expo/expoProjectDetect";
+import { isCodesignDetritusError } from "../ios/appleTestRun";
 import type { Logger } from "../logging/logger";
 import { isPathInside } from "../shared/pathCompare";
 import { appRecordChecks, isPlaceholderBundleId, type AscAppRecordLookup } from "../appStoreConnect/ascAppRecordLookup";
@@ -132,7 +134,7 @@ export class AppleLocalReleaseError extends Error {
 }
 
 export const APPLE_LOCAL_RELEASE_NOT_MAC_MESSAGE =
-  `Apple local release requires macOS with Xcode. Use \`${BRAND.CLI} apple release --machine "<Mac>"\` to release on a paired Mac, or \`${BRAND.CLI} apple release --machine cloud\` to release on ${BRAND.CLOUD_NAME}.`;
+  `Apple local release requires macOS with Xcode. Use \`${BRAND.CLI} apple release --upload --machine "<Mac>"\` to release on a paired Mac, or \`${BRAND.CLI} apple release --upload --machine cloud\` to release on ${BRAND.CLOUD_NAME}.`;
 
 const NOT_CONNECTED_MESSAGE = [
   "App Store Connect is not connected.",
@@ -354,9 +356,47 @@ export function buildExportOptionsPlist(options: {
   return lines.join("\n");
 }
 
+// Xcode streams the actual cause long before its final failure summary.
+// A plain "CodeSign /path" is a normal build step, not evidence it failed.
+const CODE_SIGN_FAILURE = /\bCodeSign[ \t]+(?:failed|error|denied)\b|(?:^|\s)codesign:[ \t]/i;
+
+async function releaseStageFailure(
+  error: unknown,
+  stage: "archive" | "export",
+  logPath: string,
+  logger: AppleLocalReleaseDeps["logger"],
+): Promise<AppleLocalReleaseError> {
+  const failure = error as { stdout?: unknown; stderr?: unknown };
+  const output = [error instanceof Error ? error.message : String(error), failure?.stderr, failure?.stdout]
+    .filter((value) => typeof value === "string" || Buffer.isBuffer(value)).join("\n");
+  const stream = fs.createReadStream(logPath, { encoding: "utf8" });
+  let diagnostic = "";
+  try {
+    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (isCodesignDetritusError(line) || /\berror:/i.test(line) || CODE_SIGN_FAILURE.test(line)) {
+        diagnostic = redactAscOutput(line.trim()).slice(0, 800);
+        break;
+      }
+    }
+  } catch (readError) {
+    logger.warn("apple.release.log_read_failed", { stage, logPath, error: redactAscOutput(String(readError)) });
+  } finally {
+    stream.destroy();
+  }
+  const message = diagnoseAppleReleaseError(`${output}\n${diagnostic}`, stage);
+  return new AppleLocalReleaseError(
+    [message, diagnostic && !message.includes(diagnostic) ? diagnostic : "", `Full log: ${logPath}`].filter(Boolean).join("\n"),
+    stage === "archive" ? "archive_failed" : "export_failed",
+  );
+}
+
 /** Detect common Apple archive/signing/upload blockers and return plain-English guidance. */
 export function diagnoseAppleReleaseError(rawOutput: string, stage: "archive" | "export"): string {
   const text = redactAscOutput(rawOutput);
+  if (isCodesignDetritusError(text)) {
+    return "CodeSign rejected Finder information or resource forks in the app. Remove extended attributes from the affected resources or move the project out of cloud storage, then rebuild.";
+  }
   if (/agreement|contract|program license|terms of service|license agreement/i.test(text) && /403|forbidden|accept|expired|account holder|apple developer/i.test(text)) {
     return "Apple Developer Program agreement needs attention. Have the Account Holder sign in to App Store Connect and accept the updated agreement, then retry.";
   }
@@ -377,6 +417,9 @@ export function diagnoseAppleReleaseError(rawOutput: string, stage: "archive" | 
   }
   if (/tool 'xcodebuild' requires Xcode|xcode-select: error|active developer directory.*CommandLineTools/i.test(text)) {
     return "Full Xcode is required to archive iOS apps (Command Line Tools alone is not enough). Install Xcode and run `sudo xcode-select -s /Applications/Xcode.app`.";
+  }
+  if (CODE_SIGN_FAILURE.test(text)) {
+    return "CodeSign failed. Check the signing identity, provisioning profile and entitlements for the target in the build log.";
   }
   const tail = text
     .split(/\r?\n/)
@@ -1466,19 +1509,18 @@ async function runAppleLocalReleaseSerialized(
       await fs.promises.writeFile(exportPlistPath, plistContent, { encoding: "utf8", mode: 0o600 });
 
       // 1. Archive
+      const archiveLogPath = path.join(logDir, `release-${runId}-archive.log`);
       try {
         await deps.run("xcodebuild", buildArchiveArgs(archivePath, p8Path), {
           cwd: appDir,
           env: childEnv,
           stallTimeoutMs: XCODEBUILD_STALL_MS,
-          logPath: path.join(logDir, `release-${runId}-archive.log`),
+          logPath: archiveLogPath,
           signal: runSignal,
         });
       } catch (error) {
         assertNotAborted(runSignal);
-        const stderr = (error as { stderr?: unknown })?.stderr;
-        const combined = [error instanceof Error ? error.message : String(error), typeof stderr === "string" ? stderr : ""].filter(Boolean).join("\n");
-        throw new AppleLocalReleaseError(diagnoseAppleReleaseError(combined, "archive"), "archive_failed");
+        throw await releaseStageFailure(error, "archive", archiveLogPath, deps.logger);
       }
 
       assertNotAborted(runSignal);
@@ -1501,19 +1543,18 @@ async function runAppleLocalReleaseSerialized(
         "-authenticationKeyIssuerID", credential.issuerId,
         "-allowProvisioningUpdates",
       ];
+      const exportLogPath = path.join(logDir, `release-${runId}-export.log`);
       try {
         await deps.run("xcodebuild", exportArgs, {
           cwd: appDir,
           env: childEnv,
           stallTimeoutMs: XCODEBUILD_STALL_MS,
-          logPath: path.join(logDir, `release-${runId}-export.log`),
+          logPath: exportLogPath,
           signal: runSignal,
         });
       } catch (error) {
         assertNotAborted(runSignal);
-        const stderr = (error as { stderr?: unknown })?.stderr;
-        const combined = [error instanceof Error ? error.message : String(error), typeof stderr === "string" ? stderr : ""].filter(Boolean).join("\n");
-        throw new AppleLocalReleaseError(diagnoseAppleReleaseError(combined, "export"), "export_failed");
+        throw await releaseStageFailure(error, "export", exportLogPath, deps.logger);
       }
 
       if (exportOnly && exportOutputDir) {
@@ -1543,7 +1584,7 @@ async function runAppleLocalReleaseSerialized(
   if (exportOnly) {
     nextSteps.push(
       `Signed IPA exported to ${exportedIpaPath} without uploading.`,
-      `Upload when ready with \`${BRAND.CLI} asc builds upload --ipa "${exportedIpaPath}"\` or re-run \`${BRAND.CLI} apple release\` without --export-only.`,
+      `Upload when ready with \`${BRAND.CLI} asc builds upload --ipa "${exportedIpaPath}"\` or re-run \`${BRAND.CLI} apple release --upload\`.`,
     );
   } else {
     nextSteps.push(

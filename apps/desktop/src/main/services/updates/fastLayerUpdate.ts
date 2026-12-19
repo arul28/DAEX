@@ -98,12 +98,21 @@ const EXPECTED_GATE_REASONS = new Set(["not_newer", "skipped_version", "quaranti
  * re-download or spam Sentry.
  */
 const SHELL_INCOMPATIBLE_GATE_REASONS = new Set([
+  "shell_too_old",
+  "shell_too_new",
   "shell_native_hash_mismatch",
   "abi_hash_mismatch",
   "schema_changed",
   "db_compat_changed",
   "sync_protocol_incompatible",
 ]);
+/**
+ * Expected patch-cache misses on first fast-layer stage or after skipping
+ * releases outside the patch-base window. Still logged at info level, never
+ * sent to Sentry as an error (real patch failures like `patch_failed` or
+ * `tar_hash_mismatch` still report).
+ */
+const EXPECTED_PATCH_FALLBACK_REASONS = new Set(["no_cached_base", "no_matching_base"]);
 const MAX_INCOMPATIBLE_OFFER_CACHE = 64;
 const incompatibleOfferCache = new Map<string, string>();
 
@@ -114,6 +123,7 @@ export function resetIncompatibleOfferCacheForTests(): void {
 function incompatibleOfferCacheKey(
   layersRootDir: string,
   baseUrl: string,
+  shellVersion: string,
   builtin: {
     shellNativeHash: string;
     abiHash: string;
@@ -126,6 +136,7 @@ function incompatibleOfferCacheKey(
   return [
     layersRootDir,
     baseUrl,
+    shellVersion,
     builtin.shellNativeHash,
     builtin.abiHash,
     builtin.schemaFingerprint,
@@ -284,6 +295,7 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   const offerCacheKey = incompatibleOfferCacheKey(
     deps.layersRootDir,
     baseUrl,
+    deps.layerRuntime.runtimeEnv.shellVersion,
     deps.layerRuntime.builtinShellCompat,
     offer,
   );
@@ -301,7 +313,9 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   const onApplierEvent = (event: LayerApplierEvent): void => {
     if (event.kind === "patch_fallback") {
       deps.logger?.info("fastLayer.patch_fallback", { component: event.component, reason: event.reason });
-      captureLayerFailure("layer_patch_fallback", deps.surface, event.reason, { component: event.component }, deps.platform);
+      if (!EXPECTED_PATCH_FALLBACK_REASONS.has(event.reason)) {
+        captureLayerFailure("layer_patch_fallback", deps.surface, event.reason, { component: event.component }, deps.platform);
+      }
     } else if (event.kind === "cache_write_failed") {
       deps.logger?.warn("fastLayer.cache_write_failed", { what: event.what });
     }
@@ -325,7 +339,7 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
     deps.logger?.info("fastLayer.offer_skipped", { gate: result.reason, kind: offer.kind });
     return { kind: "no_offer" };
   }
-  if (!result.ok && result.stage === "gate" && SHELL_INCOMPATIBLE_GATE_REASONS.has(result.reason)) {
+  if (!result.ok && (result.stage === "gate" || result.stage === "verify") && SHELL_INCOMPATIBLE_GATE_REASONS.has(result.reason)) {
     rememberIncompatibleOffer(offerCacheKey, result.reason);
     deps.logger?.info("fastLayer.offer_incompatible_shell", {
       gate: result.reason,

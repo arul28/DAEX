@@ -1313,6 +1313,9 @@ struct WorkChatSessionView: View {
   var isStartingReplacementCloudComputer = false
   /// True when the last account-server read failed while this cloud chat is resting.
   var cloudServerOffline = false
+  var headerConnectionState: WorkChatHeaderConnectionState = .connected
+  /// False in Duo `.embedded` mode where `WorkChatGlassHeader` is not drawn.
+  var showsHeaderReconnectPill = true
   /// Wakes this chat's DAEX Cloud computer from an empty or failed state.
   var onWakeCloudComputer: (() -> Void)? = nil
   /// Where the place under the last reply sits on screen. `@State`, not
@@ -1341,6 +1344,11 @@ struct WorkChatSessionView: View {
   /// this screen); the model picker's actions control watches it itself.
   @State var composerDraftRef = WorkComposerDraftRef()
   @State var modelPickerPresented = false
+  @State var accountSignInSheetPresented = false
+  /// Mirrors `AccountService.shared.isSignedIn` via a deduplicated publisher so
+  /// error cards drop their `Sign in` button immediately when sign-in completes
+  /// without subscribing the chat body to unrelated account refreshes.
+  @State var isAccountSignedIn = AccountService.shared.isSignedIn
   /// The Copilot tiers the picker reported for the selection in progress.
   @State var pickedCopilotTiers: (String, String?)? = nil
   @State var toolActivitySheet: WorkToolActivitySheetSelection?
@@ -1634,22 +1642,60 @@ struct WorkChatSessionView: View {
     }
   }
 
-  /// The turn that stopped on the sign-in sends again by itself, with the
-  /// files it carried (the machine still holds them).
-  /// `onFinished` gets whether the host took the message; a failed send keeps
-  /// the card that offered it, so the person can try again.
-  func resendAfterSignIn(onFinished: ((Bool) -> Void)? = nil) {
-    let last = transcript.reversed().lazy.compactMap { envelope -> (String, [AgentChatFileRef])? in
-      guard case .userMessage(let text, let attachments, _, _, _, _) = envelope.event,
-            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments?.isEmpty == false
-      else { return nil }
-      return (text, attachments ?? [])
-    }.first
-    guard let last else {
+  /// Finds the starting user prompt for `turnId` (excluding queued/cancelled
+  /// follow-ups). When `allowFallback` is true (used by post-sign-in resend),
+  /// falls back to the latest non-queued user message in the transcript.
+  private func retryableUserMessage(
+    turnId: String?,
+    allowFallback: Bool
+  ) -> (String, [AgentChatFileRef])? {
+    let targetTurnId = normalizedWorkTurnId(turnId)
+    var matchedTurnPrompt: (String, [AgentChatFileRef])?
+    var latestFallback: (String, [AgentChatFileRef])?
+    for envelope in transcript {
+      guard case .userMessage(let text, let attachments, let msgTurnId, let steerId, let deliveryState, _) = envelope.event else {
+        continue
+      }
+      if let steerId, !steerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        continue
+      }
+      let normalizedState = deliveryState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if normalizedState == "queued" || normalizedState == "cancelled" || normalizedState == "canceled" {
+        continue
+      }
+      guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments?.isEmpty == false else {
+        continue
+      }
+      let candidate = (text, attachments ?? [])
+      latestFallback = candidate
+      if let targetTurnId, matchedTurnPrompt == nil, normalizedWorkTurnId(msgTurnId) == targetTurnId {
+        matchedTurnPrompt = candidate
+      }
+    }
+    if let matchedTurnPrompt {
+      return matchedTurnPrompt
+    }
+    return allowFallback ? latestFallback : nil
+  }
+
+  /// True when the transcript has a confirmed starting user prompt for `turnId`
+  /// that this error card's `Retry` pill can safely resend.
+  func hasRetryableUserPrompt(forTurnId turnId: String?) -> Bool {
+    retryableUserMessage(turnId: turnId, allowFallback: false) != nil
+  }
+
+  /// Resends the user prompt that started `turnId` (or the latest non-queued
+  /// prompt when `allowFallback` is true), running through the cross-machine
+  /// handoff confirmation when needed and preserving host-held files.
+  func retryFailedTurn(
+    turnId: String?,
+    allowFallback: Bool = false,
+    onFinished: ((Bool) -> Void)? = nil
+  ) {
+    guard let (text, refs) = retryableUserMessage(turnId: turnId, allowFallback: allowFallback) else {
       onFinished?(false)
       return
     }
-    let (text, refs) = last
     let attachments = refs.map { ref in
       WorkChatInputAttachment(
         filename: workChatAttachmentDisplayName(ref),
@@ -1659,10 +1705,23 @@ struct WorkChatSessionView: View {
         state: .ready
       )
     }
+    let gate = crossMachineSendGate
     Task { @MainActor in
+      if let gate, !(await gate(text)) {
+        onFinished?(false)
+        return
+      }
       let delivered = await onSend(text, attachments, .queue)
       onFinished?(delivered)
     }
+  }
+
+  /// The turn that stopped on the sign-in sends again by itself, with the
+  /// files it carried (the machine still holds them).
+  /// `onFinished` gets whether the host took the message; a failed send keeps
+  /// the card that offered it, so the person can try again.
+  func resendAfterSignIn(onFinished: ((Bool) -> Void)? = nil) {
+    retryFailedTurn(turnId: nil, allowFallback: true, onFinished: onFinished)
   }
 
   var shouldShowInterruptControl: Bool {
@@ -1953,6 +2012,16 @@ struct WorkChatSessionView: View {
     sendBlockedReason == nil && composerInputGate.canSend
   }
 
+  /// True while this chat's link is actively reconnecting or offline (excluding
+  /// intentionally sleeping/resting DAEX Cloud computers, which show their own
+  /// computer-power state). Used to move reconnect status into the top header
+  /// pill, suppress non-urgent bottom promo tabs, and show the whisper-quiet
+  /// draft caption only when a draft actually exists.
+  var isChatReconnectingOrOffline: Bool {
+    if workChatPreviewForcesReconnecting { return true }
+    return headerConnectionState != .connected || sendWillQueueIsReconnect
+  }
+
   var composerFeedback: String? {
     if let inputLockMessage {
       return inputLockMessage
@@ -1964,16 +2033,20 @@ struct WorkChatSessionView: View {
       return "Sending message to machine..."
     }
     // A resting DAEX Cloud computer isn't reconnecting: its own line instead.
-    // Awake-and-connecting still falls through to transportHealth / waiting.
+    // Reconnecting/offline lives flush in the top navigation pill whenever the
+    // header is drawn, never as a floating box over the thread.
     if syncServiceReference.service?.chatSendsThroughCloudAccount(sessionId: session.id) == true || cloudLaneState != nil,
-       cloudServerOffline || cloudLaneState != .awake {
+       !cloudServerOffline,
+       cloudLaneState != .awake {
       return cloudRestingComposerFeedback
     }
-    if sendWillQueueIsReconnect, pendingSteers.isEmpty {
-      return "Machine is reconnecting. Send will queue until it is back."
-    }
-    if transportHealth == .connecting || workChatPreviewForcesReconnecting {
-      return "Reconnecting… Your draft is safe."
+    if isChatReconnectingOrOffline {
+      if showsHeaderReconnectPill {
+        return nil
+      }
+      return headerConnectionState == .offline
+        ? "Offline · draft stays here."
+        : "Reconnecting…"
     }
     if !canSendMessages {
       return "Waiting for the machine before sending."
@@ -2444,6 +2517,10 @@ struct WorkChatSessionView: View {
     hasher.combine(isLive)
     hasher.combine(hostUnreachable)
     hasher.combine(actionInFlight)
+    hasher.combine(sendingSnapshot)
+    hasher.combine(canSend)
+    hasher.combine(isStreamingTurn)
+    hasher.combine(isAccountSignedIn)
     // Whether an answer's long press and pill can react.
     hasher.combine(onReactToAssistantMessage != nil)
     return hasher.finalize()
@@ -3194,7 +3271,8 @@ struct WorkChatSessionView: View {
             WorkFreeModelsChatNotice(state: freeModels)
           }
           if let upgrade = shownModelUpgradeOffer {
-            // A tab on the prompt box, inset from its sides.
+            // A tab on the prompt box, inset from its sides. Suppressed while
+            // reconnecting/offline so nothing stacks awkwardly over the composer.
             WorkModelUpgradeStrip(
               upgrade: upgrade,
               isBusy: modelUpdateInFlight,
@@ -3269,9 +3347,11 @@ struct WorkChatSessionView: View {
             },
             hasSendableThreadComments: hasSendableThreadComments,
             sendGate: crossMachineSendGate,
-            hostHasProviderProfiles: hostHasProviderProfiles
+            hostHasProviderProfiles: hostHasProviderProfiles,
+            isReconnectingOrOffline: isChatReconnectingOrOffline
           )
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: shownModelUpgradeOffer)
         .overlay(alignment: .topTrailing) {
           // No row to sit in: the button floats where the row would be, over
           // the thread, without reserving the band. Uses the isolated leaf host
@@ -3724,8 +3804,9 @@ struct WorkChatSessionView: View {
     .frame(minHeight: workChatComposerChipRowHeight)
   }
 
-  /// "Reconnecting… Your draft is safe." and the other send notices: a small
-  /// glass caption at the leading edge.
+  /// Send notices (asleep computer, awaiting-input gate, etc.): a small glass
+  /// caption at the leading edge. Reconnecting/offline status lives flush in
+  /// the top navigation pill instead.
   func composerFeedbackNotice(_ text: String, inline: Bool = false) -> some View {
     Text(text)
       .font(.caption2)
@@ -4095,6 +4176,12 @@ struct WorkChatSessionView: View {
             onUpdate: onUpdateThreadComment,
             onDelete: onDeleteThreadComment
           )
+        }
+        .sheet(isPresented: $accountSignInSheetPresented) {
+          AccountSignInView(finishesOnSignIn: true)
+        }
+        .onReceive(AccountService.shared.$phase.map { $0 == .signedIn }.removeDuplicates()) { signedIn in
+          isAccountSignedIn = signedIn
         }
         .sheet(isPresented: $modelPickerPresented) {
           let currentModelId = chatSummaryContext.currentModelId
@@ -4551,6 +4638,9 @@ private struct WorkChatComposerCard: View {
   var sendGate: (@MainActor (String) async -> Bool)? = nil
   /// See `WorkChatSessionView.hostHasProviderProfiles`.
   var hostHasProviderProfiles = false
+  /// True while the chat is reconnecting/offline; shows a whisper-quiet 1-line
+  /// caption only when the user actually has non-empty draft text.
+  var isReconnectingOrOffline = false
 
   var body: some View {
     WorkChatComposerDraftInput(
@@ -4590,7 +4680,8 @@ private struct WorkChatComposerCard: View {
       onSent: onSent,
       hasSendableThreadComments: hasSendableThreadComments,
       sendGate: sendGate,
-      hostHasProviderProfiles: hostHasProviderProfiles
+      hostHasProviderProfiles: hostHasProviderProfiles,
+      isReconnectingOrOffline: isReconnectingOrOffline
     )
   }
 }
@@ -4651,6 +4742,9 @@ private struct WorkChatComposerDraftInput: View {
   var sendGate: (@MainActor (String) async -> Bool)? = nil
   /// See `WorkChatSessionView.hostHasProviderProfiles`.
   var hostHasProviderProfiles = false
+  /// True while the chat is reconnecting/offline; shows a whisper-quiet 1-line
+  /// caption only when the user actually has non-empty draft text.
+  var isReconnectingOrOffline = false
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
@@ -5066,6 +5160,7 @@ private struct WorkChatComposerDraftInput: View {
   /// [⋯][one-line field][send/stop], unfolded on focus to the field plus the
   /// model/access controls row. The CTO's composer is this same card.
   var body: some View {
+    let showsDraftSavedHint = isReconnectingOrOffline && !draftState.trimmedText.isEmpty
     // Spacing 0: the pill carries its own gap, so a pill that is not yet
     // eligible (its timeline draws nothing) leaves no band above the card.
     VStack(alignment: .leading, spacing: 0) {
@@ -5073,6 +5168,20 @@ private struct WorkChatComposerDraftInput: View {
       // (`composerBadgeChipRow`).
       if !isDictating, let pendingSettings = chatSummary.pendingSettings {
         WorkPendingSettingsChip(model: pendingSettings)
+      }
+
+      if showsDraftSavedHint {
+        Text("Draft stays here · send once reconnected")
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+          .truncationMode(.tail)
+          .dynamicTypeSize(...workComposerMaxDynamicType)
+          .padding(.horizontal, 14)
+          .padding(.bottom, 5)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .transition(.opacity)
+          .accessibilityIdentifier("Work.Chat.Composer.DraftSavedHint")
       }
 
       ADEGlassComposerCard(
@@ -5146,6 +5255,7 @@ private struct WorkChatComposerDraftInput: View {
         }
       )
     }
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: showsDraftSavedHint)
     .onAppear {
       configureSuggestionController()
       draftRef.state = draftState

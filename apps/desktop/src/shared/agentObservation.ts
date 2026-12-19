@@ -212,12 +212,19 @@ export type ObservedHandleBinding = {
   timeOrigin?: number | null;
 };
 
+/** A positional selector alone cannot distinguish two reordered, unnamed editors. */
+export function canIgnoreEditorText(element: AgentElementSnapshot): boolean {
+  return Boolean(element.editable && (element.label || element.context
+    || (element.selector && !/:nth-(?:child|of-type)\(/.test(element.selector))));
+}
+
 /** Serializes an `ObservedHandleBinding` for atomic in-page pre-mutation verification inside `AGENT_DOM_COLLECTOR_FUNCTION`. */
 export function observedTargetBindingForCollector(observed: ObservedHandleBinding | null) {
   if (!observed) return undefined;
   return {
     url: observed.url ?? null,
     timeOrigin: typeof observed.timeOrigin === "number" && Number.isFinite(observed.timeOrigin) ? observed.timeOrigin : null,
+    editable: canIgnoreEditorText(observed.element),
     tagName: observed.element.tagName ?? null,
     role: observed.element.role ?? null,
     testId: observed.element.testId ?? null,
@@ -270,7 +277,10 @@ export function verifyAgentElementTarget(
     }
     const baseKeys = ["tagName", "role", "testId", "href", "label", "text"] as const;
     if (
-      baseKeys.some((key) => (observed.element[key] ?? null) !== (current[key] ?? null))
+      baseKeys.some((key) => {
+        if (key === "text" && canIgnoreEditorText(observed.element) && current.editable) return false;
+        return (observed.element[key] ?? null) !== (current[key] ?? null);
+      })
       || JSON.stringify(observed.element.framePath ?? []) !== JSON.stringify(current.framePath ?? [])
       || JSON.stringify(observed.element.shadowPath ?? []) !== JSON.stringify(current.shadowPath ?? [])
     ) {
@@ -461,32 +471,34 @@ function(inputArg) {
   };
   const quoteAttr = (value) => String(value).replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
   const selectorFor = (node) => {
+    const root = node.getRootNode?.() || node.ownerDocument;
     const parts = [];
-    let current = node;
-    while (current && current.nodeType === Node.ELEMENT_NODE && parts.length < 6) {
-      let part = current.localName || current.tagName.toLowerCase();
-      const testId = current.getAttribute("data-testid")
-        || current.getAttribute("data-test-id")
-        || current.getAttribute("data-cy");
+    const unique = () => {
+      try {
+        const matches = root.querySelectorAll(parts.join(" > "));
+        return matches.length === 1 && matches[0] === node;
+      } catch { return false; }
+    };
+    for (let current = node; current; current = current.parentElement) {
+      parts.unshift(escapeIdent(current.localName || current.tagName.toLowerCase()));
       if (current.id) {
-        part += "#" + escapeIdent(current.id);
-        parts.unshift(part);
-        break;
+        parts[0] += "#" + escapeIdent(current.id);
+        if (unique()) break;
       }
-      if (testId) {
-        part += "[data-testid=\"" + quoteAttr(testId) + "\"]";
-        parts.unshift(part);
-        break;
+      let qualified = Boolean(current.id);
+      for (const attr of ["data-testid", "data-test-id", "data-cy", "name", "type"]) {
+        const value = current.getAttribute(attr);
+        if (!value) continue;
+        qualified = true;
+        parts[0] += "[" + attr + "=\"" + escapeIdent(value) + "\"]";
+        if (unique()) return parts.join(" > ");
       }
-      const parent = current.parentElement;
-      if (parent) {
-        const siblings = Array.from(parent.children).filter((candidate) => candidate.localName === current.localName);
-        if (siblings.length > 1) {
-          part += ":nth-of-type(" + (siblings.indexOf(current) + 1) + ")";
-        }
+      if (!qualified && unique()) break;
+      const parent = current.parentNode;
+      if (parent && parent.children.length > 1) {
+        parts[0] += ":nth-child(" + (Array.prototype.indexOf.call(parent.children, current) + 1) + ")";
+        if (unique()) break;
       }
-      parts.unshift(part);
-      current = parent;
     }
     return parts.join(" > ");
   };
@@ -608,7 +620,9 @@ function(inputArg) {
   const labelFor = (node) => {
     const id = node.getAttribute("id");
     const explicitLabel = id ? normalizeText(findLabelForId(node, id)?.textContent) : "";
-    const implicitLabel = normalizeText(node.closest("label")?.textContent);
+    const label = node.closest("label");
+    const textEditor = node.localName === "textarea" || isContentEditableNode(node);
+    const implicitLabel = normalizeText(textEditor && label ? textOutsideInert(label, node) : label?.textContent);
     return normalizeText(
       node.getAttribute("aria-label")
       || labelledByText(node)
@@ -618,8 +632,7 @@ function(inputArg) {
       || node.getAttribute("title")
       || node.getAttribute("alt")
       || node.getAttribute("name")
-      || node.innerText
-      || node.textContent
+      || (textEditor ? "" : node.innerText || node.textContent)
     ).slice(0, 300) || null;
   };
   const testIdFor = (node) => node.getAttribute("data-testid")
@@ -642,10 +655,10 @@ function(inputArg) {
   // innerText and textContent both include inert text, so a container holding
   // a hidden panel would otherwise "contain" that panel's labels.
   const hasInertInside = (node) => typeof node.querySelector === "function" && Boolean(node.querySelector("[inert]"));
-  const textOutsideInert = (node) => {
+  const textOutsideInert = (node, exclude) => {
     const doc = node.ownerDocument || document;
     const walker = doc.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: (current) => current.nodeType === Node.ELEMENT_NODE && current.hasAttribute("inert")
+      acceptNode: (current) => current === exclude || (current.nodeType === Node.ELEMENT_NODE && current.hasAttribute("inert"))
         ? NodeFilter.FILTER_REJECT
         : NodeFilter.FILTER_ACCEPT,
     });
@@ -665,7 +678,7 @@ function(inputArg) {
   };
   const PRIMARY_CONTEXT_SELECTOR = "[role='row'],tr,li,[role='listitem'],[role='dialog'],[role='alertdialog'],dialog";
   const FALLBACK_CONTEXT_SELECTOR = "article,section";
-  const extractContainerContext = (container, isSectionLike) => {
+  const extractContainerContext = (container, isSectionLike, editor) => {
     if (!container || container.nodeType !== Node.ELEMENT_NODE) return "";
     const tag = container.tagName ? container.tagName.toLowerCase() : "";
     const role = typeof container.getAttribute === "function" ? String(container.getAttribute("role") || "").toLowerCase() : "";
@@ -682,18 +695,20 @@ function(inputArg) {
         if (headingText) return headingText.slice(0, 140);
       }
     }
-    const raw = hasInertInside(container) ? textOutsideInert(container) : (container.innerText || container.textContent);
+    const raw = editor || hasInertInside(container)
+      ? textOutsideInert(container, editor) : (container.innerText || container.textContent);
     return normalizeText(raw).slice(0, 140);
   };
   const contextFor = (node, label, text) => {
     if (!node || !node.parentElement || typeof node.parentElement.closest !== "function") return null;
-    const selfLower = lowerText(label || text || "");
+    const editor = node.localName === "textarea" || isContentEditableNode(node) ? node : null;
+    const selfLower = lowerText(label || (!editor && text) || "");
     const trySelector = (selector, isSectionLike) => {
       let current = node.parentElement;
       for (let hops = 0; current && hops < 4; hops += 1) {
         const container = typeof current.closest === "function" ? current.closest(selector) : null;
         if (!container) return null;
-        const candidate = extractContainerContext(container, isSectionLike);
+        const candidate = extractContainerContext(container, isSectionLike, editor);
         if (candidate && lowerText(candidate) !== selfLower) return candidate;
         current = container.parentElement;
       }
@@ -771,7 +786,7 @@ function(inputArg) {
         } catch {
           inner = null;
         }
-        if (inner && inner !== node.contentDocument.body) {
+        if (inner && (inner !== node.contentDocument.body || isContentEditableNode(inner))) {
           node = inner;
           continue;
         }
@@ -1047,28 +1062,50 @@ function(inputArg) {
     ...(timeOrigin != null ? { timeOrigin } : {})
   };
 
+  const expectedTarget = input.expectedTarget && typeof input.expectedTarget === "object" ? input.expectedTarget : null;
+  const normStr = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+  const sameControl = (candidate) => {
+    const keys = ["tagName", "role", "testId", "href", "label", "text"];
+    return keys.every((key) => (key === "text" && expectedTarget.editable && candidate.editable)
+        || normStr(expectedTarget[key]) === normStr(candidate[key]))
+      && arrayEquals(expectedTarget.framePath || [], candidate.framePath || [])
+      && arrayEquals(expectedTarget.shadowPath || [], candidate.shadowPath || []);
+  };
   const findBySelector = (selector) => {
-    let invalidSelector = false;
+    let first = null;
+    let match = null;
+    let ambiguous = false;
+    const indexed = stable[locate.matchIndex - 1];
     for (const ctx of contexts) {
       if (!contextMatches(ctx)) continue;
+      let nodes;
       try {
-        const found = ctx.root.querySelector(selector);
-        if (found) return { node: actionableElement(found), ctx };
-      } catch (error) {
-        invalidSelector = true;
+        nodes = ctx.root.querySelectorAll(selector);
+      } catch {
+        return { error: "Invalid element selector: " + String(selector) };
+      }
+      for (const raw of nodes) {
+        const node = actionableElement(raw);
+        const entry = { node, ctx };
+        if (!first) first = entry;
+        if (!expectedTarget) {
+          if (!indexed || indexed.node === node) return entry;
+          continue;
+        }
+        const candidate = describe(node, 0, ctx);
+        if (!candidate || !sameControl(candidate) || normStr(candidate.context) !== normStr(expectedTarget.context)) continue;
+        if (indexed && indexed.node === node) return entry;
+        if (match && match.node !== node) ambiguous = true;
+        match = entry;
       }
     }
-    return invalidSelector ? { error: "Invalid element selector: " + String(selector) } : null;
+    if (ambiguous) return { error: "Multiple controls match this handle. Observe again before acting." };
+    // Keep the first mismatch for the detailed page, identity and row guards below.
+    return match || first;
   };
   const findByTestId = (testId) => {
     const quoted = quoteAttr(testId);
-    const selector = "[data-testid=\"" + quoted + "\"],[data-test-id=\"" + quoted + "\"],[data-cy=\"" + quoted + "\"]";
-    for (const ctx of contexts) {
-      if (!contextMatches(ctx)) continue;
-      const found = ctx.root.querySelector(selector);
-      if (found) return { node: actionableElement(found), ctx };
-    }
-    return null;
+    return findBySelector("[data-testid=\"" + quoted + "\"],[data-test-id=\"" + quoted + "\"],[data-cy=\"" + quoted + "\"]");
   };
   // What a control declares as its name, not the text of what it contains.
   const declaredText = (node) => {
@@ -1355,7 +1392,6 @@ function(inputArg) {
     ? privateInputStateFor(resolveEditableNode(target) || deepActiveElement(), inputProbeSalt)
     : undefined;
   const preDescribedTarget = target ? describe(target, 0, targetContext) : null;
-  const expectedTarget = input.expectedTarget && typeof input.expectedTarget === "object" ? input.expectedTarget : null;
   if (preDescribedTarget && expectedTarget) {
     if (expectedTarget.url && snapshot.url && expectedTarget.url !== snapshot.url) {
       return { snapshot, target: preDescribedTarget, error: "The observed page URL changed since this handle was captured. Observe again before acting." };
@@ -1369,18 +1405,14 @@ function(inputArg) {
     ) {
       return { snapshot, target: preDescribedTarget, error: "The observed document reloaded since this handle was captured. Observe again before acting." };
     }
-    const normStr = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
-    const baseKeys = ["tagName", "role", "testId", "href", "label", "text"];
-    const changed = baseKeys.some((key) => normStr(expectedTarget[key]) !== normStr(preDescribedTarget[key]))
-      || JSON.stringify(expectedTarget.framePath || []) !== JSON.stringify(preDescribedTarget.framePath || [])
-      || JSON.stringify(expectedTarget.shadowPath || []) !== JSON.stringify(preDescribedTarget.shadowPath || []);
-    if (changed) {
+    if (!sameControl(preDescribedTarget)) {
       return { snapshot, target: preDescribedTarget, error: "The observed control changed. Observe again before acting." };
     }
     if (normStr(expectedTarget.context) !== normStr(preDescribedTarget.context)) {
       return { snapshot, target: preDescribedTarget, error: "The observed control's row or container context changed (recycled or reordered item). Observe again before acting." };
     }
   }
+  let deleteSelection = false;
   if (target && shouldFocus) {
     const editableNode = resolveEditableNode(target);
     const editable = Boolean(editableNode);
@@ -1397,13 +1429,25 @@ function(inputArg) {
       } catch {}
     }
     if (shouldClear) {
-      if ("value" in target) {
-        target.value = "";
-        target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
-        target.dispatchEvent(new Event("change", { bubbles: true }));
-      } else if (isContentEditableNode(target)) {
-        target.textContent = "";
-        target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+      const view = target.ownerDocument.defaultView;
+      if (isContentEditableNode(target)) {
+        const editor = editableNode;
+        editor.focus({ preventScroll: true });
+        if (deepActiveElement() !== editor) return { snapshot, target: null, error: "The editor lost focus before clearing." };
+        const selection = view.getSelection();
+        selection.selectAllChildren(editor);
+        // The browser completes the edit through CDP, so the editor owns
+        // beforeinput, undo and its model. Other collector users edit here.
+        if (input.cdpDelete) deleteSelection = !selection.isCollapsed;
+        else editor.ownerDocument.execCommand("delete");
+      } else {
+        const prototype = target.localName === "textarea" ? view.HTMLTextAreaElement.prototype
+          : target.localName === "select" ? view.HTMLSelectElement.prototype : view.HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(prototype, "value").set.call(target, "");
+        target.dispatchEvent(new view.InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward" }));
+        if (input.commitClear) target.dispatchEvent(new view.Event("change", { bubbles: true }));
+        // A controlled field can synchronously restore the previous value.
+        if (shouldSelect && target.value && typeof target.select === "function") target.select();
       }
     }
   }
@@ -1419,6 +1463,7 @@ function(inputArg) {
     hasIframes,
     ...(includePageGuard ? { pageGuard: pageGuardValue } : {}),
     target: describedTarget,
+    ...(deleteSelection ? { deleteSelection } : {}),
     ...(shouldClear && preDescribedTarget ? { preClearTarget: preDescribedTarget } : {}),
     // What the locate itself did before any input was sent: it may have
     // focused the target and scrolled it into view. The action-effect check

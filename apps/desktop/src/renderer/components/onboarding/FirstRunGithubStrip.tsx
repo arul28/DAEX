@@ -7,6 +7,7 @@ import { extractError } from "../../lib/format";
 import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus";
 import { isImeComposing } from "../../lib/imeComposition";
 import { cancelGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { githubReachable } from "../../lib/useLocalGithubReachable";
 import { captureGithubConnectFallback } from "../../onboarding/onboardingAnalytics";
 import "./firstRunGithub.css";
@@ -116,6 +117,7 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
   primary: boolean;
 }>(function FirstRunGithubStrip({ github, primary }, ref) {
   const account = useGithubAccountApp();
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const [mode, setMode] = useState<Mode>("idle");
   const [token, setToken] = useState("");
   const [saving, setSaving] = useState(false);
@@ -186,12 +188,52 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
     );
   }
 
+  // User opted into CLI-only mode: hide the App pitch once local `gh` works,
+  // and keep the setup strip focused on `gh auth login` when not yet signed in.
+  if (githubCliOnly && github.state === "cli_only") {
+    return null;
+  }
+
+  if (githubCliOnly) {
+    return (
+      <section
+        className="ade-fr-github"
+        data-cue={cued ? "true" : undefined}
+        aria-label="Sign in with GitHub CLI"
+        data-testid="first-run-github"
+      >
+        <span className="ade-fr-device-glyph">
+          <GithubLogo size={20} weight="fill" />
+        </span>
+        <span className="ade-fr-device-text">
+          <span className="ade-fr-device-title">Sign in with GitHub CLI</span>
+          <span className="ade-fr-device-sub ade-fr-github-sub">
+            Run <code>gh auth login</code> in a terminal, then check again.
+          </span>
+          {note ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
+        </span>
+        <button
+          ref={connectRef}
+          type="button"
+          className={primary ? "ade-glass-primary ade-fr-github-connect" : "ade-glass-secondary ade-fr-github-connect"}
+          onClick={() => void checkGh()}
+        >
+          Check again
+        </button>
+      </section>
+    );
+  }
+
   const appOnly = github.state === "cli_only";
   const installing = account.phase.kind === "waiting" && account.phase.connectMode === "install_and_auth";
   const pickReposOnly = !appOnly && github.signedUpWithGithub;
-  const title = appOnly ? "Connect GitHub App" : pickReposOnly ? "Pick your repositories" : "Connect GitHub";
+  const title = appOnly
+    ? `Unlock free ${BRAND.CLOUD_NAME} & mobile access`
+    : pickReposOnly
+      ? "Pick your repositories"
+      : "Connect GitHub";
   const sub = appOnly
-    ? "GitHub works here. Add the app for Cloud and mobile."
+    ? "Your local GitHub is ready. Connect once for free cloud computers, free models, and iPhone access."
     : pickReposOnly
       ? `Signed in with GitHub. Choose which repos ${BRAND.NAME} can access.`
       : `Access your repos and free ${BRAND.CLOUD_NAME} computers.`;
@@ -323,10 +365,10 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
         <button
           ref={connectRef}
           type="button"
-          className={primary ? "ade-glass-primary ade-fr-github-connect" : "ade-glass-secondary ade-fr-github-connect"}
+          className={primary && !appOnly ? "ade-glass-primary ade-fr-github-connect" : "ade-glass-secondary ade-fr-github-connect"}
           onClick={() => connectGithubForCloud("first_run")}
         >
-          {appOnly ? "Connect app" : "Connect GitHub"}
+          Connect GitHub
         </button>
       )}
     </section>

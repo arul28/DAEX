@@ -73,6 +73,37 @@ const MAX_ITEMS_PER_KIND = 200;
  */
 export const LANE_SHARE_ORPHAN_ROW_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
+function isDuplicateColumnError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /duplicate column name/i.test(message);
+}
+
+function hasLaneShareRightsColumn(db: Pick<AdeDb, "all">, columnName: string): boolean {
+  const columns = db.all<{ name: string }>(`pragma table_info(${LANE_SHARE_RIGHTS_TABLE})`);
+  return columns.some((column) => column.name === columnName);
+}
+
+function ensureLaneShareRightsColumn(
+  db: Pick<AdeDb, "run" | "all">,
+  knownColumns: Set<string>,
+  columnName: string,
+  columnDefinition: string,
+): void {
+  if (knownColumns.has(columnName)) return;
+  try {
+    db.run(`alter table ${LANE_SHARE_RIGHTS_TABLE} add column ${columnName} ${columnDefinition}`);
+    knownColumns.add(columnName);
+  } catch (error) {
+    // Another process (Desktop vs Brain opening the same project DB) may have
+    // added the column between our pragma check and ALTER TABLE.
+    if (isDuplicateColumnError(error) && hasLaneShareRightsColumn(db, columnName)) {
+      knownColumns.add(columnName);
+      return;
+    }
+    throw error;
+  }
+}
+
 /** The table, made by kvDb's migration and by tests with a bare SQLite. */
 export function ensureLaneShareRightsSchema(db: Pick<AdeDb, "run" | "all">): void {
   db.run(`
@@ -87,23 +118,19 @@ export function ensureLaneShareRightsSchema(db: Pick<AdeDb, "run" | "all">): voi
       created_at integer not null,
       updated_at integer not null,
       missing_since integer,
-      created_by text
+      created_by text,
+      last_seen_at integer,
+      ends_on_pr_merge integer not null default 0
     )
   `);
-  // Tables made before `missing_since` or `created_by` existed (dev builds of this branch).
-  const columns = db.all<{ name: string }>(`pragma table_info(${LANE_SHARE_RIGHTS_TABLE})`);
-  if (!columns.some((column) => column.name === "missing_since")) {
-    db.run(`alter table ${LANE_SHARE_RIGHTS_TABLE} add column missing_since integer`);
-  }
-  if (!columns.some((column) => column.name === "created_by")) {
-    db.run(`alter table ${LANE_SHARE_RIGHTS_TABLE} add column created_by text`);
-  }
-  if (!columns.some((column) => column.name === "last_seen_at")) {
-    db.run(`alter table ${LANE_SHARE_RIGHTS_TABLE} add column last_seen_at integer`);
-  }
-  if (!columns.some((column) => column.name === "ends_on_pr_merge")) {
-    db.run(`alter table ${LANE_SHARE_RIGHTS_TABLE} add column ends_on_pr_merge integer not null default 0`);
-  }
+  // Tables made before these columns existed (older installs or dev builds).
+  const knownColumns = new Set(
+    db.all<{ name: string }>(`pragma table_info(${LANE_SHARE_RIGHTS_TABLE})`).map((column) => column.name),
+  );
+  ensureLaneShareRightsColumn(db, knownColumns, "missing_since", "integer");
+  ensureLaneShareRightsColumn(db, knownColumns, "created_by", "text");
+  ensureLaneShareRightsColumn(db, knownColumns, "last_seen_at", "integer");
+  ensureLaneShareRightsColumn(db, knownColumns, "ends_on_pr_merge", "integer not null default 0");
   db.run(`create index if not exists idx_${LANE_SHARE_RIGHTS_TABLE}_lane on ${LANE_SHARE_RIGHTS_TABLE}(lane_id)`);
   db.run(`
     create table if not exists ${LANE_SHARE_LINK_RIGHTS_TABLE} (

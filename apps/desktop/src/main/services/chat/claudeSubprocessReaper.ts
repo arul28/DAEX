@@ -122,26 +122,41 @@ function windowsExpectedImageNames(command: string): string[] {
   return [base, `${stem}.exe`, "cmd.exe", "powershell.exe", "pwsh.exe", "node.exe", "conhost.exe"];
 }
 
-function windowsPidImageName(pid: number): string | null {
-  try {
-    const result = spawnSync("tasklist.exe", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 5_000,
-    });
-    if (result.error || result.status !== 0) return null;
-    // CSV row: "image.exe","1234","Console","1","12,345 K"
-    const name = String(result.stdout ?? "").trim().match(/^"([^"]+)"/u)?.[1];
-    return name ? name.toLowerCase() : null;
-  } catch {
-    return null;
-  }
+type WindowsPidProbeResult =
+  | { status: "running"; image: string }
+  | { status: "not_running" }
+  | { status: "probe_failed" };
+
+async function windowsPidImageNameAsync(pid: number): Promise<WindowsPidProbeResult> {
+  return await new Promise<WindowsPidProbeResult>((resolve) => {
+    try {
+      execFile(
+        "tasklist.exe",
+        ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"],
+        { encoding: "utf8", windowsHide: true, timeout: 5_000 },
+        (error, stdout) => {
+          if (error) {
+            resolve({ status: "probe_failed" });
+            return;
+          }
+          // CSV row: "image.exe","1234","Console","1","12,345 K"
+          // When no matching PID exists, tasklist exits 0 with a non-CSV INFO line.
+          const name = String(stdout ?? "").trim().match(/^"([^"]+)"/u)?.[1];
+          resolve(name ? { status: "running", image: name.toLowerCase() } : { status: "not_running" });
+        },
+      );
+    } catch {
+      resolve({ status: "probe_failed" });
+    }
+  });
 }
 
-function windowsPidLooksLikeRecord(record: ClaudeSubprocessRecord): boolean {
-  const image = windowsPidImageName(record.pid);
-  if (!image) return true;
-  return windowsExpectedImageNames(record.command).includes(image);
+async function classifyWindowsPidForRecordAsync(
+  record: ClaudeSubprocessRecord,
+): Promise<"matches" | "reused" | "not_running" | "probe_failed"> {
+  const probe = await windowsPidImageNameAsync(record.pid);
+  if (probe.status !== "running") return probe.status;
+  return windowsExpectedImageNames(record.command).includes(probe.image) ? "matches" : "reused";
 }
 
 /** What POSIX `ps` can tell us about a bare pid: is it ours, and does it lead a group? */
@@ -293,6 +308,7 @@ export function createClaudeSubprocessReaper(args: {
   const processKill = args.processKill ?? ((pid: number, signal?: NodeJS.Signals | 0) => process.kill(pid, signal as NodeJS.Signals | undefined));
   const readProcessInfo = args.readProcessInfo ?? readPosixProcessInfoSync;
   const live = new Map<number, LiveClaudeSubprocess>();
+  const windowsReapInFlight = new Set<number>();
   /**
    * When ADE last signalled one of a chat's processes. A Claude process that
    * dies of SIGTERM/SIGKILL with no ADE stop behind it was stopped from
@@ -466,6 +482,12 @@ export function createClaudeSubprocessReaper(args: {
     writeRegistry(readRegistry().filter((record) => record.pid !== pid));
   };
 
+  const removeMatchingRegistryRecord = (target: ClaudeSubprocessRecord): void => {
+    if (!registryPath) return;
+    writeRegistry(readRegistry().filter((entry) =>
+      !(entry.pid === target.pid && entry.ownerPid === target.ownerPid && entry.createdAt === target.createdAt)));
+  };
+
   const upsertRegistryRecord = (record: ClaudeSubprocessRecord): void => {
     if (!registryPath) return;
     const records = readRegistry().filter((entry) => entry.pid !== record.pid);
@@ -488,33 +510,48 @@ export function createClaudeSubprocessReaper(args: {
       return;
     }
     if (isWindows) {
-      // This registry outlives the app, and Windows recycles PIDs far faster
-      // than macOS, so a stale record can point at somebody else's process by
-      // the time we read it. Only refuse when Windows positively names an image
-      // that cannot be ours — an unreadable answer still gets reaped, because
-      // leaking a Claude subprocess is the worse failure.
-      if (!windowsPidLooksLikeRecord(record)) {
-        logger.warn("agent_chat.claude_subprocess_pid_reused", {
-          pid: record.pid,
-          sessionId: record.sessionId,
-          reason,
+      if (windowsReapInFlight.has(record.pid)) return;
+      windowsReapInFlight.add(record.pid);
+      // Keep the registry record on disk until the async `tasklist.exe` check
+      // finishes so a Brain exit mid-probe cannot lose track of an orphan, and
+      // re-check both live children and PID liveness before killing so a newly
+      // spawned process that reused this PID is never terminated.
+      void classifyWindowsPidForRecordAsync(record)
+        .then((verdict) => {
+          if (live.has(record.pid)) {
+            removeMatchingRegistryRecord(record);
+            return;
+          }
+          if (verdict === "not_running" || !isPidAlive(record.pid)) {
+            removeMatchingRegistryRecord(record);
+            return;
+          }
+          if (verdict === "reused") {
+            logger.warn("agent_chat.claude_subprocess_pid_reused", {
+              pid: record.pid,
+              sessionId: record.sessionId,
+              reason,
+            });
+            removeMatchingRegistryRecord(record);
+            return;
+          }
+          logger.warn("agent_chat.claude_subprocess_terminate", {
+            pid: record.pid,
+            sessionId: record.sessionId,
+            reason,
+          });
+          // `process.kill(pid, "SIGTERM")` on Windows is an immediate, ungraceful
+          // TerminateProcess of that one PID — it leaves the Claude binary's own
+          // children (ripgrep, MCP servers, node) orphaned. There is no graceful
+          // stage to escalate from, so kill the whole tree in one step.
+          void killWindowsProcessTreeAsync(record.pid, (detail) => {
+            logger.warn("agent_chat.claude_subprocess_taskkill_failed", { ...detail, sessionId: record.sessionId });
+          });
+          removeMatchingRegistryRecord(record);
+        })
+        .finally(() => {
+          windowsReapInFlight.delete(record.pid);
         });
-        removeRegistryPid(record.pid);
-        return;
-      }
-      logger.warn("agent_chat.claude_subprocess_terminate", {
-        pid: record.pid,
-        sessionId: record.sessionId,
-        reason,
-      });
-      // `process.kill(pid, "SIGTERM")` on Windows is an immediate, ungraceful
-      // TerminateProcess of that one PID — it leaves the Claude binary's own
-      // children (ripgrep, MCP servers, node) orphaned. There is no graceful
-      // stage to escalate from, so kill the whole tree in one step.
-      void killWindowsProcessTreeAsync(record.pid, (detail) => {
-        logger.warn("agent_chat.claude_subprocess_taskkill_failed", { ...detail, sessionId: record.sessionId });
-      });
-      removeRegistryPid(record.pid);
       return;
     }
     // POSIX has no live handle here, so one `ps` read has to answer everything:

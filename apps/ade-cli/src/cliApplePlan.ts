@@ -1,8 +1,13 @@
+import fs from "node:fs";
 import path from "node:path";
+import { CliToolError, isActionRecord } from "./lib/cliActionResult";
+import { isLocalProjectId } from "./services/projects/accountProjectSelector";
+import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { asString, resolveCliPathArg } from "./lib/cliRequest";
 import { nearestFlag } from "./cliStrictFlags";
 import {
   APPLE_PLAN_WAITING_LINE,
+  ASC_WEB_SESSION_NOTE,
   isMobilePlanIntent,
   MOBILE_PLAN_INTENTS,
   type MobilePlan,
@@ -20,6 +25,7 @@ import { quoteShellArg } from "../../desktop/src/shared/shell";
 export type ApplePlanParsedArgs = {
   intent: MobilePlanIntent;
   ask: boolean;
+  targetPreference?: string;
   path: string | null;
   projectRoot?: string;
   laneId: string | null;
@@ -39,13 +45,14 @@ const PLAN_LEADING_VALUE_FLAGS = new Set([
   "--project-root",
   "--root",
   "--machine",
+  "--target",
   "-m",
   "--machine-project",
   "--timeout-ms",
 ]);
 
 /** Every flag `apple plan` takes, for the did-you-mean on a typo. */
-const PLAN_FLAGS = ["--ask", "--change", "--here", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
+const PLAN_FLAGS = ["--ask", "--change", "--here", "--target", "--machine", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
 
 export function applePlanHelpText(): string {
   return [
@@ -59,6 +66,8 @@ export function applePlanHelpText(): string {
     "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick.",
     "                    A remembered choice (\"Use this next time\") runs without a card; the chat shows a receipt",
     "  --change          With --ask: the person wants to change a remembered choice, so show the card again",
+    "  --target <machine|here>  Preview or test on a named Mac or here (alias --machine).",
+    "                    Only a free, ready Mac skips the card. Other targets require a pick.",
     "  --here            Accepted: a plan always runs on this computer",
     "  --path <dir>      Target a specific app subfolder in a monorepo",
     "  --project-root <dir>  Plan this app folder: in the lane, or your own folder outside the project",
@@ -101,36 +110,17 @@ export function isApplePlanCommand(command: readonly string[]): boolean {
     // A share preview is a read-only plan as well. Refuse explicit machine
     // selection before device routing can strip it or wake a remote host.
     if (verb !== "plan" && !(verb === "share" && rest.includes("--dry-run"))) return false;
-    const override = rest.find((arg) => /^(?:--machine(?:-project)?|-m|--all-machines)(?:=|$)/.test(arg));
+    const override = rest.find((arg) => /^(?:--machine-project|-m|--all-machines)(?:=|$)/.test(arg)
+      || (verb !== "plan" && /^--machine(?:=|$)/.test(arg)));
     if (override) throw new Error(`Apple ${verb === "plan" ? "plan" : "share preview"} runs here. Omit ${override.split("=")[0]}.`);
     return true;
   }
   return false;
 }
 
-/**
- * Strips any trailing `--machine <val>` / `--machine=<val>` / `--all-machines`
- * flags from a `daex apple plan` / `daex expo plan` command so a second
- * targeting pass can never forward `plan` to or wake a sleeping cloud computer.
- */
+/** Keep the plan local. The global machine router must never see a planner preference. */
 export function stripApplePlanMachineFlags(command: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < command.length; i += 1) {
-    const token = command[i]!;
-    if (token === "--") {
-      out.push(...command.slice(i));
-      break;
-    }
-    if (token === "--machine" || token === "-m") {
-      i += 1;
-      continue;
-    }
-    if (token.startsWith("--machine=") || token === "--all-machines") {
-      continue;
-    }
-    out.push(token);
-  }
-  return out;
+  return command.map((arg) => arg.replace(/^--machine(?==|$)/, "--target"));
 }
 
 /**
@@ -160,6 +150,7 @@ export function parseApplePlanArgs(
 ): ApplePlanParsedArgs {
   let intent: MobilePlanIntent | null = null;
   let ask = false;
+  let targetPreference: string | undefined;
   let appPath: string | null = null;
   let projectRoot: string | undefined;
   let explicitLane = false;
@@ -202,11 +193,25 @@ export function parseApplePlanArgs(
     // A plan always runs on this computer, so `--here` (an action's "use this
     // computer once") is accepted and changes nothing.
     if (token === "--here") continue;
+    if (/^--(?:target|machine)(?:=|$)/.test(token)) {
+      if (targetPreference) throw new Error("Pass one --target or --machine.");
+      const taken = takeValue(rawArgs, i, token);
+      targetPreference = taken.value.trim();
+      i = taken.nextIdx;
+      continue;
+    }
     // `--workspace-root` names the folder to plan too (a Windows agent's habit of the global flag).
     if (/^--(?:root|project-root|workspace-root)(?:=|$)/.test(token)) {
       if (projectRoot) throw new Error("Pass one --project-root.");
       const taken = takeValue(rawArgs, i, token);
       projectRoot = taken.value.trim();
+      // A --machine alias can bypass the outer CLI's local ID lookup. Plans
+      // always use this machine's registry, including moves and folder precedence.
+      if (isLocalProjectId(projectRoot) && !fs.existsSync(resolveCliPathArg(projectRoot))) {
+        const record = new ProjectRegistry().getFollowingMoves(projectRoot);
+        if (!record) throw new Error(`No local project or folder named ${projectRoot}. Run ${BRAND.CLI} projects list to see project IDs.`);
+        projectRoot = record.rootPath;
+      }
       i = taken.nextIdx;
       continue;
     }
@@ -271,9 +276,13 @@ export function parseApplePlanArgs(
     }
   }
 
+  if (targetPreference && intent && intent !== "preview" && intent !== "test") {
+    throw new Error("--target and --machine select a simulator for preview or test only.");
+  }
   return {
     intent: intent ?? "preview",
-    ask,
+    ask: ask || Boolean(targetPreference),
+    ...(targetPreference ? { targetPreference } : {}),
     path: appPath,
     ...(projectRoot ? { projectRoot } : {}),
     laneId,
@@ -312,6 +321,8 @@ export function formatApplePlanText(raw: unknown): string {
     lines.push(`Planning on ${host.machineName || host.machineKey || "this machine"} · ${app.root ?? "No project"}`);
   }
   if (plan.why) lines.push(plan.why);
+
+  if (plan.intent === "ship") lines.push(ASC_WEB_SESSION_NOTE);
 
   if (plan.block) {
     lines.push("");
@@ -399,11 +410,20 @@ export function formatApplePlanText(raw: unknown): string {
 }
 
 /** 3 while the card has no answer (still open, or closed unanswered): never the same as a refusal. */
-export function applePlanExitCode(raw: unknown): number {
+export function applePlanExitCode(this: { steps: readonly { params?: unknown }[] } | void, raw: unknown): number {
   const value = raw && typeof raw === "object" && "result" in raw && !("planId" in raw)
     ? (raw as { result: unknown }).result : raw;
   const inner = value && typeof value === "object" && "result" in value && !("planId" in value)
     ? (value as { result: unknown }).result : value;
+  // The full CLI calls this on the execution plan before returning either
+  // JSON or text. A compatible older brain can ignore a new request field
+  // and return a previously authorized paid choice. Never print those steps.
+  const params = this?.steps[0]?.params;
+  const call = isActionRecord(params) ? params.arguments : null;
+  const requested = isActionRecord(call) && isActionRecord(call.args) ? call.args.targetPreference : null;
+  if (requested && (!isActionRecord(inner) || inner.targetPreference !== requested)) {
+    throw new CliToolError("The Apple planner did not confirm this target. Update the planning machine before using --target or --machine.", {});
+  }
   return inner && typeof inner === "object" && (inner as Partial<MobilePlan>).answerWait ? 3 : 0;
 }
 
@@ -425,6 +445,7 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
   return {
     intent: parsedPlan.intent,
     ask: parsedPlan.ask,
+    ...(parsedPlan.targetPreference ? { targetPreference: parsedPlan.targetPreference } : {}),
     ...(appPath ? { path: appPath } : {}),
     ...(projectRoot ? { projectRoot: resolveCliPathArg(projectRoot) } : useCwd ? { cwd: process.cwd() } : {}),
     ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),

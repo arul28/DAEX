@@ -1,6 +1,6 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads
 // (shared/envAliases.ts). A no-op when cli.ts already did it.
-import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare";
+import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import "../../desktop/src/shared/envAliasesInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../../desktop/src/shared/envAliases";
 import "./lib/packagedRuntimeFlag";
@@ -146,8 +146,16 @@ import {
 import {
   applyShellConfigEnv,
   augmentProcessPathWithShellAndKnownCliDirs,
+  getPathEnvValue,
+  mergePathEntries,
+  onShellPathRefreshed,
+  primeShellPathCache,
   readCachedShellConfigEnv,
+  readSavedShellPaths,
+  saveShellPaths,
   setPathEnvValue,
+  SHELL_PATH_CACHE_FILE,
+  type ShellConfigEnv,
 } from "../../desktop/src/main/services/ai/cliExecutableResolver";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
 import { noteChatStarted } from "../../desktop/src/main/services/usage/chatStartedMarker";
@@ -955,6 +963,46 @@ function removeAdeCodeLeftovers(projectRoot: string, logger: Logger): void {
   }
 }
 
+let brainShellPathWarmed = false;
+
+/**
+ * Mirrors Desktop's `fixElectronShellPath` for the headless Brain: primes the
+ * shell PATH cache from disk on first boot, starts an off-thread login +
+ * interactive shell refresh, and updates `process.env` + the persisted cache
+ * when a fresh answer arrives.
+ */
+function ensureBrainShellPathWarmed(machineAdeDir: string): void {
+  if (brainShellPathWarmed) return;
+  brainShellPathWarmed = true;
+  if (process.platform !== "darwin" && process.platform !== "linux") return;
+  const cacheFile = path.join(machineAdeDir, SHELL_PATH_CACHE_FILE);
+  primeShellPathCache(readSavedShellPaths(cacheFile));
+  const launchEnv = { ...process.env };
+  const appliedShellConfigEnv: ShellConfigEnv = {};
+  const apply = (): void => {
+    const nextPath = augmentProcessPathWithShellAndKnownCliDirs({
+      env: launchEnv,
+      includeInteractiveShell: true,
+      timeoutMs: 1_500,
+      nonBlocking: true,
+    });
+    if (nextPath) setPathEnvValue(process.env, nextPath);
+    applyShellConfigEnv({
+      target: process.env,
+      launchEnv,
+      shellEnv: readCachedShellConfigEnv({ env: launchEnv }),
+      applied: appliedShellConfigEnv,
+    });
+  };
+  apply();
+  onShellPathRefreshed(() => {
+    const current = getPathEnvValue(process.env);
+    apply();
+    setPathEnvValue(process.env, mergePathEntries(getPathEnvValue(process.env), current));
+    saveShellPaths(cacheFile);
+  });
+}
+
 export function createHeadlessAdeCliAgentEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   options: {
@@ -971,6 +1019,7 @@ export function createHeadlessAdeCliAgentEnv(
     env: next,
     includeInteractiveShell: true,
     timeoutMs: 1_000,
+    nonBlocking: true,
   });
   if (nextPath) setPathEnvValue(next, nextPath);
   applyShellConfigEnv({
@@ -1232,16 +1281,23 @@ export async function createAdeRuntime(args: {
   assertLocalProjectDataAvailable(projectRoot);
   const projectAdeDir = resolveProjectAdeDir(projectRoot);
   const hadAdeDb = fs.existsSync(path.join(projectAdeDir, "ade.db"));
-  // On Windows each project's credential store is sealed with its own DPAPI
-  // key, decrypted in a PowerShell child on first read. Linear's status checks
-  // below read it synchronously, blocking the brain's event loop 440-690 ms
-  // for every project runtime it starts. Decrypt it off the loop here, beside
-  // the base-ref lookup; the key is cached, so those reads find it ready. Only an
-  // existing key is read (never created): a project without one is left as before.
+  const machineRuntimeLayout = resolveMachineAdeLayout();
+  ensureBrainShellPathWarmed(machineRuntimeLayout.adeDir);
+  // On Windows each project's and machine's credential store may be sealed with
+  // its own DPAPI key, decrypted in a PowerShell child on first read. Decrypt
+  // both off the event loop here, beside the base-ref lookup; the keys are
+  // cached, so synchronous reads find them ready. Only existing keys are read
+  // (never created): a store without one is left as before.
+  const projectSecretsDir = path.join(projectAdeDir, "secrets");
+  const warmMachineSecrets = process.platform === "win32"
+    && !pathsEqual(machineRuntimeLayout.secretsDir, projectSecretsDir);
   const [baseRef] = await Promise.all([
     detectDefaultBaseRef(projectRoot),
     process.platform === "win32"
-      ? readExistingOsBoundKeyMaterialAsync(path.join(projectAdeDir, "secrets")).catch(() => null)
+      ? readExistingOsBoundKeyMaterialAsync(projectSecretsDir).catch(() => null)
+      : null,
+    warmMachineSecrets
+      ? readExistingOsBoundKeyMaterialAsync(machineRuntimeLayout.secretsDir).catch(() => null)
       : null,
   ]);
   enterBootPhase("db_open");
@@ -1249,7 +1305,6 @@ export async function createAdeRuntime(args: {
   const runtimeSocketPath = typeof resolvedArgs.runtimeSocketPath === "string"
     ? resolvedArgs.runtimeSocketPath.trim() || paths.socketPath
     : paths.socketPath;
-  const machineRuntimeLayout = resolveMachineAdeLayout();
   // On Windows a machine brain also answers on its endpoint's older pipe names.
   const machineRuntimeEndpointNames = resolveMachineEndpointNames().runtime;
   const servesMachineEndpoint = servesMachineRuntimeEndpoint(runtimeSocketPath, machineRuntimeEndpointNames);
@@ -3585,6 +3640,7 @@ export async function createAdeRuntime(args: {
       getAccountUserId: () => accountAuthService.getStatus().userId,
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
       getAccountSetting: (scope, key) => accountSettingsStore?.get(scope, key),
+      productAnalyticsService,
       getDeviceId: readSyncDeviceId,
       onPrHotRefreshChanged: () => prPollingServiceForHotRefresh?.poke(),
       refreshDefaultBranchAfterMerge: embeddedRuntime

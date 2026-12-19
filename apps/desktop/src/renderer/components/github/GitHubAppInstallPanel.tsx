@@ -717,7 +717,7 @@ export function GitHubAppInstallPanel({
       <IntegrationCard
         icon={<WebhooksLogo size={16} weight="duotone" />}
         title={`${BRAND.NAME} for GitHub app`}
-        hint={`A read-only GitHub app that tells ${BRAND.NAME} the moment a pull request, review or check changes.`}
+        hint={`Tells ${BRAND.NAME} the moment a pull request, review or check changes, and supports GitHub writes once its permissions are approved.`}
         badge={repoDone && authorizedDone ? renderPill({ tone: "ok", color: "", label: "Live updates on" }, true) : null}
         tone={deviceSession ? "focus" : undefined}
         actions={(

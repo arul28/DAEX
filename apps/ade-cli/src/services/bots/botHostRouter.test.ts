@@ -88,6 +88,7 @@ describe("where a scout's calls go", () => {
     ["a scout homed on this machine", SCOUT, machineHome(HERE), { kind: "local", host: "bots" }],
     ["a scout homed on another machine", SCOUT, machineHome(THERE), { kind: "machine" }],
     ["a scout with no home", SCOUT, null, { kind: "no_home" }],
+    ["a machine home keyed before the sync device id changed", SCOUT, machineHome("machine-here"), { kind: "local", host: "bots" }],
     ["a scout on a pending cloud computer (no ids yet)", SCOUT, cloudHome({ instanceId: "i-1", deviceId: null, machineKey: null }), { kind: "cloud" }],
     ["a scout on a cloud computer that is another machine", SCOUT, cloudHome({ instanceId: "i-1", deviceId: "device-cloud", machineKey: "machine-cloud" }), { kind: "cloud" }],
     ["a scout on a cloud computer this machine is (by machine key)", SCOUT, cloudHome({ instanceId: "i-9", deviceId: null, machineKey: "machine-here" }), { kind: "local", host: "bots" }],

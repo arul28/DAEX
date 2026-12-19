@@ -1169,7 +1169,14 @@ struct WorkNewChatScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
             .adeInspectable("Work.NewChat.CloudFootnote")
-          if let account = cloudStore.account, cloudAdsLetSmallRun(account, size: cloudPick.startSize) {
+          if cloudStore.isBlockedByFreeCreditsGitHubHold(cloudPick.startSize) {
+            GitHubAuthRecoveryControls(
+              forCloudLaunch: true,
+              connectAccessibilityIdentifier: "Cloud.ConnectGitHub"
+            )
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 14)
+          } else if let account = cloudStore.account, cloudAdsLetSmallRun(account, size: cloudPick.startSize) {
             CloudTurnOnAdsButton()
               .frame(maxWidth: .infinity, alignment: .leading)
               .padding(.horizontal, 14)

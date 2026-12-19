@@ -10,6 +10,9 @@ import { useHasOwnComputer } from "../../../state/ownComputers";
 import { useWidgetPreview, useWidgetVisible } from "../HomeWidgetGrid";
 import type { HomeWidgetProps } from "../homeWidgetRegistry";
 import { useGithubAccountApp } from "../../../lib/useGithubAccountApp";
+import { useGithubConnectMode } from "../../../lib/githubConnectMode";
+import { useLocalGithubReachable } from "../../../lib/useLocalGithubReachable";
+import { useGetStartedState } from "../../projects/GetStartedCard";
 import { GitHubAccessCard } from "../../projects/GitHubAccessCard";
 import "../homeWidgets.css";
 import { BRAND } from "../../../../shared/brand";
@@ -96,9 +99,10 @@ function useGithubCalendar(reloadKey: unknown): GithubContributionCalendar | nul
 }
 
 export default function ContributionsWidget({ item }: HomeWidgetProps) {
-  const { stats } = useHomeData();
+  const { stats, webMode } = useHomeData();
   const visible = useWidgetVisible();
   const preview = useWidgetPreview();
+  const homeMode = useHomeLayoutStore((s) => s.layout.mode);
   const updateSettings = useHomeLayoutStore((s) => s.updateSettings);
   // "grid" and "skyline" are what earlier builds stored.
   const view = !preview && (item.settings?.view === "grid" || item.settings?.view === "2d") ? "2d" : "3d";
@@ -114,7 +118,22 @@ export default function ContributionsWidget({ item }: HomeWidgetProps) {
   // the card is the plain empty map, not "unavailable on this machine".
   const hasOwnComputer = useHasOwnComputer();
   const github = useGithubAccountApp();
-  const showGithubConnect = !calendar && github.loaded && github.supported && !github.connected;
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
+  const localGithub = useLocalGithubReachable();
+  const priorChats = stats == null ? null : stats === "unavailable" ? false : (stats.summary.chatSessions ?? 0) > 0;
+  const getStarted = useGetStartedState({
+    priorWork: webMode ? (hasOwnComputer && priorChats === true) : priorChats,
+  });
+  // Keep Contributions calm while Get Started owns the single GitHub CTA on
+  // empty Home, when local GitHub already works, or when CLI-only mode is on.
+  const showGithubConnect =
+    !calendar
+    && !githubCliOnly
+    && localGithub === false
+    && github.loaded
+    && github.supported
+    && !github.connected
+    && (homeMode !== "dashboard" || getStarted.finished);
 
   return (
     <section className="kit-card ade-home-card ade-contrib" aria-label="Contributions">

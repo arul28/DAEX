@@ -2316,6 +2316,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The preview card after the brain refused an answer: its options expired.
   case applePlanExpired = "apple-plan-expired"
   case applePlanLink = "apple-plan-link"
+  /// Side-by-side connected/reconnecting top nav pill + merged turn-error blocks.
+  case turnErrorReconnecting = "turn-error-reconnecting"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2936,6 +2938,7 @@ struct ADEPreviewScreenHost: View {
     case .applePlanLegacy: WorkApplePlanCardPreview(variant: "legacy")
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     case .applePlanLink: WorkApplePhoneLinkPreview()
+    case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     }
   }
 }
@@ -5778,5 +5781,190 @@ private struct CloudIphoneIdlePreviewHost: View {
         model = seeded
       }
   }
+}
+
+/// Standalone preview harness showcasing BOTH the flush top-nav
+/// `Reconnecting…` / `Connected` pill transitions (plus matching cloud status
+/// dot) and the merged compact `WorkTurnErrorBlockView` states (collapsed raw
+/// CLI error, expanded `Details`, and GitHub auth action).
+struct WorkChatErrorAndReconnectingPreviewHarness: View {
+  @State private var liveConnectionState: WorkChatHeaderConnectionState = .reconnecting
+  @State private var hasDraft = true
+
+  private var rawCliErrorCard: WorkEventCardModel {
+    var card = WorkEventCardModel(
+      id: "preview-cli-error",
+      kind: "error",
+      title: "This turn stopped",
+      icon: "exclamationmark.triangle.fill",
+      tint: .warning,
+      timestamp: "2026-12-18T18:00:00Z",
+      turnId: "turn-1",
+      body: "Error: --permission-mode acceptEdits is only supported when the session runs on the daemon",
+      bullets: [],
+      metadata: ["configuration"],
+      technicalDetail: nil,
+      nextAction: ""
+    )
+    card.errorCategory = "configuration"
+    card.turnModelLabel = "Grok 4.5"
+    card.turnDurationLabel = "2.7s"
+    return card
+  }
+
+  private var githubAuthErrorCard: WorkEventCardModel {
+    var card = WorkEventCardModel(
+      id: "preview-github-auth-error",
+      kind: "error",
+      title: "Authentication issue",
+      icon: "lock.trianglebadge.exclamationmark",
+      tint: .danger,
+      timestamp: "2026-12-18T18:01:00Z",
+      turnId: "turn-2",
+      body: "Your GitHub token expired. Reconnect GitHub to keep pushing changes.",
+      bullets: [],
+      metadata: ["auth"],
+      technicalDetail: "HTTP 401 Bad credentials (gh auth token expired)",
+      nextAction: ""
+    )
+    card.errorCategory = "auth"
+    card.turnModelLabel = "Claude Sonnet 4.5"
+    card.turnDurationLabel = "1.4s"
+    return card
+  }
+
+  private func previewCloudBadge(state: WorkChatHeaderConnectionState) -> some View {
+    let dotColor: Color = state == .connected ? ADEColor.success : ADEColor.warning
+    return CloudLogo(size: 14)
+      .frame(width: 44, height: 44)
+      .workChatGlass(in: Circle(), interactive: true)
+      .overlay(alignment: .bottomTrailing) {
+        WorkPulsingStatusDot(
+          color: dotColor,
+          size: 7,
+          pulsing: state == .reconnecting
+        )
+        .offset(x: -7, y: -7)
+        .animation(.easeInOut(duration: 0.25), value: state)
+      }
+  }
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Interactive Header Transition")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .padding(.horizontal, 16)
+
+          Picker("Connection", selection: $liveConnectionState) {
+            Text("Connected").tag(WorkChatHeaderConnectionState.connected)
+            Text("Reconnecting").tag(WorkChatHeaderConnectionState.reconnecting)
+            Text("Offline").tag(WorkChatHeaderConnectionState.offline)
+          }
+          .pickerStyle(.segmented)
+          .padding(.horizontal, 16)
+
+          WorkChatGlassHeader(
+            title: "Try now",
+            subtitle: Brand.cloudName,
+            connectionState: liveConnectionState,
+            onBack: {},
+            trailingControls: {
+              HStack(spacing: 8) {
+                previewCloudBadge(state: liveConnectionState)
+                WorkChatGlassCircleLabel(systemName: DuoToolTab.chatInfo.symbolName, glyphSize: 16)
+              }
+            }
+          )
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Side-by-Side Header Comparison")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .padding(.horizontal, 16)
+
+          WorkChatGlassHeader(
+            title: "Try now",
+            subtitle: Brand.cloudName,
+            connectionState: .connected,
+            onBack: {},
+            trailingControls: { previewCloudBadge(state: .connected) }
+          )
+
+          WorkChatGlassHeader(
+            title: "Try now",
+            subtitle: Brand.cloudName,
+            connectionState: .reconnecting,
+            onBack: {},
+            trailingControls: { previewCloudBadge(state: .reconnecting) }
+          )
+        }
+
+        VStack(alignment: .leading, spacing: 12) {
+          Text("Merged Turn Error Blocks")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+
+          Text("1 · Collapsed CLI error")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+          WorkTurnErrorBlockView(
+            card: rawCliErrorCard,
+            detailsExpanded: false,
+            onRetry: {},
+            onSwitchModel: {}
+          )
+
+          Text("2 · Expanded details")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+          WorkTurnErrorBlockView(
+            card: rawCliErrorCard,
+            detailsExpanded: true,
+            onRetry: {},
+            onSwitchModel: {}
+          )
+
+          Text("3 · GitHub sign-in expired")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+          WorkTurnErrorBlockView(
+            card: githubAuthErrorCard,
+            detailsExpanded: false,
+            onRetry: {},
+            onSwitchModel: {},
+            onConnectGitHub: {}
+          )
+        }
+        .padding(.horizontal, 16)
+
+        VStack(alignment: .leading, spacing: 8) {
+          Toggle("Has unsent draft while reconnecting", isOn: $hasDraft)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+
+          if liveConnectionState != .connected && hasDraft {
+            Text("Draft stays here · send once reconnected")
+              .font(.caption2)
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
+              .padding(.horizontal, 6)
+              .transition(.opacity)
+          }
+        }
+        .padding(.horizontal, 16)
+      }
+      .padding(.vertical, 16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+
+#Preview("Turn Error & Reconnecting") {
+  WorkChatErrorAndReconnectingPreviewHarness()
+    .preferredColorScheme(.dark)
 }
 #endif

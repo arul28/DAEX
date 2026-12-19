@@ -5814,13 +5814,17 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
 
       // Repeated ticks after the move must not spend a turn on an empty
       // review from our reply or a timestamp-only edit to a bot summary.
-      const pr = { ...service.listAll().find(row => row.id === "pr-77")!, headSha: "head-77", checksStatus: "passing" as const };
+      const pr = { ...service.listAll().find(row => row.id === "pr-77")!, headSha: "head-77", checksStatus: "pending" as const };
       const posted = "2026-12-06T00:03:00Z";
       const comment = {
         id: "issue:bot", author: "coderabbitai", authorIsBot: true, authorAvatarUrl: null,
         source: "issue" as const, body: "Review in progress", createdAt: posted, updatedAt: posted,
         path: null, line: null, url: null,
       };
+      const inline = { ...comment, id: "review:bot", source: "review" as const, body: "Inline finding" };
+      const delayed = Promise.withResolvers<typeof pr[]>();
+      const refreshing = Promise.withResolvers<void>();
+      let first = true;
       service.chatWatchStore.recordAdeComment("pr-77", `reply-review:${posted}:daex`);
       const messageSession = vi.fn(async () => {});
       const watchLogger = makeLogger();
@@ -5828,17 +5832,33 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         logger: watchLogger,
         sessionService: { get: () => ({ toolType: "claude-chat" }) },
         prService: {
-          chatWatchStore: service.chatWatchStore, listAll: () => [pr], refresh: async () => [pr],
-          getChecks: async () => [], getComments: async () => [comment],
+          chatWatchStore: service.chatWatchStore, listAll: () => [pr],
+          refresh: async () => {
+            if (!first) return [pr];
+            first = false;
+            refreshing.resolve();
+            return delayed.promise;
+          },
+          getChecks: async () => [], getComments: async () => [comment, inline],
           getReviews: async () => [{ reviewer: "daex", reviewerAvatarUrl: null, state: "commented", body: null, submittedAt: posted }],
         },
         messageSession, emitPrEvent: () => {},
       });
       try {
+        // Both batches captured the upgraded watch. The slower refresh must
+        // see the faster batch's committed cursor when it enters the worker.
+        const stale = service.chatWatchStore.getForPair("pr-77", "chat-1")!;
+        const slow = watcher.evaluate();
+        await refreshing.promise;
         await watcher.evaluate({ force: true });
+        delayed.resolve([{ ...pr, headSha: "stale-head", mergeConflicts: true }]);
+        await slow;
+        expect(service.chatWatchStore.commitPass({
+          watchId: stale.id, expectedStartedAt: stale.startedAt, expectedPassSeq: 0, state: stale.state,
+        })).toBe(false);
         expect(watchLogger.warn).not.toHaveBeenCalled();
         expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
-          stoppedAt: null, state: { remarkIds: ["issue:bot"] },
+          stoppedAt: null, state: { headSha: "head-77", remarkIds: ["issue:bot", "review:bot"] },
         });
         expect(messageSession).toHaveBeenCalledTimes(1);
         comment.updatedAt = new Date(Date.parse(posted) + 1000).toISOString();
@@ -5848,6 +5868,14 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         comment.updatedAt = new Date(Date.parse(posted) + 2000).toISOString();
         await watcher.evaluate({ force: true });
         expect(messageSession).toHaveBeenCalledTimes(2);
+        pr.headSha = "next-head";
+        inline.updatedAt = new Date(Date.parse(posted) + 3000).toISOString();
+        await watcher.evaluate({ force: true });
+        expect(messageSession).toHaveBeenCalledTimes(2);
+        inline.body = "Updated finding";
+        inline.updatedAt = new Date(Date.parse(posted) + 4000).toISOString();
+        await watcher.evaluate({ force: true });
+        expect(messageSession).toHaveBeenCalledTimes(3);
       } finally {
         watcher.dispose();
       }

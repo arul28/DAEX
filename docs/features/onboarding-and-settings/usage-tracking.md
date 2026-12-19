@@ -581,7 +581,10 @@ it off).
 - `daex router shadow | routes | pick | refresh | efficiency` and `daex models
   catalog | sheet` read it (`usage.getRouterShadowSummary`,
   `usage.getRouterEfficiency`, `usage.getModelCatalog`, `usage.getModelSheet`).
-  None changes routing.
+  None changes routing. `daex models --provider antigravity` filters the local
+  inventory, which stays available without registry ratings (`profile: null`).
+  `daex harness routes` lists cross-harness choices for `--via` and names
+  signed-in providers that run directly with `--provider` and `--model`.
 - Efficiency replays the turn ledger, changing route only at free switch points
   (first turn, after compaction, after cache expiry, a user model change).
 - Known limits: burn rates count DAEX turns only, so cross-plan picks are not

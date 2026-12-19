@@ -586,6 +586,7 @@ changes. Sources: `shared/prWatch.ts`, `prChatWatchStore.ts`,
 `prWatchService.ts`, `PrWatchPill.tsx`, `PrWatchWakeLine.tsx` (iOS
 `WorkPrWatchWakeLine`).
 
+- Overlapping refreshes share the latest committed watch cursor. An inline review comment with the same ID and body stays quiet across pushes. An edited review bot finding can still wake the chat.
 - Armed from the header pill menu, `daex prs watch|ship|unwatch <pr>` (default `$ADE_CHAT_SESSION_ID`), or the CTO tool `watchPullRequest`. Actions `pr.setChatWatch` (`mode: null` stops) and `pr.getChatWatches` on IPC, preload, web and sync. Only a DAEX chat. A PR attached to a lane here is watched by its row, and watching links the chat; unlinking stops the watch. An open PR of this project's repository with no row here (its lane is on another machine, or outside DAEX) is watched by its `gh:` id (owner and repository in lower case, so every form names one watch): each pass reads it from GitHub (`getUnmappedPrSummary`, checks only for the head it reports) and links nothing; DAEX's own comments on it are recorded under that id. Before the first read answers, rest snapshots and deadlines use a stub from the id and the watch's recorded head. A PR GitHub refuses for good (404, 410, no access) goes through the unreadable-PR policy (a grace, then a last wake), not a silent stop. Once the PR gets a row here, stopping or arming by either id ends the `gh:` watch, so one PR never wakes a chat twice; arming by the row carries what the `gh:` watch had already told. Any form that names another repository is refused.
 - **Wakes on**: each failing check; required checks passing; new comments and reviews from people and agent reviewers (not deploy/CI/dependency bots); a review bot editing its comment; a new conflict; merge or close; no CI on a head for 10 minutes (`PR_WATCH_NO_CHECKS_GRACE_MS`); removal from the merge queue. Comments DAEX posted (`pull_request_ade_comments`) never wake it.
 - **Duplicate updates** spend no wake when a review bot changes only the timestamp on its top-level summary for the same commit. A new body, inline finding or changed commit remains eligible. For a DAEX thread reply, the watcher also ignores the matching empty review wrapper if GitHub supplies its author and submission time.
@@ -615,6 +616,11 @@ A description reads as a Brief when it has at least two known parts: **Why**,
 (`shared/prBrief.ts`) returns null when a cut would break the markdown. DAEX
 stores nothing beside the text. `prBriefHints` prints advice in
 `daex prs create` / `daex prs body` and never refuses.
+
+`daex prs title <pr> "New title"` also accepts `--title`. The CLI and
+`pr_update_body` strip a leading UTF-8 BOM and reject blank descriptions.
+To clear one, use `daex prs body <pr> --body "" --allow-empty` or pass
+`allowEmpty: true` with an empty body to the tool.
 
 ### Proof in the PR text
 

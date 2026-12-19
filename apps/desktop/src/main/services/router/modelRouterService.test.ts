@@ -462,6 +462,32 @@ afterEach(() => {
 });
 
 describe("shadow router service", () => {
+  it("recovers an empty native catalog without registry data and isolates an in-flight read across refresh", async () => {
+    const status: ModelRegistryStatus = { source: "worker", generatedAt: null, fetchedAt: null, lastError: "offline", models: 0, agents: 0 };
+    const old = Promise.withResolvers<AgentChatModelInfo[]>();
+    let inventory = Promise.resolve<AgentChatModelInfo[]>([]);
+    const service = createModelRouterService({
+      usageDir: makeDir(),
+      registry: { getSnapshot: () => null, refresh: async () => status, status: () => status },
+      getAvailableModels: async (provider) => provider === "antigravity" ? inventory : [],
+      readTurns: async () => [], readQuotaSamples: async () => [],
+    });
+    try {
+      expect((await service.catalog()).catalog.models).toHaveLength(0);
+      inventory = old.promise;
+      const stale = service.catalog();
+      await service.refreshRegistry({ force: true });
+      inventory = Promise.resolve([catalogModel("antigravity", "gemini").info]);
+      const fresh = await service.catalog();
+      old.resolve([catalogModel("antigravity", "previous").info]);
+      await stale;
+      expect(fresh.catalog.models).toMatchObject([{ harness: "antigravity", modelId: "gemini", profile: null }]);
+      expect((await service.catalog({ provider: "antigravity" })).catalog).toEqual(fresh.catalog);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("records what a subagent ran, with its brief and reported effort, when it finishes", async () => {
     const dir = makeDir();
     const service = makeService({ dir, snapshot: baseSnapshot() });

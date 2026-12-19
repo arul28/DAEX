@@ -1343,33 +1343,54 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
   return .server(status, message: message)
 }
 
-/// The one-tap way out of a GitHub access refusal on a cloud start: the
-/// button's words and the GitHub page it opens. `repo_not_selected` opens the
-/// installation's repo picker; else the app's install page.
+/// The one-tap way out of a GitHub access refusal on a cloud start: either
+/// connecting the account's GitHub App via in-app OAuth (`git_credential_missing`)
+/// or opening the targeted GitHub install/repo-picker page (`github_app_not_installed`,
+/// `repo_not_selected`).
 struct CloudGitHubRefusalAction: Equatable {
+  enum Kind: Equatable {
+    case connectOAuth
+    case openInstallURL(URL)
+  }
+
   let label: String
-  let url: URL
+  let kind: Kind
+
+  /// Targeted GitHub page for install/manage actions (or fallback install URL).
+  var url: URL {
+    switch kind {
+    case .openInstallURL(let url): return url
+    case .connectOAuth: return adeGitHubAppInstallURL
+    }
+  }
 
   static let codes: Set<String> = ["github_app_not_installed", "git_credential_missing"]
 
+  init(label: String, kind: Kind) {
+    self.label = label
+    self.kind = kind
+  }
+
   init(label: String, url: URL) {
     self.label = label
-    self.url = url
+    self.kind = .openInstallURL(url)
   }
 
   /// Nil for a refusal that isn't about GitHub access.
   init?(code: String, reason: String?, installUrl: String?, actionLabel: String?) {
     guard Self.codes.contains(code) else { return nil }
-    let defaultLabel: String
-    if reason == "repo_not_selected" {
-      defaultLabel = "Select repo on GitHub"
-    } else if code == "github_app_not_installed" || reason == "app_not_installed" {
-      defaultLabel = "Install on GitHub"
+    let parsedURL = installUrl
+      .flatMap { URL(string: $0) }
+      .flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil }
+    let opensInstallPage = code == "github_app_not_installed"
+      || reason == "app_not_installed"
+      || reason == "repo_not_selected"
+    if opensInstallPage {
+      let defaultLabel = reason == "repo_not_selected" ? "Select repo on GitHub" : "Install on GitHub"
+      self.init(label: actionLabel ?? defaultLabel, kind: .openInstallURL(parsedURL ?? adeGitHubAppInstallURL))
     } else {
-      defaultLabel = "Connect GitHub"
+      self.init(label: actionLabel ?? "Connect GitHub", kind: .connectOAuth)
     }
-    let url = installUrl.flatMap { URL(string: $0) }.flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil } ?? adeGitHubAppInstallURL
-    self.init(label: actionLabel ?? defaultLabel, url: url)
   }
 }
 

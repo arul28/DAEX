@@ -1,7 +1,12 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { CaretRight } from "@phosphor-icons/react";
 import { useBannerDismissals } from "../../../lib/bannerDismiss";
+import {
+  trackAppBannerClicked,
+  trackAppBannerDismissed,
+  trackAppBannerShown,
+} from "../../../lib/bannerAnalytics";
 import { FLOATS_OVER_BROWSER_PROPS } from "../overlayState";
 import { Z_LAYERS } from "../zLayers";
 import { Banner, isDurableDismiss } from "./Banner";
@@ -25,7 +30,7 @@ import { NOTICE_TONE_RANK } from "./noticeTones";
  * they start to the right of the project sidebar instead of across it.
  */
 
-const MAX_DOCKED = 2;
+const MAX_DOCKED = 1;
 const MAX_FLOATING = 2;
 
 function byPriority(a: AppBannerEntry, b: AppBannerEntry): number {
@@ -42,14 +47,17 @@ export function AppBannerHost(): JSX.Element | null {
   const [expanded, setExpanded] = useState(false);
   const anchor = useAppBannerAnchor();
 
-  const { docked, floating } = useMemo(() => {
+  const { docked, visible, overflow, floating } = useMemo(() => {
     const live = entries.filter(
       (entry) =>
         !(isDurableDismiss(entry.model.dismiss) &&
           dismissals.isDismissed(entry.model.dismiss.key, entry.model.dismiss.fingerprint)),
     );
+    const nextDocked = live.filter((entry) => entry.placement === "docked").sort(byPriority);
     return {
-      docked: live.filter((entry) => entry.placement === "docked").sort(byPriority),
+      docked: nextDocked,
+      visible: nextDocked.slice(0, MAX_DOCKED),
+      overflow: nextDocked.slice(MAX_DOCKED),
       floating: live
         .filter((entry) => entry.placement === "floating")
         .sort(byPriority)
@@ -58,12 +66,41 @@ export function AppBannerHost(): JSX.Element | null {
   }, [entries, dismissals]);
 
   const handleDurableDismiss = useCallback(
-    (d: { key: string; fingerprint: string }) => dismissals.dismiss(d.key, d.fingerprint),
+    (d: { key: string; fingerprint: string }) => {
+      dismissals.dismiss(d.key, d.fingerprint);
+    },
     [dismissals],
   );
 
-  const visible = docked.slice(0, MAX_DOCKED);
-  const overflow = docked.slice(MAX_DOCKED);
+  const renderBannerEntry = (
+    entry: (typeof docked)[number],
+    layout: "docked" | "floating",
+  ) => (
+    <div
+      key={entry.id}
+      {...(layout === "floating" ? FLOATS_OVER_BROWSER_PROPS : undefined)}
+      style={layout === "floating" ? { pointerEvents: "auto", maxWidth: "100%" } : undefined}
+      onClickCapture={(event) => {
+        if ((event.target as HTMLElement | null)?.closest?.("a[href]")) {
+          trackAppBannerClicked(entry.model);
+        }
+      }}
+    >
+      <Banner
+        model={entry.model}
+        layout={layout}
+        onDurableDismiss={handleDurableDismiss}
+        onActionClick={() => trackAppBannerClicked(entry.model)}
+        onDismissed={() => trackAppBannerDismissed(entry.model)}
+      />
+    </div>
+  );
+
+  useEffect(() => {
+    for (const entry of [...visible, ...(expanded ? overflow : []), ...floating]) {
+      trackAppBannerShown(entry.model);
+    }
+  }, [visible, expanded, overflow, floating]);
 
   if (docked.length === 0 && floating.length === 0) return null;
 
@@ -78,9 +115,7 @@ export function AppBannerHost(): JSX.Element | null {
           data-testid="app-banner-dock"
           style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0, margin: "6px 8px 0" }}
         >
-          {visible.map((entry) => (
-            <Banner key={entry.id} model={entry.model} layout="docked" onDurableDismiss={handleDurableDismiss} />
-          ))}
+          {visible.map((entry) => renderBannerEntry(entry, "docked"))}
           {overflow.length > 0 ? (
             <>
               <button
@@ -112,11 +147,7 @@ export function AppBannerHost(): JSX.Element | null {
                 />
                 {expanded ? "Show fewer" : `${overflow.length} more notice${overflow.length === 1 ? "" : "s"}`}
               </button>
-              {expanded
-                ? overflow.map((entry) => (
-                    <Banner key={entry.id} model={entry.model} layout="docked" onDurableDismiss={handleDurableDismiss} />
-                  ))
-                : null}
+              {expanded ? overflow.map((entry) => renderBannerEntry(entry, "docked")) : null}
             </>
           ) : null}
         </div>
@@ -140,11 +171,7 @@ export function AppBannerHost(): JSX.Element | null {
             pointerEvents: "none",
           }}
         >
-          {floating.map((entry) => (
-            <div key={entry.id} {...FLOATS_OVER_BROWSER_PROPS} style={{ pointerEvents: "auto", maxWidth: "100%" }}>
-              <Banner model={entry.model} layout="floating" onDurableDismiss={handleDurableDismiss} />
-            </div>
-          ))}
+          {floating.map((entry) => renderBannerEntry(entry, "floating"))}
         </div>
       ) : null}
     </div>

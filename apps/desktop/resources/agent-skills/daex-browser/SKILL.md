@@ -23,6 +23,10 @@ daex browser fill --tab <id> --selector "input[name=email]" "ada@example.com" --
 daex browser text --tab <id> --text
 ```
 
+For a local HTML page use `daex browser open --file <path>` on the desktop with the worktree. It serves the page and relative assets below its directory on a temporary loopback URL. Close the tab when done. Direct `file://` navigation is blocked.
+
+For touch emulation, `click` and its alias `tap` send a touch tap for a single left click. For tests that need continuous animation frames, open with `--keep-rendering` or show the tab with `--panel`. Idle hidden tabs normally stop drawing after three seconds. Close the tab or reopen without the flag to save CPU.
+
 For sign-ins try `signin --tab <id>` first; never ask for passwords in chat. Hand off CAPTCHAs/private steps with blocking `handoff --tab <id> --reason "…"` (waits until hand-back; don't use `daex ui wait` for `handoff_active`). On `human_hold_active` wait via `daex ui wait --text`, then re-observe. Use `--profile <name>` or `--isolated` for test accounts. Use `attach` for the user's own browser **only** when explicitly asked, name machine + tab, and `detach` afterward.
 
 ## Read on demand (`references/`)

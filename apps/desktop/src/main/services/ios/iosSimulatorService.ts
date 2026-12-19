@@ -206,6 +206,7 @@ import { APPLE_RELEASES_FEED_URL, createAppleRuntimeManager, type AppleRuntimeMa
 import { createXcodeDerivedData, type XcodeDerivedData } from "./xcodeDerivedData";
 import { looksLikeAdeDeviceName, readAppleDeviceMarker } from "./appleDeviceMarker";
 
+import { withDeadline } from "../shared/withTimeout";
 import { appleAppOnDevice, appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import {
   CODESIGN_DETRITUS_NEXT_ACTION,
@@ -4449,6 +4450,18 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return laneRoot ?? resolveProjectRoot(null);
   };
 
+  // Release and Expo accept synchronous DerivedData callbacks. Resolve
+  // provider mounts first, before handing them the build root.
+  const prepareBuildCache = async (root: string, laneId?: string | null, scopeRoot = root, use: "simulator" | "sibling" = "simulator"): Promise<string> => {
+    const owner = laneId ? await resolveLaneRoot(laneId).catch(() => null) : null;
+    return appleLaneBuildDerivedDataPath(root, owner ?? scopeRoot, use);
+  };
+  const resolveBuildRoot = async (scope: RootScope): Promise<string> => {
+    const root = await resolveScopedRoot(scope);
+    await prepareBuildCache(root, scope.laneId, root, "sibling");
+    return root;
+  };
+
   const resolveAgentProjectRoot = async (scope: RootScope & { agentCaller?: boolean }): Promise<string> => {
     if (!scope.agentCaller) return resolveScopedRoot(scope);
     const workspace = await resolveScopedRoot({ laneId: scope.laneId });
@@ -4673,7 +4686,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   const listBuiltLaunchTargets = async (projectRoot: string): Promise<IosSimulatorLaunchTarget[]> => {
-    const derivedDataPath = appleLaneBuildDerivedDataPath(projectRoot);
+    const derivedDataPath = await appleLaneBuildDerivedDataPath(projectRoot, projectRoot, "discovery");
     const productRoot = path.join(derivedDataPath, "Build", "Products", "Debug-iphonesimulator");
     const appBundles = await findAppBundles(productRoot);
     const targets: IosSimulatorLaunchTarget[] = [];
@@ -5733,6 +5746,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         source: "derived-data",
       };
     }
+    if (!target && launchArgs.scheme && !launchArgs.projectPath) {
+      const matches = targets.filter((candidate) => candidate.kind === "project" && candidate.scheme === launchArgs.scheme);
+      if (matches.length > 1) {
+        throw new AdeExpectedError(
+          `Scheme "${launchArgs.scheme}" matches multiple projects. Pass --project with one of: ${matches.map((match) => match.projectPath).join(", ")}.`,
+          "user",
+        );
+      }
+      target = matches[0] ?? null;
+    }
     if (!target && (launchArgs.projectPath || launchArgs.scheme)) {
       const projectPath = normalizeProjectPath(projectRoot, launchArgs.projectPath ?? ADE_IOS_PROJECT);
       if (!projectPath) {
@@ -5826,8 +5849,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     configuration: string,
     /** The caller asked for this configuration, rather than taking Debug. */
     configurationNamed: boolean,
+    derivedDataPath: string,
   ): Promise<string | null> => {
-    const derivedDataPath = appleLaneBuildDerivedDataPath(projectRoot);
     if (!target.projectPath || !target.scheme) {
       return target.appBundlePath;
     }
@@ -6029,6 +6052,40 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return getStatus({ laneId: rekeyed.laneId, chatSessionId: nextChatSessionId });
   };
 
+  const readFrontmost = async (udid: string): Promise<IosSimulatorForegroundApp> => {
+    let payload: Record<string, unknown>;
+    try {
+      payload = await helper().send({ type: "ax-frontmost", udid });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/frontmost application|not booted/i.test(message)) return null;
+      throw error;
+    }
+    const app = payload.app;
+    if (!app || typeof app !== "object") return null;
+    const bundleId = (app as { bundleId?: unknown }).bundleId;
+    if (typeof bundleId !== "string" || !bundleId || bundleId === "com.apple.springboard") return null;
+    const pid = (app as { pid?: unknown }).pid;
+    return { bundleId, pid: typeof pid === "number" && pid > 0 ? pid : null, checkedAt: nowIso() };
+  };
+
+  // simctl returns before AX stops reporting SpringBoard or the previous app.
+  // Readiness is advisory, including when the helper has not started yet.
+  const waitForLaunchForeground = async (udid: string, bundleId: string) => {
+    if (!helperToolInfo().present || helperClient?.refusedProtocol() != null) return;
+    const deadline = Date.now() + 1_000;
+    while (!disposed && Date.now() < deadline) {
+      try {
+        const app = await withDeadline(readFrontmost(udid), deadline - Date.now());
+        if (app?.bundleId === bundleId) break;
+      } catch (error) {
+        args.logger.warn("ios_simulator.launch_foreground_unavailable", { udid, error: getErrorMessage(error) });
+        break;
+      }
+      await delay(Math.min(100, Math.max(0, deadline - Date.now())));
+    }
+  };
+
   const launch = async (launchArgs: IosSimulatorLaunchArgs = {}): Promise<IosSimulatorLaunchResult> => {
     assertDarwin();
     // A launch belongs to the lane the caller named. An unnamed one (a folder
@@ -6200,7 +6257,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         emitLaunchProgress(launchId, "build-app", "skipped", "Build skipped.", buildSkippedDetail, buildStepExtra);
       }
       const appBundle = target.shouldBuild || target.shouldInstall
-        ? await buildProjectApp(target, device, projectRoot, buildConfiguration, Boolean(launchArgs.configuration?.trim()))
+        ? await buildProjectApp(target, device, projectRoot, buildConfiguration, Boolean(launchArgs.configuration?.trim()),
+          await prepareBuildCache(projectRoot, launchArgs.laneId, scopeRoot))
         : target.appBundlePath;
       emitLaunchProgress(
         launchId,
@@ -6298,6 +6356,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         env: childEnv,
         timeoutMs: 60_000,
       });
+      await waitForLaunchForeground(device.udid, bundleId);
+      if (disposed || runtime.activeLaunchId !== launchId || runtime.activeSession?.id !== session.id) {
+        throw new Error("This iOS simulator launch was superseded before it finished.");
+      }
       emitLaunchProgress(launchId, "launch-app", "complete", "App launched.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
       emitLaunchProgress(launchId, "ready", "complete", "iOS simulator drawer is ready.", device.name, { deviceUdid: device.udid, targetId: target.target.id });
       emit({ type: "session-started", session });
@@ -9313,7 +9375,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const targetUdid = extra?.udid ?? laneDevice?.udid ?? null;
     if (!targetUdid) throw new AdeExpectedError(AGENT_NO_LANE_DEVICE_MESSAGE, "user");
     const projectRoot = await resolveScopedRoot(installArgs);
-    const derivedDataPath = appleLaneBuildDerivedDataPath(projectRoot);
+    const derivedDataPath = await prepareBuildCache(projectRoot, installArgs.laneId);
     const busy = laneAppInstalls.has(runtime.key)
       ? "another install"
       : runtime.activeLaunchId
@@ -9352,7 +9414,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         );
       }
       const configurationNamed = Boolean(installArgs.configuration?.trim());
-      const appBundle = await buildProjectApp(target, device, projectRoot, configuration, configurationNamed || installArgs.build === false);
+      const appBundle = await buildProjectApp(target, device, projectRoot, configuration, configurationNamed || installArgs.build === false, derivedDataPath);
       if (!appBundle) {
         throw new AdeExpectedError(
           installArgs.build === false
@@ -9510,7 +9572,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // A `project.yml` with no project gets one from XcodeGen first, as for a launch.
     const generatedXcodeProjects = await generateXcodeGenProjects(projectRoot, xcodeGenOptions(testArgs));
     const { projectPath, scheme, bundleId } = await resolveTestTarget(testArgs, projectRoot);
-    const derivedDataPath = appleLaneBuildDerivedDataPath(projectRoot);
+    const derivedDataPath = await prepareBuildCache(projectRoot, testArgs.laneId, scopeRoot);
     testRunInFlight = { laneKey: runtime.key, label: `lane ${runtime.key}, scheme ${scheme}` };
     // The DerivedData is the run's from here, before the device boot, which
     // takes tens of seconds: an install or a cleaner during the boot sees it.
@@ -10058,7 +10120,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const expo = (): ExpoPreviewService => {
     expoPreviewService ??= createExpoPreviewService({
       logger: args.logger,
-      resolveRoot: resolveScopedRoot,
+      resolveRoot: resolveBuildRoot,
       launch,
       openUrl: (urlArgs) => api.openUrl(urlArgs),
       waitForElement: (elementArgs) => api.waitForElement(elementArgs),
@@ -10583,7 +10645,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         : releaseArgs;
       return await runAppleLocalRelease(effectiveArgs, {
         logger: args.logger,
-        resolveRoot: resolveScopedRoot,
+        resolveRoot: resolveBuildRoot,
         derivedDataPath: (buildRoot) => path.join(path.dirname(appleLaneDerivedDataPath(buildRoot)), "ReleaseDerivedData"),
         run: (command, commandArgs, options) => run(command, commandArgs, options),
         readCredential: args.readAppStoreConnectCredential ?? (() => ({ state: "missing" })),
@@ -10654,26 +10716,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     ): Promise<IosSimulatorForegroundApp> => {
       assertDarwin();
       const udid = await resolveControlDeviceUdid(arg.deviceUdid, resolveRuntime(arg));
-      const readFrontmost = async (): Promise<IosSimulatorForegroundApp> => {
-        let payload: Record<string, unknown>;
-        try {
-          payload = await helper().send({ type: "ax-frontmost", udid });
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (/frontmost application|not booted/i.test(message)) return null;
-          throw error;
-        }
-        const app = payload.app;
-        if (!app || typeof app !== "object") return null;
-        const bundleId = (app as { bundleId?: unknown }).bundleId;
-        if (typeof bundleId !== "string" || !bundleId || bundleId === "com.apple.springboard") return null;
-        const pid = (app as { pid?: unknown }).pid;
-        return { bundleId, pid: typeof pid === "number" && pid > 0 ? pid : null, checkedAt: nowIso() };
-      };
       const waitMs = Math.min(Math.max(Number(arg.waitMs) || 0, 0), 30_000);
       const deadline = Date.now() + waitMs;
       for (;;) {
-        const app = await readFrontmost();
+        const app = await readFrontmost(udid);
         if (app || Date.now() >= deadline) return app;
         await delay(Math.min(500, Math.max(0, deadline - Date.now())));
       }

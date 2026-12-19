@@ -85,7 +85,7 @@ function commandFailure(result: { stdout: string; stderr: string; tail: string }
   return { diskFull: false, text: enospc || failureExcerpt(result) };
 }
 import { stripHostRuntimeEnv } from "../shared/hostRuntimeEnv";
-import { augmentProcessPathWithShellAndKnownCliDirs, setPathEnvValue } from "../ai/cliExecutableResolver";
+import { augmentProcessPathWithShellAndKnownCliDirsAsync, setPathEnvValue } from "../ai/cliExecutableResolver";
 
 import type { Logger } from "../logging/logger";
 import {
@@ -221,9 +221,9 @@ function resolveShellInvocation(commandLine: string, env: NodeJS.ProcessEnv): Sp
  * The host-only keys go too: `ELECTRON_RUN_AS_NODE` left in an install made any
  * Electron binary a package's install script starts run as plain Node.
  */
-function laneSetupProcessEnv(overrides: Record<string, string> = {}): NodeJS.ProcessEnv {
+async function laneSetupProcessEnv(overrides: Record<string, string> = {}): Promise<NodeJS.ProcessEnv> {
   const env: NodeJS.ProcessEnv = { ...process.env, ...overrides };
-  setPathEnvValue(env, augmentProcessPathWithShellAndKnownCliDirs({
+  setPathEnvValue(env, await augmentProcessPathWithShellAndKnownCliDirsAsync({
     env,
     includeInteractiveShell: true,
     preferShellOrder: true,
@@ -615,17 +615,20 @@ export function createLaneEnvironmentService({
     });
   }
 
-  function execCommand(
+  async function execCommand(
     command: string[],
     cwd: string,
     timeoutMs = 120_000,
-    options: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void } = {}
+    options: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void; laneId?: string } = {}
   ): Promise<SpawnResult> {
     const [cmd, ...args] = command;
     if (!cmd) {
-      return Promise.resolve({ exitCode: 1, stdout: "", stderr: "Missing command", tail: "" });
+      return { exitCode: 1, stdout: "", stderr: "Missing command", tail: "" };
     }
-    const env = laneSetupProcessEnv();
+    const env = await laneSetupProcessEnv();
+    if (options.laneId && processes.isCleanupRequested(options.laneId)) {
+      return { exitCode: 1, stdout: "", stderr: CANCELLED_FOR_CLEANUP_MESSAGE, tail: CANCELLED_FOR_CLEANUP_MESSAGE };
+    }
     return runSpawn(resolveCliSpawnInvocation(cmd, args, env), cwd, env, timeoutMs, options);
   }
 
@@ -690,7 +693,7 @@ export function createLaneEnvironmentService({
       args.push(...docker.services);
     }
 
-    return execCommand(["docker", ...args], worktreePath, 300_000);
+    return execCommand(["docker", ...args], worktreePath, 300_000, { laneId });
   }
 
   // Any command runs here, like the setup script beside it. Both come only
@@ -866,7 +869,7 @@ export function createLaneEnvironmentService({
         }
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
-        execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine }));
+        execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine, laneId }));
       if (processes.isCleanupRequested(laneId)) {
         failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
         break;
@@ -971,8 +974,8 @@ export function createLaneEnvironmentService({
   }
 
   /** The env setup commands run in: the lane's variables, and the primary checkout's path when asked for. */
-  function setupScriptEnv(resolved: ResolvedSetupScript, laneVars: Record<string, string>): NodeJS.ProcessEnv {
-    const env = laneSetupProcessEnv(laneVars);
+  async function setupScriptEnv(resolved: ResolvedSetupScript, laneVars: Record<string, string>): Promise<NodeJS.ProcessEnv> {
+    const env = await laneSetupProcessEnv(laneVars);
     if (resolved.injectPrimaryPath) {
       // The primary lane's root is the project checkout ADE manages lanes from.
       env.PRIMARY_WORKTREE_PATH = projectRoot;
@@ -1036,6 +1039,7 @@ export function createLaneEnvironmentService({
     timeoutMs: number,
   ): Promise<string | null> {
     for (const command of commands) {
+      if (processes.isCleanupRequested(laneId)) return CANCELLED_FOR_CLEANUP_MESSAGE;
       const result = await timedCommand(progress, step, command.label, (onLine) =>
         runSpawn(command.invocation, worktreePath, env, timeoutMs, { guardMemory: true, lowPriority: true, onLine }));
       if (result.stoppedForMemory) {
@@ -1084,7 +1088,8 @@ export function createLaneEnvironmentService({
     laneVars: Record<string, string>,
     laneId: string,
   ): Promise<string | null> {
-    const env = setupScriptEnv(resolved, laneVars);
+    const env = await setupScriptEnv(resolved, laneVars);
+    if (processes.isCleanupRequested(laneId)) return CANCELLED_FOR_CLEANUP_MESSAGE;
     const commands: SetupInvocation[] = declared.commands.map(
       (line) => ({ label: line, invocation: resolveShellInvocation(line, env) }),
     );

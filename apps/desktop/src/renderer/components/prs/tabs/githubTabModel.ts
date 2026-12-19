@@ -6,6 +6,7 @@ import type {
   PrWithConflicts,
 } from "../../../../shared/types";
 import { syntheticGithubPrId } from "../../../../shared/types/prs";
+import { isMissingGithubAuthError } from "../../../lib/githubIntegrationStatus";
 import { BRAND } from "../../../../shared/brand";
 import { GITHUB_ORIGIN_UNKNOWN_MESSAGE } from "../../../../shared/githubRemote";
 import { GITHUB_PR_FILTER_ME } from "../../../../shared/githubPrSearch";
@@ -157,8 +158,8 @@ export function formatGitHubSnapshotError(err: unknown): GitHubReadNotice {
       kind: "origin_unknown",
     };
   }
-  if (/github (token|auth) missing/i.test(message)) {
-    return { text: "Connect GitHub in Settings with gh auth or a PAT to sync pull requests.", kind: "failure" };
+  if (isMissingGithubAuthError(message)) {
+    return { text: "Connect GitHub in Settings to sync pull requests.", kind: "failure" };
   }
   if (/rate limit/i.test(message)) {
     const resets = /resets at ([^)]+)\)/i.exec(message)?.[1]?.trim();

@@ -64,7 +64,7 @@ export function dryRunPreflightResult(input: {
       "Dry run passed: no archive was built and nothing was uploaded.",
       input.exportOnly
         ? "Re-run without --dry-run to export a signed .ipa locally."
-        : "Re-run without --dry-run to archive, sign, and upload to App Store Connect (TestFlight).",
+        : "Replace --dry-run with --upload to archive, sign, and upload to App Store Connect (TestFlight).",
     ];
   return {
     ok: failed.length === 0,

@@ -13,7 +13,7 @@ import { appRecordChecks, isPlaceholderBundleId, type AscAppRecordLookup } from 
  * `daex apple release` on a local Mac or a peer Mac (`--machine "<Mac>"`).
  *
  * `--machine cloud` is handled earlier in `cli.ts` (`cliCloudIphone.ts`) and
- * stays 100% unchanged.
+ * uses the same explicit action guard.
  */
 
 export type ParsedAppleReleasePayload = {
@@ -91,10 +91,20 @@ const VALUE_FLAGS: Readonly<Record<string, string>> = {
 const BOOLEAN_FLAGS: Readonly<Record<string, string>> = {
   "--install": "install",
   "--export-only": "exportOnly",
+  "--upload": "testflight",
   "--testflight": "testflight",
   "--dry-run": "dryRun",
   "--clean": "clean",
 };
+
+function requireReleaseAction(flags: ParsedAppleReleasePayload, createUsageError: (message: string) => Error): void {
+  if (flags.testflight || flags.exportOnly || flags.dryRun) return;
+  throw createUsageError(
+    "apple release archives the app and uploads it to TestFlight. "
+    + "Choose --upload (alias --testflight), --export-only (Mac only), or --dry-run. "
+    + `To give up a simulator lease, use ${BRAND.CLI} apple lease release. Use ${BRAND.CLI} apple shutdown to end the session or ${BRAND.CLI} apple stop to power off the device.`,
+  );
+}
 
 const PATH_FIELDS: ReadonlySet<keyof ParsedAppleReleasePayload> = new Set([
   "path",
@@ -137,8 +147,9 @@ export function parseAppleReleaseFlags(
     throw createUsageError("apple release: pass --workspace or --project, not both.");
   }
   if (payload.exportOnly && payload.testflight) {
-    throw createUsageError("apple release: pass --export-only or --testflight, not both.");
+    throw createUsageError("apple release: pass --export-only or --upload (--testflight), not both.");
   }
+  requireReleaseAction(payload, createUsageError);
   return payload;
 }
 
@@ -241,7 +252,7 @@ export function parseCloudAppleReleaseFlags(
   const command = "apple release --machine cloud";
   const parsed = parseStrictFlags(command, args, {
     values: { ...CLOUD_RELEASE_VALUE_FLAGS, "--team": "team", "--lane": "lane", "--lane-id": "lane" },
-    booleans: { "--clean": "clean", "--testflight": "testflight", "--dry-run": "dryRun" },
+    booleans: { "--clean": "clean", "--upload": "testflight", "--testflight": "testflight", "--dry-run": "dryRun" },
     refused: Object.fromEntries([...CLOUD_RELEASE_MAC_ONLY].map((flag) => [
       flag,
       `${BRAND.CLI} apple release ${flag} is only supported on a local or paired Mac, not --machine cloud. Run without --machine cloud (or pass --machine "<Mac>").`,
@@ -270,7 +281,8 @@ export function parseCloudAppleReleaseFlags(
       return key === "path" ? toWirePath(value, flag, { targetMachine: "cloud", createUsageError }) : value;
     },
   });
-  const { testflight: _testflight, ...flags } = parsed.flags;
+  requireReleaseAction(parsed.flags, createUsageError);
+  const flags = parsed.flags;
   return {
     ...(parsed.values as Omit<ParsedCloudAppleRelease, "clean" | "dryRun">),
     ...(flags.clean ? { clean: true } : {}),
@@ -389,7 +401,7 @@ export function cloudReleaseDryRunResult(input: {
     checks,
     warnings: ["Signing is checked only by a real build; a Mac dry run (--machine \"<Mac>\") also reads the project's signing settings."],
     nextSteps: ok
-      ? [`${BRAND.CLI} apple release --machine cloud (builds, signs and uploads to App Store Connect)`]
+      ? [`${BRAND.CLI} apple release --upload --machine cloud (builds, signs and uploads to App Store Connect)`]
       : ["Fix the failed checks above, then run the dry run again."],
   };
 }
@@ -443,6 +455,6 @@ export function cloudReleaseTeamRefusal(status: unknown, projectKeys: readonly s
   const label = (team: AscTeamSummary | undefined, fallback: string): string =>
     typeof team?.teamName === "string" && team.teamName ? team.teamName : fallback;
   return `This project is bound to the App Store Connect team "${label(bound, boundId)}", but ${BRAND.CLOUD_NAME} releases sign with your default team `
-    + `"${label(defaultTeam, String(defaultTeam.id ?? "default"))}". Nothing was uploaded. Release on a Mac (${BRAND.CLI} apple release --machine "<Mac>"), which uses the bound team, `
+    + `"${label(defaultTeam, String(defaultTeam.id ?? "default"))}". Nothing was uploaded. Release on a Mac (${BRAND.CLI} apple release --upload --machine "<Mac>"), which uses the bound team, `
     + `or make "${label(bound, boundId)}" the default in ${BRAND.NAME} Settings › Integrations › App Store Connect.`;
 }

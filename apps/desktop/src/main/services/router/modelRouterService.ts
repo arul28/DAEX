@@ -19,20 +19,23 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import type { AgentChatEvent, AgentChatModelInfo, AgentChatProvider } from "../../../shared/types/chat";
+import { CHAT_PROVIDER_IDS, type AgentChatEvent, type AgentChatModelInfo, type AgentChatProvider } from "../../../shared/types/chat";
 import type { AdeQuotaSample, AdeTurnUsageRecord } from "../../../shared/types/turnUsage";
 import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 import type { Logger } from "../logging/logger";
 import { isSubagentSpawnToolName } from "../chat/sessionActivityDetector";
 import { getErrorMessage } from "../shared/utils";
 import { estimateQuotaBurnRates } from "../usage/quotaBurnRate";
-import { buildUserModelCatalog, emptyUserModelCatalog, type UserModelCatalog } from "./modelCatalog";
+import { MODEL_REGISTRY_AA_ATTRIBUTION, MODEL_REGISTRY_SCHEMA_VERSION, type ModelRegistrySnapshot } from "../../../shared/routerRegistry";
+import { providerLoginGeneration } from "../ai/providerLoginChanged";
+import { buildUserModelCatalog, type UserModelCatalog } from "./modelCatalog";
 import { buildModelSheet, type ModelSheet } from "./modelSheet";
 import type { ModelRegistryStatus, ModelRegistryStore } from "./modelRegistryStore";
 import {
   buildModelRoutes,
   findReferenceRoute,
   routeHarnessOf,
+  ROUTED_PROVIDERS,
   type CatalogModel,
   type ModelRoute,
 } from "./routeCatalog";
@@ -70,8 +73,14 @@ const PROMPT_KEEP_CHARS = 4_000;
 const MAX_PROMPTS = 200;
 /** Argument names a subagent-spawning tool carries its brief in, by provider. */
 const BRIEF_ARGS = ["prompt", "message", "instructions", "task"] as const;
-/** The catalog harnesses the router covers today. */
-const ROUTED_PROVIDERS: AgentChatProvider[] = ["claude", "codex", "opencode", "cursor"];
+// The registry supplies ratings, never the authority to list local models.
+const UNRATED: ModelRegistrySnapshot = {
+  schemaVersion: MODEL_REGISTRY_SCHEMA_VERSION,
+  generatedAt: "",
+  attribution: MODEL_REGISTRY_AA_ATTRIBUTION,
+  sources: { artificialAnalysis: { ok: false, fetchedAt: null }, modelsDev: { ok: false, fetchedAt: null } },
+  models: [], agents: [], prices: {},
+};
 
 export type RouterSessionFacts = {
   provider: string;
@@ -261,8 +270,9 @@ export function createModelRouterService(args: {
 }): ModelRouterService {
   const now = args.nowMs ?? Date.now;
   const enabled = args.enabled ?? process.env.ADE_MODEL_ROUTER_SHADOW !== "0";
-  let catalog: { atMs: number; generatedAt: string | null; models: CatalogModel[]; routes: ModelRoute[] } | null = null;
-  let catalogLoad: Promise<void> | null = null;
+  // Cache each provider separately. An empty passive read during startup
+  // must not hide that provider just because another one was ready.
+  const inventories = new Map<string, { atMs: number; generation: number; read: Promise<CatalogModel[]> }>();
   let plans: { atMs: number; states: Map<string, PlanState>; accounts: Map<string, PlanState>; trusted: Set<string> } | null = null;
   /** Subagents that started and have not been logged yet, by `sessionId:taskId`. */
   const pending = new Map<string, PendingSubagent>();
@@ -303,36 +313,38 @@ export function createModelRouterService(args: {
     });
   };
 
-  const loadCatalog = async (): Promise<ModelRoute[]> => {
-    let snapshot = args.registry.getSnapshot();
-    if (!snapshot) {
-      // No cached registry yet: fetch once so the first decisions are not all
-      // "not in the catalog". The decision runs in the background, so this
-      // never blocks the chat; once a snapshot is cached, later calls refresh
-      // passively and read the cache.
-      await args.registry.refresh();
-      snapshot = args.registry.getSnapshot();
-    } else {
-      void args.registry.refresh();
-    }
-    if (!snapshot) return [];
-    const fresh = catalog && now() - catalog.atMs < CATALOG_TTL_MS && catalog.generatedAt === snapshot.generatedAt;
-    if (fresh) return catalog!.routes;
-    catalogLoad ??= (async () => {
-      const models: CatalogModel[] = [];
-      for (const provider of ROUTED_PROVIDERS) {
-        try {
-          for (const info of await args.getAvailableModels(provider)) models.push({ provider, info });
-        } catch {
-          // A provider that cannot list models adds no routes.
-        }
+  const readInventory = (provider: AgentChatProvider): Promise<CatalogModel[]> => {
+    const generation = providerLoginGeneration();
+    const cached = inventories.get(provider);
+    if (cached && cached.generation === generation && now() - cached.atMs < CATALOG_TTL_MS) return cached.read;
+    const read = (async () => {
+      try {
+        const models = await args.getAvailableModels(provider);
+        return models.map((info) => ({ provider, info }));
+      } catch (error) {
+        args.logger?.warn("router.provider_models_failed", { provider, error: getErrorMessage(error) });
+        return [];
       }
-      catalog = { atMs: now(), generatedAt: snapshot.generatedAt, models, routes: buildModelRoutes(models, snapshot) };
-    })().finally(() => {
-      catalogLoad = null;
+    })();
+    inventories.set(provider, { atMs: now(), generation, read });
+    void read.then((models) => {
+      if (!models.length && inventories.get(provider)?.read === read) inventories.delete(provider);
     });
-    await catalogLoad;
-    return catalog?.routes ?? [];
+    return read;
+  };
+
+  const readModels = async (provider?: string): Promise<CatalogModel[]> => {
+    const providers = CHAT_PROVIDER_IDS.filter((id) => !provider || provider === id);
+    return (await Promise.all(providers.map(readInventory))).flat();
+  };
+
+  const loadCatalog = async (): Promise<ModelRoute[]> => {
+    if (!args.registry.getSnapshot()) await args.registry.refresh();
+    else void args.registry.refresh();
+    const snapshot = args.registry.getSnapshot();
+    if (!snapshot) return [];
+    const models = (await Promise.all(ROUTED_PROVIDERS.map(readInventory))).flat();
+    return buildModelRoutes(models, snapshot);
   };
 
   const loadPlans = async (): Promise<{ states: Map<string, PlanState>; accounts: Map<string, PlanState>; trusted: Set<string> }> => {
@@ -660,21 +672,18 @@ export function createModelRouterService(args: {
     },
 
     async catalog(input = {}) {
-      await args.registry.refresh();
-      await loadCatalog();
+      const [models] = await Promise.all([readModels(input.provider), args.registry.refresh()]);
       const snapshot = args.registry.getSnapshot();
-      const models = (catalog?.models ?? []).filter((model) => !input.provider || model.provider === input.provider);
+      const catalog = buildUserModelCatalog(models, snapshot ?? UNRATED);
       return {
         registry: args.registry.status(),
-        catalog: snapshot ? buildUserModelCatalog(models, snapshot) : emptyUserModelCatalog(),
+        catalog: snapshot ? catalog : { ...catalog, generatedAt: null, sources: null },
       };
     },
 
     async sheet(input = {}) {
-      await args.registry.refresh();
-      await loadCatalog();
+      const [models] = await Promise.all([readModels(input.provider), args.registry.refresh()]);
       const snapshot = args.registry.getSnapshot();
-      const models = (catalog?.models ?? []).filter((model) => !input.provider || model.provider === input.provider);
       return {
         registry: args.registry.status(),
         sheet: snapshot ? buildModelSheet(snapshot, buildUserModelCatalog(models, snapshot)) : null,
@@ -794,6 +803,7 @@ export function createModelRouterService(args: {
     },
 
     refreshRegistry(options) {
+      inventories.clear();
       return args.registry.refresh(options);
     },
 

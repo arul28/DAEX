@@ -39,10 +39,21 @@ export function runReapedCommand(
     maxBuffer?: number;
     /** A `cmd.exe /d /s /c "…"` line (`resolveWindowsCmdLineInvocation`). */
     windowsVerbatimArguments?: boolean;
+    /**
+     * Signal sent when `timeoutMs` elapses. Default `"SIGKILL"` reaps the
+     * process group immediately. Pass `"SIGTERM"` for commands (like
+     * `gh auth token`) that deliberately trap SIGTERM while rotating a
+     * single-use refresh token so a timeout never kills them mid-exchange;
+     * normal exit still reaps any helper left in the process group.
+     */
+    timeoutSignal?: "SIGKILL" | "SIGTERM";
   },
 ): Promise<ReapedCommandResult> {
   const maxBuffer = options.maxBuffer ?? 1024 * 1024;
-  if (offThreadSpawnEnabled()) {
+  // When `timeoutSignal === "SIGTERM"` (e.g. `gh auth token` v2.108+), bypass
+  // `execFileOffThread`: its Windows worker runs `taskkill /T /F` immediately
+  // on timeout, which can destroy an in-flight rotating refresh exchange.
+  if (offThreadSpawnEnabled() && options.timeoutSignal !== "SIGTERM") {
     return execFileOffThread(command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
@@ -80,8 +91,16 @@ export function runReapedCommand(
     let timedOut = false;
     let settled = false;
     let reaped = false;
+    let hardReapTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearHardReapTimer = () => {
+      if (!hardReapTimer) return;
+      clearTimeout(hardReapTimer);
+      hardReapTimer = null;
+    };
 
     const reap = () => {
+      clearHardReapTimer();
       if (reaped) return;
       reaped = true;
       if (process.platform === "win32") {
@@ -110,13 +129,32 @@ export function runReapedCommand(
         error,
       });
     };
-    const fail = (error: Error) => {
+    const fail = (error: Error, graceful = false) => {
       failure ??= error;
+      if (graceful) {
+        // Polite SIGTERM on POSIX lets commands like `gh auth token` finish an
+        // in-flight refresh exchange instead of losing a single-use refresh
+        // token. On Windows, `child.kill()` / `taskkill /F` is untrappable
+        // `TerminateProcess`, so we let the process settle on its own up to the
+        // 130 s safety-net reap (cancelled immediately on normal exit).
+        if (process.platform !== "win32" && typeof child.pid === "number") {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // Already exited.
+          }
+        }
+        if (!reaped && !hardReapTimer) {
+          hardReapTimer = setTimeout(reap, 130_000);
+          hardReapTimer.unref?.();
+        }
+        return;
+      }
       reap();
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      fail(new Error(`${command} timed out after ${options.timeoutMs} ms`));
+      fail(new Error(`${command} timed out after ${options.timeoutMs} ms`), options.timeoutSignal === "SIGTERM");
       // Settle now: a helper that moved to another group could hold the pipes
       // open, and the caller's deadline is the deadline.
       child.stdout?.destroy();

@@ -1000,9 +1000,10 @@ struct WorkPresentedChatFailure {
   var technicalDetail: String?
 }
 
-/// Shown when neither the host presentation nor the category derivation has a
-/// more specific recovery step.
-private let workFailureDefaultNextAction = "Retry, or switch model."
+/// Default recovery line when the host sent no specific next action. Left empty
+/// because `WorkTurnErrorBlockView` renders direct `Retry` and `Switch model`
+/// pill buttons instead of dead bullet copy.
+private let workFailureDefaultNextAction = ""
 
 /// The technical fold never repeats the body, and never renders blank.
 private func workFailureTechnicalDetail(_ detail: String?, body: String) -> String? {

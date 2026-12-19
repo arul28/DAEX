@@ -5,6 +5,7 @@ import SwiftUI
 
 struct CreatePrWizardView: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
   private var syncService: SyncService { syncPublishes.service }
   @Environment(\.dismiss) private var dismiss
 
@@ -17,6 +18,8 @@ struct CreatePrWizardView: View {
   /// Single-PR submit: (laneId, title, body, draft, baseBranch, labels, reviewers, strategy).
   let onCreateSingle: (String, String, String, Bool, String, [String], [String], String?) async -> Bool
   let initialLaneId: String?
+  /// Detailed host error from the caller's create handler (e.g. GitHub auth failure).
+  let externalErrorMessage: String?
   /// Shown in a pane beside a chat (the Duo, an iPad), where desktop opens
   /// it: no navigation stack of its own (it would take over the chat's
   /// toolbar); its title and Create go to the pane's header, and Close is the
@@ -27,11 +30,13 @@ struct CreatePrWizardView: View {
     lanes: [LaneSummary],
     createCapabilities: PrCreateCapabilities? = nil,
     initialLaneId: String? = nil,
+    externalErrorMessage: String? = nil,
     onCreateSingle: @escaping (String, String, String, Bool, String, [String], [String], String?) async -> Bool
   ) {
     self.lanes = lanes
     self.createCapabilities = createCapabilities
     self.initialLaneId = initialLaneId
+    self.externalErrorMessage = externalErrorMessage
     self.onCreateSingle = onCreateSingle
   }
 
@@ -45,6 +50,7 @@ struct CreatePrWizardView: View {
   @State private var reviewersInput = ""
   @State private var isSubmitting = false
   @State private var errorMessage: String?
+  @State private var clearedErrorMessage: String?
   @State private var editPresented = false
   @State private var lastAutoTitle = ""
   // Cached eligible lane options — recomputed only when the source-of-truth
@@ -260,18 +266,47 @@ struct CreatePrWizardView: View {
   private var formScroll: some View {
     ScrollView {
       VStack(spacing: 10) {
-        if let errorMessage, !syncService.connectionState.isHostUnreachable {
-          ADENoticeCard(
-            title: "Create PR failed",
-            message: errorMessage,
-            icon: "exclamationmark.triangle.fill",
-            tint: ADEColor.danger,
-            actionTitle: nil,
-            action: nil
-          )
+        if !isSubmitting,
+           let displayedError = (externalErrorMessage ?? errorMessage),
+           displayedError != clearedErrorMessage,
+           !syncService.connectionState.isHostUnreachable {
+          let isGitHubAuth = isGitHubAuthErrorMessage(displayedError)
+          VStack(alignment: .leading, spacing: 8) {
+            ADENoticeCard(
+              title: "Create PR failed",
+              message: displayedError,
+              icon: "exclamationmark.triangle.fill",
+              tint: ADEColor.danger,
+              actionTitle: isGitHubAuth ? (accountGitHub.connecting ? "Connecting…" : "Connect GitHub") : nil,
+              action: isGitHubAuth ? {
+                Task { @MainActor in
+                  await accountGitHub.connect()
+                  if accountGitHub.state.isConnected && accountGitHub.problem == nil {
+                    clearedErrorMessage = displayedError
+                    errorMessage = nil
+                  }
+                }
+              } : nil,
+              secondaryActionTitle: isGitHubAuth ? "Retry" : nil,
+              secondaryAction: isGitHubAuth ? { Task { await submit() } } : nil,
+              isBusy: isGitHubAuth && accountGitHub.connecting
+            )
+            .lineLimit(nil)
+            if isGitHubAuth {
+              GitHubSignInInsteadButton {
+                clearedErrorMessage = displayedError
+                errorMessage = nil
+              }
+              if let problem = accountGitHub.problem {
+                Text(problem)
+                  .font(.caption)
+                  .foregroundStyle(ADEColor.dangerText)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+            }
+          }
           .padding(.horizontal, 16)
           .padding(.top, 8)
-          .lineLimit(nil)
         }
         branchesSection
         detailsSection
@@ -295,6 +330,10 @@ struct CreatePrWizardView: View {
       baseBranch = defaultTargetBranch
       applyDefaultTitleIfUntouched()
       errorMessage = nil
+      clearedErrorMessage = externalErrorMessage
+    }
+    .onChange(of: externalErrorMessage) { _, _ in
+      clearedErrorMessage = nil
     }
     .onChange(of: baseBranch) { _, _ in
       applyDefaultTitleIfUntouched()
@@ -356,7 +395,12 @@ struct CreatePrWizardView: View {
         }
 
         if let blockedReason = selectedLaneBlockedReason {
-          PrWarnBanner(text: blockedReason, tint: ADEColor.warning)
+          VStack(alignment: .leading, spacing: 8) {
+            PrWarnBanner(text: blockedReason, tint: ADEColor.warning)
+            if isGitHubAuthErrorMessage(blockedReason) {
+              GitHubAuthRecoveryControls()
+            }
+          }
         }
       }
       .padding(14)
@@ -619,6 +663,7 @@ struct CreatePrWizardView: View {
     guard canSubmit else { return }
     isSubmitting = true
     errorMessage = nil
+    clearedErrorMessage = nil
     let parsedLabels = labelsInput
       .split(separator: ",")
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

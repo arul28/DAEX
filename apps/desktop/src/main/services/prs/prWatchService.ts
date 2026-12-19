@@ -452,8 +452,15 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
 
     const { remarks, ignored } = toRemarks(comments, reviews, store.adeCommentIds(pr.id));
     // Some review bots touch the same top-level summary repeatedly. A new
-    // timestamp alone carries no news. Keep edits with different content,
-    // inline findings, actual reviews and everything on a new head.
+    // timestamp alone carries no news. Inline comments, unlike summaries,
+    // also survive pushes and omissions from a partial GitHub response.
+    const inlineDigests = { ...record.state.inlineDigests };
+    for (const remark of remarks ?? []) {
+      if (remark.kind !== "review_comment" || ignored.has(remark.id)) continue;
+      const digest = createHash("sha256").update(remark.body ?? "").digest("hex");
+      if (inlineDigests[remark.id] === digest) ignored.add(remark.id);
+      inlineDigests[remark.id] = digest;
+    }
     const botSummaryDigests: Record<string, string> = {};
     if (pr.headSha && comments !== null) {
       for (const remark of remarks ?? []) {
@@ -478,6 +485,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       nowMs,
     });
 
+    evaluated.next.inlineDigests = inlineDigests;
     evaluated.next.botSummaryDigests = comments !== null && pr.headSha
       ? botSummaryDigests
       : evaluated.next.headSha === record.state.headSha ? record.state.botSummaryDigests : undefined;
@@ -493,6 +501,10 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
 
     let told: { summary: string; at: string } | null = null;
     if (evaluation.changes.length > 0) {
+      // Do not deliver a pass invalidated during GitHub or liveness reads.
+      const current = store.get(record.id);
+      if (!current || current.stoppedAt || current.startedAt !== record.startedAt
+        || current.state.passSeq !== record.state.passSeq) return;
       const deliveredAt = nowIso();
       const ctx = {
         mode: record.mode,
@@ -558,6 +570,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     const committed = store.commitPass({
       watchId: record.id,
       expectedStartedAt: record.startedAt,
+      expectedPassSeq: record.state.passSeq ?? 0,
       state: evaluation.next,
       told,
       stopReason: evaluation.stop,
@@ -660,7 +673,16 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         }
         inFlight.add(record.id);
         try {
-          await runPass(record, prs, options.force === true, refreshedPrIds.has(record.prId));
+          // The batch's PR snapshot and watch cursor belong together. If a
+          // faster pass won, discard both and coalesce any forced refresh.
+          const current = store.get(record.id);
+          if (current && !current.stoppedAt && current.startedAt === record.startedAt) {
+            if (current.state.passSeq === record.state.passSeq) {
+              await runPass(current, prs, options.force === true, refreshedPrIds.has(current.prId));
+            } else if (options.force) {
+              rerun.add(current.id);
+            }
+          }
         } catch (error) {
           logger.warn("prs.watch_pass_failed", { watchId: record.id, error: getErrorMessage(error) });
         } finally {

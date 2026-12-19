@@ -261,7 +261,7 @@ builds said `tui` for the CLI; `normalizeAdeUsageClientSurface` reads it as
 `ade_update_prompted`, `ade_tool_fetched`, `ade_brain_recovered`,
 `ade_renderer_recovered`, `ade_publish_failing`, `ade_relay_suppressed`,
 `ade_account_session_unreadable`, `ade_brain_action_failed`,
-`ade_resource_pressure`, `cua_observe`, `cua_action`, `cua_replay`,
+`ade_resource_pressure`, `ade_github_auth_resolved`, `cua_observe`, `cua_action`, `cua_replay`,
 `cua_jev_route`, `copilot_session`, `copilot_brake`, `copilot_annotation`.
 
 **Computer use** (`cuaProductAnalytics.ts`): the brain's `ade/actions/call`
@@ -323,6 +323,21 @@ one-way account hash (`ade_user_…`) plus plan, platform and app version;
 sign-out rotates the anonymous id. The sign-in funnel is `ade_feature_used` with
 `feature: "account_sign_in"` (`accountSignInAnalytics.ts`): one start and one
 end per attempt.
+
+**GitHub auth method.** Desktop main and the headless brain emit
+`ade_github_auth_resolved` (`githubAuthTelemetry.ts`) with four closed enum
+properties (`auth_method`, `write_method`, `gh_expiring`, `connect_mode`) on
+first status resolution and only when one of those four values changes (with a
+5-minute service-level dedupe backstop; `interactive: false`). Never tokens,
+usernames, repositories, paths, or error text.
+
+**App banners.** `AppBannerHost` records banner impressions (`banner_shown`,
+`mode: "automatic"`, once per allowlisted banner family per session + 1-hour
+backstop), action clicks (`banner_clicked`, `mode: "manual"`), and dismissals
+(`banner_dismissed`, `mode: "manual"`) as `ade_feature_used` with
+`feature: "app_banner"` (`renderer/lib/bannerAnalytics.ts`), carrying only
+closed `banner_id`, `banner_action`, and `banner_tone` enums (dynamic suffixes
+collapse to family slugs or `"other"`). Never copy, paths, repos, or URLs.
 
 **Linear display changes.** A change in the Linear issue window's Display menu
 is `ade_feature_used` with `feature: "issues"`, `action:

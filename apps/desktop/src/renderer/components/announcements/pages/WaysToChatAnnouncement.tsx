@@ -4,8 +4,8 @@ import {
   ChatCircleDots,
   ChatsCircle,
   ClockCounterClockwise,
+  DownloadSimple,
   FileText,
-  Microphone,
   Paperclip,
   PresentationChart,
 } from "@phosphor-icons/react";
@@ -16,7 +16,8 @@ import { BRAND } from "../../../../shared/brand";
 
 /**
  * Small chat features, one tile each, in their DAEX Tips' words (replaces
- * `media-comments`, `side-chats` and `open-any-file`; files for every agent is #3171).
+ * `media-comments`, `side-chats` and `open-any-file`; files for every agent is #3171,
+ * downloads #3507). Voice has its own page (`daex-voice`).
  */
 export default function WaysToChatAnnouncement({ close }: AnnouncementPageProps) {
   return (
@@ -28,7 +29,7 @@ export default function WaysToChatAnnouncement({ close }: AnnouncementPageProps)
       scene={(
         <FeatureGridScene
           items={[
-            { icon: <Microphone weight="fill" />, title: "Voice", detail: "Dictate, or talk with an agent out loud." },
+            { icon: <DownloadSimple weight="bold" />, title: "Download any file", detail: "From any computer, a folder as a zip." },
             { icon: <Paperclip weight="bold" />, tint: TINT.sky, title: "Any file", detail: "Audio, video and PDFs reach every agent." },
             { icon: <ChatCenteredText weight="fill" />, tint: TINT.amber, title: "Comments", detail: "On any part of a reply, an image or a video." },
             { icon: <ChatsCircle weight="fill" />, tint: TINT.green, title: "Side chats", detail: "Type /side to ask aside. The chat stays on track." },

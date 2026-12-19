@@ -36,6 +36,7 @@ import {
   type AdeAccountStatus,
 } from "../../lib/account";
 import { openExternalUrl } from "../../lib/openExternal";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { ipcErrorMessage } from "../../lib/format";
 import { docs } from "../../onboarding/docsLinks";
 import { BrainRepairButton } from "../settings/BrainRepairButton";
@@ -503,7 +504,9 @@ export function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
   const navigate = useNavigate();
   const location = useLocation();
   const { status, refresh } = useAccountStatus();
+  const accountApp = useGithubAccountApp();
   const [githubStatus, setGithubStatus] = useState<GitHubStatus | null>(null);
+  const [githubStatusLoaded, setGithubStatusLoaded] = useState(() => typeof window.ade?.github?.getStatus !== "function");
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [avatarBroken, setAvatarBroken] = useState(false);
@@ -511,22 +514,39 @@ export function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
   const backRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    const getStatus = window.ade?.github?.getStatus;
     let cancelled = false;
-    void window.ade.github
-      ?.getStatus?.()
-      .then((next) => {
-        if (!cancelled) setGithubStatus(next);
-      })
-      .catch(() => {});
-    const unsubscribe = window.ade.github?.onStatusChanged?.((next) => setGithubStatus(next));
+    if (typeof getStatus === "function") {
+      void getStatus()
+        .then((next) => {
+          if (!cancelled) {
+            setGithubStatus(next);
+            setGithubStatusLoaded(true);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setGithubStatusLoaded(true);
+        });
+    } else {
+      setGithubStatusLoaded(true);
+    }
+    const unsubscribe = window.ade?.github?.onStatusChanged?.((next) => {
+      setGithubStatus(next);
+      setGithubStatusLoaded(true);
+    });
     return () => {
       cancelled = true;
       unsubscribe?.();
     };
   }, []);
 
-  const githubConnected = Boolean(githubStatus?.connected);
-  const avatarImage = accountAvatarImage(status, githubStatus?.userLogin ?? null);
+  const githubConnected = Boolean(
+    githubStatus?.connected
+    || githubStatus?.accountApp?.connected
+    || accountApp.connected,
+  );
+  const githubLoaded = githubStatusLoaded && accountApp.loaded;
+  const avatarImage = accountAvatarImage(status, githubStatus?.userLogin ?? accountApp.status?.githubLogin ?? null);
   const ringTint = providerTint(status, githubConnected);
   const providerCaption = accountProviderCaption(status);
 
@@ -590,8 +610,8 @@ export function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
   }, [location.state, navigate]);
 
   const showRepoBridge = useMemo(
-    () => status.signedIn && !githubConnected && !repoBridgeDismissed,
-    [status.signedIn, githubConnected, repoBridgeDismissed],
+    () => status.signedIn && githubLoaded && !githubConnected && !repoBridgeDismissed,
+    [status.signedIn, githubLoaded, githubConnected, repoBridgeDismissed],
   );
 
   const backButton = embedded ? null : (

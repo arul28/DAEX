@@ -4,6 +4,7 @@ import { cn } from "../ui/cn";
 import type { AppControlSession, ChatTerminalSession, OpenProjectBinding, PtyExitEvent } from "../../../shared/types";
 import { clearTerminalRuntimeScrollback, TerminalView } from "../terminals/TerminalView";
 import { useAppStore } from "../../state/appStore";
+import { useWorkSurfaceMountRef, workSurfaceKey } from "../../lib/workToolOnScreen";
 import { eventMatchesBinding, getEffectiveBinding } from "../../lib/keybindings";
 import { isImeComposing } from "../../lib/imeComposition";
 import type { AgentChatRemoteWorkUse } from "../../../shared/types/chat";
@@ -694,9 +695,18 @@ export const ChatTerminalDrawer = memo(function ChatTerminalDrawer({
     if (keepActive) setActiveTabId(keepActive);
   }, [activeTabId, createTab, splitTabId]);
 
-  if (!open) return null;
-
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs.at(-1) ?? null;
+  const drawerRef = useWorkSurfaceMountRef<HTMLDivElement>(
+    runtimeScopeKey && chatSessionId ? workSurfaceKey("terminal", runtimeScopeKey, chatSessionId) : null,
+  );
+  const tabRef = useWorkSurfaceMountRef<HTMLDivElement>(
+    runtimeScopeKey && activeTab ? workSurfaceKey("terminal-tab", runtimeScopeKey, activeTab.sessionId) : null,
+  );
+  const mountRef = useCallback((element: HTMLDivElement | null) => {
+    drawerRef(element);
+    tabRef(element);
+  }, [drawerRef, tabRef]);
+  if (!open) return null;
 
   /**
    * `terminal.next` / `terminal.prev`: step through this drawer's shells,
@@ -812,7 +822,7 @@ export const ChatTerminalDrawer = memo(function ChatTerminalDrawer({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[var(--color-surface-recessed)]" onKeyDownCapture={onCycleKeyDownCapture}>
+    <div ref={mountRef} className="flex h-full min-h-0 flex-col bg-[var(--color-surface-recessed)]" onKeyDownCapture={onCycleKeyDownCapture}>
       {showEmptyState ? null : (
         <div className={WORK_TOOL_CHROME_ROW}>
           <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scrollbar-none">

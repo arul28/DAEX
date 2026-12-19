@@ -40,6 +40,7 @@ struct GitHubIssuesPaneSheet: View {
 
 struct GitHubIssueListScreen: View {
   @ObservedObject var store: GitHubIssuesPaneStore
+  @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
   var onClose: () -> Void
   /// Pick mode: tapping an issue hands it back to a launch or chat composer
   /// instead of opening its detail. The GitHub twin of Linear's
@@ -124,17 +125,28 @@ struct GitHubIssueListScreen: View {
       )
     case let .failed(error):
       // A failed repository lookup leaves no repo for reload() to use.
+      let isGitHubAuth = isGitHubAuthErrorMessage(error)
       ADEEmptyStateView(
-        symbol: "exclamationmark.triangle.fill",
-        title: "Couldn’t load issues",
+        symbol: isGitHubAuth ? "person.badge.key" : "exclamationmark.triangle.fill",
+        title: isGitHubAuth ? "Connect GitHub" : "Couldn’t load issues",
         message: error,
         tint: ADEColor.warning,
         centered: true
       ) {
-        Button("Retry", systemImage: "arrow.clockwise") {
-          Task { await store.start() }
+        VStack(spacing: 10) {
+          if isGitHubAuth {
+            GitHubAuthRecoveryControls(
+              showHostCliHintWhenConnected: true,
+              onConnected: { await store.start() },
+              onRetry: { Task { await store.start() } }
+            )
+          } else {
+            Button("Retry", systemImage: "arrow.clockwise") {
+              Task { await store.start() }
+            }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+          }
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
       }
       .frame(maxWidth: 520)
       .frame(maxWidth: .infinity)
@@ -310,9 +322,30 @@ struct GitHubIssueDetailScreen: View {
       get: { errorMessage != nil },
       set: { if !$0 { errorMessage = nil } }
     )) {
+      if let message = errorMessage, isGitHubAuthErrorMessage(message) {
+        Button("Connect GitHub") {
+          errorMessage = nil
+          Task { @MainActor in
+            let github = GitHubAccountConnection.shared
+            await github.connect()
+            if github.state.isConnected && github.problem == nil {
+              await store.start()
+              await load()
+            } else if let problem = github.problem {
+              errorMessage = problem
+            }
+          }
+        }
+      }
       Button("OK", role: .cancel) { errorMessage = nil }
     } message: {
-      Text(errorMessage ?? "")
+      if let message = errorMessage,
+         isGitHubAuthErrorMessage(message),
+         GitHubAccountConnection.shared.state.isConnected {
+        Text("\(message)\n\nIf this computer uses GitHub CLI only, run gh auth login on that computer and retry.")
+      } else {
+        Text(errorMessage ?? "")
+      }
     }
     .task(id: issue.number) { await load() }
   }
@@ -445,9 +478,28 @@ struct GitHubIssueDetailScreen: View {
   }
 
   private var readOnlyNote: some View {
-    Text("This machine has no GitHub credential that can edit issues. Connect GitHub CLI or add a token in \(Brand.name) on the desktop.")
-      .font(.caption)
-      .foregroundStyle(ADEColor.textMuted)
+    VStack(alignment: .leading, spacing: 8) {
+      Text("Connect \(Brand.name) for GitHub to comment on or update issues from this device.")
+        .font(.caption)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+      GitHubAuthRecoveryControls(
+        showHostCliHintWhenConnected: true,
+        onConnected: {
+          await store.start()
+          await load()
+        },
+        onRetry: {
+          Task {
+            await store.start()
+            await load()
+          }
+        }
+      )
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .adeKitCard(padding: nil)
   }
 
   // MARK: Actions

@@ -1,5 +1,7 @@
 # Devices and runtimes
 
+For a foldable, pass `--device-type "iPhone Duo"` when creating the device. A lane name never selects the model.
+
 ## Extra devices
 
 - Need a second model too (an iPad beside an iPhone Duo)? Give the lane an

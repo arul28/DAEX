@@ -25,7 +25,7 @@ A="$DAEX_CLI_PATH"
 
 **Asked how to get an app onto their iPhone** (even in passing, mid other work, or DAEX itself): run `apple plan my-iphone --change --text` (no `--ask`; `--change` lists every option even with a saved one) and offer every option it lists in plain words — install link (no cable), cable, TestFlight, Expo Go, Stream to DAEX Mobile. Never answer cable/TestFlight from memory.
 
-For personal steps run `ui handoff apple --reason "…"`; on `human_hold_active` run `ui wait`, then re-observe (never bypass). **Devices & distribution:** `apple devices --physical` & `apple run --on my-iphone` require a trusted phone; `expo preview --phone` posts a mobile card (keep the link out of chat); explain `apple share --dry-run` + warnings before upload (`apple share crashes`, `apple share revoke --dry-run`); TestFlight (**daex-asc**) uses `apple release` or `apple release --machine cloud` (default vault team; confirm build/upload if no plan-card pick). Check `cloud status` for live rates/limits (**daex-proof-artifacts** for proof rules).
+For personal steps run `ui handoff apple --reason "…"`; on `human_hold_active` run `ui wait`, then re-observe (never bypass). **Devices & distribution:** `apple devices --physical` & `apple run --on my-iphone` require a trusted phone; `expo preview --phone` posts a mobile card (keep the link out of chat); explain `apple share --dry-run` + warnings before upload (`apple share crashes`, `apple share revoke --dry-run`); TestFlight (**daex-asc**) uses `apple release --upload` or `apple release --machine cloud --upload` (default vault team; confirm build/upload if no plan-card pick). Check `cloud status` for live rates/limits (**daex-proof-artifacts** for proof rules).
 
 ## Read on demand (`references/`)
 

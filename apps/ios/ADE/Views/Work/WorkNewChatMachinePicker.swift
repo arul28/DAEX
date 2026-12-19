@@ -11,6 +11,9 @@ struct WorkNewChatMachineOption: Identifiable, Equatable {
   /// Why ADE Cloud can't start work now (blocked, out of hours): the
   /// server's sentence. The option still shows; it is off for new work.
   var refusal: String? = nil
+  /// True when the refusal is specifically the free-plan GitHub hold: tapping
+  /// the row connects GitHub directly instead of leaving a dead-end disabled row.
+  var needsGitHubForFreeCredits: Bool = false
   var isPrimary: Bool { machineKey == nil }
   var isCloud: Bool { machineKey == ADECloudMachine.id }
   var id: String { machineKey ?? "primary" }
@@ -20,13 +23,16 @@ struct WorkNewChatMachineOption: Identifiable, Equatable {
 /// answers: every account has ADE Cloud.
 @MainActor
 func workNewChatCloudOption(store: AccountCloudStore = .shared) -> WorkNewChatMachineOption {
-  WorkNewChatMachineOption(
+  let refusal = store.startRefusal(.unknown)
+  let needsGitHub = store.isBlockedByFreeCreditsGitHubHold(.unknown)
+  return WorkNewChatMachineOption(
     machineKey: ADECloudMachine.id,
     name: ADECloudMachine.name,
     symbol: ADECloudMachine.symbol,
     isLive: true,
     // The size is not picked yet: only what stops every size turns the pick off.
-    refusal: store.startRefusal(.unknown)
+    refusal: refusal,
+    needsGitHubForFreeCredits: needsGitHub
   )
 }
 
@@ -223,25 +229,41 @@ struct WorkNewChatMachineDropdown: View {
               }
             }
           }
-          // ADE Cloud is always here. When it can't start work now, the
-          // server's reason shows under it and the pick is off.
+          // ADE Cloud is always here. When free credits are held for GitHub,
+          // tapping connects GitHub right away instead of a disabled dead end.
           ForEach(options.filter(\.isCloud)) { option in
             Section {
-              Button {
-                onSelect(option)
-              } label: {
-                if let refusal = option.refusal {
+              if option.needsGitHubForFreeCredits {
+                Button {
+                  onSelect(option)
+                  Task { @MainActor in
+                    await GitHubAccountConnection.shared.connect(forCloudLaunch: true)
+                  }
+                } label: {
                   Label {
                     Text(option.name)
-                    Text(refusal)
+                    Text("Tap to connect GitHub for free cloud computers")
                   } icon: {
                     Image(systemName: option.symbol)
                   }
-                } else {
-                  Label(option.name, systemImage: option.symbol)
                 }
+              } else {
+                Button {
+                  onSelect(option)
+                } label: {
+                  if let refusal = option.refusal {
+                    Label {
+                      Text(option.name)
+                      Text(refusal)
+                    } icon: {
+                      Image(systemName: option.symbol)
+                    }
+                  } else {
+                    Label(option.name, systemImage: option.symbol)
+                  }
+                }
+                .disabled(option.refusal != nil)
               }
-              .disabled(option.refusal != nil)
             }
           }
           let notLive = options.filter { !$0.isPrimary && !$0.isLive && !$0.isCloud }

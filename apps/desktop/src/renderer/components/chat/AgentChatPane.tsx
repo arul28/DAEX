@@ -562,6 +562,7 @@ import { cardShowsOwnError, readNativeInputCard } from "../../../shared/nativeIn
 import { providerSettingsEntryId, providerSignInKnownBeforeSend, providerSignInSpec, type ProviderSignInNeed } from "./ProviderSignInCard";
 import { AccountSwitchRecoveryCard, ChatSignInCard } from "./ProviderLoginRecoveryCards";
 import { isTransientSignInError } from "../settings/providers/signInTransport";
+import { BrowserHandBackBanner, browserHandBackPrompt } from "./ToolHandoffCard";
 import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } from "./ProviderSignInSlot";
 import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_AUTH_TURN_EVENT } from "./AgentCliAuthCard";
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
@@ -6821,6 +6822,7 @@ function AgentChatPaneContent({
    * any new turns arriving while detached) instead of the old slice on screen.
    */
   const detachedSponsoredTailBySessionRef = useRef<Record<string, AgentChatEventEnvelope[]>>({});
+  const [detachedHandBackVersion, setDetachedHandBackVersion] = useState(0);
   const [detachedSponsoredTailVersion, setDetachedSponsoredTailVersion] = useState(0);
   /**
    * Reactive mirror of `detachedHistorySessionsRef`, so the sponsored slot and
@@ -11260,7 +11262,24 @@ function AgentChatPaneContent({
     noteHistoryNavigation(sessionId);
     detachedHistorySessionsRef.current.add(sessionId);
     setDetachedHistorySessionIds(new Set(detachedHistorySessionsRef.current));
-    const seed = detachedLiveBufferSeed(held, deriveRuntimeState(held));
+    const pending = new Set(detachedLiveBufferSeed(held, deriveRuntimeState(held)));
+    // Keep the latest sign-in per tab and the message ordering across a
+    // jump into history. Only later messages should offer hand-back.
+    const seenSignIns = new Set<string>();
+    let lastMessage: AgentChatEventEnvelope | undefined;
+    for (let i = held.length - 1; i >= 0; i--) {
+      const row = held[i]!;
+      const { event } = row;
+      if (event.type === "user_message") lastMessage ??= row;
+      if (event.type !== "ade_card" || event.variant !== "browser_login_handoff") continue;
+      const tabId = event.toolHold?.tabId;
+      if (!tabId || seenSignIns.has(tabId)) continue;
+      seenSignIns.add(tabId);
+      if (event.state !== "live") continue;
+      pending.add(row);
+      if (lastMessage) pending.add(lastMessage);
+    }
+    const seed = held.filter((row) => pending.has(row));
     if (seed.length) detachedLiveEventsBySessionRef.current[sessionId] = seed;
     else delete detachedLiveEventsBySessionRef.current[sessionId];
     const sponsoredSeed = compactSponsoredTailEvents(held);
@@ -13591,6 +13610,10 @@ function AgentChatPaneContent({
           ...detachedLiveEventsBySessionRef.current,
           [sessionId]: liveEvents,
         };
+        if (sessionId === renderedSessionIdRef.current && sessionQueue.some(({ event }) =>
+          event.type === "user_message" || (event.type === "ade_card" && event.variant === "browser_login_handoff"))) {
+          setDetachedHandBackVersion((version) => version + 1);
+        }
         const sponsoredTail = detachedSponsoredTailBySessionRef.current[sessionId] ?? [];
         const mergedSponsoredTail = mergeAgentChatLiveEvents(sponsoredTail, sessionQueue);
         if (mergedSponsoredTail !== sponsoredTail) {
@@ -24375,6 +24398,13 @@ function AgentChatPaneContent({
   const cloudTierRequestCards = useCloudTierRequestCards(
     selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
   );
+  const handBackHold = useMemo(() => {
+    if (!selectedSessionId || renderedSessionId !== selectedSessionId) return null;
+    void detachedHandBackVersion;
+    return browserHandBackPrompt(selectedDetachedFromTail
+      ? detachedLiveEventsBySessionRef.current[selectedSessionId] ?? EMPTY_CHAT_EVENTS
+      : selectedEvents);
+  }, [selectedSessionId, renderedSessionId, selectedEvents, selectedDetachedFromTail, detachedHandBackVersion]);
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
@@ -24384,10 +24414,13 @@ function AgentChatPaneContent({
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
-    if (!cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote) return providerSignInSlot;
+    if (!handBackHold && !cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote) return providerSignInSlot;
     return (
       <>
         {providerSignInSlot}
+        {handBackHold && selectedSessionId ? (
+          <BrowserHandBackBanner key={handBackHold.holdId} hold={handBackHold} sessionId={selectedSessionId} pin={composerRuntimePin} />
+        ) : null}
         {tierRequests}
         {cloudTray}
         {laneStatus}
@@ -24395,7 +24428,7 @@ function AgentChatPaneContent({
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudTierRequestCards, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
+  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same

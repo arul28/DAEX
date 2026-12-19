@@ -121,10 +121,10 @@ export async function runWithSecrets(input: {
   const cwd = resolved && isWindowsUncLikePath(resolved) && !isWindowsUncLikePath(requested) ? requested : resolved;
   if (!cwd) {
     // Where the caller ran it (ADE-BRAIN-92): the answer says where it works.
-    throw new AdeExpectedError(`daex secrets exec runs only inside this project or one of its lanes. Set --cwd within one of these roots: ${input.allowedRoots.join(", ")}.`, "user");
+    throw new AdeExpectedError(`daex secrets exec runs only inside this project or one of its lanes. Relative --cwd paths start in your current working directory. Set --cwd within one of these roots: ${input.allowedRoots.join(", ")}.`, "user");
   }
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new AdeExpectedError(`The folder to run in no longer exists: ${cwd}`, "user");
+    throw new AdeExpectedError(`The folder to run in does not exist: ${cwd}. Relative --cwd paths start in your current working directory.`, "user");
   }
   const timeoutMs = Math.min(Math.max(input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS, 1_000), MAX_EXEC_TIMEOUT_MS);
   const names = Object.keys(input.secrets).sort();

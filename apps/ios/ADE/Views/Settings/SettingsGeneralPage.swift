@@ -75,7 +75,12 @@ struct SettingsGeneralPage: View {
       switch target {
       case .providers: providersPage()
       case .machines: machinesPage()
-      case .integrations: integrationsPage?() ?? AnyView(EmptyView())
+      case .integrations(let anchor):
+        if let anchor {
+          SettingsIntegrationsPage(syncService: syncService, initialAnchor: anchor)
+        } else {
+          integrationsPage?() ?? AnyView(EmptyView())
+        }
       // Never set: an app update opens the store, it pushes nothing.
       case .appUpdate: EmptyView()
       }
@@ -287,7 +292,7 @@ struct SettingsGeneralPage: View {
       items.append(.init(
         text: "GitHub connection ended",
         tone: .warn,
-        target: integrationsPage == nil ? nil : .integrations
+        target: integrationsPage == nil ? nil : .integrations(anchor: "github")
       ))
     }
     if let counts = providerCounts, counts.detected > counts.signedIn {
@@ -478,14 +483,14 @@ struct SettingsSparkline: View {
 enum SettingsAttentionTarget: Hashable, Identifiable {
   case providers
   case machines
-  case integrations
+  case integrations(anchor: String? = nil)
   case appUpdate(URL)
 
   var id: String {
     switch self {
     case .providers: return "providers"
     case .machines: return "machines"
-    case .integrations: return "integrations"
+    case .integrations(let anchor): return anchor.map { "integrations:\($0)" } ?? "integrations"
     case .appUpdate(let url): return "app-update:\(url.absoluteString)"
     }
   }

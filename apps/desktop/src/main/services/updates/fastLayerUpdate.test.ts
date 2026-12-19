@@ -32,25 +32,34 @@ afterEach(() => {
 });
 
 describe("fastLayerUpdate & layerTelemetry contracts", () => {
-  it("keeps the shell_native_hash_mismatch gate intact, avoids Sentry spam, and caches incompatible offers", async () => {
+  async function assertIncompatibleGateCached(tc: {
+    platform: "win32" | "darwin";
+    shellVersion: string;
+    offerVersion: string;
+    seq: number;
+    releaseShellCompat: { minShellVersion?: string; shellNativeHash: string };
+    builtinNativeHash: string;
+    expectedReason: string;
+  }): Promise<void> {
     const layersRootDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-fast-layer-cache-"));
     tempDirs.push(layersRootDir);
 
     const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
     const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
     const keySet: LayerPublicKeySet = { active: publicPem };
+    const layerId = `${tc.seq}-layer01`;
 
     const releaseBody = JSON.stringify({
       schema: 1,
       appId: "daex",
-      platform: "win32",
+      platform: tc.platform,
       platforms: ["darwin", "win32"],
       kind: "renderer_only",
-      version: "1.0.0-beta.10",
-      seq: 10,
+      version: tc.offerVersion,
+      seq: tc.seq,
       keyId: "active",
       shellCompat: {
-        shellNativeHash: "native-other-shell-hash",
+        ...tc.releaseShellCompat,
         abiHash: "abi-1",
         schemaFingerprint: "schema-1",
         dbCompat: 1,
@@ -58,7 +67,7 @@ describe("fastLayerUpdate & layerTelemetry contracts", () => {
       },
       components: {
         desktop: {
-          layerId: "10-winlayer01",
+          layerId,
           tarSha256: "a".repeat(64),
           tarSize: 100,
           full: { url: "https://updates.ade-app.dev/layer.tar.zst", sha256: "b".repeat(64), size: 50 },
@@ -72,39 +81,40 @@ describe("fastLayerUpdate & layerTelemetry contracts", () => {
 
     const fetchArtifact = vi.fn(async (url: string) => {
       if (url.endsWith(".sig")) return new Response(sigBase64, { status: 200 });
-      return new Response(releaseBody, { status: 200 });
+      if (url.endsWith("layer-release.json")) return new Response(releaseBody, { status: 200 });
+      throw new Error(`Unexpected archive download: ${url}`);
     });
     const fetchOffer = vi.fn(async () => ({
       kind: "ok" as const,
-      version: "1.0.0-beta.10",
+      version: tc.offerVersion,
       layerOffer: {
         schema: 1,
         kind: "renderer_only",
-        version: "1.0.0-beta.10",
-        seq: 10,
+        version: tc.offerVersion,
+        seq: tc.seq,
         releaseUrl: "https://updates.ade-app.dev/layer-release.json",
         signatureUrl: "https://updates.ade-app.dev/layer-release.json.sig",
-        layerId: "10-winlayer01",
+        layerId,
         downloadBytes: 50,
       },
     }));
 
     const deps = {
       surface: "desktop" as const,
-      platform: "win32" as const,
+      platform: tc.platform,
       trafficCopBaseUrl: "https://updates.ade-app.dev",
       auth: { accessToken: "tok", machineId: "m1" },
       track: "beta" as const,
-      effectiveVersion: "1.0.0-beta.9",
-      shellVersion: "1.0.0-beta.9",
+      effectiveVersion: tc.shellVersion,
+      shellVersion: tc.shellVersion,
       activeLayerIds: { desktop: null, brain: null },
       layersRootDir,
       layerRuntime: {
         keySet,
         builtinShellCompat: {
           schema: 1 as const,
-          shellVersion: "1.0.0-beta.9",
-          shellNativeHash: "native-this-windows-shell",
+          shellVersion: tc.shellVersion,
+          shellNativeHash: tc.builtinNativeHash,
           abiHash: "abi-1",
           schemaFingerprint: "schema-1",
           dbCompat: 1,
@@ -113,8 +123,8 @@ describe("fastLayerUpdate & layerTelemetry contracts", () => {
           modulesAbi: "140",
         },
         runtimeEnv: {
-          shellVersion: "1.0.0-beta.9",
-          shellNativeHash: "native-this-windows-shell",
+          shellVersion: tc.shellVersion,
+          shellNativeHash: tc.builtinNativeHash,
           abiHash: "abi-1",
           requireShellCompatHashes: true,
         },
@@ -124,15 +134,39 @@ describe("fastLayerUpdate & layerTelemetry contracts", () => {
     };
 
     const first = await checkAndStageFastLayer(deps);
-    expect(first).toEqual({ kind: "fallback", stage: "gate", reason: "shell_native_hash_mismatch" });
+    expect(first).toEqual({ kind: "fallback", stage: "gate", reason: tc.expectedReason });
     expect(fetchArtifact).toHaveBeenCalledTimes(2);
     expect(sentryCaptureMock).not.toHaveBeenCalled();
 
     // Second check hits the incompatible-offer cache and avoids re-downloading the release.
     const second = await checkAndStageFastLayer(deps);
-    expect(second).toEqual({ kind: "fallback", stage: "gate", reason: "shell_native_hash_mismatch" });
+    expect(second).toEqual({ kind: "fallback", stage: "gate", reason: tc.expectedReason });
     expect(fetchArtifact).toHaveBeenCalledTimes(2);
     expect(sentryCaptureMock).not.toHaveBeenCalled();
+  }
+
+  it("keeps the shell_native_hash_mismatch gate intact, avoids Sentry spam, and caches incompatible offers", async () => {
+    await assertIncompatibleGateCached({
+      platform: "win32",
+      shellVersion: "1.0.0-beta.9",
+      offerVersion: "1.0.0-beta.10",
+      seq: 10,
+      releaseShellCompat: { shellNativeHash: "native-other-shell-hash" },
+      builtinNativeHash: "native-this-windows-shell",
+      expectedReason: "shell_native_hash_mismatch",
+    });
+  });
+
+  it("gates shell_too_old before downloading tar archives, avoids Sentry spam, and caches incompatible offers", async () => {
+    await assertIncompatibleGateCached({
+      platform: "darwin",
+      shellVersion: "1.2.148-beta.6",
+      offerVersion: "1.2.149-beta.1",
+      seq: 1002149001,
+      releaseShellCompat: { minShellVersion: "1.2.149-beta.1", shellNativeHash: "native-same" },
+      builtinNativeHash: "native-same",
+      expectedReason: "shell_too_old",
+    });
   });
 
   it("ignores layer_not_newer_than_shell in telemetry and deduplicates repeated genuine boot failures", () => {

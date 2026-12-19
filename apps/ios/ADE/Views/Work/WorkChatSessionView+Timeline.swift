@@ -786,6 +786,18 @@ extension WorkChatSessionView {
         isExpanded: cardIsExpanded(card.id, entryId: entryId),
         onToggle: { toggleCard(card.id, entryId: entryId) }
       )
+    } else if card.kind == "error" {
+      WorkTurnErrorBlockView(
+        card: card,
+        fallbackModelLabel: nil,
+        detailsExpanded: cardIsExpanded(card.id, entryId: entryId),
+        onToggleDetails: { toggleCard(card.id, entryId: entryId) },
+        retryDisabled: !canSend || isStreamingTurn || sendingSnapshot,
+        onRetry: hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil,
+        onSwitchModel: openModelPicker,
+        onSignIn: isAccountSignedIn ? nil : { accountSignInSheetPresented = true }
+      )
+      .equatable()
     } else {
       WorkEventCardView(
         card: card,

@@ -286,6 +286,7 @@ import {
   type OwnedDeeplinkTarget,
 } from "../../desktop/src/shared/deeplinks";
 import { temporaryFolderWarning } from "../../desktop/src/shared/temporaryFolder";
+import { isChatToolType } from "../../desktop/src/shared/sessionSpawnNesting";
 import { formatProviderSignIns, providerSignInRows } from "./cliProviderSignIns";
 import { laneIsOnBaseBranch } from "../../desktop/src/shared/laneBaseResolution";
 import {
@@ -674,6 +675,7 @@ import {
   readAgentSpawnLineage,
   requireLaunchProfile,
   requireChatProvider,
+  providerHint,
   spawnLineageLaunchArgs,
   DROID_PERMISSION_MODE_ENUM_MESSAGE,
   PERMISSION_MODE_ENUM_MESSAGE,
@@ -1510,6 +1512,7 @@ export type CliPlan =
        * the account's machines (see `cliMachineTargeting.ts`).
        */
       machineList?: "chats" | "inbox" | "lanes" | "projects" | "usageLimits";
+      chatListLimit?: number;
       /** `--machine a,b` starts this plan once per machine (`chat create`). */
       machineFanOut?: boolean;
       /**
@@ -1991,7 +1994,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
                                                     ${BRAND.NAME} MCP: let AI apps (claude.ai, ChatGPT, Cursor) use this machine
     $ daex prs list | create | show | checks         Manage PRs and their GitHub state
     $ daex shell start | write | resize | close     Launch and control tracked shell sessions
-    $ daex terminal list | resume | read | write | signal
+    $ daex terminal list | show | resume | read | write | signal | stop | kill | dispose
                                                     Control an attached session terminal
     $ daex history list | show | commits | export    Inspect ${BRAND.NAME} operation timeline and lane commits
     $ daex chat list | create | send | ask | note | interrupt
@@ -2024,7 +2027,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex browser attach | detach                 The user's own browser, only when they ask
     $ daex work-tools state | actions              Read the desktop Work tools pane for a lane
     $ daex scene preview <file> --text             Check a \`\`\`scene before putting it in a reply
-    $ daex ui show apple | floating-apple | browser | proof | mac-desktop | floating-mac-desktop
+    $ daex ui show apple | floating-apple | browser | terminal | proof | mac-desktop | floating-mac-desktop
         | app-control | floating-app-control | android | floating-android
                                                     Show a surface of this chat to the user
     $ daex usage limits --text                      What's left of each subscription, per account
@@ -2679,9 +2682,12 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
       device-auth session lives in runtime memory; do not split start and poll
       across separate invocations in headless mode.
     - GitHub reads try an explicit environment token, the ${BRAND.NAME} GitHub App,
-      GitHub CLI, then a stored PAT. Writes skip the read-only GitHub App.
-      Authentication failures and rate limits can fall through to the next
-      healthy credential while the failed source is in cooldown.
+      GitHub CLI, then a stored PAT. General writes try an explicit environment
+      token, GitHub CLI, a stored PAT, then the account-wide ${BRAND.NAME} GitHub
+      App once write permissions are approved (a machine-scoped App login only
+      supports issue edits). Authentication failures and rate limits can fall
+      through to the next healthy credential while the failed source is in
+      cooldown.
     - Read "state" from app-auth status, not "access token expires". An access
       token lives 8 hours and renews on use, so a lapsed expiry with state
       "authorized" is healthy. State "blocked" means ${BRAND.NAME} paused its own retries
@@ -3243,6 +3249,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
+    $ daex prs title <pr> "<new title>"            Rename the PR (or use --title)
+    $ daex prs body <pr> --body "" --allow-empty  Clear the PR description explicitly
     $ daex prs body <pr> --body-file <temp>/pr.md   Replace the PR text; same upload and same notes (--file works too)
     $ daex prs create --lane <lane> --label ready --label ship
                                                     Add labels once it exists (repeat, or a,b)
@@ -3362,6 +3370,9 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex terminal write --terminal <session-id> --data "y" --submit
                                                     Type y and press Enter
     $ daex terminal write --terminal <session-id> --submit  Press Enter
+    $ daex terminal show [<id>]                     Open this chat's terminal pane or a specific tab
+    $ daex terminal stop <id>                       Send SIGTERM (kill sends SIGKILL)
+    $ daex terminal dispose <id>                    Close the terminal (also accepts --pty <id> or the close alias)
     $ daex terminal signal --terminal <session-id> --signal SIGINT
 
   terminal write types --data as keys. It reads \\n, \\r (Enter in a TUI), \\t,
@@ -3465,6 +3476,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
 
     $ daex chat list --lane <lane> --text           List chat sessions (archived chats hidden)
     $ daex chat list --include-archived --text      Also list archived chats ('daex archive list' for all archived items)
+    $ daex chat list --limit 10 --text              Ten most recently active chats or CLI sessions (also works with --personal)
     $ daex chat list --personal --text              List machine personal chats (no project required)
     $ daex chat list --machine "Mac mini" --text    Chats on another machine on your account (this repo's checkout there)
     $ daex chat list --all-machines --text          Every machine in one table, with a machine column
@@ -5368,6 +5380,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex ui show apple           The Apple device, in the tools pane
     $ daex ui show floating-apple  The floating device player over the chat
     $ daex ui show browser         The browser, in the tools pane
+    $ daex ui show terminal [--terminal <id>]  Open the terminal pane or select a tab owned by this chat
     $ daex ui show proof           The chat's proof drawer
     $ daex ui show mac-desktop     The lane's Mac Desktop, in the tools pane
     $ daex ui show floating-mac-desktop
@@ -5695,7 +5708,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Use any model you pay for in any harness, with nothing saved:
     $ daex chat create --lane <lane> --provider claude --via opencode-go --model deepseek-v4.1-flash
-    $ daex harness routes --provider claude --text      Everything each harness can reach
+    $ daex harness routes --provider claude --text      Models Claude can reach with --via. Use daex models for native providers.
 `,
   harness: `${ADE_BANNER}
   Any model you pay for, inside any harness
@@ -5768,7 +5781,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex secrets list --text                      List secret names and metadata
     $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
     $ daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe login --api-key "$STRIPE_API_KEY"'
-    $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only, run in apps/web
+    $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only. Relative --cwd paths start in your current working directory.
     $ daex secrets set STRIPE_API_KEY --value sk_... Save for this project, on every computer
     $ daex secrets set TOKEN --value local --storage device  This computer only
     $ printf %s "$TOKEN" | daex secrets set TOKEN --stdin
@@ -10166,7 +10179,7 @@ function readLaunchIdentitySelectors(
   }
   if (customRef === null) return { instanceId, presetId: null, credentialId, provider: providerFlag };
   if (providerFlag && !(CHAT_PROVIDER_IDS as readonly string[]).includes(providerFlag)) {
-    throw new CliUsageError(`--provider must be one of: ${CHAT_PROVIDER_IDS.join(", ")}. With --custom-provider it may be left out.`);
+    throw new CliUsageError(`--provider must be one of: ${CHAT_PROVIDER_IDS.join(", ")}. With --custom-provider it may be left out.${providerHint(providerFlag)}`);
   }
   const found = findCustomProvider(readHarnessPresetsFromMachine(resolveMachineAdeDir()), customRef);
   if (!found.ok) throw new CliUsageError(found.message);
@@ -10342,9 +10355,12 @@ function buildHarnessPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "routes" || sub === "list" || sub === "models") {
-    const harness = readValue(rest, ["--harness", "--provider"])?.trim() || null;
-    if (harness && !isHarnessPresetBody(harness)) {
-      throw new CliUsageError(`Unknown harness '${harness}'. Harnesses: ${ROUTABLE_HARNESSES.join(", ")}.`);
+    const harness = readValue(rest, ["--harness", "--provider"])?.trim().toLowerCase() || null;
+    if (harness && !ROUTABLE_HARNESSES.some((id) => id === harness)) {
+      if (CHAT_PROVIDER_IDS.some((id) => id === harness)) {
+        throw new CliUsageError(`${harness} runs directly without --via. Use --provider ${harness} --model <model> and see daex models --provider ${harness}.`);
+      }
+      throw new CliUsageError(`Unknown harness '${harness}'. Harnesses with --via: ${ROUTABLE_HARNESSES.join(", ")}.${providerHint(harness)}`);
     }
     return {
       kind: "execute",
@@ -10352,7 +10368,18 @@ function buildHarnessPlan(args: string[]): CliPlan {
       formatter: "harness-routes",
       machineOnly: true,
       machineAutoStart: true,
-      steps: [actionStep("result", "ai", "listHarnessRoutes", harness ? { harness } : {})],
+      steps: [
+        actionStep("result", "ai", "listHarnessRoutes", harness ? { harness } : {}),
+        ...(!harness ? [{ ...actionStep("status", "ai", "getStatus"), optional: true }] : []),
+      ],
+      shapeResult: (values) => {
+        const routes = unwrappedRecord(values.result);
+        if (!values.status) return routes;
+        const nativeProviders = providerSignInRows(unwrapActionEnvelope(values.status))
+          .filter((row) => row.state === "signed_in" && !ROUTABLE_HARNESSES.some((id) => id === row.provider))
+          .map((row) => row.provider);
+        return { ...routes, nativeProviders };
+      },
     };
   }
   if (sub === "test") {
@@ -12359,21 +12386,19 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
         ),
       ],
     };
-  if (sub === "title" || sub === "update-title")
+  if (sub === "title" || sub === "update-title") {
+    const flagTitle = readValue(args, ["--title"]);
+    const target = prId ?? firstStandalonePositional(args);
+    const update = withPr({ prId: target, title: flagTitle ?? firstStandalonePositional(args) });
+    if (!asString(update.title)) {
+      throw new CliUsageError('A PR title is required. Example: daex prs title 123 "Fix the build"');
+    }
     return {
       kind: "execute",
       label: "PR update title",
-      steps: [
-        actionCallStep(
-          "result",
-          "pr_update_title",
-          withPr({
-            prId: prId ?? firstPositional(args),
-            title: readValue(args, ["--title"]),
-          }),
-        ),
-      ],
+      steps: [actionCallStep("result", "pr_update_title", update)],
     };
+  }
   if (sub === "body" || sub === "update-body") {
     // One source of text: a second one would be dropped without a word.
     // Count the flags, not their values: `--body "--file"` is one source.
@@ -12387,11 +12412,18 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       throw new CliUsageError("prs body takes one of --body, --body-file or --file.");
     }
     // The text first, so a file path is never read as the PR.
-    const body = readTextOrFileOption(args, ["--body"], ["--body-file", "--file"]);
-    const target = prId ?? firstPositional(args);
-    // A missing flag must not replace the text with nothing. `--body ""` still clears it.
+    const body = readTextOrFileOption(args, ["--body"], ["--body-file", "--file"])?.replace(/^\uFEFF/, "");
+    const allowEmpty = readFlag(args, ["--allow-empty"]);
+    const target = prId ?? firstStandalonePositional(args);
     if (body === undefined) throw new CliUsageError("prs body needs --body <text> or --body-file <path|-> (--file works too).");
-    const updateArgs = withPr({ prId: target, body });
+    if (!body.trim() && !allowEmpty) {
+      throw new CliUsageError("Refusing to clear the PR description. Pass --allow-empty to clear it.");
+    }
+    const updateArgs = withPr({ prId: target });
+    // Generic arguments must not replace validated text or grant consent.
+    delete updateArgs.allowEmpty;
+    updateArgs.body = body;
+    if (allowEmpty) updateArgs.allowEmpty = true;
     const citedProof = prBodyProofIds(body);
     return {
       kind: "execute",
@@ -13638,12 +13670,44 @@ function buildTerminalPlan(args: string[]): CliPlan {
       needsLiveRuntime: "Terminal watches",
     };
   }
-  if (sub === "signal" || sub === "interrupt" || sub === "stop") {
+  if (sub === "show") {
+    const scope = readToolClaimArgs(args);
+    const terminalId = readValue(args, ["--terminal", "--terminal-id"]) ?? firstStandalonePositional(args);
+    return workToolShowPlan(scope, "terminal", terminalId);
+  }
+  if (sub === "dispose" || sub === "close") {
+    const ptyId = readValue(args, ["--pty", "--pty-id"]);
+    const sessionId = readValue(args, ["--terminal", "--terminal-id"]) ?? firstStandalonePositional(args);
+    const steps: InvocationStep[] = [];
+    if (sessionId) {
+      steps.push(actionStep("session", "session", "get", { sessionId }));
+      steps.push({
+        ...actionStep("result", "pty", "dispose"),
+        calls: { name: "run_ade_action", domain: "pty", action: "dispose" },
+        params: (values) => {
+          const session = unwrappedRecord(values.session);
+          const resolved = asString(session.ptyId);
+          if (!resolved || session.id !== sessionId || isChatToolType(asString(session.toolType)) || (ptyId && ptyId !== resolved)) {
+            throw new CliUsageError(`No matching PTY for terminal '${sessionId}'. Check daex terminal list.`);
+          }
+          return { name: "run_ade_action", arguments: { domain: "pty", action: "dispose", args: { ptyId: resolved, sessionId } } };
+        },
+      });
+    } else {
+      steps.push(actionStep("result", "pty", "dispose", { ptyId: requireValue(ptyId, "terminalId") }));
+    }
+    return {
+      kind: "execute", label: "terminal dispose", steps,
+      shapeResult: (values) => unwrapActionEnvelope(values.result),
+      exitCodeFromResult: (result) => isRecord(result) && result.disposed === false ? 1 : 0,
+    };
+  }
+  if (sub === "signal" || sub === "interrupt" || sub === "stop" || sub === "kill") {
     const terminal = readValue(args, ["--terminal", "--terminal-id"]);
     const ptyId = readValue(args, ["--pty", "--pty-id"]);
     const chat = chatSessionId();
-    const signal =
-      readValue(args, ["--signal"]) ?? (sub === "stop" ? "SIGTERM" : "SIGINT");
+    const requestedSignal = readValue(args, ["--signal"]);
+    const signal = sub === "kill" ? "SIGKILL" : requestedSignal ?? (sub === "stop" ? "SIGTERM" : "SIGINT");
     return {
       kind: "execute",
       label: "terminal signal",
@@ -13653,7 +13717,7 @@ function buildTerminalPlan(args: string[]): CliPlan {
           "terminal",
           "signal",
           collectGenericObjectArgs(args, {
-            terminalId: terminal ?? firstPositional(args),
+            terminalId: terminal ?? firstStandalonePositional(args),
             ptyId,
             chatSessionId: chat,
             signal,
@@ -13662,13 +13726,15 @@ function buildTerminalPlan(args: string[]): CliPlan {
       ],
     };
   }
-  return {
-    kind: "execute",
-    label: `terminal ${sub}`,
-    steps: [
-      actionStep("result", "terminal", sub, collectGenericObjectArgs(args)),
-    ],
-  };
+  // Preserve the remaining public terminal actions without forwarding typos.
+  if (["preview", "resize", "activeForChat", "reattachChatCli", "listWatches"].includes(sub)) {
+    return {
+      kind: "execute",
+      label: `terminal ${sub}`,
+      steps: [actionStep("result", "terminal", sub, collectGenericObjectArgs(args))],
+    };
+  }
+  throw new CliUsageError(`Unknown terminal command '${sub}'. Run daex help terminal.`);
 }
 
 /**
@@ -14443,6 +14509,21 @@ function buildChatDeletedPlan(args: string[]): CliPlan {
   throw new CliUsageError("chat deleted supports list [--query <text>] or reopen <id> [--lane <lane-id>].");
 }
 
+function readChatListLimit(args: string[]): number | undefined {
+  const limit = readIntOption(args, ["--limit"]);
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new CliUsageError("--limit must be a positive integer.");
+  }
+  return limit;
+}
+
+export function limitChatRows(rows: JsonObject[], limit?: number): JsonObject[] {
+  if (limit === undefined) return rows;
+  const activity = (row: JsonObject) =>
+    Date.parse(String(row.lastActivityAt ?? row.idleSinceAt ?? row.updatedAt ?? row.endedAt ?? row.startedAt ?? row.createdAt ?? "")) || 0;
+  return [...rows].sort((a, b) => activity(b) - activity(a)).slice(0, limit);
+}
+
 function buildChatPlan(args: string[]): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (readFlag(args, ["--personal"])) {
@@ -14717,6 +14798,7 @@ function buildChatPlan(args: string[]): CliPlan {
       );
     }
     const laneId = readLaneId(args);
+    const chatListLimit = readChatListLimit(args);
     // Archived chats are hidden unless asked for: agents read this list, and
     // an archived chat is one the user put away. `ade chat show <id>` still
     // reads one by id. (The service's own default stays "include" for the
@@ -14735,6 +14817,7 @@ function buildChatPlan(args: string[]): CliPlan {
       kind: "execute",
       label: "chat list",
       machineList: "chats",
+      chatListLimit,
       steps: [
         actionStep(
           "result",
@@ -17183,6 +17266,7 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     return {
       ...base,
       label: "personal chat list",
+      chatListLimit: readChatListLimit(args),
       formatter: "chat-list",
       steps: [personalChatStep("list", {
         ...(includeArchived ? { includeArchived: true } : {}),
@@ -22397,6 +22481,7 @@ const WORK_TOOL_SHOW_SURFACE_ALIASES: Record<string, WorkToolShowSurface> = {
   float: "floating-apple",
   "mini-player": "floating-apple",
   browser: "browser",
+  terminal: "terminal",
   proof: "proof",
   "proof-drawer": "proof",
   "mac-desktop": "mac-desktop",
@@ -22424,7 +22509,7 @@ const WORK_TOOL_SHOW_SURFACE_ALIASES: Record<string, WorkToolShowSurface> = {
  * human at a terminal. Exits 1 when no desktop answered, so a script cannot
  * mistake "nothing appeared" for success.
  */
-export function workToolShowPlan(scope: ToolClaimArgs, surface: WorkToolShowSurface): CliPlan {
+export function workToolShowPlan(scope: ToolClaimArgs, surface: WorkToolShowSurface, terminalId?: string | null): CliPlan {
   if (!scope.chatSessionId) {
     // Some agent shells (OpenCode) carry no ADE_CHAT_SESSION_ID, so the daemon
     // cannot tell which chat to show. That case is a known gap, not a bug.
@@ -22439,6 +22524,7 @@ export function workToolShowPlan(scope: ToolClaimArgs, surface: WorkToolShowSurf
     steps: [
       actionStep("result", "work_tools", "show", {
         surface,
+        ...(terminalId ? { terminalId } : {}),
         chatSessionId: scope.chatSessionId,
         ...(scope.laneId ? { laneId: scope.laneId } : {}),
       }),
@@ -22647,7 +22733,7 @@ function buildUiPlan(args: string[]): CliPlan {
       `ui show needs a surface: ${WORK_TOOL_SHOW_SURFACES.join(", ")}${raw ? ` (got "${raw}")` : ""}.`,
     );
   }
-  return workToolShowPlan(scope, surface);
+  return workToolShowPlan(scope, surface, surface === "terminal" ? readValue(args, ["--terminal", "--terminal-id"]) : null);
 }
 
 /**
@@ -23007,7 +23093,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         ],
       };
     }
-    if (isBrowserSessionActionMode(mode)) {
+    const action = mode === "tap" ? "click" : mode;
+    if (isBrowserSessionActionMode(action)) {
       const explicitSessionId = readValue(args, ["--browser-session", "--browser-session-id"]);
       // Exactly one positional: everything after it belongs to the wrapped
       // command, and the fenced tail is forwarded untouched unless the id had
@@ -23021,7 +23108,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         "browserSessionId",
       );
       return buildBrowserPlanWithLiteralTail(
-        [mode, "--browser-session", sessionId, ...args],
+        [action, "--browser-session", sessionId, ...args],
         wrappedTail,
       );
     }
@@ -23080,6 +23167,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     // Read every option before the URL, which falls back to whatever tokens are
     // left over; otherwise `--device ipad` would be swallowed into the URL.
     const openDevice = readValue(args, ["--device", "--emulate", "--preset"]);
+    const file = readValue(args, ["--file"]);
+    const keepRendering = readFlag(args, ["--keep-rendering"]);
     const explicitUrl = readValue(args, ["--url"]);
     const tabId = readValue(args, ["--tab", "--tab-id"]);
     const activeTab = readFlag(args, [
@@ -23104,7 +23193,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     // `browser open --browser-session s1 https://x` navigated to
     // "--browser-session s1 https://x".
     const url = explicitUrl ?? genericUrl ?? browserPositionals(args).join(" ");
-    if (!url.trim()) throw new CliUsageError("browser open requires a URL.");
+    if (file != null && (!file.trim() || url.trim())) throw new CliUsageError("Use browser open --file <path> without a URL.");
+    if (!file && !url.trim()) throw new CliUsageError("browser open requires a URL or --file <path>.");
     const autoReuseOwnedTab =
       !newTab && !activeTab && !tabId && Boolean(claimArgs.laneId || claimArgs.chatSessionId);
     const agentOwnedCall = Boolean(claimArgs.laneId || claimArgs.chatSessionId);
@@ -23122,6 +23212,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       ...isolation,
       ...claimArgs,
       ...genericArgs,
+      ...(file ? { url: "about:blank", localFile: path.resolve(file), here: true } : {}),
+      ...(keepRendering ? { keepRendering: true } : {}),
     });
     if (openDevice) {
       // Navigate first, then apply emulation to whichever tab that resolved to.
@@ -23251,7 +23343,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         ),
       ],
     };
-  if (sub === "click") {
+  if (sub === "click" || sub === "tap") {
     const x = readNumberOption(args, ["--x"]);
     const y = readNumberOption(args, ["--y"]);
     const targetArgs = readBrowserClickTargetArgs(args);
@@ -24690,8 +24782,8 @@ function buildRouterPlan(args: string[]): CliPlan {
 }
 
 function buildModelsPlan(args: string[]): CliPlan {
-  const sub = firstPositional(args) ?? "catalog";
-  const provider = readValue(args, ["--provider"]);
+  const sub = firstStandalonePositional(args) ?? "catalog";
+  const provider = requireChatProvider(readValue(args, ["--provider"]));
   if (sub === "sheet") {
     return {
       kind: "execute",
@@ -26293,7 +26385,7 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
     // logins and starts no provider process. With --machine, that machine's.
     const only = readValue(args, ["--provider"])?.trim().toLowerCase() ?? null;
     if (only && !(CHAT_PROVIDER_IDS as readonly string[]).includes(only)) {
-      throw new CliUsageError(`Unknown provider ${only}. Providers: ${CHAT_PROVIDER_IDS.join(", ")}.`);
+      throw new CliUsageError(`Unknown provider ${only}. Providers: ${CHAT_PROVIDER_IDS.join(", ")}.${providerHint(only)}`);
     }
     return {
       kind: "execute",
@@ -29134,6 +29226,9 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (primary === "history") return buildHistoryPlan(args);
   if (primary === "session" || primary === "sessions")
     return buildSessionPlan(args);
+  if (primary === "personal" && args[0] === "chat" && (args[1] === "list" || args[1] === "ls")) {
+    return buildPersonalChatPlan("list", args.slice(2));
+  }
   if (primary === "chat" || primary === "chats" || primary === "work")
     return buildChatPlan(args);
   // Drafts (formerly "prompt stash") and their scheduled sends. One noun: there
@@ -45100,6 +45195,8 @@ function formatIosSimLaunch(value: unknown): string {
         session.keepSimulatorInBackground === false ? "foreground" : "background",
       ],
       ["session", session.id],
+      ["chat session", session.chatSessionId],
+      ["claimed", session.claimedAt],
       ["started", session.startedAt],
       [
         "tap/type/drag/inspect",
@@ -45800,7 +45897,7 @@ function formatWorkToolShow(value: unknown): string {
     ["desktop", result.desktopLabel],
     ["chat", result.chatSessionId],
     ["note", result.message],
-  ]);
+  ], ["note"]);
 }
 
 /**
@@ -46125,12 +46222,11 @@ function formatHarnessEnv(value: unknown): string {
 function formatHarnessRoutes(value: unknown): string {
   const catalog = (isRecord(value) ? value : { sources: [] }) as unknown as HarnessRouteCatalog;
   const sources = Array.isArray(catalog.sources) ? catalog.sources : [];
-  if (sources.length === 0) {
-    return "Nothing can be routed yet. Sign in to Claude, Codex or Grok, sign in to OpenCode Go/Zen, or add a key under Providers.";
-  }
   const lines: string[] = [];
+  const nativeProviders = isRecord(value) && Array.isArray(value.nativeProviders) ? value.nativeProviders : [];
   const only = catalog.harness;
-  for (const harness of ROUTABLE_HARNESSES.filter((entry) => !only || entry === only)) {
+  if (!sources.length) lines.push("No cross-harness routes yet. Sign in to a supported provider or add a key under Providers.");
+  for (const harness of ROUTABLE_HARNESSES.filter((entry) => sources.length && (!only || entry === only))) {
     lines.push(`${harnessBodyLabel(harness)} (--provider ${harness})`);
     for (const source of sources) {
       const reachable = source.models
@@ -46144,6 +46240,9 @@ function formatHarnessRoutes(value: unknown): string {
         lines.push(`    ${model.id}${tag}`);
       }
     }
+  }
+  if (nativeProviders.length) {
+    lines.push("", `Signed in without --via: ${nativeProviders.join(", ")}.`, "Run directly with --provider <p> --model <m>. See daex models.");
   }
   return lines.join("\n");
 }
@@ -48121,13 +48220,13 @@ function summarizeExecution(args: {
     return chatModelRows(unwrapActionEnvelope(values.result));
   }
 
-  if (plan.label === "chat list" && values.cli !== undefined) {
-    // One flat array, chats first, so `--json` consumers keep reading a list.
-    // CLI rows carry `kind: "cli"` plus status / exit code / parent.
-    const chats = unwrapActionEnvelope(values.result);
-    const cliChildren = unwrapActionEnvelope(values.cli);
-    if (!Array.isArray(chats) || !Array.isArray(cliChildren) || cliChildren.length === 0) return chats;
-    return [...chats, ...cliChildren];
+  if (plan.label === "chat list" || plan.label === "personal chat list") {
+    const chats = plan.label === "personal chat list" && isRecord(values.result)
+      ? values.result.result : unwrapActionEnvelope(values.result);
+    if (!Array.isArray(chats)) return chats;
+    const children = unwrapActionEnvelope(values.cli);
+    // Apply the limit once, after including tracked CLI children.
+    return limitChatRows(Array.isArray(children) ? [...chats, ...children] : chats, plan.chatListLimit);
   }
 
   if (plan.label === "chat show") {
@@ -51230,7 +51329,7 @@ async function writeProcessOutput(
   stream: NodeJS.WriteStream,
   output: string,
 ): Promise<void> {
-  if (!output.length) return;
+  if (!output.length || !stream.writable || stream.destroyed || stream.errored) return;
   await new Promise<void>((resolve) => {
     stream.write(output, () => resolve());
   });
@@ -51545,6 +51644,11 @@ function formatExpoServers(raw: unknown): string {
 const MACHINE_NOT_FOUND_TEXT = /No machine on your \S+ account (?:is called|matches) "/;
 
 function runMainAndExit(): void {
+  // A downstream reader such as head can finish before our final write.
+  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED") process.exit(0);
+    throw error;
+  });
   void main().finally(async () => {
     try {
       const { shutdownAllSharedProductAnalyticsServices } = await import(

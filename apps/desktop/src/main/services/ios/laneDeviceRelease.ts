@@ -1,4 +1,7 @@
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ignoreCacheFolder } from "./cacheFolderIgnore";
 import type { AppleLaneDevice } from "../../../shared/types/iosSimulator";
@@ -41,15 +44,132 @@ type ReleaseLogger = {
 /** The wait between the last uninstall and the power-off; see `endLaneDeviceOnDisk`. */
 const UNINSTALL_SETTLE_MS = 5_000;
 
-/** Where `daex apple` builds and tests put DerivedData for one build root (a lane worktree). */
+function providerCacheRoot(): string {
+  return path.join(os.homedir(), "Library", "Caches", "DAEX", "ios-derived-data");
+}
+
+/** Resolve aliases even after a lane's worktree has already been removed. */
+function realBuildPath(value: string): string {
+  let existing = path.resolve(value);
+  const rest: string[] = [];
+  while (!fs.existsSync(existing) && path.dirname(existing) !== existing) {
+    rest.unshift(path.basename(existing));
+    existing = path.dirname(existing);
+  }
+  try {
+    return path.join(fs.realpathSync.native(existing), ...rest);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
+const cacheKey = (root: string) => createHash("sha256").update(root).digest("hex");
+const providerProbes = new Map<string, Promise<boolean>>();
+const providerMounts = new Set<string>();
+
+function knownProviderRoot(root: string): boolean {
+  const library = path.join(os.homedir(), "Library");
+  for (const folder of ["CloudStorage", "Mobile Documents"]) {
+    const base = path.join(library, folder);
+    if (root === base || root.startsWith(base + path.sep)) return true;
+  }
+  return providerMounts.has(root);
+}
+
+async function detectProviderRoot(root: string): Promise<boolean> {
+  if (knownProviderRoot(root)) return true;
+  const pending = providerProbes.get(root);
+  if (pending) return pending;
+  // A provider can mount elsewhere, including on an external disk. Check
+  // attribute names up to the mount root in one bounded, nonrecursive read.
+  // FinderInfo alone also exists on ordinary local folders.
+  const parents: string[] = [];
+  for (let dir = root; dir !== path.dirname(dir); dir = path.dirname(dir)) parents.push(dir);
+  if (!parents.length) return false;
+  const probe = new Promise<boolean>((resolve) => {
+    execFile("/bin/ls", ["-ldq@", ...parents], { encoding: "utf8", windowsHide: true, timeout: 500, maxBuffer: 64 * 1024 }, (error, stdout) => {
+      const detected = /^[ \t]+com\.apple\.fileprovider(?:[.#\s]|$)/im.test(stdout);
+      if (detected) providerMounts.add(root);
+      // Reuse concurrent requests and recent misses. Retry a failed read on
+      // the next request, rather than caching a transient mount failure.
+      if (detected || error) providerProbes.delete(root);
+      else setTimeout(() => providerProbes.delete(root), 30_000).unref();
+      resolve(detected);
+    });
+  });
+  providerProbes.set(root, probe);
+  return probe;
+}
+
+/** Keep independent simulator, Expo and release caches under one per-root directory. */
 export function appleLaneDerivedDataPath(buildRoot: string): string {
+  if (process.platform === "darwin") {
+    const root = realBuildPath(buildRoot);
+    if (knownProviderRoot(root)) {
+      return path.join(providerCacheRoot(), cacheKey(root), "DerivedData");
+    }
+  }
   return path.join(resolveLaneAdeDir(path.resolve(buildRoot)), "cache", "ios-simulator", "DerivedData");
 }
 
-/** The same folder, for a build about to write there: its cache folder is kept out of git first (never on a read or a delete). */
-export function appleLaneBuildDerivedDataPath(buildRoot: string): string {
-  ignoreCacheFolder(resolveLaneAdeDir(path.resolve(buildRoot)));
+/** Probe off the main thread before build or discovery. A lane can build
+ * several nested app folders, each with its own real-path cache key. Keep
+ * only hashes in a local index so teardown still works after checkout removal. */
+export async function appleLaneBuildDerivedDataPath(
+  buildRoot: string,
+  laneRoot = buildRoot,
+  use: "simulator" | "sibling" | "discovery" = "simulator",
+): Promise<string> {
+  if (process.platform === "darwin") {
+    const root = realBuildPath(buildRoot);
+    if (await detectProviderRoot(root)) {
+      const owner = realBuildPath(laneRoot);
+      if (use !== "discovery" && root.startsWith(owner + path.sep)) {
+        await fs.promises.mkdir(path.join(providerCacheRoot(), ".lanes", cacheKey(owner), cacheKey(root)), { recursive: true });
+      }
+      return path.join(providerCacheRoot(), cacheKey(root), "DerivedData");
+    }
+  }
+  if (use === "simulator") ignoreCacheFolder(resolveLaneAdeDir(path.resolve(buildRoot)));
   return appleLaneDerivedDataPath(buildRoot);
+}
+
+/** Detach only rebuildable products before the first await. Lane restore
+ * can immediately reuse the original names while device removal runs. */
+function* detachBuildProducts(directory: string): Generator<string> {
+  if (process.platform !== "darwin") {
+    yield directory;
+    return;
+  }
+  const base = providerCacheRoot();
+  const cache = path.dirname(directory);
+  const relocated = path.dirname(cache) === base && /^[a-f0-9]{64}$/.test(path.basename(cache));
+  if (!relocated) yield directory;
+  // The sync teardown path may be local after a restart or after the
+  // provider mount disappeared. Recover the same key without probing it.
+  if (!relocated && path.basename(cache) !== "ios-simulator") return;
+  const key = relocated ? path.basename(cache) : cacheKey(realBuildPath(path.resolve(cache, "../../..")));
+  const index = path.join(base, ".lanes", key);
+  const nested = fs.existsSync(index) ? fs.readdirSync(index).filter((name) => /^[a-f0-9]{64}$/.test(name)) : [];
+  for (const id of [key, ...nested]) {
+    const folder = path.join(base, id);
+    if (!fs.lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const product of ["DerivedData", "ReleaseDerivedData", "ExpoDerivedData"]) {
+      const source = path.join(folder, product);
+      const retired = path.join(folder, `.retired-${product}-${randomUUID()}`);
+      try {
+        fs.renameSync(source, retired);
+        yield retired;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  }
+  if (nested.length) {
+    const retired = `${index}-${randomUUID()}`;
+    fs.renameSync(index, retired);
+    yield retired;
+  }
 }
 
 /**
@@ -76,21 +196,8 @@ export function healMovedDerivedData(
   const dropped: string[] = [];
   // Compared through real paths: /tmp is /private/tmp on a Mac, and a
   // project opened through a symlink names the same folder two ways.
-  const real = (value: string): string => {
-    let existing = path.resolve(value);
-    const rest: string[] = [];
-    while (!fs.existsSync(existing) && path.dirname(existing) !== existing) {
-      rest.unshift(path.basename(existing));
-      existing = path.dirname(existing);
-    }
-    try {
-      return path.join(fs.realpathSync.native(existing), ...rest);
-    } catch {
-      return path.resolve(value);
-    }
-  };
-  const dd = real(derivedDataPath);
-  const root = real(buildRoot);
+  const dd = realBuildPath(derivedDataPath);
+  const root = realBuildPath(buildRoot);
   const inside = (candidate: string, parent: string) => {
     const relative = path.relative(parent, candidate);
     return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
@@ -99,7 +206,7 @@ export function healMovedDerivedData(
   const statePath = path.join(sourcePackages, "workspace-state.json");
   const stalePath = (value: string): boolean => {
     if (!path.isAbsolute(value)) return false;
-    const resolved = real(value);
+    const resolved = realBuildPath(value);
     if (/[\\/]SourcePackages([\\/]|$)/u.test(resolved) && !inside(resolved, sourcePackages)) return true;
     if (inside(resolved, dd) || inside(resolved, root)) return false;
     return !fs.existsSync(value);
@@ -134,7 +241,7 @@ export function healMovedDerivedData(
   try {
     const info = fs.readFileSync(infoPath, "utf8");
     const workspace = /<key>WorkspacePath<\/key>\s*<string>([^<]+)<\/string>/u.exec(info)?.[1];
-    if (workspace && path.isAbsolute(workspace) && !inside(real(workspace), root)) {
+    if (workspace && path.isAbsolute(workspace) && !inside(realBuildPath(workspace), root)) {
       fs.rmSync(infoPath, { force: true });
       dropped.push(infoPath);
       logger?.info("ios_simulator.derived_data_info_dropped", { derivedDataPath: dd, workspacePath: workspace });
@@ -431,6 +538,15 @@ export async function releaseLaneAppleDevice(input: {
   if (!laneId) return result;
   const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+  const directories = new Set<string>();
+  for (const directory of input.derivedDataDirectories ?? []) {
+    try {
+      for (const retired of detachBuildProducts(directory)) directories.add(retired);
+    } catch (error) {
+      input.logger.warn("lane.end.apple_derived_data_detach_failed", { laneId, directory, error: errorText(error) });
+    }
+  }
+
   const ended = await endLaneDeviceRow({
     store: input.store,
     laneId,
@@ -452,7 +568,7 @@ export async function releaseLaneAppleDevice(input: {
     })
     : { deleted: [], failed: [] };
 
-  for (const directory of input.derivedDataDirectories ?? []) {
+  for (const directory of directories) {
     try {
       await input.removeDirectory(directory);
       result.removedDerivedData += 1;
