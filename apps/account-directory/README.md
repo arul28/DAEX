@@ -1309,7 +1309,11 @@ answer `free_models_off`.
 
 DAEX's own key (`src/cloud/freeModelsFallback.ts`, migration `0090`) runs
 GPT-6.1 Terra and GPT-6.2 Sol, which Gravity doesn't host, for the accounts
-the instant `free_models_own_key` setting reaches (`off`, `testers`, `all`).
+the instant `free_models_own_key` setting reaches (`off`, `testers`, `all`),
+and directly serves all offered OpenRouter-backed models for viewers in
+`GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES` (default `GB,AU`)
+without calling Gravity Inference (still enforcing consent v2+, the GitHub
+lock, Gravity ads meter, and the daily bar).
 It is also the paid fallback of the models Gravity hosts: only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
 call Gravity refuses under an older yes gets the

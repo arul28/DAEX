@@ -447,6 +447,7 @@ export function logGithubApp(args: {
     | "github_app.account_age_save_failed"
     | "github_app.install_requested"
     | "github_app.installed_elsewhere"
+    | "github_app.sign_in_update_reauth"
     | "github_app.clerk_read_failed"
     | "github_app.auto_mode_unknown"
     | "github_app.account_auth_started"

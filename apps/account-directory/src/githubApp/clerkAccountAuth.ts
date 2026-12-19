@@ -306,6 +306,9 @@ export async function resolveOrCreateClerkUserForGithub(
     email_address: [primaryEmail],
     skip_password_requirement: true,
     legal_accepted_at: new Date().toISOString(),
+    // Server-trusted marker read by `signupAnalytics.ts` (`signupMethod`), because
+    // Backend API user creation leaves `external_accounts` empty.
+    private_metadata: { daex_signup_method: "github" },
     ...(firstName ? { first_name: firstName } : {}),
     ...(lastName ? { last_name: lastName } : {}),
     ...(unsafeMetadata ? { unsafe_metadata: unsafeMetadata } : {}),

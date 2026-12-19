@@ -52,12 +52,12 @@ import {
 import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmallRates } from "./sponsoredSmall";
 import { readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import type { CloudWaitUntil } from "./analytics";
-import { gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
+import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
 import { handleSent, handleStarted } from "./adProof";
 import { sendOwnerAlert } from "./blocks";
 import { cardRulesOf, claimCardSlot, isServerCardKey, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
-import { freeYesHolds, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat } from "./freeModelsConsent";
+import { freeYesHolds, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat, yesNamesOtherProviders } from "./freeModelsConsent";
 import {
   loadAccount,
   logCloud,
@@ -965,12 +965,19 @@ export async function freeModelAdGate(
     ]);
     if (!seen || !(reportedOpen || (meter && throttleOf(meter, now)))) return null;
   } else if (chat.last_at < now - TURN_TTL_MS && !throttleOf(await readFreeModelMeter(env, userId), now)) return null;
-  const inference = await inferenceSwitch(env);
+  const settings = await readCloudSettings(env);
+  const inference = await inferenceSwitch(env, settings);
   if (!(await inferenceReaches(env, userId, inference))) return null;
   // A browser's Global Privacy Control from the US opts the account out of ADE Free Models too.
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
   if (!freeYesHolds(consent, who)) return { reason: "consent" };
-  if (outsideInferenceCountries(env, who.country)) return { reason: "country" };
+  if (outsideInferenceCountries(env, who.country)) {
+    // Countries inside `GRAVITY_COUNTRIES` (e.g. UK, AU) run DAEX Free Models strictly via DAEX's own key
+    // when fallback is active and still show Gravity ads here to reset their Free Models meter.
+    if (outsideCountryList(env, who.country) || fallbackMode(env, settings) === "off" || !yesNamesOtherProviders(consent)) {
+      return { reason: "country" };
+    }
+  }
   return { live: inference.live, emailHash: consent.email_hash, usage: chat ? modelUsageOf(chat.last_usage_json) : null, verifiedChat: chat != null };
 }
 

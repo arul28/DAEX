@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { eraseAccountData } from "../accountErasure";
 import { handleClientMinimumRequest } from "../clientMinimum";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../directory";
@@ -14,6 +14,7 @@ import {
   startCloudUpdate,
   UPDATE_BOOT_REPORT_MS,
 } from "../cloud/updates";
+import { CloudProviderError } from "../cloud/provider";
 import { closedComputerStatements, type CloudEnv, type ComputerRow } from "../cloud/store";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "../../test/jwks";
 import { registerBody, request as directoryRequest } from "../../test/helpers";
@@ -375,7 +376,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
   it("keeps the public GitHub feed through a 429 without ever serving a revoked build from it", async () => {
     const h = makeHarness();
     let clock = NOW;
-    const upstreamCache = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const upstreamCache = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: null });
     const answers: Array<UpstreamFetchResult | null> = [
       { status: 200, body: "version: 1.2.142-beta.8\npath: DAEX-1.2.142-beta.8.zip\n" },
       { status: 429, body: "rate limited", retryAfterS: 120 },
@@ -403,7 +404,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(await manifest.json()).toMatchObject({ revoked: true, targetVersion: null, manifestYml: null });
 
     // No copy at all: a 429 is busy with a Retry-After, never a 502, and the rest skips GitHub.
-    const empty = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const empty = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: null });
     let limitedAsks = 0;
     const limited = async () => {
       limitedAsks += 1;
@@ -419,7 +420,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(limitedAsks).toBe(1);
 
     // GitHub 403 rate-limit responses (x-ratelimit-remaining: 0 / retry-after) also emit 503 busy, not 502.
-    const empty403 = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const empty403 = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: null });
     let rateLimited403Asks = 0;
     const rateLimited403 = async () => {
       rateLimited403Asks += 1;
@@ -447,7 +448,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     limitedAsks = 0;
     const feedFromNewIsolate = async () => (await h.anon("GET", "/updates/feed/stable/latest-mac.yml", {
       fetchUpstream: limited,
-      upstreamCache: createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => colo }),
+      upstreamCache: createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => colo, db: null }),
       onFailure: (event) => { reported.push(event); },
     })).status;
     expect([await feedFromNewIsolate(), await feedFromNewIsolate()]).toEqual([503, 503]);
@@ -462,7 +463,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
 
     // A 404 after a good copy is reused while fresh (no repeat GitHub reads), and a
     // later 429 still answers with the good copy, never the 404.
-    const missing = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const missing = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: null });
     const missingAnswers: UpstreamFetchResult[] = [
       { status: 200, body: "version: 1.2.143-beta.1\npath: DAEX-1.2.143-beta.1.zip\n" },
       { status: 404, body: "not found" },
@@ -483,6 +484,76 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(afterMiss.status).toBe(200);
     expect(afterMiss.headers.get("x-daex-update-version")).toBe("1.2.143-beta.1");
     expect(missingAsks).toBe(3);
+  });
+
+  it("persists public upstream copies, 429 rest, 1h report dedupe, and refresh lease in D1 across fresh isolates without Cache API", async () => {
+    const h = makeHarness();
+    let clock = NOW;
+    const newIsolate = () => createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+
+    let asks = 0;
+    let releaseSlowRefresh: (() => void) | null = null;
+    let slowRefreshStarted!: () => void;
+    const waitSlowStarted = new Promise<void>((resolve) => { slowRefreshStarted = resolve; });
+    const answers: Array<() => Promise<UpstreamFetchResult>> = [
+      async () => ({ status: 200, body: "version: 1.2.160-beta.1\npath: DAEX-1.2.160-beta.1.zip\n" }),
+      // Slow refresh holding the D1 lease: a concurrent isolate must serve the stale good copy without asking GitHub.
+      () => new Promise<UpstreamFetchResult>((resolve) => {
+        slowRefreshStarted();
+        releaseSlowRefresh = () => resolve({ status: 429, body: "rate limited", retryAfterS: 120 });
+      }),
+    ];
+    const fetchUpstream = async () => {
+      asks += 1;
+      return (answers.shift() ?? (async () => ({ status: 429, body: "", retryAfterS: 120 })))();
+    };
+
+    // Isolate 1 fetches 200 and writes to D1; fresh Isolate 2 serves from D1 with zero GitHub calls.
+    const first = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    expect([first.status, first.headers.get("x-daex-update-version"), asks]).toEqual([200, "1.2.160-beta.1", 1]);
+    const second = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    expect([second.status, second.headers.get("x-daex-update-version"), asks]).toEqual([200, "1.2.160-beta.1", 1]);
+
+    // After fresh TTL expires: Isolate 3 acquires the D1 refresh lease; concurrent Isolate 4 serves stale without hitting GitHub.
+    clock += UPSTREAM_FRESH_MS + 1;
+    const slow = h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    await waitSlowStarted;
+    const concurrent = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    expect([concurrent.status, concurrent.headers.get("x-daex-update-version"), asks]).toEqual([200, "1.2.160-beta.1", 2]);
+
+    // Slow refresh receives 429: serves stale good copy and persists global 429 rest in D1.
+    releaseSlowRefresh!();
+    const after429 = await slow;
+    expect([after429.status, after429.headers.get("x-daex-update-version")]).toEqual([200, "1.2.160-beta.1"]);
+
+    // Fresh Isolate 5 honors the D1 rest window and serves stale with zero GitHub calls.
+    clock += 10_000;
+    const resting = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    expect([resting.status, resting.headers.get("x-daex-update-version"), asks]).toEqual([200, "1.2.160-beta.1", 2]);
+
+    // Instant kill switch revokes the D1-cached version immediately.
+    expect((await h.admin("POST", "/updates/admin/revoke", { version: "1.2.160-beta.1", reason: "bad build" })).status).toBe(200);
+    expect((await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() })).status).toBe(410);
+
+    // Cold-start 429 (no good copy): D1 enforces rest and 1-hour Sentry dedupe across fresh isolates without Cache API.
+    let coldAsks = 0;
+    const reported: string[] = [];
+    const coldFeed = async () => (await h.anon("GET", "/updates/feed/stable/latest-mac.yml", {
+      fetchUpstream: async () => { coldAsks += 1; return { status: 429, body: "", retryAfterS: 120 }; },
+      upstreamCache: newIsolate(),
+      onFailure: (event) => { reported.push(event); },
+    })).status;
+    expect([await coldFeed(), await coldFeed()]).toEqual([503, 503]);
+    expect(coldAsks).toBe(1);
+    expect(reported).toEqual(["updates.upstream_feed_status"]);
+    clock += 120_001;
+    expect(await coldFeed()).toBe(503);
+    expect(coldAsks).toBe(2);
+    expect(reported).toEqual(["updates.upstream_feed_status"]);
+    clock += 60 * 60_000;
+    expect(await coldFeed()).toBe(503);
+    expect(coldAsks).toBe(3);
+    expect(reported).toHaveLength(2);
   });
 
   it("keeps only settled public releases: overlapping reads never share one, and a late failure never wipes a newer answer", async () => {
@@ -1260,6 +1331,45 @@ describe("Cloud /booted database health check and DB-compat rollback guard", () 
       { id: "inst-timeout-compat-block", target: "ade@63" },
     ]);
     expect(computer2.update_error).toBe(ROLLBACK_BLOCKED_DB_COMPAT);
+  });
+
+  it("skips in-flight or fresh wake-updates and reconciles invalid_request/524 via getInstance without firing failure", async () => {
+    const h = makeHarness();
+    const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
+    h.exec("insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at) values (?, 'paid', 100000, ?, ?, ?, ?)", FOUNDER, NOW - 86_400_000, NOW + 86_400_000, NOW - 86_400_000, NOW);
+    const base = { user_id: FOUNDER, status: "sleeping", awake_since: null, update_state: "updating", update_reason: "wake" } as const;
+    const inFlight = seedCloudComputer(h, { ...base, instance_id: "inst-inflight", status_changed_at: NOW - 90_000, update_started_at: NOW - 90_000 });
+    h.exec("insert into cloud_computer_update_meta (instance_id, in_flight_started_at, updated_at) values (?, ?, ?)", inFlight.instance_id, NOW - 90_000, NOW - 90_000);
+    const inGrace = seedCloudComputer(h, { ...base, instance_id: "inst-grace", status_changed_at: NOW - 30_000, update_started_at: NOW - 90_000 });
+    const raced = seedCloudComputer(h, { ...base, instance_id: "inst-raced", status_changed_at: NOW - 90_000, update_started_at: NOW - 90_000 });
+    const timedOut524 = seedCloudComputer(h, { ...base, instance_id: "inst-524", status_changed_at: NOW - 90_000, update_started_at: NOW - 90_000 });
+
+    const starts: string[] = [];
+    const gets: string[] = [];
+    const provider = {
+      updateInstance: async () => "running",
+      startInstance: async (id: string) => {
+        starts.push(id);
+        if (id === raced.instance_id) throw new CloudProviderError("Instance is already running", "invalid_request", 400);
+        throw new CloudProviderError("Origin timeout", "http_524", 524);
+      },
+      getInstance: async (id: string) => {
+        gets.push(id);
+        return { id, status: id === raced.instance_id ? "running" : "waking" } as Awaited<ReturnType<NonNullable<Parameters<typeof runCloudAutoUpdates>[1]["getInstance"]>>>;
+      },
+    };
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await runCloudAutoUpdates(cloudEnv, provider, [inFlight, inGrace, raced, timedOut524], NOW);
+    } finally {
+      const failedLogs = errors.mock.calls.map((args) => args.join(" ")).filter((line) => line.includes("cloud.wake_update_cron_start_failed"));
+      errors.mockRestore();
+      expect(failedLogs).toEqual([]);
+    }
+    expect(starts).toEqual([raced.instance_id, timedOut524.instance_id]);
+    expect(gets).toEqual([raced.instance_id, timedOut524.instance_id]);
+    const rows = Object.fromEntries(h.rows("select instance_id, status from cloud_computers").map((r) => [r.instance_id, r.status]));
+    expect(rows).toMatchObject({ "inst-inflight": "sleeping", "inst-grace": "sleeping", "inst-raced": "running", "inst-524": "waking" });
   });
 });
 

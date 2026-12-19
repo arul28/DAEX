@@ -2708,7 +2708,7 @@ describe("ADE Cloud automatic updates", () => {
   it("cron finishes starting a stranded sleeping wake-update inside its window", async () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, {
-      status: "sleeping",
+      status: "sleeping", status_changed_at: NOW - 60_000,
       awake_since: null,
       template_version: "ade@70",
       previous_template: "ade@60",
@@ -2730,7 +2730,7 @@ describe("ADE Cloud automatic updates", () => {
     const stoppedId = "stop0000001";
     seedAccount(harness, OWNER);
     seedComputer(harness, {
-      status: "stopped",
+      status: "stopped", status_changed_at: NOW - 60_000,
       awake_since: null,
       template_version: "ade@70",
       previous_template: "ade@60",
@@ -2745,7 +2745,7 @@ describe("ADE Cloud automatic updates", () => {
     seedComputer(harness, {
       instance_id: stoppedId,
       user_id: OTHER,
-      status: "stopped",
+      status: "stopped", status_changed_at: NOW - 60_000,
       awake_since: null,
       template_version: "ade@70",
       previous_template: "ade@60",
@@ -3584,7 +3584,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     const opened = await harness.send(OWNER, "POST", "/cloud/billing/free-unlock", {});
     expect(await opened.json()).toEqual({ url: "https://checkout.stripe.test/setup", unlocked: false });
     const unlockCheckoutBody = providerCalls(harness, /POST .*\/checkout\/sessions$/).at(-1)?.body as Record<string, unknown> | undefined;
-    expect(unlockCheckoutBody).toMatchObject({ mode: "setup", "metadata[ade_purpose]": "free_unlock", "allowed_payment_method_types[0]": "card" });
+    expect(unlockCheckoutBody).toMatchObject({ mode: "setup", "metadata[ade_purpose]": "free_unlock", "allowed_payment_method_types[0]": "card", "payment_method_options[card][request_three_d_secure]": "any", "custom_text[submit][message]": "$0.00 — you won't be charged. This is a one-time check to unlock free DAEX Cloud hours." });
     expect(unlockCheckoutBody).not.toHaveProperty("payment_method_types[0]");
     expect(included()).toBe(0);
 

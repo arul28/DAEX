@@ -1179,9 +1179,13 @@ function reportClockStart(computer: ComputerRow): number {
  *    stranded asleep.
  * A resting computer is not updated here: that would wake it for free.
  */
+/** Grace window before cron starts a sleeping wake-update, avoiding races with `finishRestingUpdateWake`. */
+const WAKE_UPDATE_CRON_START_GRACE_MS = 60_000;
+const AWAKE_OR_WAKING_STATUSES = new Set(["running", "starting", "waking", "updating"]);
+
 export async function runCloudAutoUpdates(
   env: CloudEnv,
-  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "startInstance">>,
+  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "startInstance" | "getInstance">>,
   computers: ComputerRow[],
   now: number,
 ): Promise<void> {
@@ -1214,18 +1218,22 @@ export async function runCloudAutoUpdates(
   }
   // A wake-triggered update that the provider left asleep (e.g. after a
   // `waitUntil` cut before the follow-up start): finish waking it inside its
-  // window, unless the account is blocked, idle-claimed for delete, or a stop/
-  // sleep (`account_blocked`, `out_of_hours`, `user`, `idle_request`, etc.)
+  // window, unless the update call is still in flight, still within its grace
+  // window, the account is blocked, idle-claimed for delete, or a stop/sleep
+  // (`account_blocked`, `out_of_hours`, `user`, `idle_request`, etc.)
   // intentionally ended it at or after `update_started_at`.
   if (provider.startInstance && budget > 0) {
     const strandedWake = waiting.filter((computer) =>
       computer.update_state === "updating" && computer.update_reason === "wake"
       && computer.idle_claimed_at == null
       && (computer.status === "sleeping" || computer.status === "stopped")
-      && now - computer.update_started_at! < UPDATE_FREE_WINDOW_MS);
+      && now - computer.update_started_at! < UPDATE_FREE_WINDOW_MS
+      && now - Math.max(computer.update_started_at!, computer.status_changed_at ?? 0) >= WAKE_UPDATE_CRON_START_GRACE_MS);
     for (const computer of strandedWake) {
       if (budget <= 0) break;
       try {
+        const meta = await readComputerUpdateMeta(env, computer.instance_id);
+        if (meta?.in_flight_started_at === computer.update_started_at) continue;
         if (await isCloudBlocked(env, computer.user_id)) continue;
         // Enforce credits and awake cap before starting a stranded wake-update.
         const account = await loadAccount(env, computer.user_id, now);
@@ -1249,13 +1257,29 @@ export async function runCloudAutoUpdates(
         `).bind(computer.instance_id, computer.update_started_at!).first<{ one: number }>();
         if (stoppedAfter) continue;
         budget -= 1;
-        const status = await provider.startInstance(computer.instance_id, "wake");
+        let status: string;
+        let reconciled = false;
+        try {
+          status = await provider.startInstance(computer.instance_id, "wake");
+        } catch (startError) {
+          const reconcilable = startError instanceof CloudProviderError
+            && (startError.code === "invalid_request" || startError.status === 524 || startError.code === "timeout");
+          const seen = reconcilable && provider.getInstance
+            ? await provider.getInstance(computer.instance_id).catch(() => null)
+            : null;
+          if (!seen || !AWAKE_OR_WAKING_STATUSES.has(seen.status)) throw startError;
+          status = seen.status;
+          reconciled = true;
+        }
         const applied = await applyUpdateBootStatements(env, computer, status, now);
         if (!applied) {
           const fallback = statusChangeStatements(env, computer, status, now, "wake");
           if (fallback.length) await env.DB.batch(fallback);
         }
-        logCloud("cloud.wake_update_cron_started", { instanceId: computer.instance_id, status });
+        logCloud(reconciled ? "cloud.wake_update_cron_reconciled" : "cloud.wake_update_cron_started", {
+          instanceId: computer.instance_id,
+          status,
+        });
       } catch (error) {
         reportCloudFailure("cloud.wake_update_cron_start_failed", {
           instanceId: computer.instance_id,

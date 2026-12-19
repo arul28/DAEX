@@ -455,13 +455,13 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
   }
   // One use: of two callbacks with the same state only one moves the row on.
   const claim = await rt.db.prepare(`
-    update github_app_sign_ins set status = 'exchanging', setup_action = ? where id = ? and status = 'pending' and expires_at > ?
+    update github_app_sign_ins set status = 'exchanging', setup_action = coalesce(?, setup_action) where id = ? and status = 'pending' and expires_at > ?
   `).bind(setupAction, row.id, now).run();
   if ((claim.meta?.changes ?? 0) !== 1) {
     logGithubApp({ event: "github_app.sign_in_refused", userId: row.user_id, code: "state_reused", client: row.client_kind });
     return failurePage("used");
   }
-  row.setup_action = setupAction;
+  row.setup_action = setupAction ?? row.setup_action;
   const connectMode = row.connect_mode;
 
   const githubError = url.searchParams.get("error");
@@ -486,6 +486,40 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
   // The callback GitHub sent the browser to must be the one the sign-in expects: the
   // origin that started it, or for an install the App's first callback URL.
   const redirectUri = `${url.origin}${GITHUB_APP_PATHS.callback}`;
+  if (!code && setupAction === "update" && connectMode === "install_and_auth" && constantTimeEqual(redirectUri, row.redirect_uri)) {
+    // A person who already installed the App clicked Save/Update on GitHub's install
+    // page: GitHub redirects back with `installation_id` & `setup_action=update` and
+    // omits `code`. Continue seamlessly on the same sign-in row via PKCE OAuth so
+    // polling clients keep their `signInId` and `connect_mode = 'oauth_reauth'`
+    // prevents any redirect loop. `installation_id` remains untrusted.
+    let verifier: string;
+    try {
+      verifier = await unseal(rt.key, row.code_verifier_sealed, signInAad(row.id, row.user_id));
+    } catch {
+      await finishSignIn(rt, row, "failed", "error");
+      captureConnectStep(env, waitUntil, row, "returned", "error");
+      logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: "verifier_unreadable", connectMode, setupAction });
+      return failureResponse(row, "error");
+    }
+    const nextState = randomBase64Url(32);
+    const nextStateHash = await sha256Hex(nextState);
+    const requeued = await rt.db.prepare(`
+      update github_app_sign_ins
+         set status = 'pending', connect_mode = 'oauth_reauth', state_hash = ?
+       where id = ? and status = 'exchanging'
+    `).bind(nextStateHash, row.id).run();
+    if ((requeued.meta?.changes ?? 0) !== 1) {
+      return failurePage("used");
+    }
+    const authorize = await buildAuthorizeUrl(rt, {
+      connectMode: "oauth_reauth",
+      state: nextState,
+      verifier,
+      redirectUri: row.redirect_uri,
+    });
+    logGithubApp({ event: "github_app.sign_in_update_reauth", userId: row.user_id, client: row.client_kind, connectMode, setupAction });
+    return redirect(authorize.toString());
+  }
   captureConnectStep(env, waitUntil, row, "returned", code ? "ok" : "error");
   if (!code || code.length > 256 || !constantTimeEqual(redirectUri, row.redirect_uri)) {
     await finishSignIn(rt, row, "failed", "error");
