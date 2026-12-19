@@ -143,6 +143,7 @@ struct CtoFallbackChainStatus: View {
 
 /// One step on the Brain page (read-only).
 struct CtoFallbackStepSummaryRow: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let step: AgentChatFallbackStep
   let index: Int
   let isActive: Bool
@@ -156,7 +157,7 @@ struct CtoFallbackStepSummaryRow: View {
         Text(ctoChainModelName(step.modelId))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        if let detail = ctoChainStepDetail(step, accounts: []) {
+        if let detail = ctoChainStepDetail(step, accounts: [], streamerMode: streamerMode) {
           Text(detail)
             .font(.footnote)
             .foregroundStyle(ADEColor.textMuted)
@@ -180,15 +181,19 @@ struct CtoFallbackStepSummaryRow: View {
     }
     .frame(minHeight: 44)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("Backup \(index + 1), \(ctoChainModelName(step.modelId))\(ctoChainStepDetail(step, accounts: []).map { ", \($0)" } ?? "")\(isActive ? ", in use now" : "")")
+    .accessibilityLabel("Backup \(index + 1), \(ctoChainModelName(step.modelId))\(ctoChainStepDetail(step, accounts: [], streamerMode: streamerMode).map { ", \($0)" } ?? "")\(isActive ? ", in use now" : "")")
   }
 }
 
 /// "High · work@example.com": a step's effort and account rule.
-func ctoChainStepDetail(_ step: AgentChatFallbackStep, accounts: [ProviderAccount]) -> String? {
+func ctoChainStepDetail(_ step: AgentChatFallbackStep, accounts: [ProviderAccount], streamerMode: Bool) -> String? {
   var parts: [String] = []
   if let effort = step.reasoningEffort { parts.append(workReasoningEffortDisplayName(effort)) }
-  if let account = ctoChainAccountName(step.account, label: step.accountLabel, accounts: accounts) { parts.append(account) }
+  if streamerMode, case .account = step.account {
+    parts.append(StreamerMode.hidden)
+  } else if let account = ctoChainAccountName(step.account, label: step.accountLabel, accounts: accounts) {
+    parts.append(account)
+  }
   return parts.isEmpty ? nil : parts.joined(separator: " · ")
 }
 
@@ -198,6 +203,7 @@ func ctoChainStepDetail(_ step: AgentChatFallbackStep, accounts: [ProviderAccoun
 /// and (Claude, Codex) account, what happens at the end, the return, and what
 /// moves it on. Saved through `chat.setFallbackChain` on the CTO's home.
 struct CtoFallbackChainEditor: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let view: AgentChatFallbackChainView
   let accent: Color
   let isFixture: Bool
@@ -520,7 +526,7 @@ struct CtoFallbackChainEditor: View {
         Text(ctoChainModelName(step.modelId))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        if let detail = ctoChainStepDetail(step, accounts: providerAccounts) {
+        if let detail = ctoChainStepDetail(step, accounts: providerAccounts, streamerMode: streamerMode) {
           Text(detail)
             .font(.footnote)
             .foregroundStyle(ADEColor.textMuted)
@@ -529,7 +535,7 @@ struct CtoFallbackChainEditor: View {
         }
       }
       .accessibilityElement(children: .combine)
-      .accessibilityLabel("Backup \(index + 1), \(ctoChainModelName(step.modelId))\(ctoChainStepDetail(step, accounts: providerAccounts).map { ", \($0)" } ?? "")\(view.activeStepIndex == index && view.fallbackChain?.steps[index] == step ? ", in use now" : "")")
+      .accessibilityLabel("Backup \(index + 1), \(ctoChainModelName(step.modelId))\(ctoChainStepDetail(step, accounts: providerAccounts, streamerMode: streamerMode).map { ", \($0)" } ?? "")\(view.activeStepIndex == index && view.fallbackChain?.steps[index] == step ? ", in use now" : "")")
       Spacer(minLength: 8)
       stepMenu(index: index, row: row, providerAccounts: providerAccounts)
     }
@@ -615,13 +621,14 @@ struct CtoFallbackChainEditor: View {
         if case .account = rule { step.accountLabel = title } else { step.accountLabel = nil }
       }
     } label: {
+      let name = if streamerMode, case .account = rule { StreamerMode.hidden } else { title }
       if checked {
-        Label(title, systemImage: "checkmark")
+        Label(name, systemImage: "checkmark")
       } else if let takenBy {
-        Text(title)
+        Text(name)
         Text("Backup \(takenBy) uses it")
       } else {
-        Text(title)
+        Text(name)
       }
     }
     .disabled(takenBy != nil)

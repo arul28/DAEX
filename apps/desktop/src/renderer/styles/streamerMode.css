@@ -1,0 +1,25 @@
+/* Screen-only presentation. Keep the original dimensions and click targets. */
+html[data-streamer] ::highlight(ade-private),
+html[data-streamer] [data-streamer-highlight]::highlight(ade-private) {
+  color: transparent;
+  background-color: #80858e;
+  text-shadow: none;
+}
+
+html[data-streamer] input:is([type="email"], [autocomplete="one-time-code"])::selection,
+html[data-streamer] :is([data-streamer-highlight], [data-streamer-mask], [data-streamer-private])::selection {
+  color: transparent;
+  background-color: #80858e;
+  text-shadow: none;
+}
+
+html[data-streamer] input:is([type="email"], [autocomplete="one-time-code"]):not(:placeholder-shown),
+html[data-streamer] :is([data-streamer-private], [data-streamer-mask]),
+html[data-streamer] [data-streamer-private] * {
+  -webkit-text-security: disc;
+  text-shadow: none !important;
+  @supports not (-webkit-text-security: disc) {
+    color: transparent !important;
+    background: #80858e !important;
+  }
+}

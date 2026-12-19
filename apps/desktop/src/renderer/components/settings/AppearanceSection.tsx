@@ -59,6 +59,7 @@ import { MiniChrome, SANS_FONT_LABELS, UserSceneThumb, gradientSceneBackground }
 import { AppearanceScheduleSettings } from "./AppearanceScheduleSettings";
 import { SharedSettingsButton } from "./where/SharedSettingsButton";
 import { NewChatPageSettings } from "../projectDashboard/NewChatPageSettings";
+import { setStreamerMode, useStreamerMode } from "../../lib/streamerMode";
 import "./AppearanceSection.css";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { BRAND } from "../../../shared/brand";
@@ -138,6 +139,7 @@ function ZoomRow() {
 }
 
 export function AppearanceSection() {
+  const streamerMode = useStreamerMode();
   const resetThemeAndChatFontDefaults = useAppStore((s) => s.resetThemeAndChatFontDefaults);
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const interfacePreferences = useAppStore((s) => s.interfacePreferences);
@@ -273,6 +275,22 @@ export function AppearanceSection() {
                 checked={interfacePreferences.reduceMotion}
                 onChange={(reduceMotion) => setInterfacePreferences({ reduceMotion })}
               />
+            </div>
+          </ModernSection>
+
+          <ModernSection group="Interface" anchor="streamer-mode" title="Screen sharing">
+            <div className="ade-ap-rowcard">
+              <div>
+                <div className="ade-ap-rowtitle">Streamer mode</div>
+                <div className="ade-ap-rowhint">
+                  Hide account details, email addresses, home folders and pairing codes on this device.
+                  Check chats, code, terminals and other apps before sharing.
+                </div>
+                <div className="ade-ap-rowhint">
+                  Example · demo@example.com · /Users/demo/project · <span data-streamer-private="">123 456</span>
+                </div>
+              </div>
+              <SettingsToggle label="Streamer mode" checked={streamerMode} onChange={setStreamerMode} />
             </div>
           </ModernSection>
 

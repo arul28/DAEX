@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type {
   GitHubAccountAppStatus,
@@ -88,6 +89,7 @@ export function GitHubAppInstallPanel({
     refresh: refreshAppAuth,
     set: setAppAuth,
   } = useGithubAppUserAuth(pin);
+  const streamerMode = useStreamerMode();
   const [deviceSession, setDeviceSession] = useState<GitHubAppDeviceAuthStartResult | null>(null);
   const [deviceMessage, setDeviceMessage] = useState<string | null>(null);
   // A failed sign-in step; shown as an error, apart from progress messages.
@@ -621,12 +623,12 @@ export function GitHubAppInstallPanel({
               github.com/login/device
             </button>
           </p>
-          <button type="button" style={deviceCodeStyle} onClick={() => void copyDeviceCode()} aria-label={`Copy GitHub code ${deviceSession.userCode}`}>
+          <button type="button" style={deviceCodeStyle} onClick={() => void copyDeviceCode()} aria-label={streamerMode ? "Copy GitHub code" : `Copy GitHub code ${deviceSession.userCode}`}>
             {compact ? <span style={deviceLabelStyle}>GitHub code</span> : null}
             {compact ? (
-              <span style={deviceValueStyle}>{deviceSession.userCode}</span>
+              <span data-streamer-private="" style={deviceValueStyle}>{deviceSession.userCode}</span>
             ) : (
-              <span className="ade-ig-code" aria-hidden="true">
+              <span data-streamer-private="" className="ade-ig-code" aria-hidden="true">
                 {[...deviceSession.userCode].map((char, index) => (char === "-" ? <i key={index} /> : <span key={index}>{char}</span>))}
               </span>
             )}
@@ -702,10 +704,10 @@ export function GitHubAppInstallPanel({
           type="button"
           className="ade-ig-code-btn"
           onClick={() => void copyDeviceCode()}
-          aria-label={`Copy GitHub code ${deviceSession.userCode}`}
+          aria-label={streamerMode ? "Copy GitHub code" : `Copy GitHub code ${deviceSession.userCode}`}
           title="Copy code"
         >
-          <span className="ade-ig-code" aria-hidden="true">
+          <span data-streamer-private="" className="ade-ig-code" aria-hidden="true">
             {[...deviceSession.userCode].map((char, index) => (char === "-" ? <i key={index} /> : <span key={index}>{char}</span>))}
           </span>
           {deviceCodeCopied ? <Check size={13} weight="bold" /> : <Copy size={13} weight="bold" />}

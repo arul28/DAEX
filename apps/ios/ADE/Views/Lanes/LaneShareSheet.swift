@@ -22,6 +22,7 @@ private struct LaneShareShareItem: Identifiable {
 }
 
 struct LaneShareSheet: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   @Environment(\.dismiss) private var dismiss
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -387,6 +388,7 @@ struct LaneShareSheet: View {
             .autocorrectionDisabled()
             .submitLabel(.send)
             .focused($emailFocused)
+            .streamerFieldMask(streamerMode && typing && !model.email.hasPrefix("@"))
             .onSubmit { model.invite(sync: syncService) }
             .disabled(controlsDisabled || model.atLimit)
             .accessibilityLabel("Email address or GitHub collaborator to invite")

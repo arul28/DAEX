@@ -58,6 +58,7 @@ func projectLocationMainFolder(_ computer: ProjectLocationComputer, justChosen: 
 }
 
 struct ProjectLocationScreen: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let projectId: String
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -227,11 +228,11 @@ struct ProjectLocationScreen: View {
             }
             .buttonStyle(ADEKitButtonStyle())
             .disabled(oldBrain || mainJobs.values.contains(.copying))
-            .accessibilityLabel("Use \(folder.rootPath) for new lanes on \(computerName(computer.machine))")
+            .accessibilityLabel(streamerMode ? "Use this folder for new lanes" : "Use \(folder.rootPath) for new lanes on \(computerName(computer.machine))")
           }
         }
       }
-      Text(folder.rootPath)
+      Text(streamerMode ? StreamerMode.homePath(folder.rootPath) : folder.rootPath)
         .font(.adeMono(12))
         .foregroundStyle(isOffline ? ADEColor.textMuted : ADEColor.textSecondary)
         .lineLimit(3)

@@ -151,6 +151,7 @@ final class DeviceSignInApprovalModel: NSObject, ObservableObject, ASWebAuthenti
 /// already has the account, so the person approves here and types no password
 /// on the other computer.
 struct DeviceSignInApprovalSheet: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let request: DeviceSignInRequest
   let onDismiss: () -> Void
 
@@ -251,7 +252,7 @@ struct DeviceSignInApprovalSheet: View {
   private var detail: String {
     switch model.phase {
     case .loading:
-      return "Code \(request.userCode)"
+      return streamerMode ? "Code hidden" : "Code \(request.userCode)"
     case .ready, .approving:
       return "Approve only if you started this sign-in and the code matches the one on your computer. That computer gets full access to your \(Brand.name) account."
     case .approved(let machineName):
@@ -335,7 +336,7 @@ struct DeviceSignInApprovalSheet: View {
           Text("Code")
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
-          Text(request.userCode)
+          Text(streamerMode ? StreamerMode.hidden : request.userCode)
             .font(.system(.title2, design: .monospaced).weight(.semibold))
             .tracking(1.5)
             .lineLimit(1)
@@ -343,7 +344,7 @@ struct DeviceSignInApprovalSheet: View {
         }
       }
       .accessibilityElement(children: .combine)
-      .accessibilityLabel("Code \(request.userCode)")
+      .accessibilityLabel(streamerMode ? "Code hidden" : "Code \(request.userCode)")
     }
     .foregroundStyle(ADEColor.textPrimary)
     .adeKitCard()

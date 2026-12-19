@@ -43,6 +43,7 @@ enum LaneShareGuestSheetItem: Identifiable, Equatable {
 /// and the role in its hue, under a whisper of that hue washing down from the
 /// top of the sheet. Request access springs into "Request sent" in place.
 struct LaneShareLinkSheet: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let item: LaneShareGuestSheetItem
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @Environment(\.dismiss) private var dismiss
@@ -427,7 +428,7 @@ struct LaneShareLinkSheet: View {
             let capped = LaneShareValidation.truncateUTF16(next)
             if capped != next { note = capped }
           }
-        if let email = AccountService.shared.identity?.email?.nonEmpty {
+        if !streamerMode, let email = AccountService.shared.identity?.email?.nonEmpty {
           Text("Asking as \(email)")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)

@@ -255,6 +255,7 @@ struct HubActivityToolbarButton: View {
 
 /// The signed-in account's picture. Opens Settings, where the account lives.
 struct HubAccountButton: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   let action: () -> Void
 
@@ -265,7 +266,7 @@ struct HubAccountButton: View {
         .frame(width: 34, height: 34)
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("Account: \(identity.displayName)")
+    .accessibilityLabel(streamerMode ? "Account" : "Account: \(identity.displayName)")
     .accessibilityHint("Opens Settings.")
   }
 }

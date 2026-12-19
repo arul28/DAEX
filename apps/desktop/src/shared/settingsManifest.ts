@@ -1095,6 +1095,16 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Interface",
   },
   {
+    id: "appearance.streamer-mode",
+    label: "Streamer mode",
+    keywords: ["privacy", "share screen", "hide", "redact", "recording", "demo", "pairing code", "email"],
+    tab: "appearance",
+    anchor: "streamer-mode",
+    scope: "machine",
+    web: "browser",
+    group: "Interface",
+  },
+  {
     id: "appearance.focus-grid-chats",
     label: "Focus grid chats per page",
     keywords: ["focus", "grid", "tiles", "columns", "layout", "work", "screen size"],

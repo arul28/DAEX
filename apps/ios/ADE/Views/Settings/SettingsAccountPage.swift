@@ -11,6 +11,7 @@ private let settingsAccountLog = Logger(subsystem: "com.ade.ios", category: "Set
 /// card. The desktop's "This computer" panel and its update-other-machines
 /// block have no phone counterpart and are left out.
 struct SettingsAccountPage: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject var machineController: SettingsMachineController
@@ -147,10 +148,10 @@ struct SettingsAccountPage: View {
         }
         .padding(.vertical, 6)
       VStack(spacing: 3) {
-        Text(identity.displayName)
+        Text(streamerMode ? "Your account" : identity.displayName)
           .font(.title2.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-        if let email = identity.email, email != identity.displayName {
+        if !streamerMode, let email = identity.email, email != identity.displayName {
           Text(email)
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
@@ -303,7 +304,7 @@ struct SettingsAccountPage: View {
         if !identity.userId.isEmpty {
           ADESettingsRow(title: "Account ID", symbol: "person.text.rectangle", sizesControlFirst: false) {
             HStack(spacing: 8) {
-              Text(identity.userId)
+              Text(streamerMode ? StreamerMode.hidden : identity.userId)
                 .font(.adeMono(12))
                 .foregroundStyle(ADEColor.textSecondary)
                 .lineLimit(1)
@@ -610,6 +611,7 @@ private struct SettingsProfilePill: View {
 /// sidebar row, so on the Duo's two columns it fills the right column
 /// instead of pushing.
 struct SettingsAccountHeaderLink<Destination: View>: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   let plan: String?
   @ViewBuilder var destination: () -> Destination
@@ -622,8 +624,9 @@ struct SettingsAccountHeaderLink<Destination: View>: View {
 
   private func label(pushes: Bool) -> some View {
     let status = SettingsProfilePill(symbol: plan == nil ? "checkmark" : "cloud.fill", text: plan ?? "Signed in")
-    let email = identity.email == identity.displayName ? nil : identity.email
-    let name = Text(identity.displayName)
+    let email = streamerMode || identity.email == identity.displayName ? nil : identity.email
+    let displayName = streamerMode ? "Your account" : identity.displayName
+    let name = Text(displayName)
       .font(.headline)
       .foregroundStyle(ADEColor.textPrimary)
     return HStack(spacing: 12) {
@@ -659,7 +662,7 @@ struct SettingsAccountHeaderLink<Destination: View>: View {
         .clipShape(RoundedRectangle(cornerRadius: pushes ? ADEKit.radius : 9, style: .continuous))
     }
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel([identity.displayName, email].compactMap { $0 }.joined(separator: ", "))
+    .accessibilityLabel([displayName, email].compactMap { $0 }.joined(separator: ", "))
     .accessibilityValue(plan.map { "\($0) plan" } ?? "Signed in")
     .accessibilityHint("Opens Account.")
   }

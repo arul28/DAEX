@@ -174,7 +174,7 @@ function SignInDetail({ signIn, instanceId, launchId }: { signIn: CloudLaunchSig
       {said ? <p className="m-0 text-[12px]" style={{ color: "var(--kit-text-2)" }}>{said}</p> : null}
       {signIn.kind === "device" && signIn.userCode ? (
         <div className="flex items-center gap-2">
-          <span className="ade-signin-code" aria-label="Sign-in code">{signIn.userCode}</span>
+          <span data-streamer-private="" className="ade-signin-code" aria-label="Sign-in code">{signIn.userCode}</span>
           <button
             type="button"
             className="kit-icon-btn"

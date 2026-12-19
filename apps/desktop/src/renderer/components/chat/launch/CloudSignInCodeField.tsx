@@ -68,6 +68,7 @@ export function CloudSignInCodeField({
           spellCheck={false}
           placeholder="Code from the sign-in page"
           aria-label="Code from the sign-in page"
+          data-streamer-private=""
           value={value}
           disabled={busy}
           onChange={(event) => {

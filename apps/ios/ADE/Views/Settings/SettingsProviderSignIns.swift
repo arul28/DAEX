@@ -287,6 +287,7 @@ struct ProviderCloudPlace: View {
 /// account or where the sign-in came from, and its state. Replaces the
 /// two-column card grid, which cut both the email and the source line.
 struct ProviderCloudProviderRow: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let tile: ProviderCloudTile
 
   var body: some View {
@@ -297,7 +298,7 @@ struct ProviderCloudProviderRow: View {
           .font(.system(size: 15, weight: .medium))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        Text(tile.account.map { "\($0) · \(tile.source)" } ?? tile.source)
+        Text(streamerMode ? tile.source : tile.account.map { "\($0) · \(tile.source)" } ?? tile.source)
           .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(1)
@@ -312,13 +313,14 @@ struct ProviderCloudProviderRow: View {
     .padding(.vertical, 11)
     .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(tile.label), \(tile.word)\(tile.account.map { ", \($0)" } ?? ""). \(tile.source)")
+    .accessibilityLabel("\(tile.label), \(tile.word)\(streamerMode ? "" : tile.account.map { ", \($0)" } ?? ""). \(tile.source)")
   }
 }
 
 /// One provider on ADE Cloud: its sign-in cards, "In use on ADE Cloud" or
 /// "Use on ADE Cloud", and each card's switch.
 struct ProviderCloudProviderPage: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   @ObservedObject var model: ProviderLoginsModel
   let provider: String
   @State private var confirming: ProviderLoginsPhoneStatus.SignIn?
@@ -335,7 +337,7 @@ struct ProviderCloudProviderPage: View {
           subtitle: "On \(Brand.cloudName)",
           preview: SettingsEverywhereProvider.previewProviders.contains(provider),
           status: (text: tile.word, tone: tile.tone, checking: false),
-          chips: [tile.account].compactMap { $0 },
+          chips: streamerMode ? [] : [tile.account].compactMap { $0 },
           dimmed: tile.state != .signedIn
         )
         // The facts first, so the page says something even where there is no
@@ -343,7 +345,7 @@ struct ProviderCloudProviderPage: View {
         // sharing is on at all.
         ADESettingsSection("Status", symbol: "waveform.path.ecg", tint: .green) {
           ADESettingsRows {
-            if let account = tile.account {
+            if !streamerMode, let account = tile.account {
               ADESettingsValueRow(title: "Account", value: account)
             }
             ADESettingsValueRow(title: "Sign-in", value: tile.source)
@@ -429,6 +431,7 @@ struct ProviderCloudProviderPage: View {
 /// the passes. A person who opens Claude should not look in a second place for
 /// the pass that runs Claude on a cloud computer.
 struct ProviderClaudePassesSection: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let status: ProviderLoginsPhoneStatus
 
   var body: some View {
@@ -443,7 +446,7 @@ struct ProviderClaudePassesSection: View {
         ADESettingsRows {
           ForEach(passes, id: \.key) { pass in
             ADESettingsRow(
-              title: pass.email ?? pass.label ?? "Claude pass",
+              title: streamerMode ? "Claude pass" : pass.email ?? pass.label ?? "Claude pass",
               hint: Self.passLine(pass),
               symbol: "ticket"
             ) {
@@ -535,6 +538,7 @@ struct ProviderMachineSignIns: View {
 /// One sign-in in the ADE account (`SignInAccountCard`): its name, where it
 /// came from, who renewed it, the place's mark or button, and its switch.
 struct ProviderSignInCardView: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   enum Badge: Equatable {
     case none
     case inUse(String)
@@ -559,7 +563,7 @@ struct ProviderSignInCardView: View {
     let shape = RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous)
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
-        Text(signIn.title)
+        Text(streamerMode ? StreamerMode.hidden : signIn.title)
           .font(.system(size: 14.5, weight: .semibold))
           .foregroundStyle(signIn.onForCloud ? ADEColor.textPrimary : ADEColor.textSecondary)
           .lineLimit(1)
@@ -604,7 +608,7 @@ struct ProviderSignInCardView: View {
           }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(toggle.label): \(signIn.title)")
+        .accessibilityLabel("\(toggle.label): \(streamerMode ? StreamerMode.hidden : signIn.title)")
       }
     }
     .padding(ADEKit.inset)

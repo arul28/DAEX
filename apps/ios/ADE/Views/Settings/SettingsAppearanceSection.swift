@@ -1,9 +1,39 @@
 import SwiftUI
 
+/// Local to this installation. Only affects presentation, never the underlying account or saved data.
+enum StreamerMode {
+  static let key = "ade.streamerMode"
+  static let hidden = "••••••"
+
+  static func homePath(_ path: String) -> String {
+    path.replacingOccurrences(
+      of: #"^(?:[a-z]:[\\/]Users[\\/]|/(?:Users|home)/)[^\\/]+"#,
+      with: "~",
+      options: [.regularExpression, .caseInsensitive]
+    )
+  }
+}
+
+extension View {
+  /// Keep editing and paste available while covering the field on screen.
+  func streamerFieldMask(_ hide: Bool) -> some View {
+    overlay {
+      if hide {
+        Text(StreamerMode.hidden)
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+          .background(ADEColor.pageBackground)
+          .allowsHitTesting(false)
+          .accessibilityHidden(true)
+      }
+    }
+  }
+}
+
 /// Settings > Appearance: the three modes side by side, each a small phone
 /// showing ADE in that mode, with a check under the one in use, as iOS's own
 /// Display settings lay it out. Appearance is per device and never syncs.
 struct SettingsAppearanceSection: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -43,6 +73,25 @@ struct SettingsAppearanceSection: View {
       .padding(.horizontal, 16)
       .padding(.vertical, 18)
       .adeKitCard(padding: nil)
+    }
+
+    ADESettingsSection(
+      "Screen sharing",
+      hint: "Check chats, files and other apps before sharing.",
+      symbol: "eye.slash",
+      tint: SettingsRoute.appearance.tint
+    ) {
+      ADESettingsRows {
+        ADESettingsToggleRow(
+          title: "Streamer mode",
+          hint: "Hide account details, home folders and pairing codes on this device.",
+          isOn: $streamerMode
+        )
+        ADESettingsValueRow(
+          title: "Example",
+          value: streamerMode ? StreamerMode.hidden : "demo@example.com"
+        )
+      }
     }
   }
 }

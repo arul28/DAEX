@@ -1372,6 +1372,7 @@ struct SettingsCustomProviderRow: View {
 /// the provider, and the computers are rows inside it. The maker's banner
 /// (`ProviderHero`) carries the name, so the bar carries no second copy of it.
 struct SettingsProviderDetailPage: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let syncService: SyncService
   let provider: SettingsEverywhereProvider
   @ObservedObject var logins: ProviderLoginsModel
@@ -1864,7 +1865,7 @@ struct SettingsProviderDetailPage: View {
   private func placeLine(_ place: SettingsEverywhereProvider.Place) -> (text: String, tone: ADEKitTone) {
     switch place.computer.kind {
     case .cloud:
-      return (place.fact ?? place.state.label, place.state == .connected ? .ok : .warn)
+      return (streamerMode && place.account != nil ? place.state.label : place.fact ?? place.state.label, place.state == .connected ? .ok : .warn)
     case .offline:
       // Offline is never worded as "not signed in": nobody asked it.
       return (place.state == .connected ? "Offline · last known" : "Offline", .neutral)
@@ -1872,7 +1873,7 @@ struct SettingsProviderDetailPage: View {
       if place.lastKnown { return ("Checking… · last known", .neutral) }
       switch place.state {
       case .connected:
-        return (place.account.map { "Signed in · \($0)" } ?? "Signed in", .ok)
+        return (streamerMode ? "Signed in" : place.account.map { "Signed in · \($0)" } ?? "Signed in", .ok)
       case .attention:
         return (place.fact ?? "Sign in again", .crit)
       case .signIn:

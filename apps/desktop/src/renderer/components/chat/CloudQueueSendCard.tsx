@@ -153,7 +153,7 @@ export function CloudQueueSendCard({
         report: failed ? false : undefined,
         actions,
         extra: signIn?.userCode
-          ? <span className="ade-signin-code" aria-label="Sign-in code">{signIn.userCode}</span>
+          ? <span data-streamer-private="" className="ade-signin-code" aria-label="Sign-in code">{signIn.userCode}</span>
           : signIn?.jobId && (signIn.needsPastedCode || signIn.kind === "url_paste")
             ? <CloudSignInCodeField key={`${signIn.jobId}:${signIn.url ?? ""}`} jobId={signIn.jobId} instanceId={record?.instanceId ?? null} className="text-[12px]" onSent={read} />
             : undefined,

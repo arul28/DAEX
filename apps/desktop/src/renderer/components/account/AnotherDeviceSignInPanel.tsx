@@ -68,6 +68,7 @@ export function AnotherDeviceSignInPanel({
         on another device and enter this code:
       </div>
       <div
+        data-streamer-private=""
         data-testid="another-device-sign-in-code"
         style={{ fontFamily: MONO_FONT, fontSize: 20, fontWeight: 600, letterSpacing: "0.16em", userSelect: "text" }}
       >
