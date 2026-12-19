@@ -1010,8 +1010,8 @@ func rosterApplyDelta(
   for patch in patchedList {
     // A patch is relative to a project this app holds; without it the
     // baseline is unknown, so ask for a fresh snapshot.
-    guard let idx = indexById[patch.projectId] else { return .needsSnapshot }
-    let patched = result[idx].applying(patch)
+    guard let idx = indexById[patch.projectId],
+          let patched = result[idx].applying(patch) else { return .needsSnapshot }
     result[idx] = patched.excludingIdentityChats()
   }
 
@@ -1572,12 +1572,15 @@ func rosterChangeIsLiveMetaOnly(
     }
 
     if !localMutations.isEmpty {
-      // Exact zero-sort order-invariance check within this project.
-      if !rosterActivityOrderInvariant(
-        chats: old.chats,
-        globalBase: globalBase,
-        mutations: localMutations
-      ) {
+      // Exact zero-sort order-invariance check for typical small deltas; fall
+      // back to O(N log N) sorted comparison when a burst mutates many chats
+      // so pairwise checks never go quadratic.
+      let usePairwise = localMutations.count <= rosterActivityPairwiseLimit
+        && localMutations.count * localMutations.count <= projectChatCount
+      let invariant = usePairwise
+        ? rosterActivityOrderInvariant(chats: old.chats, globalBase: globalBase, mutations: localMutations)
+        : rosterActivityOrder(old.chats) == rosterActivityOrder(new.chats)
+      if !invariant {
         return false
       }
       crossMutations.append(contentsOf: localMutations)
@@ -1587,13 +1590,40 @@ func rosterChangeIsLiveMetaOnly(
   // Duo and Hub merge chats across projects and sort by `lastActivityAt`, so a
   // chat advancing past another project's chat is structural even when neither
   // project's own order changed. Check exact rank invariance without O(N log N)
-  // double-sorting all projects' chats.
+  // double-sorting on normal small deltas, falling back to O(N log N) when a
+  // multi-agent burst mutates many chats at once.
   if !crossMutations.isEmpty, previous.count > 1 {
-    if !rosterCrossProjectActivityOrderInvariant(previous: previous, mutations: crossMutations) {
+    let usePairwise = crossMutations.count <= rosterActivityPairwiseLimit
+      && crossMutations.count * crossMutations.count <= globalBase
+    let invariant = usePairwise
+      ? rosterCrossProjectActivityOrderInvariant(previous: previous, mutations: crossMutations)
+      : rosterCrossProjectActivityOrder(previous) == rosterCrossProjectActivityOrder(next)
+    if !invariant {
       return false
     }
   }
   return true
+}
+
+private let rosterActivityPairwiseLimit = 24
+
+/// All chat ids across `projects`, newest activity first, ties in roster order.
+private func rosterCrossProjectActivityOrder(_ projects: [RemoteRosterProject]) -> [String] {
+  var all: [RemoteRosterChat] = []
+  for project in projects { all.append(contentsOf: project.chats) }
+  return rosterActivityOrder(all)
+}
+
+/// Chat ids newest activity first, ties in roster order.
+private func rosterActivityOrder(_ chats: [RemoteRosterChat]) -> [String] {
+  chats.enumerated()
+    .sorted { lhs, rhs in
+      let left = lhs.element.lastActivityAt ?? ""
+      let right = rhs.element.lastActivityAt ?? ""
+      if left != right { return left > right }
+      return lhs.offset < rhs.offset
+    }
+    .map(\.element.id)
 }
 
 @inline(__always)

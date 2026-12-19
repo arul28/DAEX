@@ -482,6 +482,11 @@ private struct ChatThreadWireEventExtra: Decodable {
   }
 }
 
+private func safeTruncatingInt(_ value: Double) -> Int? {
+  guard value.isFinite else { return nil }
+  return Int(exactly: value.rounded(.towardZero))
+}
+
 private func decodeTolerantInt<K: CodingKey>(
   _ container: KeyedDecodingContainer<K>,
   forKey key: K
@@ -489,9 +494,8 @@ private func decodeTolerantInt<K: CodingKey>(
   if let intValue = try? container.decodeIfPresent(Int.self, forKey: key) {
     return intValue
   }
-  if let doubleValue = try? container.decodeIfPresent(Double.self, forKey: key),
-     doubleValue.isFinite {
-    return Int(doubleValue)
+  if let doubleValue = try? container.decodeIfPresent(Double.self, forKey: key) {
+    return safeTruncatingInt(doubleValue)
   }
   return nil
 }
@@ -587,7 +591,7 @@ private struct ChatOlderPageWirePayload: Decodable {
     if let ints = try? c.decodeIfPresent([Int].self, forKey: .envelopeStartOffsets) {
       envelopeStartOffsets = ints
     } else if let doubles = try? c.decodeIfPresent([Double].self, forKey: .envelopeStartOffsets) {
-      envelopeStartOffsets = doubles.map { $0.isFinite ? Int($0) : -1 }
+      envelopeStartOffsets = doubles.map { safeTruncatingInt($0) ?? -1 }
     } else {
       envelopeStartOffsets = nil
     }

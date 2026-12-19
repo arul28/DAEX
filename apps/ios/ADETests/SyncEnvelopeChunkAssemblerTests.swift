@@ -374,6 +374,16 @@ final class SyncEnvelopeChunkAssemblerTests: XCTestCase {
     } else {
       XCTFail("expected decoded .chatSubscribe hot payload after chunk assembly")
     }
+
+    // 4. Out-of-range finite floats (e.g. 1e100) must never trap Int conversion on older-page decode.
+    let overflowPageData = Data("""
+      {"sessionId":"s-1","hasMore":false,"startOffset":1e100,"envelopeStartOffsets":[1e100],"events":[{"sessionId":"s-1","timestamp":"2026-06-01T10:00:00.000Z","seq":1e100,"event":{"type":"user_message","text":"hi"}}]}
+      """.utf8)
+    let overflowPage = try XCTUnwrap(chatThreadDecodeOlderPage(from: overflowPageData, requestedSessionId: "s-1", decoder: decoder))
+    XCTAssertNil(overflowPage.startOffset)
+    XCTAssertEqual(overflowPage.events.count, 1)
+    XCTAssertNil(overflowPage.events[0].seq)
+    XCTAssertNil(overflowPage.events[0].envelope.sourceOffset)
   }
 
   func testDatabaseSchemaCachePreparedStatementsAndCompositeIndexes() throws {

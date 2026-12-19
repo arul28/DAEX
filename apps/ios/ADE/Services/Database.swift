@@ -336,6 +336,7 @@ final class DatabaseService {
   /// Lock-protected schema cache shared by writer & read queues, invalidated on
   /// DDL (`create`/`alter`/`drop`), bootstrap, close, and `resetReplica`.
   private struct SchemaCacheState {
+    var generation: UInt64 = 0
     var knownTables: Set<String>? = nil
     var knownColumns: [String: Set<String>] = [:]
   }
@@ -439,6 +440,7 @@ final class DatabaseService {
 
   private func invalidateSchemaCache() {
     schemaCacheState.withLock {
+      $0.generation &+= 1
       $0.knownTables = nil
       $0.knownColumns.removeAll()
     }
@@ -4134,7 +4136,10 @@ final class DatabaseService {
 
   private func tableHasColumn(tableName: String, columnName: String) -> Bool {
     let normalizedColumnName = columnName.lowercased()
-    if let cached = schemaCacheState.withLock({ $0.knownColumns[tableName] }) {
+    let cachedOrGeneration: (columns: Set<String>?, generation: UInt64) = schemaCacheState.withLock {
+      ($0.knownColumns[tableName], $0.generation)
+    }
+    if let cached = cachedOrGeneration.columns {
       return cached.contains(normalizedColumnName)
     }
     let columns = Set(
@@ -4142,7 +4147,11 @@ final class DatabaseService {
         (stringValue(statement, index: 1) ?? "").lowercased()
       }
     )
-    schemaCacheState.withLock { $0.knownColumns[tableName] = columns }
+    schemaCacheState.withLock {
+      if $0.generation == cachedOrGeneration.generation {
+        $0.knownColumns[tableName] = columns
+      }
+    }
     return columns.contains(normalizedColumnName)
   }
 
@@ -4460,7 +4469,10 @@ final class DatabaseService {
   }
 
   private func hasTable(named tableName: String) -> Bool {
-    if let known = schemaCacheState.withLock({ $0.knownTables }) {
+    let cachedOrGeneration: (tables: Set<String>?, generation: UInt64) = schemaCacheState.withLock {
+      ($0.knownTables, $0.generation)
+    }
+    if let known = cachedOrGeneration.tables {
       return known.contains(tableName)
     }
     let tables = Set(
@@ -4468,7 +4480,11 @@ final class DatabaseService {
         stringValue(statement, index: 0) ?? ""
       }
     )
-    schemaCacheState.withLock { $0.knownTables = tables }
+    schemaCacheState.withLock {
+      if $0.generation == cachedOrGeneration.generation {
+        $0.knownTables = tables
+      }
+    }
     return tables.contains(tableName)
   }
 
