@@ -205,16 +205,14 @@ export function snapshotStartDiskGb(
   size: Pick<CloudSize, "diskMaxGb">,
   snapshot: { diskGb: number; sizeBytes?: number | null },
 ): number {
-  const floorGb = Math.max(DISK_ON_CREATE_GB, Math.round(snapshot.diskGb));
-  const maxStepGb = Math.floor(size.diskMaxGb / DISK_STEP_GB) * DISK_STEP_GB;
-  const sizeBytes = typeof snapshot.sizeBytes === "number" && Number.isFinite(snapshot.sizeBytes) && snapshot.sizeBytes > 0
-    ? snapshot.sizeBytes
-    : null;
-  if (sizeBytes == null) return floorGb;
-  const usedGb = sizeBytes / 1024 ** 3;
-  const neededGb = Math.ceil((usedGb + SNAPSHOT_MIN_HEADROOM_GB) / DISK_STEP_GB) * DISK_STEP_GB;
-  const ceilingGb = Math.max(floorGb, maxStepGb);
-  return Math.max(floorGb, Math.min(neededGb, ceilingGb));
+  const rawDiskGb = typeof snapshot.diskGb === "number" && Number.isFinite(snapshot.diskGb)
+    ? snapshot.diskGb
+    : DISK_ON_CREATE_GB;
+  const floorGb = Math.max(DISK_ON_CREATE_GB, Math.round(rawDiskGb));
+  if (typeof snapshot.sizeBytes !== "number" || !Number.isFinite(snapshot.sizeBytes) || snapshot.sizeBytes <= 0) {
+    return floorGb;
+  }
+  return Math.max(floorGb, setupStartDiskGb(size, snapshot.sizeBytes / 1024 ** 3 + SNAPSHOT_MIN_HEADROOM_GB));
 }
 
 /**

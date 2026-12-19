@@ -1488,7 +1488,7 @@ import {
   writeRootFullAccessAllowed,
   type RootFullAccessState,
 } from "./claudeRootFullAccess";
-import { pathKey, pathsEqual } from "../shared/pathCompare";
+import { pathKey, pathsEqual, sameSocketEndpoint } from "../shared/pathCompare";
 import { stripHostRuntimeEnv, userProcessEnv } from "../shared/hostRuntimeEnv";
 import { isProviderDisabled } from "../../../shared/providerEnablement";
 import { isProviderOffHere } from "../ai/providerOffHere";
@@ -28780,7 +28780,7 @@ export function createAgentChatService(args: {
     const socketPath = owner?.socketPath;
     // Never dial our own socket (e.g. a predecessor brain that previously owned
     // the same socket path): asking ourselves for a release cannot clear its stamp.
-    if (!owner || !socketPath || !requestChatRuntimeRelease || (runtimeSocketPath && pathsEqual(socketPath, runtimeSocketPath))) {
+    if (!owner || !socketPath || !requestChatRuntimeRelease || (runtimeSocketPath && sameSocketEndpoint(socketPath, runtimeSocketPath))) {
       assertChatRuntimeOwnedHere(sessionId, action);
       return;
     }

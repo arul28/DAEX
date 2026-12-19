@@ -1,7 +1,7 @@
 import { markExpected } from "../../../shared/expectedError";
 import os from "node:os";
 import path from "node:path";
-import { pathComparisonKey, pathsEqual } from "../shared/pathCompare";
+import { pathComparisonKey, pathsEqual, sameSocketEndpoint } from "../shared/pathCompare";
 import { BRAND } from "../../../shared/brand";
 import {
   ADE_ALPHA_HOME_NAME,
@@ -274,7 +274,7 @@ export function describeChatRuntimeOwnedElsewhere(args: {
   const sameSocket = Boolean(
     args.owner.socketPath
     && args.self.socketPath
-    && pathsEqual(args.owner.socketPath, args.self.socketPath),
+    && sameSocketEndpoint(args.owner.socketPath, args.self.socketPath),
   );
   const route = sameSocket
     ? `Wait a moment for the previous ${BRAND.NAME} brain process (pid ${args.owner.pid}) to finish exiting, then try again.`

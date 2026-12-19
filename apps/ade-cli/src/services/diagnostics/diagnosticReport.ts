@@ -376,7 +376,7 @@ export function redactDiagnosticText(
       "$1<redacted>",
     )
     .replace(
-      /((?:token|secret|password|passwd|authorization|cookie|api[_-]?key|apikey|access[_-]?key|ticket)"?\s*[:=]\s*"?)([A-Za-z0-9+/=_-]{32,})/gi,
+      /((?:token|secret|password|passwd|authorization|cookie|api[_-]?key|apikey|access[_-]?key|ticket)"?\s*[:=]\s*"?)([A-Za-z0-9+/=_-](?:[A-Za-z0-9+/=_.-]{30,}[A-Za-z0-9+/=_-]))/gi,
       "$1<redacted>",
     );
 

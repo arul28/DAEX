@@ -489,9 +489,9 @@ import { AskQuestionComposer } from "./AskQuestionComposer";
 import {
   findUserMessageForTurn,
   parentUserMessageAt,
+  resolveCloudTurnCutShort,
   resolveTurnActive,
   rowSaysTurnEnded,
-  transcriptHasUnfinishedTurn,
 } from "./chatTurnState";
 import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting } from "./chatSendStarts";
 import {
@@ -24351,44 +24351,34 @@ function AgentChatPaneContent({
     person?: (modelId: string, options?: ModelPickerSelection) => boolean;
     picker?: (modelId: string, options?: ModelPickerSelection) => boolean | "pending";
   }>({});
-  // A cloud chat whose transcript ended mid-turn without a terminal event
-  // (e.g. its cloud computer went to sleep or restarted mid-reply): surface a
-  // calm strip inside `ComposerNoticeStack` so a cut-short reply never reads as finished.
   const cloudBackgroundWorking = !chatComputerResting && (
     renderedSession?.backgroundWork
       ? renderedSession.backgroundWork.workingCount > 0
       : (renderedSession?.activeBackgroundTaskCount ?? 0) > 0
   );
-  const cloudTurnCutShort = useMemo(() => {
-    if (
-      !selectedSessionId
-      || renderedSessionId !== selectedSessionId
-      || subagentView
-      || turnActive
-      || usageLimitLive
-      || cloudBackgroundWorking
-      || sendStarting
-      || launchStartingFirstTurn
-      || cloudWakingSince
-      || cloudQueueWait
-      || selectedSessionAwaitingInput
-      // An answer to a card is on its way (it wakes the computer): the chat
-      // goes on from it, so nothing was cut short.
-      || closingInputStartedAtMs != null
-      || chatComputerGone
-      || selectedChatCold
-      || selectedDetachedFromTail
-      || cloudConversationPending
-      || sendingChatIds.has(selectedSessionId)
-      || optimisticOutgoingMessage?.sessionId === selectedSessionId
-      || selectedEvents.length === 0
-    ) {
-      return null;
-    }
-    if (!chatComputerResting && !chatCloudComputer && !chatCloudInstanceId && !isCloudChatPin(chatRuntimePin)) return null;
-    if (!transcriptHasUnfinishedTurn(selectedEvents)) return null;
-    return chatComputerResting ? "slept" : "stopped";
-  }, [
+  const cloudTurnCutShort = useMemo(() => resolveCloudTurnCutShort({
+    hasSession: Boolean(selectedSessionId),
+    renderedMatchesSelected: renderedSessionId === selectedSessionId,
+    subagentView: Boolean(subagentView),
+    turnActive,
+    usageLimitLive,
+    cloudBackgroundWorking,
+    sendStarting,
+    launchStartingFirstTurn,
+    cloudWaking: Boolean(cloudWakingSince),
+    cloudQueueWait: Boolean(cloudQueueWait),
+    awaitingInput: selectedSessionAwaitingInput,
+    closingInput: closingInputStartedAtMs != null,
+    computerGone: chatComputerGone,
+    chatCold: selectedChatCold,
+    detachedFromTail: selectedDetachedFromTail,
+    cloudConversationPending,
+    sending: Boolean(selectedSessionId && sendingChatIds.has(selectedSessionId)),
+    optimisticOutgoing: optimisticOutgoingMessage?.sessionId === selectedSessionId,
+    isCloudChat: Boolean(chatComputerResting || chatCloudComputer || chatCloudInstanceId || isCloudChatPin(chatRuntimePin)),
+    computerResting: chatComputerResting,
+    events: selectedEvents,
+  }), [
     chatCloudComputer,
     chatCloudInstanceId,
     chatComputerGone,

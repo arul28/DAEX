@@ -29,15 +29,15 @@ describe("process registry: dead runs after a restart", () => {
   const PROCESS_START_MS = NOW_MS - 100_000;
   const iso = (ms: number) => new Date(ms).toISOString();
 
-  it.each<[string, { pid: number; startedAt: string; otherPidRunning?: boolean; rowBootId?: string; rowTicks?: number; ownBootId?: string; liveTicks?: number | null; osBootMs?: number | null }, boolean]>([
+  it.each<[string, { pid: number; startedAt: string; otherPidRunning?: boolean; rowBootId?: string; rowTicks?: number; ownBootId?: string; liveTicks?: number | null }, boolean]>([
     ["this process's pid from a run before it started (a restarted container reuses the pid): dead", { pid: OWN_PID, startedAt: iso(PROCESS_START_MS - 60_000) }, true],
     ["this process's pid from just before its start, inside the 1 s allowance: not dead", { pid: OWN_PID, startedAt: iso(PROCESS_START_MS - 500) }, false],
     ["this process's pid from a registry it opened earlier (after the process started): not dead", { pid: OWN_PID, startedAt: iso(PROCESS_START_MS + 30_000) }, false],
     ["another pid that is gone: dead", { pid: OTHER_PID, startedAt: iso(PROCESS_START_MS - 60_000), otherPidRunning: false }, true],
     ["another pid that a live sibling still holds in the same boot: not dead", { pid: OTHER_PID, startedAt: iso(PROCESS_START_MS - 60_000), otherPidRunning: true, rowBootId: "boot-1:10", ownBootId: "boot-1:10", rowTicks: 450, liveTicks: 450 }, false],
+    ["another pid with no boot_id/ticks (macOS/Windows sleep or NTP step): stays not dead when pid is live", { pid: 164, startedAt: iso(NOW_MS - 3_600_000), otherPidRunning: true }, false],
     ["another pid reused after a container/VM restart (boot_id changed): dead at once", { pid: 164, startedAt: iso(NOW_MS - 45_000), otherPidRunning: true, rowBootId: "boot-old:12", ownBootId: "boot-new:11", rowTicks: 450, liveTicks: 450 }, true],
     ["another pid recycled within the same boot (proc_start_ticks changed): dead at once", { pid: 164, startedAt: iso(NOW_MS - 45_000), otherPidRunning: true, rowBootId: "boot-1:10", ownBootId: "boot-1:10", rowTicks: 450, liveTicks: 980 }, true],
-    ["legacy row without boot_id whose started_at predates current OS boot: dead at once", { pid: 164, startedAt: iso(NOW_MS - 45_000), otherPidRunning: true, osBootMs: NOW_MS - 20_000 }, true],
   ])("%s", async (_label, row, dead) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-process-registry-"));
     roots.push(root);
@@ -49,7 +49,6 @@ describe("process registry: dead runs after a restart", () => {
     );
     vi.useFakeTimers({ now: NOW_MS, toFake: ["Date"] });
     vi.spyOn(process, "uptime").mockReturnValue((NOW_MS - PROCESS_START_MS) / 1000);
-    vi.spyOn(os, "uptime").mockReturnValue(3_600);
     // Loaded after the clock is set: the module reads the process start once, when it loads.
     const { createProcessRegistryService } = await import("./processRegistryService");
     const registry = createProcessRegistryService({
@@ -60,7 +59,6 @@ describe("process registry: dead runs after a restart", () => {
       pidLivenessCheck: (pid) => pid === OWN_PID || (pid === row.pid && row.otherPidRunning === true),
       bootId: row.ownBootId ?? null,
       readProcStartTicks: () => row.liveTicks ?? null,
-      osBootMs: row.osBootMs !== undefined ? row.osBootMs : NOW_MS - 3_600_000,
     });
 
     const found = registry.listDeadProcessIdentities();
