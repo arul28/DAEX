@@ -836,6 +836,7 @@ describe("createAdeCliService", () => {
       preserveForeign: true,
     });
     expect(upgraded.reason).toBeNull();
+    if (upgraded.exePath === null) throw new Error("expected upgraded exePath");
     expect(upgraded.swappedLocked).toBe(true);
     expect(fs.readFileSync(daexExe, "utf8")).toBe("MZ launcher v2 (newer)");
     expect(readAdeLaunchFile(path.join(binDir, "daex.launch"))?.args[0]).toBe("C:\\Programs\\ADE-v2\\resources\\ade-cli\\cli.cjs");
@@ -919,7 +920,7 @@ describe("createAdeCliService", () => {
           fs.writeFileSync(path.join(path.dirname(target), alias), '@echo off\r\n"C:\\ADE\\resources\\ade-cli\\bin\\ade.cmd" %*\r\n');
         }
       }
-      return { status: 0, stdout: "", stderr: "", error: null, notFound: false, timedOut: false };
+      return { status: 0, stdout: "", stderr: "", error: undefined, notFound: false, timedOut: false };
     });
 
     const baseEnv = {

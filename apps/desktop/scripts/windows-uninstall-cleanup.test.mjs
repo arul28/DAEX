@@ -271,8 +271,9 @@ test("Windows uninstall cleanup removes an owned Git Bash shim whose .cmd is gon
 }, (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade uninstall orphan shim "));
   t.after(() => removeTempRoot(tempRoot));
-  const installDir = path.join(tempRoot, "ADE");
-  const packagedCliDir = path.join(installDir, "resources", "ade-cli", "bin");
+  const installDir = path.join(tempRoot, "ADE café");
+  const packagedCliRoot = path.join(installDir, "resources", "ade-cli");
+  const packagedCliDir = path.join(packagedCliRoot, "bin");
   const cliBinDir = path.join(tempRoot, "user bin");
   fs.mkdirSync(packagedCliDir, { recursive: true });
   fs.mkdirSync(cliBinDir, { recursive: true });
@@ -295,12 +296,19 @@ test("Windows uninstall cleanup removes an owned Git Bash shim whose .cmd is gon
     "-SkipUserPathUpdate",
   ], { encoding: "utf8" });
 
-  // A previous uninstall removed the .cmd but left the shim behind. It would
-  // otherwise stay on PATH pointing into the uninstalled app.
+  // A previous uninstall removed the .cmd but left the Git Bash shim and
+  // native launcher (UTF-8 .launch with a non-ASCII install path) behind.
   fs.writeFileSync(path.join(cliBinDir, "ade"), shimText(path.join(packagedCliDir, "ade")));
+  fs.writeFileSync(path.join(cliBinDir, "daex.exe"), "MZ unicode stable");
+  fs.writeFileSync(
+    path.join(cliBinDir, "daex.launch"),
+    `ade-launch 1\r\nexe ${path.join(installDir, "ADE.exe")}\r\narg ${path.join(packagedCliRoot, "cli.cjs")}\r\n`,
+  );
   const first = runCleanup();
   assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
   assert.equal(fs.existsSync(path.join(cliBinDir, "ade")), false);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "daex.exe")), false);
+  assert.equal(fs.existsSync(path.join(cliBinDir, "daex.launch")), false);
 
   // The same name pointing at some other tool is not ours and stays.
   fs.writeFileSync(path.join(cliBinDir, "ade"), shimText("C:/Other ADE/bin/ade"));

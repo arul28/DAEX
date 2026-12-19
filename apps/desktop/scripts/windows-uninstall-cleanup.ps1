@@ -109,7 +109,7 @@ function Test-GitBashShimOwnedByInstall(
   [string]$ShimPath,
   [string]$ExpectedCliDir
 ) {
-  $contents = Get-Content -LiteralPath $ShimPath -Raw -ErrorAction Stop
+  $contents = [System.IO.File]::ReadAllText($ShimPath, [System.Text.UTF8Encoding]::new($false))
   foreach ($line in ($contents -split "`r?`n")) {
     $match = [System.Text.RegularExpressions.Regex]::Match(
       $line,
@@ -138,7 +138,7 @@ function Test-CliLauncherOwnedByInstall(
   [string]$LaunchPath,
   [string]$ExpectedCliRoot
 ) {
-  $contents = Get-Content -LiteralPath $LaunchPath -Raw -ErrorAction Stop
+  $contents = [System.IO.File]::ReadAllText($LaunchPath, [System.Text.UTF8Encoding]::new($false))
   if ($contents.Length -gt 0 -and [int][char]$contents[0] -eq 0xFEFF) {
     $contents = $contents.Substring(1)
   }
@@ -187,6 +187,29 @@ function Remove-OwnedCliFile([string]$FilePath) {
     } catch {
       if ($attempt -eq 10) { throw }
       Start-Sleep -Milliseconds 100
+    }
+  }
+}
+
+# A running `.exe` cannot be deleted on Windows, but it can be renamed aside in
+# the same directory so PATHEXT stops resolving it immediately and uninstall
+# finishes cleanly. Best-effort deletion removes the renamed file if it unlocks.
+function Remove-OwnedCliExe([string]$FilePath) {
+  if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return }
+  try {
+    Remove-OwnedCliFile $FilePath
+    return
+  } catch {
+    $asidePath = "$FilePath.old.$PID.$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+    try {
+      [System.IO.File]::Move($FilePath, $asidePath)
+    } catch {
+      throw
+    }
+    try {
+      [System.IO.File]::Delete($asidePath)
+    } catch {
+      Write-Warning "DAEX moved running launcher $FilePath aside to $asidePath; it can be removed once that command exits."
     }
   }
 }
@@ -644,7 +667,7 @@ if (Test-Path -LiteralPath $resolvedCliBinDir -PathType Container) {
       [void]$ownedCommandStems.Add($launchStem)
       $launcherExe = Join-Path $resolvedCliBinDir "$launchStem.exe"
       if (Test-Path -LiteralPath $launcherExe -PathType Leaf) {
-        Remove-OwnedCliFile $launcherExe
+        Remove-OwnedCliExe $launcherExe
       }
       Remove-OwnedCliFile $launchFile.FullName
     }
@@ -655,7 +678,7 @@ if (Test-Path -LiteralPath $resolvedCliBinDir -PathType Container) {
   foreach ($ownedStem in @($ownedCommandStems)) {
     $orphanExe = Join-Path $resolvedCliBinDir "$ownedStem.exe"
     if ((Test-Path -LiteralPath $orphanExe -PathType Leaf) -and (Test-SameFileBytes $orphanExe $packagedLauncherSource)) {
-      Remove-OwnedCliFile $orphanExe
+      Remove-OwnedCliExe $orphanExe
     }
   }
   # Renamed-aside leftovers (`<name>.exe.old.*`, `<name>.launch.old.*`) and

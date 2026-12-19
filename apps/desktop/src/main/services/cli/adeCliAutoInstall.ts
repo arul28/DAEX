@@ -6,7 +6,7 @@ import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { defaultHomeSpellings } from "../../../shared/adeDirNames";
 import type { AdeCliAutoInstall, GlobalState } from "../state/globalState";
 import { runningAppImagePath } from "../native/runningAppImage";
-import type { createAdeCliService } from "./adeCliService";
+import { resolveWindowsChannelAdeHome, type createAdeCliService } from "./adeCliService";
 import {
   cleanupWindowsCliLauncherLeftovers,
   isWindowsCliLauncherBinaryCurrent,
@@ -436,10 +436,29 @@ async function ensureDaexAlias(
   return "done";
 }
 
+function readWindowsCmdShimTargetDir(shimPath: string): string | null {
+  let shim: string;
+  try {
+    if (fs.statSync(shimPath).size > 64 * 1024) return null;
+    shim = fs.readFileSync(shimPath, "utf8");
+  } catch {
+    return null;
+  }
+  const target = /"([^"\r\n]*[\\/]ade-cli[\\/]bin[\\/][^"\\/\r\n]+)"/i.exec(shim)?.[1];
+  return target ? path.dirname(target) : null;
+}
+
+function windowsShimPointsToBinDir(shimPath: string, ownBinDir: string): boolean {
+  const targetBinDir = readWindowsCmdShimTargetDir(shimPath);
+  if (!targetBinDir) return false;
+  return pathsEqual(path.resolve(targetBinDir), path.resolve(ownBinDir), "win32");
+}
+
 function windowsTerminalLauncherUpToDate(
   shimPath: string,
   expectedEntryPath: string,
   launcherSource: string,
+  expectedDefaultAdeHome: string | null,
 ): boolean {
   const exePath = windowsExePathForShim(shimPath);
   const launchPath = windowsLaunchPathForShim(shimPath);
@@ -448,33 +467,48 @@ function windowsTerminalLauncherUpToDate(
   const parsed = readAdeLaunchFile(launchPath);
   const entry = parsed?.args[0]?.trim();
   if (!entry) return false;
-  return pathsEqual(path.resolve(entry), path.resolve(expectedEntryPath), "win32");
+  if (!pathsEqual(path.resolve(entry), path.resolve(expectedEntryPath), "win32")) return false;
+  if (expectedDefaultAdeHome === null) {
+    return parsed?.defaultAdeHome == null;
+  }
+  if (!parsed?.defaultAdeHome) return false;
+  return pathsEqual(path.resolve(parsed.defaultAdeHome), path.resolve(expectedDefaultAdeHome), "win32");
 }
 
 /**
- * Windows only: ensure an existing DAEX-owned `.cmd` Terminal install also has
- * its native `.exe` + `.launch` files pointing at this build (for installs that
- * upgraded from `.cmd`-only without running the NSIS installer, or after an
- * earlier launcher fallback). Never modifies User PATH (`keepPath: true`) and
- * attempts at most once per app version.
+ * Windows only: ensure an existing `.cmd` Terminal install belonging to THIS
+ * installation also has its native `.exe` + `.launch` files up to date (for
+ * installs that upgraded from `.cmd`-only without running the NSIS installer,
+ * after an earlier launcher fallback, or after a Beta/Alpha channel-home
+ * migration). Leaves shims owned by other installations (including other
+ * same-channel copies) untouched, never modifies User PATH (`keepPath: true`),
+ * and caps failed retries to once per app version.
  */
 async function ensureWindowsTerminalLauncher(
   args: AdeCliAutoInstallArgs,
   readStatus: () => Promise<Awaited<ReturnType<AdeCliAutoInstallArgs["adeCli"]["getStatus"]>>>,
 ): Promise<void> {
+  const env = args.env ?? process.env;
   const status = await readStatus();
   if (!status.installAvailable || !status.bundledBinDir) return;
-  if (!isDaexOwnCommand(status.installTargetPath)) return;
+  if (!windowsShimPointsToBinDir(status.installTargetPath, status.bundledBinDir)) return;
   const resourcesPath = path.resolve(status.bundledBinDir, "..", "..");
   const launcherSource = resolveWindowsCliLauncherSource({ resourcesPath, includeStandaloneFallback: false });
   if (!launcherSource) return;
   const expectedEntryPath = path.join(resourcesPath, "ade-cli", "cli.cjs");
+  const rawChannel = env.ADE_PACKAGE_CHANNEL?.trim().toLowerCase() || readPackagedChannel(status.bundledBinDir);
+  const channel = rawChannel === "beta" || rawChannel === "alpha" ? rawChannel : null;
+  const userHome = env.USERPROFILE?.trim() || env.HOME?.trim() || os.homedir();
+  const expectedDefaultAdeHome = channel ? resolveWindowsChannelAdeHome(channel, userHome) : null;
 
   const shimsToCheck = [status.installTargetPath];
-  if (status.aliasInstallTargetPath && isDaexOwnCommand(status.aliasInstallTargetPath)) {
+  if (status.aliasInstallTargetPath && windowsShimPointsToBinDir(status.aliasInstallTargetPath, status.bundledBinDir)) {
     shimsToCheck.push(status.aliasInstallTargetPath);
   }
-  if (shimsToCheck.every((shimPath) => windowsTerminalLauncherUpToDate(shimPath, expectedEntryPath, launcherSource))) {
+  if (
+    shimsToCheck.every((shimPath) =>
+      windowsTerminalLauncherUpToDate(shimPath, expectedEntryPath, launcherSource, expectedDefaultAdeHome))
+  ) {
     return;
   }
 
@@ -490,8 +524,8 @@ async function ensureWindowsTerminalLauncher(
   };
 
   const result = await args.adeCli.installForUser({ keepPath: true });
-  updateMarker({ windowsLauncherAttemptVersion: args.appVersion });
-  const ready = result.ok && shimsToCheck.every((shimPath) => windowsTerminalLauncherUpToDate(shimPath, expectedEntryPath, launcherSource));
+  const ready = result.ok && shimsToCheck.every((shimPath) =>
+    windowsTerminalLauncherUpToDate(shimPath, expectedEntryPath, launcherSource, expectedDefaultAdeHome));
   if (ready) {
     args.logger.info("ade_cli.windows_launcher_installed", {
       command: status.command,
@@ -500,6 +534,7 @@ async function ensureWindowsTerminalLauncher(
     });
     return;
   }
+  updateMarker({ windowsLauncherAttemptVersion: args.appVersion });
   args.logger.warn("ade_cli.windows_launcher_upgrade_failed", {
     command: status.command,
     targetDir: path.dirname(status.installTargetPath),

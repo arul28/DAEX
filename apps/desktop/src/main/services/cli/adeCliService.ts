@@ -709,7 +709,7 @@ function statusMessage(args: {
 /** Why ADE_CLI_PATH stays `ade.cmd` is logged once per process, not per project. */
 let windowsLauncherFallbackLogged = false;
 
-function resolveWindowsChannelAdeHome(channel: CliPackageChannel | null, userHome: string): string {
+export function resolveWindowsChannelAdeHome(channel: CliPackageChannel | null, userHome: string): string {
   if (channel === "beta") {
     const daexBeta = path.join(userHome, ".daex-beta");
     if (isRealDirectory(daexBeta)) return daexBeta;
@@ -827,7 +827,7 @@ function installTerminalWindowsCliLaunchers(input: {
       name,
       preserveForeign: true,
     });
-    if (installed.exePath) {
+    if (installed.exePath !== null) {
       installedExePaths.push(installed.exePath);
       continue;
     }

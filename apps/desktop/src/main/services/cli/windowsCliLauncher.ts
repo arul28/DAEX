@@ -199,6 +199,7 @@ const LAUNCHER_LEFTOVER_PATTERN = /^([A-Za-z0-9][A-Za-z0-9._-]*)\.(?:exe|launch)
 export type ParsedAdeLaunchFile = {
   exe: string | null;
   args: string[];
+  defaultAdeHome: string | null;
 };
 
 /**
@@ -215,12 +216,14 @@ export function readAdeLaunchFile(filePath: string): ParsedAdeLaunchFile | null 
     if (lines[0] !== "ade-launch 1") return null;
     let exe: string | null = null;
     const args: string[] = [];
+    let defaultAdeHome: string | null = null;
     for (const line of lines.slice(1)) {
       if (!line) continue;
       if (line.startsWith("exe ")) exe = line.slice(4);
       else if (line.startsWith("arg ")) args.push(line.slice(4));
+      else if (line.startsWith("default ADE_HOME=")) defaultAdeHome = line.slice("default ADE_HOME=".length);
     }
-    return { exe, args };
+    return { exe, args, defaultAdeHome };
   } catch {
     return null;
   }
@@ -452,13 +455,14 @@ export function installWindowsCliLauncher(input: {
     }
 
     let swappedLocked = false;
-    if (exeTemp) {
+    if (exeTemp !== null) {
+      const stagedExeTemp = exeTemp;
       try {
-        const promoted = promoteWithRenameAside(exeTemp, exePath, exeExistedBefore);
+        const promoted = promoteWithRenameAside(stagedExeTemp, exePath, exeExistedBefore);
         swappedLocked = promoted.swappedLocked;
         exeTemp = null;
       } catch (error) {
-        try { fs.rmSync(exeTemp, { force: true }); } catch { /* ignore */ }
+        try { fs.rmSync(stagedExeTemp, { force: true }); } catch { /* ignore */ }
         exeTemp = null;
         if (!exeExistedBefore && !launchExistedBefore) {
           try { fs.rmSync(launchPath, { force: true }); } catch { /* ignore */ }
