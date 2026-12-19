@@ -190,6 +190,7 @@ export function fileContentToBlob(filePath: string, content: FileContent): SyncF
     // Forwarded so a mobile client can say WHY only part of a large file
     // arrived. Without these the phone shows a prefix with no explanation.
     ...(typeof content.isPartial === "boolean" ? { isPartial: content.isPartial } : {}),
+    ...(content.nextOffset !== undefined ? { nextOffset: content.nextOffset } : {}),
     ...(typeof content.totalSize === "number" ? { totalSize: content.totalSize } : {}),
   };
 }

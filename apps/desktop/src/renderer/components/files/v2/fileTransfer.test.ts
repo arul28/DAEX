@@ -1,4 +1,7 @@
 // @vitest-environment node
+import type * as Monaco from "monaco-editor";
+import { createMonacoModelRegistry } from "../monacoModelRegistry";
+import { createEditorSaves, type SaveNotice } from "./editorSaves";
 import { unzipSync } from "fflate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FileTreeNode, FilesReadFileRangeResult, FilesWriteTextArgs, OpenProjectBinding } from "../../../../shared/types";
@@ -19,7 +22,7 @@ function makeBinding(key: string, kind: "local" | "remote" = "remote"): OpenProj
 function makeMemoryFilesApi(
   pin: OpenProjectBinding,
   initialFiles: Record<string, Uint8Array>,
-  opts: { extraDirs?: string[]; readChunkSize?: number; failAtOffset?: number } = {},
+  opts: { text?: boolean; extraDirs?: string[]; readChunkSize?: number; failAtOffset?: number } = {},
 ): { api: PinnedFilesApi; store: Map<string, Uint8Array>; createdDirs: string[] } {
   const store = new Map<string, Uint8Array>(Object.entries(initialFiles));
   const createdDirs: string[] = [...(opts.extraDirs ?? [])];
@@ -66,12 +69,12 @@ function makeMemoryFilesApi(
       const bytes = store.get(path);
       if (!bytes) throw new Error(`ENOENT: ${path} does not exist`);
       return {
-        content: "",
-        encoding: "base64",
+        content: opts.text ? new TextDecoder().decode(bytes) : "",
+        encoding: opts.text ? "utf-8" : "base64",
         size: bytes.byteLength,
         totalSize: bytes.byteLength,
         languageId: "plaintext",
-        isBinary: true,
+        isBinary: !opts.text,
       };
     },
     readFileRange: async ({ path, offset }): Promise<FilesReadFileRangeResult> => {
@@ -99,7 +102,7 @@ function makeMemoryFilesApi(
       const offset = args.offset ?? 0;
       const chunk = args.encoding === "base64"
         ? new Uint8Array(Buffer.from(args.text, "base64"))
-        : new TextEncoder().encode(args.text);
+        : new TextEncoder().encode(args.retry?.text ?? args.text);
       if (offset === 0) {
         store.set(args.path, chunk);
       } else {
@@ -177,6 +180,90 @@ function installNativeSaveHarness() {
 afterEach(() => {
   delete (globalThis as unknown as { window?: unknown }).window;
   vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe("interrupted editor saves", () => {
+  const draftTarget = { workspaceId: "lane", path: "notes.md", tabId: "notes" };
+
+  function openDraft() {
+    // Model version 1 is the open file. Undo can return to that exact version.
+    let text = "original";
+    let version = 1;
+    let onClose = () => {};
+    const model = {
+      getValue: () => text,
+      getAlternativeVersionId: () => version,
+      isDisposed: () => false,
+      onWillDispose: (cancel: () => void) => {
+        onClose = cancel;
+        return { dispose: () => { onClose = () => {}; } };
+      },
+      dispose: () => onClose(),
+    };
+    const registry = createMonacoModelRegistry();
+    const monaco = { editor: { createModel: () => model } } as unknown as typeof Monaco;
+    registry.getOrCreate(monaco, draftTarget.tabId, text, "markdown");
+    const { api, store } = makeMemoryFilesApi(makeBinding("local", "local"), {
+      [draftTarget.path]: new TextEncoder().encode(text),
+    }, { text: true });
+    let notice: SaveNotice | undefined;
+    const saves = createEditorSaves(api, registry, () => {}, (notices) => { [notice] = notices; });
+    return {
+      api, registry,
+      disk: () => new TextDecoder().decode(store.get(draftTarget.path)),
+      edit(value: string, id = version + 1) { text = value; version = id; },
+      save: () => saves.save(draftTarget),
+      notice: () => notice,
+      dirty: () => registry.isDirty(draftTarget.tabId),
+    };
+  }
+
+  it("keeps Undo dirty after a lost reply and retries the latest draft only while its model lives", async () => {
+    vi.useFakeTimers();
+    const file = openDraft();
+    const write = file.api.writeText;
+    const transport = vi.spyOn(file.api, "writeText").mockImplementationOnce(async (args) => {
+      await write(args);
+      throw new Error("Connection changed before the request completed.");
+    });
+    file.edit("landed");
+    await file.save();
+    file.edit("original", 1);
+    expect(file.dirty()).toBe(true);
+    await vi.runOnlyPendingTimersAsync();
+    expect(file.disk()).toBe("original");
+    expect(file.dirty()).toBe(false);
+
+    transport.mockRejectedValueOnce(new Error("Remote target is not connected"));
+    file.edit("unsent");
+    await file.save();
+    file.registry.dispose(draftTarget.tabId);
+    await vi.runOnlyPendingTimersAsync();
+    expect(file.disk()).toBe("original");
+  });
+
+  it("keeps typing after a queued Save dirty and protects another writer after retries stop", async () => {
+    const file = openDraft();
+    file.edit("first");
+    const first = file.save();
+    file.edit("second");
+    const second = file.save();
+    file.edit("unsaved");
+    await Promise.all([first, second]);
+    expect(file.disk()).toBe("second");
+    expect(file.registry.getValue(draftTarget.tabId)).toBe("unsaved");
+    expect(file.dirty()).toBe(true);
+
+    vi.spyOn(file.api, "writeText").mockRejectedValueOnce(new Error("Remote target is not connected"));
+    await file.save();
+    file.notice()!.cancel();
+    await file.api.writeText({ ...draftTarget, text: "from another editor" });
+    await file.save();
+    expect(file.disk()).toBe("from another editor");
+    expect(file.notice()?.copyText()).toBe("unsaved");
+    expect(file.dirty()).toBe(true);
+  });
 });
 
 describe("fileTransfer download & folder zip contracts", () => {

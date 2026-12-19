@@ -62,7 +62,11 @@ export function CodeViewer({
     } catch {
       // formatter may be unavailable for this language — save unformatted
     }
-    if (ctxRef.current.saveEditor !== write || ctxRef.current.registry.current(t.id)?.model !== model) return;
+    // The editor may now display a different tab. Finish the requested save
+    // only while the original model is still open in this same workbench.
+    const current = ctxRef.current;
+    if (current.saveEditor !== write || current.registry.current(t.id)?.model !== model
+      || (current.tab.id === t.id && current.readOnly)) return;
     await write({ tabId: t.id, workspaceId: ws, path: t.path });
   }).current;
 
@@ -137,6 +141,7 @@ export function CodeViewer({
       stopLayoutObserver = null;
       changeSubRef.current?.dispose();
       changeSubRef.current = null;
+      if (dirtyTimerRef.current) clearTimeout(dirtyTimerRef.current);
       if (registeredTabIdRef.current) {
         ctxRef.current.onRegisterEditorApi?.(registeredTabIdRef.current, null);
         registeredTabIdRef.current = null;
@@ -210,20 +215,32 @@ export function CodeViewer({
   }, [theme, resolvedTheme]);
 
   function attachModel(monaco: typeof Monaco, editor: Monaco.editor.IStandaloneCodeEditor) {
+    changeSubRef.current?.dispose();
+    if (dirtyTimerRef.current) clearTimeout(dirtyTimerRef.current);
     const language = resolveLanguageId(tab.path, content.languageId);
     registry.refreshClean(monaco, tab.id, content.content, language);
     const model = registry.getOrCreate(monaco, tab.id, content.content, language);
     if (editor.getModel() !== model) {
       editor.setModel(model);
     }
-    changeSubRef.current?.dispose();
+    let lastDirty = registry.isDirty(tab.id);
+    let baseline = registry.current(tab.id)?.baseVersionId;
     changeSubRef.current = model.onDidChangeContent(() => {
-      const { tab: t, registry: reg, onDirtyChange: onDirty, onEdit: onEditCb } = ctxRef.current;
-      onEditCb?.(t.id); // first edit promotes a preview tab to permanent
+      const entry = registry.current(tab.id);
+      if (!entry || entry.refreshing || entry.model !== model) return;
+      const { onDirtyChange: onDirty, onEdit: onEditCb } = ctxRef.current;
+      onEditCb?.(tab.id); // first edit promotes a preview tab to permanent
       if (dirtyTimerRef.current) clearTimeout(dirtyTimerRef.current);
-      dirtyTimerRef.current = setTimeout(() => {
-        onDirty?.(t.id, reg.isDirty(t.id));
-      }, 120);
+      const dirty = registry.isDirty(tab.id);
+      // Publish transitions immediately. Only debounce subsequent draft snapshots.
+      const saved = entry.baseVersionId;
+      if (dirty !== lastDirty || saved !== baseline) {
+        baseline = saved;
+        lastDirty = dirty;
+        onDirty?.(tab.id, dirty);
+      } else {
+        dirtyTimerRef.current = setTimeout(() => onDirty?.(tab.id, registry.isDirty(tab.id)), 120);
+      }
     });
     // Jump to a line requested by the search overlay (one-shot).
     consumePendingReveal(tab.path, workspaceId, ctxRef.current.projectScopeKey, editor);

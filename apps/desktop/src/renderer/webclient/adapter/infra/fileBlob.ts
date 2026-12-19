@@ -13,8 +13,12 @@ export function diffFileCommandArgs(args: GetFileDiffArgs | WriteTextAtomicArgs)
 }
 
 export function fileContentFromBlob(blob: SyncFileBlob): FileContent {
+  // Older hosts send a UTF-8 prefix without its byte offset. Don't use a
+  // character count or guess how many source bytes a replacement consumed.
+  const legacy = blob.isPartial && blob.nextOffset === undefined && blob.encoding === "utf-8";
+  const restart = legacy && blob.content.includes("\uFFFD");
   return {
-    content: blob.content,
+    content: restart ? "" : blob.content,
     encoding: blob.encoding,
     size: blob.size,
     languageId: blob.languageId ?? "plaintext",
@@ -26,6 +30,7 @@ export function fileContentFromBlob(blob: SyncFileBlob): FileContent {
     omittedReason: blob.omittedReason,
     totalSize: blob.totalSize ?? blob.size,
     isPartial: blob.isPartial,
+    nextOffset: legacy ? (restart ? 0 : new TextEncoder().encode(blob.content).length) : blob.nextOffset,
   };
 }
 

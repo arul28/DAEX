@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import { nonAsarFs } from "./nonAsarFs";
+import { replaceKeepingOriginal } from "./replaceKeepingOriginal";
 import path from "node:path";
 import { promisify } from "node:util";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -795,8 +796,42 @@ export function secureWriteFileWithinRoot(
   return targetPath;
 }
 
+function verifyRetryFile(root: string, target: string, expected: Buffer): void {
+  const stat = nonAsarFs.lstatSync(target);
+  if (!stat.isFile()) throw new Error("The file is no longer a regular file. Your edits are still open.");
+  if (stat.size === expected.length && readFileWithinRootSecure(root, target, { maxBytes: expected.length }).equals(expected)) return;
+  if (expected.includes("\uFFFD")) {
+    throw new Error("The original bytes could not be verified as UTF-8. Your edits are still open.");
+  }
+  throw new Error("The file changed on disk. Your edits are still open.");
+}
+
+/** Verify the file displaced by the OS, not merely the one we read before
+ * the swap. Restore a competing edit only over our own unchanged write. */
+function finishRetry(root: string, target: string, original: string, expected: Buffer, sent: Buffer): void {
+  try {
+    verifyRetryFile(root, original, expected);
+  } catch (conflict) {
+    let retained = original;
+    try {
+      verifyRetryFile(root, target, sent);
+      retained = replaceKeepingOriginal(target, original);
+      verifyRetryFile(root, retained, sent);
+      nonAsarFs.unlinkSync(retained);
+    } catch {
+      throw new Error(`Another edit was saved beside this file at ${path.basename(retained)}. Your edits are still open.`);
+    }
+    throw conflict;
+  }
+  nonAsarFs.unlinkSync(original);
+}
+
 export function secureWriteAtomicWithinRoot(root: string, candidate: string, text: string | Buffer, expected?: Buffer): string {
   const initialTarget = prepareMutationTargetWithinRoot(root, candidate, expected === undefined);
+  if (expected !== undefined) {
+    verifyRetryFile(root, initialTarget.targetPath, expected);
+    if (expected.equals(typeof text === "string" ? Buffer.from(text) : text)) return initialTarget.targetPath;
+  }
   const tmpPath = path.join(
     initialTarget.parentPath,
     `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,
@@ -809,22 +844,22 @@ export function secureWriteAtomicWithinRoot(root: string, candidate: string, tex
     typeof text === "string" ? "utf8" : undefined,
     existingFileMode(initialTarget.targetPath),
   );
+  let ownsStagedFile = true;
   try {
     const { targetPath } = prepareMutationTargetWithinRoot(root, candidate, expected === undefined);
-    // A reconnect may have taken minutes. Compare the exact bytes on the
-    // owning computer after staging, immediately before replacing the file.
     if (expected !== undefined) {
-      const stat = nonAsarFs.lstatSync(targetPath);
-      if (targetPath !== initialTarget.targetPath || !stat.isFile() || stat.size !== expected.length
-        || !readFileWithinRootSecure(root, candidate, { maxBytes: expected.length }).equals(expected)) {
-        throw new Error("The file changed on disk. Your edits are still open.");
-      }
+      if (targetPath !== initialTarget.targetPath) throw new Error("The file moved while saving.");
+      const original = replaceKeepingOriginal(targetPath, tmpPath);
+      // On Unix the temporary name now belongs to the displaced original.
+      ownsStagedFile = false;
+      finishRetry(root, targetPath, original, expected, typeof text === "string" ? Buffer.from(text) : text);
+    } else {
+      nonAsarFs.renameSync(tmpPath, targetPath);
     }
-    nonAsarFs.renameSync(tmpPath, targetPath);
     return targetPath;
   } catch (error) {
     try {
-      nonAsarFs.unlinkSync(tmpPath);
+      if (ownsStagedFile) nonAsarFs.unlinkSync(tmpPath);
     } catch {
       // ignore cleanup errors
     }

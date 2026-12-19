@@ -732,6 +732,25 @@ export function createFileService({
 }) {
   const watcherService = createFileWatcherService();
   const indexService = createFileSearchIndexService();
+  // Record the order on the recovery read, even if a conflict or a lost
+  // acknowledgement means there won't be another write on this connection.
+  const recoveredSaves = new Map<string, number>();
+  function checkSaveOrder(order: FilesWriteTextArgs["editorSave"], phase: "read" | "write" | "retry"): void {
+    if (order === undefined) return;
+    if (typeof order?.id !== "string" || !order.id || order.id.length > 128
+      || !Number.isSafeInteger(order.sequence) || order.sequence <= 0) throw new Error("Invalid editor save order.");
+    const last = recoveredSaves.get(order.id) ?? 0;
+    // A transport may replay a lost read with identical arguments.
+    if (order.sequence < last || (phase !== "read" && order.sequence === last)) {
+      throw new Error("A newer save has already been checked. Your edits are still open.");
+    }
+    if (phase !== "write") {
+      recoveredSaves.delete(order.id);
+      recoveredSaves.set(order.id, order.sequence);
+      if (recoveredSaves.size > 1024) recoveredSaves.delete(recoveredSaves.keys().next().value!);
+    }
+  }
+
   // Drop a root's entire map on a rule change. A check-ignore already in
   // flight can finish into its old map without repopulating the new one.
   const ignoreCaches = new Map<string, Map<string, boolean>>();
@@ -1431,6 +1450,7 @@ export function createFileService({
 
     async readFile(args: FilesReadFileArgs): Promise<FileContent> {
       const workspace = resolveWorkspace(args.workspaceId);
+      checkSaveOrder(args.editorSave, "read");
       // A chat's picture, by the absolute path its transcript lists. Only a
       // lane of this project reads one, and never a lane-sharing guest.
       if (projectRoot && workspace.laneId && !args.refuseIgnored && isAbsolutePathAnyPlatform(args.path)) {
@@ -1662,7 +1682,7 @@ export function createFileService({
       const { retry } = args;
       if (retry !== undefined && (typeof retry?.text !== "string" || typeof retry.expectedText !== "string"
         || args.offset !== undefined || args.encoding !== undefined || args.text !== undefined
-        || Buffer.byteLength(retry.expectedText) > MAX_EDITOR_TEXT_READ_BYTES)) {
+        || Buffer.byteLength(retry.expectedText) > CHUNKED_WRITE_MAX_BYTES)) {
         throw new Error("A save retry requires the complete original file and the edited text.");
       }
       const chunk = retry ? Buffer.from(retry.text, "utf8")
@@ -1681,6 +1701,7 @@ export function createFileService({
         }
         content = Buffer.concat([existing, chunk]);
       }
+      checkSaveOrder(args.editorSave, retry ? "retry" : "write");
       withUserPath(() => secureWriteAtomicWithinRoot(
         workspace.rootPath, args.path, content, retry ? Buffer.from(retry.expectedText, "utf8") : undefined,
       ));
@@ -1689,6 +1710,7 @@ export function createFileService({
         bytes: content.length,
         sha256: createHash("sha256").update(content).digest("hex"),
       };
+      if (retry && retry.expectedText === retry.text) return receipt;
       recordFileChange(workspace.rootPath, { workspaceId: args.workspaceId, path: normalizedRel, type: "modified" });
       emitLaneMutation(args.workspaceId, "file_write");
       markFeatureFound("files");

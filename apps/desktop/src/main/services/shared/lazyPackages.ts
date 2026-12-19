@@ -31,6 +31,11 @@ const loadPackage: NodeRequire = (() => {
   }
 })();
 
+/** The file service needs the OS exchange API only on a disconnected save. */
+export function loadKoffi(): typeof import("koffi") {
+  return loadPackage("koffi");
+}
+
 let yamlModule: typeof YamlModule | null = null;
 let nodeCronModule: typeof NodeCronModule | null = null;
 let mp4MuxerModule: typeof Mp4MuxerModule | null = null;

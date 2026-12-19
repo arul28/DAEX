@@ -184,6 +184,8 @@ export type FilesGitBlameResult = {
 };
 
 export type FilesReadFileArgs = {
+  /** Supersede an interrupted save before inspecting its outcome. */
+  editorSave?: EditorSaveOrder;
   workspaceId: string;
   path: string; // relative to workspace root
   /**
@@ -243,7 +245,11 @@ export type FilesRevealLocalPathArgs = {
   path: string;
 };
 
+export type EditorSaveOrder = { id: string; sequence: number };
+
 export type FilesWriteTextArgs = {
+  /** Same id across one interrupted save and its retries. */
+  editorSave?: EditorSaveOrder;
   workspaceId: string;
   path: string; // relative to workspace root
 } & ({

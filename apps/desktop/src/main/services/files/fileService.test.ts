@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import * as git from "../git/git";
+import * as exchange from "../shared/replaceKeepingOriginal";
 import { createFileService } from "./fileService";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
@@ -303,10 +304,30 @@ describe("fileService", () => {
       const retry = (expectedText: string, text: string) => service.writeWorkspaceText({
         workspaceId: "workspace-1", path: "docs/notes.md", retry: { expectedText, text },
       });
+      // A timed-out request can reach the host after its recovery read.
+      const file = { workspaceId: "workspace-1", path: "docs/notes.md" };
+      const editorSave = { id: "one-editor-save", sequence: 2 };
+      await service.readFile({ ...file, editorSave });
+      expect((await service.readFile({ ...file, editorSave })).content).toBe("# new\n");
+      // Even a conflict that never reaches a retry write must block a late request.
+      expect(() => service.writeWorkspaceText({
+        ...file, editorSave: { ...editorSave, sequence: 1 }, text: "late",
+      })).toThrow(/newer save/);
       retry("# new\n", "é\r\n");
       const notes = path.join(rootPath, "docs", "notes.md");
       expect(fs.readFileSync(notes, "utf8")).toBe("é\r\n");
-      fs.writeFileSync(notes, "è\r\n");
+      // Write to the actual file immediately before the OS exchange. A final
+      // check followed by a blind rename would silently lose this writer.
+      const replace = exchange.replaceKeepingOriginal;
+      const competingWrite = vi.spyOn(exchange, "replaceKeepingOriginal").mockImplementationOnce((target, staged) => {
+        fs.writeFileSync(target, "è\r\n");
+        return replace(target, staged);
+      });
+      try {
+        expect(() => retry("é\r\n", "stale")).toThrow(/changed on disk/);
+      } finally {
+        competingWrite.mockRestore();
+      }
       expect(() => retry("é\r\n", "stale")).toThrow(/changed on disk/);
       expect(fs.readFileSync(notes, "utf8")).toBe("è\r\n");
       fs.unlinkSync(notes);
