@@ -108,6 +108,7 @@ export type ResolvedLaunchSnapshot = {
   commitSha: string | null;
   lockfileFingerprint: string | null;
   diskGb: number;
+  sizeBytes: number | null;
   region: string;
   revision: number;
 };
@@ -242,6 +243,7 @@ export async function resolveLaunchSnapshot(
       commitSha: row.commit_sha,
       lockfileFingerprint: row.lockfile_fingerprint,
       diskGb: row.disk_gb,
+      sizeBytes: row.size_bytes,
       region: row.region,
       revision: row.revision,
     };

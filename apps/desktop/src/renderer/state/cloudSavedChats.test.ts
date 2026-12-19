@@ -507,6 +507,34 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
       env({ type: "status", turnStatus: "started", turnId: "t2", silentTurn: true }),
       env({ type: "text", text: "background note", turnId: "t2" }),
     ])).toBe(false);
+    // Turnless out-of-turn ACP background wakeups and late trailing events for an ended turn are not cut-short replies.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "failed", turnId: "t1" }),
+      env({ type: "text", text: "Individual quota reached. Resets in 4m30s." }),
+    ])).toBe(false);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "text", text: "late chunk", turnId: "t1" }),
+    ])).toBe(false);
+    // A new turn's work (distinct turnId or new user message) after a prior done IS cut short.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "text", text: "started next turn", turnId: "t2" }),
+    ])).toBe(true);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "user_message", text: "continue" }),
+      env({ type: "text", text: "working on it" }),
+    ])).toBe(true);
+    // An unfinished silent turn must not mask a real cut-short turn after it, and tool_call counts as turn work.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "status", turnStatus: "started", turnId: "t-silent", silentTurn: true }),
+      env({ type: "user_message", text: "real follow-up" }),
+    ])).toBe(true);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "tool_call", itemId: "tc-1", tool: "Read", args: {}, turnId: "t2" }),
+    ])).toBe(true);
   });
 
   it("opens a cloud chat that just fell asleep directly from the saved copy without waiting for wake and seeds the disk cache", async () => {

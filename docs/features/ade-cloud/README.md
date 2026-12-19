@@ -63,8 +63,8 @@ Brain (`apps/ade-cli/src/services/`):
 
 - `power/cloudKeepAwake.ts` (busy rules, idle, sleep requests),
   `cloudComputerReports.ts`, `cloudPrepareStop.ts`, `cloudDiskGrow.ts`,
-  `cloudSetupUpsize.ts`, `cloudMemoryGuard.ts`, `cloudRemoteWorkHold.ts`,
-  `cloudIgnoredFiles.ts`.
+  `cloudSetupDisk.ts`, `cloudSetupUpsize.ts`, `cloudMemoryGuard.ts`,
+  `cloudRemoteWorkHold.ts`, `cloudIgnoredFiles.ts`.
 - `cloudChats/` — `cloudRestSave.ts`, `cloudChatUploader.ts`, `cloudProofSave.ts`,
   `cloudLaneBackup.ts`, `cloudChatMessageQueue.ts`, `cloudChatRestore.ts`
   (details in [remote runtime › On a DAEX Cloud computer](../remote-runtime/README.md#on-a-daex-cloud-computer)).
@@ -707,13 +707,15 @@ the restart if headroom returns to normal. A 128 KB emergency reserve file
 never deadlocks on a 100%-full disk. At `exhausted` pressure (`<= 5%` free),
 `cloudKeepAwake.ts` grows even while auto-resumable chat turns (`chat`, `agent_cli`,
 `in_use`, `chat_messages`) are active—still holding back for un-resumable work
-(`terminal`, `setup`, `move`, `copy`, `waitingOnPerson`)—and chats auto-resume
-after the restart (cause `disk_grow`). Inside the size's maximum it needs no card;
-past it the server refuses (`tier_limit`). Disks grow in 4 GB steps from a 4 GB
-start, so a maximum off that ladder (Large's 50 GB) tops out at the last whole
-step (48): a `--disk` at or under the maximum stops there and says why, while a
-`--free` that needs more than it is refused. Chat cards come from
-`shared/cloudDiskGrowCard.ts`.
+(`terminal`, `setup`, `move`, `copy`, `waitingOnPerson`)—posts the live disk-grow
+card (`shared/cloudDiskGrowCard.ts`) into active chats before restarting so people
+see the restart is expected and their work/agents are safe, and auto-resumes chats
+after the restart (cause `disk_grow`). Inside the size's maximum it needs no card
+approval; past it the server refuses (`tier_limit`). Disks grow in 4 GB steps from
+a 4 GB start (warm snapshots also step up on launch via `snapshotStartDiskGb` when
+`size_bytes` would leave under 2 GB free), so a maximum off that ladder (Large's
+50 GB) tops out at the last whole step (48): a `--disk` at or under the maximum
+stops there and says why, while a `--free` that needs more than it is refused.
 
 A person grows one by hand with **Grow disk**: the chat header's menu, Manage
 lane's Computer tab, and the dashboard's lane menu and What uses the disk view.
@@ -2804,9 +2806,11 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   (what goes at the next step), never again for a step until the share is 2
   points back above it. A step no chat got is tried again 10 minutes later.
   The steps live in memory: a restart may repeat the deepest one, once.
-- **Setup that fills the disk**: `ENOSPC` with a real shortfall grows the disk (at
-  most four times per launch) and resumes setup after the restart; the disk a
-  repository needed is remembered 90 days (`cloud_repo_disks`).
+- **Setup or early session work that fills the disk**: `ENOSPC` during setup grows
+  the disk (at most four times per launch) and resumes setup after the restart; the
+  disk a repository needed during setup—or from an automatic `system` grow within 2
+  hours of computer creation (capped at 16 GB)—is remembered 90 days
+  (`cloud_repo_disks`).
 - **Memory** (no swap; out of memory restarts the computer): setup runs beside a
   guard that stops it below a tenth of memory (`laneSetupMemoryGuard.ts`); a
   machine-wide guard (`cloudMemoryGuard.ts`) kills the biggest process below a

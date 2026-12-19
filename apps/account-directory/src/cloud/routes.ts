@@ -128,6 +128,7 @@ import {
   isPaidPlanId,
   nextPlanOffer,
   setupStartDiskGb,
+  snapshotStartDiskGb,
   tierOf,
   type CloudSize,
   type V3Rate,
@@ -1344,8 +1345,9 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const repoSnapshot = size.type !== "mac" && !isMove && extras.repoSnapshot && extras.repoSnapshot.diskGb <= size.diskMaxGb
     ? extras.repoSnapshot
     : null;
-  if (repoSnapshot && repoSnapshot.diskGb > diskGb) {
-    diskGb = repoSnapshot.diskGb;
+  if (repoSnapshot) {
+    const snapshotDiskGb = snapshotStartDiskGb(size, repoSnapshot);
+    if (snapshotDiskGb > diskGb) diskGb = snapshotDiskGb;
   }
   let recordedTemplateVersion = repoSnapshot ? repoSnapshot.baseTemplateVersion : templateVersion;
   let moveFromInstanceId: string | null = null;

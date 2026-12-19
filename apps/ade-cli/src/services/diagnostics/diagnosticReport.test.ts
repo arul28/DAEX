@@ -58,6 +58,9 @@ describe("redactDiagnosticText", () => {
       "github token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
       "posthog phc_ABCDEFGHIJKLMNOPQRSTUVWXYZ01",
       "GET /pair?token=8e1f2a3b4c5d6e7f&mode=relay",
+      "http://127.0.0.1:63287/auth/callback?status=success&state=500b&ticket=tF7kluHGptk1acMv.SecretAuthTicketPayload1234567890",
+      '{"ticket":"tF7kluHGptk1acMv.SecretJsonTicketPayload1234567890"}',
+      "ticket=tF7kluHGptk1acMv.SecretKvTicketPayload1234567890",
       'cookie: "0123456789abcdef0123456789abcdef0123"',
       "https://ada:hunter2@relay.example.com/v1",
     ].join("\n");
@@ -71,7 +74,12 @@ describe("redactDiagnosticText", () => {
     expect(out).not.toMatch(/hunter2|ghp_ABCDEF|phc_ABCDEF|eyJhbGciOiJ/);
     expect(out).not.toMatch(/sk-ant-api03/);
     expect(out).not.toContain("8e1f2a3b4c5d6e7f");
+    expect(out).not.toContain("SecretAuthTicketPayload");
+    expect(out).not.toContain("SecretJsonTicketPayload");
+    expect(out).not.toContain("SecretKvTicketPayload");
     expect(out).not.toContain("0123456789abcdef0123456789abcdef0123");
+    expect(out).toContain("ticket=<redacted>");
+    expect(out).toContain('"ticket":"<redacted>"');
     expect(out).toContain("<email>");
     expect(out).toContain("<jwt>");
     expect(out).toContain("<token>");

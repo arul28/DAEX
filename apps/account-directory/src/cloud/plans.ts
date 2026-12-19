@@ -173,6 +173,8 @@ export const tierOf = (size: Pick<CloudSize, "tier"> | null): CloudTierId | "oth
 export const DISK_ON_CREATE_GB = 4;
 /** Disk grows in steps of this many GB. */
 export const DISK_STEP_GB = 4;
+/** Minimum free disk headroom when booting from a per-repo warm snapshot. */
+export const SNAPSHOT_MIN_HEADROOM_GB = 2;
 
 /**
  * Pure: the disk a new computer starts at. 4 GB, or the disk this
@@ -187,6 +189,30 @@ export function setupStartDiskGb(size: Pick<CloudSize, "diskMaxGb">, rememberedG
     Math.floor(size.diskMaxGb / DISK_STEP_GB) * DISK_STEP_GB,
   );
   return wanted > DISK_ON_CREATE_GB ? wanted : DISK_ON_CREATE_GB;
+}
+
+/**
+ * Pure: the disk a snapshot-born computer starts at.
+ *
+ * Agent 37 lets a create from a snapshot request any `resources.disk` >= the
+ * snapshot's own disk and extends the filesystem on first boot with no restart.
+ * When the snapshot's stored bytes (`sizeBytes`) leave less than
+ * `SNAPSHOT_MIN_HEADROOM_GB` free on `snapshot.diskGb` (e.g. a 3.5 GB repo on a
+ * 4 GB disk boots already in `critical` pressure), step up in `DISK_STEP_GB`
+ * increments within `size.diskMaxGb` while never shrinking below `snapshot.diskGb`.
+ */
+export function snapshotStartDiskGb(
+  size: Pick<CloudSize, "diskMaxGb">,
+  snapshot: { diskGb: number; sizeBytes?: number | null },
+): number {
+  const rawDiskGb = typeof snapshot.diskGb === "number" && Number.isFinite(snapshot.diskGb)
+    ? snapshot.diskGb
+    : DISK_ON_CREATE_GB;
+  const floorGb = Math.max(DISK_ON_CREATE_GB, Math.round(rawDiskGb));
+  if (typeof snapshot.sizeBytes !== "number" || !Number.isFinite(snapshot.sizeBytes) || snapshot.sizeBytes <= 0) {
+    return floorGb;
+  }
+  return Math.max(floorGb, setupStartDiskGb(size, snapshot.sizeBytes / 1024 ** 3 + SNAPSHOT_MIN_HEADROOM_GB));
 }
 
 /**

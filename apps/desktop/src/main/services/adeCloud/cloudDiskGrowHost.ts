@@ -15,8 +15,13 @@
 
 import type { CloudDiskRefusalReason } from "../../../shared/adeCloud";
 
-/** A chat to tell before and after the restart: its id and its project's root on this computer. */
-export type CloudDiskGrowChat = { chatSessionId: string; projectRoot: string | null };
+/** A chat to tell before and after the restart: its id, scope, and project root on this computer. */
+export type CloudDiskGrowChat = {
+  chatSessionId: string;
+  projectRoot: string | null;
+  /** Absent on older project-chat records (`"project"`). */
+  scopeKind?: "project" | "personal" | "bot";
+};
 
 export type CloudDiskGrowAsk = {
   /** How much must be free once it grew, in bytes. */
