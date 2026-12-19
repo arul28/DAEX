@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  readGitConfigOriginUrl,
   readGitOriginUrlAsync,
   readGitOriginUrlWithoutGit,
 } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
@@ -26,6 +27,13 @@ export function createProjectSettingsKeyReader() {
     byRoot.set(rootPath, { key, expiresAt: now + PROJECT_SETTINGS_KEY_MAX_AGE_MS });
   };
 
+  // Cold fallback without spawning `git`: parse `[remote "origin"]` directly
+  // from `.git/config` (mtime-cached) so repos with `[include]`, `worktreeConfig`,
+  // or quoted URLs still resolve to their `repo_...` key on the very first read
+  // while `readGitOriginUrlAsync` finishes verifying any overrides off-thread.
+  const coldFallbackKey = (rootPath: string, folderId: string | null): string | null =>
+    repositorySettingsKey(gitRemoteIdentity(readGitConfigOriginUrl(rootPath))) ?? folderId;
+
   const refreshInBackground = (rootPath: string): void => {
     if (inFlight.has(rootPath)) return;
     inFlight.add(rootPath);
@@ -48,7 +56,7 @@ export function createProjectSettingsKeyReader() {
     const now = Date.now();
     const cached = byRoot.get(rootPath);
     if (cached && cached.expiresAt > now) return cached.key ?? folderId;
-    if (inFlight.has(rootPath)) return cached ? (cached.key ?? folderId) : folderId;
+    if (inFlight.has(rootPath)) return cached ? (cached.key ?? folderId) : coldFallbackKey(rootPath, folderId);
 
     // Config-only fast path (never calls spawnSync): settles standard repos
     // immediately without waiting for a background pass.
@@ -60,8 +68,8 @@ export function createProjectSettingsKeyReader() {
     }
 
     // Stale-while-revalidate off the event loop for local-only repos,
-    // `[include]`/`[includeIf]` configs, or unreadable files.
+    // `[include]`/`[includeIf]` configs, quoted values, or unreadable files.
     refreshInBackground(rootPath);
-    return cached ? (cached.key ?? folderId) : folderId;
+    return cached ? (cached.key ?? folderId) : coldFallbackKey(rootPath, folderId);
   };
 }

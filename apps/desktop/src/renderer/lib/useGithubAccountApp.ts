@@ -403,7 +403,13 @@ const safeCode = (value: unknown): string => (typeof value === "string" && /^[a-
 
 function isTransientGithubConnectNetworkError(error: unknown, errorCode?: string | null): boolean {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
-  if (errorCode === "github_unavailable" || errorCode === "rate_limited") return true;
+  if (
+    errorCode === "github_unavailable"
+    || errorCode === "rate_limited"
+    || errorCode?.startsWith("github_unavailable_")
+  ) {
+    return true;
+  }
   if (error instanceof Error) {
     if (error.name === "AbortError") return true;
     if (/failed to fetch|load failed|networkerror|network request failed|offline|err_internet_disconnected/i.test(error.message)) {
@@ -466,12 +472,10 @@ const HELD_REASONS = { no_github: "github_missing", too_new: "github_too_new", u
 /** Sign-ins whose grant was already followed up (the web's return page and the status read can both see it). */
 const finishedSignIns = new Set<string>();
 
-/** A read after a grant: a throw (or a null that means the read failed) is reported, then counts as unknown. */
-async function readAfterGrant<T>(stage: string, read: () => Promise<T | null>, nullIsFailure: boolean): Promise<T | null> {
+/** A read after a grant: a throw is reported, then counts as unknown. */
+async function readAfterGrant<T>(stage: string, read: () => Promise<T | null>): Promise<T | null> {
   try {
-    const value = await read();
-    if (value === null && nullIsFailure) reportGithubConnectError(stage, null);
-    return value;
+    return await read();
   } catch (error) {
     reportGithubConnectError(stage, error);
     return null;
@@ -507,7 +511,7 @@ export async function finishGithubConnect(input: {
   const [, freshAccount] = await Promise.all([
     refreshGithubAccountApp().catch(() => null),
     // No cloud account (no access, signed out) is a state, not a failure.
-    readAfterGrant("account_refresh_failed", refreshCloudAccountNow, false),
+    readAfterGrant("account_refresh_failed", refreshCloudAccountNow),
   ]);
   if (store.generation !== generation) return;
   let reposCount: number | null = null;
@@ -519,7 +523,7 @@ export async function finishGithubConnect(input: {
         reposCount = repos.count;
       } else if (!repos.unsupported) {
         const directError = repos.error;
-        if (!isTransientGithubConnectNetworkError(null, directError?.kind)) {
+        if (directError?.reason !== "signed_out" && directError?.reason !== "account_changed") {
           const reason = directError?.reason && /^[a-z0-9_]{1,16}$/.test(directError.reason) ? directError.reason : null;
           const errorCode = directError
             ? (reason && `${directError.kind}_${reason}`.length <= 32 ? `${directError.kind}_${reason}` : directError.kind)

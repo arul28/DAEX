@@ -361,6 +361,7 @@ const FAIL_BACKOFF_MAX_MS = 10 * 60_000;
 let lastAttemptAt = 0;
 let consecutiveFailures = 0;
 let nextAllowedAttemptAt = 0;
+let activeBackgroundReadNow: (() => void) | null = null;
 
 function resetBackgroundReadBackoff(): void {
   lastAttemptAt = 0;
@@ -402,19 +403,40 @@ export function useCloudPhoneBackgroundReads(pin: OpenProjectBinding | null, ena
       lastAttemptAt = now;
       const stamp = accountReadStamp();
       api.status(pin).then(
-        (status) => { if (!cancelled) publishCloudPhoneStatus(status, now, stamp); },
+        (status) => {
+          // The phone is account-wide, not per-project: if the user switched
+          // project tabs (`cancelled`) while this read was in flight, still
+          // publish the fresh status as long as the account stamp is current.
+          if (isAccountReadCurrent(stamp) && accountScope() !== null) {
+            publishCloudPhoneStatus(status, now, stamp);
+          }
+        },
         () => {
-          // An older brain or offline: keep what was shown and back off
-          // exponentially so focus and tab switches do not hammer the brain.
-          // Signed out: the phone is no longer this window's to show.
+          // Ignore stale rejections from a superseded account or older than a
+          // newer successful read; do not clobber live state or backoff.
+          if (!isAccountReadCurrent(stamp)) return;
           if (accountScope() === null) {
             emit(EMPTY);
-          } else {
-            recordBackgroundReadFailure(Date.now());
+            return;
           }
+          if (now < read().readAt) return;
+          if (cancelled) {
+            // A tab switched while an initial read failed before any status
+            // arrived: clear only this attempt's timestamp and let the active
+            // tab retry once without waiting a full cadence.
+            if (read().readAt === 0 && lastAttemptAt === now) {
+              lastAttemptAt = 0;
+              activeBackgroundReadNow?.();
+            }
+            return;
+          }
+          // An older brain or offline: keep what was shown and back off
+          // exponentially so focus and tab switches do not hammer the brain.
+          recordBackgroundReadFailure(Date.now());
         },
       ).finally(() => { inFlight = false; });
     };
+    activeBackgroundReadNow = readNow;
     const cadence = up ? UP_READ_MS : access === "on" ? DOWN_READ_MS : NO_ACCESS_READ_MS;
     // A read or attempt newer than the cadence (a pane's or a recent failed attempt) stands in for this one.
     if (canAttempt(Math.min(cadence, FOCUS_READ_MIN_MS))) readNow();
@@ -427,6 +449,7 @@ export function useCloudPhoneBackgroundReads(pin: OpenProjectBinding | null, ena
     window.addEventListener("focus", onFocus);
     return () => {
       cancelled = true;
+      if (activeBackgroundReadNow === readNow) activeBackgroundReadNow = null;
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };

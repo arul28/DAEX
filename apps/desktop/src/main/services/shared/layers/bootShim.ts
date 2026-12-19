@@ -232,10 +232,11 @@ const LAYER_RESOLVE_ANCHOR_CJS = "__daex_layer_resolve__.cjs";
 const LAYER_RESOLVE_ANCHOR_MJS = "__daex_layer_resolve__.mjs";
 const dynamicImportLockedPathsByToken = new Map<string, readonly string[]>();
 type RegisteredLockedRootSet = {
+  readonly key: string;
   readonly roots: readonly string[];
   readonly canonicalRoots: readonly string[];
 };
-const registeredLockedRootSets = new Map<string, RegisteredLockedRootSet>();
+const registeredLockedRootSets: RegisteredLockedRootSet[] = [];
 let dynamicImportHookInstalled = false;
 let inLockedFallbackResolve = false;
 
@@ -243,10 +244,13 @@ function registerLockedPathsSet(lockedPaths: readonly string[]): void {
   if (lockedPaths.length === 0) return;
   const canonicalRoots = lockedPaths.map((root) => canonicalizePathBestEffort(root));
   const key = canonicalRoots.join("\0");
-  // Keep most recently registered matching set at the tail so iteration from
-  // newest to oldest always picks the active registration.
-  registeredLockedRootSets.delete(key);
-  registeredLockedRootSets.set(key, { roots: lockedPaths, canonicalRoots });
+  // Keep the most recently registered matching set at the tail so reverse
+  // iteration picks the active registration with zero hot-path allocations.
+  const existingIdx = registeredLockedRootSets.findIndex((entry) => entry.key === key);
+  if (existingIdx !== -1) {
+    registeredLockedRootSets.splice(existingIdx, 1);
+  }
+  registeredLockedRootSets.push({ key, roots: lockedPaths, canonicalRoots });
 }
 
 function isBarePackageSpecifier(specifier: string): boolean {
@@ -280,11 +284,10 @@ function fileUrlToLocalPath(url: string): string | null {
 }
 
 function findLockedPathsForParentPath(parentPath: string): readonly string[] | null {
-  if (registeredLockedRootSets.size === 0) return null;
+  if (registeredLockedRootSets.length === 0) return null;
   const resolvedParent = path.resolve(parentPath);
-  const sets = [...registeredLockedRootSets.values()];
-  for (let i = sets.length - 1; i >= 0; i -= 1) {
-    const set = sets[i]!;
+  for (let i = registeredLockedRootSets.length - 1; i >= 0; i -= 1) {
+    const set = registeredLockedRootSets[i]!;
     for (const root of set.roots) {
       if (pathIsWithinRoot(root, resolvedParent)) return set.roots;
     }
@@ -361,7 +364,7 @@ function ensureLockedDynamicImportHook(): void {
         // requiring/importing a dep that lives in `app.asar/node_modules`):
         // fast-path skip non-file parents, anchor probes, and non-bare specs.
         if (
-          registeredLockedRootSets.size === 0
+          registeredLockedRootSets.length === 0
           || !parentUrl.startsWith("file:")
           || parentUrl.endsWith(`/${LAYER_RESOLVE_ANCHOR_CJS}`)
           || parentUrl.endsWith(`/${LAYER_RESOLVE_ANCHOR_MJS}`)

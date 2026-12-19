@@ -48,6 +48,14 @@ const MIN_RUN_MS = 1_000;
  */
 const OS_PAUSE_SINGLE_DELTA_MS = 1_000;
 const OS_PAUSE_SINGLE_DELTA_SHARE = 0.9;
+/**
+ * Minimum major page faults during a 60 s profile before concentrating the
+ * fault rate onto a single freeze run (`summary.frozenMs`). Prevents a handful
+ * of unrelated faults spread across the minute (e.g. 5 faults + a 3 s CPU
+ * stall -> 50/30 s) from masking a real CPU freeze while still catching brief
+ * swap bursts (e.g. 42 faults in 4.68 s -> 269/30 s).
+ */
+const BURST_MIN_MAJOR_FAULTS = 15;
 /** Frames kept from the heaviest stack, leaf first. */
 const STACK_FRAMES_KEPT = 12;
 /** Frames the event's stack trace carries: enough to reach the ADE code that called in. */
@@ -272,10 +280,12 @@ function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStallProfile
   const leafMaxDeltaUs = new Map<number, number>();
   const selfUs = new Map<string, number>();
   let maxSampleDeltaUs = 0;
+  let blamedTotalUs = 0;
   for (const run of blamed) {
     for (let index = run.start; index < run.end; index += 1) {
       const id = samples[index]!;
       const us = Math.max(0, deltas[index + 1] ?? deltas[index] ?? 0);
+      blamedTotalUs += us;
       if (us > maxSampleDeltaUs) maxSampleDeltaUs = us;
       if (us > (leafMaxDeltaUs.get(id) ?? 0)) leafMaxDeltaUs.set(id, us);
       leafUs.set(id, (leafUs.get(id) ?? 0) + us);
@@ -308,8 +318,10 @@ function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStallProfile
     && leafFrame != null
     && isAdeFrame(leafFrame)
     && heaviestTotalUs > 0
+    && blamedTotalUs > 0
     && heaviestMaxDeltaUs / 1_000 > OS_PAUSE_SINGLE_DELTA_MS
-    && heaviestMaxDeltaUs / heaviestTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE;
+    && heaviestMaxDeltaUs / heaviestTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE
+    && heaviestMaxDeltaUs / blamedTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE;
   const cause: BrainStallCause = singleGapOsPause ? "os-pause" : rawCause;
   const anchor = frames.slice(0, TRACE_FRAMES_KEPT).find((frame) => isAdeFrame(frame) && stableName(frame.functionName))?.functionName ?? null;
   // The cause alone for Node's and SQLite's work: the stack trace says which
@@ -380,10 +392,14 @@ function machinePressure(
   const majorFaults = Math.max(0, end.majorFaults - start.majorFaults);
   const cpuMs = Math.max(0, end.cpuMs - start.cpuMs);
   const faultsMeaningful = process.platform !== "win32";
-  // When a single freeze run occurred during the 60 s profile, judge major
-  // page faults against `summary.frozenMs` so a brief swap burst (e.g. 42
-  // faults in 4.68 s = 269/30 s) is not diluted across 60 s of idle time.
-  const faultWindowMs = summary && summary.runs === 1 && summary.frozenMs > 0
+  // When a single freeze run occurred during the 60 s profile with enough
+  // major faults to represent a real swap burst (not a handful of stray faults
+  // over the minute), judge against `summary.frozenMs` so brief swap bursts
+  // (e.g. 42 faults in 4.68 s = 269/30 s) are not diluted across 60 s of idle time.
+  const faultWindowMs = summary
+    && summary.runs === 1
+    && summary.frozenMs > 0
+    && majorFaults >= BURST_MIN_MAJOR_FAULTS
     ? Math.min(windowMs, summary.frozenMs)
     : windowMs;
   return {
@@ -515,7 +531,7 @@ export function createBrainStallProfiler(deps: {
         stack: summary.stack.join(" < "),
         topFrames: summary.topFrames.map((entry) => `${entry.frame} ${entry.ms}ms`).join(" | "),
       });
-      if (!reportable(summary) || disposed) return;
+      if (!reportable(summary) || pressure?.freezeCause === "memory" || summary.cause === "os-pause" || disposed) return;
       if (sawStall) {
         report(summary, pressure);
         return;

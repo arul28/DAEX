@@ -400,10 +400,33 @@ type CheckoutGitConfig = {
 const GIT_CONFIG_INDIRECTION = /^\s*\[\s*include|^\s*worktreeConfig\s*=\s*true\b/im;
 const GIT_CONFIG_REMOTE_SECTION = /^\s*\[\s*remote\b/im;
 
+function isGitConfigNoSystem(): boolean {
+  const raw = process.env.GIT_CONFIG_NOSYSTEM?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
 function hasGitConfigEnvOverrides(): boolean {
-  if (process.env.GIT_CONFIG_PARAMETERS?.trim()) return true;
+  if (process.env.GIT_CONFIG_PARAMETERS?.trim() || process.env.GIT_CONFIG_SYSTEM?.trim()) return true;
   const count = Number(process.env.GIT_CONFIG_COUNT);
   return Number.isFinite(count) && count > 0;
+}
+
+function isMissingFileError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function classifyGlobalGitConfigText(text: string): { indirection: boolean; hasRemote: boolean } {
+  return {
+    indirection: GIT_CONFIG_INDIRECTION.test(text),
+    hasRemote: GIT_CONFIG_REMOTE_SECTION.test(text),
+  };
+}
+
+function cacheGitOriginSpawnResult(projectRoot: string, signature: string | null, url: string | null): void {
+  if (!signature) return;
+  if (gitOriginSpawnCache.size >= GIT_ORIGIN_CACHE_LIMIT) gitOriginSpawnCache.clear();
+  gitOriginSpawnCache.set(projectRoot, { signature, url });
 }
 
 function globalGitConfigFiles(): string[] {
@@ -489,7 +512,12 @@ function inspectGitConfigsSync(config: CheckoutGitConfig): GitConfigInspection {
     let stat: fs.Stats;
     try {
       stat = fs.statSync(file);
-    } catch {
+    } catch (error) {
+      if (file !== config.configPath && !isMissingFileError(error)) {
+        signatureValid = false;
+        globalHasNoRemote = false;
+        continue;
+      }
       parts.push("-");
       continue;
     }
@@ -500,11 +528,11 @@ function inspectGitConfigsSync(config: CheckoutGitConfig): GitConfigInspection {
         continue;
       }
       try {
-        const text = fs.readFileSync(file, "utf8");
-        if (GIT_CONFIG_INDIRECTION.test(text)) {
+        const classified = classifyGlobalGitConfigText(fs.readFileSync(file, "utf8"));
+        if (classified.indirection) {
           signatureValid = false;
           globalHasNoRemote = false;
-        } else if (GIT_CONFIG_REMOTE_SECTION.test(text)) {
+        } else if (classified.hasRemote) {
           globalHasNoRemote = false;
         }
       } catch {
@@ -514,6 +542,19 @@ function inspectGitConfigsSync(config: CheckoutGitConfig): GitConfigInspection {
       }
     }
     parts.push(`${stat.size}:${stat.mtimeMs}`);
+  }
+  if (globalHasNoRemote && process.platform !== "win32" && !isGitConfigNoSystem()) {
+    try {
+      const systemStat = fs.statSync("/etc/gitconfig");
+      if (!systemStat.isFile()) {
+        globalHasNoRemote = false;
+      } else {
+        const classified = classifyGlobalGitConfigText(fs.readFileSync("/etc/gitconfig", "utf8"));
+        if (classified.indirection || classified.hasRemote) globalHasNoRemote = false;
+      }
+    } catch (error) {
+      if (!isMissingFileError(error)) globalHasNoRemote = false;
+    }
   }
   return {
     signature: signatureValid ? parts.join("|") : null,
@@ -533,7 +574,12 @@ async function inspectGitConfigsAsync(config: CheckoutGitConfig): Promise<GitCon
     let stat: fs.Stats;
     try {
       stat = await fs.promises.stat(file);
-    } catch {
+    } catch (error) {
+      if (file !== config.configPath && !isMissingFileError(error)) {
+        signatureValid = false;
+        globalHasNoRemote = false;
+        continue;
+      }
       parts.push("-");
       continue;
     }
@@ -544,11 +590,11 @@ async function inspectGitConfigsAsync(config: CheckoutGitConfig): Promise<GitCon
         continue;
       }
       try {
-        const text = await fs.promises.readFile(file, "utf8");
-        if (GIT_CONFIG_INDIRECTION.test(text)) {
+        const classified = classifyGlobalGitConfigText(await fs.promises.readFile(file, "utf8"));
+        if (classified.indirection) {
           signatureValid = false;
           globalHasNoRemote = false;
-        } else if (GIT_CONFIG_REMOTE_SECTION.test(text)) {
+        } else if (classified.hasRemote) {
           globalHasNoRemote = false;
         }
       } catch {
@@ -559,6 +605,19 @@ async function inspectGitConfigsAsync(config: CheckoutGitConfig): Promise<GitCon
     }
     parts.push(`${stat.size}:${stat.mtimeMs}`);
   }
+  if (globalHasNoRemote && process.platform !== "win32" && !isGitConfigNoSystem()) {
+    try {
+      const systemStat = await fs.promises.stat("/etc/gitconfig");
+      if (!systemStat.isFile()) {
+        globalHasNoRemote = false;
+      } else {
+        const classified = classifyGlobalGitConfigText(await fs.promises.readFile("/etc/gitconfig", "utf8"));
+        if (classified.indirection || classified.hasRemote) globalHasNoRemote = false;
+      }
+    } catch (error) {
+      if (!isMissingFileError(error)) globalHasNoRemote = false;
+    }
+  }
   return {
     signature: signatureValid ? parts.join("|") : null,
     globalHasNoRemote,
@@ -566,8 +625,12 @@ async function inspectGitConfigsAsync(config: CheckoutGitConfig): Promise<GitCon
 }
 
 function isConfirmedOriginless(config: CheckoutGitConfig, inspection: GitConfigInspection): boolean {
-  if (!config.selfContained || !inspection.globalHasNoRemote) return false;
-  return config.text == null || originUrlLines(config.text).length === 0;
+  if (config.text == null || !config.selfContained || !inspection.globalHasNoRemote) return false;
+  // Conservative: if `.git/config` has any `[remote ...]` header (including
+  // `[remote.origin]` or `[remote "origin"] # comment` forms that
+  // `originUrlLines` does not parse), let `git` interpret it and cache the
+  // answer via `signature`.
+  return !GIT_CONFIG_REMOTE_SECTION.test(config.text);
 }
 
 /**
@@ -604,10 +667,7 @@ export function readGitOriginUrlFromConfigOrGit(projectRoot: string): string | n
   if (result.error || result.status == null) return null;
   const value = result.status === 0 && typeof result.stdout === "string" ? result.stdout.trim() : "";
   const url = value || null;
-  if (signature) {
-    if (gitOriginSpawnCache.size >= GIT_ORIGIN_CACHE_LIMIT) gitOriginSpawnCache.clear();
-    gitOriginSpawnCache.set(projectRoot, { signature, url });
-  }
+  cacheGitOriginSpawnResult(projectRoot, signature, url);
   return url;
 }
 
@@ -619,10 +679,10 @@ export function readGitOriginUrlFromConfigOrGit(projectRoot: string): string | n
  */
 export async function readGitOriginUrlAsync(projectRoot: string): Promise<string | null> {
   try {
-    const origins = await readCheckoutOrigins(projectRoot);
-    if (origins.simple !== undefined) return origins.simple;
     const config = await readCheckoutGitConfigAsync(projectRoot);
     if (!config) return null;
+    const fromFile = originFromConfig(config);
+    if (fromFile !== undefined) return fromFile;
     const inspection = await inspectGitConfigsAsync(config);
     if (isConfirmedOriginless(config, inspection)) return null;
     const { signature } = inspection;
@@ -636,10 +696,7 @@ export async function readGitOriginUrlAsync(projectRoot: string): Promise<string
     if (result.error || result.exitCode == null) return null;
     const value = result.exitCode === 0 ? result.stdout.trim() : "";
     const url = value || null;
-    if (signature) {
-      if (gitOriginSpawnCache.size >= GIT_ORIGIN_CACHE_LIMIT) gitOriginSpawnCache.clear();
-      gitOriginSpawnCache.set(projectRoot, { signature, url });
-    }
+    cacheGitOriginSpawnResult(projectRoot, signature, url);
     return url;
   } catch {
     return null;
