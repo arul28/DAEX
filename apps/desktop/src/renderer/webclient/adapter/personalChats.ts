@@ -147,8 +147,14 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
         ? commands.call<unknown>(action, args, { fallback: fallbackFor(request.action), requireProject: false })
         : commands.call<unknown>(action, args, { ...mutation, requireProject: false }));
       // Modern hosts serve `personalChats.streamEvents` directly from host RPC
-      // and never read the client-side `buffered` fallback.
-      if (!commands.hasAction("personalChats.streamEvents") && LEGACY_LAZY_SUBSCRIBE_ACTIONS.has(request.action)) {
+      // and never read the client-side `buffered` fallback. Before `hello_ok`
+      // populates descriptors (`!commands.knowsActions()`), do not eagerly open
+      // a legacy stream that a modern host would never drain.
+      if (
+        commands.knowsActions()
+        && !commands.hasAction("personalChats.streamEvents")
+        && LEGACY_LAZY_SUBSCRIBE_ACTIONS.has(request.action)
+      ) {
         ensureFromResult(result);
         ensureSubscription(args.sessionId);
       }

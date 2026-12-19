@@ -112,13 +112,19 @@ export class BootstrapCloudSeedStore {
 
   /**
    * Non-destructive read of the startup bootstrap's `instances` list while still
-   * fresh and un-invalidated (so cold `openProject` and `machines.connect` do
-   * not fire redundant `GET /cloud/instances` calls before the first write).
+   * fresh and un-invalidated, along with its capture timestamp so callers can
+   * enforce their own shorter TTL without re-stamping stale startup state.
    */
-  peekInstances(context: { userId: string; generation: number; nowMs: number }): CloudInstance[] | null {
+  peekInstances(context: { userId: string; generation: number; nowMs: number }): {
+    instances: CloudInstance[];
+    atMs: number;
+  } | null {
     const seed = this.current(context);
     if (!seed || seed.instancesError || !Array.isArray(seed.instances)) return null;
-    return cloneConditionalCacheValue(seed.instances);
+    return {
+      instances: cloneConditionalCacheValue(seed.instances),
+      atMs: seed.atMs,
+    };
   }
 
   hasBundle(context: { userId: string; generation: number; nowMs: number }): boolean {

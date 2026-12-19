@@ -786,6 +786,11 @@ export class BrowserAccountClient {
     return this.cloudWriteEpoch;
   }
 
+  /** Invalidates any startup cloud bootstrap seed after an out-of-band cloud mutation (e.g. wake via host RPC). */
+  noteCloudWrite(): void {
+    this.invalidateBootstrapCloudSeed();
+  }
+
   private clearSessionCaches(): void {
     this.machinesApplyEpoch += 1;
     this.invalidateBootstrapCloudSeed();

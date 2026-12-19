@@ -44,7 +44,7 @@ import { createAdeCloudSyncClient } from "./adeCloudSyncClient";
 import type { AdeCloudBridge } from "../../../shared/adeCloud/chatQueue";
 import { CLOUD_CHAT_MESSAGE_ID_PATTERN, droppedControlsAnswer, type CloudChatSendAnswer, type CloudChatSendRequest } from "../../../shared/adeCloudMachine";
 import { isCloudTierId } from "../../../shared/cloudTiers";
-import { CloudApiError, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
+import { CloudApiError, bumpSharedCloudWriteEpoch, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import { CLOUD_CHAT_MESSAGE_MAX_CHARS, cloudChatMessageSettingsOf, isCloudRefusalCode, type CloudInstance } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import { WOKEN_MACHINE_STILL_STARTING, cloudComputerComingUp, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
@@ -1242,11 +1242,19 @@ export function createFederatedWebAdapter({
     writeEpoch: number;
     userId: string | null;
   } | null = null;
+  let bootstrapSeedConsumedKey: string | null = null;
   const serverComputersEpoch = (): number =>
     (accountClient.cloudWriteEpochValue?.() ?? 0) + getSharedCloudWriteEpoch();
+  const invalidateServerComputers = (): void => {
+    cachedServerComputers = null;
+    bumpSharedCloudWriteEpoch();
+    accountClient.noteCloudWrite?.();
+    bootstrapSeedConsumedKey = `${accountClient.getSnapshot().userId ?? ""}:${serverComputersEpoch()}`;
+  };
   const listServerComputers = async (options?: { forceRefresh?: boolean }): Promise<CloudInstance[] | null> => {
     const userId = accountClient.getSnapshot().userId ?? null;
     const writeEpoch = serverComputersEpoch();
+    const seedKey = `${userId ?? ""}:${writeEpoch}`;
     if (!options?.forceRefresh) {
       if (
         cachedServerComputers
@@ -1256,15 +1264,18 @@ export function createFederatedWebAdapter({
       ) {
         return cachedServerComputers.computers;
       }
-      const seeded = accountClient.peekBootstrapCloudInstances?.() ?? null;
-      if (seeded !== null) {
-        cachedServerComputers = {
-          computers: seeded,
-          fetchedAtMs: Date.now(),
-          writeEpoch,
-          userId,
-        };
-        return seeded;
+      if (bootstrapSeedConsumedKey !== seedKey) {
+        bootstrapSeedConsumedKey = seedKey;
+        const seeded = accountClient.peekBootstrapCloudInstances?.() ?? null;
+        if (seeded && Date.now() - seeded.atMs < SERVER_COMPUTERS_CACHE_TTL_MS) {
+          cachedServerComputers = {
+            computers: seeded.instances,
+            fetchedAtMs: seeded.atMs,
+            writeEpoch,
+            userId,
+          };
+          return seeded.instances;
+        }
       }
       if (
         inFlightServerComputers
@@ -1274,6 +1285,9 @@ export function createFederatedWebAdapter({
         return await inFlightServerComputers.promise;
       }
     }
+    // Once a live server query starts (including `forceRefresh`), never fall
+    // back to the startup bootstrap snapshot for this `(userId, writeEpoch)`.
+    bootstrapSeedConsumedKey = seedKey;
     const api = webAccountCloudApi(accountClient);
     if (!api) return null;
     const request = api.listComputers().then((computers) => {
@@ -1401,14 +1415,14 @@ export function createFederatedWebAdapter({
               const computer = serverComputer ?? await serverComputerOf(machineKey);
               if (!api || !computer) return false;
               await api.wake(computer.id);
-              cachedServerComputers = null;
               return true;
             },
           });
+          invalidateServerComputers();
           woke = true;
         } catch (error) {
           // The start's answer can be lost while the computer comes up all the same.
-          cachedServerComputers = null;
+          invalidateServerComputers();
           const after = await serverComputerOf(key, { forceRefresh: true });
           woke = after != null && cloudComputerComingUp(after);
           if (!woke) wakeFailure = error instanceof Error ? error.message : String(error);

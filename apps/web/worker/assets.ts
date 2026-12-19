@@ -84,7 +84,7 @@ async function video(request: Request, asset: Response): Promise<Response> {
   if (knownSize !== null && asset.body) {
     const { start, end } = resolveByteRange(range, knownSize);
     if (start > end) {
-      void asset.body.cancel().catch(() => undefined);
+      await asset.body.cancel().catch(() => undefined);
       headers.delete("Content-Length");
       headers.set("Content-Range", `bytes */${knownSize}`);
       return new Response(null, { status: 416, headers });

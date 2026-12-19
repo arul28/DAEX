@@ -67,41 +67,16 @@ export type WebWorkspaceContextValue = {
   forgetEnvironment(targetId: string): Promise<void>;
 };
 
-export type WebWorkspaceActions = Pick<
-  WebWorkspaceContextValue,
-  | "manager"
-  | "adapter"
-  | "dismissNotice"
-  | "consumePendingProjectPath"
-  | "retryOwnedLink"
-  | "dismissOwnedLink"
-  | "signIn"
-  | "signOut"
-  | "retryDirectory"
-  | "connectAccountMachine"
-  | "connectEnvironment"
-  | "connectMachineEntry"
-  | "forgetMachineCatalog"
-  | "renameMachine"
-  | "removeAccountMachine"
-  | "forgetAccountMachine"
-  | "showForgottenMachine"
-  | "forgetEnvironment"
->;
-
 const EMPTY_WEB_MACHINES: WebMachineEntry[] = [];
 
 const WebWorkspaceContext = createContext<WebWorkspaceContextValue | null>(null);
-const WebWorkspaceActionsContext = createContext<WebWorkspaceActions | null>(null);
 const WebMachinesContext = createContext<WebMachineEntry[] | null>(null);
 
 export function WebWorkspaceProvider({
   value,
-  actions,
   children,
 }: {
   value: WebWorkspaceContextValue;
-  actions?: WebWorkspaceActions;
   children: React.ReactNode;
 }) {
   // Derive merged machine rows ONCE per snapshot/account change so every
@@ -134,54 +109,12 @@ export function WebWorkspaceProvider({
     [mergedMachines],
   );
   useEffect(() => publishWebAccountMachineKeys(accountMachineKeys), [accountMachineKeys]);
-  const stableActions = useMemo<WebWorkspaceActions>(() => actions ?? {
-    manager: value.manager,
-    adapter: value.adapter,
-    dismissNotice: value.dismissNotice,
-    consumePendingProjectPath: value.consumePendingProjectPath,
-    retryOwnedLink: value.retryOwnedLink,
-    dismissOwnedLink: value.dismissOwnedLink,
-    signIn: value.signIn,
-    signOut: value.signOut,
-    retryDirectory: value.retryDirectory,
-    connectAccountMachine: value.connectAccountMachine,
-    connectEnvironment: value.connectEnvironment,
-    connectMachineEntry: value.connectMachineEntry,
-    forgetMachineCatalog: value.forgetMachineCatalog,
-    renameMachine: value.renameMachine,
-    removeAccountMachine: value.removeAccountMachine,
-    forgetAccountMachine: value.forgetAccountMachine,
-    showForgottenMachine: value.showForgottenMachine,
-    forgetEnvironment: value.forgetEnvironment,
-  }, [
-    actions,
-    value.adapter,
-    value.connectAccountMachine,
-    value.connectEnvironment,
-    value.connectMachineEntry,
-    value.consumePendingProjectPath,
-    value.dismissNotice,
-    value.dismissOwnedLink,
-    value.forgetAccountMachine,
-    value.forgetEnvironment,
-    value.forgetMachineCatalog,
-    value.manager,
-    value.removeAccountMachine,
-    value.renameMachine,
-    value.retryDirectory,
-    value.retryOwnedLink,
-    value.showForgottenMachine,
-    value.signIn,
-    value.signOut,
-  ]);
   return (
-    <WebWorkspaceActionsContext.Provider value={stableActions}>
-      <WebMachinesContext.Provider value={mergedMachines}>
-        <WebWorkspaceContext.Provider value={value}>
-          {children}
-        </WebWorkspaceContext.Provider>
-      </WebMachinesContext.Provider>
-    </WebWorkspaceActionsContext.Provider>
+    <WebMachinesContext.Provider value={mergedMachines}>
+      <WebWorkspaceContext.Provider value={value}>
+        {children}
+      </WebWorkspaceContext.Provider>
+    </WebMachinesContext.Provider>
   );
 }
 
@@ -197,14 +130,6 @@ export function useWebWorkspace(): WebWorkspaceContextValue {
  */
 export function useOptionalWebWorkspace(): WebWorkspaceContextValue | null {
   return useContext(WebWorkspaceContext);
-}
-
-/**
- * Stable workspace action callbacks isolated from volatile `snapshot`/`account`
- * updates so action-only consumers do not re-render on machine status pings.
- */
-export function useOptionalWebWorkspaceActions(): WebWorkspaceActions | null {
-  return useContext(WebWorkspaceActionsContext);
 }
 
 /**

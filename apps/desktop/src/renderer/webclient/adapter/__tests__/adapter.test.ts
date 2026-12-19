@@ -885,10 +885,19 @@ describe("createAdeWebAdapter", () => {
     });
     adapter.dispose();
 
+    // Pre-hello_ok calls (empty descriptors) must not register a legacy stream either.
+    fake.chatSubscribeCalls = [];
+    fake.descriptors = [];
+    const preHello = createAdeWebAdapter(fake.asClient());
+    await preHello.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-restarted" } });
+    expect(fake.chatSubscribeCalls).toHaveLength(0);
+    preHello.dispose();
+
     // Modern hosts advertising personalChats.streamEvents never open client-side chat_subscribe streams.
     fake.chatSubscribeCalls = [];
     fake.descriptors = [
-      ...fake.descriptors,
+      { action: "personalChats.list", scope: "runtime", policy: { viewerAllowed: true } },
+      { action: "personalChats.getSummary", scope: "runtime", policy: { viewerAllowed: true } },
       { action: "personalChats.streamEvents", scope: "runtime", policy: { viewerAllowed: true } },
     ];
     const modern = createAdeWebAdapter(fake.asClient());

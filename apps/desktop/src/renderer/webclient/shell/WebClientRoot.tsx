@@ -17,7 +17,6 @@ import {
 import type { FederatedWebAdapter } from "../adapter/federated";
 import {
   WebWorkspaceProvider,
-  type WebWorkspaceActions,
   type WebWorkspaceContextValue,
 } from "../workspace/WebWorkspaceContext";
 import type { WebMachineEntry } from "../workspace/webWorkspaceModel";
@@ -812,6 +811,8 @@ export function WebClientRoot({
       window.clearInterval(interval);
     };
   }, [
+    account.state,
+    account.userId,
     accountClient,
     applyAccountPrivacy,
     installFederatedAdapter,
@@ -1215,12 +1216,17 @@ export function WebClientRoot({
     });
   }, [accountClient]);
 
-  const workspaceActions = useMemo<WebWorkspaceActions | null>(() => {
+  const workspaceContext = useMemo<WebWorkspaceContextValue | null>(() => {
     const adapter = federatedAdapter;
     if (!adapter) return null;
     return {
+      account,
+      snapshot: workspaceSnapshot,
       manager: sessionManager,
       adapter,
+      connectingMachineKey,
+      directoryLoading,
+      notice: workspaceNotice,
       dismissNotice: () => setWorkspaceNotice(null),
       consumePendingProjectPath() {
         const target = pendingTargetRef.current ?? readPendingTarget();
@@ -1231,6 +1237,7 @@ export function WebClientRoot({
         setOwnedLink(null);
         return toPath(target);
       },
+      ownedLink,
       retryOwnedLink,
       dismissOwnedLink,
       signIn,
@@ -1331,51 +1338,36 @@ export function WebClientRoot({
         await accountClient.unforgetMachine(machineKey);
         setAccount(accountClient.getSnapshot());
       },
+      forgottenMachines: account.forgotten ?? [],
       async forgetEnvironment(targetId) {
         await adapter.forgetEnvironment(targetId);
         await refreshVisibleEnvironments();
       },
     };
   }, [
-    accountClient,
-    applyAccountPrivacy,
-    clearPendingTarget,
-    connectMachineEntry,
-    dismissOwnedLink,
-    federatedAdapter,
-    installFederatedAdapter,
-    pendingTargetBelongsToActiveProject,
-    refreshVisibleEnvironments,
-    retryDirectory,
-    retryOwnedLink,
-    sessionManager,
-    signIn,
-  ]);
-
-  const workspaceContext = useMemo<WebWorkspaceContextValue | null>(() => {
-    if (!workspaceActions) return null;
-    return {
-      ...workspaceActions,
-      account,
-      snapshot: workspaceSnapshot,
-      connectingMachineKey,
-      directoryLoading,
-      notice: workspaceNotice,
-      ownedLink,
-      forgottenMachines: account.forgotten ?? [],
-    };
-  }, [
     account,
+    accountClient,
     // Not read here on purpose: consumers call imperative getters on `adapter`
     // (`getDisplayedTargetId`, `getActiveBinding`). The adapter object is stable
     // across tab switches, so without a revision in this dependency list the
     // context value would keep its identity and memoized consumers would go on
     // showing the previous tab. The full remount used to hide that.
     activeAdapterGeneration,
+    applyAccountPrivacy,
+    clearPendingTarget,
+    connectMachineEntry,
     connectingMachineKey,
     directoryLoading,
+    dismissOwnedLink,
+    federatedAdapter,
+    installFederatedAdapter,
     ownedLink,
-    workspaceActions,
+    pendingTargetBelongsToActiveProject,
+    refreshVisibleEnvironments,
+    retryDirectory,
+    retryOwnedLink,
+    sessionManager,
+    signIn,
     workspaceNotice,
     workspaceSnapshot,
   ]);
@@ -1407,7 +1399,7 @@ export function WebClientRoot({
       }
       const AppRoot = phase.AppRoot;
       return (
-        <WebWorkspaceProvider value={workspaceContext} actions={workspaceActions ?? undefined}>
+        <WebWorkspaceProvider value={workspaceContext}>
           <SentPromptHistoryContext.Provider value={sentPromptHistory}>
             <AppRoot key={workspaceGeneration} />
           </SentPromptHistoryContext.Provider>

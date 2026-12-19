@@ -78,6 +78,7 @@ type SessionRecord = {
   environment: WebClientEnvironmentRecord;
   client: AdeSyncClient | null;
   lastStatus: AdeSyncClientStatus;
+  lastProjectedSignature: string;
   projects: SyncMobileProjectSummary[];
   lastUsedAt: number;
   parked: boolean;
@@ -825,6 +826,7 @@ export class WebMachineSessionManager {
       environment,
       client,
       lastStatus: client.getStatus(),
+      lastProjectedSignature: "",
       projects: [],
       lastUsedAt: Date.now(),
       parked: false,
@@ -839,14 +841,16 @@ export class WebMachineSessionManager {
   private attachClient(session: SessionRecord, client: AdeSyncClient): void {
     session.client = client;
     session.lastStatus = client.getStatus();
+    session.lastProjectedSignature = this.sessionProjectedSignature(session);
     this.syncBackgroundReconnectFlags();
     session.disposers.push(
       client.subscribe(() => {
         if (session.client !== client) return;
-        const previousSignature = this.sessionProjectedSignature(session);
         this.recordStatus(session, client.getStatus());
         this.touch(session, false);
-        if (this.sessionProjectedSignature(session) !== previousSignature) {
+        const nextSignature = this.sessionProjectedSignature(session);
+        if (nextSignature !== session.lastProjectedSignature) {
+          session.lastProjectedSignature = nextSignature;
           this.emit();
         }
         if (
@@ -1012,6 +1016,8 @@ export class WebMachineSessionManager {
     const hostUpdating = client?.getHostUpdating?.() ?? null;
     const hostUpdateBlock = client?.getHostUpdateBlock?.() ?? null;
     const hostGoingAway = client?.getHostGoingAway?.() ?? null;
+    const descriptors = client?.getCommandDescriptors?.() ?? [];
+    const hasRemoteUpdate = descriptors.some((descriptor) => descriptor.action === "machine.updateAndRestart");
     return [
       connectionState(session),
       status.state,
@@ -1025,7 +1031,8 @@ export class WebMachineSessionManager {
       status.connectedAt ?? "",
       session.disconnectedAt ?? "",
       client?.getBrainAppVersion?.() ?? "",
-      client?.getCommandDescriptors?.().length ?? 0,
+      descriptors.length,
+      hasRemoteUpdate ? "1" : "0",
       hostUpdating ? JSON.stringify(hostUpdating) : "",
       hostUpdateBlock ? JSON.stringify(hostUpdateBlock) : "",
       hostGoingAway ? JSON.stringify(hostGoingAway) : "",
@@ -1047,6 +1054,7 @@ export class WebMachineSessionManager {
     if (session.disconnectedAt == null && session.lastStatus.state === "connected") session.disconnectedAt = Date.now();
     for (const dispose of session.disposers.splice(0)) dispose();
     session.client = null;
+    session.lastProjectedSignature = this.sessionProjectedSignature(session);
     this.releaseUnusedClient(client);
   }
 

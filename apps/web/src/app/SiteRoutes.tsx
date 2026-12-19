@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, type ComponentType, type LazyExoticComponent } from "react";
+import { Suspense, lazy, useEffect, useRef, useState, type ComponentType, type LazyExoticComponent } from "react";
 import { Route, Routes, useLocation } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
 import { HomePage } from "./pages/HomePage";
@@ -46,10 +46,17 @@ const lazyRoutes = new Map<LazyRouteKey, LazyExoticComponent<ComponentType>>();
 function loadRouteComponent(routeKey: LazyRouteKey): Promise<{ default: ComponentType }> {
   const existing = resolvedRoutes.get(routeKey);
   if (existing) return Promise.resolve({ default: existing });
-  return ROUTE_LOADERS[routeKey]().then((mod) => {
-    resolvedRoutes.set(routeKey, mod.default);
-    return mod;
-  });
+  return ROUTE_LOADERS[routeKey]()
+    .then((mod) => {
+      resolvedRoutes.set(routeKey, mod.default);
+      return mod;
+    })
+    .catch((error: unknown) => {
+      // React 18 caches rejected `React.lazy` wrappers forever; evict on chunk
+      // load error so a subsequent navigation retries cleanly.
+      lazyRoutes.delete(routeKey);
+      throw error;
+    });
 }
 
 function lazyRouteComponent(routeKey: LazyRouteKey): LazyExoticComponent<ComponentType> {
@@ -83,13 +90,55 @@ export async function preloadClientRoute(pathname: string): Promise<void> {
   await loadRouteComponent(routeKey);
 }
 
+function scrollToHashTarget(hash: string): boolean {
+  if (!hash) return false;
+  const raw = hash.replace(/^#/, "");
+  let id = raw;
+  try {
+    id = decodeURIComponent(raw);
+  } catch {
+    id = raw;
+  }
+  const el = document.getElementById(id);
+  if (!el) return false;
+  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+  el.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+  return true;
+}
+
+/**
+ * Mounted as a sibling of `<Lazy />` inside `<Suspense>` so its mount effect
+ * runs immediately after a suspended chunk commits its DOM and can land on
+ * `#hash` anchors (e.g. `/models#free`, `/desktop#tour`) on first navigation.
+ */
+function LazyRouteMountScroll() {
+  const { hash } = useLocation();
+  const hashRef = useRef(hash);
+  hashRef.current = hash;
+
+  useEffect(() => {
+    const currentHash = hashRef.current;
+    if (!currentHash) return;
+    const raf = requestAnimationFrame(() => {
+      scrollToHashTarget(currentHash);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  return null;
+}
+
 function SplitRoute({ routeKey }: { routeKey: LazyRouteKey }) {
-  const Resolved = resolvedRoutes.get(routeKey);
-  if (Resolved) return <Resolved />;
+  // Snapshot the synchronous component at mount so first-time lazy navigation
+  // stays inside `<Suspense><Lazy /></Suspense>` across same-route re-renders
+  // (`#hash`, `?search`) instead of changing root element type and remounting.
+  const [SyncComponent] = useState<ComponentType | null>(() => resolvedRoutes.get(routeKey) ?? null);
+  if (SyncComponent) return <SyncComponent />;
   const Lazy = lazyRouteComponent(routeKey);
   return (
     <Suspense fallback={null}>
       <Lazy />
+      <LazyRouteMountScroll />
     </Suspense>
   );
 }
@@ -99,21 +148,13 @@ function useScrollRestoration() {
 
   useEffect(() => {
     const { hash } = location;
-    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
 
     // Allow the new route to render first.
-    requestAnimationFrame(() => {
-      if (hash) {
-        const id = decodeURIComponent(hash.replace(/^#/, ""));
-        const el = document.getElementById(id);
-        if (el) {
-          el.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
-          return;
-        }
-      }
-
+    const raf = requestAnimationFrame(() => {
+      if (scrollToHashTarget(hash)) return;
       window.scrollTo({ top: 0, left: 0, behavior: "auto" });
     });
+    return () => cancelAnimationFrame(raf);
   }, [location]);
 }
 
