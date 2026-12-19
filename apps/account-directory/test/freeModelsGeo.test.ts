@@ -204,14 +204,31 @@ describe("DAEX Free Models UK (GB) and Australia (AU) geo routing", () => {
       expect([country, res.status, await errorCode(res), inferenceCalls.length, openRouterCalls.length]).toEqual([country, 403, "free_models_country", 0, 0]);
     }
 
+    // Key-refusal pause (fallback on, limits temporarily null) fails GB/AU cleanly as unavailable without consuming the account minute.
+    setSetting("free_models_fallback_refused_at", String(NOW - 60_000));
+    db.exec("update cloud_free_model_viewers set country = 'GB'");
+    const pausedState = ((await (await sendAsPerson("GET", CLOUD_PATHS.account, undefined, { country: "GB" })).json()) as CloudAccountState).freeModels;
+    expect(pausedState).toMatchObject({ available: false, reason: "unavailable" });
+    const pausedConsent = await sendAsPerson("PUT", CLOUD_PATHS.freeModelsConsent, { consent: "granted", termsVersion: CLOUD_FREE_MODELS_TERMS_VERSION }, { country: "GB" });
+    expect([pausedConsent.status, await errorCode(pausedConsent)]).toEqual([424, "free_models_unavailable"]);
+    const pausedChat = await chat();
+    expect([pausedChat.status, await errorCode(pausedChat), inferenceCalls.length, openRouterCalls.length]).toEqual([424, "free_models_unavailable", 0, 0]);
+    expect(db.rows("select count(*) as n from cloud_request_windows where bucket = 'free_models'")[0]?.n).toBe(0);
+    db.exec("delete from cloud_settings where key = 'free_models_fallback_refused_at'");
+
     setSetting("free_models_fallback", "off");
     for (const country of ["GB", "AU"]) {
       const state = ((await (await sendAsPerson("GET", CLOUD_PATHS.account, undefined, { country })).json()) as CloudAccountState).freeModels;
       expect(state).toMatchObject({ available: false, reason: "country" });
-      expect((await sendAsPerson("PUT", CLOUD_PATHS.freeModelsConsent, { consent: "granted", termsVersion: CLOUD_FREE_MODELS_TERMS_VERSION }, { country })).status).toBe(403);
+      const offConsent = await sendAsPerson("PUT", CLOUD_PATHS.freeModelsConsent, { consent: "granted", termsVersion: CLOUD_FREE_MODELS_TERMS_VERSION }, { country });
+      const offConsentBody = (await offConsent.json()) as { error?: { code?: string; message?: string } };
+      expect([offConsent.status, offConsentBody.error?.code]).toEqual([403, "free_models_country"]);
+      expect(offConsentBody.error?.message).not.toMatch(/UK|Australia/i);
       db.exec("update cloud_free_model_viewers set country = ?", country);
       const res = await chat();
-      expect([country, res.status, await errorCode(res), inferenceCalls.length, openRouterCalls.length]).toEqual([country, 403, "free_models_country", 0, 0]);
+      const body = (await res.json()) as { error?: { code?: string; message?: string } };
+      expect([country, res.status, body.error?.code, inferenceCalls.length, openRouterCalls.length]).toEqual([country, 403, "free_models_country", 0, 0]);
+      expect(body.error?.message).not.toMatch(/UK|Australia/i);
     }
   });
 });

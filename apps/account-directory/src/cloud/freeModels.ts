@@ -170,7 +170,7 @@ const countryRefusalMessage = (fallbackExpanded: boolean): string =>
 const MESSAGES: Record<CloudFreeModelsErrorCode, string> = {
   free_models_off: "DAEX Free Models aren't available right now.",
   free_models_consent: "Turn on DAEX Free Models in DAEX first.",
-  free_models_country: COUNTRY_WITH_FALLBACK_MESSAGE,
+  free_models_country: COUNTRY_INFERENCE_ONLY_MESSAGE,
   free_models_not_watched: "DAEX Free Models run only while you have this chat open in DAEX. Open the chat to continue.",
   free_models_limit: "You've used DAEX Free Models a lot in a short time. Try again in a minute.",
   free_models_unknown_model: "That isn't one of the DAEX Free Models.",
@@ -291,21 +291,24 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
     fallbackLimits(env, now, settings),
   ]);
   const offered = await offeredFreeModels(env, userId, settings, now, limits);
-  const fallbackActive = fallbackMode(env, settings) !== "off" && limits !== null;
-  const outside = outsideInference && !(adsCountryHas(env, who.country) && fallbackActive);
+  const fallbackEnabled = fallbackMode(env, settings) !== "off";
+  const fallbackActive = fallbackEnabled && limits !== null;
+  const outside = outsideInference && !(adsCountryHas(env, who.country) && fallbackEnabled);
+  const fallbackPaused = outsideInference && !outside && !fallbackActive;
+  const available = !outside && !fallbackPaused;
   const visibleModels = outsideInference ? offered.filter((model) => servedOnOwnKey(model.alias)) : offered;
   const throttle = throttleOf(meter, now);
   // UK/AU calls run exclusively on DAEX's own key, which requires terms naming other providers (v2+).
-  const shownConsent = outsideInference && !outside && consent?.consent === "granted" && !yesNamesOtherProviders(consent)
+  const shownConsent = outsideInference && available && consent?.consent === "granted" && !yesNamesOtherProviders(consent)
     ? null
     : shownFreeConsent(consent, who);
   return {
     modelIds: visibleModels.map((model) => model.id),
-    available: !outside,
-    ...(outside ? { reason: "country" as const } : {}),
+    available,
+    ...(outside ? { reason: "country" as const } : fallbackPaused ? { reason: "unavailable" as const } : {}),
     consent: shownConsent,
     // The cards in these chats show where the account's sponsored cards do: its A/B arm, the same on every machine.
-    format: await sponsoredFormatOf(env, userId, settings, now, !outside),
+    format: await sponsoredFormatOf(env, userId, settings, now, available),
     test: !inference.live,
     ...(locked ? { locked } : {}),
     ...(throttle ? { throttle } : {}),
@@ -333,12 +336,17 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
   const who = sponsoredRequester(request);
   if (consent === "granted") {
     const outsideInference = outsideInferenceCountries(env, who.country);
-    const fallbackActive = outsideInference && fallbackMode(env, settings) !== "off" && (await fallbackLimits(env, now, settings)) !== null;
-    if (outsideInference && !(adsCountryHas(env, who.country) && fallbackActive)) {
-      return refusal("free_models_country", STATUS.free_models_country, countryRefusalMessage(fallbackActive));
-    }
-    if (outsideInference && statedTermsVersion(body.termsVersion) < FREE_MODELS_OTHER_PROVIDERS_VERSION) {
-      return refusal("free_models_consent", STATUS.free_models_consent, "Update DAEX to turn on DAEX Free Models.");
+    if (outsideInference) {
+      const fallbackEnabled = fallbackMode(env, settings) !== "off";
+      if (!adsCountryHas(env, who.country) || !fallbackEnabled) {
+        return refusal("free_models_country", STATUS.free_models_country, countryRefusalMessage(fallbackEnabled));
+      }
+      if (statedTermsVersion(body.termsVersion) < FREE_MODELS_OTHER_PROVIDERS_VERSION) {
+        return refusal("free_models_consent", STATUS.free_models_consent, "Update DAEX to turn on DAEX Free Models.");
+      }
+      if ((await fallbackLimits(env, now, settings)) === null) {
+        return refusal("free_models_unavailable");
+      }
     }
   }
   const before = await readFreeConsent(env, userId);
@@ -483,11 +491,16 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   // are served strictly on DAEX's own key (never Gravity Inference) when fallback is on.
   const fallbackOnlyCountry = outsideInferenceCountries(env, viewer.country);
   const fallbackEnabled = fallbackMode(env, settings) !== "off";
+  let preloadedFallbackLimits: FallbackLimits | null | undefined;
   if (fallbackOnlyCountry) {
     if (!adsCountryHas(env, viewer.country) || !fallbackEnabled) {
       return refuse("free_models_country", countryRefusalMessage(fallbackEnabled));
     }
     if (!yesNamesOtherProviders(consent)) return refuse("free_models_consent");
+    preloadedFallbackLimits = await fallbackLimits(env, now, settings);
+    if (!preloadedFallbackLimits) {
+      return refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" });
+    }
   }
   // Gravity needs the hashed email on every call. An iPhone without tracking allowed sends none (`hashedEmailFor`).
   const emailHash = hashedEmailFor(viewer, consent.email_hash);
@@ -542,7 +555,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   // only Gravity. A call that never uses Gravity (an own-key-only model, or a UK/AU viewer outside
   // `GRAVITY_INFERENCE_COUNTRIES`) goes strictly to DAEX's own key (and already verified `yesNamesOtherProviders`).
   const fallbackOnly = !gravityModel || fallbackOnlyCountry;
-  let limits: FallbackLimits | null | undefined;
+  let limits: FallbackLimits | null | undefined = preloadedFallbackLimits;
   const fallbackLimitsForCall = async (): Promise<FallbackLimits | null> =>
     (limits !== undefined ? limits : (limits = !fallbackOnly && (throttle || !yesNamesOtherProviders(consent)) ? null : await fallbackLimits(env, now, settings)));
   // Which upstream the call tries first, decided once. DAEX's key first, while it can take calls: at `only`, every
@@ -600,7 +613,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     if (result.kind === "unavailable") return refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" });
     // Its host's own limit, for seconds: OpenCode waits it out.
     if (gravity === "never" && result.refusal.status === 429) return untilNextMinute(refuse("free_models_limit", BUSY_MESSAGE, 429, { scope: "upstream", upstream: "fallback" }), now);
-    return upstreamRefusal(result.refusal, model, refuse, note, "fallback");
+    return upstreamRefusal(result.refusal, model, refuse, note, "fallback", fallbackEnabled);
   };
 
   if (fallbackOnly) {
@@ -697,7 +710,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
         return answer;
       }
     }
-    return upstreamRefusal(refused, model, refuse, note, "gravity");
+    return upstreamRefusal(refused, model, refuse, note, "gravity", fallbackEnabled);
   }
 
   const charge = (usage: Record<string, unknown>) =>
@@ -890,6 +903,7 @@ function upstreamRefusal(
   refuseAny: Refuse,
   note: (code: FreeModelsRefusalCode, status: number, detail?: RefusalDetail) => void,
   upstream: "gravity" | "fallback",
+  fallbackEnabled: boolean,
 ): Response {
   const { status, code, message } = refusal;
   const detail: RefusalDetail = { scope: "upstream", upstream };
@@ -899,7 +913,7 @@ function upstreamRefusal(
     return openAiError("provider_rate_limited", "The model's provider is busy. Try again in a moment.", 429, "rate_limit_error");
   }
   if (status === 429) return refuse("free_models_limit", "You've reached DAEX Free Models' limit for now. Try again later.");
-  if (status === 403 && code === GRAVITY_COUNTRY) return refuse("free_models_country");
+  if (status === 403 && code === GRAVITY_COUNTRY) return refuse("free_models_country", countryRefusalMessage(fallbackEnabled));
   if (status === 413) return refuse("free_models_too_large");
   if ((status === 400 || status === 422) && CONTEXT_ERROR.test(`${code} ${message}`)) {
     return openAiError(

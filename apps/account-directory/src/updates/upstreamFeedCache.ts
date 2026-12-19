@@ -259,7 +259,9 @@ async function tryAcquireD1RefreshLease(
              updated_at_ms = ?
        where url = ?
          and (refresh_lease_until_ms is null or refresh_lease_until_ms <= ?)
-    `).bind(leaseUntilMs, nowMs, url, nowMs).run();
+         and (rest_until_ms is null or rest_until_ms <= ?)
+         and (latest_fetched_at_ms is null or latest_fetched_at_ms <= ?)
+    `).bind(leaseUntilMs, nowMs, url, nowMs, nowMs, nowMs - UPSTREAM_FRESH_MS).run();
     return (res.meta?.changes ?? 0) === 1 ? "acquired" : "busy";
   } catch (error) {
     console.warn("updates.upstream_d1_lease_failed", JSON.stringify({ code: errorName(error) }));
@@ -561,10 +563,27 @@ export function createUpstreamFeedCache(deps: {
         if (d1State.refreshLeaseUntilMs != null && d1State.refreshLeaseUntilMs > startedAt) {
           return toRead((await goodCopy(cache, db, url, startedAt, d1State)) ?? d1State.good);
         }
-        const leaseUntilMs = startedAt + UPSTREAM_REFRESH_LEASE_MS;
-        const acquired = await tryAcquireD1RefreshLease(db, url, startedAt, leaseUntilMs);
+        const leaseAt = now();
+        const leaseUntilMs = leaseAt + UPSTREAM_REFRESH_LEASE_MS;
+        const acquired = await tryAcquireD1RefreshLease(db, url, leaseAt, leaseUntilMs);
         if (acquired === "busy") {
-          return toRead((await goodCopy(cache, db, url, startedAt, d1State)) ?? d1State.good);
+          // Reload D1: another isolate may have written a fresh copy or a new 429 rest window.
+          const freshD1 = await readD1State(db, url);
+          if (freshD1?.good) remember("good", url, freshD1.good);
+          if (freshD1?.latest && leaseAt - freshD1.latest.fetchedAtMs < UPSTREAM_FRESH_MS) {
+            remember("latest", url, freshD1.latest);
+            if (cache) await writeEdgeCopy(cache, url, "latest", freshD1.latest);
+            return toRead(freshD1.latest);
+          }
+          if (freshD1?.rest && freshD1.rest.untilMs > leaseAt) {
+            const currentRest = restUntil.get(url);
+            if (!currentRest || freshD1.rest.untilMs > currentRest.untilMs) {
+              restUntil.set(url, freshD1.rest);
+            } else if (freshD1.rest.rateLimited) {
+              restUntil.set(url, { untilMs: currentRest.untilMs, rateLimited: true });
+            }
+          }
+          return toRead((await goodCopy(cache, db, url, leaseAt, freshD1 ?? d1State)) ?? d1State.good);
         }
         if (acquired === "acquired") {
           heldLeaseUntilMs = leaseUntilMs;

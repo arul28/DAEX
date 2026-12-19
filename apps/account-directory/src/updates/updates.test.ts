@@ -531,6 +531,59 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     const resting = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
     expect([resting.status, resting.headers.get("x-daex-update-version"), asks]).toEqual([200, "1.2.160-beta.1", 2]);
 
+    // Overlapping refresh race: two isolates read the same stale row; the first hits 429 and releases its lease,
+    // and the second must see rest_until_ms in the guarded lease update and never hit GitHub during Retry-After.
+    clock += 130_000;
+    let releaseSecondLease!: () => void;
+    const secondLeaseGate = new Promise<void>((resolve) => { releaseSecondLease = resolve; });
+    let secondReachedLease!: () => void;
+    const waitSecondAtLease = new Promise<void>((resolve) => { secondReachedLease = resolve; });
+    const delayedLeaseDb = new Proxy(h.DB, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (!sql.includes("set refresh_lease_until_ms = ?")) return stmt;
+            return new Proxy(stmt, {
+              get(sTarget, sProp, sReceiver) {
+                if (sProp === "bind") {
+                  return (...args: unknown[]) => {
+                    const bound = sTarget.bind(...args);
+                    return new Proxy(bound, {
+                      get(bTarget, bProp, bReceiver) {
+                        if (bProp === "run") {
+                          return async () => {
+                            secondReachedLease();
+                            await secondLeaseGate;
+                            return bTarget.run();
+                          };
+                        }
+                        return Reflect.get(bTarget, bProp, bReceiver);
+                      },
+                    });
+                  };
+                }
+                return Reflect.get(sTarget, sProp, sReceiver);
+              },
+            });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const cachedUrl = String(h.rows("select url from upstream_feed_cache limit 1")[0]?.url ?? "");
+    expect(cachedUrl).toContain("latest-mac.yml");
+    const secondIso = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: delayedLeaseDb });
+    const secondRead = secondIso.read(cachedUrl, fetchUpstream);
+    await waitSecondAtLease;
+    // Isolate A runs to completion, gets 429, saves rest_until_ms, and releases its lease before Isolate B runs the lease UPDATE.
+    const firstIso = newIsolate();
+    const first429 = await firstIso.read(cachedUrl, fetchUpstream, undefined, h.DB);
+    expect([first429?.kind, asks]).toEqual(["answer", 3]);
+    releaseSecondLease();
+    const secondRes = await secondRead;
+    expect([secondRes?.kind, asks]).toEqual(["answer", 3]);
+
     // Instant kill switch revokes the D1-cached version immediately.
     expect((await h.admin("POST", "/updates/admin/revoke", { version: "1.2.160-beta.1", reason: "bad build" })).status).toBe(200);
     expect((await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() })).status).toBe(410);
@@ -1340,6 +1393,8 @@ describe("Cloud /booted database health check and DB-compat rollback guard", () 
     const base = { user_id: FOUNDER, status: "sleeping", awake_since: null, update_state: "updating", update_reason: "wake" } as const;
     const inFlight = seedCloudComputer(h, { ...base, instance_id: "inst-inflight", status_changed_at: NOW - 90_000, update_started_at: NOW - 90_000 });
     h.exec("insert into cloud_computer_update_meta (instance_id, in_flight_started_at, updated_at) values (?, ?, ?)", inFlight.instance_id, NOW - 90_000, NOW - 90_000);
+    const abandoned = seedCloudComputer(h, { ...base, instance_id: "inst-abandoned", status_changed_at: NOW - 5 * 60_000, update_started_at: NOW - 5 * 60_000 });
+    h.exec("insert into cloud_computer_update_meta (instance_id, in_flight_started_at, updated_at) values (?, ?, ?)", abandoned.instance_id, NOW - 5 * 60_000, NOW - 5 * 60_000);
     const inGrace = seedCloudComputer(h, { ...base, instance_id: "inst-grace", status_changed_at: NOW - 30_000, update_started_at: NOW - 90_000 });
     const raced = seedCloudComputer(h, { ...base, instance_id: "inst-raced", status_changed_at: NOW - 90_000, update_started_at: NOW - 90_000 });
     const timedOut524 = seedCloudComputer(h, { ...base, instance_id: "inst-524", status_changed_at: NOW - 90_000, update_started_at: NOW - 90_000 });
@@ -1350,26 +1405,29 @@ describe("Cloud /booted database health check and DB-compat rollback guard", () 
       updateInstance: async () => "running",
       startInstance: async (id: string) => {
         starts.push(id);
+        if (id === abandoned.instance_id) return "waking";
         if (id === raced.instance_id) throw new CloudProviderError("Instance is already running", "invalid_request", 400);
         throw new CloudProviderError("Origin timeout", "http_524", 524);
       },
       getInstance: async (id: string) => {
         gets.push(id);
-        return { id, status: id === raced.instance_id ? "running" : "waking" } as Awaited<ReturnType<NonNullable<Parameters<typeof runCloudAutoUpdates>[1]["getInstance"]>>>;
+        const status = id === abandoned.instance_id ? "sleeping" : id === raced.instance_id ? "running" : "waking";
+        return { id, status } as Awaited<ReturnType<NonNullable<Parameters<typeof runCloudAutoUpdates>[1]["getInstance"]>>>;
       },
     };
     const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
     try {
-      await runCloudAutoUpdates(cloudEnv, provider, [inFlight, inGrace, raced, timedOut524], NOW);
+      await runCloudAutoUpdates(cloudEnv, provider, [inFlight, abandoned, inGrace, raced, timedOut524], NOW);
     } finally {
       const failedLogs = errors.mock.calls.map((args) => args.join(" ")).filter((line) => line.includes("cloud.wake_update_cron_start_failed"));
       errors.mockRestore();
       expect(failedLogs).toEqual([]);
     }
-    expect(starts).toEqual([raced.instance_id, timedOut524.instance_id]);
-    expect(gets).toEqual([raced.instance_id, timedOut524.instance_id]);
+    expect(starts).toEqual([abandoned.instance_id, raced.instance_id, timedOut524.instance_id]);
+    expect(gets).toEqual([abandoned.instance_id, raced.instance_id, timedOut524.instance_id]);
+    expect(h.rows("select in_flight_started_at from cloud_computer_update_meta where instance_id = ?", abandoned.instance_id)).toEqual([{ in_flight_started_at: null }]);
     const rows = Object.fromEntries(h.rows("select instance_id, status from cloud_computers").map((r) => [r.instance_id, r.status]));
-    expect(rows).toMatchObject({ "inst-inflight": "sleeping", "inst-grace": "sleeping", "inst-raced": "running", "inst-524": "waking" });
+    expect(rows).toMatchObject({ "inst-inflight": "sleeping", "inst-abandoned": "waking", "inst-grace": "sleeping", "inst-raced": "running", "inst-524": "waking" });
   });
 });
 

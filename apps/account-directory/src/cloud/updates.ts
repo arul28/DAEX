@@ -961,7 +961,7 @@ export async function recordBootReport(
       // `last_boot_update_started_at` are already recorded above (Dekker ordering),
       // and `startCloudUpdate` will trigger `failUpdate` immediately once its call returns.
       const meta = await readComputerUpdateMeta(env, computer.instance_id);
-      if (meta?.in_flight_started_at === computer.update_started_at) {
+      if (isUpdateInFlight(meta, computer.update_started_at, now)) {
         return { sleepWhenIdle: false, closedFreeWindow: false, dbHealthy: false, rollbackOutcome: "none" };
       }
       const startedAt = computer.update_started_at;
@@ -1181,7 +1181,13 @@ function reportClockStart(computer: ComputerRow): number {
  */
 /** Grace window before cron starts a sleeping wake-update, avoiding races with `finishRestingUpdateWake`. */
 const WAKE_UPDATE_CRON_START_GRACE_MS = 60_000;
+/** Max age of an `in_flight_started_at` marker before treating it as abandoned (`LIFECYCLE_TIMEOUT_MS` 3 min + reconcile buffer). */
+const IN_FLIGHT_UPDATE_LEASE_MS = 4 * 60_000;
 const AWAKE_OR_WAKING_STATUSES = new Set(["running", "starting", "waking", "updating"]);
+
+function isUpdateInFlight(meta: CloudComputerUpdateMetaRow | null, startedAt: number, now: number): boolean {
+  return meta?.in_flight_started_at === startedAt && now - meta.in_flight_started_at < IN_FLIGHT_UPDATE_LEASE_MS;
+}
 
 export async function runCloudAutoUpdates(
   env: CloudEnv,
@@ -1233,7 +1239,13 @@ export async function runCloudAutoUpdates(
       if (budget <= 0) break;
       try {
         const meta = await readComputerUpdateMeta(env, computer.instance_id);
-        if (meta?.in_flight_started_at === computer.update_started_at) continue;
+        if (isUpdateInFlight(meta, computer.update_started_at!, now)) continue;
+        const expiredInFlight = meta?.in_flight_started_at === computer.update_started_at;
+        if (expiredInFlight) {
+          await env.DB.prepare(
+            "update cloud_computer_update_meta set in_flight_started_at = null where instance_id = ? and in_flight_started_at = ?",
+          ).bind(computer.instance_id, meta.in_flight_started_at).run();
+        }
         if (await isCloudBlocked(env, computer.user_id)) continue;
         // Enforce credits and awake cap before starting a stranded wake-update.
         const account = await loadAccount(env, computer.user_id, now);
@@ -1257,19 +1269,28 @@ export async function runCloudAutoUpdates(
         `).bind(computer.instance_id, computer.update_started_at!).first<{ one: number }>();
         if (stoppedAfter) continue;
         budget -= 1;
-        let status: string;
+        let status: string | null = null;
         let reconciled = false;
-        try {
-          status = await provider.startInstance(computer.instance_id, "wake");
-        } catch (startError) {
-          const reconcilable = startError instanceof CloudProviderError
-            && (startError.code === "invalid_request" || startError.status === 524 || startError.code === "timeout");
-          const seen = reconcilable && provider.getInstance
-            ? await provider.getInstance(computer.instance_id).catch(() => null)
-            : null;
-          if (!seen || !AWAKE_OR_WAKING_STATUSES.has(seen.status)) throw startError;
-          status = seen.status;
-          reconciled = true;
+        if (expiredInFlight && provider.getInstance) {
+          const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+          if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) {
+            status = seen.status;
+            reconciled = true;
+          }
+        }
+        if (status == null) {
+          try {
+            status = await provider.startInstance(computer.instance_id, "wake");
+          } catch (startError) {
+            const reconcilable = startError instanceof CloudProviderError
+              && (startError.code === "invalid_request" || startError.status === 524 || startError.code === "timeout");
+            const seen = reconcilable && provider.getInstance
+              ? await provider.getInstance(computer.instance_id).catch(() => null)
+              : null;
+            if (!seen || !AWAKE_OR_WAKING_STATUSES.has(seen.status)) throw startError;
+            status = seen.status;
+            reconciled = true;
+          }
         }
         const applied = await applyUpdateBootStatements(env, computer, status, now);
         if (!applied) {
