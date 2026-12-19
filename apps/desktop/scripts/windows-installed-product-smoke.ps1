@@ -32,6 +32,8 @@ $installDir = Join-Path $env:LOCALAPPDATA "Programs\$ProductName"
 $appExe = Join-Path $installDir "$ProductName.exe"
 $uninstaller = Join-Path $installDir "Uninstall $ProductName.exe"
 $cliName = if ($PackageChannel -eq "stable") { "ade.cmd" } else { "ade-$PackageChannel.cmd" }
+$cliStem = [IO.Path]::GetFileNameWithoutExtension($cliName)
+$daexStem = "daex" + $cliStem.Substring(3)
 $cliShim = Join-Path $env:LOCALAPPDATA "ADE\bin\$cliName"
 $cliPathDir = Split-Path $cliShim -Parent
 
@@ -124,11 +126,24 @@ function Assert-InstalledProduct([string]$Phase) {
     $uninstaller,
     $cliShim,
     (Join-Path $installDir "resources\ade-cli\cli.cjs"),
+    (Join-Path $installDir "resources\ade-cli\windows-cli-launcher-install.ps1"),
     (Join-Path $installDir "resources\ade-cli\windows-install-setup.ps1"),
     (Join-Path $installDir "resources\ade-cli\windows-uninstall-cleanup.ps1")
   )) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
       throw "$Phase is missing installed product file: $required"
+    }
+  }
+  if (Test-Path -LiteralPath (Join-Path $installDir "resources\native\ade-cli-launcher.exe") -PathType Leaf) {
+    foreach ($launcherFile in @(
+      (Join-Path $cliPathDir "$cliStem.exe"),
+      (Join-Path $cliPathDir "$cliStem.launch"),
+      (Join-Path $cliPathDir "$daexStem.exe"),
+      (Join-Path $cliPathDir "$daexStem.launch")
+    )) {
+      if (-not (Test-Path -LiteralPath $launcherFile -PathType Leaf)) {
+        throw "$Phase is missing installed native CLI launcher file: $launcherFile"
+      }
     }
   }
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -165,8 +180,28 @@ function Assert-InstalledProduct([string]$Phase) {
 function Assert-UninstalledProduct {
   if (Test-Path -LiteralPath $appExe -PathType Leaf) { throw "Uninstall left the ADE executable behind." }
   if (Test-Path -LiteralPath $cliShim -PathType Leaf) { throw "Uninstall left its owned ADE terminal shim behind." }
+  foreach ($ownedLauncherFile in @(
+    (Join-Path $cliPathDir "$cliStem.exe"),
+    (Join-Path $cliPathDir "$cliStem.launch"),
+    (Join-Path $cliPathDir "$daexStem.exe"),
+    (Join-Path $cliPathDir "$daexStem.launch")
+  )) {
+    if (Test-Path -LiteralPath $ownedLauncherFile -PathType Leaf) {
+      throw "Uninstall left its owned native CLI launcher file behind: $ownedLauncherFile"
+    }
+  }
+  $remainingLeftovers = @(
+    @("$cliStem.exe.old.*", "$daexStem.exe.old.*", "$cliStem.launch.old.*", "$daexStem.launch.old.*") |
+      ForEach-Object { Get-ChildItem -LiteralPath $cliPathDir -Filter $_ -File -ErrorAction SilentlyContinue }
+  )
+  if ($remainingLeftovers.Count -gt 0) {
+    throw "Uninstall left renamed-aside CLI launcher leftovers behind: $(($remainingLeftovers | ForEach-Object { $_.Name }) -join ', ')"
+  }
 
-  $remainingShims = @(Get-ChildItem -LiteralPath $cliPathDir -Filter "ade*.cmd" -File -ErrorAction SilentlyContinue)
+  $remainingShims = @(
+    @("ade*.cmd", "daex*.cmd", "ade*.exe", "daex*.exe") |
+      ForEach-Object { Get-ChildItem -LiteralPath $cliPathDir -Filter $_ -File -ErrorAction SilentlyContinue }
+  )
   $remainingPath = [Environment]::GetEnvironmentVariable("Path", "User")
   $pathStillRegistered = [bool](@($remainingPath -split ";") | Where-Object {
     try { [IO.Path]::GetFullPath($_).TrimEnd("\") -eq [IO.Path]::GetFullPath($cliPathDir).TrimEnd("\") } catch { $false }

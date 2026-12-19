@@ -479,6 +479,10 @@
       "artifactName": "DAEX-${version}-win-${arch}.${ext}",
       "extraResources": [
         {
+          "from": "scripts/windows-cli-launcher-install.ps1",
+          "to": "ade-cli/windows-cli-launcher-install.ps1"
+        },
+        {
           "from": "scripts/windows-install-setup.ps1",
           "to": "ade-cli/windows-install-setup.ps1"
         },

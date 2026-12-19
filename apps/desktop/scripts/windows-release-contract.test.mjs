@@ -554,6 +554,10 @@ test("Windows NSIS install and uninstall own only their per-user channel integra
   assert.equal(pkg.build.nsis.runAfterFinish, false);
   assert.equal(pkg.build.nsis.deleteAppDataOnUninstall, false);
   assert.ok(
+    pkg.build.win.extraResources.some((entry) => entry.to === "ade-cli/windows-cli-launcher-install.ps1"),
+    "Windows package must carry the native CLI launcher install script",
+  );
+  assert.ok(
     pkg.build.win.extraResources.some((entry) => entry.to === "ade-cli/windows-install-setup.ps1"),
     "Windows package must carry the install setup script",
   );
