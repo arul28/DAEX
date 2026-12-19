@@ -78,4 +78,19 @@ describe("summarizeRuntimeActivity", () => {
     });
     expect(warn).toHaveBeenCalledTimes(4);
   });
+
+  it("excludes chats waiting on a person from keep-awake activeAgentTurns while keeping them in waitingOnPersonTurns", () => {
+    const runtime = makeRuntime({
+      agentChatService: {
+        hasActiveWorkloads: () => true,
+        hasKeepAwakeWorkloads: () => false,
+      },
+    });
+
+    expect(summarizeRuntimeActivity(runtime)).toEqual({
+      activeAgentTurns: 0,
+      waitingOnPersonTurns: 1,
+      activeWorkSessions: 0,
+    });
+  });
 });

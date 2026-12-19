@@ -9,7 +9,8 @@ import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from ".
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
 import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { cloudChatFreeDefaultModelId, isFreeModelId } from "../../../shared/freeModels";
+import { cloudChatFreeDefaultModelId, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import { askAdeFreeModelsConsentAnswer } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { msToNextBeat } from "../../lib/workBeat";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { sentenceCase } from "../../lib/format";
@@ -6317,6 +6318,32 @@ function AgentChatPaneContent({
   const adeCloudLastStartRef = useRef<{ key: string; at: number } | null>(null);
   /** `useFreeModelsDraft`'s ask at Send, written where the hook runs (the send callback is defined earlier). */
   const confirmCloudFreeModelSendRef = useRef<ReturnType<typeof useFreeModelsDraft>["confirmCloudFreeModelSend"] | null>(null);
+  const askingChatFreeModelsConsentRef = useRef(false);
+  const confirmExistingChatFreeModelConsent = useCallback(async (
+    candidateModelIds: readonly (string | null | undefined)[],
+  ): Promise<boolean> => {
+    if (!candidateModelIds.some((id) => isAdeFreeModelId(id))) return true;
+    const free = cloudAccountNow()?.freeModels;
+    if (!free?.available || free.locked || free.consent === "granted") return true;
+    if (askingChatFreeModelsConsentRef.current) return false;
+    askingChatFreeModelsConsentRef.current = true;
+    let answer: Awaited<ReturnType<typeof askAdeFreeModelsConsentAnswer>>;
+    try {
+      answer = await askAdeFreeModelsConsentAnswer();
+    } finally {
+      askingChatFreeModelsConsentRef.current = false;
+    }
+    if (!paneMountedRef.current) return false;
+    if (answer === "granted") return true;
+    if (answer === "declined") {
+      showToast({
+        tone: "info",
+        title: `${BRAND.NAME} Free Models are off`,
+        message: "Pick another model to send this message.",
+      });
+    }
+    return false;
+  }, []);
   /** The open chat's lane kept without a computer, or null (written below, where the chat's binding exists). */
   const freedChatLaneRef = useRef<CloudLaneWithoutComputer | null>(null);
   // The last message this pane queued for a chat whose computer is gone or asleep (`sendThroughCloudQueue`).
@@ -15208,6 +15235,11 @@ function AgentChatPaneContent({
       rejectAuthRetry(sessionId);
       return "Another message is already being sent. Wait for it to finish before retrying.";
     }
+    const freeModelOnRetry = isAdeFreeModelId(composerModelIdRef.current) || isAdeFreeModelId(selectedSessionModelRef.current.modelId);
+    if (freeModelOnRetry && !(await confirmExistingChatFreeModelConsent([composerModelIdRef.current, selectedSessionModelRef.current.modelId]))) {
+      rejectAuthRetry(sessionId);
+      return null;
+    }
     // Read before the first await: the pane may show a chat on another machine by the time this sends.
     const chatPin = chatRuntimePinRef.current;
     const retryPin = chatApiPin(chatPin, isBoundScopePaneRef.current);
@@ -15263,6 +15295,11 @@ function AgentChatPaneContent({
       if (options?.afterSignIn) await refreshAvailableModels({ force: true });
       // A retry is the person's own send again: its own id, so it counts as one proof.
       const clientSendId = newClientSendId();
+      // Refresh `/cloud/free-models/seen` before retrying a DAEX Free Models turn so
+      // returning to an idle tab or retrying `free_models_not_watched` never races 403.
+      if (freeModelSendSeenRef.current && freeModelOnRetry) {
+        await noteFreeModelChatSend(sessionId, { force: true });
+      }
       try {
         await sendWithCloudWakeMark(sessionId, chatPin, () => (
           withChatPin(retryPin, (callPin) => agentChatApiRef.current.send({ sessionId, text, displayText, clientSendId, ...replayContext }, callPin))
@@ -15283,7 +15320,7 @@ function AgentChatPaneContent({
     } finally {
       setChatSending(sessionId, false);
     }
-  }, [noteForChat, readVisibleTranscript, refreshAvailableModels, refreshSessions, rejectAuthRetry, setChatSending, toastForOtherChat, touchSession]);
+  }, [confirmExistingChatFreeModelConsent, noteForChat, readVisibleTranscript, refreshAvailableModels, refreshSessions, rejectAuthRetry, setChatSending, toastForOtherChat, touchSession]);
 
   // A scene's `ade.reply` → the prompt box. Nothing is sent: the reader can
   // add to the draft and sends it themselves. Picking another option swaps
@@ -18199,6 +18236,25 @@ function AgentChatPaneContent({
         return null;
       }
     };
+    // Block a DAEX Free Models draft send when consent is not yet granted so
+    // the person sees the consent sheet up front instead of a raw 403 failure.
+    if (kind === "chat" && confirmCloudFreeModelSendRef.current && (!cloudSend || !cloudSend.notice)) {
+      const confirmed = await confirmCloudFreeModelSendRef.current(snapshot, {
+        stillWanted: () => paneMountedRef.current,
+        onNoFreeModel: () => {
+          // No free model to fall back on: point at the two ways forward
+          // instead of a bare "Select a model" with nothing to select.
+          showToast({
+            tone: "info",
+            title: "No free model is open right now",
+            message: "Add an API key or sign in to a provider.",
+            actions: [{ label: "Open AI settings", onClick: openHarnessSettings }],
+          });
+        },
+      });
+      if (!confirmed) return;
+      snapshot = confirmed;
+    }
     // A new DAEX Cloud lane launch uploads files straight from main (`cloudLaunchFileCopies`).
     if (!cloudSend) {
       const filesPin = draftExecutionBindingRef.current;
@@ -18219,24 +18275,6 @@ function AgentChatPaneContent({
     if (cloudSend) {
       // Send is off while the label above the box shows; this is the guard.
       if (cloudSend.notice) return;
-      // The first message on a DAEX Free Model with no yes yet asks for it (`useFreeModelsDraft`).
-      if (kind === "chat" && confirmCloudFreeModelSendRef.current) {
-        const confirmed = await confirmCloudFreeModelSendRef.current(snapshot, {
-          stillWanted: () => paneMountedRef.current,
-          onNoFreeModel: () => {
-            // No free model to fall back on: point at the two ways forward
-            // instead of a bare "Select a model" with nothing to select.
-            showToast({
-              tone: "info",
-              title: "No free model is open right now",
-              message: "Add an API key or sign in to a provider.",
-              actions: [{ label: "Open AI settings", onClick: openHarnessSettings }],
-            });
-          },
-        });
-        if (!confirmed) return;
-        snapshot = confirmed;
-      }
       // Pricing v3: a person's CLI on a cloud computer uses the full price while
       // ads are on. Asked every time, before any computer is made; a chat
       // keeps the prompt.
@@ -19687,6 +19725,11 @@ function AgentChatPaneContent({
     try {
       touchSession(selectedSessionId);
       setRespondingApprovalIds((prev) => new Set(prev).add(itemId));
+      // Resuming a DAEX Free Models turn after sitting idle on an approval/question
+      // card refreshes `/cloud/free-models/seen` first so OpenCode doesn't race a 403.
+      if (freeModelSendSeenRef.current && isAdeFreeModelId(selectedSessionModelRef.current.modelId)) {
+        await noteFreeModelChatSend(selectedSessionId);
+      }
       const dispatchApproval = () => withChatPin(sourcePin, (chatPin) => agentChatApiRef.current.respondToInput({
         sessionId: selectedSessionId,
         itemId,
@@ -20899,6 +20942,9 @@ function AgentChatPaneContent({
     const attachmentDraftIdsAtSend = [...attachmentDraftIdsRef.current];
     const compactFirstAtSend = compactFirst.sendRef.current;
     const onFreeModelAtSend = isAdeFreeModelId(composerModelIdRef.current) || isAdeFreeModelId(selectedSessionModelRef.current.modelId);
+    if (onFreeModelAtSend && !(await confirmExistingChatFreeModelConsent([composerModelIdRef.current, selectedSessionModelRef.current.modelId]))) {
+      return;
+    }
     const proofTargetAtSend = cloudAdsProofRef.current;
     // Where the hand-over below reached that machine, if it did.
     let reachedPin: OpenProjectBinding | null = null;
@@ -21554,6 +21600,9 @@ function AgentChatPaneContent({
       pendingSendListPatchRef.current = listPatch;
 
       const steerMessage = async (): Promise<AgentChatSteerResult> => {
+        if (freeModelSendSeenRef.current && onFreeModelAtSend) {
+          await noteFreeModelChatSend(sessionId);
+        }
         return await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.steer({
           sessionId,
           text: finalText,
@@ -22238,11 +22287,18 @@ function AgentChatPaneContent({
         throw new Error("Another message is already being sent.");
       }
       try {
+        const freeModelOnUnprocessed = isAdeFreeModelId(composerModelIdRef.current) || isAdeFreeModelId(selectedSessionModelRef.current.modelId);
+        if (freeModelOnUnprocessed && !(await confirmExistingChatFreeModelConsent([composerModelIdRef.current, selectedSessionModelRef.current.modelId]))) {
+          return;
+        }
         setChatSending(sessionId, true);
         setError(null);
         touchSession(sessionId);
         const steerId = event.steerId?.trim();
         if (!steerId) throw new Error("This message is missing its durable delivery identifier.");
+        if (freeModelSendSeenRef.current && freeModelOnUnprocessed) {
+          await noteFreeModelChatSend(sessionId);
+        }
         await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.resolveUnprocessedMessage({
           sessionId,
           steerId,
@@ -22257,7 +22313,7 @@ function AgentChatPaneContent({
         setChatSending(sessionId, false);
       }
     },
-    [noteForChat, refreshSessions, setChatSending, touchSession],
+    [confirmExistingChatFreeModelConsent, noteForChat, refreshSessions, setChatSending, touchSession],
   );
   const handleEditUnprocessedMessage = useCallback(
     (event: Extract<AgentChatEvent, { type: "user_message" }>) => {
@@ -24712,6 +24768,37 @@ function AgentChatPaneContent({
   // switch made them new one render after the switch mounted the rows, and
   // every row rendered a second time in the same task.
   const listRetryProviderFailure = useLatestCallback(handleListRetryProviderFailure);
+  const listSwitchFreeModel = useLatestCallback(() => {
+    if (turnActive) return;
+    const currentId = composerModelIdRef.current || selectedSessionModelRef.current.modelId || "";
+    const free = cloudAccountNow()?.freeModels;
+    const canUseDaexFree = Boolean(
+      free?.available
+      && !free.locked
+      && free.throttle !== "paused"
+      && free.consent === "granted"
+      && freeModelSendSeenRef.current,
+    );
+    const pool = adeCloudFreeDraft && adeCloudModelIds ? adeCloudModelIds : effectiveAvailableModelIds;
+    const alternatives = pool.filter((id) => {
+      if (id === currentId) return false;
+      const entry = freeModelEntry({ id });
+      if (!entry) return false;
+      if (entry.badge === "ad-supported") return canUseDaexFree;
+      return true;
+    });
+    const nextModelId = alternatives.find((id) => isAdeFreeModelId(id)) ?? alternatives[0] ?? null;
+    if (nextModelId && personModelChangeRef.current?.(nextModelId)) {
+      const nextDesc = resolveScopedModelDescriptor(nextModelId, composerModelCatalogScopeKey);
+      showToast({
+        tone: "info",
+        title: `Switched to ${nextDesc?.displayName ?? nextModelId}`,
+        message: "Click Retry or send a message to continue on the new free model.",
+      });
+      return;
+    }
+    handleListChooseProviderFailureModel();
+  });
   const listCancelQueuedMessage = useLatestCallback(cancelQueuedMessageFromReceipt);
   const listRestoreCancelledQueue = useLatestCallback(restoreCancelledQueue);
 
@@ -28221,6 +28308,7 @@ function AgentChatPaneContent({
                         onRetryCompaction={retryCompaction}
                         latestCompactionKey={latestCompactionKey}
                         onChooseProviderFailureModel={handleListChooseProviderFailureModel}
+                        onSwitchFreeModel={listSwitchFreeModel}
                         onStopSubagent={listStopSubagent}
                         unreadSince={subagentView ? null : unreadSince}
                         scrollToPromptHistoryRequest={subagentView ? null : promptHistoryJumpRequest}

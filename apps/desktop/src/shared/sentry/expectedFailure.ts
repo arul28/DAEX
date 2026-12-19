@@ -86,7 +86,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /\bWINDOWS_DESKTOP_(SETUP_REQUIRED|HELD|LOCKED|NOT_CONSOLE_SESSION|WRONG_PASSWORD|CANCELLED|ELEVATED_WINDOW|WINDOW_ACTION_FAILED):/,
   /is not on this lane's display/,
   /already has an active writer/,
-  /^No matching element was found\.$/,
+  /^No matching element was found\b/,
   /Timed out waiting for the App Control condition after/,
   /\bAPP_CONTROL_RECORDING_NOT_RUNNING:/,
   /^Artifact file not found: /,
@@ -385,6 +385,17 @@ const EXPECTED_OUTCOME_CODES: ReadonlySet<string> = new Set([
   // Lane sharing asked of a machine with no brain, or a brain without sync;
   // the Lanes screen shows the reason (`laneShareModel.ts`).
   "lane_share_no_runtime",
+  // DAEX Free Models account-server 4xx refusals: country eligibility,
+  // consent, unlock, viewer freshness, daily/minute limits, or model checks.
+  "free_models_country",
+  "free_models_locked",
+  "free_models_consent",
+  "free_models_not_watched",
+  "free_models_no_cards",
+  "free_models_limit",
+  "free_models_off",
+  "free_models_too_large",
+  "free_models_unknown_model",
 ]);
 
 /**

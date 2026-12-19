@@ -67,16 +67,21 @@ groups on 2026-12-11. Re-verify when the pin moves.
   `daex-cto` for scouts) and registry HTTP servers ride ACP `session/new`
   natively over HTTP; legacy SSE servers still bridge through
   `daex mcp stdio-bridge registry <name>`. Because 1.5.26+ loads client MCP
-  tools lazily through `call_mcp_tool` by default, DAEX passes
-  `_meta.antigravity.eagerMcpServers` for its own servers: the lease servers
-  (`daex-cto`) and `daex-apps` (connected apps) whenever the session has it.
-  User/registry servers keep lazy loading. Eager tools share one token budget
-  (about 60 KB of tool JSON in 1.5.27), filled smallest schema first, and a
-  dropped eager tool has no `call_mcp_tool` fallback. `daex-apps` is safe
-  there only because `composioMcpCompact.ts` shrinks Composio's 1.4–7.4 KB
-  meta tools to at most 670 UTF-8 bytes each (comfortably under the ~717 B
-  eager cutoff beside large servers like HIGGSFIELD, and well below scouts'
-  `daex-cto` at about 990 B per tool). Builds before 1.5.26 (DAEX pinned 1.5.20) load
+  tools lazily through `call_mcp_tool` by default, DAEX only passes
+  `_meta.antigravity.eagerMcpServers` for `daex-apps` (connected apps) whenever
+  the session has it. Large DAEX lease servers (`daex-cto`, 150+ tools, ~90 KB)
+  and user/registry servers stay in lazy `call_mcp_tool` mode. Eager tools
+  share one small budget (~44–60 KB of tool JSON), filled smallest schema
+  first, and any evicted eager tool is disabled with no `call_mcp_tool`
+  fallback — putting `daex-cto` in `eagerMcpServers` caused agy to keep tiny
+  extension-pack tools and evict 34 core CTO tools (`spawnChat`, `remember`,
+  `react`, `runMachineAction`, etc.). In lazy mode all `daex-cto` tools stay
+  enabled via `call_mcp_tool`, and `agentChatService.ts` auto-approves
+  `call_mcp_tool` requests whose `rawInput.ServerName === "daex-cto"` (under
+  the same non-mutating `kind`/`locations`/policy guards) so scouts are never
+  blocked behind approval cards. `daex-apps` is safe eager only because
+  `composioMcpCompact.ts` shrinks Composio's 3 meta tools to ~1.8 KB total
+  (at most 670 UTF-8 bytes each). Builds before 1.5.26 (DAEX pinned 1.5.20) load
   every client tool eagerly under that budget, so a large server such as
   HIGGSFIELD pushed the uncompacted `daex-apps` out entirely. Chats leave `.agents/mcp_config.json` untouched so they neither
   double-inject HTTP servers nor clobber Antigravity terminals in the same lane;
@@ -84,7 +89,8 @@ groups on 2026-12-11. Re-verify when the pin moves.
   `trackedCliUserMcp.ts`.
 - **Scouts / CTO:** Antigravity is eligible for scouts (`CTO_LIVE_REDIRECT_PROVIDERS`),
   using concurrent `session/prompt` mid-turn steering and native HTTP `daex-cto`
-  (opted into `_meta.antigravity.eagerMcpServers`).
+  (kept in lazy `call_mcp_tool` mode so all core CTO tools remain enabled and
+  auto-approved).
 - **Media goes inline from 1.5.27.** That build advertises
   `promptCapabilities.audio` and reads audio, video and PDF resource blobs
   (`embeddedMediaKinds`). Before it a PDF resource never reached the model, so

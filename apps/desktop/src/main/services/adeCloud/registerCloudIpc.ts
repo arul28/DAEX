@@ -142,6 +142,12 @@ export function registerCloudIpc(args: {
   /** One coarse fact per plan decision (analytics; never an amount). */
   recordPlan?: (outcome: "plan_checkout" | "plan_portal" | "extra_on" | "extra_off" | "free_unlock_card") => void;
   /**
+   * Whether this computer's local brain is currently connected. Used so
+   * read-only startup polls (`externalApprovals.list`) return cached state
+   * immediately instead of blocking behind a cold-start sync wait.
+   */
+  isBrainConnected?: () => boolean;
+  /**
    * A `cloud` action on this computer's brain. Sign-ins for cloud machines
    * run there: a PTY can't start from this process in a packaged app.
    */
@@ -1056,6 +1062,12 @@ export function registerCloudIpc(args: {
 
   ipcMain.handle(IPC.cloudListExternalApprovals, async (event): Promise<CloudExternalApprovalRequest[]> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudListExternalApprovals)) return [];
+    // If the local brain isn't connected yet (cold boot / restart), return
+    // cached approvals immediately; live pushes update `latestExternalApprovals`
+    // as soon as the brain connects.
+    if (args.isBrainConnected && !args.isBrainConnected()) {
+      return latestExternalApprovals;
+    }
     const startRevision = externalApprovalRevision;
     try {
       const result = await args.brainAction("pending_approvals") as { approvals?: CloudExternalApprovalRequest[] } | null;
