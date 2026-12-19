@@ -33,6 +33,7 @@ import path from "node:path";
 import { runGit, type GitRunResult } from "../git/git";
 import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
+import { BRAND } from "../../../shared/brand";
 import {
   isRemoteWorkLaneId,
   parseRemoteWorkHead,
@@ -817,7 +818,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   const busyError = (): RemoteWorkError => new RemoteWorkError(
     "copy_busy",
     "A command still runs in your code there. Wait for it to end, or stop it "
-    + "(`ade terminal list --machine <this machine>` shows it).",
+    + `(\`${BRAND.CLI} terminal list --machine <this machine>\` shows it).`,
   );
 
   /**
@@ -1031,7 +1032,8 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     if ((patch?.length ?? 0) > REMOTE_WORK_MAX_PATCH_BYTES) {
       throw new RemoteWorkError(
         "patch_too_large",
-        `The uncommitted changes are over ${REMOTE_WORK_MAX_PATCH_BYTES / (1024 * 1024)} MiB. Commit and push them, then run the command again.`,
+        `The uncommitted changes are over ${REMOTE_WORK_MAX_PATCH_BYTES / (1024 * 1024)} MiB. Commit and push them, then run the command again, `
+        + "or pass --no-code (for commands that do not need repo files) or --code as-is to reuse the copy without syncing.",
       );
     }
     return await withLock(owner, async () => {
@@ -1063,7 +1065,8 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
       const syncBusyError = (): RemoteWorkError => new RemoteWorkError(
         "copy_busy",
         "A command still runs in your code there, so it was not synced. Wait for it to end, or stop it "
-        + "(`ade terminal list --machine <this machine>` shows it). To use the copy as it is, pass --code as-is.",
+        + `(\`${BRAND.CLI} terminal list --machine <this machine>\` shows it). `
+        + "To use the copy as it is, pass --code as-is; for a repo-independent check, pass --no-code (omit --clone).",
       );
       const appShells = prepareOptions.replacingApp ? copyAppShells(owner) : new Set<string>();
       if (inUse(owner, appShells)) throw syncBusyError();
@@ -1079,7 +1082,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
             throw new RemoteWorkError(
               "copy_has_unsynced_work",
               `Your code there was not synced because ${reason}. Pass --code as-is to use the copy as it is `
-              + "(and commit and push that work from there: `ade shell start --machine <this machine> --code as-is -- git push origin HEAD:<branch>`), "
+              + `(and commit and push that work from there: \`${BRAND.CLI} shell start --machine <this machine> --code as-is -- git push origin HEAD:<branch>\`), `
               + "or --code fresh to throw it away.",
             );
           }

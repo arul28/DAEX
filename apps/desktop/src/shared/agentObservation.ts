@@ -421,6 +421,8 @@ function(inputArg) {
   const shouldClear = input.clear === true;
   const editableRequired = input.editableRequired === true;
   const allowAmbiguousText = input.allowAmbiguousText === true;
+  const visibilityOnly = input.visibilityOnly === true;
+  const requiresPointerEvents = input.pointer === true || shouldFocus;
   const inputProbeSalt = typeof input.inputProbeSalt === "string" && input.inputProbeSalt.length > 0
     ? input.inputProbeSalt
     : null;
@@ -535,7 +537,7 @@ function(inputArg) {
       height: raw.height
     };
   };
-  const isDisplayed = (node, ctx) => {
+  const isVisuallyVisible = (node, ctx) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE || typeof node.getBoundingClientRect !== "function") return false;
     const rect = rectFor(node, ctx);
     if (!rect || rect.width <= 0 || rect.height <= 0) return false;
@@ -544,8 +546,57 @@ function(inputArg) {
     if (typeof node.closest === "function" && node.closest("[inert]")) return false;
     const style = computedStyleFor(node, ctx);
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
-    if (style.pointerEvents === "none") return false;
     return Number(style.opacity || "1") > 0.01;
+  };
+  const isDisplayed = (node, ctx) => {
+    if (!isVisuallyVisible(node, ctx)) return false;
+    const style = computedStyleFor(node, ctx);
+    return Boolean(style && style.pointerEvents !== "none");
+  };
+  const isLocateMatchVisible = (node, ctx) => {
+    if (visibilityOnly) return isVisuallyVisible(node, ctx);
+    if (requiresPointerEvents) return isDisplayed(node, ctx);
+    if (typeof node.matches === "function" && node.matches(interactiveSelector)) {
+      return isDisplayed(node, ctx);
+    }
+    return isVisuallyVisible(node, ctx);
+  };
+  const describeHiddenReason = (node, ctx) => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return "not-element";
+    if (typeof node.closest === "function" && node.closest("[inert]")) return "inert";
+    const style = computedStyleFor(node, ctx);
+    if (style) {
+      if (style.display === "none") return "display:none";
+      if (style.visibility === "hidden") return "visibility:hidden";
+      if (Number(style.opacity || "1") <= 0.01) return "opacity:0";
+    }
+    const rect = rectFor(node, ctx);
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      for (let cur = node.parentElement; cur; cur = cur.parentElement) {
+        const parentStyle = computedStyleFor(cur, ctx);
+        if (parentStyle && parentStyle.display === "none") return "display:none";
+        if (parentStyle && parentStyle.visibility === "hidden") return "visibility:hidden";
+      }
+      return "zero-size";
+    }
+    if (style && style.pointerEvents === "none") return "pointer-events:none";
+    return "hidden";
+  };
+  const formatHiddenSummary = (hiddenReasons) => {
+    const counts = new Map();
+    for (const reason of hiddenReasons) {
+      counts.set(reason, (counts.get(reason) || 0) + 1);
+    }
+    const parts = Array.from(counts.entries())
+      .slice(0, 3)
+      .map(([reason, count]) => {
+        const label = reason === "pointer-events:none" ? "matched element has pointer-events: none" : reason;
+        return count > 1 ? count + " " + label : label;
+      });
+    const n = hiddenReasons.length;
+    return "No matching element was found (" + n + " hidden " + (n === 1 ? "match" : "matches")
+      + (parts.length ? ": " + parts.join(", ") : "")
+      + "). Scope the selector to the visible section or observe + --handle.";
   };
   const intersectsViewport = (node, ctx) => {
     const rect = rectFor(node, ctx);
@@ -1055,6 +1106,8 @@ function(inputArg) {
     capturedAt: new Date().toISOString(),
     viewport: { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
     scroll: { x: window.scrollX, y: window.scrollY },
+    visibilityState: typeof document.visibilityState === "string" ? document.visibilityState : null,
+    readyState: typeof document.readyState === "string" ? document.readyState : null,
     elementCount: stable.length,
     elements,
     focusKey: focusKeyNow(),
@@ -1072,9 +1125,14 @@ function(inputArg) {
       && arrayEquals(expectedTarget.shadowPath || [], candidate.shadowPath || []);
   };
   const findBySelector = (selector) => {
-    let first = null;
-    let match = null;
-    let ambiguous = false;
+    const seen = new Set();
+    let firstVisible = null;
+    let firstAny = null;
+    const hiddenReasons = [];
+    let visibleMatch = null;
+    let visibleAmbiguous = false;
+    let hiddenMatch = null;
+    let hiddenAmbiguous = false;
     const indexed = stable[locate.matchIndex - 1];
     for (const ctx of contexts) {
       if (!contextMatches(ctx)) continue;
@@ -1085,23 +1143,45 @@ function(inputArg) {
         return { error: "Invalid element selector: " + String(selector) };
       }
       for (const raw of nodes) {
-        const node = actionableElement(raw);
+        const node = visibilityOnly ? raw : actionableElement(raw);
+        if (!node || seen.has(node)) continue;
+        seen.add(node);
         const entry = { node, ctx };
-        if (!first) first = entry;
+        const visible = isLocateMatchVisible(node, ctx);
+        if (!firstAny) firstAny = entry;
+        if (visible) {
+          if (!firstVisible) firstVisible = entry;
+        } else {
+          hiddenReasons.push(describeHiddenReason(node, ctx));
+        }
         if (!expectedTarget) {
-          if (!indexed || indexed.node === node) return entry;
+          if (visible && (!indexed || indexed.node === node)) return entry;
           continue;
         }
         const candidate = describe(node, 0, ctx);
         if (!candidate || !sameControl(candidate) || normStr(candidate.context) !== normStr(expectedTarget.context)) continue;
-        if (indexed && indexed.node === node) return entry;
-        if (match && match.node !== node) ambiguous = true;
-        match = entry;
+        if (indexed && indexed.node === node && visible) return entry;
+        if (visible) {
+          if (visibleMatch && visibleMatch.node !== node) visibleAmbiguous = true;
+          visibleMatch = entry;
+        } else {
+          if (hiddenMatch && hiddenMatch.node !== node) hiddenAmbiguous = true;
+          hiddenMatch = entry;
+        }
       }
     }
-    if (ambiguous) return { error: "Multiple controls match this handle. Observe again before acting." };
-    // Keep the first mismatch for the detailed page, identity and row guards below.
-    return match || first;
+    if (!expectedTarget) {
+      if (firstVisible) return firstVisible;
+      if (hiddenReasons.length > 0) return { error: formatHiddenSummary(hiddenReasons) };
+      return null;
+    }
+    if (visibleAmbiguous) return { error: "Multiple controls match this handle. Observe again before acting." };
+    if (visibleMatch) return visibleMatch;
+    // Keep the first visible mismatch for the detailed page, identity and row guards below.
+    if (firstVisible) return firstVisible;
+    if (hiddenAmbiguous) return { error: "Multiple controls match this handle. Observe again before acting." };
+    if (hiddenMatch || (firstAny && hiddenReasons.length > 0)) return { error: formatHiddenSummary(hiddenReasons) };
+    return null;
   };
   const findByTestId = (testId) => {
     const quoted = quoteAttr(testId);
@@ -1210,7 +1290,7 @@ function(inputArg) {
     const candidates = [];
     const seen = new Set();
     const addCandidate = (raw, ctx) => {
-      if (!raw || seen.has(raw) || !isDisplayed(raw, ctx)) return;
+      if (!raw || seen.has(raw) || !isLocateMatchVisible(raw, ctx)) return;
       seen.add(raw);
       candidates.push({ node: raw, ctx });
     };
@@ -1295,7 +1375,7 @@ function(inputArg) {
           : root.node.querySelectorAll("*");
         const nodes = [root.node, ...Array.from(scoped)];
         for (const node of nodes) {
-          if (!(node instanceof Element) || !isDisplayed(node, root.ctx)) continue;
+          if (!(node instanceof Element) || !isLocateMatchVisible(node, root.ctx)) continue;
           if (!ownText(node).includes(needle)) continue;
           const value = ownTextShown(node);
           if (!value.includes(needle)) continue;
@@ -1326,8 +1406,10 @@ function(inputArg) {
         const distinctTies = innermostEntries(tieClickables);
         if (distinctTies.length > 1) return { error: describeAmbiguous(distinctTies) };
       }
-      const clickable = closestClickable(textBest.node, textBest.ctx);
-      if (clickable) return { node: clickable, ctx: textBest.ctx };
+      if (!visibilityOnly) {
+        const clickable = closestClickable(textBest.node, textBest.ctx);
+        if (clickable) return { node: clickable, ctx: textBest.ctx };
+      }
     }
     if (includesBest && !textBest) {
       // No shown text in the control carries the needle: it matched on text
@@ -1337,7 +1419,7 @@ function(inputArg) {
       // it is shown instead.
       if (declaredText(includesBest.entry.node).includes(needle)) return includesBest.entry;
       textBest = smallestShownText(wholePage());
-      if (textBest) {
+      if (textBest && !visibilityOnly) {
         const clickable = closestClickable(textBest.node, textBest.ctx);
         if (clickable) return { node: clickable, ctx: textBest.ctx };
       }
@@ -1384,7 +1466,11 @@ function(inputArg) {
     scrolledIntoView = true;
     clearLayoutCaches();
   }
-  if (target && !isDisplayed(target, targetContext)) target = null;
+  let postScrollHiddenReason = null;
+  if (target && !isLocateMatchVisible(target, targetContext)) {
+    postScrollHiddenReason = describeHiddenReason(target, targetContext);
+    target = null;
+  }
   // Capture the private pre-action input digest BEFORE focus/clear mutates the
   // element, so fill and clear compare the true before-action value against
   // the post-action value. Never placed on snapshot (disk/agent-visible).
@@ -1475,7 +1561,9 @@ function(inputArg) {
     targetReachable: reachability ? reachability.reachable : undefined,
     targetBlocker: reachability ? reachability.blocker : undefined,
     ...(inputProbeSalt ? { inputState } : {}),
-    error: locate && !describedTarget ? "No matching element was found." : null
+    error: locate && !describedTarget
+      ? (postScrollHiddenReason ? formatHiddenSummary([postScrollHiddenReason]) : "No matching element was found.")
+      : null
   };
 }
 `;
