@@ -168,18 +168,22 @@ export function KeepAwakeControls() {
   const keepAwakeEnabled = current.preferences.level !== "never";
   const hasSnapshot = snapshot !== null;
 
-  // Refresh live wake-lock & battery status while this settings section is visible.
+  // Refresh live wake-lock & battery status while this settings section is visible
+  // and no preference write is in flight.
   useEffect(() => {
-    if (!visible || !keepAwakeEnabled || !hasSnapshot) return undefined;
+    if (!visible || !keepAwakeEnabled || !hasSnapshot || busy) return undefined;
     const timer = window.setInterval(() => {
       void load({ silent: true });
     }, LIVE_STATUS_REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [hasSnapshot, keepAwakeEnabled, load, visible]);
+  }, [busy, hasSnapshot, keepAwakeEnabled, load, visible]);
 
   const toggleAllowOnBattery = useCallback(
     async (allowOnBattery: boolean) => {
       if (busy || !hasSnapshot) return;
+      // Invalidate any in-flight background status poll so an older snapshot
+      // cannot overwrite the preference we are about to save.
+      loadRequest.current += 1;
       setBusy(true);
       setLevelActionError(null);
       try {
@@ -190,6 +194,7 @@ export function KeepAwakeControls() {
           { allowOnBattery },
         );
         if (mounted.current && pinRef.current?.key === activePin?.key) {
+          loadRequest.current += 1;
           setSnapshot(next);
           setLoadError(null);
         }
@@ -205,6 +210,7 @@ export function KeepAwakeControls() {
   const choose = useCallback(
     async (level: KeepAwakeLevel) => {
       if (busy) return;
+      loadRequest.current += 1;
       setBusy(true);
       setFixError(null);
       setLevelActionError(null);
@@ -234,7 +240,8 @@ export function KeepAwakeControls() {
           : await window.ade.keepAwakeSetLevel(level);
         // A level that holds the machine awake, stored and in force.
         if (level !== "never" && next.preferences.level === level && !next.levelError) markFoundHere("keep-awake");
-        if (mounted.current) {
+        if (mounted.current && pinRef.current?.key === activePin?.key) {
+          loadRequest.current += 1;
           setSnapshot(next);
           // A save that worked disproves whatever the last failure said. Left
           // up, "ADE couldn't save that." sits beside a control that just did.
@@ -338,55 +345,71 @@ export function KeepAwakeControls() {
         })}
       </div>
 
-      {levels.length > 1 ? (
-        <ModernRows>
-          <ModernRow
-            title="Allow on battery"
-            hint="Off by default. Pauses keep-awake when unplugged so agents don't drain your battery."
-            icon={<BatteryCharging size={14} />}
-            control={(
-              <SettingsToggle
-                checked={current.preferences.allowOnBattery === true}
-                disabled={busy || !snapshot}
-                label="Allow keep-awake on battery"
-                onChange={(next) => void toggleAllowOnBattery(next)}
-              />
-            )}
-          />
-        </ModernRows>
-      ) : null}
+      {(() => {
+        const lidClosedOverridesBattery = current.lidClosedActive || current.preferences.level === "lid-closed";
+        return (
+          <>
+            {levels.length > 1 ? (
+              <ModernRows>
+                <ModernRow
+                  title="Allow on battery"
+                  hint={lidClosedOverridesBattery
+                    ? "Doesn't apply while lid-closed mode is on — macOS disables sleep on both AC and battery."
+                    : "Off by default. Pauses keep-awake when unplugged so agents don't drain your battery."}
+                  icon={<BatteryCharging size={14} />}
+                  control={(
+                    <SettingsToggle
+                      checked={current.preferences.allowOnBattery === true}
+                      disabled={busy || !snapshot || lidClosedOverridesBattery}
+                      label="Allow keep-awake on battery"
+                      onChange={(next) => void toggleAllowOnBattery(next)}
+                    />
+                  )}
+                />
+              </ModernRows>
+            ) : null}
 
-      {keepAwakeEnabled && !current.levelError ? (
-        current.holdingLock ? (
-          <div className="ade-modern-note" data-tone="ok" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
-            <Coffee size={14} weight="fill" style={{ marginTop: 0 }} />
-            <span>
-              <strong>Keeping awake</strong>
-              {(() => {
-                const detail = current.holdingSummary?.replace(/^Keeping awake\b\s*/i, "").trim();
-                return detail ? ` ${detail}` : " while agents work";
-              })()}
-              {formatHoldingSince(current.holdingSince) ? ` (since ${formatHoldingSince(current.holdingSince)})` : ""}.
-            </span>
-          </div>
-        ) : current.pausedForBattery ? (
-          <div className="ade-modern-note" data-tone="warn" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
-            <BatteryCharging size={14} weight="fill" style={{ marginTop: 0 }} />
-            <span>
-              <strong>Paused on battery</strong> — plug in or turn on &ldquo;Allow on battery&rdquo; to resume keeping awake while agents work.
-            </span>
-          </div>
-        ) : (
-          <div className="ade-modern-note" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
-            <MoonStars size={14} style={{ marginTop: 0 }} />
-            <span>
-              {current.onBattery && !current.preferences.allowOnBattery
-                ? "On battery — keep-awake stays paused until plugged in."
-                : "Standing by — keeps awake only while agents are actively working."}
-            </span>
-          </div>
-        )
-      ) : null}
+            {keepAwakeEnabled && !current.levelError ? (
+              lidClosedOverridesBattery ? (
+                <div className="ade-modern-note" data-tone="ok" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
+                  <Laptop size={14} weight="fill" style={{ marginTop: 0 }} />
+                  <span>
+                    <strong>Keeping awake (lid-closed)</strong> — macOS sleep stays off on both AC and battery until you switch off lid-closed mode.
+                  </span>
+                </div>
+              ) : current.holdingLock ? (
+                <div className="ade-modern-note" data-tone="ok" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
+                  <Coffee size={14} weight="fill" style={{ marginTop: 0 }} />
+                  <span>
+                    <strong>Keeping awake</strong>
+                    {(() => {
+                      const detail = current.holdingSummary?.replace(/^Keeping awake\b\s*/i, "").trim();
+                      return detail ? ` ${detail}` : " while agents work";
+                    })()}
+                    {formatHoldingSince(current.holdingSince) ? ` (since ${formatHoldingSince(current.holdingSince)})` : ""}.
+                  </span>
+                </div>
+              ) : current.pausedForBattery ? (
+                <div className="ade-modern-note" data-tone="warn" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
+                  <BatteryCharging size={14} weight="fill" style={{ marginTop: 0 }} />
+                  <span>
+                    <strong>Paused on battery</strong> — plug in or turn on &ldquo;Allow on battery&rdquo; to resume keeping awake while agents work.
+                  </span>
+                </div>
+              ) : (
+                <div className="ade-modern-note" style={{ alignItems: "center" }} data-testid="keep-awake-live-status">
+                  <MoonStars size={14} style={{ marginTop: 0 }} />
+                  <span>
+                    {current.onBattery && !current.preferences.allowOnBattery
+                      ? "On battery — keep-awake stays paused until plugged in."
+                      : "Standing by — keeps awake only while agents are actively working."}
+                  </span>
+                </div>
+              )
+            ) : null}
+          </>
+        );
+      })()}
 
       {/*
         Rendered from what the machine reports, not from what ADE stored. The

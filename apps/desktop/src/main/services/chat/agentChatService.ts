@@ -5010,6 +5010,7 @@ async function replyToOpenCodePendingApproval(
  */
 const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_RETRIES = 3;
 const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_WAIT_MS = 75_000;
+const OPENCODE_ZEN_FREE_INTERRUPT_TIMEOUT_MS = 5_000;
 const OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL = "opencode_zen_free_rate_limited";
 const OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL = "opencode_zen_free_allowance";
 
@@ -5059,6 +5060,8 @@ type OpenCodeActiveTurn = {
   zenFreeRateLimitCount?: number;
   /** Cap timer that stops multi-hour 429 retry loops on `opencode_zen_free`. */
   zenFreeRateLimitTimer?: ReturnType<typeof setTimeout> | null;
+  /** True while the rate-limit cap is stopping the OpenCode execution before settling the turn. */
+  zenFreeRateLimitCapping?: boolean;
   /** Resolves when the turn has been settled (done emitted). */
   settled: Promise<void>;
   settle: () => void;
@@ -50181,24 +50184,84 @@ export function createAgentChatService(args: {
     runtime: OpenCodeRuntime,
     turn: OpenCodeActiveTurn,
   ): void => {
-    if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+    if (managed.runtime !== runtime || runtime.activeTurn !== turn || turn.zenFreeRateLimitCapping) return;
+    turn.zenFreeRateLimitCapping = true;
     clearOpenCodeZenFreeRateLimitTimer(turn);
     logger.warn("agent_chat.opencode_zen_free_rate_limit_capped", {
       sessionId: managed.session.id,
       modelId: runtime.modelDescriptor.id,
       turnId: turn.turnId,
     });
-    void runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).catch((interruptError) => {
-      logger.warn("agent_chat.opencode_zen_free_rate_limit_interrupt_failed", {
-        sessionId: managed.session.id,
-        turnId: turn.turnId,
-        error: interruptError instanceof Error ? interruptError.message : String(interruptError),
+    const finishCapped = (): void => {
+      if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+      finishOpenCodeTurn(managed, runtime, {
+        status: "failed",
+        error: new OpenCodeZenFreeRateLimitCappedError(runtime.modelDescriptor.displayName),
       });
-    });
-    finishOpenCodeTurn(managed, runtime, {
-      status: "failed",
-      error: new OpenCodeZenFreeRateLimitCappedError(runtime.modelDescriptor.displayName),
-    });
+    };
+    // Keep the chat busy until OpenCode acknowledges the interrupt (or we tear
+    // down the handle on timeout/failure) so a late `session.execution.interrupted`
+    // from this stopped execution can never end a replacement turn.
+    void (async () => {
+      let interruptSettled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const result = await Promise.race([
+          runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).then(() => "ok" as const),
+          turn.settled.then(() => "settled" as const),
+          new Promise<"timeout">((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), OPENCODE_ZEN_FREE_INTERRUPT_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+        interruptSettled = result === "ok" || result === "settled";
+      } catch (interruptError) {
+        logger.warn("agent_chat.opencode_zen_free_rate_limit_interrupt_failed", {
+          sessionId: managed.session.id,
+          turnId: turn.turnId,
+          error: interruptError instanceof Error ? interruptError.message : String(interruptError),
+        });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+      let sessionStillActive = !interruptSettled;
+      if (interruptSettled) {
+        const active = await runtime.handle.client.session.active().catch((activeError) => {
+          logger.warn("agent_chat.opencode_zen_free_rate_limit_active_check_failed", {
+            sessionId: managed.session.id,
+            turnId: turn.turnId,
+            error: activeError instanceof Error ? activeError.message : String(activeError),
+          });
+          return null;
+        });
+        if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+        sessionStillActive = !active || Boolean(active[runtime.handle.sessionId]);
+      }
+      if (sessionStillActive) {
+        let graceTimer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            turn.settled,
+            new Promise<void>((resolve) => {
+              graceTimer = setTimeout(resolve, 1_500);
+              graceTimer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (graceTimer) clearTimeout(graceTimer);
+        }
+        if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+        // Stop never produced a terminal SSE event: finish the turn and detach
+        // this runtime so a late `session.execution.interrupted` cannot end a new turn.
+        finishCapped();
+        if (managed.runtime === runtime) {
+          teardownRuntime(managed, "handle_close");
+        }
+        return;
+      }
+      finishCapped();
+    })();
   };
 
   const finishOpenCodeTurn = (
@@ -50892,6 +50955,13 @@ export function createAgentChatService(args: {
         finishOpenCodeTurn(managed, runtime, { status: "completed" });
         return;
       case "session.execution.failed":
+        if (runtime.activeTurn?.zenFreeRateLimitCapping) {
+          finishOpenCodeTurn(managed, runtime, {
+            status: "failed",
+            error: new OpenCodeZenFreeRateLimitCappedError(runtime.modelDescriptor.displayName),
+          });
+          return;
+        }
         // A compaction with nothing to compact yet is a note (the mapper drew
         // it from `session.compaction.failed`), not a failed turn.
         if (isOpenCodeNothingToCompact(event.data.error)) {
@@ -50901,6 +50971,13 @@ export function createAgentChatService(args: {
         finishOpenCodeTurn(managed, runtime, { status: "failed", error: event.data.error });
         return;
       case "session.execution.interrupted":
+        if (runtime.activeTurn?.zenFreeRateLimitCapping) {
+          finishOpenCodeTurn(managed, runtime, {
+            status: "failed",
+            error: new OpenCodeZenFreeRateLimitCappedError(runtime.modelDescriptor.displayName),
+          });
+          return;
+        }
         runtime.interrupted = true;
         finishOpenCodeTurn(managed, runtime, { status: "interrupted" });
         return;
@@ -50918,6 +50995,7 @@ export function createAgentChatService(args: {
 
     const turn = runtime.activeTurn;
     if (!turn) return;
+    if (turn.zenFreeRateLimitCapping) return;
     // Cap OpenCode Zen free-tier 429 retry loops so turns fail fast (~75s / 3
     // retries) with a "Switch free model" action instead of spinning for hours.
     if (

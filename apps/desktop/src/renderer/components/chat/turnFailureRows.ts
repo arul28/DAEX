@@ -179,7 +179,11 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
         continue;
       }
       const signature = failureSignature(event);
-      const usageLimit = classifyProviderFailure(event)?.kind === "rate_limit";
+      // Keep OpenCode Zen free-tier cap/allowance failures visible as a
+      // `TurnFailureLine` so the 1-click "Switch free model" action renders.
+      const isOpenCodeZenFreeLimit = event.detail === "opencode_zen_free_rate_limited"
+        || event.detail === "opencode_zen_free_allowance";
+      const usageLimit = classifyProviderFailure(event)?.kind === "rate_limit" && !isOpenCodeZenFreeLimit;
       let count = 1;
       // The newest attempt's prompt stays, so the prompt and the turn-end
       // line left on screen belong to the same turn. `open` is still set only

@@ -232,6 +232,17 @@ export function createBrainKeepAwakeService(
     if (!unsubscribePower) {
       unsubscribePower = powerSource.subscribe((event) => {
         if (event.kind === "power-change" || event.kind === "resume") {
+          // Drop any held wake lock immediately on battery transition rather
+          // than waiting behind an in-flight activity read.
+          const reading = event.kind === "power-change" ? event.power : (powerSource?.getPower() ?? null);
+          if (
+            state.preferences.level !== "never"
+            && !state.preferences.allowOnBattery
+            && isRunningOnBattery(reading)
+          ) {
+            if (lastActiveWorkCount > 0 || child !== null) pausedForBattery = true;
+            releaseBlocker();
+          }
           void refreshBlocker();
         }
       });
@@ -506,25 +517,31 @@ export function createBrainKeepAwakeService(
       readLidClosedActive(platform).catch((error: unknown) => warnProbeFailed("lid_closed", error)),
       readSystemSleepConfig({ platform }).catch((error: unknown) => warnProbeFailed("system_sleep", error)),
     ]);
+    const lidClosed = lidClosedActive === true;
     const holdingLock = child !== null;
     const onBattery = currentOnBattery();
-    const holdingSummary = holdingLock
-      ? (lastActiveWorkCount > 1
-        ? `Keeping awake (${lastActiveWorkCount} active)`
-        : "Keeping awake while agents work")
-      : pausedForBattery
-        ? "Paused on battery"
-        : null;
+    // macOS `pmset -a disablesleep 1` keeps sleep disabled on battery too, so
+    // never report "Paused on battery" while lid-closed mode is active.
+    const effectivePausedForBattery = pausedForBattery && !lidClosed;
+    const holdingSummary = lidClosed
+      ? "Keeping awake (lid-closed on AC and battery)"
+      : holdingLock
+        ? (lastActiveWorkCount > 1
+          ? `Keeping awake (${lastActiveWorkCount} active)`
+          : "Keeping awake while agents work")
+        : effectivePausedForBattery
+          ? "Paused on battery"
+          : null;
     return {
       preferences: { ...state.preferences },
       platform: platform === "darwin" ? "mac" : platform === "win32" ? "windows" : platform === "linux" ? "linux" : "other",
       lidClosedSupported: platform === "darwin",
-      lidClosedActive: lidClosedActive === true,
+      lidClosedActive: lidClosed,
       levelError: blockerError ?? levelUnsupportedError(),
       systemSleep,
       holdingLock,
       holdingSince: holdingLock ? holdingSince : null,
-      pausedForBattery,
+      pausedForBattery: effectivePausedForBattery,
       holdingSummary,
       onBattery,
     };

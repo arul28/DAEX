@@ -402,9 +402,14 @@ export class AccountMachineDirectoryService {
     const tokenTimeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.min(ACCOUNT_LIST_MACHINES_TOKEN_TIMEOUT_MS, options.timeoutMs)
       : ACCOUNT_LIST_MACHINES_TOKEN_TIMEOUT_MS;
+    const makeTokenTimeoutError = (): Error & { retryableRefreshTimeout: true } =>
+      Object.assign(
+        new Error(`${BRAND.NAME} couldn't refresh your account sign-in in time. Try again in a moment.`),
+        { retryableRefreshTimeout: true as const },
+      );
     const boundedGetAccessToken = async (tokenOptions?: { forceRefresh?: boolean }): Promise<string> => {
       if (options.signal?.aborted) {
-        throw new Error(`${BRAND.NAME} couldn't refresh your account sign-in in time. Try again in a moment.`);
+        throw makeTokenTimeoutError();
       }
       let timer: ReturnType<typeof setTimeout> | null = null;
       let onAbort: (() => void) | null = null;
@@ -418,12 +423,12 @@ export class AccountMachineDirectoryService {
           tokenPromise,
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => {
-              reject(new Error(`${BRAND.NAME} couldn't refresh your account sign-in in time. Try again in a moment.`));
+              reject(makeTokenTimeoutError());
             }, tokenTimeoutMs);
             timer.unref?.();
             if (options.signal) {
               onAbort = () => {
-                reject(new Error(`${BRAND.NAME} couldn't refresh your account sign-in in time. Try again in a moment.`));
+                reject(makeTokenTimeoutError());
               };
               options.signal.addEventListener("abort", onAbort, { once: true });
             }

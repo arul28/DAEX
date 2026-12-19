@@ -408,15 +408,23 @@ export function createKeepAwakeService(
 
   const snapshot = async (): Promise<KeepAwakeSnapshot> => {
     await syncLidClosed();
+    const systemSleep = await readSystemSleep();
+    // Read all live lock/battery fields together after async probes so a power
+    // transition during `readSystemSleep` cannot produce a torn snapshot.
     const holdingLock = blockerId !== null;
     const onBattery = isOnBattery();
-    const holdingSummary = holdingLock
-      ? (lastActiveTurns > 1
-        ? `Keeping awake (${lastActiveTurns} active)`
-        : "Keeping awake while agents work")
-      : pausedForBattery
-        ? "Paused on battery"
-        : null;
+    // macOS `pmset -a disablesleep 1` disables sleep on battery too, so never
+    // report "Paused on battery" while lid-closed mode is active.
+    const effectivePausedForBattery = pausedForBattery && !lidClosedActive;
+    const holdingSummary = lidClosedActive
+      ? "Keeping awake (lid-closed on AC and battery)"
+      : holdingLock
+        ? (lastActiveTurns > 1
+          ? `Keeping awake (${lastActiveTurns} active)`
+          : "Keeping awake while agents work")
+        : effectivePausedForBattery
+          ? "Paused on battery"
+          : null;
     return {
       preferences: { ...preferences },
       lidClosedSupported,
@@ -424,10 +432,10 @@ export function createKeepAwakeService(
       // The chosen level's own failure is the more specific of the two, so it
       // wins when both are set.
       levelError: levelError ?? blockerError,
-      systemSleep: await readSystemSleep(),
+      systemSleep,
       holdingLock,
       holdingSince: holdingLock ? holdingSince : null,
-      pausedForBattery,
+      pausedForBattery: effectivePausedForBattery,
       holdingSummary,
       onBattery,
     };
