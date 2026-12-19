@@ -90,6 +90,7 @@ function ChecksNote({ note }: { note: PrHeaderChecksNote }) {
 
 export type PrDetailHeaderProps = {
   pr: PrWithConflicts;
+  showRepository: boolean;
   activeTab: DetailTab;
   onSelectTab: (tab: DetailTab) => void;
   filesCount: number;
@@ -124,6 +125,7 @@ export type PrDetailHeaderProps = {
  */
 export const PrDetailHeader = React.memo(function PrDetailHeader({
   pr,
+  showRepository,
   activeTab,
   onSelectTab,
   filesCount,
@@ -186,9 +188,12 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
             <button
               type="button"
               onClick={openOnGitHub}
-              className="ade-pr-detail-header-number"
+              className="ade-pr-detail-header-number max-w-full"
               style={{ fontFamily: MONO_FONT, fontSize: 12.5, fontWeight: 600, color: COLORS.accent }}
             >
+              {showRepository ? (
+                <span className="min-w-0 break-all">{pr.repoOwner}/{pr.repoName}</span>
+              ) : null}
               #{pr.githubPrNumber}
               <ArrowSquareOut size={11} />
             </button>

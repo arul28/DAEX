@@ -1926,6 +1926,7 @@ function PrDetailPaneOnMachine({
       {/* ===== HEADER ===== */}
       <PrDetailHeader
         pr={pr}
+        showRepository={provisional}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         filesCount={files.length}
