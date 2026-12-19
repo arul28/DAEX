@@ -99,6 +99,9 @@ function makeMemoryFilesApi(
       };
     },
     writeText: async (args: FilesWriteTextArgs) => {
+      if (args.retry && args.retry.expectedText !== new TextDecoder().decode(store.get(args.path))) {
+        throw new Error("The file changed on disk");
+      }
       const offset = args.offset ?? 0;
       const chunk = args.encoding === "base64"
         ? new Uint8Array(Buffer.from(args.text, "base64"))
@@ -243,23 +246,26 @@ describe("interrupted editor saves", () => {
     expect(file.disk()).toBe("original");
   });
 
-  it("keeps typing after a queued Save dirty and protects another writer after retries stop", async () => {
+  it.each(["between saves", "after stopping retries"])("protects competing edits %s", async (when) => {
     const file = openDraft();
+    const otherWrite = () => file.api.writeText({ ...draftTarget, text: "from another editor" });
     file.edit("first");
     const first = file.save();
     file.edit("second");
     const second = file.save();
     file.edit("unsaved");
+    // The in-memory host writes synchronously, before returning its reply.
+    if (when === "between saves") await otherWrite();
     await Promise.all([first, second]);
-    expect(file.disk()).toBe("second");
-    expect(file.registry.getValue(draftTarget.tabId)).toBe("unsaved");
-    expect(file.dirty()).toBe(true);
-
-    vi.spyOn(file.api, "writeText").mockRejectedValueOnce(new Error("Remote target is not connected"));
-    await file.save();
-    file.notice()!.cancel();
-    await file.api.writeText({ ...draftTarget, text: "from another editor" });
-    await file.save();
+    if (when === "after stopping retries") {
+      expect(file.disk()).toBe("second");
+      expect(file.dirty()).toBe(true);
+      vi.spyOn(file.api, "writeText").mockRejectedValueOnce(new Error("Remote target is not connected"));
+      await file.save();
+      file.notice()!.cancel();
+      await otherWrite();
+      await file.save();
+    }
     expect(file.disk()).toBe("from another editor");
     expect(file.notice()?.copyText()).toBe("unsaved");
     expect(file.dirty()).toBe(true);

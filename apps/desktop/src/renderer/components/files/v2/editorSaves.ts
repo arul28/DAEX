@@ -105,9 +105,8 @@ export function createEditorSaves(
       running = true;
       try {
         const previous = sent;
-        const recovering = previous !== undefined;
         let streamed = false;
-        if (recovering) {
+        if (previous !== undefined) {
           // Fence off delayed requests before the read, including when a
           // conflict means no write follows. Never use a cached preview.
           const editorSave = { id, sequence: ++sequence };
@@ -147,12 +146,15 @@ export function createEditorSaves(
         let request = snapshot();
         for (;;) {
           const { version, text } = request;
-          // A different writer may have changed an earlier range while we read a later one.
-          if (!recovering || streamed || text !== expected || sent !== text || expected.includes("\uFFFD")) {
+          // Both a retry and a second Save queued behind a slow reply must
+          // compare against the last confirmed text. Verify streamed reads
+          // even for a no-op, since a writer could have changed an earlier range.
+          const checked = sent !== undefined;
+          if (!checked || streamed || text !== expected || sent !== text || expected.includes("\uFFFD")) {
             const editorSave = { id, sequence: ++sequence };
             sent = text;
             registry.markSaving(tabId, expected, text, editorSave);
-            await files.writeText(recovering
+            await files.writeText(checked
               ? { workspaceId, path, editorSave, retry: { expectedText: expected, text } }
               : { workspaceId, path, editorSave, text });
           }
