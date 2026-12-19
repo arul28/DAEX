@@ -752,7 +752,7 @@ struct WorkSideChatPanel: View {
 
 // MARK: - Main chat side
 
-extension WorkSessionDestinationView {
+extension WorkSessionDestinationContent {
   /// This destination is the side chat itself, inside its main chat's panel.
   var isSideChatSurface: Bool {
     sideChatParentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false

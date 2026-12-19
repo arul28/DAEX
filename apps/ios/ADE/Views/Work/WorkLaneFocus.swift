@@ -328,21 +328,88 @@ enum WorkSeenStore {
   static let key = "ade.work.seenAtBySessionId.v1"
   static let limit = 400
 
+  private static let cacheLock = NSLock()
+  /// Write-through in-memory cache for `UserDefaults.standard` so hot Work list
+  /// rebuilds (on main or utility threads) never hit CFPreferences/UserDefaults
+  /// or allocate 400 `Date` values on every rebuild.
+  private static var standardCache: [String: Date]?
+
   static func load(_ defaults: UserDefaults = .standard) -> [String: Date] {
+    if defaults === UserDefaults.standard {
+      cacheLock.lock()
+      if let cached = standardCache {
+        cacheLock.unlock()
+        return cached
+      }
+      cacheLock.unlock()
+      let raw = (defaults.dictionary(forKey: key) as? [String: Double]) ?? [:]
+      let loaded = raw.mapValues { Date(timeIntervalSince1970: $0) }
+      cacheLock.lock()
+      if standardCache == nil {
+        standardCache = loaded
+      }
+      let result = standardCache ?? loaded
+      cacheLock.unlock()
+      return result
+    }
     guard let raw = defaults.dictionary(forKey: key) as? [String: Double] else { return [:] }
     return raw.mapValues { Date(timeIntervalSince1970: $0) }
   }
 
   static func stamp(_ sessionIds: [String], at date: Date = Date(), defaults: UserDefaults = .standard) {
     guard !sessionIds.isEmpty else { return }
+    let validIds = sessionIds.filter { !$0.isEmpty && workCloudLaunchId(routeSessionId: $0) == nil }
+    guard !validIds.isEmpty else { return }
+    let timestamp = date.timeIntervalSince1970
+
+    if defaults === UserDefaults.standard {
+      var updatedDates: [String: Date]
+      cacheLock.lock()
+      if let cached = standardCache {
+        updatedDates = cached
+      } else {
+        cacheLock.unlock()
+        let raw = (defaults.dictionary(forKey: key) as? [String: Double]) ?? [:]
+        let loaded = raw.mapValues { Date(timeIntervalSince1970: $0) }
+        cacheLock.lock()
+        updatedDates = standardCache ?? loaded
+      }
+      for id in validIds {
+        updatedDates[id] = date
+      }
+      if updatedDates.count > limit {
+        updatedDates = Dictionary(
+          uniqueKeysWithValues: updatedDates
+            .sorted { $0.value > $1.value }
+            .prefix(limit)
+            .map { ($0.key, $0.value) }
+        )
+      }
+      standardCache = updatedDates
+      cacheLock.unlock()
+      let raw = updatedDates.mapValues { $0.timeIntervalSince1970 }
+      defaults.set(raw, forKey: key)
+      return
+    }
+
     var raw = (defaults.dictionary(forKey: key) as? [String: Double]) ?? [:]
     // A chat still starting on ADE Cloud has a route id no machine knows: nothing to mark.
-    for id in sessionIds where !id.isEmpty && workCloudLaunchId(routeSessionId: id) == nil {
-      raw[id] = date.timeIntervalSince1970
+    for id in validIds {
+      raw[id] = timestamp
     }
     if raw.count > limit {
       raw = Dictionary(uniqueKeysWithValues: raw.sorted { $0.value > $1.value }.prefix(limit).map { ($0.key, $0.value) })
     }
     defaults.set(raw, forKey: key)
+  }
+
+  /// Clears both the persisted store and the in-memory write-through cache.
+  static func clear(_ defaults: UserDefaults = .standard) {
+    if defaults === UserDefaults.standard {
+      cacheLock.lock()
+      standardCache = [:]
+      cacheLock.unlock()
+    }
+    defaults.removeObject(forKey: key)
   }
 }

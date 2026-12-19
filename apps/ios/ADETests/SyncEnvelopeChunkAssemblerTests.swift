@@ -297,4 +297,137 @@ final class SyncEnvelopeChunkAssemblerTests: XCTestCase {
       Data([0x01, 0x02, 0x03])
     )
   }
+
+  // MARK: - Single-pass Codable hot wire decode parity & SQLite cache/indexes
+
+  func testHotWireDecodeParityAcrossPlainDeflateChunkedAndOlderBrainFrames() throws {
+    let decoder = JSONDecoder()
+
+    // 1. Plain JSON changeset_batch missing batchId (older brain falls back to envelope requestId) + serverDbSiteId.
+    let changesetJSON = """
+      {"version":1,"type":"changeset_batch","requestId":"req-legacy-batch","payload":{"reason":"live","fromDbVersion":41,"toDbVersion":42,"serverDbSiteId":"site-abc","changes":[{"table":"lanes","pk":"010903616263","cid":"name","val":"Main","colVersion":1,"dbVersion":42,"siteId":"b00e9b92c864a27958669c1595fcb2c3","cl":1,"seq":0}]}}
+      """
+    let hotChangeset = try syncPreprocessIncomingHot(changesetJSON, decoder: decoder)
+    let legacyChangeset = try syncPreprocessIncoming(changesetJSON)
+    XCTAssertEqual(hotChangeset?.type, legacyChangeset?.type)
+    XCTAssertEqual(hotChangeset?.requestId, "req-legacy-batch")
+    if case .changesetBatch(let batch, let serverDbSiteId)? = hotChangeset?.decodedHotPayload {
+      XCTAssertEqual(batch.batchId, "req-legacy-batch")
+      XCTAssertEqual(serverDbSiteId, "site-abc")
+      XCTAssertEqual(batch.fromDbVersion, 41)
+      XCTAssertEqual(batch.toDbVersion, 42)
+      XCTAssertEqual(batch.changes.count, 1)
+      XCTAssertEqual(batch.changes[0].table, "lanes")
+    } else {
+      XCTFail("expected decoded .changesetBatch hot payload")
+    }
+
+    // 2. ADE1 binary deflated roster_delta (older brain omitting optional toolUse / historyGeneration).
+    let rosterPayloadData = Data("""
+      {"seq":7,"patched":[{"projectId":"p1","chats":[{"id":"c1","laneId":"l1","title":"Hello","status":"running","preview":"streaming"}]}]}
+      """.utf8)
+    let deflated = syncDeflateZlibForTesting(rosterPayloadData)
+    let binFrame = binaryFrame(
+      header: [
+        "version": 1,
+        "type": "roster_delta",
+        "compression": "deflate",
+        "uncompressedBytes": rosterPayloadData.count,
+      ],
+      body: deflated
+    )
+    let hotRoster = try syncPreprocessIncomingDataHot(binFrame, decoder: decoder)
+    let legacyRoster = try syncPreprocessIncomingData(binFrame)
+    XCTAssertEqual(hotRoster?.type, legacyRoster?.type)
+    if case .rosterDelta(let delta)? = hotRoster?.decodedHotPayload {
+      XCTAssertEqual(delta.seq, 7)
+      XCTAssertEqual(delta.patched?.first?.chats?.first?.id, "c1")
+      XCTAssertNil(delta.patched?.first?.chats?.first?.historyGeneration)
+      XCTAssertNil(delta.patched?.first?.chats?.first?.toolUse)
+    } else {
+      XCTFail("expected decoded .rosterDelta hot payload")
+    }
+
+    // 3. Chunked chat_subscribe frame preserves exact raw bytes & missing older-brain fields.
+    let subscribeEnvelope = Data("""
+      {"version":1,"type":"chat_subscribe","payload":{"sessionId":"s-1","events":[{"sessionId":"s-1","timestamp":"2026-06-01T10:00:00.000Z","sequence":1,"event":{"type":"user_message","text":"hi"}},{"sessionId":"s-1","timestamp":"2026-06-01T10:00:01.000Z","sequence":2,"event":{"type":"text","text":"hello","itemId":"m-1","turnId":"t-1"}}]}}
+      """.utf8)
+    let splitPoint = subscribeEnvelope.count / 2
+    let part0 = binaryFrame(
+      header: ["version": 1, "type": "envelope_chunk", "compression": "none", "chunkId": "chk-sub", "index": 0, "total": 2],
+      body: Data(subscribeEnvelope.prefix(splitPoint))
+    )
+    let part1 = binaryFrame(
+      header: ["version": 1, "type": "envelope_chunk", "compression": "none", "chunkId": "chk-sub", "index": 1, "total": 2],
+      body: Data(subscribeEnvelope.dropFirst(splitPoint))
+    )
+    var assembler = SyncEnvelopeChunkAssembler()
+    XCTAssertNil(try syncPreprocessIncomingHotWithChunkAssembly(binaryFrame: part0, text: "", decoder: decoder, chunkAssembler: &assembler))
+    let assembled = try syncPreprocessIncomingHotWithChunkAssembly(binaryFrame: part1, text: "", decoder: decoder, chunkAssembler: &assembler)
+    if case .chatSubscribe(let sub)? = assembled?.decodedHotPayload {
+      XCTAssertEqual(sub.sessionId, "s-1")
+      let snapshot = try XCTUnwrap(sub.snapshot)
+      XCTAssertNil(snapshot.historyGeneration)
+      XCTAssertEqual(snapshot.events.count, 2)
+      XCTAssertFalse(snapshot.events[0].raw.isEmpty)
+      XCTAssertFalse(snapshot.events[1].raw.isEmpty)
+    } else {
+      XCTFail("expected decoded .chatSubscribe hot payload after chunk assembly")
+    }
+  }
+
+  func testDatabaseSchemaCachePreparedStatementsAndCompositeIndexes() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ade-db-perf-parity-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let db = DatabaseService(baseURL: dir)
+    defer { db.close() }
+    XCTAssertNil(db.initializationError)
+
+    // Verify both additive non-unique composite indexes exist and are chosen by SQLite.
+    let sessionsPlan = db.queryExplainPlanDetailsForTesting(
+      "SELECT id FROM terminal_sessions WHERE lane_id = 'lane-1' AND archived_at IS NULL ORDER BY started_at DESC"
+    )
+    XCTAssertTrue(
+      sessionsPlan.contains { $0.contains("idx_terminal_sessions_lane_archived_started") },
+      "expected idx_terminal_sessions_lane_archived_started in plan: \(sessionsPlan)"
+    )
+
+    let changesPlan = db.queryExplainPlanDetailsForTesting(
+      "SELECT db_version FROM crsql_changes WHERE site_id = X'00' AND db_version > 0 ORDER BY db_version"
+    )
+    XCTAssertTrue(
+      changesPlan.contains { $0.contains("idx_crsql_changes_site_version") },
+      "expected idx_crsql_changes_site_version in plan: \(changesPlan)"
+    )
+
+    // Exercise prepared statement cache reuse + single-pass resume_metadata_json/spawn_lineage decode + PR queries.
+    try db.executeSqlForTesting("""
+      INSERT INTO projects (id, root_path, display_name, default_base_ref, created_at, last_opened_at)
+      VALUES ('proj-1', '/tmp/proj-1', 'Perf Project', 'main', '2026-06-01T10:00:00Z', '2026-06-01T10:00:00Z');
+      INSERT INTO lanes (id, project_id, name, lane_type, base_ref, branch_ref, worktree_path, status, created_at)
+      VALUES ('lane-1', 'proj-1', 'Primary', 'worktree', 'main', 'main', '/tmp/proj-1', 'active', '2026-06-01T10:00:00Z');
+      INSERT INTO terminal_sessions (id, lane_id, title, tool_type, started_at, transcript_path, status, resume_metadata_json)
+      VALUES (
+        'sess-1',
+        'lane-1',
+        'Perf test',
+        'claude-chat',
+        '2026-06-01T10:01:00Z',
+        '/tmp/proj-1/sess-1.log',
+        'running',
+        '{"spawnKind":"subagent","orchestrationParentSessionId":"parent-1"}'
+      );
+      """)
+    let firstSessions = db.fetchSessions()
+    let secondSessions = db.fetchSessions()
+    XCTAssertEqual(firstSessions.count, 1)
+    XCTAssertEqual(firstSessions, secondSessions)
+    XCTAssertEqual(firstSessions.first?.spawnKind, .subagent)
+    XCTAssertEqual(firstSessions.first?.orchestrationParentSessionId, "parent-1")
+    XCTAssertEqual(db.fetchPullRequestListItems(forLane: "lane-1").count, 0)
+    XCTAssertEqual(db.fetchPullRequestListItems().count, 0)
+  }
 }

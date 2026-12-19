@@ -278,6 +278,8 @@ create index if not exists idx_terminal_sessions_started_at on terminal_sessions
 
 create index if not exists idx_terminal_sessions_lane_started_at on terminal_sessions(lane_id, started_at desc);
 
+create index if not exists idx_terminal_sessions_lane_archived_started on terminal_sessions(lane_id, archived_at, started_at desc);
+
 alter table terminal_sessions add column resume_command text;
 
 alter table terminal_sessions add column resume_metadata_json text;

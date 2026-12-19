@@ -292,6 +292,7 @@ final class DatabaseService {
   }
 
   private func closeReadConnectionOnReadQueue() {
+    finalizeReadStatementsOnReadQueue()
     if let readDb {
       sqlite3_close_v2(readDb)
       self.readDb = nil
@@ -323,6 +324,30 @@ final class DatabaseService {
   private var db: OpaquePointer?
   private let encoder = JSONEncoder()
   private let decoder = JSONDecoder()
+  /// Bounded prepared-statement cache for the writer connection (`accessQueue`-confined).
+  private var writerStmtCache: [String: OpaquePointer] = [:]
+  private let writerStmtCacheLimit = 96
+  /// Bounded prepared-statement cache for the read-only connection (`readQueue`-confined).
+  private var readStmtCache: [String: OpaquePointer] = [:]
+  private let readStmtCacheLimit = 64
+  private let readStmtCacheGenerationState = OSAllocatedUnfairLock(initialState: 0)
+  private var lastReadStmtCacheGeneration = 0
+
+  /// Lock-protected schema cache shared by writer & read queues, invalidated on
+  /// DDL (`create`/`alter`/`drop`), bootstrap, close, and `resetReplica`.
+  private struct SchemaCacheState {
+    var knownTables: Set<String>? = nil
+    var knownColumns: [String: Set<String>] = [:]
+  }
+  private let schemaCacheState = OSAllocatedUnfairLock(initialState: SchemaCacheState())
+
+  private static let sharedIsoFormatterLock = NSLock()
+  private nonisolated(unsafe) static let sharedIsoFormatter = ISO8601DateFormatter()
+  private static func iso8601NowString() -> String {
+    sharedIsoFormatterLock.lock()
+    defer { sharedIsoFormatterLock.unlock() }
+    return sharedIsoFormatter.string(from: Date())
+  }
   private let fileManager: FileManager
   private let appURL: URL
   private let dbURL: URL
@@ -404,10 +429,86 @@ final class DatabaseService {
 
   private func closeLocked() {
     closeReadConnectionLocked()
+    finalizeWriterStatementsLocked()
+    invalidateSchemaCache()
     if let db {
       sqlite3_close(db)
       self.db = nil
     }
+  }
+
+  private func invalidateSchemaCache() {
+    schemaCacheState.withLock {
+      $0.knownTables = nil
+      $0.knownColumns.removeAll()
+    }
+    readStmtCacheGenerationState.withLock { $0 &+= 1 }
+  }
+
+  private func finalizeWriterStatementsLocked() {
+    for stmt in writerStmtCache.values {
+      sqlite3_finalize(stmt)
+    }
+    writerStmtCache.removeAll(keepingCapacity: false)
+  }
+
+  private func finalizeReadStatementsOnReadQueue() {
+    for stmt in readStmtCache.values {
+      sqlite3_finalize(stmt)
+    }
+    readStmtCache.removeAll(keepingCapacity: false)
+  }
+
+  private static func sqlMutatesSchema(_ sql: String) -> Bool {
+    let trimmed = sql.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return trimmed.hasPrefix("create ")
+      || trimmed.hasPrefix("alter ")
+      || trimmed.hasPrefix("drop ")
+      || trimmed.contains("create table")
+      || trimmed.contains("alter table")
+      || trimmed.contains("drop table")
+  }
+
+  private static func canCacheStatement(_ sql: String) -> Bool {
+    // Never cache temp-table statements (dropped & recreated per hydration), PRAGMAs, or EXPLAIN plans.
+    let lower = sql.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.contains("temp_") || lower.hasPrefix("pragma") || lower.hasPrefix("explain") { return false }
+    return true
+  }
+
+  private func takeCachedStatement(for sql: String, isReadHandle: Bool) -> OpaquePointer? {
+    if isReadHandle {
+      let currentGen = readStmtCacheGenerationState.withLock { $0 }
+      if lastReadStmtCacheGeneration != currentGen {
+        finalizeReadStatementsOnReadQueue()
+        lastReadStmtCacheGeneration = currentGen
+      }
+      return readStmtCache.removeValue(forKey: sql)
+    }
+    return writerStmtCache.removeValue(forKey: sql)
+  }
+
+  private func returnCachedStatement(_ stmt: OpaquePointer, for sql: String, isReadHandle: Bool) {
+    if isReadHandle {
+      let currentGen = readStmtCacheGenerationState.withLock { $0 }
+      if lastReadStmtCacheGeneration != currentGen {
+        sqlite3_finalize(stmt)
+        finalizeReadStatementsOnReadQueue()
+        lastReadStmtCacheGeneration = currentGen
+        return
+      }
+      if readStmtCache[sql] != nil || readStmtCache.count >= readStmtCacheLimit {
+        sqlite3_finalize(stmt)
+        return
+      }
+      readStmtCache[sql] = stmt
+      return
+    }
+    if writerStmtCache[sql] != nil || writerStmtCache.count >= writerStmtCacheLimit {
+      sqlite3_finalize(stmt)
+      return
+    }
+    writerStmtCache[sql] = stmt
   }
 
   /// Deletes this phone's replica and opens an empty one under a new site id,
@@ -596,6 +697,9 @@ final class DatabaseService {
            siteId: "?7", cl: "?8", seq: "?9", requireClockAdvance: true
          ))
       """
+      var lastSiteIdHex = ""
+      var lastSiteIdBlob = Data()
+      var hasLastSiteIdBlob = false
       for rawChange in changes {
         if shouldIgnoreIncomingSyncTable(rawChange.table) {
           continue
@@ -612,6 +716,15 @@ final class DatabaseService {
           continue
         }
         let change = normalizeIncomingChange(rawChange)
+        if !hasLastSiteIdBlob || change.siteId != lastSiteIdHex {
+          guard let decoded = Data(hex: change.siteId) else {
+            throw sqliteError("Invalid hex string for blob binding.")
+          }
+          lastSiteIdHex = change.siteId
+          lastSiteIdBlob = decoded
+          hasLastSiteIdBlob = true
+        }
+        let siteBlobToBind = lastSiteIdBlob
         let changed = try execute(sql) { statement in
           try bindText(change.table, to: statement, index: 1)
           try bindScalar(change.pk, to: statement, index: 2)
@@ -619,10 +732,10 @@ final class DatabaseService {
           try bindScalar(change.val, to: statement, index: 4)
           sqlite3_bind_int64(statement, 5, sqlite3_int64(change.colVersion))
           sqlite3_bind_int64(statement, 6, sqlite3_int64(change.dbVersion))
-          try bindHexBlob(change.siteId, to: statement, index: 7)
+          try bindBlob(siteBlobToBind, to: statement, index: 7)
           sqlite3_bind_int64(statement, 8, sqlite3_int64(change.cl))
           sqlite3_bind_int64(statement, 9, sqlite3_int64(change.seq))
-          try bindHexBlob(cachedSiteIdHex, to: statement, index: 10)
+          try bindBlob(cachedSiteIdBlob, to: statement, index: 10)
         }
         appliedCount += changed
         if changed > 0 {
@@ -953,7 +1066,7 @@ final class DatabaseService {
 
     let orderedLanes = lanes.sorted { $0.createdAt < $1.createdAt }
     let orderedLaneIds = Set(orderedLanes.map(\.id))
-    let snapshotUpdatedAt = ISO8601DateFormatter().string(from: Date())
+    let snapshotUpdatedAt = Self.iso8601NowString()
     let hydratedSnapshots = (snapshots ?? orderedLanes.map { lane in
       LaneListSnapshot(
         lane: lane,
@@ -1197,7 +1310,7 @@ final class DatabaseService {
     guard fetchLaneDetailLocked(laneId: detail.lane.id) != detail else { return }
 
     let encodedDetail = try encodeJsonString(detail)
-    let updatedAt = ISO8601DateFormatter().string(from: Date())
+    let updatedAt = Self.iso8601NowString()
     _ = try execute("""
       insert into lane_detail_snapshots(
         lane_id, detail_json, updated_at
@@ -1843,7 +1956,7 @@ final class DatabaseService {
           try bindOptionalJson(snapshot.comments, to: statement, index: 6)
           try bindOptionalJson(snapshot.files, to: statement, index: 7)
           try bindOptionalJson(snapshot.commits, to: statement, index: 8)
-          try bindText(snapshot.updatedAt ?? ISO8601DateFormatter().string(from: Date()), to: statement, index: 9)
+          try bindText(snapshot.updatedAt ?? Self.iso8601NowString(), to: statement, index: 9)
         }
       }
 
@@ -2001,7 +2114,7 @@ final class DatabaseService {
         }
       }
 
-      let timestamp = ISO8601DateFormatter().string(from: Date())
+      let timestamp = Self.iso8601NowString()
       for workspace in workspaces {
         _ = try execute(
           """
@@ -2064,7 +2177,7 @@ final class DatabaseService {
       try bindText(parentPath, to: statement, index: 2)
       sqlite3_bind_int(statement, 3, includeHidden ? 1 : 0)
       try bindText(json, to: statement, index: 4)
-      try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 5)
+      try bindText(Self.iso8601NowString(), to: statement, index: 5)
     }
   }
 
@@ -2113,7 +2226,7 @@ final class DatabaseService {
       try bindText(workspaceId, to: statement, index: 1)
       try bindText(path, to: statement, index: 2)
       try bindText(json, to: statement, index: 3)
-      try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 4)
+      try bindText(Self.iso8601NowString(), to: statement, index: 4)
     }
   }
 
@@ -2159,7 +2272,7 @@ final class DatabaseService {
       try bindText(path, to: statement, index: 2)
       try bindText(mode, to: statement, index: 3)
       try bindText(json, to: statement, index: 4)
-      try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 5)
+      try bindText(Self.iso8601NowString(), to: statement, index: 5)
     }
   }
 
@@ -2205,7 +2318,7 @@ final class DatabaseService {
       try bindText(workspaceId, to: statement, index: 1)
       try bindText(path, to: statement, index: 2)
       try bindText(json, to: statement, index: 3)
-      try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 4)
+      try bindText(Self.iso8601NowString(), to: statement, index: 4)
     }
   }
 
@@ -2308,8 +2421,57 @@ final class DatabaseService {
     }.first
   }
 
+  /// Single-pass decoder combining `TerminalResumeMetadata` and
+  /// `TerminalSpawnLineage` from one `resume_metadata_json` parse instead of
+  /// decoding the same JSON column twice per session row.
+  private struct CombinedResumeMetadataAndLineage: Decodable {
+    let resumeMetadata: TerminalResumeMetadata?
+    let spawnLineage: TerminalSpawnLineage?
+
+    private enum CodingKeys: String, CodingKey {
+      case provider, targetKind, targetId, launch, target, permissionMode
+      case orchestrationParentSessionId, launchedBySessionId, spawnKind
+    }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      let rawOrch = (try? c.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)) ?? nil
+      let rawLaunched = (try? c.decodeIfPresent(String.self, forKey: .launchedBySessionId)) ?? nil
+      let trimmedOrch = rawOrch?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let trimmedLaunched = rawLaunched?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let spawnKind = (try? c.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)) ?? nil
+
+      spawnLineage = TerminalSpawnLineage(
+        orchestrationParentSessionId: trimmedOrch?.isEmpty == false ? trimmedOrch : nil,
+        launchedBySessionId: trimmedLaunched?.isEmpty == false ? trimmedLaunched : nil,
+        spawnKind: spawnKind
+      )
+
+      if let provider = try? c.decode(String.self, forKey: .provider),
+         let targetKind = try? c.decode(String.self, forKey: .targetKind),
+         let launch = try? c.decode(TerminalResumeLaunchConfig.self, forKey: .launch) {
+        resumeMetadata = TerminalResumeMetadata(
+          provider: provider,
+          targetKind: targetKind,
+          targetId: (try? c.decodeIfPresent(String.self, forKey: .targetId)) ?? nil,
+          launch: launch,
+          target: (try? c.decodeIfPresent(String.self, forKey: .target)) ?? nil,
+          permissionMode: (try? c.decodeIfPresent(String.self, forKey: .permissionMode)) ?? nil,
+          orchestrationParentSessionId: rawOrch,
+          launchedBySessionId: rawLaunched,
+          spawnKind: spawnKind
+        )
+      } else {
+        resumeMetadata = nil
+      }
+    }
+  }
+
   private func sessionRow(from statement: OpaquePointer) -> SessionRow {
-    SessionRow(
+    let rawResumeJson = stringValue(statement, index: 21)
+    let combinedResume = decodeJson(rawResumeJson, as: CombinedResumeMetadataAndLineage.self)
+    let activeDecoder = isOnReadQueue ? readDecoder : decoder
+    return SessionRow(
       id: stringValue(statement, index: 0) ?? "",
       laneId: stringValue(statement, index: 1) ?? "",
       laneName: stringValue(statement, index: 2) ?? "",
@@ -2331,8 +2493,8 @@ final class DatabaseService {
       summary: stringValue(statement, index: 18),
       runtimeState: stringValue(statement, index: 19) ?? runtimeState(for: stringValue(statement, index: 10) ?? "unknown"),
       resumeCommand: stringValue(statement, index: 20),
-      resumeMetadata: decodeJson(stringValue(statement, index: 21), as: TerminalResumeMetadata.self),
-      spawnLineage: decodeJson(stringValue(statement, index: 21), as: TerminalSpawnLineage.self),
+      resumeMetadata: combinedResume?.resumeMetadata,
+      spawnLineage: combinedResume?.spawnLineage,
       chatIdleSinceAt: stringValue(statement, index: 22),
       chatSessionId: stringValue(statement, index: 23),
       pendingInputItemId: stringValue(statement, index: 24),
@@ -2352,7 +2514,7 @@ final class DatabaseService {
       activityStatus: decodeJson(stringValue(statement, index: 38), as: SessionActivityReport.self),
       activityStatusChangedAt: stringValue(statement, index: 39),
       lastActivityAt: stringValue(statement, index: 40),
-      workGroup: SessionWorkGroupCoding.decode(stringValue(statement, index: 41))
+      workGroup: SessionWorkGroupCoding.decode(stringValue(statement, index: 41), using: activeDecoder)
     )
   }
 
@@ -3165,7 +3327,7 @@ final class DatabaseService {
         try bindOptionalJson(commentsToStore, to: statement, index: 6)
         try bindOptionalJson(filesToStore, to: statement, index: 7)
         try bindOptionalJson(snapshot.commits, to: statement, index: 8)
-        try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 9)
+        try bindText(Self.iso8601NowString(), to: statement, index: 9)
       }
     }
   }
@@ -3181,6 +3343,14 @@ final class DatabaseService {
     try withLock {
       try exec(sql)
       notifyDidChange()
+    }
+  }
+
+  func queryExplainPlanDetailsForTesting(_ sql: String) -> [String] {
+    withReadLock {
+      query("EXPLAIN QUERY PLAN \(sql)") { stmt in
+        stringValue(stmt, index: 3) ?? ""
+      }
     }
   }
 
@@ -3212,6 +3382,7 @@ final class DatabaseService {
     let bootstrapSQL = try loadBootstrapSQL()
     try executeBootstrapSQL(bootstrapSQL)
     try ensureHydrationProjectionColumns()
+    try ensurePerformanceIndexes()
     try ensureSyncMetadataTables()
     try ensureCrrTables()
     try repairPullRequestProjectionIntegrity()
@@ -3253,6 +3424,12 @@ final class DatabaseService {
               where pull_requests.id = \(tableName).pr_id
            )
       """)
+    }
+  }
+
+  private func ensurePerformanceIndexes() throws {
+    if hasTable(named: "terminal_sessions") {
+      try run("create index if not exists idx_terminal_sessions_lane_archived_started on terminal_sessions(lane_id, archived_at, started_at desc)")
     }
   }
 
@@ -3956,9 +4133,16 @@ final class DatabaseService {
 
   private func tableHasColumn(tableName: String, columnName: String) -> Bool {
     let normalizedColumnName = columnName.lowercased()
-    return query("pragma table_info('\(tableName.replacingOccurrences(of: "'", with: "''"))')") { statement in
-      (stringValue(statement, index: 1) ?? "").lowercased()
-    }.contains(normalizedColumnName)
+    if let cached = schemaCacheState.withLock({ $0.knownColumns[tableName] }) {
+      return cached.contains(normalizedColumnName)
+    }
+    let columns = Set(
+      query("pragma table_info('\(tableName.replacingOccurrences(of: "'", with: "''"))')") { statement in
+        (stringValue(statement, index: 1) ?? "").lowercased()
+      }
+    )
+    schemaCacheState.withLock { $0.knownColumns[tableName] = columns }
+    return columns.contains(normalizedColumnName)
   }
 
   private func forceSiteId(_ siteId: String) throws {
@@ -4110,7 +4294,7 @@ final class DatabaseService {
       throw sqliteError(SyncHydrationMessaging.waitingForProjectData)
     }
 
-    let now = ISO8601DateFormatter().string(from: Date())
+    let now = Self.iso8601NowString()
     let displayName = nonEmpty(project.displayName)
       ?? rootPath.split(separator: "/").last.map(String.init)
       ?? "Project"
@@ -4275,13 +4459,16 @@ final class DatabaseService {
   }
 
   private func hasTable(named tableName: String) -> Bool {
-    querySingle(
-      "select 1 from sqlite_master where type = 'table' and name = ? limit 1",
-      bind: { [self] statement in
-        try self.bindText(tableName, to: statement, index: 1)
-      },
-      map: { _ in true }
-    ) ?? false
+    if let known = schemaCacheState.withLock({ $0.knownTables }) {
+      return known.contains(tableName)
+    }
+    let tables = Set(
+      query("select name from sqlite_master where type = 'table'") { statement in
+        stringValue(statement, index: 0) ?? ""
+      }
+    )
+    schemaCacheState.withLock { $0.knownTables = tables }
+    return tables.contains(tableName)
   }
 
   private func prepareTemporaryIdTable(named tableName: String, ids: [String]) throws {
@@ -4351,6 +4538,10 @@ final class DatabaseService {
       }
       throw sqliteError(message)
     }
+    if Self.sqlMutatesSchema(sql) {
+      finalizeWriterStatementsLocked()
+      invalidateSchemaCache()
+    }
   }
 
   private func exec(_ sql: String) throws {
@@ -4389,11 +4580,26 @@ final class DatabaseService {
 
   private func execute(_ sql: String, bind: (OpaquePointer) throws -> Void) throws -> Int {
     guard let db else { throw sqliteError("Database is not open.") }
-    var statement: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-      throw sqliteError(sqliteMessage(db))
+    let cacheable = Self.canCacheStatement(sql)
+    let statement: OpaquePointer
+    if cacheable, let cached = takeCachedStatement(for: sql, isReadHandle: false) {
+      statement = cached
+    } else {
+      var prepared: OpaquePointer?
+      guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
+        throw sqliteError(sqliteMessage(db))
+      }
+      statement = prepared
     }
-    defer { sqlite3_finalize(statement) }
+    defer {
+      sqlite3_reset(statement)
+      sqlite3_clear_bindings(statement)
+      if cacheable {
+        returnCachedStatement(statement, for: sql, isReadHandle: false)
+      } else {
+        sqlite3_finalize(statement)
+      }
+    }
     try bind(statement)
     let result = sqlite3_step(statement)
     guard result == SQLITE_DONE || result == SQLITE_ROW else {
@@ -4408,11 +4614,28 @@ final class DatabaseService {
 
   private func query<T>(with handle: OpaquePointer?, _ sql: String, bind: ((OpaquePointer) throws -> Void)? = nil, map: (OpaquePointer) -> T) -> [T] {
     guard let handle else { return [] }
-    var statement: OpaquePointer?
-    guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-      return []
+    let isReadHandle = isOnReadQueue && handle == readDb
+    let isWriterHandle = !isOnReadQueue && handle == db
+    let cacheable = (isReadHandle || isWriterHandle) && Self.canCacheStatement(sql)
+    let statement: OpaquePointer
+    if cacheable, let cached = takeCachedStatement(for: sql, isReadHandle: isReadHandle) {
+      statement = cached
+    } else {
+      var prepared: OpaquePointer?
+      guard sqlite3_prepare_v2(handle, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
+        return []
+      }
+      statement = prepared
     }
-    defer { sqlite3_finalize(statement) }
+    defer {
+      sqlite3_reset(statement)
+      sqlite3_clear_bindings(statement)
+      if cacheable {
+        returnCachedStatement(statement, for: sql, isReadHandle: isReadHandle)
+      } else {
+        sqlite3_finalize(statement)
+      }
+    }
     do {
       try bind?(statement)
     } catch {
@@ -4447,16 +4670,20 @@ final class DatabaseService {
     }
   }
 
-  private func bindHexBlob(_ value: String, to statement: OpaquePointer, index: Int32) throws {
-    guard let data = Data(hex: value) else {
-      throw sqliteError("Invalid hex string for blob binding.")
-    }
+  private func bindBlob(_ data: Data, to statement: OpaquePointer, index: Int32) throws {
     try data.withUnsafeBytes { rawBuffer in
       let bytes = rawBuffer.baseAddress
       if sqlite3_bind_blob(statement, index, bytes, Int32(data.count), sqliteTransient) != SQLITE_OK {
         throw sqliteError(sqliteMessage(sqlite3_db_handle(statement)))
       }
     }
+  }
+
+  private func bindHexBlob(_ value: String, to statement: OpaquePointer, index: Int32) throws {
+    guard let data = Data(hex: value) else {
+      throw sqliteError("Invalid hex string for blob binding.")
+    }
+    try bindBlob(data, to: statement, index: index)
   }
 
   private func bindScalar(_ value: SyncScalarValue, to statement: OpaquePointer, index: Int32) throws {
@@ -4560,9 +4787,7 @@ final class DatabaseService {
   }
 
   private func tableExists(_ name: String) -> Bool {
-    queryInt64("select 1 from sqlite_master where type = 'table' and name = ? limit 1") { [self] statement in
-      try self.bindText(name, to: statement, index: 1)
-    } != nil
+    hasTable(named: name)
   }
 
   private func parseAlterTableTarget(_ sql: String) -> String? {
@@ -4627,6 +4852,7 @@ final class DatabaseService {
     """)
     try run("create unique index if not exists idx_crsql_changes_unique on crsql_changes([table], pk, cid, db_version, site_id, cl, seq)")
     try run("create index if not exists idx_crsql_changes_version on crsql_changes(db_version, cl, seq)")
+    try run("create index if not exists idx_crsql_changes_site_version on crsql_changes(site_id, db_version, cl, seq)")
     // `idx_crsql_changes_unique` leads with ([table], pk), so it already serves
     // every per-row lookup; a second index on that prefix only added a B-tree
     // write to every synced change (ADE-IOS-1C).
@@ -4879,8 +5105,9 @@ final class DatabaseService {
         ? persistedChangesForRow(table: first.table, pk: first.pk)
         : rowChanges
       let effectiveRowChanges = materializationChanges.isEmpty ? rowChanges : materializationChanges
+      let sortedRowChanges = effectiveRowChanges.sorted(by: sortChanges)
 
-      if rowChangesRepresentDeletedRow(effectiveRowChanges, in: tableInfo, primaryKeyColumn: primaryKeyColumn) {
+      if rowChangesRepresentDeletedRow(sortedRowChanges: sortedRowChanges, in: tableInfo, primaryKeyColumn: primaryKeyColumn) {
         if existingRow != nil {
           try deleteRow(in: tableInfo, pkPairs: pkPairs)
         }
@@ -4890,7 +5117,7 @@ final class DatabaseService {
       var finalRow = existingRow
       var sawDelete = false
 
-      for change in effectiveRowChanges.sorted(by: sortChanges) {
+      for change in sortedRowChanges {
         if isDeleteColumnId(change.cid) {
           finalRow = nil
           sawDelete = true
@@ -5326,11 +5553,11 @@ final class DatabaseService {
   }
 
   private func rowChangesRepresentDeletedRow(
-    _ rowChanges: [CrsqlChangeRow],
+    sortedRowChanges rowChanges: [CrsqlChangeRow],
     in tableInfo: SyncTableInfo,
     primaryKeyColumn: String
   ) -> Bool {
-    if let latestChange = rowChanges.sorted(by: sortChanges).last, isDeleteColumnId(latestChange.cid) {
+    if let latestChange = rowChanges.last, isDeleteColumnId(latestChange.cid) {
       return true
     }
 

@@ -93,7 +93,44 @@ final class MachineFleet: ObservableObject {
     /// Its chats, sessions and lanes show in the project's lists
     /// (`fleetMachineListsWork`).
     var listsWork: Bool = false
+    /// Monotonic counter for live-meta-only streaming updates (preview /
+    /// `lastActivityAt` that did not change structure or order). Excluded from
+    /// structural `Equatable` so live streaming never triggers fleet-wide
+    /// deep equality or UI invalidation.
+    var liveMetaRevision: Int = 0
     var id: String { machineKey }
+
+    /// Structural equality: excludes volatile heartbeat/frame telemetry
+    /// (`lastUpdateAt`, `liveMetaRevision`) and uses `rosterRevision` as an
+    /// O(1) guard for live rosters instead of deep-comparing thousands of
+    /// `RemoteRosterChat` structs on every fleet publish.
+    static func == (lhs: Machine, rhs: Machine) -> Bool {
+      guard lhs.machineKey == rhs.machineKey,
+            lhs.name == rhs.name,
+            lhs.state == rhs.state,
+            lhs.rosterRevision == rhs.rosterRevision,
+            lhs.isPinned == rhs.isPinned,
+            lhs.isWanted == rhs.isWanted,
+            lhs.isParked == rhs.isParked,
+            lhs.isDisconnectedByUser == rhs.isDisconnectedByUser,
+            lhs.gaveUp == rhs.gaveUp,
+            lhs.routeKind == rhs.routeKind,
+            lhs.appVersion == rhs.appVersion,
+            lhs.updateFacts == rhs.updateFacts,
+            lhs.hostLiveUpdating == rhs.hostLiveUpdating,
+            lhs.isCloud == rhs.isCloud,
+            lhs.listsWork == rhs.listsWork,
+            lhs.projects.count == rhs.projects.count
+      else { return false }
+      // Resting/saved cloud rosters (and synthetic zero-revision fixtures) have
+      // `rosterRevision == 0` (or swap to saved copies while offline), so compare
+      // their project slices directly. Live connected rosters bump
+      // `rosterRevision` on every structural mutation.
+      if lhs.rosterRevision == 0 || (lhs.isCloud && lhs.state != .live) {
+        return lhs.projects == rhs.projects
+      }
+      return true
+    }
   }
 
   /// How long a machine that lost its link keeps its rows listed, so a short
@@ -1126,7 +1163,8 @@ final class MachineFleet: ObservableObject {
           notLiveSince: notLiveSince[key],
           now: now,
           window: effectiveWorkListReconnectWindow
-        )
+        ),
+        liveMetaRevision: connection.liveMetaRevision
       )
     }
     scheduleReconnectWindowEnd(machines: next, now: now)

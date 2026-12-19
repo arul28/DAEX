@@ -149,10 +149,13 @@ func workRemoteMachineRepos(
   var repos: [WorkRemoteMachineRepo] = []
   for machine in machines {
     let copies = account?.onMachine(machine.machineKey) ?? (ids: [], main: nil)
+    let needsSavedProjectsCompare = machine.isCloud && (machine.rosterRevision == 0 || machine.state != .live)
     let memoKey = WorkRemoteRepoMemoKey(
       machineKey: machine.machineKey,
       machineName: machine.name,
-      projects: machine.projects,
+      rosterRevision: machine.rosterRevision,
+      projectCount: machine.projects.count,
+      savedProjects: needsSavedProjectsCompare ? machine.projects : nil,
       identity: identity,
       folderKey: folderKey,
       accountHost: account?.host,
@@ -203,13 +206,18 @@ private func workRemoteMachineRepo(
   )
 }
 
-/// Everything one machine's `workRemoteMachineRepo` reads. `projects` is the
-/// machine's roster array, which the fleet hands over unchanged between
-/// roster deltas, so an unchanged machine compares in constant time.
+/// Everything one machine's `workRemoteMachineRepo` reads. Keyed on the
+/// monotonic `rosterRevision` instead of `[RemoteRosterProject]` so unchanged
+/// live machines compare in O(1) on every `WorkRootSyncInputs.init` instead of
+/// deep-comparing thousands of `RemoteRosterChat` structs. Resting/saved cloud
+/// machines keep `savedProjects` because their saved snapshots hold
+/// `rosterRevision == 0`.
 private struct WorkRemoteRepoMemoKey: Equatable {
   let machineKey: String
   let machineName: String
-  let projects: [RemoteRosterProject]
+  let rosterRevision: Int
+  let projectCount: Int
+  let savedProjects: [RemoteRosterProject]?
   let identity: String?
   let folderKey: String?
   let accountHost: String?
@@ -221,6 +229,10 @@ private struct WorkRemoteRepoMemoKey: Equatable {
 /// The last repo per machine: `WorkRootSyncInputs` asks on every SyncService
 /// publish.
 private let workRemoteRepoMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, WorkRemoteMachineRepo?>(capacity: 16)
+
+func resetWorkRemoteRepoMemoForTesting() {
+  workRemoteRepoMemo.removeAll()
+}
 
 /// The account project of the focused folder, for `workRemoteMachineRepos`.
 struct WorkAccountCopies {

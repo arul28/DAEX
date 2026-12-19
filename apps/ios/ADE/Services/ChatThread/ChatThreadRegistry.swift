@@ -79,7 +79,17 @@ final class ChatThreadRegistry {
   @discardableResult
   func model(for key: ChatThreadKey) -> ChatThreadModel {
     touch(key)
-    if let existing = models[key] { return existing }
+    if let existing = models[key] {
+      // If a warm unattached engine accumulated deferred live work while in
+      // the background, start folding it before the destination mounts so the
+      // first paint has current rows without waiting for `onAppear`.
+      if (attachCounts[key] ?? 0) == 0 {
+        Task(priority: .userInitiated) { [engine = existing.engine] in
+          await engine.flush()
+        }
+      }
+      return existing
+    }
     let model = makeModel(key: key)
     Task(priority: .userInitiated) { [engine = model.engine] in
       await engine.loadCache()
@@ -105,16 +115,32 @@ final class ChatThreadRegistry {
     Array(attachCounts.keys)
   }
 
-  /// A view is showing this chat: never evict it while attached.
+  /// A view is showing this chat: never evict it while attached, and flush any
+  /// deferred background log work synchronously on the engine before first paint.
   func attach(_ key: ChatThreadKey) -> ChatThreadModel {
-    attachCounts[key, default: 0] += 1
-    return model(for: key)
+    let previousCount = attachCounts[key] ?? 0
+    attachCounts[key] = previousCount + 1
+    let attachedModel = model(for: key)
+    if previousCount == 0 {
+      if catchUps[key] == nil {
+        flushLiveBatch(for: key)
+      }
+      Task(priority: .userInitiated) { [engine = attachedModel.engine] in
+        await engine.setAttached(true)
+      }
+    }
+    return attachedModel
   }
 
   func detach(_ key: ChatThreadKey) {
     guard let count = attachCounts[key] else { return }
     if count <= 1 {
       attachCounts.removeValue(forKey: key)
+      if let engine = models[key]?.engine {
+        Task(priority: .utility) {
+          await engine.setAttached(false)
+        }
+      }
     } else {
       attachCounts[key] = count - 1
     }
@@ -343,6 +369,18 @@ final class ChatThreadRegistry {
         }
         await self.fetchOlderPage(key: key, engine: engine, request: request)
       }
+    case .resumeState(let resumePoint, let hasLiveTurn):
+      guard models[key] != nil else { return }
+      if let resumePoint {
+        resumePoints[key] = resumePoint
+      } else {
+        resumePoints.removeValue(forKey: key)
+      }
+      if hasLiveTurn {
+        liveTurnKeys.insert(key)
+      } else if liveTurnKeys.remove(key) != nil {
+        trimToWarmLimit()
+      }
     }
   }
 
@@ -398,7 +436,8 @@ final class ChatThreadRegistry {
   // MARK: - Internals
 
   private func makeModel(key: ChatThreadKey) -> ChatThreadModel {
-    let engine = ChatThreadEngine(key: key, store: store) { [weak self] signal in
+    let initiallyAttached = (attachCounts[key] ?? 0) > 0
+    let engine = ChatThreadEngine(key: key, store: store, initiallyAttached: initiallyAttached) { [weak self] signal in
       Task { @MainActor in
         self?.handle(signal, key: key)
       }
