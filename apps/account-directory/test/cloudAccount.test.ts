@@ -57,6 +57,7 @@ import { replaceMachineCopies } from "../src/accountProjects/store";
 import { cloneOriginOf, projectKeysOf } from "../src/cloud/repositoryAddresses";
 import { gzipSync } from "node:zlib";
 import { ctoBotIdFor, ctoBotScopeFor } from "../../desktop/src/shared/botRegistry";
+import { stubCloudMac } from "./cloudMacFixture";
 import { openMigratedMemoryDb } from "./sqliteD1";
 
 /**
@@ -15025,56 +15026,14 @@ describe("Pricing v3's ad price", () => {
   });
   describe("a DAEX Cloud Mac", () => {
     const MAC = "mac0123456789abcdef0123456789abcdef";
-    const session: Row = { id: "ses_mac", state: "ready", label: `adem:${MAC}` };
     const t0 = NOW;
-    /** NoMac's reads of the session, and the boot jobs asked for (their idempotency keys). */
-    let reads = 0;
-    let bootKeys: string[] = [];
-    let extensions: unknown[];
-    let extendStatus: number;
+    let provider: ReturnType<typeof stubCloudMac>;
+    let session: Row;
 
     beforeEach(() => {
-      reads = 0;
-      bootKeys = [];
-      extensions = [];
-      extendStatus = 200;
-      Object.assign(session, { activity: null, state: "ready", ready_at: new Date(t0 - MINUTE).toISOString(), created_at: new Date(t0 - 2 * MINUTE).toISOString(), shutdown_at: null });
-      Object.assign(harness.env, { NOMAC_API_KEY: "nmk_test", MAC_COMPUTERS: "all" });
       setting("mac_computers", "all");
-      // NoMac's Mac API: the one session, read and listed. Anything else (the drive upkeep) is refused.
-      const network = globalThis.fetch;
-      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input instanceof Request ? input.url : input);
-        if (!url.startsWith("https://nomac.app/")) return network(input, init);
-        const call = `${init?.method ?? "GET"} ${url.replace("https://nomac.app/api/v1", "")}`;
-        if (call === "GET /mac/sessions/ses_mac") {
-          reads += 1;
-          return new Response(JSON.stringify({ session }), { status: 200 });
-        }
-        const key = new Headers(init?.headers).get("idempotency-key") ?? "";
-        if (call === "POST /mac/sessions/ses_mac/extend") {
-          const body = JSON.parse(String(init?.body));
-          extensions.push(body);
-          if (extendStatus !== 200) {
-            const code = extendStatus === 409 ? "session_not_running" : extendStatus === 400 ? "invalid_request" : "unavailable";
-            return Response.json({ error: { code } }, { status: extendStatus });
-          }
-          const deadline = (session.activity as { hard_deadline_at: number }).hard_deadline_at;
-          session.activity = { hard_deadline_at: deadline + body.minutes * MINUTE };
-          return Response.json({ session });
-        }
-        if (call.startsWith("POST /mac/sessions/ses_mac/jobs?") && key.startsWith("ade-mac-boot-")) {
-          bootKeys.push(key);
-          return new Response(JSON.stringify({ job: { id: "job_boot", state: "exited", exit_code: 0 } }), { status: 200 });
-        }
-        if (call.startsWith("GET /mac/sessions?")) return new Response(JSON.stringify({ sessions: [session] }), { status: 200 });
-        // A stop: the session ends.
-        if (call === "DELETE /mac/sessions/ses_mac?confirm=true") {
-          Object.assign(session, { state: "ended", shutdown_at: new Date(clock).toISOString() });
-          return new Response(JSON.stringify({ session }), { status: 200 });
-        }
-        return new Response(JSON.stringify({ error: { code: "not_found" } }), { status: 404 });
-      });
+      provider = stubCloudMac(harness.env, MAC, () => clock);
+      session = provider.session;
     });
 
     const seedMac = (overrides: Row = {}) => {
@@ -15096,63 +15055,51 @@ describe("Pricing v3's ad price", () => {
     const used = () => liveUsedMilli(harness.row("select * from cloud_accounts where user_id = ?", OWNER) as never, [computer(harness, MAC) as never], clock);
     /** NoMac ends the session at `at`; the next tick hears it. */
     const endAt = (at: number) => Object.assign(session, { state: "ended", shutdown_at: new Date(at).toISOString() });
-    /** NoMac's signed delivery of `type` about the session (as `delivered` says), at `clock`; `data`: what comes beside it. */
-    const macDelivery = (type: string, data: Row = {}, delivered: Row = {}) => {
-      harness.env.NOMAC_WEBHOOK_SECRET = "whsec_test";
-      const raw = JSON.stringify({ id: `evt_${type}`, type, data: { ...data, session: { ...session, ...delivered } } });
-      const t = Math.floor(clock / 1000);
-      const v1 = createHmac("sha256", "whsec_test").update(`${t}.${raw}`).digest("hex");
-      return handleNomacWebhook(new Request("https://directory.test/cloud/nomac/webhook", { method: "POST", headers: { "nomac-signature": `t=${t},v1=${v1}` }, body: raw }), harness.env, clock);
-    };
 
     it.each([
       { creditMinutes: 500, additional: 240 },
+      { creditMinutes: 400, additional: 240, lostResponse: true },
       { creditMinutes: 17, additional: 7 },
       { creditMinutes: 10, additional: 0 },
       { creditMinutes: 0, additional: 0 },
-    ])("extends only beyond time already bought with $creditMinutes Mac minutes left", async ({ creditMinutes, additional }) => {
+    ])("extends only beyond time already bought with $creditMinutes Mac minutes left", async ({ creditMinutes, additional, lostResponse = false }) => {
+      provider.loseExtendResponse = lostResponse;
       seedMac({ mac_hard_deadline_at: t0 + 60 * MINUTE });
       const deadline = t0 + 10 * MINUTE;
       session.activity = { hard_deadline_at: deadline };
       harness.exec("update cloud_accounts set used_milli = included_milli - ? where user_id = ?", creditMinutes * MAC_MILLI_PER_MINUTE, OWNER);
       await tickAt(t0);
-      expect(extensions).toEqual(additional ? [{ minutes: additional }] : []);
+      expect(provider.extensions).toEqual(additional ? [{ minutes: additional }] : []);
       if (creditMinutes > 0) {
-        expect(computer(harness, MAC).mac_hard_deadline_at).toBe(deadline + additional * MINUTE);
+        expect(computer(harness, MAC).mac_hard_deadline_at).toBe(lostResponse ? deadline : deadline + additional * MINUTE);
         await tickAt(t0 + 2 * MINUTE);
-        expect(extensions).toHaveLength(additional ? 1 : 0);
+        expect(computer(harness, MAC).mac_hard_deadline_at).toBe(deadline + additional * MINUTE);
+        expect(provider.extensions).toHaveLength(additional ? 1 : 0);
       }
     });
 
     it.each([400, 409, 401, 503])("never repeats a Mac extension after HTTP %i for the same deadline", async (status) => {
       const deadline = t0 + 10 * MINUTE;
       seedMac({ mac_hard_deadline_at: deadline });
-      extendStatus = status;
+      provider.extendStatus = status;
       session.activity = { hard_deadline_at: new Date(deadline).toISOString() };
       await tickAt(t0);
       await tickAt(t0 + 2 * MINUTE);
-      expect(extensions).toHaveLength(1);
+      expect(provider.extensions).toHaveLength(1);
       expect(computer(harness, MAC)).toMatchObject({ mac_hard_deadline_at: deadline, mac_state: "running" });
-      // A later GET can confirm a lost response. Only a new deadline permits another purchase.
+      // Only a new deadline permits another purchase.
       session.activity = { hard_deadline_at: t0 + 21 * MINUTE };
-      extendStatus = 200;
+      provider.extendStatus = 200;
       await tickAt(t0 + 4 * MINUTE);
-      expect(extensions).toHaveLength(2);
+      expect(provider.extensions).toHaveLength(2);
     });
 
     // A Mac takes minutes to start, longer than a command waits: a command never starts one, so nothing is billed for it.
     it("a command for a stopped Mac starts nothing and says nothing ran", async () => {
       seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_booted_session: null });
-      const nomac = globalThis.fetch;
-      const calls: string[] = [];
-      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input instanceof Request ? input.url : input);
-        if (url.startsWith("https://nomac.app/")) calls.push(`${init?.method ?? "GET"} ${url.replace("https://nomac.app/api/v1", "")}`);
-        return nomac(input, init);
-      });
       const answer = await harness.send(OWNER, "POST", `/cloud/instances/${MAC}/exec`, { command: "true" });
       expect([answer.status, await answer.json()]).toMatchObject([409, { error: { code: "try_again", message: expect.stringContaining("nothing was run") } }]);
-      expect(calls.filter((call) => call.startsWith("POST /mac/sessions"))).toEqual([]);
+      expect(provider.calls.filter((call) => call.startsWith("POST /mac/sessions"))).toEqual([]);
       expect(computer(harness, MAC)).toMatchObject({ status: "stopped", awake_since: null });
       expect(harness.rows("select action from cloud_power_log where instance_id = ?", MAC)).toEqual([]);
     });
@@ -15498,7 +15445,7 @@ describe("Pricing v3's ad price", () => {
         label = { status: 409, code: "label_in_use" };
         expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {})).status).toBe(200);
         expect(session.state).toBe("ready");
-        expect(bootKeys).toEqual([]);
+        expect(provider.bootKeys).toEqual([]);
         expect((await fromHome("GET", `/cloud/instances/${MAC}`)).status).toBe(404);
         expect(((await (await fromHome("GET", "/cloud/account")).json()) as CloudAccountState).deletedInstanceIds).toContain(MAC);
         // Saved chats, CLI copies and Git summaries leave immediately even while NoMac still saves the drive.
@@ -15651,7 +15598,7 @@ describe("Pricing v3's ad price", () => {
       const before = usedMilli(harness);
       // NoMac says ready, signed as NoMac signs.
       clock = t0 + 10_000;
-      expect((await macDelivery("mac.ready", {}, { ready_at: new Date(clock).toISOString() })).status).toBe(200);
+      expect((await provider.deliver("mac.ready", {}, { ready_at: new Date(clock).toISOString() })).status).toBe(200);
       expect(computer(harness, MAC)).toMatchObject({ status: "running", awake_since: clock });
       expect(priced(MAC)).toEqual({ rate: 400 * 60, adFull: 500 * 60 });
       // Stopped 50 s in, before any tick: one minute, at the price with ads.
@@ -15669,7 +15616,7 @@ describe("Pricing v3's ad price", () => {
       const before = usedMilli(harness);
       // Ready a minute and a half later.
       clock = t0 + 90_000;
-      expect((await macDelivery("mac.ready", {}, { ready_at: new Date(clock).toISOString() })).status).toBe(200);
+      expect((await provider.deliver("mac.ready", {}, { ready_at: new Date(clock).toISOString() })).status).toBe(200);
       expect(computer(harness, MAC)).toMatchObject({ status: "running", awake_since: clock });
       expect(priced(MAC)).toEqual({ rate: 400 * 60, adFull: 500 * 60 });
       endAt(clock + 50_000);
@@ -15682,7 +15629,7 @@ describe("Pricing v3's ad price", () => {
       seedMac();
       endAt(t0 + 30_000);
       clock = t0 + 31_000;
-      expect((await macDelivery("mac.ended", { reason: "idle" })).status).toBe(200);
+      expect((await provider.deliver("mac.ended", { reason: "idle" })).status).toBe(200);
       expect(computer(harness, MAC).status).toBe("stopped");
       expect(harness.row("select end_reason from cloud_mac_sessions where session_id = 'ses_mac'")).toEqual({ end_reason: "idle" });
     });
@@ -15692,13 +15639,13 @@ describe("Pricing v3's ad price", () => {
       seedMac({ status: "starting", awake_since: null, mac_state: "starting", mac_booted_session: null });
       const before = usedMilli(harness);
       clock = t0 + 10_000;
-      expect((await macDelivery("mac.ready")).status).toBe(200);
-      expect(reads).toBe(0);
+      expect((await provider.deliver("mac.ready")).status).toBe(200);
+      expect(provider.reads).toBe(0);
       expect(computer(harness, MAC)).toMatchObject({ status: "running", mac_state: "running", awake_since: t0 + 10_000 });
       // The tick after it reads the Mac (and boots it), and starts nothing again; a repeat is a duplicate.
       await tickAt(t0 + 40_000);
       clock = t0 + 45_000;
-      expect(await (await macDelivery("mac.ready")).json()).toEqual({ ok: true, duplicate: true });
+      expect(await (await provider.deliver("mac.ready")).json()).toEqual({ ok: true, duplicate: true });
       expect(computer(harness, MAC).awake_since).toBe(t0 + 10_000);
       expect(harness.rows("select reason from cloud_power_log where instance_id = ? and action = 'start'", MAC)).toEqual([{ reason: "webhook_mac.ready" }]);
       // Stopped 50 s after the webhook's start: one minute.
@@ -15716,7 +15663,7 @@ describe("Pricing v3's ad price", () => {
       seedMac(state);
       const rowBefore = computer(harness, MAC);
       clock = t0 + 10_000;
-      expect((await macDelivery("mac.ready")).status).toBe(200);
+      expect((await provider.deliver("mac.ready")).status).toBe(200);
       expect(computer(harness, MAC)).toEqual(rowBefore);
       expect(harness.rows("select action from cloud_power_log where instance_id = ?", MAC)).toEqual([]);
     });
@@ -15729,10 +15676,10 @@ describe("Pricing v3's ad price", () => {
       // The first delivery's write never answers: NoMac gave up at 5 s, and the Worker went with the request.
       harness.env.DB = { prepare: (sql: string) => db.prepare(sql), batch: () => { harness.env.DB = db; reached(); return new Promise(() => undefined); } } as unknown as D1Database;
       clock = t0 + 10_000;
-      void macDelivery("mac.ready");
+      void provider.deliver("mac.ready");
       await cut;
       clock = t0 + 70_000;
-      expect(await (await macDelivery("mac.ready")).json()).toEqual({ ok: true });
+      expect(await (await provider.deliver("mac.ready")).json()).toEqual({ ok: true });
       expect(computer(harness, MAC)).toMatchObject({ status: "running", awake_since: t0 + 70_000 });
     });
 
@@ -15740,7 +15687,7 @@ describe("Pricing v3's ad price", () => {
       // Claimed three minutes ago (its mark), the job's answer never saved.
       seedMac({ mac_boot_job_id: `pending:${t0 - 3 * MINUTE}` });
       await tickAt(t0 + 30_000);
-      expect(bootKeys).toEqual(["ade-mac-boot-ses_mac-0"]);
+      expect(provider.bootKeys).toEqual(["ade-mac-boot-ses_mac-0"]);
       expect(computer(harness, MAC)).toMatchObject({ mac_booted_session: "ses_mac", mac_boot_job_id: null, mac_boot_failures: 0 });
     });
 

@@ -587,7 +587,7 @@ export class SyncConnection {
 
   send(input: EncodeEnvelopeInput): void {
     if (!this.ws || this.ws.readyState !== SOCKET_OPEN) {
-      throw new Error("Sync socket is not connected.");
+      throw markExpected(new Error("Sync socket is not connected."), "network");
     }
     const socket = this.ws;
     const generation = this.connectionGeneration;
