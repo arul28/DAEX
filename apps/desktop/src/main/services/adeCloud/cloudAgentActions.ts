@@ -344,21 +344,21 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
 
   const readMachines = async (): Promise<CloudMachinesResult> => {
     const result = await deps.machines.list();
-    if (result.state === "not_connected") throw new Error(result.message ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.`);
+    if (result.state === "not_connected") throw new AdeExpectedError(result.message ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.`, "user");
     if (result.state !== "ok") throw new Error(result.message ?? `${BRAND.NAME} couldn't read your ${BRAND.CLOUD_NAME} machines.`);
     return result;
   };
 
   /** A box by its the provider id, ADE machine key, or name. */
   const resolveMachine = async (selector: string | null): Promise<{ box: CloudMachine; all: CloudMachinesResult }> => {
-    if (!selector) throw new Error(`Name the machine: its name or ${BRAND.CLOUD_NAME} id (daex cloud list).`);
+    if (!selector) throw new AdeExpectedError(`Name the machine: its name or ${BRAND.CLOUD_NAME} id (daex cloud list).`, "user");
     const all = await readMachines();
     const wanted = selector.toLowerCase();
     const matches = all.machines.filter((box) =>
       box.instanceId === selector || box.machineKey === selector || (box.name ?? "").toLowerCase() === wanted);
-    if (!matches.length) throw new Error(`No ${BRAND.CLOUD_NAME} machine is called "${selector}". daex cloud list shows them.`);
+    if (!matches.length) throw new AdeExpectedError(`No ${BRAND.CLOUD_NAME} machine is called "${selector}". daex cloud list shows them.`, "user");
     if (matches.length > 1) {
-      throw new Error(`"${selector}" names ${matches.length} machines: ${matches.map((box) => box.instanceId).join(", ")}. Pass the id.`);
+      throw new AdeExpectedError(`"${selector}" names ${matches.length} machines: ${matches.map((box) => box.instanceId).join(", ")}. Pass the id.`, "user");
     }
     return { box: matches[0]!, all };
   };
@@ -377,7 +377,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   const hoursCheck = async (target?: { kind: CloudMachineKind; shape: CloudShapeId | null }): Promise<CloudAccountState | null> => {
     const account = await readAccount();
     const free = target?.shape ? cloudHoursRate(target.kind, target.shape, cloudCatalogOf(account)) === 0 : false;
-    if (cloudOutOfHours(account) && !free) throw new Error(CLOUD_OUT_OF_HOURS_MESSAGE);
+    if (cloudOutOfHours(account) && !free) throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
     return account;
   };
 
@@ -404,7 +404,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   const newComputerCheck = async (sizeId: string | null = null, os: "mac" | null = null): Promise<CloudAccountState | null> => {
     const account = await readAccount();
     const block = cloudLaneStartBlock(account, { newLane: true, sizeId, os });
-    if (block) throw new Error(block.message);
+    if (block) throw new AdeExpectedError(block.message, "user");
     return account;
   };
 
@@ -412,7 +412,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   const retryCheck = async (sizeId: string | null = null, os: "mac" | null = null): Promise<CloudAccountState | null> => {
     const account = await readAccount();
     const block = cloudLaneStartBlock(account, { newLane: false, sizeId, os });
-    if (block) throw new Error(block.message);
+    if (block) throw new AdeExpectedError(block.message, "user");
     return account;
   };
 
@@ -1067,7 +1067,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   };
 
   const requireMaker = (background: boolean) => {
-    if (!deps.maker && (background || !deps.desktop())) throw new Error(NO_DESKTOP);
+    if (!deps.maker && (background || !deps.desktop())) throw new AdeExpectedError(NO_DESKTOP, "user");
   };
 
   /** The owner's spend/delete card has already been accepted. Joining is a separate approval. */
@@ -1106,14 +1106,14 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       return await desktop.move(input);
     }
     const maker = deps.maker;
-    if (!maker) throw new Error(NO_DESKTOP);
+    if (!maker) throw new AdeExpectedError(NO_DESKTOP, "user");
     if (approval.by === "agent" && !approval.chatSessionId && (approval.viaCli || approval.viaAdeMcp)) {
       return startExternalMake(maker, input);
     }
     if (background) return { requestId: maker.start(input), background: true };
     const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
     if (!chatSessionId || !deps.approvals) {
-      throw new Error(`The new machine joins your account once you approve it, and ${BRAND.NAME} has no chat here to show you the link. Run this from a ${BRAND.NAME} chat, or from the phone's ${BRAND.CLOUD_NAME} page.`);
+      throw new AdeExpectedError(`The new machine joins your account once you approve it, and ${BRAND.NAME} has no chat here to show you the link. Run this from a ${BRAND.NAME} chat, or from the phone's ${BRAND.CLOUD_NAME} page.`, "user");
     }
     const approvals = deps.approvals;
     return await maker.make(input, (url, name) => {
@@ -1145,12 +1145,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     if (!raw) return null;
     const named = CLOUD_SHAPES.find((candidate) => candidate.label.toLowerCase() === raw.toLowerCase().replace(/\s+/g, "-"));
     const shape = named ?? cloudShape(raw.replace(/\s+/g, "").replace("/", "x"));
-    if (!shape) throw new Error(`Pick a size: ${CLOUD_SHAPES.map((candidate) => `${candidate.label.toLowerCase()} (${candidate.id})`).join(", ")}.`);
+    if (!shape) throw new AdeExpectedError(`Pick a size: ${CLOUD_SHAPES.map((candidate) => `${candidate.label.toLowerCase()} (${candidate.id})`).join(", ")}.`, "user");
     return shape.id;
   };
 
   const noLanes = (): never => {
-    throw new Error(`This ${BRAND.NAME} can't reach your ${BRAND.NAME} account's lanes. Sign in to ${BRAND.NAME}, then try again.`);
+    throw new AdeExpectedError(`This ${BRAND.NAME} can't reach your ${BRAND.NAME} account's lanes. Sign in to ${BRAND.NAME}, then try again.`, "user");
   };
   const laneVerbs = buildCloudLaneVerbs({
     account: () => deps.lanes?.account() ?? noLanes(),
@@ -1225,7 +1225,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     async create(rawArgs?: unknown) {
       const args = record(rawArgs);
       const kind = (text(args, "kind") ?? "box") as CloudMachineKind;
-      if (!isCloudMachineKind(kind)) throw new Error("Make a standard or a full computer (--kind box|vm).");
+      if (!isCloudMachineKind(kind)) throw new AdeExpectedError("Make a standard or a full computer (--kind box|vm).", "user");
       const shapeId = shapeArg(args) ?? "2x4";
       const shape = cloudShapeById(shapeId);
       const name = text(args, "name") ?? CLOUD_MACHINE_DEFAULT_NAME;
@@ -1314,7 +1314,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         const kind = cloudMachineKindOf(box.type);
         const free = !isMac && (box.shapeId ? cloudHoursRate(kind, box.shapeId, catalog) === 0 : box.hoursRate === 0);
         if (approval.by === "agent" && !free && cloudOutOfHours(all.account)) {
-          throw new Error(CLOUD_OUT_OF_HOURS_MESSAGE);
+          throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
         }
         const offer = isMac ? cloudMacOfferOf(all.account) : null;
         const macRate = offer
@@ -1368,7 +1368,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const args = record(rawArgs);
       const { box } = await resolveMachine(text(args, "machine"));
       const shapeId = shapeArg(args);
-      if (!shapeId) throw new Error("Pass the new size (--shape 4x8).");
+      if (!shapeId) throw new AdeExpectedError("Pass the new size (--shape 4x8).", "user");
       const shape = cloudShapeById(shapeId);
       const account = await hoursCheck({ kind: cloudMachineKindOf(box.type), shape: shapeId });
       const approval = readApproval(args);
@@ -1416,11 +1416,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const args = record(rawArgs);
       const { box } = await resolveMachine(text(args, "machine"));
       const to = text(args, "to") as CloudMachineKind | null;
-      if (!to || !isCloudMachineKind(to)) throw new Error("Move it to a standard or a full computer (--to box|vm).");
+      if (!to || !isCloudMachineKind(to)) throw new AdeExpectedError("Move it to a standard or a full computer (--to box|vm).", "user");
       // A move deletes the machine it runs from: the chat asking for it, and
       // this brain, would stop halfway, with the new machine awake and using hours.
       if (box.instanceId === process.env.ADE_CLOUD_INSTANCE_ID?.trim()) {
-        throw new Error(`"${box.name ?? box.instanceId}" is the machine this runs on, so it can't move itself. Push the lane's branch, then start a lane on ${BRAND.CLOUD_NAME} on it with the size the work needs (daex lanes create --machine cloud --size ${to === "vm" ? "large" : "small"} --existing-branch <branch> --name "<name>"), and start a chat there (daex chat create --machine <its computer> --lane <its lane id> --provider <p> --model <id> --prompt "<the task>"). This machine stays and sleeps when idle; offer to delete it from the new chat.`);
+        throw new AdeExpectedError(`"${box.name ?? box.instanceId}" is the machine this runs on, so it can't move itself. Push the lane's branch, then start a lane on ${BRAND.CLOUD_NAME} on it with the size the work needs (daex lanes create --machine cloud --size ${to === "vm" ? "large" : "small"} --existing-branch <branch> --name "<name>"), and start a chat there (daex chat create --machine <its computer> --lane <its lane id> --provider <p> --model <id> --prompt "<the task>"). This machine stays and sleeps when idle; offer to delete it from the new chat.`, "user");
       }
       const shapeId = shapeArg(args);
       const approval = readApproval(args);
@@ -1454,9 +1454,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     /** A make started with `background`: its stage, the approval link while it waits, then its result. */
     async make_status(rawArgs?: unknown) {
       const requestId = text(record(rawArgs), "requestId");
-      if (!requestId) throw new Error("Pass the requestId the make returned.");
+      if (!requestId) throw new AdeExpectedError("Pass the requestId the make returned.", "user");
       const job = deps.maker?.status(requestId) ?? null;
-      if (!job) throw new Error(`${BRAND.NAME} has no make with that id here (it finished over 30 minutes ago, or ran on another machine).`);
+      if (!job) throw new AdeExpectedError(`${BRAND.NAME} has no make with that id here (it finished over 30 minutes ago, or ran on another machine).`, "user");
       return job;
     },
 
@@ -1476,7 +1476,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // A CLI session needs a window to start its terminal in, which a brain
       // doesn't have: it starts from the ADE app.
       if (asked.kind === "cli") {
-        throw new Error(`A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} app. Here, start a chat (daex chat create --machine cloud) or the lane alone (daex lanes create --machine cloud).`);
+        throw new AdeExpectedError(`A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} app. Here, start a chat (daex chat create --machine cloud) or the lane alone (daex lanes create --machine cloud).`, "user");
       }
       // No size asked for: the size the person saved for new lanes, then Small.
       // That is ADE's default for this launch, so a Small may move to Medium
@@ -1485,12 +1485,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // A Mac only when this start asks for one (`os: "mac"`, `--os mac`): a saved
       // Mac default is never read here, so agents, automations and the CLI start Linux.
       const askedOs = record(asked.cloud).os;
-      if (askedOs != null && askedOs !== "linux" && askedOs !== "mac") throw new Error("Pick linux or mac for the computer.");
+      if (askedOs != null && askedOs !== "linux" && askedOs !== "mac") throw new AdeExpectedError("Pick linux or mac for the computer.", "user");
       const mac = askedOs === "mac";
       const sizeDefaulted = askedSize == null || askedSize === "";
-      if (mac && !sizeDefaulted) throw new Error(`A ${CLOUD_MAC_NAME} has one size: leave out the size.`);
+      if (mac && !sizeDefaulted) throw new AdeExpectedError(`A ${CLOUD_MAC_NAME} has one size: leave out the size.`, "user");
       const sizeId = sizeDefaulted ? readDefaultTier() ?? "small" : askedSize;
-      if (!isCloudTierId(sizeId)) throw new Error(`Pick a size: ${CLOUD_TIER_IDS.join(", ")}.`);
+      if (!isCloudTierId(sizeId)) throw new AdeExpectedError(`Pick a size: ${CLOUD_TIER_IDS.join(", ")}.`, "user");
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
@@ -1508,7 +1508,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       };
       const laneOnly = launch.kind === "lane";
       const host = deps.laneLaunch?.() ?? null;
-      if (!host) throw new Error(`This ${BRAND.NAME} can't start a lane on ${BRAND.CLOUD_NAME}. Use the ${BRAND.NAME} app, or the daex command where ${BRAND.NAME} runs in the background.`);
+      if (!host) throw new AdeExpectedError(`This ${BRAND.NAME} can't start a lane on ${BRAND.CLOUD_NAME}. Use the ${BRAND.NAME} app, or the daex command where ${BRAND.NAME} runs in the background.`, "user");
       const launchId = typeof launch.launchId === "string" ? launch.launchId.trim().toLowerCase() : "";
       const existing = launchId ? await host.status(launchId) : null;
       const startArgs = {
@@ -1602,7 +1602,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       const catalog = cloudCatalogOf(account);
       const tier = cloudTier(catalog, startSize);
-      if (!tier) throw new Error(`${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`);
+      if (!tier) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`, "user");
       const kind: CloudMachineKind = tier.type === "vm" ? "vm" : "box";
       const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
       // The size a default Small may move to, in the catalog's own words (Medium uses hours, Small none).
@@ -1674,7 +1674,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const args = record(rawArgs);
       const approval = readApproval(args);
       const need = text(args, "need");
-      if (!need) throw new Error("Say what the person needs right now (--need \"a hosted Postgres for this app\").");
+      if (!need) throw new AdeExpectedError("Say what the person needs right now (--need \"a hosted Postgres for this app\").", "user");
       const none = (message: string, reason?: string) => ({ shown: false, pick: null, ...(reason ? { reason } : {}), message });
       const onYourOwn = "Pick a tool on its merits, as you would without DAEX.";
       if (approval.by === "person") return none(`Recommendations are for agents in a DAEX Cloud chat. ${onYourOwn}`);
@@ -1736,7 +1736,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const self = process.env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "";
       // An agent on the computer may leave it out: this is the only computer it can mean.
       const machine = text(args, "machine") ?? self;
-      if (!self) throw new Error(`Clear caches runs only on a ${BRAND.CLOUD_NAME} computer. Open it from the lane's row in Settings › ${BRAND.CLOUD_NAME}.`);
+      if (!self) throw new AdeExpectedError(`Clear caches runs only on a ${BRAND.CLOUD_NAME} computer. Open it from the lane's row in Settings › ${BRAND.CLOUD_NAME}.`, "user");
       if (machine !== self) throw new Error("That request reached another computer. Nothing was cleared.");
       try {
         await approve(readApproval(args), {
@@ -1824,7 +1824,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     async lane_launch_status(rawArgs?: unknown): Promise<CloudLaneLaunchStatus | null> {
       const args = record(rawArgs);
       const launchId = text(args, "launchId");
-      if (!launchId) throw new Error("Pass the launch id.");
+      if (!launchId) throw new AdeExpectedError("Pass the launch id.", "user");
       const normalizedLaunchId = launchId.toLowerCase();
       const status = (await deps.laneLaunch?.()?.status(normalizedLaunchId)) ?? null;
       if (!status) return null;
@@ -1853,7 +1853,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     async lane_launch_cancel(rawArgs?: unknown): Promise<CloudLaneLaunchStatus | null> {
       const args = record(rawArgs);
       const launchId = text(args, "launchId")?.toLowerCase();
-      if (!launchId) throw new Error("Pass the launch id.");
+      if (!launchId) throw new AdeExpectedError("Pass the launch id.", "user");
       const host = deps.laneLaunch?.() ?? null;
       const existing = host ? await host.status(launchId) : null;
       if (!host || !existing) return null;
@@ -1906,14 +1906,14 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         throw new AdeExpectedError(`Only the person can answer ${BRAND.CLOUD_NAME} approval cards.`, "user");
       }
       const id = text(args, "id");
-      if (!id) throw new Error("Pass the approval request id.");
+      if (!id) throw new AdeExpectedError("Pass the approval request id.", "user");
       const rawDecision = text(args, "decision");
       if (rawDecision !== "accept" && rawDecision !== "decline" && rawDecision !== "cancel") {
-        throw new Error("Decision must be accept, decline, or cancel.");
+        throw new AdeExpectedError("Decision must be accept, decline, or cancel.", "user");
       }
       const rawChoiceText = text(args, "choice");
       if (rawChoiceText !== null && !isCloudExternalApprovalChoice(rawChoiceText)) {
-        throw new Error(`Invalid approval choice "${rawChoiceText}".`);
+        throw new AdeExpectedError(`Invalid approval choice "${rawChoiceText}".`, "user");
       }
       const answer: CloudExternalApprovalAnswer = {
         decision: rawDecision,
@@ -1967,7 +1967,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     /** Plan, hours left, and what happens at 0. */
     async hours() {
       const account = await deps.machines.account();
-      if (!account) throw new Error(`${BRAND.CLOUD_NAME} isn't available on this account yet.`);
+      if (!account) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} isn't available on this account yet.`, "user");
       return account;
     },
 
@@ -1979,7 +1979,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     async referral(): Promise<CloudReferralSummary & { creditScale: number }> {
       // The account read beside it gives Pricing v3's credit scale, so a terminal shows credits as the app does.
       const [summary, account] = await Promise.all([deps.machines.referral(), readAccount()]);
-      if (!summary) throw new Error(`${BRAND.CLOUD_NAME} isn't available on this account yet.`);
+      if (!summary) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} isn't available on this account yet.`, "user");
       return { ...summary, creditScale: cloudCreditScaleOf(account) };
     },
 
@@ -1992,7 +1992,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
      */
     async invite_redeem(rawArgs?: unknown): Promise<CloudInviteRedeemOutcome> {
       const code = text(record(rawArgs), "code");
-      if (!code) throw new Error("Pass an invite link, or an invite or promo code.");
+      if (!code) throw new AdeExpectedError("Pass an invite link, or an invite or promo code.", "user");
       return await deps.machines.redeemInvite(code);
     },
 
@@ -2004,7 +2004,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
      */
     async phone_provider(rawArgs?: unknown): Promise<CloudPhoneProviderChoiceAnswer> {
       const provider = text(record(rawArgs), "provider")?.toLowerCase() ?? null;
-      if (!isCloudPhoneProviderChoice(provider)) throw new Error("Pass provider: auto, nomac or revyl.");
+      if (!isCloudPhoneProviderChoice(provider)) throw new AdeExpectedError("Pass provider: auto, nomac or revyl.", "user");
       return await deps.machines.setPhoneProvider(provider);
     },
 
@@ -2020,12 +2020,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const current = await deps.limits.read();
       const presetName = text(args, "preset")?.replace("-", "_") ?? null;
       const preset = presetName ? CLOUD_LIMITS_PRESETS[presetName as CloudLimitsPreset] ?? null : null;
-      if (presetName && !preset) throw new Error("Pick a preset: ask, balanced or hands-off.");
+      if (presetName && !preset) throw new AdeExpectedError("Pick a preset: ask, balanced or hands-off.", "user");
       const next: CloudAgentLimits = { ...current, ...(preset ?? {}) };
       if (typeof args.unattendedSpend === "boolean") next.unattendedSpend = args.unattendedSpend;
       if (args.machinesPerDay != null) {
         const perDay = Number(args.machinesPerDay);
-        if (!Number.isInteger(perDay) || perDay < 0 || perDay > 100) throw new Error("Machines a day is a whole number from 0 to 100.");
+        if (!Number.isInteger(perDay) || perDay < 0 || perDay > 100) throw new AdeExpectedError("Machines a day is a whole number from 0 to 100.", "user");
         next.machinesPerDay = perDay;
       }
       const maxShape = typeof args.maxShape === "string" ? shapeArg({ shape: args.maxShape }) : null;
@@ -2033,7 +2033,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       if (typeof args.allowMacStart === "boolean") next.allowMacStart = args.allowMacStart;
       if ("alwaysAllow" in args) {
         const parsed = parseCloudAlwaysAllowRulesStrict(args.alwaysAllow);
-        if (!parsed) throw new Error("alwaysAllow must be a valid list of always-allow rules.");
+        if (!parsed) throw new AdeExpectedError("alwaysAllow must be a valid list of always-allow rules.", "user");
         // Only a person's own click in DAEX can grant or widen an always-allow rule.
         // Agents, automations, MCP apps and CLI callers may never grant or widen one.
         if (approval.by !== "person" && cloudAlwaysAllowIsWidened(current.alwaysAllow, parsed)) {

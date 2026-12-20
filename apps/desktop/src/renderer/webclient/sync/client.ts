@@ -78,6 +78,8 @@ import {
   type WebClientStorage,
 } from "./envStore";
 import { randomHex, uuid } from "./ids";
+import { carryExpected, markExpected } from "../../../shared/expectedError";
+import { captureError } from "../../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { decodeChatLaunchEventPayload } from "./chatLaunchEvents";
 import {
@@ -92,6 +94,11 @@ export class AdeSyncError extends Error {
   constructor(message: string, readonly code: string, readonly details?: unknown) {
     super(message);
   }
+}
+
+/** Only locally detected transport losses. Host command errors retain their own classification. */
+function connectionLost(message: string, code: "disconnected" | "connection_lost_outcome_unknown" | "not_connected", details?: unknown): AdeSyncError {
+  return markExpected(new AdeSyncError(message, code, details), "network");
 }
 
 export type AdeSyncClientStatus = SyncConnectionStatus & {
@@ -493,11 +500,13 @@ export class AdeSyncClient {
       this.beginRestoration(payload);
     });
     this.connection.on("pairingRejected", ({ envId }) => {
-      void this.removeEnvironment(envId);
+      void this.removeEnvironment(envId).catch((error: unknown) => {
+        captureError(error, { fingerprint: ["web-sync", "remove-rejected-pairing"] });
+      });
     });
     this.connection.on("close", ({ code, reason }) => {
       this.ownProjectHeldAfterReassert = false;
-      this.invalidateGeneration(new AdeSyncError(
+      this.invalidateGeneration(connectionLost(
         "Connection lost — outcome unknown. Check the current state before retrying.",
         "connection_lost_outcome_unknown",
         { closeCode: code, reason },
@@ -894,7 +903,7 @@ export class AdeSyncClient {
       this.setHostUpdateBlock(null);
       this.setHostGoingAway(null);
     }
-    this.invalidateGeneration(new AdeSyncError("Connection replaced.", "disconnected"), options);
+    this.invalidateGeneration(connectionLost("Connection replaced.", "disconnected"), options);
     await this.envStore.setSelectedEnvId(envId);
     await this.connection.connect(
       environment,
@@ -912,7 +921,7 @@ export class AdeSyncClient {
     this.hostUpdating = null;
     this.hostUpdateBlock = null;
     this.hostGoingAway = null;
-    this.invalidateGeneration(new AdeSyncError(`Disconnected from ${BRAND.NAME} machine.`, "disconnected"));
+    this.invalidateGeneration(connectionLost(`Disconnected from ${BRAND.NAME} machine.`, "disconnected"));
     this.emitStatus();
   }
 
@@ -1322,7 +1331,7 @@ export class AdeSyncClient {
         // for that reconnect too, instead of failing.
         const sameProject = this.activeProjectId === previousProjectId;
         this.invalidateGeneration(
-          new AdeSyncError("Project connection changed.", "disconnected"),
+          connectionLost("Project connection changed.", "disconnected"),
           { preserveTerminalInputs: sameProject && envId != null },
         );
         if (!sameProject) this.retireActiveProjectStreams();
@@ -1384,7 +1393,7 @@ export class AdeSyncClient {
     if (goingAway && (goingAway.reason === "sleep" || goingAway.reason === "cloud_rest")) {
       const summary = describeHostGoingAway(this.hostIdentity?.deviceName || "This computer", goingAway.reason);
       this.connection.dropForHostGoingAway(summary);
-      this.invalidateGeneration(new AdeSyncError(summary, "disconnected", { goingAway }));
+      this.invalidateGeneration(connectionLost(summary, "disconnected", { goingAway }));
       this.emitStatus();
     }
   }
@@ -1503,7 +1512,7 @@ export class AdeSyncClient {
   }
 
   private beginRestoration(payload: SyncHelloOkPayload): void {
-    this.rejectAllPending(new AdeSyncError(
+    this.rejectAllPending(connectionLost(
       "Connection changed before the request completed.",
       "connection_lost_outcome_unknown",
     ));
@@ -1557,14 +1566,14 @@ export class AdeSyncClient {
       }), this.connection.getStatus().envId).catch(() => undefined);
 
       if (generation !== this.clientGeneration || !this.connection.isConnected()) {
-        throw new AdeSyncError("Connection changed while restoring.", "disconnected");
+        throw connectionLost("Connection changed while restoring.", "disconnected");
       }
       // The host serializes inbound envelopes, so sending subscriptions before
       // marking the app ready guarantees a queued terminal_input cannot be
       // handled before its terminal_subscribe on this transport generation.
       this.resubscribeStreams();
       if (generation !== this.clientGeneration || !this.connection.isConnected()) {
-        throw new AdeSyncError("Connection changed while restoring.", "disconnected");
+        throw connectionLost("Connection changed while restoring.", "disconnected");
       }
       this.readiness = "ready";
       this.readinessError = null;
@@ -2308,7 +2317,7 @@ export class AdeSyncClient {
     for (const request of pending) {
       clearTimeout(request.timer);
       if (request.generation === generation) request.resolve(payload);
-      else request.reject(new AdeSyncError("Connection changed before the catalog arrived.", "disconnected"));
+      else request.reject(connectionLost("Connection changed before the catalog arrived.", "disconnected"));
     }
   }
 
@@ -2377,7 +2386,7 @@ export class AdeSyncClient {
 
   private requireReadyGeneration(): number {
     if (this.readiness !== "ready" || !this.connection.isConnected()) {
-      throw new AdeSyncError("Reconnecting to this computer. Try again when connected.", "not_connected");
+      throw connectionLost("Reconnecting to this computer. Try again when connected.", "not_connected");
     }
     return this.clientGeneration;
   }
@@ -2385,11 +2394,11 @@ export class AdeSyncClient {
   private connectionError(error: unknown): Error {
     return error instanceof AdeSyncError
       ? error
-      : new AdeSyncError(
+      : carryExpected(error, new AdeSyncError(
           error instanceof Error ? error.message : "Connection to this computer was lost.",
           "not_connected",
           error,
-        );
+        ));
   }
 
   private async persistCurrentEnvironment(

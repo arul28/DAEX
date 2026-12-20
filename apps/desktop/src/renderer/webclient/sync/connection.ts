@@ -25,7 +25,7 @@ import {
   SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY,
 } from "../../../shared/types/sync";
 import { resolveAccountHelloPairing } from "../../../shared/accountDirectory";
-import { markExpected } from "../../../shared/expectedError";
+import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import {
   browserEndpointRequiresRelayAccess,
   browserDialCandidateRouteKind,
@@ -198,9 +198,9 @@ type RelayRefreshAttempt = {
   responseTimer: ReturnType<typeof setTimeout> | null;
 };
 
-class StaleSocketAttemptError extends Error {
+class StaleSocketAttemptError extends AdeExpectedError {
   constructor() {
-    super("Sync connection attempt was superseded.");
+    super("Sync connection attempt was superseded.", "network");
     this.name = "StaleSocketAttemptError";
   }
 }
@@ -587,7 +587,7 @@ export class SyncConnection {
 
   send(input: EncodeEnvelopeInput): void {
     if (!this.ws || this.ws.readyState !== SOCKET_OPEN) {
-      throw new Error("Sync socket is not connected.");
+      throw markExpected(new Error("Sync socket is not connected."), "network");
     }
     const socket = this.ws;
     const generation = this.connectionGeneration;
@@ -1239,7 +1239,7 @@ export class SyncConnection {
           return;
         }
         if (attemptSettled || cancelled) return;
-        failAttempt(this.errorForClose(event), undefined, true);
+        failAttempt(markExpected(this.errorForClose(event), "network"), undefined, true);
       };
     };
 
@@ -1454,7 +1454,7 @@ export class SyncConnection {
       socket.onclose = (event) => {
         if (!this.isCurrentSocket(socket, generation)) return;
         if (!settled) {
-          fail(this.errorForClose(event));
+          fail(markExpected(this.errorForClose(event), "network"));
           return;
         }
         this.handleClose(event, false, socket, generation);

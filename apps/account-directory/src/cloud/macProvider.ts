@@ -81,6 +81,7 @@ import {
   macDriveSavingMarkOf,
   macDriveSavingOf,
   macLabelOf,
+  macDeadlineOf,
   macSessionOf,
   macStateOfSession,
   readSession,
@@ -355,16 +356,21 @@ export function macObservedStatements(env: CloudEnv, row: ComputerRow, session: 
       where instance_id = ? and coalesce(mac_session_id, '') = ?
     `).bind(state, state, now, ended ? 1 : 0, saving, row.mac_session_id ?? "", ended ? failed : null, ended ? 1 : 0, ended ? 1 : 0, now, ended ? 1 : 0, driveUsed, row.instance_id, row.mac_session_id ?? ""));
   } else {
-    const deadline = isoMs(session?.activity?.hard_deadline_at);
-    if (deadline != null && deadline !== row.mac_hard_deadline_at) {
-      statements.push(env.DB.prepare("update cloud_computers set mac_hard_deadline_at = ? where instance_id = ? and mac_session_id = ?").bind(deadline, row.instance_id, row.mac_session_id));
-    }
     // The drive-save wait came, moved or ended in the same state. Only a mark of its own is ever replaced, never a failure.
     if (saving !== (row.mac_start_failed ?? null) && (saving != null || isMacDriveSavingMark(row.mac_start_failed))) {
       statements.push(env.DB.prepare(`update cloud_computers set mac_start_failed = ? where instance_id = ? and mac_session_id = ?
         and (mac_start_failed is null or mac_start_failed = ? or mac_start_failed like ?)`).bind(saving, row.instance_id, row.mac_session_id, MAC_DRIVE_SAVING_MARK, `${MAC_DRIVE_SAVING_MARK}@%`));
       row.mac_start_failed = saving;
     }
+  }
+  // Use the observed deadline on the very same tick, including the first ready
+  // observation. A read begun before an extension cannot overwrite its result.
+  const deadline = macDeadlineOf(session);
+  if (!ended && deadline != null && deadline !== row.mac_hard_deadline_at) {
+    statements.push(env.DB.prepare(`update cloud_computers set mac_hard_deadline_at = ?
+      where instance_id = ? and mac_session_id = ? and mac_hard_deadline_at is ?`)
+      .bind(deadline, row.instance_id, row.mac_session_id, row.mac_hard_deadline_at ?? null));
+    row.mac_hard_deadline_at = deadline;
   }
   // Ready: a Mac launch's longer join window (it covered NoMac's line) shrinks to a Linux computer's from now,
   // so a Mac that runs and never joins isn't kept awake as "joining" for the hour it no longer needs.
@@ -420,7 +426,7 @@ export async function macCreditMinutesLeft(env: CloudEnv, userId: string, now: n
 
 /* ---- Start, stop, delete ---- */
 
-/** The session limits for a start or an extension: what the account's credits allow, at most `MAC_RUN_MINUTES`. */
+/** The session limits for a start: what the account's credits allow, at most `MAC_RUN_MINUTES`. */
 function limitsFor(minutes: number) {
   return {
     max_duration_seconds: minutes * 60,
@@ -493,9 +499,10 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
         return holdStart(env, row, now, "upkeep_reused", reason);
       }
     }
+    const deadline = macDeadlineOf(session) ?? now + minutes * 60_000;
     const taken = await env.DB.prepare(`update cloud_computers set mac_session_id = ?, mac_label = ?, mac_start_failed = null,
       mac_boot_failures = case when mac_booted_session is ? then mac_boot_failures else 0 end,
-      mac_hard_deadline_at = ? where instance_id = ? and mac_start_token = ?`).bind(session.id, label, session.id, now + minutes * 60_000, row.instance_id, token).run();
+      mac_hard_deadline_at = ? where instance_id = ? and mac_start_token = ?`).bind(session.id, label, session.id, deadline, row.instance_id, token).run();
     if ((taken.meta?.changes ?? 0) !== 1) {
       // The start lost its claim while NoMac answered. A stop or a delete took it (no token left): the session it
       // made is stopped, never billed. Another start took it (a double tap, the tick's retry): that start asks
@@ -512,6 +519,7 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
     }
     row.mac_session_id = session.id;
     row.mac_label = label;
+    row.mac_hard_deadline_at = deadline;
     await env.DB.batch(macObservedStatements(env, row, session, now, reason ?? "start", macId));
     logCloud("cloud.mac_started", { instanceId: macId, state: session.state, reused: answer.body?.reused === true });
     return macStatusOf(macStateOfSession(session).state);
@@ -1023,20 +1031,18 @@ export async function macRowOf(env: CloudEnv, id: string): Promise<ComputerRow |
  * tick, `checkBootJob`); null leaves the boot to the tick. Undefined (the tick,
  * the webhook) writes what changed and boots inline.
  */
-export async function syncMac(env: CloudEnv, row: ComputerRow, now: number, reason: string, background?: CloudWaitUntil | null): Promise<void> {
-  if (!row.mac_session_id) return;
+export async function syncMac(env: CloudEnv, row: ComputerRow, now: number, reason: string, background?: CloudWaitUntil | null): Promise<MacSession | null> {
+  if (!row.mac_session_id) return null;
   const client = background !== undefined;
   if (client) {
-    if (!background) return;
+    if (!background) return null;
     const held = await env.DB.prepare("update cloud_computers set mac_read_at = ? where instance_id = ? and coalesce(mac_read_at, 0) <= ?")
       .bind(now, row.instance_id, now - MAC_CLIENT_READ_HOLD_MS).run();
-    if ((held.meta?.changes ?? 0) !== 1) return;
+    if ((held.meta?.changes ?? 0) !== 1) return null;
   }
   const session = await readSession(env, row.mac_session_id, client ? { timeoutMs: MAC_SESSION_READ_CLIENT_MS } : {});
-  if (session === "unreadable") return;
-  if (client) {
-    if (session?.id !== row.mac_session_id) return;
-  } else {
+  if (session === "unreadable" || (session && session.id !== row.mac_session_id)) return null;
+  if (!client) {
     const statements = macObservedStatements(env, row, session, now, reason);
     if (statements.length) await env.DB.batch(statements);
   }
@@ -1048,7 +1054,7 @@ export async function syncMac(env: CloudEnv, row: ComputerRow, now: number, reas
     if (pendingSince == null) work = () => checkBootJob(env, row, session.id, now);
     else if (now - pendingSince > MAC_BOOT_PENDING_MS) work = () => resumeBoot(env, row, session.id, now, background ? MAC_BOOT_READ_WAIT_S : undefined);
   }
-  if (!work) return;
+  if (!work) return session;
   if (background === undefined) {
     await work();
   } else if (background) {
@@ -1056,6 +1062,7 @@ export async function syncMac(env: CloudEnv, row: ComputerRow, now: number, reas
       reportCloudFailure("cloud.mac_boot_from_read_failed", { instanceId: row.instance_id, message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
     }));
   }
+  return session;
 }
 
 /**
@@ -1101,9 +1108,10 @@ export async function runMacTick(env: CloudEnv, now: number): Promise<void> {
         }
         return;
       }
-      await syncMac(env, row, now, "seen_by_tick");
-      if (row.mac_session_id && row.mac_state === "running" && row.mac_hard_deadline_at != null && row.mac_hard_deadline_at - now < MAC_EXTEND_WITHIN_MS) {
-        await extendMac(env, row, now);
+      const session = await syncMac(env, row, now, "seen_by_tick");
+      const deadline = macDeadlineOf(session);
+      if (session?.state === "ready" && deadline != null && deadline > now && deadline - now < MAC_EXTEND_WITHIN_MS) {
+        await extendMac(env, row, session.id, deadline, now);
       }
     } catch (error) {
       reportCloudFailure("cloud.mac_tick_failed", { code: error instanceof CloudProviderError ? error.code : "unknown" }, "cloud-mac");
@@ -1126,19 +1134,47 @@ export async function runMacTick(env: CloudEnv, now: number): Promise<void> {
   });
 }
 
-/** Raises a running session's time limit and spend cap by what the account's credits allow now. None left: ADE's zero stop ends it. */
-async function extendMac(env: CloudEnv, row: ComputerRow, now: number): Promise<void> {
-  const minutes = Math.min(MAC_RUN_MINUTES, await macCreditMinutesLeft(env, row.user_id, now));
-  if (minutes < 1 || !row.mac_session_id) return;
-  const answer = await macCall(env, "POST", `/mac/sessions/${encodeURIComponent(row.mac_session_id)}/extend`, { minutes, spend_cap_microunits: String(minutes * MAC_SPEND_CAP_MICROS_PER_MINUTE) },
-    `ade-mac-extend-${row.mac_session_id}-${row.mac_hard_deadline_at ?? 0}`);
+/**
+ * NoMac adds minutes to the existing deadline and raises the spend cap by
+ * their cost. A repeat can buy more time even after a lost response, so
+ * claim this deadline before dispatch and reconcile on the next session GET.
+ */
+async function extendMac(env: CloudEnv, row: ComputerRow, sessionId: string, deadline: number, now: number): Promise<void> {
+  const remaining = Math.ceil((deadline - now) / 60_000);
+  const minutes = Math.min(MAC_RUN_MINUTES, await macCreditMinutesLeft(env, row.user_id, now) - remaining);
+  if (!Number.isSafeInteger(minutes) || minutes < 1) return;
+  const claimed = await env.DB.prepare(`update cloud_mac_sessions set extend_deadline_at = ?
+    where session_id = ? and ended_at is null and upkeep = 0
+      and (extend_deadline_at is null or extend_deadline_at < ?)
+      and exists (select 1 from cloud_computers where instance_id = ? and mac_session_id = ?
+        and mac_state = 'running' and mac_hard_deadline_at = ? and deleted_at is null
+        and mac_delete_after_save_at is null and mac_stopped_session_id is not mac_session_id)`)
+    .bind(deadline, sessionId, deadline, row.instance_id, sessionId, deadline).run();
+  if (claimed.meta.changes !== 1) return;
+
+  const answer = await macCall(env, "POST", `/mac/sessions/${encodeURIComponent(sessionId)}/extend`, { minutes },
+    `ade-mac-extend-${sessionId}-${deadline}`);
   const session = macSessionOf(answer.body?.session);
-  const deadline = isoMs(session?.activity?.hard_deadline_at) ?? (answer.status < 300 ? (row.mac_hard_deadline_at ?? now) + minutes * 60_000 : null);
-  if (answer.status >= 300 || deadline == null) {
-    reportCloudFailure("cloud.mac_extend_failed", { instanceId: row.instance_id, status: answer.status, code: errorOf(answer).code }, "cloud-mac");
+  const next = macDeadlineOf(session);
+  if (answer.status >= 300 || session?.id !== sessionId || next == null || next <= deadline) {
+    // Never log the provider's free text (it can contain session details).
+    const { code, message } = errorOf(answer);
+    const reason = /spend.cap/i.test(message) ? "spend_cap"
+      : /minutes|duration|time.limit/i.test(message) ? "duration"
+      : /\b(?:ending|stopping|not running)\b/i.test(message) ? "ending"
+      : "unknown";
+    const failureCode = answer.status < 300 ? "invalid_response" : /^[a-z_]{1,48}$/.test(code) ? code : `http_${answer.status}`;
+    const meta = { status: answer.status, code: failureCode, reason, minutes };
+    if ((answer.status === 400 || answer.status === 409) && (code === "session_at_longest" || code === "session_not_running" || reason === "ending")) {
+      logCloud("cloud.mac_extend_refused", meta);
+    } else {
+      reportCloudFailure("cloud.mac_extend_failed", meta, "cloud-mac", { reason, minutes });
+    }
     return;
   }
-  await env.DB.prepare("update cloud_computers set mac_hard_deadline_at = ? where instance_id = ? and mac_session_id = ?").bind(deadline, row.instance_id, row.mac_session_id).run();
+  await env.DB.prepare(`update cloud_computers set mac_hard_deadline_at = ?
+    where instance_id = ? and mac_session_id = ? and mac_hard_deadline_at = ?`)
+    .bind(next, row.instance_id, sessionId, deadline).run();
 }
 
 /** A NoMac Mac with ADE's label and no Mac row that has it (a create lost before its row, a deleted computer): stopped. */

@@ -224,6 +224,12 @@ export function deferredLaneRefreshOptions(isLanesRoute: boolean): {
   };
 }
 
+// The store already keeps the last rows and exposes the read failure to the UI.
+// A project change or timer has no caller to await the rethrown error.
+function reportLaneRefreshFailure(error: unknown): void {
+  captureError(error, { fingerprint: ["app-shell", "refresh-lanes"] });
+}
+
 export function productAnalyticsScreenForPathname(pathname: string): string {
   if (pathname === "/project" || pathname.startsWith("/project/")) return "project";
   // Activity used to be the "/attention" route, and the screen name is derived
@@ -919,7 +925,7 @@ ${githubReaderPin.key}`;
         if (currentIsNewTabOpen && !openedUnderHome) cancelNewTab();
         if (!openedUnderHome) setShowWelcome(false);
         clearScheduledRefreshes();
-        void refreshLanes({ includeStatus: false });
+        void refreshLanes({ includeStatus: false }).catch(reportLaneRefreshFailure);
         return;
       }
 
@@ -956,7 +962,7 @@ ${githubReaderPin.key}`;
         laneRefreshTimer = window.setTimeout(() => {
           laneRefreshTimer = null;
           if (cancelled) return;
-          void refreshLanes(deferredLaneRefreshOptions(isLanesRouteRef.current));
+          void refreshLanes(deferredLaneRefreshOptions(isLanesRouteRef.current)).catch(reportLaneRefreshFailure);
         }, 1_200);
         providerRefreshTimer = window.setTimeout(() => {
           providerRefreshTimer = null;
