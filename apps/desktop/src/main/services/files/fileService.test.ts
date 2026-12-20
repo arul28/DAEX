@@ -286,6 +286,37 @@ describe("fileService", () => {
     }
   });
 
+  it("marks non-UTF-8 text with how it was decoded, and refuses a text save over UTF-16", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-decoding-"));
+    const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+    try {
+      const write = (name: string, bytes: Buffer) => {
+        fs.writeFileSync(path.join(rootPath, name), bytes);
+        return service.readFile({ workspaceId: "workspace-1", path: name });
+      };
+      // Windows PowerShell 5.1 `>` output: UTF-16LE with a byte-order mark.
+      const utf16 = await write("out.txt", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("café\r\n", "utf16le")]));
+      expect(utf16).toMatchObject({ isBinary: false, previewKind: "text", textDecoding: "utf-16le" });
+      expect(utf16.content).toBe("café\r\n");
+      // A client that does not know `textDecoding` (an earlier DAEX build)
+      // sees editable text: its save must not rewrite the file as UTF-8.
+      const save = (args: { text: string; encoding?: "base64" }) => service.writeWorkspaceText({ workspaceId: "workspace-1", path: "out.txt", ...args });
+      expect(() => save({ text: "café\r\n" })).toThrow(/UTF-16/);
+      expect(fs.readFileSync(path.join(rootPath, "out.txt")).subarray(0, 2)).toEqual(Buffer.from([0xff, 0xfe]));
+      save({ text: Buffer.from("café\r\n", "utf8").toString("base64"), encoding: "base64" });
+      expect(fs.readFileSync(path.join(rootPath, "out.txt"), "utf8")).toBe("café\r\n");
+      // A Windows-1252 CSV: its accented letters must not become U+FFFD.
+      const legacy = await write("calls.csv", Buffer.from([0x6e, 0x61, 0x6d, 0x65, 0x0a, 0x63, 0x61, 0x66, 0xe9, 0x0a]));
+      expect(legacy).toMatchObject({ content: "name\ncafé\n", textDecoding: "windows-1252" });
+      const plain = await write("plain.csv", Buffer.from("name\ncafé\n", "utf8"));
+      expect(plain).toMatchObject({ content: "name\ncafé\n", isPartial: false });
+      expect(plain.textDecoding).toBeUndefined();
+      expect(plain.modifiedAtMs).toBe(fs.statSync(path.join(rootPath, "plain.csv")).mtimeMs);
+    } finally {
+      removeTestTree(rootPath);
+    }
+  });
+
   it("writes workspace text atomically for any resolved workspace and reports real failures", async () => {
     const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-write-"));
     vi.spyOn(os, "tmpdir").mockReturnValue(rootPath);

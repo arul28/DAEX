@@ -54,6 +54,7 @@ import {
   withUserPath,
 } from "../shared/utils";
 import { createFileWatcherService } from "./fileWatcherService";
+import { decodeEditorText, utf16ByteOrder } from "./editorTextDecoding";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { createFileSearchIndexService } from "./fileSearchIndexService";
 import { nonAsarFs } from "../shared/nonAsarFs";
@@ -61,7 +62,7 @@ import { pathKey } from "../shared/pathCompare";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
-import { isAdeDirName, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
+import { LEGACY_ADE_DIR_NAME, isAdeDirName, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 import { isVolatileAdeRuntimePath } from "../../../shared/adeLayout";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { MAX_INLINE_PICTURE_BYTES, sniffWebPictureType } from "../../../shared/imageSniff";
@@ -378,6 +379,7 @@ async function readFilePrefix(absPath: string, maxBytes: number): Promise<Buffer
 function omittedFileContent(args: {
   relPath: string;
   size: number;
+  modifiedAtMs: number;
   encoding: "utf-8" | "base64";
   mimeType?: string | null;
   reason: FileContent["omittedReason"];
@@ -386,6 +388,7 @@ function omittedFileContent(args: {
     content: "",
     encoding: args.encoding,
     size: args.size,
+    modifiedAtMs: args.modifiedAtMs,
     languageId: languageIdFromPath(args.relPath),
     isBinary: true,
     previewKind: "binary",
@@ -506,7 +509,14 @@ async function readChatAttachmentPicture(projectRoot: string, filePath: string, 
   if (!stat.isFile()) refuse("That chat attachment is not a file.");
   const relPath = path.basename(real);
   if (stat.size > limit) {
-    return omittedFileContent({ relPath, size: stat.size, encoding: "base64", mimeType: inferImageMimeType(relPath), reason: "too_large" });
+    return omittedFileContent({
+      relPath,
+      size: stat.size,
+      modifiedAtMs: stat.mtimeMs,
+      encoding: "base64",
+      mimeType: inferImageMimeType(relPath),
+      reason: "too_large",
+    });
   }
   const bytes = await nonAsarFs.promises.readFile(real);
   const mimeType = sniffWebPictureType(bytes);
@@ -515,6 +525,7 @@ async function readChatAttachmentPicture(projectRoot: string, filePath: string, 
     content: bytes.toString("base64"),
     encoding: "base64",
     size: stat.size,
+    modifiedAtMs: stat.mtimeMs,
     languageId: languageIdFromPath(relPath),
     isBinary: true,
     previewKind: "image",
@@ -589,6 +600,46 @@ function readExistingWithinRoot(rootPath: string, relPath: string, offset: numbe
     if (tooLarge) throw new Error(`Can't write at byte ${offset}: ${relPath} is ${tooLarge[1]} bytes. Send the chunk that starts there.`);
     throw error;
   }
+}
+
+/**
+ * Refuses a text write over UTF-16 text. A client that knows `textDecoding`
+ * keeps such a file read-only, but an earlier DAEX build connected to this
+ * host sees decoded text it can edit, and its save would rewrite the file as
+ * UTF-8. A base64 write is a deliberate byte-for-byte replace and stays allowed.
+ */
+function refuseTextOverUtf16(rootPath: string, relPath: string): void {
+  let absPath: string;
+  try {
+    ({ absPath } = ensureSafePath(rootPath, relPath, { allowMissing: true }));
+  } catch {
+    // A link to outside the workspace may not be read; the write replaces
+    // the link itself, not its target, under its own rules.
+    return;
+  }
+  let fd: number;
+  try {
+    // Only a regular file: a folder or a pipe is the write's to refuse (a
+    // pipe would block the open).
+    if (!nonAsarFs.statSync(absPath).isFile()) return;
+    fd = nonAsarFs.openSync(absPath, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    // Unreadable (a write-only file) is not proof it is not UTF-16, and the
+    // atomic write could still replace it.
+    throw markExpected(error instanceof Error ? error : new Error(String(error)), "environment");
+  }
+  const head = Buffer.alloc(2);
+  try {
+    nonAsarFs.readSync(fd, head, 0, 2, 0);
+  } finally {
+    nonAsarFs.closeSync(fd);
+  }
+  if (utf16ByteOrder(head) === null) return;
+  throw markExpected(
+    new Error(`${relPath} is UTF-16 text, so it stays read-only: saving text over it would turn the whole file into UTF-8. To replace it anyway, write its bytes base64-encoded (\`daex files write --base64\`).`),
+    "user",
+  );
 }
 
 function assertMutablePathAllowed(rootPath: string, relPath: string): string {
@@ -1238,6 +1289,10 @@ export function createFileService({
       const rel = normalizeNativeRelative(path.join(parentPath, entry.name));
       if (isVolatileAdeRuntimePath(rel)) continue;
       if (entry.name === ".git") continue;
+      // DAEX's own `.ade` → `.daex` compatibility link (`adeDirMigration.ts`):
+      // a link's Dirent is not a directory, so it would list as a file that
+      // cannot open, beside the real folder it mirrors.
+      if (rel === LEGACY_ADE_DIR_NAME && entry.isSymbolicLink()) continue;
       if (await isIgnoredPath(rootPath, rel, includeIgnored)) continue;
       visible.push({ entry, rel });
     }
@@ -1477,6 +1532,7 @@ export function createFileService({
       if (!stat.isFile()) {
         throw new Error("Path is not a file.");
       }
+      const modifiedAtMs = stat.mtimeMs;
       const imageMimeType = inferImageMimeType(normalizedRel);
       if (imageMimeType) {
         const imageLimit = imageLimitFor(args);
@@ -1484,6 +1540,7 @@ export function createFileService({
           return omittedFileContent({
             relPath: normalizedRel,
             size: stat.size,
+            modifiedAtMs,
             encoding: "base64",
             mimeType: imageMimeType,
             reason: "too_large",
@@ -1495,6 +1552,7 @@ export function createFileService({
           content: base64,
           encoding: "base64",
           size: stat.size,
+          modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: true,
           previewKind: "image",
@@ -1516,13 +1574,17 @@ export function createFileService({
         : sniffBeforeFullRead
           ? await readFilePrefix(absPath, 8192)
           : await nonAsarFs.promises.readFile(absPath);
-      const isBinary = looksLikeBinary(head.subarray(0, 8192), normalizedRel);
+      // UTF-16 text (a byte-order mark) is text, though its NUL bytes sniff
+      // as binary. Within the editor cap it is decoded below, read-only.
+      const utf16Text = withinTextCap && utf16ByteOrder(head) !== null;
+      const isBinary = !utf16Text && looksLikeBinary(head.subarray(0, 8192), normalizedRel);
       if (isBinary) {
         const mimeType = inferBinaryMimeType(normalizedRel);
         if (stat.size > MAX_INLINE_BINARY_BYTES) {
           return omittedFileContent({
             relPath: normalizedRel,
             size: stat.size,
+            modifiedAtMs,
             encoding: "base64",
             mimeType,
             reason: "unsupported_binary",
@@ -1533,6 +1595,7 @@ export function createFileService({
           content: head.toString("base64"),
           encoding: "base64",
           size: stat.size,
+          modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: true,
           previewKind: "binary",
@@ -1549,6 +1612,7 @@ export function createFileService({
           content: head.subarray(0, keep).toString("utf8"),
           encoding: "utf-8",
           size: stat.size,
+          modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: false,
           previewKind: "text",
@@ -1561,16 +1625,19 @@ export function createFileService({
         };
       }
       const body = sniffBeforeFullRead ? await nonAsarFs.promises.readFile(absPath) : head;
+      const decoded = decodeEditorText(body);
       return {
-        content: body.toString("utf8"),
+        content: decoded.text,
         encoding: "utf-8",
         size: stat.size,
+        modifiedAtMs,
         languageId: languageIdFromPath(normalizedRel),
         isBinary: false,
         previewKind: "text",
         mimeType: null,
         totalSize: stat.size,
         isPartial: false,
+        ...(decoded.textDecoding ? { textDecoding: decoded.textDecoding } : {}),
       };
     },
 
@@ -1715,6 +1782,7 @@ export function createFileService({
         }
         content = Buffer.concat([existing, chunk]);
       }
+      if (offset === 0 && (retry !== undefined || args.encoding !== "base64")) refuseTextOverUtf16(workspace.rootPath, normalizedRel);
       checkSaveOrder(workspace, normalizedRel, args.editorSave, retry ? "retry" : "write");
       withUserPath(() => secureWriteAtomicWithinRoot(
         workspace.rootPath, args.path, content,

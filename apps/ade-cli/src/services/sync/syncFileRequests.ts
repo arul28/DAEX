@@ -192,6 +192,9 @@ export function fileContentToBlob(filePath: string, content: FileContent): SyncF
     ...(typeof content.isPartial === "boolean" ? { isPartial: content.isPartial } : {}),
     ...(content.nextOffset !== undefined ? { nextOffset: content.nextOffset } : {}),
     ...(typeof content.totalSize === "number" ? { totalSize: content.totalSize } : {}),
+    // Without it a web client would let a non-UTF-8 file be saved as UTF-8.
+    ...(content.textDecoding ? { textDecoding: content.textDecoding } : {}),
+    ...(content.modifiedAtMs != null ? { modifiedAtMs: content.modifiedAtMs } : {}),
   };
 }
 

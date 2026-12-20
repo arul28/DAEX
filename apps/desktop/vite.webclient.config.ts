@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { adeReactPlugins } from "./vite.reactCompiler";
+import { workerOptions } from "./vite.workerOptions";
 import { sceneThreePlugin } from "./vite.sceneThree";
 import { startupReport } from "./vite.startupReport";
 import { phosphorPrunePlugin } from "./vite.phosphorPrune";
@@ -249,6 +250,7 @@ export default defineConfig(({ command }) => ({
       },
     ],
   },
+  worker: workerOptions,
   plugins: [
     ...adeReactPlugins(command),
     webClientDevEntry(),

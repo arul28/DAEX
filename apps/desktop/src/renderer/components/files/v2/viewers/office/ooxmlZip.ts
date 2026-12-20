@@ -21,7 +21,9 @@
 // would still let a crafted deck allocate without bound.
 
 import type * as Fflate from "fflate";
+import { retryableLoad } from "../../../../../lib/retryableLoad";
 import { OoxmlError } from "./ooxmlError";
+import { captureError } from "../../../../../../shared/sentry/capture";
 
 /** Largest single entry this module will inflate (uncompressed). */
 const ZIP_MAX_ENTRY_BYTES = 24 * 1024 * 1024;
@@ -42,6 +44,28 @@ const ZIP_MAX_TOTAL_INFLATED_BYTES = 64 * 1024 * 1024;
  * 20 MB bitmap.
  */
 export const ZIP_MAX_MEDIA_BYTES = 12 * 1024 * 1024;
+
+/**
+ * How long the worker inflate may go without delivering a byte before the
+ * read is retried on this thread. fflate builds that worker from its own
+ * function source with no load-error path, so a worker that never starts
+ * would otherwise leave the preview loading forever. A capped entry inflates
+ * in well under a second; this only ever fires on a stall.
+ */
+const ASYNC_INFLATE_STALL_MS = 15_000;
+
+/** Set once the worker inflate stalls; later reads go straight to the synchronous decoder. */
+let asyncInflateStalled = false;
+
+/** A worker fault is reported once per window: a broken worker fails every read. */
+let asyncInflateFaultReported = false;
+
+class InflateStalledError extends Error {
+  constructor() {
+    super("The background decompressor did not respond.");
+    this.name = "InflateStalledError";
+  }
+}
 
 /** One package's inflate allowance: bytes left, and the entries already charged. */
 type InflateBudget = { remaining: number; charged: Set<string> };
@@ -87,13 +111,12 @@ function looksLikeOleCompoundFile(bytes: Uint8Array): boolean {
   return OLE_MAGIC.every((byte, index) => bytes[index] === byte);
 }
 
-let fflateModule: Promise<FflateModule> | null = null;
-
-/** fflate loads on the first office preview, never on route startup. */
-function loadFflate(): Promise<FflateModule> {
-  if (!fflateModule) fflateModule = import("fflate");
-  return fflateModule;
-}
+/**
+ * fflate loads on the first office preview, never on route startup. A failed
+ * load is not kept, so the next preview tries again instead of every Office
+ * file failing until a restart.
+ */
+const loadFflate = retryableLoad((): Promise<FflateModule> => import("fflate")).get;
 
 type FflateModule = typeof Fflate;
 
@@ -152,9 +175,10 @@ function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array<
  * cheap rejection. Counting `ondata` chunks is the only place the real size is
  * known before it is too late.
  *
- * Decoding runs in a worker (`AsyncUnzipInflate`) so a large sheet never
- * blocks a frame; a worker-less environment (jsdom tests, a stripped runtime)
- * falls back to the synchronous decoder, where the same cap still holds.
+ * Decoding runs in a worker (`AsyncUnzipInflate`, `inWorker`) so a large
+ * sheet never blocks a frame; a worker-less environment (jsdom tests, a
+ * stripped runtime), or a worker that faulted or stalled, uses the
+ * synchronous decoder (`readBytes` retries there), where the same cap holds.
  */
 async function readEntryStreaming(
   fflate: FflateModule,
@@ -162,6 +186,9 @@ async function readEntryStreaming(
   name: string,
   maxBytes: number,
   budget: InflateBudget,
+  inWorker: boolean,
+  /** What this read took from the budget, so a retried read can give it back. */
+  spent: { bytes: number } = { bytes: 0 },
 ): Promise<Uint8Array<ArrayBuffer> | null> {
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -175,9 +202,15 @@ async function readEntryStreaming(
 
   return new Promise<Uint8Array<ArrayBuffer> | null>((resolve, reject) => {
     let settled = false;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearStallTimer = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = null;
+    };
     const fail = (err: unknown) => {
       if (settled) return;
       settled = true;
+      clearStallTimer();
       reject(err);
     };
     const tooLarge = () => new OoxmlError(
@@ -197,8 +230,17 @@ async function readEntryStreaming(
         fail(tooLarge());
         return;
       }
+      const armStallTimer = () => {
+        if (!inWorker) return;
+        clearStallTimer();
+        stallTimer = setTimeout(() => {
+          file.terminate();
+          fail(new InflateStalledError());
+        }, ASYNC_INFLATE_STALL_MS);
+      };
       file.ondata = (err, chunk, final) => {
         if (settled) return;
+        armStallTimer();
         if (err) {
           file.terminate();
           fail(new OoxmlError("corrupt", `“${name}” could not be decompressed.`, err));
@@ -209,7 +251,10 @@ async function readEntryStreaming(
         // entry already charged is free, because the deck re-reads a slide's
         // media on every visit and the workbook re-reads its shared string
         // table per sheet. The bound that matters is DISTINCT parts.
-        if (charging) budget.remaining -= chunk.length;
+        if (charging) {
+          budget.remaining -= chunk.length;
+          spent.bytes += chunk.length;
+        }
         if (total > maxBytes) {
           file.terminate();
           fail(tooLarge());
@@ -223,14 +268,16 @@ async function readEntryStreaming(
         chunks.push(chunk);
         if (final) {
           settled = true;
+          clearStallTimer();
           resolve(concatChunks(chunks, total));
         }
       };
+      armStallTimer();
       file.start();
     });
     try {
       unzip.register(fflate.UnzipPassThrough);
-      unzip.register(typeof Worker === "function" ? fflate.AsyncUnzipInflate : fflate.UnzipInflate);
+      unzip.register(inWorker ? fflate.AsyncUnzipInflate : fflate.UnzipInflate);
       unzip.push(bytes, true);
     } catch (err) {
       fail(new OoxmlError("corrupt", `“${name}” could not be decompressed.`, err));
@@ -267,7 +314,41 @@ export async function openOoxmlZip(bytes: Uint8Array): Promise<OoxmlZip> {
 
   async function readBytes(name: string, maxBytes: number = ZIP_MAX_ENTRY_BYTES): Promise<Uint8Array<ArrayBuffer> | null> {
     if (!entries.has(name)) return null;
-    return readEntryStreaming(fflate, bytes, name, maxBytes, budget);
+    if (typeof Worker !== "function" || asyncInflateStalled) {
+      return readEntryStreaming(fflate, bytes, name, maxBytes, budget, false);
+    }
+    const chargedBefore = budget.charged.has(name);
+    const spent = { bytes: 0 };
+    try {
+      return await readEntryStreaming(fflate, bytes, name, maxBytes, budget, true, spent);
+    } catch (err) {
+      // Over the cap is an answer, not a worker fault.
+      if (err instanceof OoxmlError && err.reason === "too-large") throw err;
+      const stalled = err instanceof InflateStalledError;
+      if (stalled) asyncInflateStalled = true;
+      const reportFault = () => {
+        if (asyncInflateFaultReported) return;
+        asyncInflateFaultReported = true;
+        captureError(err, {
+          fingerprint: ["files-office", "async-inflate-fallback"],
+          tags: { area: "files_office_viewer", stalled: String(stalled) },
+          level: "warning",
+          handled: true,
+        });
+      };
+      // A stall is the worker's fault whatever the entry holds.
+      if (stalled) reportFault();
+      // Once more on this thread, with only this read's charge given back
+      // (other reads of the package keep theirs), so a worker fault never
+      // shows as a broken file.
+      budget.remaining += spent.bytes;
+      if (!chargedBefore) budget.charged.delete(name);
+      const data = await readEntryStreaming(fflate, bytes, name, maxBytes, budget, false);
+      // Any other error is the worker's only if this thread reads the entry:
+      // a damaged entry fails here too.
+      reportFault();
+      return data;
+    }
   }
 
   return {

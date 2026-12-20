@@ -82,6 +82,18 @@ export function EditorGroup(props: EditorGroupProps) {
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
   const [diffTabIds, setDiffTabIds] = useState<Set<string>>(new Set());
   const [downloadingTabId, setDownloadingTabId] = useState<string | null>(null);
+  // Tabs whose loaded content cannot be saved as text (not UTF-8, partial,
+  // binary): no Save button, and Cmd+S does nothing.
+  const [readOnlyTabIds, setReadOnlyTabIds] = useState<ReadonlySet<string>>(() => new Set());
+  const setTabEditable = useCallback((tabId: string, editable: boolean) => {
+    setReadOnlyTabIds((prev) => {
+      if (prev.has(tabId) !== editable) return prev;
+      const next = new Set(prev);
+      if (editable) next.delete(tabId);
+      else next.add(tabId);
+      return next;
+    });
+  }, []);
 
   const displayTabs = useMemo(() => {
     const filtered = filterTabsForScope(group.tabs, props.tabScope, props.explorerLaneId, props.explorerWorkspaceId);
@@ -96,6 +108,7 @@ export function EditorGroup(props: EditorGroupProps) {
     return displayTabs[displayTabs.length - 1] ?? null;
   }, [displayTabs, group.activeTabId, group.tabs, props.tabScope]);
   const activeContext = activeTab ? resolveTabContext(activeTab) : null;
+  const activeCanSave = activeTab != null && viewerIsEditable(activeTab.viewerKind) && !readOnlyTabIds.has(activeTab.id);
   const diffAvailable = !!activeContext?.laneId && activeTab?.viewerKind === "code";
   const activeInDiff = !!activeTab && diffAvailable && diffTabIds.has(activeTab.id);
   const toggleDiff = (tabId: string) =>
@@ -172,7 +185,7 @@ export function EditorGroup(props: EditorGroupProps) {
   };
 
   const saveActive = useCallback(() => {
-    if (!activeTab || !activeContext) return;
+    if (!activeTab || !activeContext || !activeCanSave) return;
     const api = editorApis.current.get(activeTab.id);
     if (api) {
       void api.save().catch((err) => {
@@ -180,16 +193,17 @@ export function EditorGroup(props: EditorGroupProps) {
       });
       return;
     }
-    if (!viewerIsEditable(activeTab.viewerKind)) return;
     // Without a mounted editor API this fallback only has the retained Monaco
     // model to save. A clean model may be stale (external edits reload the tab
     // content, not the parked model), so only unsaved edits are written —
     // saving a clean tab must never revert an external change.
     if (!registry.isDirty(activeTab.id)) return;
     void saveEditor({ tabId: activeTab.id, workspaceId: activeContext.workspaceId, path: activeTab.path });
-  }, [activeContext, activeTab, onError, registry, saveEditor]);
+  }, [activeCanSave, activeContext, activeTab, onError, registry, saveEditor]);
 
   useEffect(() => {
+    // Installed for every text kind, read-only or not: Cmd+S is the app's even
+    // when it saves nothing, never the browser's "Save Page As" (web client).
     if (!props.isActiveGroup || !activeTab || !viewerIsEditable(activeTab.viewerKind)) return;
     const onKey = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
@@ -265,7 +279,7 @@ export function EditorGroup(props: EditorGroupProps) {
                 })}
               </div>
             ) : null}
-            {viewerIsEditable(activeTab.viewerKind) ? (
+            {activeCanSave ? (
               <button type="button" onClick={saveActive} title={`Save (${modifierKeyLabel}+S)`} className="rounded p-1 hover:bg-fg/5" style={{ color: COLORS.textMuted }}>
                 <FloppyDisk size={14} />
               </button>
@@ -320,6 +334,7 @@ export function EditorGroup(props: EditorGroupProps) {
             onDirtyChange={props.onDirtyChange}
             onEdit={(tabId) => props.onPromoteTab(group.id, tabId)}
             onRegisterEditorApi={registerApi}
+            onEditableChange={setTabEditable}
             onError={props.onError}
           />
         ) : (

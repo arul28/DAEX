@@ -2,6 +2,7 @@ import { defineConfig, type Plugin } from "vite";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { adeReactPlugins } from "./vite.reactCompiler";
+import { workerOptions } from "./vite.workerOptions";
 import { sceneThreePlugin } from "./vite.sceneThree";
 import { linearPreloadHelperPlugin } from "./vite.preloadHelper";
 import { asciiChunksPlugin } from "./vite.asciiChunks";
@@ -109,6 +110,7 @@ export default defineConfig(({ command, mode }) => ({
     ...(mode !== "demo" ? [startupChunks.plugin] : []),
     asciiChunksPlugin(),
   ],
+  worker: workerOptions,
   optimizeDeps: {
     // Loaded lazily by the first terminal, so the dep scan misses it; found at
     // runtime, Vite re-optimizes and the open page's import fails with

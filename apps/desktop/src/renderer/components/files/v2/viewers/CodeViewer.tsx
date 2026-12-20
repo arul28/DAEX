@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type * as Monaco from "monaco-editor";
 import { claimAppMenuCommands } from "../../../../lib/appMenuCommands";
 import { findScopeOwnsTarget, isLiveFindScope, trackFindTargets } from "../../../../lib/findScope";
@@ -10,6 +10,7 @@ import { subscribePendingReveals, takePendingReveal } from "../pendingReveals";
 import { useFilesOpenProjectScopeKey } from "../filesOpenRequests";
 import { useEditorSave } from "../EditorSaveProvider";
 import type { EditorApi, ViewerProps } from "./types";
+import { ViewerCrashBoundary } from "./ViewerCrashBoundary";
 import { plainErrorText } from "../../../../lib/plainError";
 import { BRAND } from "../../../../../shared/brand";
 
@@ -36,6 +37,10 @@ export function CodeViewer({
   const monacoRef = useRef<typeof Monaco | null>(null);
   const changeSubRef = useRef<Monaco.IDisposable | null>(null);
   const dirtyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // A failed editor load, its chunk included, goes to the viewer's error
+  // boundary (a message and "Try again", which remounts this and loads the
+  // editor again) instead of leaving a blank pane.
+  const [loadError, setLoadError] = useState<{ error: unknown } | null>(null);
   const projectScopeKey = useFilesOpenProjectScopeKey();
   const saveEditor = useEditorSave();
   // Latest props for use inside long-lived Monaco callbacks.
@@ -85,7 +90,7 @@ export function CodeViewer({
   useEffect(() => {
     let disposed = false;
     let stopLayoutObserver: (() => void) | null = null;
-    void loadMonaco().then((monaco) => {
+    loadMonaco().then((monaco) => {
       if (disposed || !hostRef.current) return;
       const host = hostRef.current;
       monacoRef.current = monaco;
@@ -133,6 +138,8 @@ export function CodeViewer({
       registerApiForActiveTab();
 
       attachModel(monaco, editor);
+    }).catch((error: unknown) => {
+      if (!disposed) setLoadError({ error });
     });
 
     return () => {
@@ -264,5 +271,19 @@ export function CodeViewer({
     });
   }
 
+  if (loadError) throw loadError.error;
+
   return <div ref={hostRef} className="h-full w-full min-h-0" data-testid="files-v2-code-editor" data-ade-find-scope="code-editor" />;
+}
+
+/**
+ * The code editor inside another viewer's Source mode. A failure stays under
+ * that viewer's mode switch, so the person can go back to the table or preview.
+ */
+export function SourceCodeViewer(props: ViewerProps) {
+  return (
+    <ViewerCrashBoundary resetKey={props.tab.id} title={props.tab.title} kind="code">
+      <CodeViewer {...props} />
+    </ViewerCrashBoundary>
+  );
 }

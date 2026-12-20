@@ -12,7 +12,7 @@ import type {
   AgentChatPermissionMode,
   AgentChatSpawnKind,
 } from "./chat";
-import type { FilesReadFileArgs, FilesWriteTextArgs } from "./files";
+import type { FileTextDecoding, FilesReadFileArgs, FilesWriteTextArgs } from "./files";
 import type { MachineTailnetHttpsRoute } from "./account";
 import type { PersonalChatRemoteCommandAction } from "./personalChats";
 import type { ChatLaunchEvent } from "./chatLaunch";
@@ -2387,6 +2387,10 @@ export type SyncFileBlob = {
   totalSize?: number;
   /** First unread byte of a text preview, aligned to a UTF-8 boundary. */
   nextOffset?: number | null;
+  /** Set when the file is not UTF-8 text; clients keep it read-only. */
+  textDecoding?: FileTextDecoding;
+  /** When the file was last written; see `FileContent.modifiedAtMs`. */
+  modifiedAtMs?: number;
 };
 
 export type SyncFileRequest =

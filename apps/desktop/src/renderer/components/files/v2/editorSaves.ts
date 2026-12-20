@@ -133,7 +133,8 @@ export function createEditorSaves(
             }
             content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
           }
-          if (disk.encoding !== "utf-8" || disk.isBinary || disk.contentOmitted
+          // Text decoded from another encoding is not the bytes on disk.
+          if (disk.encoding !== "utf-8" || disk.isBinary || disk.contentOmitted || disk.textDecoding
             || (content !== expected && content !== previous)) {
             notify("The file changed or couldn’t be checked. Your edits are still open. Review them before saving again.", false);
             return;

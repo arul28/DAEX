@@ -18,6 +18,7 @@ implementation; `main/services/files/` also serves the legacy IPC fallback.
 | File | Owns |
 |---|---|
 | `main/services/files/fileService.ts` | Listing and paged children, git decorations, reads and range reads, blame, atomic writes, quick open, content search, path safety. |
+| `main/services/files/editorTextDecoding.ts` | Decodes UTF-16, damaged UTF-8 and legacy (Windows-1252) text for display and marks it `textDecoding`, which keeps it read-only. |
 | `main/services/files/fileSearchIndexService.ts` | The file-**name** index, the opt-in directory map, two-tier content search. |
 | `main/services/files/fileWatcherService.ts`, `fileWatchLedger.ts`, `main/services/shared/treeWatcher.ts` | Ref-counted watchers per sender, the ledger of outstanding watches, `watchTree`. |
 | `main/services/files/externalFilesWorkspaceRegistry.ts` | Local-only registry of files and folders opened from the OS or dropped in. |
@@ -41,7 +42,11 @@ Renderer (`renderer/components/files/`):
 | `v2/filesOpenRequests.ts` | One-shot "open in the Work tools-pane Files panel". |
 | `v2/monacoLoader.ts`, `monacoModelRegistry.ts` | Monaco init and themes; model lifetime. |
 | `v2/viewerRegistry.ts`, `v2/viewers/` (incl. `office/`, `OoxmlPreviewShell.tsx`) | Viewer choice, `tabIsTextEditable`, the viewers (code, markdown, HTML, image, Mermaid, font, media, CSV, PDF, Office, large text, binary, diff). |
-| `v2/useFileContent.ts` | Cache-first open with revalidation. |
+| `v2/useFileContent.ts` | Cache-first open with revalidation. Its `revision` remounts viewers that read their own bytes only when a reload found a change or could not prove there was none (partial and decoded payloads compare `modifiedAtMs`). |
+| `v2/viewers/csvParse.ts`, `csvParse.worker.ts`, `csvRows.ts` | CSV parsing: inline for small text, else a module worker whose every failure settles and falls back to an inline parse. A reload keeps the table, filter and scroll while a large file's rest is read again. |
+| `v2/viewers/ViewerCrashBoundary.tsx`, `renderer/components/app/ContainedRenderBoundary.tsx` | A viewer that throws shows a card with **Try again** in its pane, not a blank Files tab. |
+| `renderer/lib/retryableLoad.ts` | Lazy loads (Monaco, pdf.js, fflate; `retryableLazy` for the markdown, Mermaid and 3D viewers) that forget a failed attempt, so **Try again** really reloads. |
+| `apps/desktop/vite.workerOptions.ts` | Worker bundles build strict; `check-repo-invariants.mjs` keeps it so. |
 | `renderer/components/shared/AdeDiffViewer.tsx`, `diffWhitespace.ts` | Read-only diff chrome (also in Lanes, chat and PRs). |
 | `renderer/components/ui/OpenInSubmenu.tsx` | The shared **Open in** submenu. |
 | `renderer/components/chat/chatWorkspacePaths.tsx`, `terminals/terminalPathLinks.ts` | Opening a path from chat, tool rows or terminals. |
@@ -123,7 +128,7 @@ workspace ids after each `listWorkspaces`.
 
 ## Editor modes
 
-- **Edit**: Monaco; Cmd+S saves atomically. Markdown opens Preview↔Source, CSV/TSV Table↔Source (Source only for a complete payload). A tab is read-only only for partial large text, binary, an account-answered lane, or a real write failure.
+- **Edit**: Monaco; Cmd+S saves atomically. Markdown opens Preview↔Source, CSV/TSV Table↔Source (Source only for a complete payload). A tab is read-only only for partial large text, binary, text that is not UTF-8 (`textDecoding`: saving would rewrite its bytes), an account-answered lane, or a real write failure.
 - **Diff**: `AdeDiffViewer` over `diffService`; editable working-tree diffs use `MonacoDiffView`. Scopes **Branch**, **Uncommitted**, **Staged**, or a commit.
 - **Conflict**: 3-way merge with Accept Ours / Theirs / Both through `conflictService`.
 

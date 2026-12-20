@@ -708,6 +708,17 @@ const FOUNDATION_CSS_REL = "apps/desktop/src/renderer/styles/foundation.css";
 // The whole class token, variant prefixes included (`focus:placeholder:text-x`).
 const PLACEHOLDER_UTILITY = /[\w:-]*placeholder:text-[^\s"'`}]+/g;
 
+/** Renderer source texts, read once per run; two checks scan them. */
+const rendererSourceCache = new Map();
+function readRendererSources(srcDir) {
+  let sources = rendererSourceCache.get(srcDir);
+  if (!sources) {
+    sources = listRendererSources(srcDir).map((file) => ({ file, text: fs.readFileSync(file, "utf8") }));
+    rendererSourceCache.set(srcDir, sources);
+  }
+  return sources;
+}
+
 function listRendererSources(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "__tests__" || entry.name === "node_modules") continue;
@@ -726,14 +737,142 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
     [...fs.readFileSync(cssPath, "utf8").matchAll(/\.((?:\\.|[\w-])*placeholder\\:text-(?:\\.|[\w-])+)/g)].map((m) => m[1].replace(/\\/g, "")),
   );
   const missing = new Set();
-  for (const file of listRendererSources(srcDir)) {
-    for (const match of fs.readFileSync(file, "utf8").matchAll(PLACEHOLDER_UTILITY)) {
+  for (const { text } of readRendererSources(srcDir)) {
+    for (const match of text.matchAll(PLACEHOLDER_UTILITY)) {
       if (!listed.has(match[0])) missing.add(match[0]);
     }
   }
   return [...missing].sort().map(
     (cls) => `${FOUNDATION_CSS_REL}: add \`${cls}\` to the light-theme placeholder rule (both :is() lists).`,
   );
+}
+
+const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
+const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
+const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
+const PAPAPARSE_WORKER_RE = /["']?\bworker["']?\s*:\s*true\b/;
+
+/**
+ * Source with its comments removed, so a commented-out setting never counts
+ * as set. String literals are kept whole: a `//` inside one is not a comment.
+ * A template's `${…}` is code again, so its comments go too. Regex literals
+ * are not recognized (a quote or `//` inside one can misread the rest of its
+ * line); the files these checks read have none that matter.
+ */
+function withoutComments(text) {
+  const out = [];
+  let i = 0;
+  // Code up to the `}` that closes a template's `${` (or the end).
+  const code = (inSubstitution) => {
+    let depth = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "}" && inSubstitution && depth === 0) return;
+      if (c === '"' || c === "'") {
+        let j = i + 1;
+        // A quote string ends at its line.
+        while (j < text.length && text[j] !== c && text[j] !== "\n") j += text[j] === "\\" ? 2 : 1;
+        out.push(text.slice(i, j + 1));
+        i = j + 1;
+      } else if (c === "`") {
+        template();
+      } else if (c === "/" && text[i + 1] === "/") {
+        const end = text.indexOf("\n", i);
+        i = end < 0 ? text.length : end;
+      } else if (c === "/" && text[i + 1] === "*") {
+        const end = text.indexOf("*/", i + 2);
+        i = end < 0 ? text.length : end + 2;
+      } else {
+        if (c === "{") depth += 1;
+        else if (c === "}") depth -= 1;
+        let j = i + 1;
+        while (j < text.length && !"\"'`/{}".includes(text[j])) j += 1;
+        out.push(text.slice(i, j));
+        i = j;
+      }
+    }
+  };
+  const template = () => {
+    out.push("`");
+    i += 1;
+    while (i < text.length && text[i] !== "`") {
+      if (text[i] === "\\") {
+        out.push(text.slice(i, i + 2));
+        i += 2;
+      } else if (text[i] === "$" && text[i + 1] === "{") {
+        out.push("${");
+        i += 2;
+        code(true);
+        if (i < text.length) {
+          out.push("}");
+          i += 1;
+        }
+      } else {
+        out.push(text[i]);
+        i += 1;
+      }
+    }
+    if (i < text.length) {
+      out.push("`");
+      i += 1;
+    }
+  };
+  code(false);
+  return out.join("");
+}
+
+/**
+ * Worker bundles must be built strict (`vite.workerOptions.ts` says why), and
+ * papaparse's `worker: true` must not come back: both left the Files CSV
+ * table waiting forever in packaged builds.
+ */
+export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
+  const errors = [];
+  const configs = RENDERER_VITE_CONFIGS_REL.filter((rel) => fs.existsSync(path.join(root, rel)));
+  const optionsPath = path.join(root, WORKER_OPTIONS_REL);
+  if (configs.length > 0 && (!fs.existsSync(optionsPath) || !STRICT_WORKER_OUTPUT_RE.test(withoutComments(fs.readFileSync(optionsPath, "utf8"))))) {
+    errors.push(`${WORKER_OPTIONS_REL}: keep \`rolldownOptions: { output: { strict: true } }\` so worker bundles run in strict mode.`);
+  }
+  for (const rel of configs) {
+    const full = path.join(root, rel);
+    if (!/\bworker:\s*workerOptions\b/.test(withoutComments(fs.readFileSync(full, "utf8")))) {
+      errors.push(`${rel}: build workers with \`worker: workerOptions\` from ./vite.workerOptions.`);
+    }
+  }
+  const srcDir = path.join(root, RENDERER_SRC_REL);
+  if (fs.existsSync(srcDir)) {
+    for (const { file, text } of readRendererSources(srcDir)) {
+      if (text.includes("papaparse") && PAPAPARSE_WORKER_RE.test(withoutComments(text))) {
+        errors.push(`${path.relative(root, file).replace(/\\/g, "/")}: papaparse \`worker: true\` hangs in packaged builds; use files/v2/viewers/csvParse.ts.`);
+      }
+    }
+  }
+  return errors;
+}
+
+const SYNC_FILE_BLOB_ENDS = [
+  { rel: "apps/ade-cli/src/services/sync/syncFileRequests.ts", fn: "fileContentToBlob" },
+  { rel: "apps/desktop/src/renderer/webclient/adapter/infra/fileBlob.ts", fn: "fileContentFromBlob" },
+];
+// `textDecoding` keeps a non-UTF-8 file read-only (a save would rewrite its
+// bytes as UTF-8); `modifiedAtMs` lets a reload notice a same-size rewrite.
+const SYNC_FILE_BLOB_FIELDS = ["textDecoding", "modifiedAtMs"];
+
+/** A file read over sync must keep the fields that guard saves and reloads, at both ends. */
+export function checkSyncFileBlobFields(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const { rel, fn } of SYNC_FILE_BLOB_ENDS) {
+    const full = path.join(root, rel);
+    const text = fs.existsSync(full) ? withoutComments(fs.readFileSync(full, "utf8")) : "";
+    if (!new RegExp(`\\bfunction ${fn}\\(`).test(text)) {
+      errors.push(`${rel}: \`${fn}\` is missing; update SYNC_FILE_BLOB_ENDS in check-repo-invariants.mjs.`);
+      continue;
+    }
+    for (const field of SYNC_FILE_BLOB_FIELDS) {
+      if (!new RegExp(`\\b${field}\\b`).test(text)) errors.push(`${rel}: no longer mentions \`${field}\`; \`${fn}\` must carry it across sync.`);
+    }
+  }
+  return errors;
 }
 
 const KV_DB_SCHEMA_FINGERPRINT_BUILD_REL = "scripts/build/kvDbSchemaFingerprint.ts";
@@ -824,6 +963,8 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
     ...checkLightPlaceholderList(root),
+    ...checkStrictWorkerBundles(root),
+    ...checkSyncFileBlobFields(root),
   ];
 }
 

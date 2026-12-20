@@ -1527,8 +1527,8 @@ another machine's file. The phone does not show the card yet.
 
 **3D viewer** (`files/v2/viewers/Model3dViewer.tsx`, `model3dScene.ts`):
 viewer kind `model3d` for GLB, glTF, FBX, USDZ/USD/USDA/USDC, OBJ and STL,
-with three.js's own loaders. ViewerHost loads it with `React.lazy`, and each
-loader is a further dynamic import, so three.js reaches the window only when a
+with three.js's own loaders. ViewerHost loads it with `retryableLoad` (a
+failed load can be tried again), and each loader is a further dynamic import, so three.js reaches the window only when a
 3D file opens. Bytes come through the pinned Files API; a `.gltf`'s buffers
 and textures are read ahead the same way, because the renderer CSP allows no
 `fetch` of `blob:`/`data:` (textures load as `<img>`). It draws only on a drag,

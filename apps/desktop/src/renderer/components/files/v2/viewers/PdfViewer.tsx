@@ -4,7 +4,7 @@ import { CaretLeft, CaretRight, MagnifyingGlassMinus, MagnifyingGlassPlus } from
 import { COLORS } from "../../../lanes/laneDesignTokens";
 import { Banner } from "../../../ui/notice";
 import { streamFileBytes } from "../streamBytes";
-import { loadPdfjs } from "./pdfLoader";
+import { destroyPdfDocument, openPdfDocument, preloadPdfjs } from "./pdfLoader";
 import type { ViewerProps } from "./types";
 import { extractError } from "../../../../lib/format";
 
@@ -19,6 +19,7 @@ export function PdfViewer({ files, workspaceId, tab }: ViewerProps) {
   const [page, setPage] = useState(1);
   const [scale, setScale] = useState(1.25);
   const [error, setError] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Load the document once.
@@ -28,17 +29,18 @@ export function PdfViewer({ files, workspaceId, tab }: ViewerProps) {
     setError(null);
     (async () => {
       try {
-        const [pdfjs, bytes] = await Promise.all([
-          loadPdfjs(),
-          streamFileBytes(files, workspaceId, tab.path, {
-            isCancelled: () => cancelled,
-            maxBytes: MAX_PDF_STREAM_BYTES,
-          }),
-        ]);
+        // pdf.js loads while the bytes stream; `openPdfDocument` reuses it.
+        preloadPdfjs();
+        // `maxBytes` refuses from the first range's size, before the rest of
+        // an oversized file crosses the wire.
+        const bytes = await streamFileBytes(files, workspaceId, tab.path, {
+          isCancelled: () => cancelled,
+          maxBytes: MAX_PDF_STREAM_BYTES,
+        });
         if (cancelled) return;
-        const doc = await pdfjs.getDocument({ data: bytes }).promise;
+        const doc = await openPdfDocument(bytes);
         if (cancelled) {
-          void doc.destroy();
+          destroyPdfDocument(doc);
           return;
         }
         docRef.current = doc;
@@ -55,7 +57,7 @@ export function PdfViewer({ files, workspaceId, tab }: ViewerProps) {
     return () => {
       cancelled = true;
       renderTaskRef.current?.cancel();
-      void docRef.current?.destroy();
+      if (docRef.current) destroyPdfDocument(docRef.current);
       docRef.current = null;
     };
   }, [files, workspaceId, tab.path]);
@@ -66,6 +68,7 @@ export function PdfViewer({ files, workspaceId, tab }: ViewerProps) {
     const canvas = canvasRef.current;
     if (!doc || !canvas || loading) return;
     let cancelled = false;
+    setPageError(null);
     (async () => {
       try {
         const pdfPage = await doc.getPage(page);
@@ -82,8 +85,11 @@ export function PdfViewer({ files, workspaceId, tab }: ViewerProps) {
         const task = pdfPage.render({ canvasContext: ctx, viewport });
         renderTaskRef.current = task;
         await task.promise;
-      } catch {
-        // render cancelled by a newer page/zoom request — ignore
+      } catch (err) {
+        // A newer page/zoom request cancels this render; anything else (a
+        // damaged page, a canvas too large to allocate) is said, not left blank.
+        if (cancelled || (err as { name?: string } | null)?.name === "RenderingCancelledException") return;
+        setPageError(extractError(err));
       }
     })();
     return () => {
@@ -134,7 +140,22 @@ export function PdfViewer({ files, workspaceId, tab }: ViewerProps) {
         ) : loading ? (
           <div className="mt-8 text-sm" style={{ color: COLORS.textDim }}>Loading PDF…</div>
         ) : (
-          <canvas ref={canvasRef} className="shadow-lg" />
+          <div className="flex flex-col items-center gap-2">
+            {pageError ? (
+              <Banner
+                layout="inline"
+                style={{ maxWidth: 480 }}
+                model={{
+                  id: "files-pdf-page-error",
+                  tone: "error",
+                  title: `Page ${page} couldn’t be drawn`,
+                  detail: pageError,
+                  report: { surface: "files_pdf_page_render", technicalDetail: pageError },
+                }}
+              />
+            ) : null}
+            <canvas ref={canvasRef} className="shadow-lg" />
+          </div>
         )}
       </div>
     </div>
