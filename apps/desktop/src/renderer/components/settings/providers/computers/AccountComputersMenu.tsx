@@ -214,7 +214,11 @@ export function SignInUsedOn({ where, resendRef }: { where: AccountsWhere; resen
         <CaretDown size={11} weight="bold" className="ade-onpc-caret" aria-hidden />
       </button>
       <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-start" role="dialog" aria-label="Use the new sign-in on" className="ade-mpick-menu ade-acm-menu">
-        <div className="ade-acm-head"><span className="ade-acm-title">Use the new sign-in on</span></div>
+        <div className="ade-acm-head">
+          <span className="ade-acm-title">Use the new sign-in on</span>
+          {/* With nothing unchecked no choice is sent: the runtime gives a known account the computers its copies have. */}
+          {off.size ? null : <span className="ade-acm-sub">An account you already limited to some computers keeps them.</span>}
+        </div>
         {computers.map((computer) => {
           const here = computer.id === where.computerId;
           const checked = here || !off.has(computer.id);
