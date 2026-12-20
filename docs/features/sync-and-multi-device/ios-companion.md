@@ -285,6 +285,19 @@ and the words change ("Waking <machine>…"). `MachineWakeCard`
 the machine (Wake & open), waits for the live catalog, then opens the item. Only
 external links infer an owner, never a cold-launch restore.
 
+## Sharing your screen
+
+**Settings → Appearance → Screen sharing → Streamer mode** hides account details,
+provider emails, pairing and sign-in codes, and the identifying part of common
+home folder paths on this phone. The switch is local and defaults to off.
+Stop sharing your screen and turn off Streamer mode before approving a
+sign-in, granting access or moving a chat when you need to verify a
+hidden address or code.
+A long press on a masked folder or code offers to copy the original value.
+Check message content, files and other apps separately. See
+[Streamer mode](../onboarding-and-settings/README.md#streamer-mode) for
+the desktop and web coverage.
+
 ## Account projects on the phone
 
 - `AccountProjectStore` reads `GET /account/projects?since=` (at most once in

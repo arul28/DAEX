@@ -12,6 +12,7 @@ import SwiftUI
 /// Structurally close to ClerkKit's `AuthView` (identifier-first, then a
 /// dedicated code step) but rendered entirely with ADE's kit primitives.
 struct AccountSignInView: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   /// Invoked when the user taps Connect on a machine in the first-run step. The
   /// presenter dismisses and routes into the existing pairing/connect flow.
   var onConnect: (AccountMachine) -> Void = { _ in }
@@ -201,9 +202,9 @@ struct AccountSignInView: View {
     case .identifier:
       return "Sign in or create an account."
     case .emailCode:
-      return "Enter the 6-digit code we sent to \(email)."
+      return streamerMode ? "Enter the 6-digit code from your email." : "Enter the 6-digit code we sent to \(email)."
     case .machines:
-      if let name = account.identity?.displayName {
+      if !streamerMode, let name = account.identity?.displayName {
         return "Signed in as \(name). Here are your machines."
       }
       return "Here are your machines."
@@ -237,6 +238,7 @@ struct AccountSignInView: View {
               "you@example.com", text: $email,
               prompt: Text("you@example.com").foregroundStyle(ADEColor.textSecondary)
             )
+              .streamerFieldMask(streamerMode && !email.isEmpty)
               .accessibilityIdentifier("account-sign-in-email")
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
@@ -458,6 +460,7 @@ struct AccountSignInView: View {
           .font(.system(size: 14, weight: .semibold))
           .foregroundStyle(ADEColor.textSecondary)
         TextField("123456", text: $code)
+          .streamerFieldMask(streamerMode && !code.isEmpty)
           .accessibilityIdentifier("account-sign-in-code")
           .keyboardType(.numberPad)
           .textContentType(.oneTimeCode)

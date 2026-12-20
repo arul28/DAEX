@@ -192,14 +192,14 @@ struct HubSharingActionPill: View {
     let invites = store.pendingInvites
     let requests = store.pendingIncomingRequests
     if count == 1, let invite = invites.first {
-      return "\(invite.ownerDisplayName) invited you to \(invite.laneDisplayName)"
+      return "\(StreamerMode.participant(invite.ownerDisplayName)) invited you to \(invite.laneDisplayName)"
     }
     if count == 1, let request = requests.first {
       let lane = request.laneLabel?.trimmingCharacters(in: .whitespaces)
       switch request.kind {
-      case "wake": return "\(request.who) asks to wake \(lane ?? "a lane")"
-      case "upgrade": return "\(request.who) asks for more access"
-      default: return "\(request.who) asks to join \(lane ?? "your lane")"
+      case "wake": return "\(request.participantLabel) asks to wake \(lane ?? "a lane")"
+      case "upgrade": return "\(request.participantLabel) asks for more access"
+      default: return "\(request.participantLabel) asks to join \(lane ?? "your lane")"
       }
     }
     func plural(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }

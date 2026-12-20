@@ -14,6 +14,7 @@ private let settingsGeneralLog = Logger(subsystem: "com.ade.ios", category: "Set
 /// The page. `ConnectionSettingsView` owns the connection state and the pages
 /// the rows open, and hands them in.
 struct SettingsGeneralPage: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let syncService: SyncService
   let machines: [SettingsMachine]
   let onSignIn: () -> Void
@@ -130,7 +131,7 @@ struct SettingsGeneralPage: View {
     case .signedIn:
       if let identity = account.identity {
         ADESettingsPageLink(title: SettingsRoute.account.title, destination: accountPage) { _, pushes in
-          SettingsGeneralLeadRow(title: identity.displayName, subtitle: identity.email) {
+          SettingsGeneralLeadRow(title: streamerMode ? "Your account" : identity.displayName, subtitle: streamerMode ? nil : identity.email) {
             AccountAvatar(identity: identity)
           } trailing: {
             if pushes { ADESettingsChevron() }

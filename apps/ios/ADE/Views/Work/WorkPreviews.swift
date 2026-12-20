@@ -2148,6 +2148,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case settingsSpendCap = "settings-spend-cap"
   /// Settings › Chat with no machine: the phone's own Dictation language row.
   /// See `SettingsChatPreviewHost`.
+  case settingsAppearance = "settings-appearance"
   case settingsChat = "settings-chat"
   /// The Work list's slim "Couldn't load your chats" notice. See
   /// `WorkLoadNoticePreviewHost`.
@@ -2460,6 +2461,10 @@ struct ADEPreviewScreenHost: View {
       SettingsIntegrationsPreviewHost()
     case .settingsSpendCap:
       SpendCapPreviewHost()
+    case .settingsAppearance:
+      NavigationStack {
+        ADESettingsPage(route: .appearance) { SettingsAppearanceSection() }
+      }
     case .settingsChat:
       SettingsChatPreviewHost()
     case .settingsMachinePage:

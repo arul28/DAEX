@@ -25,6 +25,7 @@ import {
   LaneShareAvatar,
   laneSharePresetOf,
   laneShareRequester,
+  requireVisibleRecipient,
   laneShareRoleLabel,
   laneShareRoleOf,
   type LaneShareRole,
@@ -438,7 +439,7 @@ export function RequestsForYou() {
 
   const decide = async (request: LaneShareGiverRequestView, approve: boolean, targets: readonly OpenProjectBinding[], role?: LaneShareRole) => {
     const first = targets[0];
-    if (!first) return;
+    if (!first || (approve && !requireVisibleRecipient(laneShareRequester(request).name))) return;
     setBusy(request.id);
     setLine(null);
     let usedTarget = first;

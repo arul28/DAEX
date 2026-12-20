@@ -57,6 +57,7 @@ import {
   LANE_SHARE_ROLES,
   LaneShareAvatar,
   laneSharePerson,
+  requireVisibleRecipient,
   laneSharePresenceText,
   laneSharePresetOf,
   laneShareRoleLabel,
@@ -283,7 +284,7 @@ function LanesYouShared() {
   };
 
   const resend = async (entry: LaneShareGivenEntry) => {
-    if (!pin) return;
+    if (!pin || !requireVisibleRecipient(laneSharePerson(entry).name)) return;
     try {
       await window.ade.laneShare.resendInvite({ grantId: entry.grantId }, pin);
       showToast({ tone: "success", title: "Invite sent again", message: "It works for 24 hours." });

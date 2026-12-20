@@ -165,6 +165,7 @@ export function PairMachineForm({
         <label style={{ display: "grid", gap: 6 }}>
           <span style={LABEL_STYLE}>6-digit code</span>
           <input
+            data-streamer-private=""
             value={pin}
             onChange={(event) => setPin(event.target.value.replace(/\D/g, "").slice(0, 6))}
             inputMode="numeric"

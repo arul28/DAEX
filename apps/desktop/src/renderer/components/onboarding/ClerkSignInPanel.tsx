@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AppleLogo, ArrowRight, CircleNotch, GithubLogo } from "@phosphor-icons/react";
 import { CLERK_CAPTCHA_ELEMENT_ID } from "../../webclient/account/clerkCaptcha";
@@ -77,6 +78,7 @@ export function ClerkSignInPanel({
   setup: ClerkSignInSetup;
   onUnavailable: () => void;
 }) {
+  const streamerMode = useStreamerMode();
   const flow = useClerkSignIn(setup);
   const { step, environment, error, busy, lastUsedProvider, showDirectGithubFallback } = flow;
   const [email, setEmail] = useState("");
@@ -182,21 +184,23 @@ export function ClerkSignInPanel({
     body = (
       <div className="ade-clerk-stack">
         <div className="ade-clerk-account">
-          {step.session.imageUrl ? (
+          {streamerMode ? <span>Signed in</span> : step.session.imageUrl ? (
             <img src={step.session.imageUrl} alt="" className="ade-clerk-avatar" referrerPolicy="no-referrer" />
           ) : (
             <span className="ade-clerk-avatar ade-clerk-avatar-initial" aria-hidden="true">
               {(who.trim()[0] ?? "A").toUpperCase()}
             </span>
           )}
-          <span className="ade-clerk-account-text">
-            {step.session.name ? <strong>{step.session.name}</strong> : null}
-            {step.session.email ? <span>{step.session.email}</span> : null}
-          </span>
+          {!streamerMode ? (
+            <span className="ade-clerk-account-text">
+              {step.session.name ? <strong>{step.session.name}</strong> : null}
+              {step.session.email ? <span>{step.session.email}</span> : null}
+            </span>
+          ) : null}
         </div>
         <button type="button" className="ade-glass-primary" disabled={anyBusy} onClick={() => { noteWebClientHumanInteraction(); flow.continueAsCurrent(); }}>
           {/* The row above names the account; a long email would wrap the button. */}
-          {step.session.name ? `Continue as ${step.session.name.split(" ")[0]}` : "Continue"}
+          {!streamerMode && step.session.name ? `Continue as ${step.session.name.split(" ")[0]}` : "Continue"}
           <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />
         </button>
         <button type="button" className="ade-glass-link ade-clerk-centered" disabled={anyBusy} onClick={() => void flow.switchAccount()}>
@@ -209,7 +213,7 @@ export function ClerkSignInPanel({
     body = (
       <form className="ade-clerk-stack" onSubmit={onSubmitCode} noValidate>
         <p className="ade-clerk-hint">
-          Enter the code we sent to <strong>{step.email}</strong>.
+          {streamerMode ? "Enter the code from your email." : <>Enter the code we sent to <strong>{step.email}</strong>.</>}
         </p>
         <label className="ade-clerk-sr" htmlFor="ade-clerk-code">Code from the email</label>
         <input
