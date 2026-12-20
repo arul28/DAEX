@@ -330,7 +330,6 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
       const target = windows.find(active) ?? windows.find(background) ?? await open(pin, route);
       if (!target || !route.current) return false;
       reserve(route, target);
-      deps.focus(target);
       // A project can still be bound underneath Home, a machine page or
       // a new-tab cover. A project-only hit must reveal its actual tab.
       const id = background(target)?.id;
@@ -344,7 +343,11 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
       const request: OpenSearchResultRequest = {
         item, pin, ...(typeof args.query === "string" ? { query: args.query } : {}),
       };
-      return await deliver(route, target, request, () => active(target)) && active(target);
+      // Keep the picker in front on failure. A switch that has already started
+      // cannot safely be reversed here: a newer selection may own that window.
+      if (!await deliver(route, target, request, () => active(target)) || !route.current || !active(target)) return false;
+      deps.focus(target);
+      return true;
     }));
 
   return { invalidate };

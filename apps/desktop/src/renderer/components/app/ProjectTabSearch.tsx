@@ -20,7 +20,8 @@ const wantsNewWindow = (event: { metaKey: boolean; ctrlKey: boolean }) => (isMac
  * window.
  */
 export function ProjectTabSearch() {
-  const [open, setOpen] = useState(false);
+  // A slow switch from a dismissed picker must not close a later one.
+  const [session, setSession] = useState<symbol | null>(null);
   const [otherWindowTabs, setOtherWindowTabs] = useState(false);
 
   useEffect(() => {
@@ -53,7 +54,7 @@ export function ProjectTabSearch() {
   }, []);
 
   return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
+    <Popover.Root open={session !== null} onOpenChange={(open) => setSession(open ? Symbol() : null)}>
       <Popover.Trigger asChild>
         <button
           type="button"
@@ -76,7 +77,7 @@ export function ProjectTabSearch() {
           className="flex w-72 max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-xl border border-fg/10 bg-(color:--work-popover-bg) text-fg shadow-xl outline-none backdrop-blur-xl"
           style={{ zIndex: Z_LAYERS.sheet, maxHeight: "min(400px, var(--radix-popover-content-available-height))" }}
         >
-          <TabResults close={() => setOpen(false)} />
+          <TabResults close={() => setSession((current) => current === session ? null : current)} />
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

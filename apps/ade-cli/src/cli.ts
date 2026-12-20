@@ -2546,8 +2546,11 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
   Search project-backed chat transcripts across every project registered with
   the machine brain. Terminal scrollback, CLI sessions, PRs, commits, branches,
   lanes, files, Linear issues, proof and automations come from the active project.
-  Personal chats are excluded. Automation rules return their ID, and runs
-  include a link. Use daex projects list for the project catalogue.
+  Personal chats are excluded. Use daex projects list for the project catalogue.
+
+  Automations require --kind automation or kind:automation. Recent runs include
+  a deep link. Rules have no link. For a rule result with ID automation:abc,
+  drop the automation: prefix and run daex automations show abc.
 
   It searches this machine only; for other machines' chats use
   daex chat list --all-machines --text. Run from inside a chat, --text marks

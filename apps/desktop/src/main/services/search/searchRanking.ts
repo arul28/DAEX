@@ -1,4 +1,4 @@
-import { RANK_TIER_BODY, titleRankTier } from "../../../shared/searchTitleRank";
+import { RANK_TIER_BODY, searchResultTier, titleRankTier } from "../../../shared/searchTitleRank";
 export * from "../../../shared/searchTitleRank";
 import type { SearchMatchRange } from "../../../shared/types/search";
 import type { ParsedSearchQuery } from "./searchQueryParser";
@@ -12,6 +12,8 @@ import type { ParsedSearchQuery } from "./searchQueryParser";
 
 export type RankableCandidate = {
   docId: string;
+  kind?: string;
+  title?: string;
   /**
    * Title used for the ranking tiers. Session/PR/commit/branch docs carry
    * their real title here; message/chunk docs carry "" so they rank body-only
@@ -38,7 +40,11 @@ export function matchesAllTerms(haystack: string, parsed: ParsedSearchQuery): bo
 
 export function substringRanges(text: string, needle: string): SearchMatchRange[] {
   if (!needle) return [];
-  const idx = text.toLowerCase().indexOf(needle.toLowerCase());
+  const folded = text.toLowerCase();
+  const term = needle.toLowerCase();
+  // Case folding can expand a character. Never apply shifted offsets to the original.
+  if (folded.length !== text.length || term.length !== needle.length) return [];
+  const idx = folded.indexOf(term);
   return idx >= 0 ? [{ start: idx, end: idx + needle.length }] : [];
 }
 
@@ -63,12 +69,14 @@ export function rankCandidates<T extends RankableCandidate>(
 ): Array<T & { tier: number }> {
   const normalizedQuery = rankQueryText(parsed);
   return candidates
-    .map((candidate) => ({
-      ...candidate,
-      tier: candidate.rankTitle
-        ? titleRankTier(candidate.rankTitle, normalizedQuery)
-        : RANK_TIER_BODY
-    }))
+    .map((candidate) => {
+      let tier = titleRankTier(candidate.rankTitle, normalizedQuery);
+      if (candidate.kind === "pr" && candidate.title) {
+        // Promote an exact PR number before slicing a project's page.
+        tier = Math.max(tier, searchResultTier({ kind: "pr", title: candidate.title }, normalizedQuery));
+      }
+      return { ...candidate, tier };
+    })
     .sort(compareRanked);
 }
 

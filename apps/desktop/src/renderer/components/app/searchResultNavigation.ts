@@ -38,6 +38,20 @@ export function waitForSearchProject(pin: OpenProjectBinding, signal: AbortSigna
   });
 }
 
+function selectSession({ item, query }: OpenSearchResultRequest, binding?: OpenProjectBinding) {
+  const sessionId = item.sessionId;
+  if (!sessionId) return null;
+  const parsed = item.deepLink ? parseDeeplink(item.deepLink) : null;
+  const target = parsed?.ok ? parsed.target : null;
+  const anchor = target?.kind === "session" && target.sessionId === sessionId ? target : null;
+  if (anchor) setPendingSessionAnchor(sessionId, { event: anchor.event, offset: anchor.offset });
+  if (query && item.kind === "chat") setPendingChatFind(sessionId, query, anchor?.event ?? null);
+  window.dispatchEvent(new CustomEvent("ade:work:select-session", {
+    detail: { sessionId, laneId: item.laneId ?? undefined, ...(binding ? { binding } : {}) },
+  }));
+  return sessionId;
+}
+
 /** Files and Work can target a different copy in place. Other web screens
  * use the foreground project, so switch through the store before dispatch. */
 export async function landHostedSearchResult(
@@ -55,10 +69,7 @@ export async function landHostedSearchResult(
       return true;
     }
     if (item.kind === "chat" || item.kind === "terminal") {
-      if (!item.sessionId) return false;
-      window.dispatchEvent(new CustomEvent("ade:work:select-session", {
-        detail: { sessionId: item.sessionId, laneId: item.laneId ?? undefined, binding: pin },
-      }));
+      if (!selectSession(request, pin)) return false;
       // A URL session id would be resolved against the foreground copy.
       navigate({ kind: "route", route: "/work" });
       return true;
@@ -74,29 +85,22 @@ export async function landHostedSearchResult(
 
 /** Interpret only the payload matching the result kind. Never navigate an arbitrary index URL. */
 export async function landSearchResult(
-  { item, pin, query }: OpenSearchResultRequest,
+  request: OpenSearchResultRequest,
   dispatch: (target: AppNavigationTarget) => Promise<boolean>,
 ): Promise<boolean> {
+  const { item, pin } = request;
   const state = useAppStore.getState();
   if (!isDestination(state.projectBinding, pin)) return false;
   state.cancelNewTab();
+  if (item.kind === "chat" || item.kind === "terminal") {
+    const sessionId = selectSession(request);
+    return !!sessionId && dispatch({ kind: "work", sessionId, laneId: item.laneId });
+  }
   const parsed = item.deepLink ? parseDeeplink(item.deepLink) : null;
   const target = parsed?.ok ? parsed.target : null;
   switch (item.kind) {
     case "project":
       return true;
-    case "terminal":
-    case "chat": {
-      const sessionId = item.sessionId;
-      if (!sessionId) return false;
-      const anchor = target?.kind === "session" && target.sessionId === sessionId ? target : null;
-      if (anchor) setPendingSessionAnchor(sessionId, { event: anchor.event, offset: anchor.offset });
-      if (query && item.kind === "chat") setPendingChatFind(sessionId, query, anchor?.event ?? null);
-      window.dispatchEvent(new CustomEvent("ade:work:select-session", {
-        detail: { sessionId, laneId: item.laneId ?? undefined },
-      }));
-      return dispatch({ kind: "work", sessionId, laneId: item.laneId });
-    }
     case "file":
       return target?.kind === "file" && isValidRepoRelativePath(target.path)
         && dispatch({ kind: "file", path: target.path, line: target.line, laneId: target.laneId ?? item.laneId, filesPin: pin });

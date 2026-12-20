@@ -35,6 +35,8 @@ export type SearchResultItem = {
   /** Stable document id, e.g. `chat:<sessionId>:<eventId>` or `pr:<number>`. */
   id: string;
   title: string;
+  /** Project rank for global merges. A transcript's displayed title belongs to its session. */
+  rankTier?: number;
   snippet: string;
   /** Match offsets inside `snippet` (may be empty when only the title matched). */
   matchRanges: SearchMatchRange[];

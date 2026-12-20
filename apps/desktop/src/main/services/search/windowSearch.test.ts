@@ -45,10 +45,11 @@ function setup() {
     return id;
   });
   const queryLocal = vi.fn(async () => ({ results: [], totalByKind: {}, nextCursor: null }));
+  const focus = vi.fn();
   const { invalidate } = registerWindowSearch({
     handle: (channel, cb) => { handlers.set(channel, cb); },
     windows: () => windows, strip: (id) => strips.get(id), active: (id) => active.get(id) ?? null,
-    open, focus: () => {}, localProjects: () => projects, queryLocal,
+    open, focus, localProjects: () => projects, queryLocal,
     connections: () => ["left", "right", "sleeping"].map((id) => ({
       state: "connected", target: { id, name: id }, projects, cloudResting: id === "sleeping",
     } as unknown as RemoteRuntimeConnectionStatus)),
@@ -56,7 +57,7 @@ function setup() {
   });
   const origin = add();
   const other = add();
-  return { origin, other, handlers, event, messages, invoke, active, strips, open, queryLocal, invalidate };
+  return { origin, other, handlers, event, messages, invoke, active, strips, open, focus, queryLocal, invalidate };
 }
 
 describe("window search IPC", () => {
@@ -82,7 +83,7 @@ describe("window search IPC", () => {
   });
 
   it("activates only the exact remote copy before delivery and accepts only its once-claimed reply", async () => {
-    const { origin, other, invoke, messages, active, strips, open } = setup();
+    const { origin, other, invoke, messages, active, strips, open, focus } = setup();
     active.set(origin, { kind: "remote", binding: remote("left", "b") });
     const copy = { kind: "remote", binding: remote("right", "b") } as const;
     strips.set(other, { activeId: null, tabs: [{ id: "repo", displayName: "", copy }] });
@@ -102,6 +103,7 @@ describe("window search IPC", () => {
     invoke(other, IPC.appAnswerWindowNavigation, next, false);
     expect(await pending).toBe(false);
     expect(open).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
   });
 
   it("opens the registered hit from Home and expires a later delivery before a delayed listener can claim it", async () => {

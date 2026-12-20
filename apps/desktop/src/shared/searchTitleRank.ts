@@ -32,7 +32,8 @@ export function titleRankTier(title: string, normalizedQuery: string): number {
 }
 
 /** Keep the same title ordering when merging projects or machines. */
-export function searchResultTier(item: Pick<SearchResultItem, "kind" | "title">, query: string): number {
+export function searchResultTier(item: Pick<SearchResultItem, "kind" | "title" | "rankTier">, query: string): number {
+  if (item.rankTier != null) return item.rankTier;
   if (item.kind === "pr") {
     const number = /^#?(\d+)$/.exec(query)?.[1];
     if (number && /^#(\d+)(?:\s|$)/.exec(item.title)?.[1] === number) return RANK_TIER_TITLE_EXACT + 1;

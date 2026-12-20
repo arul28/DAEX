@@ -53,7 +53,7 @@ const FTS_CANDIDATE_LIMIT = 400;
 const COLD_FTS_CANDIDATE_LIMIT_MIN = 80;
 const TITLE_SCAN_LIMIT = 400;
 const RECENT_PER_MUTABLE_KIND = 2;
-const MATCH_ALL_LIMIT = 200;
+const PROJECT_RESULT_LIMIT = 200;
 const PR_NUMBER_LOOKUP_LIMIT = 50;
 const PR_TAG_RE = /^#(\d+)(?:\s|$)/;
 const HASH_PR_TERM_RE = /^#(\d+)$/;
@@ -191,11 +191,6 @@ export type QueryFtsOptions = {
    * joining `docs` during FTS5 top-K probing.
    */
   allowUnfilteredFtsFastPath?: boolean;
-  /**
-   * Desktop page size. With approximate totals, bound common-term scans to
-   * this page's candidate window and give titles a separate lookup.
-   */
-  pageLimit?: number;
 };
 
 function prNumberTerm(parsed: ParsedSearchQuery): string | undefined {
@@ -289,11 +284,11 @@ export const queryFtsCandidates = (
   if (ftsKinds.length === 0) return { candidates: [], totals: {} };
 
   const normalizedQuery = rankQueryText(parsed);
-  const candidateLimit = Math.max(
-    1,
-    Math.min(FTS_CANDIDATE_LIMIT, Math.floor(options?.candidateLimit ?? FTS_CANDIDATE_LIMIT))
-  );
   const includeExactTotals = options?.includeExactTotals !== false;
+  // A cursor expands the hydrated prefix. Keep the ranked candidate set
+  // fixed across those pages, including the cutoff for title-only probes.
+  const defaultLimit = includeExactTotals ? FTS_CANDIDATE_LIMIT : PROJECT_RESULT_LIMIT;
+  const candidateLimit = Math.max(1, Math.min(FTS_CANDIDATE_LIMIT, Math.floor(options?.candidateLimit ?? defaultLimit)));
 
   const kindPlaceholders = ftsKinds.map(() => "?").join(", ");
   const filters: string[] = [`d.kind IN (${kindPlaceholders})`];
@@ -339,7 +334,7 @@ export const queryFtsCandidates = (
        FROM docs d
        WHERE ${filters.join(" AND ")}
        ORDER BY d.updated_at DESC, d.doc_id ASC
-       LIMIT ${MATCH_ALL_LIMIT}`,
+       LIMIT ${PROJECT_RESULT_LIMIT}`,
       filterParams
     );
     const totals: Partial<Record<SearchDocKind, number>> = {};
@@ -392,8 +387,7 @@ export const queryFtsCandidates = (
     ? { placeholders: kindPlaceholders, kinds: ftsKinds }
     : undefined;
 
-  const pageLimit = options?.pageLimit ?? 0;
-  const bounded = !includeExactTotals && pageLimit > 0;
+  const bounded = !includeExactTotals;
   const probe = (expr: string, limit: number) =>
     probeFtsRowIds(all, expr, limit, filters, filterParams, useUnfilteredFtsFastPath);
   const readRows = (ids: number[]) => fetchDocsByRowIds(all, ids, kindFilterForPkFetch);
@@ -414,7 +408,7 @@ export const queryFtsCandidates = (
            WHERE docs_fts MATCH ? AND ${filters.join(" AND ")}
              AND d.rank_title = ? COLLATE NOCASE
            ORDER BY d.updated_at DESC, d.doc_id ASC LIMIT ?`,
-          [phrase, ...filterParams, normalizedQuery, pageLimit]
+          [phrase, ...filterParams, normalizedQuery, candidateLimit]
         );
         return readRows([...new Set([...ids, ...exact.map((row) => row.id)])]);
       }
@@ -434,7 +428,7 @@ export const queryFtsCandidates = (
       const title = effectiveRankTitleForRow(row, normalizedQuery);
       if (!title || titleRankTier(title, normalizedQuery) <= RANK_TIER_BODY) continue;
       verified += 1;
-      if (verified > pageLimit) {
+      if (verified > candidateLimit) {
         titlesFillPage = true;
         break;
       }
@@ -623,11 +617,12 @@ export type SearchIndexReadOnlyResult =
   /** The index opened but the query failed (a writer held it past the busy timeout). */
   | { status: "busy" };
 
-function candidateToResultItem(candidate: SearchCandidate): SearchResultItem {
+export function candidateToResultItem(candidate: SearchCandidate & { tier: number }, includeTier: boolean): SearchResultItem {
   return {
     kind: candidate.kind,
     id: candidate.docId,
     title: candidate.title,
+    ...(includeTier ? { rankTier: candidate.tier } : {}),
     snippet: candidate.snippet,
     matchRanges: candidate.matchRanges,
     laneId: candidate.laneId,
@@ -659,7 +654,7 @@ export function querySearchIndexReadOnly(args: {
   laneId?: string | null;
   limit: number;
   now?: Date;
-  /** Optional FTS candidate cap (defaults to `min(400, max(80, limit * 2))`). */
+  /** Optional FTS candidate cap. Desktop queries use a fixed window across cursor pages. */
   candidateLimit?: number;
   /** Set false to skip the secondary GROUP BY count scan on capped queries. */
   includeExactTotals?: boolean;
@@ -684,11 +679,13 @@ export function querySearchIndexReadOnly(args: {
   const wantsColdLanes = coldKinds.includes("lane") && !requestedLane && !parsed.sessionId;
   const adeDbPath = args.adeDbPath ?? path.join(path.dirname(args.cacheDir), "ade.db");
 
+  const toResult = (candidate: SearchCandidate & { tier: number }) =>
+    candidateToResultItem(candidate, args.includeExactTotals === false);
   // Carry the raw read cap even if the only matching lane was beyond it.
   const coldLanes = wantsColdLanes ? readColdProjectLanes(adeDbPath) : null;
   const laneCandidates = coldLanes ? matchColdLaneCandidates(coldLanes.lanes, parsed, matchAll) : [];
   const lanePage = () => answered(
-    rankCandidates(laneCandidates, parsed).slice(0, limit).map(candidateToResultItem),
+    rankCandidates(laneCandidates, parsed).slice(0, limit).map(toResult),
     laneCandidates.length ? { lane: laneCandidates.length } : {},
     !!coldLanes?.truncated || laneCandidates.length > limit
   );
@@ -705,10 +702,9 @@ export function querySearchIndexReadOnly(args: {
   try {
     const all: SearchIndexAll = <T,>(sql: string, params: Array<string | number | null> = []) =>
       index.prepare(sql).all(...params) as T[];
-    const coldCandidateLimit = args.candidateLimit ?? Math.min(
-      FTS_CANDIDATE_LIMIT,
-      Math.max(COLD_FTS_CANDIDATE_LIMIT_MIN, limit * 2)
-    );
+    const coldCandidateLimit = args.includeExactTotals === false
+      ? PROJECT_RESULT_LIMIT
+      : Math.min(FTS_CANDIDATE_LIMIT, Math.max(COLD_FTS_CANDIDATE_LIMIT_MIN, limit * 2));
     // Keep candidate selection and deferred snippet hydration on one read
     // snapshot so concurrent writes in the owning runtime cannot skew a hit's
     // title/metadata against its hydrated body.
@@ -734,10 +730,9 @@ export function querySearchIndexReadOnly(args: {
         },
         {
           ftsKindsOverride: READ_ONLY_INDEX_KINDS,
-          candidateLimit: coldCandidateLimit,
+          candidateLimit: args.candidateLimit ?? coldCandidateLimit,
           includeExactTotals: args.includeExactTotals,
           allowUnfilteredFtsFastPath: true,
-          pageLimit: limit,
         }
       );
 
@@ -752,7 +747,7 @@ export function querySearchIndexReadOnly(args: {
       index.db.exec("COMMIT");
       txOpen = false;
       return answered(
-        page.map(candidateToResultItem),
+        page.map(toResult),
         totals,
         ranked.length > limit || Boolean(saturated) || !!coldLanes?.truncated
       );

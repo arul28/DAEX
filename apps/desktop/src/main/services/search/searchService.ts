@@ -19,8 +19,7 @@ import type {
   SearchIndexStatus,
   SearchQueryArgs,
   SearchQueryResult,
-  SearchRebuildResult,
-  SearchResultItem
+  SearchRebuildResult
 } from "../../../shared/types/search";
 import type { MaintenanceStepResult } from "../../../shared/types/storage";
 import type { Logger } from "../logging/logger";
@@ -45,6 +44,7 @@ import {
   rankQueryText
 } from "./searchRanking";
 import {
+  candidateToResultItem,
   effectiveSearchKinds,
   queryFtsCandidates,
   type SearchCandidate as Candidate
@@ -1979,11 +1979,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       sessionId: parsed.sessionId,
       scopeChatSessionId,
       excludeSessionContent,
-    }, args.allProjects ? {
-      includeExactTotals: false,
-      candidateLimit: Math.max(80, (limit + offset) * 2),
-      pageLimit: limit + offset,
-    } : undefined);
+    }, args.allProjects ? { includeExactTotals: false } : undefined);
 
     const delegated: Candidate[] = [];
     // `session:<id>` is also an exact lookup contract, not merely an FTS
@@ -2049,18 +2045,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     // keep the already-populated `snippet_source` fallback instead of reopening
     // or throwing from a closed index handle.
     if (!disposed) hydrateFtsSnippets(all, page, parsed);
-    const results: SearchResultItem[] = page.map((candidate) => ({
-      kind: candidate.kind,
-      id: candidate.docId,
-      title: candidate.title,
-      snippet: candidate.snippet,
-      matchRanges: candidate.matchRanges,
-      laneId: candidate.laneId,
-      laneName: candidate.laneName,
-      sessionId: candidate.sessionId,
-      deepLink: candidate.deepLink,
-      updatedAt: candidate.updatedAt
-    }));
+    const results = page.map((candidate) => candidateToResultItem(candidate, args.allProjects === true));
 
     return {
       results,

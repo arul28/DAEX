@@ -52,29 +52,16 @@ function extractUnicode61Tokens(value: string): string[] {
  */
 function buildSnippetNeedles(parsed: ParsedSearchQuery): SnippetNeedle[] {
   const needles: SnippetNeedle[] = [];
-  for (const phrase of parsed.phrases) {
-    const norm = phrase.trim().toLowerCase();
-    if (!norm) continue;
+  function add(value: string, isPhrase: boolean) {
+    const norm = value.trim().toLowerCase();
     const tokens = extractUnicode61Tokens(norm);
-    if (tokens.length === 0) continue;
-    // Keep clean whitespace-separated phrases verbatim so the highlight range
-    // covers the full phrase; split punctuation-wrapped phrases into tokens.
-    if (tokens.join(" ") === norm) {
-      needles.push({ text: norm, isPhrase: true });
-    } else {
-      for (const token of tokens) needles.push({ text: token, isPhrase: true });
-    }
+    if (!tokens.length) return;
+    // Both quoted phrases and prefix terms are single FTS phrases. Keep
+    // adjacent tokens together. SQLite handles alternative separators.
+    needles.push({ text: tokens.length === 1 ? tokens[0]! : norm, isPhrase });
   }
-  for (const term of parsed.terms) {
-    const norm = term.trim().toLowerCase();
-    if (!norm) continue;
-    const tokens = extractUnicode61Tokens(norm);
-    if (tokens.length === 0) continue;
-    for (let i = 0; i < tokens.length; i += 1) {
-      // For `"foo-bar"*`, FTS5 matches whole `"foo"` followed by prefix `"bar"*`.
-      needles.push({ text: tokens[i]!, isPhrase: i < tokens.length - 1 });
-    }
-  }
+  for (const phrase of parsed.phrases) add(phrase, true);
+  for (const term of parsed.terms) add(term, false);
   return needles;
 }
 
