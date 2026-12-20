@@ -1106,11 +1106,23 @@ export type BuiltInBrowserAgentActionArgs = BuiltInBrowserObservationArgs & {
   leaseTtlMs?: number | null;
 };
 
+/**
+ * Opt-in caller response policy for a native JS dialog (`alert`, `confirm`,
+ * `prompt`, `beforeunload`) triggered by an action. Defaults remain fail-safe
+ * (auto-dismiss `confirm`/`prompt`) unless the caller explicitly sets this.
+ */
+export type BuiltInBrowserDialogResponse = {
+  accept: boolean;
+  promptText?: string | null;
+  type?: "alert" | "confirm" | "prompt" | "beforeunload" | null;
+};
+
 export type BuiltInBrowserClickArgs = BuiltInBrowserAgentActionArgs & BuiltInBrowserElementTargetArgs & {
   x?: number | null;
   y?: number | null;
   button?: "left" | "middle" | "right";
   clickCount?: number | null;
+  dialogResponse?: BuiltInBrowserDialogResponse | BuiltInBrowserDialogResponse[] | null;
 };
 
 export type BuiltInBrowserTypeTextArgs = BuiltInBrowserAgentActionArgs & {
@@ -1119,6 +1131,7 @@ export type BuiltInBrowserTypeTextArgs = BuiltInBrowserAgentActionArgs & {
 
 export type BuiltInBrowserDispatchKeyArgs = BuiltInBrowserAgentActionArgs & BuiltInBrowserElementTargetArgs & {
   key: string;
+  dialogResponse?: BuiltInBrowserDialogResponse | BuiltInBrowserDialogResponse[] | null;
 };
 
 export type BuiltInBrowserScrollArgs = BuiltInBrowserAgentActionArgs & BuiltInBrowserElementTargetArgs & {

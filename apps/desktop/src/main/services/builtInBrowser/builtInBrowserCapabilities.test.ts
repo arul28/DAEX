@@ -24,6 +24,7 @@ import {
   redactBuiltInBrowserConsoleMessage,
   redactBuiltInBrowserUrl,
   resolveBuiltInBrowserUploadPaths,
+  snapshotBuiltInBrowserDownloadFileIdentity,
 } from "./builtInBrowserCapabilities";
 
 function networkEntry(
@@ -323,6 +324,31 @@ describe("built-in browser upload roots", () => {
   it("refuses everything when no root is configured", () => {
     expect(() => resolveBuiltInBrowserUploadPaths([path.join(projectRoot, "a.png")], []))
       .toThrow(/no allowed file root/);
+  });
+
+  it("allows an exact completed download outside roots only while its file identity matches", () => {
+    const dlDir = path.join(sandbox, "downloads");
+    fs.mkdirSync(dlDir, { recursive: true });
+    const downloaded = path.join(dlDir, "export.csv");
+    fs.writeFileSync(downloaded, "id,name\n1,ada\n");
+    const identity = snapshotBuiltInBrowserDownloadFileIdentity(downloaded);
+    expect(identity).not.toBeNull();
+    const allow = identity ? [identity] : [];
+
+    expect(resolveBuiltInBrowserUploadPaths([downloaded], roots(), allow))
+      .toEqual([fs.realpathSync(downloaded)]);
+
+    // Replacing the file contents invalidates completion-time identity.
+    fs.writeFileSync(downloaded, "id,name\n1,tampered-longer-payload\n");
+    expect(() => resolveBuiltInBrowserUploadPaths([downloaded], roots(), allow))
+      .toThrow(/outside the allowed roots/);
+
+    if (symlinksSupported) {
+      fs.rmSync(downloaded, { force: true });
+      fs.symlinkSync(path.join(sandbox, "secrets", "id_ed25519"), downloaded);
+      expect(() => resolveBuiltInBrowserUploadPaths([downloaded], roots(), allow))
+        .toThrow(/outside the allowed roots/);
+    }
   });
 });
 

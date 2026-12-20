@@ -2051,6 +2051,8 @@ export type IosSimulatorFindElementArgs = IosSimulatorDeviceArgs & {
 export type IosSimulatorTapElementArgs = IosSimulatorFindElementArgs & {
   /** Hold the finger down this long: a long press on the element (context menus). */
   holdMs?: number | null;
+  /** Number of rapid taps in one helper gesture (1–3; use 2 for double-tap). */
+  count?: number | null;
   /** `--no-record`: this input never STARTS an automatic recording (one already running still shows it). */
   noRecord?: boolean | null;
 };

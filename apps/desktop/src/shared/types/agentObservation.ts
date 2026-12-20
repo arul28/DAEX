@@ -37,6 +37,16 @@ export type AgentElementSnapshot = {
   testId: string | null;
   href: string | null;
   disabled: boolean | null;
+  /** True when hit-testing the element's center lands on another occluding element. */
+  covered?: boolean;
+  /** Short description of the element occluding this control's center. */
+  coveredBy?: string | null;
+  /** True when the element (or its ancestor) is actively fading out. */
+  fadingOut?: boolean;
+  /** CDP frameId when collected from a same-site sandboxed (e.g. srcdoc) child frame. */
+  cdpFrameId?: string | null;
+  /** CDP backendNodeId when collected from a closed shadow root. */
+  cdpBackendNodeId?: number | null;
   checked?: boolean | null;
   mixed?: boolean;
   /** True when the control accepts typed/filled text (input, textarea, contenteditable). */

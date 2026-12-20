@@ -119,6 +119,12 @@ export function normalizeAgentElementSnapshot(value: unknown): AgentElementSnaps
     ...(value.editable === true ? { editable: true } : {}),
     ...(value.mixed === true ? { mixed: true } : {}),
     ...(typeof value.checked === "boolean" ? { checked: value.checked } : {}),
+    ...(value.covered === true ? { covered: true, ...(stringOrNull(value.coveredBy) ? { coveredBy: stringOrNull(value.coveredBy) } : {}) } : {}),
+    ...(value.fadingOut === true ? { fadingOut: true } : {}),
+    ...(stringOrNull(value.cdpFrameId) ? { cdpFrameId: stringOrNull(value.cdpFrameId) } : {}),
+    ...(typeof value.cdpBackendNodeId === "number" && Number.isInteger(value.cdpBackendNodeId) && value.cdpBackendNodeId > 0
+      ? { cdpBackendNodeId: value.cdpBackendNodeId }
+      : {}),
     disabled: typeof value.disabled === "boolean" ? value.disabled : null,
     frame,
     center: {

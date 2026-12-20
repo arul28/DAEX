@@ -116,11 +116,14 @@ export type CuaMatchOptions = {
   timeOrigin?: number | null;
   /** Expected document `performance.timeOrigin` bound earlier in the same flow/session. */
   expectedTimeOrigin?: number | null;
+  /** True when the live tree walk hit a cap/timeout/stall: absence must mean unknown, never missing_target. */
+  incompleteTree?: boolean;
 };
 
 export type CuaMatchRefusal =
   | "unexpected_modal"
   | "missing_target"
+  | "incomplete_tree"
   | "ambiguous_target"
   /** A control with the same role/label/identifier exists, but its row/container context changed (recycled row). */
   | "context_changed"

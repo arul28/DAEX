@@ -221,6 +221,12 @@ export type AndroidUiElement = {
   checked: boolean | null;
   selected: boolean;
   password: boolean;
+  /** True when Android reports `text` is only a placeholder hint, not typed content. */
+  showingHint?: boolean;
+  /** True when a higher-layer window (e.g. soft keyboard or dialog) covers this element's center. */
+  occluded?: boolean;
+  /** What covers this element's center when `occluded` is true. */
+  occludedBy?: "keyboard" | "window" | null;
 };
 
 export type AndroidUiSnapshot = {
@@ -236,6 +242,11 @@ export type AndroidUiSnapshot = {
   height: number | null;
   /** The app in front, when known. */
   foregroundPackage: string | null;
+  /** True when the accessibility walk hit a node/depth cap so elements may be missing. */
+  truncated?: boolean;
+  truncatedReason?: string | null;
+  /** Bounds of the visible soft keyboard (IME window), when open. */
+  keyboardBounds?: AndroidUiBounds | null;
   elements: AndroidUiElement[];
 };
 
@@ -259,6 +270,8 @@ export type AndroidElementQueryArgs = AndroidLaneArgs & { query: AndroidElementQ
 export type AndroidTapElementArgs = AndroidElementQueryArgs & AndroidInputRecordArgs & {
   /** Hold the press this long: a long press on the element. */
   holdMs?: number | null;
+  /** Repeat tap count (1..3, e.g. 2 for double-tap within one IPC call). */
+  count?: number | null;
 };
 
 export type AndroidFillElementArgs = AndroidElementQueryArgs & AndroidInputRecordArgs & {

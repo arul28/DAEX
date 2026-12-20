@@ -486,7 +486,7 @@ export type AndroidStartStreamArgs = AndroidLaneArgs & {
 export type AndroidStreamViewerArgs = AndroidLaneArgs & { remoteViewer?: boolean | null };
 
 export type AndroidTouchArgs = AndroidLaneArgs & AndroidInputRecordArgs & { events: AndroidTouchEvent[] };
-export type AndroidTapArgs = AndroidLaneArgs & AndroidInputRecordArgs & { x: number; y: number };
+export type AndroidTapArgs = AndroidLaneArgs & AndroidInputRecordArgs & { x: number; y: number; count?: number | null };
 export type AndroidSwipeArgs = AndroidLaneArgs & AndroidInputRecordArgs & {
   fromX: number;
   fromY: number;

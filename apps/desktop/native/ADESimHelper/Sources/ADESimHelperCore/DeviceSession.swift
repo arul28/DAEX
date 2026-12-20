@@ -666,36 +666,61 @@ public actor DeviceSession {
     /// Reports the characters it could not map rather than dropping them
     /// silently: a caller that asked for an emoji needs to know it did not
     /// arrive, because the field it is typing into will look almost right.
-    public func type(text: String, paceMs: Int = 0) async throws -> [Character] {
-        // The keyboard stack needs at least 12 ms between keys; a recording
-        // may ask for more.
-        let gap = UInt64(max(12, paceMs)) * 1_000_000
-        if let foldable = await foldableInput() {
-            let (strokes, unsupported) = KeyboardUsage.usages(for: text)
-            for stroke in strokes {
-                if stroke.shifted { try await foldable.key(usage: KeyboardUsage.leftShift, down: true) }
-                try await foldable.key(usage: stroke.usage, down: true)
-                try await foldable.key(usage: stroke.usage, down: false)
-                if stroke.shifted { try await foldable.key(usage: KeyboardUsage.leftShift, down: false) }
-                try? await Task.sleep(nanoseconds: gap)
-            }
-            return unsupported
+    public func type(text: String, paceMs: Int = 0, clear: Bool = false) async throws -> [Character] {
+        // The keyboard stack needs a brief inter-key gap so CoreDevice/Indigo
+        // HID events don't outrun iOS's TextInput queue and drop tail chars.
+        let foldable = await foldableInput()
+        if foldable == nil {
+            try await ensureHID()
         }
-        try await ensureHID()
-        let (strokes, unsupported) = KeyboardUsage.usages(for: text)
-        for stroke in strokes {
-            if stroke.shifted {
-                await hid.sendKey(type: "down", usage: KeyboardUsage.leftShift)
+        let gapNs = UInt64(max(foldable != nil ? 22 : 12, paceMs)) * 1_000_000
+        // Modifier keys (Shift/Cmd) over CoreDevice HID / Indigo need a brief
+        // settle window around the modified keystroke so iOS applies Shift/Cmd
+        // cleanly instead of dropping `@` or uppercase letters.
+        let keyHoldNs: UInt64 = 6_000_000
+        let modifierSettleNs: UInt64 = foldable != nil ? 10_000_000 : keyHoldNs
+        let sendKey: (UInt32, Bool) async throws -> Void = { usage, down in
+            if let foldable {
+                try await foldable.key(usage: usage, down: down)
+            } else {
+                await self.hid.sendKey(type: down ? "down" : "up", usage: usage)
             }
-            await hid.sendKey(type: "down", usage: stroke.usage)
-            await hid.sendKey(type: "up", usage: stroke.usage)
-            if stroke.shifted {
-                await hid.sendKey(type: "up", usage: KeyboardUsage.leftShift)
+        }
+        let sendStroke: (UInt32, UInt32?) async throws -> Void = { usage, modifier in
+            if let modifier {
+                try await sendKey(modifier, true)
+                do {
+                    try? await Task.sleep(nanoseconds: modifierSettleNs)
+                    try await sendKey(usage, true)
+                    if foldable != nil {
+                        try? await Task.sleep(nanoseconds: keyHoldNs)
+                    }
+                    try await sendKey(usage, false)
+                    try? await Task.sleep(nanoseconds: modifierSettleNs)
+                    try await sendKey(modifier, false)
+                } catch {
+                    try? await sendKey(modifier, false)
+                    throw error
+                }
+            } else {
+                try await sendKey(usage, true)
+                if foldable != nil {
+                    try? await Task.sleep(nanoseconds: keyHoldNs)
+                }
+                try await sendKey(usage, false)
             }
             // The simulator's keyboard stack drops keys delivered faster than
             // it processes them; a short gap is the difference between the
             // typed string and a truncated one.
-            try? await Task.sleep(nanoseconds: gap)
+            try? await Task.sleep(nanoseconds: gapNs)
+        }
+        if clear {
+            try await sendStroke(KeyboardUsage.keyA, KeyboardUsage.leftGUI)
+            try await sendStroke(KeyboardUsage.deleteOrBackspace, nil)
+        }
+        let (strokes, unsupported) = KeyboardUsage.usages(for: text)
+        for stroke in strokes {
+            try await sendStroke(stroke.usage, stroke.shifted ? KeyboardUsage.leftShift : nil)
         }
         return unsupported
     }
@@ -718,16 +743,35 @@ public actor DeviceSession {
         }
         if await foldableInput() != nil {
             // CoreDevice's digitizer has no wheel: scroll is a short drag the
-            // other way, from the anchor (or the panel's centre).
-            let start = anchor ?? DevicePoint(x: metrics.pointWidth / 2, y: metrics.pointHeight / 2)
-            let steps = 6
+            // other way, clamped inside the safe content area so drags never
+            // start or end inside the iOS status bar / Dynamic Island / Control
+            // Center / Home Indicator.
+            let minX = min(24.0, metrics.pointWidth * 0.1)
+            let maxX = max(minX, metrics.pointWidth - 24.0)
+            let minY = min(96.0, metrics.pointHeight * 0.2)
+            let maxY = max(minY, metrics.pointHeight - 64.0)
+            let clampX: (Double) -> Double = { min(max($0, minX), maxX) }
+            let clampY: (Double) -> Double = { min(max($0, minY), maxY) }
+            let defaultStartY: Double = deltaY > 0
+                ? min(maxY, metrics.pointHeight * 0.72)
+                : (deltaY < 0 ? max(minY, metrics.pointHeight * 0.28) : metrics.pointHeight / 2)
+            let rawStart = anchor ?? DevicePoint(x: metrics.pointWidth / 2, y: defaultStartY)
+            let start = DevicePoint(x: clampX(rawStart.x), y: clampY(rawStart.y))
+            let end = DevicePoint(x: clampX(start.x - deltaX), y: clampY(start.y - deltaY))
+            let steps = 8
             _ = try await foldableTouch(.begin, [start])
             for step in 1...steps {
                 let t = Double(step) / Double(steps)
                 try? await Task.sleep(nanoseconds: 16_000_000)
-                _ = try await foldableTouch(.move, [DevicePoint(x: start.x - deltaX * t, y: start.y - deltaY * t)])
+                _ = try await foldableTouch(.move, [DevicePoint(
+                    x: start.x + (end.x - start.x) * t,
+                    y: start.y + (end.y - start.y) * t
+                )])
             }
-            _ = try await foldableTouch(.end, [DevicePoint(x: start.x - deltaX, y: start.y - deltaY)])
+            // Brief dwell before lifting the finger so iOS UIScrollView does not
+            // fling with high inertial velocity and swallow the following tap.
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            _ = try await foldableTouch(.end, [end])
             return
         }
         try await ensureHID()

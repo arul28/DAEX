@@ -34,6 +34,7 @@ import type {
   BuiltInBrowserContextItem,
   BuiltInBrowserCreateTabArgs,
   BuiltInBrowserDiagnostics,
+  BuiltInBrowserDialogResponse,
   BuiltInBrowserDispatchKeyArgs,
   BuiltInBrowserDomSnapshot,
   BuiltInBrowserElementSnapshot,
@@ -241,6 +242,7 @@ import {
   createBrowserHitTester,
   INSPECT_FRAME_BINDING_NAME,
 } from "./builtInBrowserHitTest";
+import { cdpQuadBounds, collectCdpSupplementalElements } from "./builtInBrowserCdpObservation";
 import { parseDemoStepFocus, type DemoEngine, type DemoTrackEventKind } from "../../../shared/demoVideo/demoContract";
 import type {
   ComputerUseArtifactIngestionRequest,
@@ -314,6 +316,8 @@ import {
   BUILT_IN_BROWSER_OBSERVATION_NETWORK_LOG_LIMIT,
   clampBuiltInBrowserEmulationViewScale,
   createBuiltInBrowserNetworkLog,
+  snapshotBuiltInBrowserDownloadFileIdentity,
+  type BuiltInBrowserDownloadFileIdentity,
   type BuiltInBrowserNetworkLogStore,
 } from "./builtInBrowserCapabilities";
 import {
@@ -458,7 +462,7 @@ type ScrollProbeAnswer = {
  */
 function scrollProbeSource(
   phase: "begin" | "check" | "script" | "end",
-  args: { id: string; x: number; y: number; dx: number; dy: number },
+  args: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
 ): string {
   return `(() => {
   const a = ${JSON.stringify({ phase, ...args })};
@@ -468,7 +472,7 @@ function scrollProbeSource(
   const answer = (found, el) => {
     const p = probes.get(a.id);
     const label = !el ? null : el === root ? "document"
-      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/)[0] : "");
+      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\\s+/)[0] : "");
     return { found, label, movedX: el && p ? el.scrollLeft - p.left : 0, movedY: el && p ? el.scrollTop - p.top : 0 };
   };
   if (a.phase === "begin") {
@@ -483,11 +487,13 @@ function scrollProbeSource(
         || (/(auto|scroll|overlay)/.test(s.overflowX) && roomX(el, el.clientWidth));
     };
     let target = null;
-    let hit = document.elementFromPoint(a.x, a.y);
+    const probeX = a.untargeted ? Math.round(innerWidth / 2) : a.x;
+    const probeY = a.untargeted ? Math.round(innerHeight / 2) : a.y;
+    let hit = document.elementFromPoint(probeX, probeY);
     // The document answers with the shadow host; the panel under the point
     // may be inside its (open) shadow root, or one nested in it.
     for (let depth = 0; hit && hit.shadowRoot && depth < 32; depth += 1) {
-      const inner = hit.shadowRoot.elementFromPoint(a.x, a.y);
+      const inner = hit.shadowRoot.elementFromPoint(probeX, probeY);
       if (!inner || inner === hit) break;
       hit = inner;
     }
@@ -503,6 +509,24 @@ function scrollProbeSource(
       n = n.assignedSlot || n.parentElement || (rootNode && rootNode.host) || null;
     }
     if (!target && canScroll(root)) target = root;
+    // Untargeted scroll when the outer document has no room (e.g. fixed-viewport
+    // apps, virtualized tables, split panes): pick the largest visible scrollable
+    // container in the viewport that has room in the requested direction.
+    if (!target && a.untargeted) {
+      let bestArea = 0;
+      const all = document.querySelectorAll("*");
+      const maxScan = Math.min(all.length, 1500);
+      for (let i = 0; i < maxScan; i += 1) {
+        const el = all[i];
+        if (el === root || el === document.body || !canScroll(el)) continue;
+        const st = getComputedStyle(el);
+        if (st.visibility === "hidden" || st.display === "none" || Number(st.opacity || "1") <= 0) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 40 || r.height < 40 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
+        const area = r.width * r.height;
+        if (area > bestArea) { bestArea = area; target = el; }
+      }
+    }
     if (target) probes.set(a.id, { el: target, top: target.scrollTop, left: target.scrollLeft });
     else probes.delete(a.id);
     return answer(Boolean(target), target);
@@ -777,6 +801,13 @@ export type BrowserTabState = {
    * is the agent's own.
    */
   agentActionsInFlight: number;
+  /** Opt-in caller-supplied JS dialog responses (one-shot with bounded TTL; defaults remain fail-safe dismiss). */
+  pendingDialogResponses: Array<{
+    accept: boolean;
+    promptText?: string;
+    type?: string;
+    expiresAtMs: number;
+  }>;
   /** Last time a person saw this tab on screen, or an agent or a watcher used it. */
   lastUsedAtMs: number;
   /**
@@ -3152,6 +3183,8 @@ function createBuiltInBrowserWindowService(args: {
   let inspectListenerWebContents: WebContents | null = null;
   let browserDownloadListener: BrowserDownloadListener | null = null;
   const downloads = createDownloadTracker({ maxTracked: MAX_TRACKED_DOWNLOADS });
+  /** Completion-time canonical file identities for completed downloads, bound to download id. */
+  const completedDownloadIdentities = new Map<string, BuiltInBrowserDownloadFileIdentity>();
   /** A receipt a `downloads wait` already returned, so a second wait does not repeat it. */
   const deliveredDownloadIds = new Set<string>();
   let unsubscribeNetworkObserver: (() => void) | null = null;
@@ -4528,36 +4561,168 @@ function createBuiltInBrowserWindowService(args: {
    * waiting and fails with what the page asks for and what to do, and the
    * sign-in stays open for the person (`withHttpAuthGuard`).
    */
+  /** Tracks tabs currently inside `withDialogGuard` so `tabCdpMessageListener` does not double-answer. */
+  const activeDialogGuardWebContents = new WeakSet<WebContents>();
+  /** Tracks tabs where a `window.prompt` shim was installed so unrelated actions restore it with 0ms idle cost. */
+  const promptShimInstalledTabs = new WeakSet<BrowserTabState>();
+
+  const DIALOG_POLICY_TTL_MS = 15_000;
+
+  const queueDialogResponses = async (
+    tab: BrowserTabState,
+    spec: BuiltInBrowserDialogResponse | BuiltInBrowserDialogResponse[] | null | undefined,
+  ): Promise<void> => {
+    // Always replace prior unconsumed entries when a new click/key runs so an
+    // earlier action's `--dialog-accept` can never leak into a subsequent
+    // unrelated action or block a later `--dialog-dismiss` override.
+    tab.pendingDialogResponses = [];
+    const promptPolicies: Array<{ accept: boolean; promptText: string; explicitPrompt: boolean }> = [];
+    if (spec) {
+      const now = Date.now();
+      const list = Array.isArray(spec) ? spec : [spec];
+      for (const item of list) {
+        if (!item || typeof item.accept !== "boolean") continue;
+        const promptText = typeof item.promptText === "string" ? item.promptText : undefined;
+        const type = typeof item.type === "string" && item.type.trim() ? item.type.trim().toLowerCase() : undefined;
+        tab.pendingDialogResponses.push({
+          accept: item.accept,
+          ...(promptText !== undefined ? { promptText } : {}),
+          ...(type ? { type } : {}),
+          expiresAtMs: now + DIALOG_POLICY_TTL_MS,
+        });
+        if (!type || type === "prompt") {
+          promptPolicies.push({
+            accept: item.accept,
+            promptText: promptText ?? "",
+            explicitPrompt: promptText !== undefined || type === "prompt",
+          });
+        }
+      }
+    }
+    if (tab.webContents.isDestroyed() || typeof tab.webContents.executeJavaScript !== "function") return;
+    // Electron throws "Error: prompt() is not supported." in renderers before
+    // CDP can emit Page.javascriptDialogOpening for window.prompt(). When the
+    // caller passes prompt-applicable overrides (including explicit empty
+    // `--dialog-prompt ""`), install a bounded main-world queue matching the
+    // exact policy order (accept:false -> null, accept:true -> text).
+    // When a later action starts without prompt overrides, restore window.prompt immediately.
+    const hasPromptOverride = promptPolicies.some((p) => p.explicitPrompt)
+      || promptPolicies.some((p) => !p.accept && spec && Array.isArray(spec));
+    if (hasPromptOverride) {
+      promptShimInstalledTabs.add(tab);
+      const serializedQueue = promptPolicies.map(({ accept, promptText }) => ({ accept, promptText }));
+      await tab.webContents.executeJavaScript(`(() => {
+        const queue = ${JSON.stringify(serializedQueue)};
+        if (typeof window.__daexOrigPrompt !== "function") window.__daexOrigPrompt = window.prompt;
+        const orig = window.__daexOrigPrompt;
+        const wrapper = function() {
+          if (queue.length > 0) {
+            const next = queue.shift();
+            if (queue.length === 0 && window.prompt === wrapper) {
+              window.prompt = orig;
+              window.__daexPromptWrapper = null;
+            }
+            return next.accept ? next.promptText : null;
+          }
+          if (window.prompt === wrapper) {
+            window.prompt = orig;
+            window.__daexPromptWrapper = null;
+          }
+          return orig.apply(this, arguments);
+        };
+        window.__daexPromptWrapper = wrapper;
+        window.prompt = wrapper;
+        setTimeout(() => {
+          if (window.prompt === wrapper) {
+            window.prompt = orig;
+            window.__daexPromptWrapper = null;
+          }
+        }, ${DIALOG_POLICY_TTL_MS});
+      })()`).catch((error) => {
+        logger()?.warn("built_in_browser.prompt_shim_install_failed", {
+          tabId: tab.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    } else if (promptShimInstalledTabs.has(tab)) {
+      promptShimInstalledTabs.delete(tab);
+      await tab.webContents.executeJavaScript(`(() => {
+        if (window.__daexPromptWrapper && window.prompt === window.__daexPromptWrapper && typeof window.__daexOrigPrompt === "function") {
+          window.prompt = window.__daexOrigPrompt;
+          window.__daexPromptWrapper = null;
+        }
+      })()`).catch(() => {});
+    }
+  };
+
+  const resolveDialogDecision = (
+    tab: BrowserTabState,
+    dialogType: string,
+  ): { accept: boolean; promptText?: string } => {
+    const now = Date.now();
+    tab.pendingDialogResponses = tab.pendingDialogResponses.filter((entry) => entry.expiresAtMs > now);
+    const normalizedType = dialogType.toLowerCase();
+    const idx = tab.pendingDialogResponses.findIndex((entry) => !entry.type || entry.type === normalizedType);
+    if (idx >= 0) {
+      const entry = tab.pendingDialogResponses.splice(idx, 1)[0]!;
+      return {
+        accept: entry.accept,
+        ...(normalizedType === "prompt" && entry.accept && entry.promptText !== undefined
+          ? { promptText: entry.promptText }
+          : {}),
+      };
+    }
+    return { accept: normalizedType === "alert" || normalizedType === "beforeunload" };
+  };
+
+  const answerJavaScriptDialog = (
+    tab: BrowserTabState,
+    params: unknown,
+    options: { dialogs?: string[][]; logEventPrefix: "dialog" | "deferred_dialog" },
+  ): void => {
+    const rec = isRecord(params) ? params : {};
+    const type = typeof rec.type === "string" ? rec.type : "alert";
+    const decision = resolveDialogDecision(tab, type);
+    const accept = decision.accept;
+    const message = typeof rec.message === "string" ? rec.message.slice(0, 500) : null;
+    if (options.dialogs && options.dialogs.length < 16) {
+      options.dialogs.push([type, "", message?.slice(0, 160) ?? ""]);
+    }
+    void sendDebuggerCommand(tab.webContents, "Page.handleJavaScriptDialog", {
+      accept,
+      ...(decision.promptText !== undefined ? { promptText: decision.promptText } : {}),
+    })
+      .then(() => {
+        logger()?.info(`built_in_browser.${options.logEventPrefix}_answered`, { tabId: tab.id, type, accept, message });
+      })
+      .catch((error) => {
+        // The action can still be waiting on the sheet; do not claim the
+        // dialog was answered when the protocol refused.
+        logger()?.warn(`built_in_browser.${options.logEventPrefix}_answer_failed`, {
+          tabId: tab.id,
+          type,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  };
+
   const withDialogGuard = async <T>(tab: BrowserTabState, fn: () => Promise<T>, dialogs?: string[][]): Promise<T> => {
     const wc = tab.webContents;
     return withTemporaryDebugger(wc, async () => withHttpAuthGuard(tab, async () => {
+      ensureTabCdpListener(tab);
       await ensurePageEnabledInTab(cdpEvaluateDeps, wc);
+      activeDialogGuardWebContents.add(wc);
       const dispose = onDebuggerMessage(wc, (method, params) => {
         if (method !== "Page.javascriptDialogOpening") return;
-        const type = typeof params.type === "string" ? params.type : "alert";
-        const accept = type === "alert" || type === "beforeunload";
-        const message = typeof params.message === "string" ? params.message.slice(0, 500) : null;
-        if (dialogs && dialogs.length < 16) dialogs.push([type, "", message?.slice(0, 160) ?? ""]);
-        void sendDebuggerCommand(wc, "Page.handleJavaScriptDialog", { accept })
-          .then(() => {
-            logger()?.info("built_in_browser.dialog_answered", { tabId: tab.id, type, accept, message });
-          })
-          .catch((error) => {
-            // The action can still be waiting on the sheet; do not claim the
-            // dialog was answered when the protocol refused.
-            logger()?.warn("built_in_browser.dialog_answer_failed", {
-              tabId: tab.id,
-              type,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
+        answerJavaScriptDialog(tab, params, { dialogs, logEventPrefix: "dialog" });
       });
       try {
         return await fn();
       } finally {
+        activeDialogGuardWebContents.delete(wc);
         dispose();
       }
-    }));
+    }), { keepWarmMs: CDP_WARM_IDLE_MS });
   };
 
   /** An agent action that fails, rather than waits, when the page starts an HTTP sign-in (`raceHttpAuthChallenge`). */
@@ -5382,6 +5547,7 @@ function createBuiltInBrowserWindowService(args: {
       autoCloseAtMs: null,
       lastAgentInputAtMs: null,
       agentActionsInFlight: 0,
+      pendingDialogResponses: [],
       lastUsedAtMs: Date.now(),
       sleeping: null,
       pendingRestoreUrl: null,
@@ -6398,6 +6564,17 @@ function createBuiltInBrowserWindowService(args: {
         if (savePath) RESERVED_BROWSER_DOWNLOAD_PATH_KEYS.delete(downloadPathReservationKey(savePath));
         const endedAt = new Date().toISOString();
         downloads.settle(download, state, endedAt);
+        if (state === "completed" && savePath) {
+          const identity = snapshotBuiltInBrowserDownloadFileIdentity(savePath);
+          if (identity) {
+            completedDownloadIdentities.set(download.id, identity);
+            while (completedDownloadIdentities.size > MAX_TRACKED_DOWNLOADS) {
+              const oldest = completedDownloadIdentities.keys().next().value;
+              if (oldest !== undefined) completedDownloadIdentities.delete(oldest);
+              else break;
+            }
+          }
+        }
         const error = state === "completed" ? null : `Download ${state}`;
         if (tab) {
           pushNetworkDiagnostic(tab, {
@@ -8664,14 +8841,15 @@ function createBuiltInBrowserWindowService(args: {
     return runTracedAgentAction(tab, "click", input, async () => {
       const wc = tab.webContents;
       const { x, y, element, hasIframes } = await resolveClickTarget(tab, input);
+      await queueDialogResponses(tab, input.dialogResponse);
       await noteDemoAction(tab, input, "click", { point: { x, y }, element, label: demoElementLabel(element) });
       const button = normalizeMouseButton(input.button);
       const clickCount = normalizeClickCount(input.clickCount);
       // When the target was resolved directly inside the main/same-origin DOM
-      // (and is not itself an iframe), `elementFromPoint` already proved the
-      // point hits this renderer — skipping the 3-command cross-site frame probe.
+      // (and is not itself an iframe or CDP child-frame target), `elementFromPoint`
+      // already proved the point hits this renderer — skipping the cross-site probe.
       const mayNeedCrossSiteFrame = element
-        ? (element.tagName === "iframe" || element.tagName === "frame")
+        ? (element.tagName === "iframe" || element.tagName === "frame" || Boolean(element.cdpFrameId))
         : hasIframes !== false;
       await withTemporaryDebugger(wc, async () => {
         if (mayNeedCrossSiteFrame && await clickInCrossSiteFrameAt(tab, { x, y }, { button, clickCount }, input)) return;
@@ -8695,7 +8873,7 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     text: string,
     typing: ReturnType<typeof demoTypingPlan> | null,
-    options: { followFocusIntoFrames?: boolean; skipFrameRoute?: boolean; input?: object } = {},
+    options: { followFocusIntoFrames?: boolean; skipFrameRoute?: boolean; perChar?: boolean; input?: object } = {},
   ): Promise<void> {
     const wc = tab.webContents;
     await withTemporaryDebugger(wc, () => {
@@ -8706,6 +8884,21 @@ function createBuiltInBrowserWindowService(args: {
             { expression: checkAndSetStructuredInputValueExpression(text), returnByValue: true, silent: true }, sessionId);
           if (outcome.result?.value === "applied") return;
           requireEditingFocus(outcome.result?.value === "insert_text");
+        }
+        const chars = [...text];
+        // Short `typeText` bursts dispatch per-character `Input.insertText` calls
+        // so auto-advancing segmented inputs (OTP boxes) and per-keystroke
+        // debounced handlers receive each character cleanly while preserving
+        // CDP `Input.insertText` semantics (including Unicode and password fields).
+        if (options.perChar && !typing && chars.length > 0 && chars.length <= 64) {
+          for (let i = 0; i < chars.length; i += 1) {
+            if (options.input) await checkDispatch(tab, options.input);
+            await sendDebuggerCommand(wc, "Input.insertText", { text: chars[i]! }, sessionId);
+            // Brief yield so React auto-advancing segmented inputs (OTP) commit
+            // focus moves before the next character arrives.
+            if (i + 1 < chars.length) await delay(15);
+          }
+          return;
         }
         let firstChunk = true;
         await typeDemoText(text, typing, async (piece) => {
@@ -8734,7 +8927,7 @@ function createBuiltInBrowserWindowService(args: {
       // No label: what had focus is unknown, so the text may be a secret.
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { seconds: typing.seconds });
-      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true, input });
+      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true, perChar: true, input });
       emitStatus();
       return actionResult(tab, input);
     });
@@ -8759,6 +8952,7 @@ function createBuiltInBrowserWindowService(args: {
         await captureActionBaseline(tab, input);
       }
       await noteDemoAction(tab, input, "key", { element, label: key });
+      await queueDialogResponses(tab, input.dialogResponse);
       const wc = tab.webContents;
       await withTemporaryDebugger(wc, () =>
         focusedFrameInput.withInputSession(wc, async (sessionId) => {
@@ -8790,11 +8984,17 @@ function createBuiltInBrowserWindowService(args: {
       } else {
         await captureActionBaseline(tab, input);
       }
-      const point = { x: normalizeDimension(scrollX), y: normalizeDimension(scrollY) };
+      const untargeted = scrollX == null && scrollY == null;
+      const defaultRect = tab.lastPanelRect && tab.lastPanelRect.width > 0 && tab.lastPanelRect.height > 0
+        ? tab.lastPanelRect
+        : { width: 960, height: 600 };
+      const point = untargeted
+        ? { x: Math.round(defaultRect.width / 2), y: Math.round(defaultRect.height / 2) }
+        : { x: normalizeDimension(scrollX), y: normalizeDimension(scrollY) };
       await noteDemoAction(tab, input, "scroll", {
         point: scrollX != null && scrollY != null ? point : null,
       });
-      const probeArgs = { id: randomUUID(), ...point, dx: deltaX, dy: deltaY };
+      const probeArgs = { id: randomUUID(), ...point, dx: deltaX, dy: deltaY, ...(untargeted ? { untargeted: true } : {}) };
       try {
         await scrollWithProbe(tab, point, probeArgs);
       } finally {
@@ -8809,7 +9009,7 @@ function createBuiltInBrowserWindowService(args: {
   const scrollWithProbe = async (
     tab: BrowserTabState,
     point: { x: number; y: number },
-    probeArgs: { id: string; x: number; y: number; dx: number; dy: number },
+    probeArgs: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
   ): Promise<void> => {
     const deltaX = probeArgs.dx;
     const deltaY = probeArgs.dy;
@@ -8857,7 +9057,7 @@ function createBuiltInBrowserWindowService(args: {
   const runScrollProbe = async (
     tab: BrowserTabState,
     phase: "begin" | "check" | "script" | "end",
-    args: { id: string; x: number; y: number; dx: number; dy: number },
+    args: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
   ): Promise<ScrollProbeAnswer | null> => {
     if (tab.webContents.isDestroyed()) return null;
     try {
@@ -8901,8 +9101,9 @@ function createBuiltInBrowserWindowService(args: {
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { element, label: demoTypedLabel(text, element), seconds: typing.seconds });
       await insertTextForAction(tab, text, recording ? typing : null, {
-        followFocusIntoFrames: true,
-        skipFrameRoute: element.tagName !== "iframe" && element.tagName !== "frame",
+        followFocusIntoFrames: !element.cdpBackendNodeId,
+        skipFrameRoute: !element.cdpFrameId && element.tagName !== "iframe" && element.tagName !== "frame",
+        perChar: Boolean(element.cdpFrameId),
         input,
       });
       emitStatus();
@@ -9203,6 +9404,12 @@ function createBuiltInBrowserWindowService(args: {
     (_event, method, params) => {
       if (method.startsWith("Network.")) {
         tabCapabilities.handleNetworkCdpEvent(tab, method, params);
+        return;
+      }
+      // Handle deferred JS dialogs that fire after an action's `withDialogGuard`
+      // has returned, so a timed `confirm`/`alert`/`prompt` never deadlocks the tab.
+      if (method === "Page.javascriptDialogOpening" && !activeDialogGuardWebContents.has(tab.webContents)) {
+        answerJavaScriptDialog(tab, params, { logEventPrefix: "deferred_dialog" });
       }
     };
 
@@ -10022,15 +10229,48 @@ function createBuiltInBrowserWindowService(args: {
     viewportMetrics: Record<string, unknown> | null;
     pageGuard?: unknown;
   }> => {
+    const maxElements = normalizeObservationMaxElements(input.maxElements);
     const result = await evaluateBrowserDom(wc, {
-      maxElements: normalizeObservationMaxElements(input.maxElements),
+      maxElements,
       ...(includePageGuard ? { includePageGuard: true } : {}),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     if (tracker) noteAgentActionAfterInputState(tracker, result);
     const record = isRecord(result) ? result : {};
+    let snapshot = normalizeDomWithContext(record.snapshot);
+    const baseSnapshot = snapshot;
+    if (baseSnapshot && baseSnapshot.elements.length < maxElements) {
+      const supplemental = await withTemporaryDebugger(
+        wc,
+        () => collectCdpSupplementalElements(
+          {
+            sendDebuggerCommand,
+            ensurePageEnabled: (targetWc) => ensurePageEnabledInTab(cdpEvaluateDeps, targetWc),
+            normalizeDomWithContext,
+            logger,
+            preserveAutoAttach: frameInspector.isActive(),
+          },
+          wc,
+          baseSnapshot,
+          maxElements,
+        ),
+        { keepWarmMs: CDP_WARM_IDLE_MS },
+      ).catch((error) => {
+        logger()?.debug("built_in_browser.cdp_supplemental_observe_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return [] as BuiltInBrowserElementSnapshot[];
+      });
+      if (supplemental.length > 0) {
+        snapshot = {
+          ...baseSnapshot,
+          elementCount: baseSnapshot.elementCount + supplemental.length,
+          elements: [...baseSnapshot.elements, ...supplemental],
+        };
+      }
+    }
     return {
-      snapshot: normalizeDomWithContext(record.snapshot),
+      snapshot,
       viewportMetrics: isRecord(record.viewportMetrics) ? record.viewportMetrics : null,
       ...(includePageGuard ? { pageGuard: record.pageGuard } : {}),
     };
@@ -10155,6 +10395,15 @@ function createBuiltInBrowserWindowService(args: {
     return { x: normalizeDimension(x), y: normalizeDimension(y) };
   };
 
+  const assertCdpObservedFresh = (tab: BrowserTabState, observed: ObservedHandleBinding | null): void => {
+    if (!observed) return;
+    if (observed.element.disabled) throw new Error("Matching browser element is disabled.");
+    const liveUrl = tab.webContents.isDestroyed() ? "" : tab.webContents.getURL();
+    if (observed.url && liveUrl && observed.url !== liveUrl) {
+      throw new Error("Observed element belongs to a previous page. Observe again before acting.");
+    }
+  };
+
   const resolveClickTarget = async (
     tab: BrowserTabState,
     input: Pick<BuiltInBrowserClickArgs, "selector" | "text" | "testId" | "elementIndex" | "handle" | "x" | "y" | "maxElements"> & {
@@ -10178,14 +10427,86 @@ function createBuiltInBrowserWindowService(args: {
 
     const tracker = actionEffectTrackers.get(tab)?.tracker;
     const { locate, observed } = await elementLocatorForInput(tab, input);
-    const result = await evaluateBrowserDom(tab.webContents, {
+    // Handles minted from CDP closed shadow roots or sandboxed `srcdoc` iframes
+    // live outside main-world JS reach: validate disabled/navigation state and
+    // resolve live geometry via CDP directly.
+    if (observed?.element?.cdpBackendNodeId) {
+      assertCdpObservedFresh(tab, observed);
+      const backendNodeId = observed.element.cdpBackendNodeId;
+      const { box, described } = await withTemporaryDebugger(tab.webContents, async () => {
+        await sendDebuggerCommand(tab.webContents, "DOM.enable").catch(() => {});
+        const described = await sendDebuggerCommand<{
+          node?: { localName?: string; nodeName?: string; attributes?: string[] };
+        }>(tab.webContents, "DOM.describeNode", { backendNodeId }).catch(() => null);
+        const box = await sendDebuggerCommand<{ model?: { border?: number[] } }>(tab.webContents, "DOM.getBoxModel", { backendNodeId });
+        return { box, described };
+      });
+      if (described?.node) {
+        const liveTag = (described.node.localName || described.node.nodeName || "").toLowerCase();
+        if (observed.element.tagName && liveTag && liveTag !== observed.element.tagName) {
+          throw new Error("Observed closed-shadow element changed since observation. Observe again before acting.");
+        }
+        const attrs = described.node.attributes ?? [];
+        for (let i = 0; i + 1 < attrs.length; i += 2) {
+          const k = attrs[i]!.toLowerCase();
+          if (k === "disabled" || (k === "aria-disabled" && attrs[i + 1] === "true")) {
+            throw new Error("Matching browser element is disabled.");
+          }
+        }
+      }
+      const bounds = cdpQuadBounds(box.model?.border);
+      if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
+        throw new Error("Observed closed-shadow element is no longer visible. Observe again before acting.");
+      }
+      await captureActionBaseline(tab, input);
+      noteAgentActionResolved(tracker, observed.element, input.handle);
+      return {
+        x: normalizeDimension(bounds.center.x),
+        y: normalizeDimension(bounds.center.y),
+        element: observed.element,
+        hasIframes: false,
+      };
+    }
+    if (observed?.element?.cdpFrameId) {
+      assertCdpObservedFresh(tab, observed);
+      const frameId = observed.element.cdpFrameId;
+      const ownerBox = await withTemporaryDebugger(tab.webContents, async () => {
+        await sendDebuggerCommand(tab.webContents, "DOM.enable").catch(() => {});
+        const owner = await sendDebuggerCommand<{ backendNodeId?: number }>(tab.webContents, "DOM.getFrameOwner", { frameId }).catch(() => null);
+        if (typeof owner?.backendNodeId !== "number") return null;
+        const box = await sendDebuggerCommand<{ model?: { content?: number[] } }>(tab.webContents, "DOM.getBoxModel", {
+          backendNodeId: owner.backendNodeId,
+        }).catch(() => null);
+        return cdpQuadBounds(box?.model?.content);
+      });
+      if (ownerBox && (ownerBox.width <= 0 || ownerBox.height <= 0)) {
+        throw new Error("Observed iframe element is no longer visible. Observe again before acting.");
+      }
+      await captureActionBaseline(tab, input);
+      noteAgentActionResolved(tracker, observed.element, input.handle);
+      return {
+        x: normalizeDimension(observed.element.center.x),
+        y: normalizeDimension(observed.element.center.y),
+        element: observed.element,
+        hasIframes: true,
+      };
+    }
+    const evalLocate = () => evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       locate,
       expectedTarget: observedTargetBindingForCollector(observed),
       pointer: true,
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
-    const record = isRecord(result) ? result : {};
+    let result = await evalLocate();
+    let record = isRecord(result) ? result : {};
+    // Failure class #2 (e2e #1682 / agent-device #4388): if a dismissing overlay
+    // is actively fading out over the target, wait briefly for it to clear.
+    for (let retry = 0; retry < 7 && record.targetReachable === false && record.targetBlockerFading === true; retry += 1) {
+      await delay(50);
+      result = await evalLocate();
+      record = isRecord(result) ? result : {};
+    }
     const error = stringOrNull(record.error);
     if (error) throw new Error(error);
     const target = normalizeElementWithContext(record.target);
@@ -10211,6 +10532,15 @@ function createBuiltInBrowserWindowService(args: {
     };
   };
 
+  const clearFocusedElementViaCdp = async (wc: WebContents, sessionId?: string): Promise<void> => {
+    const selectAllKey = process.platform === "darwin" ? "Meta+a" : "Control+a";
+    for (const key of [selectAllKey, "Backspace"]) {
+      const ev = keyEventsForAgentInput(key);
+      await sendDebuggerCommand(wc, "Input.dispatchKeyEvent", ev.down, sessionId);
+      await releaseInput(wc, () => sendDebuggerCommand(wc, "Input.dispatchKeyEvent", ev.up, sessionId));
+    }
+  };
+
   const focusElementTarget = async (
     tab: BrowserTabState,
     input: BuiltInBrowserElementTargetInput,
@@ -10222,6 +10552,92 @@ function createBuiltInBrowserWindowService(args: {
     const tracker = actionEffectTrackers.get(tab)?.tracker;
     const { locate, observed } = await elementLocatorForInput(tab, input);
     await checkDispatch(tab, input);
+    // Focus closed shadow root inputs directly via CDP `DOM.focus`, or sandboxed
+    // `srcdoc` iframe inputs via an isolated world in that child frame.
+    if (observed?.element?.cdpBackendNodeId) {
+      assertCdpObservedFresh(tab, observed);
+      if (options.clear && !observed.element.editable) {
+        throw new Error("Matching browser element is not editable.");
+      }
+      const backendNodeId = observed.element.cdpBackendNodeId;
+      await captureActionBaseline(tab, input);
+      const wc = tab.webContents;
+      await withTemporaryDebugger(wc, async () => {
+        await sendDebuggerCommand(wc, "DOM.enable").catch(() => {});
+        await sendDebuggerCommand(wc, "DOM.focus", { backendNodeId });
+        if (options.clear) await clearFocusedElementViaCdp(wc);
+      });
+      noteAgentActionResolved(tracker, observed.element, input.handle);
+      return observed.element;
+    }
+    if (observed?.element?.cdpFrameId) {
+      assertCdpObservedFresh(tab, observed);
+      if (options.clear && !observed.element.editable) {
+        throw new Error("Matching browser element is not editable.");
+      }
+      const frameId = observed.element.cdpFrameId;
+      await captureActionBaseline(tab, input);
+      const wc = tab.webContents;
+      const center = {
+        x: normalizeDimension(observed.element.center.x),
+        y: normalizeDimension(observed.element.center.y),
+      };
+      await withTemporaryDebugger(wc, async () => {
+        const clickedOopif = await clickInCrossSiteFrameAt(tab, center, { button: "left", clickCount: 1 }, input);
+        if (clickedOopif) {
+          if (options.clear) {
+            await focusedFrameInput.withInputSession(wc, async (sessionId) => {
+              await clearFocusedElementViaCdp(wc, sessionId);
+            });
+          }
+          return;
+        }
+        await dispatchPageClick(tab, center, { button: "left", clickCount: 1 });
+        const world = await sendDebuggerCommand<{ executionContextId?: number }>(wc, "Page.createIsolatedWorld", {
+          frameId,
+          worldName: "__daex_srcdoc_observe__",
+        }).catch(() => null);
+        if (!world || typeof world.executionContextId !== "number") {
+          if (options.clear) throw new Error("Observed iframe is no longer available. Observe again before acting.");
+          return;
+        }
+        const evalRes = await sendDebuggerCommand<{
+          result?: { value?: unknown };
+          exceptionDetails?: { text?: string };
+        }>(wc, "Runtime.evaluate", {
+          contextId: world.executionContextId,
+          expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${JSON.stringify({
+            focus: true,
+            select: options.select === true,
+            clear: options.clear === true,
+            editableRequired: options.clear === true,
+            commitClear: options.commitClear === true,
+            locate: observed.element.selector ? { selector: observed.element.selector } : locate,
+          })})`,
+          returnByValue: true,
+          silent: true,
+        }).catch((error) => {
+          logger()?.warn("built_in_browser.srcdoc_focus_eval_failed", {
+            tabId: tab.id,
+            frameId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          if (options.clear) throw error;
+          return null;
+        });
+        if (evalRes?.exceptionDetails) {
+          throw new Error(evalRes.exceptionDetails.text || "Failed to focus iframe element.");
+        }
+        const evalVal = isRecord(evalRes?.result?.value) ? evalRes.result.value : null;
+        const evalErr = evalVal ? stringOrNull(evalVal.error) : null;
+        if (evalErr) throw new Error(evalErr);
+        if (options.clear && evalVal && !evalVal.target) {
+          throw new Error("No matching editable iframe element was found.");
+        }
+      });
+      noteAgentActionResolved(tracker, observed.element, input.handle);
+      return observed.element;
+    }
     const expectedTarget = observedTargetBindingForCollector(observed);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
@@ -10663,7 +11079,8 @@ function createBuiltInBrowserWindowService(args: {
       recentObservationsByTab.set(tab.id, tabCache);
     }
     tabCache.set(id, observation);
-    while (tabCache.size > keepCount) {
+    const memoryKeepCount = Math.max(keepCount, 16);
+    while (tabCache.size > memoryKeepCount) {
       const oldest = tabCache.keys().next().value;
       if (oldest) tabCache.delete(oldest);
       else break;
@@ -10799,6 +11216,16 @@ function createBuiltInBrowserWindowService(args: {
     observationRelativeBasePath,
     traceAutoEndedRecording,
     getCollectionProjectRoot: () => args.collection.projectRoot,
+    listCompletedDownloadFiles: (uploadInput) => {
+      const visibleToCaller = downloadMatchesInput({
+        laneId: uploadInput.laneId ?? null,
+        chatSessionId: uploadInput.chatSessionId ?? null,
+      });
+      return downloads
+        .list((download) => download.state === "completed" && visibleToCaller(download), MAX_TRACKED_DOWNLOADS)
+        .map((download) => completedDownloadIdentities.get(download.id))
+        .filter((identity): identity is BuiltInBrowserDownloadFileIdentity => Boolean(identity));
+    },
     // A tab that gains or loses its last watcher has to be re-placed: parked
     // just outside the window while somebody previews it, detached once nobody
     // does. `attachViewsToCurrentWindow` is the one place that decides that.

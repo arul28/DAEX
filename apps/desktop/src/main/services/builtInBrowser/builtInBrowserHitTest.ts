@@ -241,14 +241,10 @@ export function createBrowserHitTester<T extends FrameMeasuredMetadata>(deps: Br
       backendNodeId: ownerBackendNodeId,
     }, sessionId);
     const transform = frameTransformFromBox(box);
-    const attached = await sendDebuggerCommand<CdpAttachToTargetResponse>(wc, "Target.attachToTarget", {
-      targetId: frameId,
-      flatten: true,
-    });
-    const childSessionId = attached.sessionId;
-    if (!childSessionId) return null;
+    const attached = await attachCrossSiteIframeTarget(sendDebuggerCommand, wc, frameId, sessionId);
+    if (!attached) return null;
     try {
-      const inner = await locate(wc, roundedPoint(parentToFramePoint(point, transform)), childSessionId, depth + 1);
+      const inner = await locate(wc, roundedPoint(parentToFramePoint(point, transform)), attached.sessionId, depth + 1);
       if (!inner) return null;
       return {
         measured: inner.measured,
@@ -256,7 +252,7 @@ export function createBrowserHitTester<T extends FrameMeasuredMetadata>(deps: Br
         frameId: inner.frameId ?? frameId,
       };
     } finally {
-      await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: childSessionId }).catch(() => {});
+      await attached.release();
     }
   };
 
@@ -338,6 +334,130 @@ const AUTO_ATTACH_IFRAMES = {
   flatten: true,
   filter: [{ type: "iframe", exclude: false }],
 };
+
+/**
+ * Attach all existing cross-process iframe targets on a tab via a scoped
+ * `Target.setAutoAttach` pass. Electron's page-level `wc.debugger` only exposes
+ * opaque-origin sandboxed `srcdoc` OOPIFs through auto-attach, which emits
+ * `Target.attachedToTarget` for every live child iframe before resolving.
+ */
+export type AttachedIframeTargets = {
+  sessions: Map<string, string>;
+  release: () => Promise<void>;
+};
+
+export type AttachedIframeTarget = {
+  sessionId: string;
+  release: () => Promise<void>;
+};
+
+/**
+ * Attach all existing cross-process iframe targets on a tab via a scoped
+ * `Target.setAutoAttach` pass. Electron's page-level `wc.debugger` only exposes
+ * opaque-origin sandboxed `srcdoc` OOPIFs through auto-attach, which emits
+ * `Target.attachedToTarget` for every live child iframe before resolving.
+ *
+ * Keeps `Target.setAutoAttach` enabled until the caller invokes `release()` so
+ * Chromium does not detach the returned auto-attached sessions mid-operation.
+ */
+export async function attachAllCrossSiteIframeTargets(
+  sendDebuggerCommand: SendDebuggerCommand,
+  wc: WebContents,
+  parentSessionId?: string,
+  options?: { preserveAutoAttach?: boolean; logger?: Logger | null },
+): Promise<AttachedIframeTargets> {
+  const attachedByTarget = new Map<string, string>();
+  const orphanSessions: string[] = [];
+  if (!wc.debugger || typeof wc.debugger.on !== "function" || typeof wc.debugger.off !== "function") {
+    return { sessions: attachedByTarget, release: async () => {} };
+  }
+  const onMsg = (_event: unknown, method: string, params: unknown): void => {
+    if (method !== "Target.attachedToTarget") return;
+    const p = params as CdpAttachedToTargetParams | undefined;
+    const sid = p?.sessionId;
+    const tid = p?.targetInfo?.targetId;
+    if (!sid) return;
+    if (tid) {
+      const previous = attachedByTarget.get(tid);
+      if (previous && previous !== sid) orphanSessions.push(previous);
+      attachedByTarget.set(tid, sid);
+    } else {
+      orphanSessions.push(sid);
+    }
+  };
+  let autoAttachEnabled = false;
+  wc.debugger.on("message", onMsg);
+  try {
+    await sendDebuggerCommand(wc, "Target.setAutoAttach", AUTO_ATTACH_IFRAMES, parentSessionId)
+      .then(() => { autoAttachEnabled = true; })
+      .catch((error) => {
+        options?.logger?.debug("built_in_browser.oopif_auto_attach_failed", { error: errorMessage(error) });
+      });
+  } finally {
+    try {
+      if (!wc.isDestroyed()) wc.debugger.off("message", onMsg);
+    } catch {
+      // ignore detach races
+    }
+  }
+  for (const sid of orphanSessions) {
+    await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: sid }).catch(() => {});
+  }
+  let released = false;
+  const release = async (): Promise<void> => {
+    if (released) return;
+    released = true;
+    for (const sid of attachedByTarget.values()) {
+      await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: sid }).catch(() => {});
+    }
+    if (autoAttachEnabled && !options?.preserveAutoAttach) {
+      await sendDebuggerCommand(wc, "Target.setAutoAttach", { ...AUTO_ATTACH_IFRAMES, autoAttach: false }, parentSessionId).catch(() => {});
+    }
+  };
+  return { sessions: attachedByTarget, release };
+}
+
+/**
+ * Attach to one cross-process iframe target in flattened CDP mode.
+ * Tries `Target.attachToTarget` first (zero overhead when the target is directly
+ * addressable), then falls back to `attachAllCrossSiteIframeTargets` for
+ * Electron sandboxed `srcdoc` OOPIFs, detaching any sibling sessions and keeping
+ * auto-attach alive until `release()` is called.
+ */
+export async function attachCrossSiteIframeTarget(
+  sendDebuggerCommand: SendDebuggerCommand,
+  wc: WebContents,
+  targetId: string,
+  parentSessionId?: string,
+  options?: { preserveAutoAttach?: boolean; logger?: Logger | null },
+): Promise<AttachedIframeTarget | null> {
+  const direct = await sendDebuggerCommand<CdpAttachToTargetResponse>(wc, "Target.attachToTarget", {
+    targetId,
+    flatten: true,
+  }).catch(() => null);
+  if (direct?.sessionId) {
+    const sid = direct.sessionId;
+    return {
+      sessionId: sid,
+      release: async () => {
+        await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: sid }).catch(() => {});
+      },
+    };
+  }
+  const all = await attachAllCrossSiteIframeTargets(sendDebuggerCommand, wc, parentSessionId, options);
+  const matched = all.sessions.get(targetId) ?? null;
+  if (!matched) {
+    await all.release();
+    return null;
+  }
+  for (const [tid, sid] of [...all.sessions.entries()]) {
+    if (tid !== targetId) {
+      all.sessions.delete(tid);
+      await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: sid }).catch(() => {});
+    }
+  }
+  return { sessionId: matched, release: all.release };
+}
 
 /**
  * The inspect overlay in every iframe of a tab, for one inspect run. The top
@@ -438,10 +558,12 @@ export function createBrowserFrameInspector(deps: BrowserFrameInspectorDeps) {
   const handleDebuggerMessage = (wc: WebContents, method: string, params: unknown, eventSessionId: string | undefined): void => {
     const sessionId = eventSessionId || ROOT_SESSION;
     if (method === "Target.attachedToTarget") {
+      // Ignore child target sessions opened by other subsystems when inspect mode is inactive.
+      if (!active) return;
       const attached = params as CdpAttachedToTargetParams;
       const childSessionId = attached.sessionId;
       if (!childSessionId) return;
-      if (!active || attached.targetInfo?.type !== "iframe" || !sessions.has(sessionId)) {
+      if (attached.targetInfo?.type !== "iframe" || !sessions.has(sessionId)) {
         void sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: childSessionId }).catch(() => {});
         return;
       }
@@ -517,7 +639,7 @@ export function createBrowserFrameInspector(deps: BrowserFrameInspectorDeps) {
     }
   };
 
-  return { start, stop, handleDebuggerMessage, viewportPointForBinding };
+  return { start, stop, handleDebuggerMessage, viewportPointForBinding, isActive: () => active };
 }
 
 /**
@@ -559,12 +681,6 @@ export type BrowserFocusedFrameInputDeps = {
   sendDebuggerCommand: SendDebuggerCommand;
   logger: () => Logger | null;
 };
-
-async function detachSessions(sendDebuggerCommand: SendDebuggerCommand, wc: WebContents, sessionIds: string[]): Promise<void> {
-  for (const sessionId of sessionIds.slice().reverse()) {
-    await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId }).catch(() => {});
-  }
-}
 
 /**
  * Run a frame search under `FOCUSED_FRAME_ROUTE_DEADLINE_MS`. A search that
@@ -622,7 +738,7 @@ export function createBrowserFocusedFrameInput(deps: BrowserFocusedFrameInputDep
   const { sendDebuggerCommand, logger } = deps;
 
   /** Attach down to the session of the frame holding focus. Every attached session is pushed to `attached`. */
-  const locate = async (wc: WebContents, attached: string[], abandoned: () => boolean): Promise<string | null> => {
+  const locate = async (wc: WebContents, releases: Array<() => Promise<void>>, abandoned: () => boolean): Promise<string | null> => {
     let sessionId: string | undefined;
     for (let depth = 0; depth < MAX_FRAME_DEPTH; depth += 1) {
       const evaluated = await sendDebuggerCommand<CdpEvaluateObjectResponse>(wc, "Runtime.evaluate", {
@@ -639,19 +755,16 @@ export function createBrowserFocusedFrameInput(deps: BrowserFocusedFrameInputDep
       const frameId = described.node?.frameId;
       // No frame id: nothing to route to; the tab's session is the best answer.
       if (!frameId || abandoned()) return sessionId ?? null;
-      const child = await sendDebuggerCommand<CdpAttachToTargetResponse>(wc, "Target.attachToTarget", {
-        targetId: frameId,
-        flatten: true,
-      }).catch(() => null);
+      const attached = await attachCrossSiteIframeTarget(sendDebuggerCommand, wc, frameId, sessionId, { logger: logger() });
       // A frame in the same process (a sandboxed one) has no target of its own.
-      if (!child?.sessionId) return sessionId ?? null;
+      if (!attached) return sessionId ?? null;
       if (abandoned()) {
         // Attached after the deadline, once the caller's cleanup has run.
-        await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: child.sessionId }).catch(() => {});
+        await attached.release();
         return null;
       }
-      attached.push(child.sessionId);
-      sessionId = child.sessionId;
+      releases.push(attached.release);
+      sessionId = attached.sessionId;
     }
     return sessionId ?? null;
   };
@@ -665,10 +778,10 @@ export function createBrowserFocusedFrameInput(deps: BrowserFocusedFrameInputDep
     const focused = typeof wc.isFocused === "function" ? wc.isFocused() : false;
     // The top session routes keystrokes when focused but cannot inspect a cross-origin child document.
     if (focused && !inspectFocus) return send(undefined);
-    const attached: string[] = [];
+    const releases: Array<() => Promise<void>> = [];
     try {
       const sessionId = await searchFrameWithinDeadline(
-        (abandoned) => locate(wc, attached, abandoned),
+        (abandoned) => locate(wc, releases, abandoned),
         logger,
         "built_in_browser.focused_frame_route",
       );
@@ -681,7 +794,9 @@ export function createBrowserFocusedFrameInput(deps: BrowserFocusedFrameInputDep
       }
     } finally {
       // A search that missed the deadline detaches what it attaches later itself.
-      await detachSessions(sendDebuggerCommand, wc, attached);
+      for (const release of [...releases].reverse()) {
+        await release();
+      }
     }
   };
 
@@ -736,7 +851,7 @@ export function createBrowserPointFrameInput(deps: BrowserFocusedFrameInputDeps)
   const locate = async (
     wc: WebContents,
     point: BrowserViewportPoint,
-    attached: string[],
+    releases: Array<() => Promise<void>>,
     abandoned: () => boolean,
   ): Promise<BrowserPointFrameTarget | null> => {
     let sessionId: string | undefined;
@@ -762,19 +877,16 @@ export function createBrowserPointFrameInput(deps: BrowserFocusedFrameInputDeps)
       const transform = frameTransformFromBox(box);
       const inner = parentToFramePoint(local, transform);
       if (!insideFrameContent(inner, box, transform) || abandoned()) break;
-      const child = await sendDebuggerCommand<CdpAttachToTargetResponse>(wc, "Target.attachToTarget", {
-        targetId: owner.frameId,
-        flatten: true,
-      }).catch(() => null);
+      const attached = await attachCrossSiteIframeTarget(sendDebuggerCommand, wc, owner.frameId, sessionId, { logger: logger() });
       // A frame in the same process (a sandboxed one) has no target of its own.
-      if (!child?.sessionId) break;
+      if (!attached) break;
       if (abandoned()) {
         // Attached after the deadline, once the caller's cleanup has run.
-        await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: child.sessionId }).catch(() => {});
+        await attached.release();
         return null;
       }
-      attached.push(child.sessionId);
-      sessionId = child.sessionId;
+      releases.push(attached.release);
+      sessionId = attached.sessionId;
       local = inner;
     }
     return sessionId ? { sessionId, point: local } : null;
@@ -793,10 +905,10 @@ export function createBrowserPointFrameInput(deps: BrowserFocusedFrameInputDeps)
   ): Promise<T> => {
     const focused = typeof wc.isFocused === "function" ? wc.isFocused() : false;
     if (focused) return send(null);
-    const attached: string[] = [];
+    const releases: Array<() => Promise<void>> = [];
     try {
       const target = await searchFrameWithinDeadline(
-        (abandoned) => locate(wc, point, attached, abandoned),
+        (abandoned) => locate(wc, point, releases, abandoned),
         logger,
         "built_in_browser.point_frame_route",
       );
@@ -808,7 +920,9 @@ export function createBrowserPointFrameInput(deps: BrowserFocusedFrameInputDeps)
         throw error;
       }
     } finally {
-      await detachSessions(sendDebuggerCommand, wc, attached);
+      for (const release of [...releases].reverse()) {
+        await release();
+      }
     }
   };
 

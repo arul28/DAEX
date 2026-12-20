@@ -7425,6 +7425,16 @@ function readBrowserClickTargetArgs(args: string[]): JsonObject {
   };
 }
 
+function readBrowserDialogResponse(args: string[]): JsonObject | undefined {
+  const dialogAccept = readFlag(args, ["--dialog-accept"]);
+  const dialogDismiss = readFlag(args, ["--dialog-dismiss"]);
+  const dialogPrompt = readValue(args, ["--dialog-prompt"]);
+  if (dialogAccept || dialogPrompt != null) {
+    return { accept: true, ...(dialogPrompt != null ? { promptText: dialogPrompt } : {}) };
+  }
+  return dialogDismiss ? { accept: false } : undefined;
+}
+
 function readAppControlSessionArgs(args: string[]): JsonObject {
   const sessionId = readValue(args, [
     "--session",
@@ -19568,7 +19578,7 @@ function buildIosSimulatorPlan(
     assertWordNamesFolder(command, word, { projectRoot: root ? resolveCliPathArg(root) : null, createUsageError: (message) => new CliUsageError(message) });
   };
   const numericPositionals = () =>
-    args.filter((value) => /^\d+(\.\d+)?$/.test(value));
+    standalonePositionals([...args], VALUE_CARRIER_FLAGS).filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
     const value =
       readNumberOption(args, [flag]) ?? Number(numericPositionals()[index]);
@@ -20297,10 +20307,12 @@ function buildIosSimulatorPlan(
     // No build root here: tap/drag/type act on whatever is already on the
     // device, so the service takes no root and sending one only invents a
     // contract the CLI cannot keep.
+    const count = readNumberOption(args, ["--count"]);
     return iosAction("iOS simulator tap", "tap", {
       deviceUdid: readIosSimulatorDevice(args),
       x: readCoordinate("--x", 0),
       y: readCoordinate("--y", 1),
+      ...(count == null ? {} : { count }),
     });
   }
   if (sub === "long-press" || sub === "longpress" || sub === "press-and-hold") {
@@ -20783,11 +20795,13 @@ function buildIosSimulatorPlan(
     return iosAction("iOS simulator find element", "findElement", elementTargetArgs());
   }
   if (sub === "tap-element") {
-    // `--hold-ms` holds the finger on the element: a long press.
+    // `--hold-ms` holds the finger on the element: a long press; `--count 2` double-taps in one helper call.
     const holdMs = readNumberOption(args, ["--hold-ms", "--hold", "--long-press-ms"]);
+    const count = readNumberOption(args, ["--count"]);
     return iosAction("iOS simulator tap element", "tapElement", {
       ...elementTargetArgs(),
       ...(holdMs == null ? {} : { holdMs }),
+      ...(count == null ? {} : { count }),
     });
   }
   if (sub === "scroll-to" || sub === "scroll-to-element") {
@@ -21721,7 +21735,7 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
   const appControlStep = (key: string, method: string, payload: JsonObject = {}) =>
     actionStep(key, "app_control", method, { ...scope, ...payload }, callerRootArgs);
   const numericPositionals = () =>
-    args.filter((value) => /^\d+(\.\d+)?$/.test(value));
+    standalonePositionals([...args], VALUE_CARRIER_FLAGS).filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
     const value =
       readNumberOption(args, [flag]) ?? Number(numericPositionals()[index]);
@@ -23390,6 +23404,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     if (!hasCoordinates && Object.keys(targetArgs).length === 0) {
       throw new CliUsageError("browser click requires --x/--y, --selector, --text-match, --test-id, --element, or --handle.");
     }
+    const dialogResponse = readBrowserDialogResponse(args);
     return {
       kind: "execute",
       label: "browser click",
@@ -23406,6 +23421,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
             button: readValue(args, ["--button"]),
             clickCount: readNumberOption(args, ["--click-count", "--count"]),
+            ...(dialogResponse ? { dialogResponse } : {}),
           }),
         ),
       ],
@@ -23519,6 +23535,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   if (isBrowserSubcommand(sub, "key")) {
     const actionArgs = readBrowserAgentActionArgs(args);
     const targetArgs = readBrowserClickTargetArgs(args);
+    const dialogResponse = readBrowserDialogResponse(args);
     // `firstBrowserPositional`, not `firstPositional`: any value-carrying flag
     // this branch does not itself read would otherwise have its VALUE taken as
     // the key ("browser key --button left Enter" → key "left"), and a key
@@ -23537,6 +23554,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             ...actionArgs,
             ...targetArgs,
             key,
+            ...(dialogResponse ? { dialogResponse } : {}),
           }),
         ),
       ],
@@ -28377,6 +28395,7 @@ const BROWSER_VALUE_FLAGS: readonly string[] = [
   "--description",
   "--device",
   "--device-scale-factor",
+  "--dialog-prompt",
   "--dock",
   "--dpr",
   "--drop",
@@ -28557,6 +28576,9 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   "--cols",
   "--command",
   "--comment",
+  "--count",
+  "--duration-ms",
+  "--hold-ms",
   "--comment-id",
   "--commit",
   "--compare-ref",

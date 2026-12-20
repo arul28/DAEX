@@ -59,5 +59,5 @@ daex browser drag --tab <id> --path '[{"x":120,"y":240},{"x":260,"y":180},{"x":4
   ```bash
   daex browser downloads wait --tab <id> --timeout-ms 30000 --text
   ```
-- **JavaScript dialogs:** auto-handled during agent actions so tabs never hang (`alert` and `beforeunload` are accepted; `confirm` and `prompt` are dismissed; dialog text is logged).
+- **JavaScript dialogs:** auto-handled during agent actions so tabs never hang (`alert` and `beforeunload` are accepted; `confirm` and `prompt` are dismissed; dialog text is logged). Pass `--dialog-accept`, `--dialog-dismiss`, or `--dialog-prompt <text>` on `click` or `key` to override the next dialog for that action.
 - **Chat context chips:** use `inspect-start`, `select`, `select-current`, and `clear-selection` when attaching DOM context to chat rather than proof.

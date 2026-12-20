@@ -30,7 +30,9 @@ export async function settlePage(evaluate: Evaluate): Promise<void> {
 const PAGE_GUARD = `(() => {
   const dialogs = [];
   const popover = CSS.supports('selector(:popover-open)') ? ',:popover-open' : '';
-  const selector = 'dialog[open],[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true]' + popover;
+  // Non-modal live regions ([role=alert], e.g. Next.js <next-route-announcer>,
+  // validation banners, toasts) must not block actions as modal dialogs.
+  const selector = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]' + popover;
   const roots = [document];
   for (const root of roots) {
     for (const node of root.querySelectorAll('*')) {

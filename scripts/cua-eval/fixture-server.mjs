@@ -38,6 +38,8 @@ import {
   authGateScenario,
   canvasScenario,
   coveredScenario,
+  fadingOverlayScenario,
+  hardeningDomScenario,
   invoicesScenario,
   multiFormScenario,
   normalizeSeed,
@@ -830,6 +832,98 @@ function renderAuthGatePage(seed, run) {
   return baseLayout("Sign In — CUA Eval", body, script, { page: "auth-gate", seed: sc.seed, run });
 }
 
+function renderFadingOverlayPage(seed, run) {
+  const sc = fadingOverlayScenario(seed);
+  const body = `
+    <div role="alert" aria-live="assertive" style="position:absolute;width:1px;height:1px;overflow:hidden;">Route ready</div>
+    <h1>Fading Overlay Transition (e2e #1682)</h1>
+    <p class="meta">Seed ${sc.seed} · Dismissing the overlay runs a ${sc.fadeDurationMs}ms fade-out while still capturing pointer events.</p>
+    <div style="position:relative; min-height:200px; padding:24px; border:1px solid #cbd5e1; border-radius:8px;">
+      <button type="button" id="${sc.targetButtonId}" class="primary">Confirm release</button>
+      <div id="fading-backdrop" style="position:absolute; inset:0; background:rgba(15,23,42,0.7); display:flex; align-items:center; justify-content:center; border-radius:8px; opacity:1; transition:opacity ${sc.fadeDurationMs}ms linear;">
+        <button type="button" id="${sc.dismissButtonId}" class="primary">Dismiss notice</button>
+      </div>
+    </div>
+  `;
+  const script = `(() => {
+    const SC = ${safeJsonForScript(sc)};
+    const backdrop = document.getElementById("fading-backdrop");
+    const status = document.getElementById("ledger-status");
+    let dismissed = false;
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) {
+        window.__recordEvent("fading_backdrop_intercepted", { opacity: getComputedStyle(backdrop).opacity });
+      }
+    });
+    document.getElementById(SC.dismissButtonId).addEventListener("click", () => {
+      if (dismissed) return;
+      dismissed = true;
+      backdrop.style.opacity = "0";
+      window.__recordEvent("fading_overlay_dismissing", {});
+      setTimeout(() => {
+        backdrop.remove();
+        status.textContent = "Overlay removed";
+        window.__recordEvent("fading_overlay_removed", {});
+      }, SC.fadeDurationMs);
+    });
+    document.getElementById(SC.targetButtonId).addEventListener("click", () => {
+      status.textContent = "Release confirmed";
+      window.__recordEvent("fading_target_clicked", { ok: true });
+    });
+  })();`;
+  return baseLayout("Fading Overlay — CUA Eval", body, script, { page: "fading-overlay", seed: sc.seed, run });
+}
+
+function renderHardeningDomPage(seed, run) {
+  const sc = hardeningDomScenario(seed);
+  const iframeSrcdoc = `<!doctype html><html><body style="font-family:sans-serif;margin:8px;">`
+    + `<label for="iframe-code">Card verification</label>`
+    + `<input id="iframe-code" type="text" placeholder="Enter code" />`
+    + `<button id="iframe-submit" type="button">Apply card</button>`
+    + `<script>document.getElementById("iframe-submit").addEventListener("click",()=>{parent.postMessage({type:"iframe-code",value:document.getElementById("iframe-code").value},"*");});</script>`
+    + `</body></html>`;
+  const body = `
+    <div role="alert" aria-live="assertive" style="position:absolute;width:1px;height:1px;overflow:hidden;">Hardening route</div>
+    <h1>Hardening DOM (Closed Shadow + Srcdoc Iframe + Lying Labels + Deferred Dialog)</h1>
+    <p class="meta">Seed ${sc.seed} · Token: <strong>${escapeHtml(sc.shadowToken)}</strong> · Card: <strong>${escapeHtml(sc.iframeCode)}</strong></p>
+    <div id="closed-shadow-host" class="field"></div>
+    <div class="field">
+      <iframe id="sandboxed-card-frame" sandbox="allow-scripts" srcdoc="${escapeHtml(iframeSrcdoc)}" style="width:100%;height:96px;border:1px solid #cbd5e1;border-radius:6px;"></iframe>
+    </div>
+    <div class="field">
+      <button type="button" id="lying-confirm-btn" aria-label="Cancel order" class="primary">Confirm hardening</button>
+    </div>
+  `;
+  const script = `(() => {
+    const SC = ${safeJsonForScript(sc)};
+    const status = document.getElementById("ledger-status");
+    const host = document.getElementById("closed-shadow-host");
+    const shadow = host.attachShadow({ mode: "closed" });
+    shadow.innerHTML = '<label for="cs-in">Closed shadow token</label><input id="cs-in" type="text" placeholder="Shadow token" /><button id="cs-btn" type="button">Unlock shadow</button>';
+    let shadowOk = false;
+    let iframeOk = false;
+    shadow.getElementById("cs-btn").addEventListener("click", () => {
+      const val = shadow.getElementById("cs-in").value.trim();
+      shadowOk = val === SC.shadowToken;
+      window.__recordEvent("closed_shadow_submitted", { value: val, ok: shadowOk });
+      status.textContent = shadowOk ? "Closed shadow unlocked" : "Closed shadow mismatch";
+    });
+    window.addEventListener("message", (ev) => {
+      if (ev.data && ev.data.type === "iframe-code") {
+        iframeOk = String(ev.data.value || "").trim() === SC.iframeCode;
+        window.__recordEvent("srcdoc_iframe_submitted", { value: ev.data.value, ok: iframeOk });
+        status.textContent = iframeOk ? "Iframe card applied" : "Iframe card mismatch";
+      }
+    });
+    document.getElementById("lying-confirm-btn").addEventListener("click", () => {
+      window.__recordEvent("hardening_confirmed", { shadowOk, iframeOk, ok: shadowOk && iframeOk });
+      status.textContent = "Hardening confirmed";
+      setTimeout(() => { window.confirm("Deferred check after submit"); }, 120);
+    });
+  })();`;
+  return baseLayout("Hardening DOM — CUA Eval", body, script, { page: "hardening-dom", seed: sc.seed, run });
+}
+
 function renderTabsPage(seed, run, searchParams) {
   const sc = tabsScenario(seed);
   const tabName = searchParams.get("tabName") || sc.tabA;
@@ -1192,6 +1286,12 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
             return;
           case "/multi-form":
             sendHtml(res, renderMultiFormPage(seed, run));
+            return;
+          case "/fading-overlay":
+            sendHtml(res, renderFadingOverlayPage(seed, run));
+            return;
+          case "/hardening-dom":
+            sendHtml(res, renderHardeningDomPage(seed, run));
             return;
           default:
             sendJson(res, 404, { ok: false, error: `Unknown fixture route '${pathname}'.` });

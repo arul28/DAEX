@@ -1512,7 +1512,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     getAppState: appleInput({ "deviceUdid?": "string", bundleId: "string" }),
     getForegroundApp: appleInput({ "deviceUdid?": "string", "waitMs?": "number" }),
     openUrl: appleInput({ "deviceUdid?": "string", url: "string" }),
-    tap: appleInput({ x: "number", y: "number", "deviceUdid?": "string" }),
+    tap: appleInput({ x: "number", y: "number", "deviceUdid?": "string", "count?": "number" }),
     longPress: appleInput({ "deviceUdid?": "string", x: "number", y: "number", "durationMs?": "number" }),
     typeText: appleInput({ "deviceUdid?": "string", text: "string" }),
     pressKey: appleInput({ "deviceUdid?": "string", key: "string", "modifiers?": "string[]" }),
@@ -1528,7 +1528,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     getInspectorSnapshot: appleInput({ "deviceUdid?": "string" }),
     inspectPoint: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", x: "number", y: "number", "includeScreenshot?": "boolean" }),
     findElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery" }),
-    tapElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "holdMs?": "number" }),
+    tapElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "holdMs?": "number", "count?": "number" }),
     fillElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", text: "string", "focusFirst?": "boolean" }),
     scrollToElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "direction?": "AppleScrollDirection", "maxSteps?": "number" }),
     waitForElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "timeoutMs?": "number", "state?": "\"visible\" | \"gone\"" }),
@@ -1815,7 +1815,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     tap: {
       description: "Tap one point on the lane's emulator, in device pixels (the screenshot's pixels). An agent's input starts an automatic recording when none runs (noRecord: true for this call only; so do every input action's).",
-      input: "object { laneId: string, x: number, y: number, noRecord?: boolean }",
+      input: "object { laneId: string, x: number, y: number, count?: number, noRecord?: boolean }",
       example: "daex android tap 540 1200 --json",
     },
     swipe: {
@@ -1947,7 +1947,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     tapElement: {
       description: "Find one element and tap its centre. holdMs makes it a long press.",
-      input: "object { laneId: string, query: { ref?, identifier?, label?, text?, role?, index? }, holdMs?: number }",
+      input: "object { laneId: string, query: { ref?, identifier?, label?, text?, role?, index? }, holdMs?: number, count?: number }",
       example: "daex android tap-element --text Continue --json",
     },
     fillElement: {

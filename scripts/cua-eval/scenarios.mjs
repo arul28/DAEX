@@ -235,6 +235,27 @@ export function multiFormScenario(seed) {
   };
 }
 
+export function fadingOverlayScenario(seed) {
+  const s = normalizeSeed(seed);
+  return {
+    page: "fading-overlay",
+    seed: s,
+    fadeDurationMs: 220,
+    dismissButtonId: "dismiss-fading",
+    targetButtonId: "confirm-after-fade",
+  };
+}
+
+export function hardeningDomScenario(seed) {
+  const s = normalizeSeed(seed);
+  return {
+    page: "hardening-dom",
+    seed: s,
+    shadowToken: `SHADOW-${s}`,
+    iframeCode: `CARD-${1000 + (s % 9000)}`,
+  };
+}
+
 export function scenarioForPage(page, seed, extra = {}) {
   switch (page) {
     case "accounts": return accountsScenario(seed);
@@ -246,6 +267,8 @@ export function scenarioForPage(page, seed, extra = {}) {
     case "auth-gate": return authGateScenario(seed);
     case "tabs": return tabsScenario(seed);
     case "multi-form": return multiFormScenario(seed);
+    case "fading-overlay": return fadingOverlayScenario(seed);
+    case "hardening-dom": return hardeningDomScenario(seed);
     default: throw new Error(`Unknown fixture page '${page}'.`);
   }
 }

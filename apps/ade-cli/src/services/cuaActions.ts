@@ -234,18 +234,20 @@ function parseSteps(domain: string, steps: unknown): Step[] {
     if (rawAction === "click" || rawAction === "tap" || rawAction === "tap-element") {
       if (rawAction === "tap-element" || mobile) {
         if (mobile && args.x !== undefined && args.y !== undefined && rawAction !== "tap-element") {
-          checkAllowed("x", "y");
+          checkAllowed("x", "y", "count");
           if (!finiteNum("x") || !finiteNum("y")) throw err(`(${rawAction}): "x" and "y" must be finite numbers.`);
-          return makeAction("tap", { x: Number(args.x), y: Number(args.y) });
+          const count = readBoundedNum("count", 1, 3);
+          return makeAction("tap", { x: Number(args.x), y: Number(args.y), ...(count != null ? { count } : {}) });
         }
         if (mobile) {
-          checkAllowed("ref", "handle", "label", "identifier", "text", "role", "index", "holdMs");
+          checkAllowed("ref", "handle", "label", "identifier", "text", "role", "index", "holdMs", "count");
           const query = extractMobileQuery();
           if (Object.keys(query).filter((k) => k !== "index").length === 0) {
             throw err(`(${rawAction}): requires x/y or a target (ref, handle, label, identifier, text, or role).`);
           }
           const holdMs = readBoundedNum("holdMs", 1, 10_000);
-          return makeAction("tapElement", { query, ...(holdMs != null ? { holdMs } : {}) });
+          const count = readBoundedNum("count", 1, 3);
+          return makeAction("tapElement", { query, ...(holdMs != null ? { holdMs } : {}), ...(count != null ? { count } : {}) });
         }
       }
       if (args.x !== undefined || args.y !== undefined) {
@@ -643,9 +645,12 @@ function guard(observation: Fields, web: boolean, allowEmpty = false, allowIncom
   }
   const nodes = elements(observation);
   if (!nodes.length && !allowEmpty) throw new Error("Empty accessibility tree. Batch stopped.");
-  const dialogs = nodes.filter((node) => /dialog|alert|sheet|popover|modal/i.test(
-    [node.role, node.subrole, node.elementType, node.className, node.identifier].join(" "),
-  )).map((node) => [node.role, node.title ?? node.label ?? node.text, node.identifier]);
+  const dialogs = nodes.filter((node) => {
+    const roleText = [node.role, node.subrole, node.elementType].filter((v) => typeof v === "string").join(" ");
+    if (/(?:^|\b)(?:ax)?(?:dialog|alertdialog|sheet|popover|modal|alert)(?:\b|$)/i.test(roleText)) return true;
+    const cls = typeof node.className === "string" ? node.className : "";
+    return /(?:AlertDialog|Dialog|PopupWindow|ActionSheet)/i.test(cls);
+  }).map((node) => [node.role, node.title ?? node.label ?? node.text, node.identifier]);
   const windows = Array.isArray(observation.windows) ? observation.windows.filter(record).map((win) => {
     if (win.sheetOf != null || win.layer === 8) dialogs.push(["window", win.title, win.id]);
     return [win.id, win.pid, win.title, win.minimized, win.sheetOf, win.layer];
@@ -774,25 +779,37 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     let latest = initial ?? await read();
     let lastHash = screen(latest).baseline.frameHash;
     let seenHashes = new Set<string>([lastHash]);
-    let stableSince = performance.now();
+    // Anchor `stableSince` to the start of the baseline read so slow-capture
+    // devices whose single read already exceeds `quietMs` can still settle on
+    // two consecutive matching reads instead of failing an impossible cadence.
+    let stableSince = initial ? performance.now() : settleStart;
+    let comparisons = 0;
+    let matchedSinceChange = false;
     const pollMs = Math.min(120, Math.max(40, Math.floor(quietMs / 2) || 40));
     while (!signal?.aborted) {
       const now = performance.now();
-      if (now - stableSince >= quietMs) {
+      if (
+        (quietMs === 0 && comparisons > 0)
+        || (matchedSinceChange && now - stableSince >= quietMs)
+      ) {
         return { settled: true, observation: latest, waitedMs: Math.round(now - settleStart) };
       }
-      if (now - settleStart >= timeoutMs) {
+      // Always perform at least one comparison read before honoring timeout so
+      // a slow initial read cannot make `settle` fail with zero comparisons.
+      if (comparisons > 0 && now - settleStart >= timeoutMs) {
         return { settled: false, observation: latest, waitedMs: Math.round(now - settleStart) };
       }
       const remaining = Math.min(pollMs, Math.max(10, timeoutMs - (now - settleStart)));
       await abortableSleep(remaining, signal);
       if (signal?.aborted) break;
       latest = await read();
+      comparisons += 1;
       const nextHash = screen(latest).baseline.frameHash;
       if (nextHash !== lastHash) {
         lastHash = nextHash;
         if (ignoreOscillating && seenHashes.has(nextHash)) {
           // Bounded 2–3 frame oscillation (e.g. blinking caret): keep stableSince.
+          matchedSinceChange = true;
           continue;
         }
         if (ignoreOscillating && seenHashes.size < 3) {
@@ -800,7 +817,10 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
         } else {
           seenHashes = new Set<string>([nextHash]);
         }
+        matchedSinceChange = false;
         stableSince = performance.now();
+      } else {
+        matchedSinceChange = true;
       }
     }
     return { settled: false, observation: latest, waitedMs: Math.round(performance.now() - settleStart) };

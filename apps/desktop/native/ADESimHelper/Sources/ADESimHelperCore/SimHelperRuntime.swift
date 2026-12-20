@@ -22,6 +22,15 @@ public actor SimHelperRuntime {
         let captured = ContinuousClock.now
     }
     private var trees: [String: CachedTree] = [:]
+    private var lastScreenHash: [String: Int] = [:]
+    private var lastScreenChangeAt: [String: ContinuousClock.Instant] = [:]
+
+    private func noteScreenHash(udid: String, hash: Int) {
+        if let prev = lastScreenHash[udid], prev != hash {
+            lastScreenChangeAt[udid] = ContinuousClock.now
+        }
+        lastScreenHash[udid] = hash
+    }
     private struct CachedDisplayContext {
         let isFoldable: Bool
         let displays: [DevicePosture.Display]
@@ -309,12 +318,13 @@ public actor SimHelperRuntime {
                 try await session(for: udid).key(phase: phase, usage: usage)
                 emit(.ok(id: id, payload: [:]))
 
-            case let .type(_, udid, text, paceMs):
+            case let .type(_, udid, text, paceMs, clear):
                 trees[udid] = nil
-                let unsupported = try await session(for: udid).type(text: text, paceMs: paceMs)
+                let unsupported = try await session(for: udid).type(text: text, paceMs: paceMs, clear: clear)
                 emit(.ok(id: id, payload: [
                     "typed": text.count - unsupported.count,
                     "unsupported": unsupported.map(String.init),
+                    "cleared": clear,
                 ]))
 
             case let .scroll(_, udid, deltaX, deltaY, anchor, space, checkEffect):
@@ -322,6 +332,7 @@ public actor SimHelperRuntime {
                 let session = try session(for: udid)
                 let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
                 try await session.scroll(deltaX: deltaX, deltaY: deltaY, anchor: anchor, space: space)
+                lastScreenChangeAt[udid] = ContinuousClock.now
                 var payload: [String: Any] = ["scrolled": true]
                 if let before = beforeStamp?.hash {
                     let effect = await pollEffect(
@@ -395,11 +406,11 @@ public actor SimHelperRuntime {
                 }
                 emit(.ok(id: id, payload: payload))
 
-            case let .tap(_, udid, point, checkEffect):
-                try await performTap(id: id, udid: udid, point: point, checkEffect: checkEffect)
+            case let .tap(_, udid, point, checkEffect, count):
+                try await performTap(id: id, udid: udid, point: point, checkEffect: checkEffect, count: count)
 
             case let .checkedTap(_, udid, point):
-                try await performTap(id: id, udid: udid, point: point, checkEffect: true)
+                try await performTap(id: id, udid: udid, point: point, checkEffect: true, count: 1)
 
             case let .settle(_, udid, quietMs, timeoutMs, waitForChange):
                 let session = try session(for: udid)
@@ -516,6 +527,7 @@ public actor SimHelperRuntime {
                     "unplaced": description.unplaced,
                 ]
                 if let stamp {
+                    noteScreenHash(udid: udid, hash: stamp.hash)
                     payload["frameSeq"] = stamp.frameSeq
                     payload["frameHash"] = String(stamp.hash)
                 }
@@ -795,17 +807,63 @@ public actor SimHelperRuntime {
         return needStamp ? stamp : nil
     }
 
-    private func performTap(id: String, udid: String, point: DevicePoint, checkEffect: Bool) async throws {
+    private func preferredDisplayScreenID(udid: String) async -> UInt32? {
+        let ctx = await displayContext(udid: udid)
+        guard ctx.isFoldable else { return nil }
+        let live = ctx.displays.first(where: \.active)
+            ?? ctx.displays.first(where: { $0.screenID == 1 })
+            ?? ctx.displays.first
+        return live?.screenID
+    }
+
+    private func performTap(id: String, udid: String, point: DevicePoint, checkEffect: Bool, count: Int = 1) async throws {
         trees[udid] = nil
         let session = try session(for: udid)
-        let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
-        try await session.touch(phase: .begin, point: point)
-        try await session.touch(phase: .end, point: point)
+        let preferredScreenID = await preferredDisplayScreenID(udid: udid)
+        var beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
+        let tapCount = max(1, min(3, count))
+        // Failure class #2 (e2e #1682 / agent-device #4388): if the screen
+        // changed within the last 500ms (e.g. a UIKit modal/sheet fade-in or
+        // scroll deceleration is still running while touches are suppressed),
+        // wait briefly for two consecutive matching frames (max 450ms) before
+        // dispatching the tap. Cost on an idle screen is 0ms.
+        if checkEffect, tapCount == 1, let initial = beforeStamp {
+            noteScreenHash(udid: udid, hash: initial.hash)
+            if let changedAt = lastScreenChangeAt[udid], ContinuousClock.now - changedAt < .milliseconds(500) {
+                var lastHash = initial.hash
+                var stableCount = 0
+                let deadline = ContinuousClock.now + .milliseconds(450)
+                while ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard let next = await session.currentFrameStamp(preferredScreenID: preferredScreenID) else { break }
+                    if next.hash == lastHash {
+                        stableCount += 1
+                        beforeStamp = next
+                        if stableCount >= 2 { break }
+                    } else {
+                        lastHash = next.hash
+                        stableCount = 0
+                        beforeStamp = next
+                        lastScreenChangeAt[udid] = ContinuousClock.now
+                    }
+                }
+            }
+        }
+        for index in 0..<tapCount {
+            try await session.touch(phase: .begin, point: point)
+            // Brief touch-hold (~30ms) so iOS 26/27 controls (especially UISwitch
+            // and React Native Pressables) never drop a 0ms same-frame down+up tap.
+            try? await Task.sleep(for: .milliseconds(30))
+            try await session.touch(phase: .end, point: point)
+            if index + 1 < tapCount {
+                try? await Task.sleep(for: .milliseconds(70))
+            }
+        }
         // Adaptive early-exit settle: exits as soon as 2 consecutive
         // post-change frames stabilize (~50–100 ms for snappy taps) or
         // 3 distinct post-change frames confirm an active push animation,
         // while still allowing up to 400 ms for delayed transitions.
-        var payload: [String: Any] = ["tapped": true]
+        var payload: [String: Any] = ["tapped": true, "tapsPerformed": tapCount]
         if let before = beforeStamp?.hash {
             let effect = await pollEffect(
                 session: session,
@@ -813,14 +871,19 @@ public actor SimHelperRuntime {
                 budgetMs: InputEffectPoller.defaultBudgetMs,
                 settleMs: 0,
                 adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
-                allowActiveTransitionExit: true
+                allowActiveTransitionExit: false,
+                preferredScreenID: preferredScreenID
             )
             payload["changed"] = effect.changed
             payload["elapsedMs"] = effect.elapsedMs
-            if let finalHash = effect.finalHash { payload["hash"] = String(finalHash) }
+            if let finalHash = effect.finalHash {
+                payload["hash"] = String(finalHash)
+                noteScreenHash(udid: udid, hash: finalHash)
+            }
         }
-        if let stamp = await session.currentFrameStamp() {
+        if let stamp = await session.currentFrameStamp(preferredScreenID: preferredScreenID) {
             payload["frameSeq"] = stamp.frameSeq
+            noteScreenHash(udid: udid, hash: stamp.hash)
         }
         emit(.ok(id: id, payload: payload))
     }

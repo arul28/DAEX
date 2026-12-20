@@ -48,7 +48,7 @@ const VALUE_CARRIER_FLAGS = new Set([
   "--window", "--window-id", "--target", "--pattern", "--text-regex", "--app", "--bundle-id",
   "--window-title", "--region", "--require-settled-ms", "--quiet-ms", "--debounce-ms", "--cooldown-ms",
   "--max-fires", "--ttl-ms", "--max-steps", "--max-scrolls", "--on", "--display", "--intent", "--lines",
-  "--right-lines",
+  "--right-lines", "--dialog-prompt",
 ]);
 
 function isValueCarrierFlag(surface: string, verb: string, token: string): boolean {
@@ -452,7 +452,9 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     if (verb === "tap") {
       const flagX = parseNumFlag(rest, ["--x"]);
       const flagY = parseNumFlag(rest, ["--y"]);
-      if (flagX === null || flagY === null) return null;
+      const count = parseIntFlag(rest, ["--count"]);
+      if (flagX === null || flagY === null || count === null) return null;
+      if (count != null && (count < 1 || count > 3)) return null;
       let x = flagX;
       let y = flagY;
       if (x == null && y == null && rest.length === 2) {
@@ -464,17 +466,20 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         rest.length = 0;
       }
       if (x == null || y == null || x < 0 || y < 0 || rest.length) return null;
-      return mobile("tap", { x, y }, {
+      return mobile("tap", { x, y, ...(count != null ? { count } : {}) }, {
         appleActionVerb: "tap",
         ...(!apple ? { androidAsked: { laneId, action: "tap", x, y } } : {}),
       });
     }
     if (verb === "tap-element") {
       const holdMs = parseIntFlag(rest, ["--hold-ms"]);
-      if (holdMs === null) return null;
+      const count = parseIntFlag(rest, ["--count"]);
+      if (holdMs === null || count === null) return null;
+      if (count != null && (count < 1 || count > 3)) return null;
+      if (holdMs != null && count != null && count > 1) return null;
       const q = parseMobileQuery(rest);
       if (!q.ok || rest.length) return null;
-      return mobile("tapElement", { query: q.query, ...(holdMs != null ? { holdMs } : {}) }, {
+      return mobile("tapElement", { query: q.query, ...(holdMs != null ? { holdMs } : {}), ...(count != null ? { count } : {}) }, {
         appleActionVerb: "tap",
         failOnOkFalse: true,
       });
@@ -559,6 +564,23 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
   }
 
   // ── Shared parser for `browser` and `app-control` ─────────────────────
+  const parseBrowserDialogResponse = (
+    rest: string[],
+    isBrowser: boolean,
+  ): { ok: true; dialogResponse?: { accept: boolean; promptText?: string } } | { ok: false } => {
+    if (!isBrowser) return { ok: true };
+    // Extract value-carrying `--dialog-prompt` BEFORE sweeping boolean flags so
+    // a literal prompt value like `--dialog-dismiss` is never stripped first.
+    const dialogPrompt = parseFlagValue(rest, ["--dialog-prompt"], true);
+    if (dialogPrompt === null) return { ok: false };
+    const dialogAccept = takeBoolFlag(rest, ["--dialog-accept"]);
+    const dialogDismiss = takeBoolFlag(rest, ["--dialog-dismiss"]);
+    const dialogResponse = dialogAccept || dialogPrompt !== undefined
+      ? { accept: true, ...(dialogPrompt !== undefined ? { promptText: dialogPrompt } : {}) }
+      : (dialogDismiss ? { accept: false } : undefined);
+    return { ok: true, ...(dialogResponse ? { dialogResponse } : {}) };
+  };
+
   if (surface === "browser" || surface === "app-control") {
     const isBrowser = surface === "browser";
     const tabId = isBrowser ? parseFlagValue(rest, ["--tab", "--tab-id"]) : undefined;
@@ -664,6 +686,8 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       }
       if ((cx == null) !== (cy == null)) return null;
       if (cx == null && Object.keys(target.target).length === 0) return null;
+      const dialog = parseBrowserDialogResponse(rest, isBrowser);
+      if (!dialog.ok) return null;
       if (rest.length) return null;
       return emit(isBrowser ? "click" : "agentClick", {
         ...commonAction,
@@ -672,6 +696,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...(isBrowser ? {} : { coordinateSpace: null }),
         button: button ?? null,
         ...(clickCount != null ? { clickCount } : {}),
+        ...(dialog.dialogResponse ? { dialogResponse: dialog.dialogResponse } : {}),
       });
     }
     if (verb === "fill") {
@@ -700,6 +725,8 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     if (verb === "press" || verb === "key") {
       const target = parseWebTarget(rest);
       if (!target.ok) return null;
+      const dialog = parseBrowserDialogResponse(rest, isBrowser);
+      if (!dialog.ok) return null;
       const explicitKey = parseFlagValue(rest, ["--key"]);
       if (explicitKey === null) return null;
       const key = explicitKey ?? (rest.length === 1 && !rest[0]!.startsWith("-") ? rest.shift() : null);
@@ -708,6 +735,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...commonAction,
         ...target.target,
         key,
+        ...(dialog.dialogResponse ? { dialogResponse: dialog.dialogResponse } : {}),
       });
     }
     if (verb === "scroll") {
