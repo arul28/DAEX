@@ -124,7 +124,7 @@ export async function copyDraftAttachmentsToMachine(args: {
   attachments: AgentChatLocalFileRef[];
   sourceBinding: OpenProjectBinding | null;
   targetBinding: OpenProjectBinding;
-  api?: Pick<AgentChatApi, "saveTempAttachment" | "stageFileAttachment" | "getAttachmentStagingMode">;
+  api?: Pick<AgentChatApi, "stageBrowserAttachment" | "saveTempAttachment" | "stageFileAttachment" | "getAttachmentStagingMode">;
   onTarget?: <T>(write: (pin: OpenProjectBinding) => Promise<T>) => Promise<T>;
 }): Promise<AgentChatLocalFileRef[]> {
   const api = args.api ?? window.ade.agentChat;
@@ -145,12 +145,20 @@ export async function copyDraftAttachmentsToMachine(args: {
     // with no durable owner must still fail closed.
     const sourceBinding = args.sourceBinding && (attachmentMachine(attachment.path) ?? args.sourceBinding);
     if (source?.kind === "bytes") return api.saveTempAttachment({ data: source.data, filename: source.filename }, pin);
+    if (source?.kind === "browser") {
+      const { mode } = await readAttachmentStagingMode(pin, api);
+      if (mode === "chunked" && api.stageBrowserAttachment) {
+        return api.stageBrowserAttachment({ file: source.file, filename: source.filename }, pin);
+      }
+      if (attachment.type === "image" && sourceBinding) return readBack(sourceBinding);
+      throw new Error("This machine cannot receive browser files. Update it and try again.");
+    }
     if (source?.kind === "local") {
       // A path only travels to a host that can copy or stream it; an older
       // host (or a relay route) takes base64 alone. An image can still be
       // read back from the machine it was saved on.
       const { mode } = await readAttachmentStagingMode(pin, api);
-      if (mode !== "base64") return api.stageFileAttachment({ sourcePath: source.sourcePath, filename: source.filename }, pin);
+      if (mode === "upload" || mode === "copy") return api.stageFileAttachment({ sourcePath: source.sourcePath, filename: source.filename }, pin);
       if (attachment.type !== "image" || !sourceBinding) {
         throw new Error(`${BRAND.NAME} on that machine can't receive files from this computer; attach it again there`);
       }

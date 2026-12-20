@@ -14,6 +14,27 @@ function tempProjectRoot(): string {
 }
 
 describe("chunked attachment staging", () => {
+  it("keeps partial files private to the uploader and never publishes a short or conflicting paste", async () => {
+    const projectRoot = tempProjectRoot();
+    const registry = createChunkedAttachmentStagingRegistry();
+    const filename = "pasted-123456789.txt";
+    const base64 = Buffer.from("one").toString("base64");
+    const owner = "project/device";
+    const { uploadId } = registry.begin({ projectRoot, filename, owner, totalBytes: 4 });
+    await expect(registry.append({ uploadId, base64, owner: "other" })).rejects.toThrow();
+    await registry.append({ uploadId, base64, owner });
+    await expect(registry.abort({ uploadId, owner: "other" })).resolves.toEqual({ aborted: false });
+    await expect(registry.finish({ uploadId, owner: "other" })).rejects.toThrow();
+    await expect(registry.finish({ uploadId, owner })).rejects.toThrow(/length/);
+    const retry = registry.begin({ projectRoot, filename, owner, totalBytes: 3 });
+    await registry.append({ uploadId: retry.uploadId, base64, owner });
+    const dest = path.join(projectRoot, ".daex", "attachments", filename);
+    fs.writeFileSync(dest, "another paste");
+    await expect(registry.finish({ uploadId: retry.uploadId, owner })).rejects.toThrow();
+    expect(fs.readFileSync(dest, "utf8")).toBe("another paste");
+    expect(fs.readdirSync(path.dirname(dest))).toEqual([filename]);
+  });
+
   it("reassembles a multi-chunk upload into one staged file", async () => {
     const projectRoot = tempProjectRoot();
     const registry = createChunkedAttachmentStagingRegistry();

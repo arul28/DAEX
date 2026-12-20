@@ -1,3 +1,4 @@
+import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, Check, SpinnerGap } from "@phosphor-icons/react";
 import { useAppStore } from "../../state/appStore";
@@ -195,7 +196,9 @@ function SegRadio<T extends string>({
  * and a collapsible Style & behavior group.
  */
 export function VoiceConversationSection() {
-  const preferences = useAppStore((s) => s.codexVoice);
+  const web = isWebClientMode();
+  const saved = useAppStore((s) => s.codexVoice);
+  const preferences = web ? { ...saved, engine: "daex" as const } : saved;
   const update = useAppStore((s) => s.setCodexVoicePreferences);
   const daexStatus = useDaexVoiceStatus(true);
 
@@ -396,7 +399,7 @@ export function VoiceConversationSection() {
       if (daexStatus.capped) {
         return {
           tone: "amber" as const,
-          text: "Temporarily busy — falls back to Codex or your key",
+          text: web ? "Temporarily busy. Try again later." : "Temporarily busy — falls back to Codex or your key",
           showUpgrade: false,
         };
       }
@@ -409,20 +412,20 @@ export function VoiceConversationSection() {
     if (daexStatus && !daexStatus.signedIn) {
       return {
         tone: "neutral" as const,
-        text: "Sign in on a paid plan, or add a Gemini key",
+        text: web ? "Sign in on a paid plan" : "Sign in on a paid plan, or add a Gemini key",
         showUpgrade: false,
       };
     }
     if (daexStatus && daexStatus.signedIn && !daexStatus.configured) {
       return {
         tone: "amber" as const,
-        text: "Server not live yet — add a Gemini key or switch to Codex",
+        text: web ? "Voice is currently unavailable" : "Server not live yet — add a Gemini key or switch to Codex",
         showUpgrade: false,
       };
     }
     return {
       tone: "neutral" as const,
-      text: "Included on Plus, Pro, and Max — or add a Gemini key",
+      text: web ? "Included on Plus, Pro, and Max" : "Included on Plus, Pro, and Max — or add a Gemini key",
       showUpgrade: true,
     };
   })();
@@ -527,7 +530,7 @@ export function VoiceConversationSection() {
                   ) : null}
                 </span>
               )}
-              control={(
+              control={web ? <span>DAEX Voice</span> : (
                 <SegRadio
                   ariaLabel="Voice call engine"
                   value={preferences.engine}
@@ -543,7 +546,7 @@ export function VoiceConversationSection() {
               )}
             />
 
-            {isDaex ? (
+            {isDaex && !web ? (
               <ModernRow
                 title="Gemini API key"
                 hint={
@@ -687,7 +690,7 @@ export function VoiceConversationSection() {
                 isDaex
                   ? (canPreviewVoice
                     ? "Pick a voice. Press play to hear it."
-                    : "Pick a voice. Sign in on a paid plan or add a Gemini key to preview voices.")
+                    : web ? "Sign in on a paid plan to preview voices." : "Pick a voice. Sign in on a paid plan or add a Gemini key to preview voices.")
                   : "Codex speaks with your ChatGPT voice unless you pick one. Voice previews aren't available for Codex."
               }
               control={(

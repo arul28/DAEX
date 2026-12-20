@@ -1,3 +1,9 @@
+import { normalizeCodexVoicePreferences } from "../../../../desktop/src/shared/codexVoice";
+import type { AgentChatGeminiVoiceTranscriptLine, VoiceSurfaceKind } from "../../../../desktop/src/shared/types/chat";
+import type { SyncWorkToolShowPayload } from "../../../../desktop/src/shared/types/sync";
+import { isWorkToolShowSurface } from "../../../../desktop/src/shared/types/workToolShow";
+import type { ShowSubscription } from "../workTools/workToolShowRequests";
+import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../../desktop/src/shared/demoVideo/demoContract";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../../desktop/src/shared/appStoreConnect";
 import type { AppStoreConnectService } from "../../../../desktop/src/main/services/appStoreConnect/appStoreConnectService";
@@ -902,7 +908,45 @@ type SyncRemoteCommandServiceArgs = {
   logger: Logger;
 };
 
+// Live subscriptions and voice credentials must never enter either replay ledger.
+export function isLiveSessionCommand(action: string): boolean {
+  return action.includes("GeminiVoice") || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
+}
+
+export class ShowConnection {
+  private subscriptions = new Map<string, { id: string; subscription: ShowSubscription }>();
+  private closed = false;
+
+  subscribe(projectId: string, id: string, create: () => ShowSubscription): void {
+    if (this.closed) throw new Error("Connection closed.");
+    const previous = this.subscriptions.get(projectId);
+    if (!previous && this.subscriptions.size >= 32) throw new Error("Too many open projects.");
+    const subscription = create();
+    previous?.subscription.dispose();
+    this.subscriptions.set(projectId, { id, subscription });
+  }
+
+  find(projectId: string, id: string, remove = false): ShowSubscription | undefined {
+    const current = this.subscriptions.get(projectId);
+    if (current?.id !== id) return undefined;
+    if (remove) this.subscriptions.delete(projectId);
+    return current.subscription;
+  }
+
+  dispose(): void {
+    this.closed = true;
+    for (const entry of this.subscriptions.values()) entry.subscription.dispose();
+    this.subscriptions.clear();
+  }
+}
+
 export type SyncRemoteCommandExecutionContext = {
+  showSink?: {
+    projectId: string;
+    connection: ShowConnection;
+    send(payload: SyncWorkToolShowPayload): boolean;
+  };
+  attachmentOwner?: string;
   signal?: AbortSignal;
   /**
    * The invoking peer's transport. Only the `macDesktop.stream*` methods read
@@ -5507,6 +5551,74 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
    * image route and the streamed HTTP route.
    */
   const chunkedAttachments = createChunkedAttachmentStagingRegistry();
+  const voicePolicy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
+  const voiceText = (value: unknown, max = 256) => {
+    const text = requireString(value, "Missing voice parameter.");
+    if (text.length > max) throw new Error("Invalid voice parameter.");
+    return text;
+  };
+  const voiceSession = (payload: Record<string, unknown>, context: SyncRemoteCommandExecutionContext) => {
+    if (!context.controller || Buffer.byteLength(JSON.stringify(payload)) > 128 * 1024) {
+      throw new Error("Invalid voice request.");
+    }
+    return {
+      chat: requireService(args.agentChatService, "Voice is unavailable."),
+      sessionId: voiceText(payload.sessionId),
+    };
+  };
+  const transcript = (lines: unknown): AgentChatGeminiVoiceTranscriptLine[] | undefined => {
+    if (lines == null) return undefined;
+    if (!Array.isArray(lines) || lines.length > 128) throw new Error("Invalid voice transcript.");
+    return lines.map((line) => {
+      if (!isRecord(line) || (line.role !== "user" && line.role !== "assistant")
+        || typeof line.text !== "string" || line.text.length > 16_384
+        || (line.seq !== undefined && (typeof line.seq !== "number" || !Number.isSafeInteger(line.seq) || line.seq < 0))) {
+        throw new Error("Invalid voice transcript line.");
+      }
+      return { role: line.role, text: line.text, seq: line.seq };
+    });
+  };
+  register("chat.startGeminiVoice", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    const openSurfaces = Array.isArray(payload.openSurfaces) ? payload.openSurfaces.filter(
+      (item): item is VoiceSurfaceKind => ["browser", "ios", "android", "app_control"].includes(item),
+    ).slice(0, 4) : [];
+    return chat.startGeminiVoice({
+      sessionId, openSurfaces, preferences: normalizeCodexVoicePreferences(payload.preferences),
+      fallbackFrom: payload.fallbackFrom === "codex" ? "codex" : null,
+    });
+  });
+  register("chat.executeGeminiVoiceTool", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    const input = payload.arguments ?? {};
+    if (!isRecord(input) || Buffer.byteLength(JSON.stringify(input)) > 32_768) throw new Error("Invalid voice tool arguments.");
+    return chat.executeGeminiVoiceTool({
+      sessionId, token: voiceText(payload.token), callId: voiceText(payload.callId),
+      name: voiceText(payload.name, 128), arguments: input,
+    });
+  });
+  register("chat.syncGeminiVoiceState", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    const seq = payload.ackOutboundSeq;
+    return chat.syncGeminiVoiceState({
+      sessionId, token: voiceText(payload.token), transcriptLines: transcript(payload.transcriptLines),
+      ackOutboundSeq: typeof seq === "number" && Number.isSafeInteger(seq) ? seq : undefined,
+      userSpokeText: payload.userSpokeText ? voiceText(payload.userSpokeText, 16_384) : undefined,
+      modelSpoke: payload.modelSpoke === true,
+    });
+  });
+  register("chat.stopGeminiVoice", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    const { endReason } = payload;
+    if (endReason != null && endReason !== "user" && endReason !== "voice" && endReason !== "idle_timeout"
+      && endReason !== "ceiling_timeout" && endReason !== "system_sleep" && endReason !== "error") {
+      throw new Error("Invalid voice stop reason.");
+    }
+    return chat.stopGeminiVoice({
+      sessionId, token: voiceText(payload.token), transcriptLines: transcript(payload.transcriptLines),
+      endReason: endReason ?? undefined, error: payload.error ? voiceText(payload.error, 1024) : null,
+    });
+  });
   register("chat.resolveSmartLinkPreview", { viewerAllowed: true, observesAbort: true }, async (payload) => {
     const url = requireString(payload.url, "chat.resolveSmartLinkPreview requires url.");
     const linearIssueTracker = await getConnectedLinearIssueTracker(args);
@@ -5779,18 +5891,19 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     saveAgentChatTempAttachment(args, payload));
   register("chat.createAttachmentUpload", { viewerAllowed: true }, async (payload) =>
     createAgentChatAttachmentUpload(args, payload));
-  register("chat.beginTempFileAttachment", { viewerAllowed: true }, async (payload) =>
+  register("chat.beginTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
     chunkedAttachments.begin({
+      owner: context.attachmentOwner,
       projectRoot: requireProjectRoot(args, "chat.beginTempFileAttachment"),
       filename: payload.filename,
       totalBytes: payload.totalBytes,
     }));
-  register("chat.appendTempFileAttachmentChunk", { viewerAllowed: true }, async (payload) =>
-    chunkedAttachments.append({ uploadId: payload.uploadId, base64: payload.base64 }));
-  register("chat.finishTempFileAttachment", { viewerAllowed: true }, async (payload) =>
-    chunkedAttachments.finish({ uploadId: payload.uploadId }));
-  register("chat.abortTempFileAttachment", { viewerAllowed: true }, async (payload) =>
-    chunkedAttachments.abort({ uploadId: payload.uploadId }));
+  register("chat.appendTempFileAttachmentChunk", { viewerAllowed: true }, async (payload, context) =>
+    chunkedAttachments.append({ owner: context.attachmentOwner, uploadId: payload.uploadId, base64: payload.base64 }));
+  register("chat.finishTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
+    chunkedAttachments.finish({ owner: context.attachmentOwner, uploadId: payload.uploadId }));
+  register("chat.abortTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
+    chunkedAttachments.abort({ owner: context.attachmentOwner, uploadId: payload.uploadId }));
   // Read side of the same contract: pulls any staged attachment back in bounded
   // slices so a client can preview a PDF or play a video it did not upload.
   // `chat.getImageDataUrl` cannot serve these — it sniffs for an image MIME and
@@ -6814,6 +6927,38 @@ function registerSyncRemoteCommands({ args, register }: RemoteCommandRegistratio
 function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
   const workToolsStateService = args.workToolsStateService;
   if (!workToolsStateService) return;
+  const subscribe = workToolsStateService.subscribeShowRequests;
+  if (subscribe) {
+    const policy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
+    const binding = (context: SyncRemoteCommandExecutionContext, payload: Record<string, unknown>) => {
+      if (!context.controller || !context.showSink) throw new Error("A live controller is required.");
+      const subscriptionId = requireString(payload.subscriptionId, "Missing show subscription.");
+      if (subscriptionId.length > 128) throw new Error("Invalid show subscription.");
+      return { ...context.showSink, subscriptionId };
+    };
+    register("workTools.subscribeShow", policy, async (payload, context) => {
+      const { connection, projectId, subscriptionId, send } = binding(context, payload);
+      connection.subscribe(projectId, subscriptionId, () =>
+        subscribe((request) => send({ projectId, subscriptionId, request })));
+      return { subscriptionId };
+    });
+    register("workTools.unsubscribeShow", policy, async (payload, context) => {
+      const { connection, projectId, subscriptionId } = binding(context, payload);
+      connection.find(projectId, subscriptionId, true)?.dispose();
+      return { ok: true };
+    });
+    register("workTools.acknowledgeShow", policy, async (payload, context) => {
+      const { connection, projectId, subscriptionId } = binding(context, payload);
+      const { status, opened, shownAs } = payload;
+      const requestId = requireString(payload.requestId, "Missing show request.");
+      if (requestId.length > 128 || (status !== "shown" && status !== "held")
+        || (opened !== undefined && typeof opened !== "boolean")
+        || (shownAs != null && !isWorkToolShowSurface(shownAs))) throw new Error("Invalid show answer.");
+      return connection.find(projectId, subscriptionId)?.acknowledge({
+        requestId, status, opened, shownAs, desktopLabel: `${BRAND.NAME} Web`,
+      }) ?? { ok: false };
+    });
+  }
   register("workTools.getLaneState", { viewerAllowed: true }, async (payload) =>
     workToolsStateService.getLaneState({
       laneId: requireString(payload.laneId, "workTools.getLaneState requires laneId."),
@@ -7863,6 +8008,12 @@ function registerCloudPhoneRemoteCommands({ args, register }: RemoteCommandRegis
       ...(laneId ? { laneId } : {}),
     }) as { artifactId?: string | null };
     return { artifactId: answer.artifactId ?? null };
+  });
+  register("cloudPhone.record", {
+    viewerAllowed: false, controllerAllowed: true, queueable: false, budgetMs: DEMO_RECORDING_STOP_TIMEOUT_MS,
+  }, async ({ action, laneId, chatSessionId }) => {
+    if (action !== "start" && action !== "stop") throw new Error("Invalid recording action.");
+    return call("record", { action, laneId: asTrimmedString(laneId), chatSessionId: asTrimmedString(chatSessionId) });
   });
 }
 
@@ -9642,7 +9793,8 @@ let projectRemoteCommandDescriptors: SyncRemoteCommandDescriptor[] | null = null
  */
 export function listProjectRemoteCommandDescriptors(): SyncRemoteCommandDescriptor[] {
   projectRemoteCommandDescriptors ??= createSyncRemoteCommandService({
-    workToolsStateService: {},
+    workToolsStateService: { subscribeShowRequests: () => {} },
+    cloudPhoneActions: () => null,
     computerUseArtifactBrokerService: {},
   } as unknown as SyncRemoteCommandServiceArgs).getDescriptors();
   return projectRemoteCommandDescriptors;

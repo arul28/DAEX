@@ -91,7 +91,8 @@ export async function resolveCloudLaunchAttachmentSources(
 export function hasLocalCloudDraftBytes(file: AgentChatFileRef): boolean {
   if (file.type === "image-url") return true;
   if (isHeldAttachmentPath(file.path)) return hasHeldAttachmentBytesInMemory(file.path);
-  return draftAttachmentSource(file.path)?.kind === "bytes";
+  const source = draftAttachmentSource(file.path);
+  return source?.kind === "bytes" || source?.kind === "browser";
 }
 
 /**
@@ -117,6 +118,12 @@ export async function readCloudDraftAttachmentBytes(
     return {
       bytes: base64ToBytes(source.data),
       contentType: inferContentType(source.filename, null, file.type),
+    };
+  }
+  if (source?.kind === "browser") {
+    return {
+      bytes: new Uint8Array(await source.file.arrayBuffer()),
+      contentType: inferContentType(source.filename, source.file.type, file.type),
     };
   }
   return await readRemote(file.path, attachmentMachine(file.path) ?? fallbackOwner);

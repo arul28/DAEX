@@ -51,7 +51,7 @@ import {
   type MusicDeveloperTokenEnv,
 } from "./musicDeveloperToken";
 import { cleanupJevBonusDays, handleJevBonusRequest, isJevBonusRequest, type JevBonusEnv } from "./jevBonus";
-import { cleanupVoiceUsageDays, handleDaexVoiceRequest, isDaexVoiceRequest, type DaexVoiceEnv } from "./daexVoice";
+import { cleanupVoiceUsageDays, handleDaexVoiceRequest, isDaexVoiceRequest, voiceResponse, type DaexVoiceEnv } from "./daexVoice";
 import { handleSignupAnalyticsRequest, isSignupAnalyticsRequest, type SignupAnalyticsEnv } from "./signupAnalytics";
 import { cleanupLaneShares, handleLaneShareRequest, isLaneShareRequest, type LaneShareEnv } from "./laneShares/routes";
 import { handleAccountProjectRequest, isAccountProjectRequest, type AccountProjectEnv } from "./accountProjects/routes";
@@ -204,6 +204,11 @@ export default Sentry.withSentry(sentryOptions, {
       // A route outside the directory hit D1 restarting under Cloudflare: the
       // caller retries a 503, so answer that and keep it out of Sentry.
       const transient = cloudflareTransientKind(error);
+      const voice = isDaexVoiceRequest(new URL(request.url));
+      if (!transient && voice) {
+        reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt);
+        return voiceResponse(request, env, Response.json({ error: "voice_unavailable" }, { status: 500 }));
+      }
       if (!transient) {
         reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt, error);
         throw error;
@@ -214,7 +219,7 @@ export default Sentry.withSentry(sentryOptions, {
       const corsOrigin = (isUpdatesRequest(new URL(request.url)) || isLatestReleasesRequest(new URL(request.url)))
         ? matchTrustedWebClientOrigin(request.headers.get("origin"), env)
         : null;
-      const response = corsOrigin
+      const response = voice ? voiceResponse(request, env, base) : corsOrigin
         ? new Response(base.body, {
           status: base.status,
           headers: {

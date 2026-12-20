@@ -1566,7 +1566,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "voice",
     anchor: "voice-conversations",
     scope: "account",
-    web: "hidden",
+    web: "account",
     group: "Voice",
   },
 

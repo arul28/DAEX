@@ -1,3 +1,4 @@
+import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 import { useEffect, useState } from "react";
 import { DAEX_VOICE_DEFAULT_MODEL } from "../../shared/daexVoiceProtocol";
 import type { DaexVoiceStatusResult } from "../../shared/types";
@@ -100,7 +101,7 @@ export async function refreshDaexVoiceStatus(force = false): Promise<DaexVoiceSt
   const seq = ++requestSeq;
   const task = api({ forceRefresh: force })
     .then((result) => {
-      if (seq !== requestSeq) return cached?.value ?? result;
+      if (seq !== requestSeq) return cached?.value ?? null;
       const prevKeyHint = cached?.value.byoKeyHint ?? null;
       cached = { value: result, fetchedAt: Date.now() };
       reconcileByoVerificationWithStatus(result, prevKeyHint);
@@ -114,6 +115,14 @@ export async function refreshDaexVoiceStatus(force = false): Promise<DaexVoiceSt
   inflight = task;
   return task;
 }
+
+registerAccountOwnedCache("daexVoice", () => {
+  requestSeq += 1;
+  cached = null;
+  inflight = null;
+  notify(null);
+  if (listeners.size) void refreshDaexVoiceStatus(true);
+});
 
 export function invalidateDaexVoiceStatus(): void {
   cached = null;

@@ -1,3 +1,4 @@
+import { sniffImageMimeType } from "../../../desktop/src/shared/imageSniff";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -6,7 +7,6 @@ import {
   attachmentTooLargeMessage,
 } from "../../../desktop/src/shared/chatAttachmentLimits";
 import {
-  commitStagedAttachmentPart,
   pastedTextStagedName,
   projectAttachmentsDir,
   resolveStagedAttachmentExtension,
@@ -44,15 +44,7 @@ import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../desktop/src/shared/types/
  * orphan in the project's attachments directory, visible in the Files tab,
  * with nothing left in memory that names it.
  *
- * Sessions are keyed by upload id alone and are NOT bound to the peer that
- * created them. The id is a `randomUUID` returned only to its creator, and the
- * command channel is already authenticated and peer-scoped by
- * `SyncHostService`, so the binding would add nothing an attacker who can
- * already issue commands could not do directly. The execution context
- * (`SyncRemoteCommandExecutionContext`) carries only an `AbortSignal` today —
- * there is no peer identity to bind to without widening that contract — so this
- * is a recorded decision rather than an omission. Same model as
- * `AttachmentUploadRegistry`'s tickets.
+ * A remote session belongs to its authenticated peer and project.
  */
 
 /** Raw bytes per chunk. ~683 KiB once base64-inflated, far under the wire cap. */
@@ -119,6 +111,8 @@ type PendingUpload = {
   partPath: string;
   destPath: string;
   filename: string;
+  owner?: string;
+  totalBytes?: number;
   received: number;
   touchedAtMs: number;
   /**
@@ -152,10 +146,10 @@ export type AttachmentChunkResult = {
 };
 
 export type ChunkedAttachmentStagingRegistry = {
-  begin(args: { projectRoot: string; filename: unknown; totalBytes?: unknown }): AttachmentUploadBeginResult;
-  append(args: { uploadId: unknown; base64: unknown }): Promise<AttachmentUploadAppendResult>;
-  finish(args: { uploadId: unknown }): Promise<AttachmentUploadFinishResult>;
-  abort(args: { uploadId: unknown }): Promise<{ aborted: boolean }>;
+  begin(args: { owner?: string; projectRoot: string; filename: unknown; totalBytes?: unknown }): AttachmentUploadBeginResult;
+  append(args: { owner?: string; uploadId: unknown; base64: unknown }): Promise<AttachmentUploadAppendResult>;
+  finish(args: { owner?: string; uploadId: unknown }): Promise<AttachmentUploadFinishResult>;
+  abort(args: { owner?: string; uploadId: unknown }): Promise<{ aborted: boolean }>;
   pendingCount(): number;
   /**
    * Resolves once the fire-and-forget `.part` sweep the last `begin` kicked off
@@ -249,10 +243,10 @@ export function createChunkedAttachmentStagingRegistry(options?: {
     }
   };
 
-  const requireUpload = (uploadId: unknown): PendingUpload => {
+  const requireUpload = (uploadId: unknown, owner?: string): PendingUpload => {
     const id = requireString(uploadId, "Missing attachment upload id.");
     const entry = pending.get(id);
-    if (!entry) throw new Error("This attachment upload expired. Attach the file again.");
+    if (!entry || entry.owner !== owner) throw new Error("This attachment upload expired. Attach the file again.");
     return entry;
   };
 
@@ -287,11 +281,14 @@ export function createChunkedAttachmentStagingRegistry(options?: {
   };
 
   return {
-    begin({ projectRoot, filename, totalBytes }): AttachmentUploadBeginResult {
+    begin({ projectRoot, filename, totalBytes, owner }): AttachmentUploadBeginResult {
       const root = requireString(projectRoot, "Attachment upload requires a project root.");
       const name = typeof filename === "string" && filename.trim() ? filename.trim() : "attachment";
       if (typeof totalBytes === "number" && Number.isFinite(totalBytes) && totalBytes > maxBytes) {
         throw new Error(attachmentTooLargeMessage(name, totalBytes, maxBytes));
+      }
+      if (totalBytes != null && (typeof totalBytes !== "number" || !Number.isSafeInteger(totalBytes) || totalBytes < 0)) {
+        throw new Error("Invalid attachment size.");
       }
       prune();
       const attachmentsDir = path.resolve(projectAttachmentsDir(root));
@@ -299,7 +296,7 @@ export function createChunkedAttachmentStagingRegistry(options?: {
       // Same UUID-basename rule as every other staging path: the client's name
       // contributes a validated extension and nothing else. The one exception
       // is a pasted-text file, which keeps its name because the agent reads it
-      // in the prompt's `[File #k: name]` label. `finish` renames over the
+      // in the prompt's `[File #k: name]` label. `finish` refuses to overwrite its
       // target, so a name that exists on disk or belongs to another live
       // upload takes the UUID name instead.
       const pastedName = pastedTextStagedName(name);
@@ -313,7 +310,9 @@ export function createChunkedAttachmentStagingRegistry(options?: {
       const uploadId = randomUUID();
       pending.set(uploadId, {
         uploadId,
-        partPath: `${destPath}.part`,
+        partPath: path.join(attachmentsDir, `${uploadId}.part`),
+        owner,
+        totalBytes: typeof totalBytes === "number" ? totalBytes : undefined,
         destPath,
         filename: name,
         received: 0,
@@ -323,9 +322,9 @@ export function createChunkedAttachmentStagingRegistry(options?: {
       return { uploadId, chunkBytes: ATTACHMENT_CHUNK_BYTES, maxBytes };
     },
 
-    async append({ uploadId, base64 }): Promise<AttachmentUploadAppendResult> {
+    async append({ uploadId, base64, owner }): Promise<AttachmentUploadAppendResult> {
       prune();
-      const entry = requireUpload(uploadId);
+      const entry = requireUpload(uploadId, owner);
       const chunk = decodeChunk(base64);
       return runExclusive(entry, async () => {
         requireLive(entry);
@@ -347,7 +346,10 @@ export function createChunkedAttachmentStagingRegistry(options?: {
         entry.received += chunk.byteLength;
         try {
           await fs.promises.mkdir(path.dirname(entry.partPath), { recursive: true });
-          await fs.promises.appendFile(entry.partPath, chunk);
+          await fs.promises.appendFile(entry.partPath, chunk, {
+            flag: entry.received === chunk.length ? "ax" : "a",
+            mode: 0o600,
+          });
         } catch (error) {
           // A failed append is NOT recoverable: `appendFile` can write part of
           // the chunk before throwing (ENOSPC mid-write, a truncated device
@@ -357,7 +359,7 @@ export function createChunkedAttachmentStagingRegistry(options?: {
           // Fail the whole upload instead: drop the session, unlink the part, and
           // tell the client to attach the file again.
           pending.delete(entry.uploadId);
-          await unlinkStagedAttachmentQuietly(entry.partPath);
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") await unlinkStagedAttachmentQuietly(entry.partPath);
           throw new Error(
             `This attachment could not be written. Attach the file again. (${
               error instanceof Error ? error.message : String(error)
@@ -369,8 +371,8 @@ export function createChunkedAttachmentStagingRegistry(options?: {
       });
     },
 
-    async finish({ uploadId }): Promise<AttachmentUploadFinishResult> {
-      const entry = requireUpload(uploadId);
+    async finish({ uploadId, owner }): Promise<AttachmentUploadFinishResult> {
+      const entry = requireUpload(uploadId, owner);
       return runExclusive(entry, async () => {
         requireLive(entry);
         pending.delete(entry.uploadId);
@@ -383,7 +385,26 @@ export function createChunkedAttachmentStagingRegistry(options?: {
           throw new Error("This attachment was empty.");
         }
         try {
-          await commitStagedAttachmentPart(entry.partPath, entry.destPath);
+          if ((entry.totalBytes != null && entry.received !== entry.totalBytes)
+            || (await fs.promises.stat(entry.partPath)).size !== entry.received) {
+            throw new Error("Attachment size does not match the declared length.");
+          }
+          const imageType = IMAGE_ATTACHMENT_MEDIA_TYPES[path.extname(entry.destPath)];
+          if (imageType) {
+            const handle = await fs.promises.open(entry.partPath, "r");
+            try {
+              const head = Buffer.alloc(1024);
+              const { bytesRead } = await handle.read(head);
+              if (sniffImageMimeType(head.subarray(0, bytesRead)) !== imageType) {
+                throw new Error("Temporary attachment MIME type does not match payload.");
+              }
+            } finally {
+              await handle.close();
+            }
+          }
+          // Publish atomically without overwriting a pasted name claimed by another process.
+          await fs.promises.link(entry.partPath, entry.destPath);
+          await unlinkStagedAttachmentQuietly(entry.partPath);
         } catch (error) {
           await unlinkStagedAttachmentQuietly(entry.partPath);
           throw error instanceof Error ? error : new Error("Unable to store the attachment.");
@@ -396,10 +417,10 @@ export function createChunkedAttachmentStagingRegistry(options?: {
       });
     },
 
-    async abort({ uploadId }): Promise<{ aborted: boolean }> {
+    async abort({ uploadId, owner }): Promise<{ aborted: boolean }> {
       const id = typeof uploadId === "string" ? uploadId.trim() : "";
       const entry = id ? pending.get(id) : undefined;
-      if (!entry) return { aborted: false };
+      if (!entry || entry.owner !== owner) return { aborted: false };
       return runExclusive(entry, async () => {
         if (pending.get(id) !== entry) return { aborted: false };
         pending.delete(id);

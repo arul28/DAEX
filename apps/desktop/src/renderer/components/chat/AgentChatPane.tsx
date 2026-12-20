@@ -683,7 +683,7 @@ import {
   type AttachmentOrdinalIds,
 } from "../../../shared/attachmentLabels";
 import { parsePendingAttachmentTokens, stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
-import { attachmentMachine, clearDraftAttachmentOriginal, rememberAttachmentMachine } from "./draftAttachmentSources";
+import { attachmentMachine, draftAttachmentSource, forgetBrowserAttachment, clearDraftAttachmentOriginal, rememberAttachmentMachine } from "./draftAttachmentSources";
 import { carriedMachineFiles, draftContentFor, isSameMachine, type ComposerDraftContent, type ComposerFileRoom } from "./composerDraftCarry";
 import { useDraftAttachmentAnnotation } from "./draftAttachmentAnnotation";
 import { prepareDeviceHeldForSend } from "./deviceHeldSend";
@@ -15408,6 +15408,7 @@ function AgentChatPaneContent({
     setAttachmentsRenumbered((prev) => prev.filter((entry) => entry.path !== attachmentPath));
     // Its pre-annotation picture goes with it.
     if (removedId) clearDraftAttachmentOriginal(removedId);
+    forgetBrowserAttachment(attachmentPath);
     setIosElementContextItems((prev) => prev.filter((entry) => getIosContextAttachmentPath(entry) !== attachmentPath));
     setAppControlContextItems((prev) => prev.filter((entry) => getAppControlContextAttachmentPath(entry) !== attachmentPath));
     setBuiltInBrowserContextItems((prev) => prev.filter((entry) => getBuiltInBrowserContextAttachmentPath(entry) !== attachmentPath));
@@ -17813,6 +17814,13 @@ function AgentChatPaneContent({
       return false;
     }
     const prepared = prepareDraftLaunch(snapshot);
+    for (const file of prepared.selectedAttachments) {
+      const source = draftAttachmentSource(file.path);
+      if (source?.kind === "browser" && source.file.size > CLOUD_LAUNCH_MAX_FILE_BYTES) {
+        setError({ message: `Remove "${source.filename}" before starting ${BRAND.CLOUD_NAME}. Each file must be 25 MiB or smaller.`, kind: "status" });
+        return false;
+      }
+    }
     // DAEX Web keeps held attachments only in memory: catch evicted held files before clearing the composer.
     const missingHeld = prepared.selectedAttachments.find(
       (file) => file.type !== "image-url" && isHeldAttachmentPath(file.path) && !hasHeldAttachmentBytesInMemory(file.path),

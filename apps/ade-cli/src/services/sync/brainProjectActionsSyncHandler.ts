@@ -140,7 +140,7 @@ import {
   parseHelloPayload,
   parsePairingRequestPayload,
 } from "./syncHelloProtocol";
-import { commandErrorResult, evaluateRemoteCommandPolicy, isInteractiveControllerPeer } from "./syncRemoteCommandService";
+import { commandErrorResult, evaluateRemoteCommandPolicy, isInteractiveControllerPeer, isLiveSessionCommand } from "./syncRemoteCommandService";
 import { isMachineDesktopSyncAction } from "../../../../desktop/src/shared/types/machineDesktop";
 import type { MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
 import {
@@ -1803,7 +1803,7 @@ export function createBrainProjectActionsSyncHandler(
         const envelopeProjectId = optionalString(envelope.projectId);
         if (routedCommands.wantsCommand(payload, envelopeProjectId)) {
           // Noted before the project's own door (`syncRemoteCommandService.ts`), as on the project host.
-          args.onRemoteUse?.({ action, args: commandArgs });
+          args.onRemoteUse?.({ action, args: isLiveSessionCommand(action) ? {} : commandArgs });
           const routedPayload = payload ?? { commandId, action, args: commandArgs };
           const requestId = envelope.requestId;
           const runRouted = async (): Promise<void> => {
@@ -2327,6 +2327,7 @@ export function createBrainProjectActionsSyncHandler(
             detachSocketForHandoff(ws);
             clearInterval(chatSubscriptionPump);
             clearInterval(chatTailTimer);
+            routedCommands.releasePeer(peer);
             chatSubscriptions.releasePeer(peer);
             brainPeerWireOptionsBySocket.delete(ws);
             peers.delete(peer);
@@ -2965,6 +2966,7 @@ export function createBrainProjectActionsSyncHandler(
       peer.pairingRecord = null;
       clearInterval(chatSubscriptionPump);
       clearInterval(chatTailTimer);
+      routedCommands.releasePeer(peer);
       chatSubscriptions.releasePeer(peer);
       peer.pendingTerminalSnapshots.clear();
       terminalStreams.releasePeer(peer);

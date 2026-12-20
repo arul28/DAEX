@@ -1,10 +1,11 @@
+import { browserAttachmentUploader, supportsChunkedUploads } from "./attachmentUpload";
 import type { DeletedChatListResult, DeletedChatRemoveResult, DeletedChatReopenResult } from "../../../shared/types/deletedChats";
 import type { AgentCliTypeArgs, AgentCliTypeResult, ExternalSessionDetail, ResolveLaneBranchVarsResult } from "../../../shared/types";
 import type { ChatMentionSuggestResult } from "../../../shared/types/chatMentions";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import type { SyncChatEventPayload } from "../../../shared/types/sync";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
-import { LEGACY_MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
+import { LEGACY_MAX_CHAT_ATTACHMENT_BYTES, MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
 import type {
   AgentChatCancelDispatchedSteerResult,
   AgentChatCancelScheduledWorkResult,
@@ -241,6 +242,16 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   // `Record<string, unknown>` + `as` cast is what let `create`/`launch`
   // return the host's session SUMMARY (`sessionId`) where callers read an
   // `AgentChatSession` (`id`) — a mismatch TypeScript would have caught.
+  const voiceActions = {
+    geminiStart: "chat.startGeminiVoice",
+    geminiTool: "chat.executeGeminiVoiceTool",
+    geminiSync: "chat.syncGeminiVoiceState",
+    geminiStop: "chat.stopGeminiVoice",
+  };
+  function voiceCommand<T>(key: keyof typeof voiceActions, args: unknown, pin: RuntimePinArg): Promise<T> {
+    guardPin(key, pin);
+    return commands.call<T>(voiceActions[key], asRecord(args), mutation);
+  }
   const agentChat: AdeNamespace<"agentChat"> = {
     list: async (args?) => {
       // Session lists drive UI metadata only. Subscribing every result eagerly
@@ -856,15 +867,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("saveTempAttachment", pin);
       return await call("chat.saveTempAttachment", args, { path: "" }, false);
     },
-    // The hosted web client has no `webUtils`, so a dropped or picked file
-    // never carries a real disk path — there is nothing to copy or stream and
-    // the browser only ever holds bytes. It stays on the base64 command with
-    // the legacy ceiling, and `stageFileAttachment` is unreachable by
-    // construction rather than by a runtime check that could drift.
-    getAttachmentStagingMode: async () => ({
-      mode: "base64" as const,
-      maxBytes: LEGACY_MAX_CHAT_ATTACHMENT_BYTES,
-    }),
+    getAttachmentStagingMode: async (pin) => {
+      guardPin("getAttachmentStagingMode", pin);
+      return supportsChunkedUploads(infra)
+        ? { mode: "chunked", maxBytes: MAX_CHAT_ATTACHMENT_BYTES }
+        : { mode: "base64", maxBytes: LEGACY_MAX_CHAT_ATTACHMENT_BYTES };
+    },
+    stageBrowserAttachment: browserAttachmentUploader(infra),
     stageFileAttachment: async () => {
       throw new Error("Attachment upload is not available in the web client.");
     },
@@ -996,6 +1005,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       },
     },
     codex: {
+      geminiStart: (args, pin) => voiceCommand("geminiStart", args, pin),
+      geminiTool: (args, pin) => voiceCommand("geminiTool", args, pin),
+      geminiSync: (args, pin) => voiceCommand("geminiSync", args, pin),
+      geminiStop: (args, pin) => voiceCommand("geminiStop", args, pin),
       getGoal: async (args: unknown, pin?: RuntimePinArg) => {
         guardPin("codex.getGoal", pin);
         return await call("chat.codex.getGoal", args, null);
@@ -1010,14 +1023,6 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       },
       realtimeStop: async () => {},
       realtimeState: async () => ({ status: "ended" as const, working: false, captions: [], handoffs: 0, error: null }),
-      geminiStart: async (): Promise<never> => {
-        throw new Error("DAEX Voice is available in the desktop app only.");
-      },
-      geminiTool: async (): Promise<never> => {
-        throw new Error("DAEX Voice is available in the desktop app only.");
-      },
-      geminiSync: async () => ({ status: "ended" as const, working: false, followingCallTurn: false, handoffs: 0, pendingInputs: [], error: null }),
-      geminiStop: async () => {},
       resetMemory: async (args: unknown, pin?: RuntimePinArg) => {
         guardPin("codex.resetMemory", pin);
         await call("chat.codex.resetMemory", args, undefined, false);

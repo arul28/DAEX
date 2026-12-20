@@ -1,3 +1,4 @@
+import { createWorkToolShowRequests } from "../workTools/workToolShowRequests";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,7 @@ import {
 } from "../../../../desktop/src/shared/chatAttachmentLimits";
 import {
   createSyncRemoteCommandService,
+  ShowConnection,
   evaluateRemoteCommandPolicy,
   SyncRemoteCommandResultTooLargeError,
 } from "./syncRemoteCommandService";
@@ -166,6 +168,44 @@ function makePairingConnectInfo(
 }
 
 describe("createSyncRemoteCommandService", () => {
+  it("requires a live controller and the brain token for remote voice mutations", async () => {
+    const stopGeminiVoice = vi.fn();
+    const { service } = createService({ agentChatService: { stopGeminiVoice } });
+    for (const action of ["chat.executeGeminiVoiceTool", "chat.syncGeminiVoiceState", "chat.stopGeminiVoice"]) {
+      expect(service.getDescriptor(action)?.policy).toMatchObject({ viewerAllowed: false, controllerAllowed: true, queueable: false });
+      const payload = makePayload(action, { sessionId: "s", controller: true, name: "read", callId: "c" });
+      await expect(service.execute(payload)).rejects.toThrow(/voice request/);
+      await expect(service.execute(payload, { controller: true })).rejects.toThrow(/Missing voice/);
+    }
+    expect(stopGeminiVoice).not.toHaveBeenCalled();
+  });
+
+  it("restricts show acknowledgements to the socket that received the pending request", async () => {
+    const show = createWorkToolShowRequests({ emitEvent: () => {} });
+    const { service } = createService({ workToolsStateService: { subscribeShowRequests: show.subscribeShowRequests.bind(show) } });
+    const connection = new ShowConnection();
+    const ids: string[] = [];
+    const showSink = { projectId: "p", connection, send: (event: { request: { requestId: string } }) => {
+      ids.push(event.request.requestId);
+      return true;
+    } };
+    const subscribe = makePayload("workTools.subscribeShow", { subscriptionId: "sub" });
+    const context = { controller: true, showSink };
+    await service.execute(subscribe, context);
+    const result = show.show({ surface: "browser", chatSessionId: "s" });
+    const other = { ...context, showSink: { ...showSink, connection: new ShowConnection() } };
+    await service.execute(subscribe, other);
+    expect(ids).toHaveLength(1);
+    const ack = makePayload("workTools.acknowledgeShow", { subscriptionId: "sub", requestId: ids[0], status: "shown" });
+    expect(await service.execute(ack, other)).toEqual({ ok: false });
+    expect(await service.execute(ack, context)).toEqual({ ok: true });
+    expect((await result).status).toBe("shown");
+    expect(await service.execute(ack, context)).toEqual({ ok: false });
+    connection.dispose();
+    other.showSink.connection.dispose();
+    show.dispose();
+  });
+
   it("keeps usage triggers off viewer summaries even when the request claims controller access", async () => {
     const getTurnUsageSummary = vi.fn().mockResolvedValue({ turns: 1, recent: [{ turnId: "t", trigger: "pr_watch" }] });
     const { service } = createService({ usageTrackingService: { getTurnUsageSummary } });

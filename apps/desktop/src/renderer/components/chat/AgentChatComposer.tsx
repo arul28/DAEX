@@ -215,6 +215,7 @@ import {
   draftAttachmentImageMimeType,
   draftAttachmentPastedLines,
   draftAttachmentSource,
+  forgetBrowserAttachment,
   attachmentMachine,
   rememberAttachmentMachine,
   rememberDraftAttachmentSource,
@@ -309,6 +310,7 @@ import { ChatCommandMenu, type ChatCommandMenuItem, type ChatCommandMenuHandle, 
 import { isMacPlatform, modifierKeyLabel } from "../../lib/platform";
 import { eventKeyCandidates, type LayoutKeyEvent } from "../../lib/keybindings";
 import { openLinkFromUi } from "../../lib/openExternal";
+import { checkWebHostActionSupport } from "../../webclient/adapter/hostCapabilities";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { fixedMenuAboveAnchorStyle } from "../../lib/fixedMenuPlacement";
 import {
@@ -3995,8 +3997,12 @@ function AgentChatComposerImpl({
   chatRuntimePinRef.current = chatRuntimePin;
   const chatRuntimePinKey = chatRuntimePin?.key ?? null;
   const voicePin = projectChatPane ? chatRuntimePin : chatPaneScope?.agentChat.codex.voiceSettingsPin;
-  const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !!voicePin && codexVoicePreferences.enabled }).status.openai;
-  const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && !isWebClientMode()));
+  const webVoice = isWebClientMode();
+  const managedHost = !webVoice || Boolean(projectChatPane && voicePin && [
+    "chat.startGeminiVoice", "chat.executeGeminiVoiceTool", "chat.syncGeminiVoiceState", "chat.stopGeminiVoice",
+  ].every((action) => checkWebHostActionSupport(action, voicePin).supported === true));
+  const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !webVoice && !!voicePin && codexVoicePreferences.enabled }).status.openai;
+  const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && managedHost));
   const daexVoiceReady = isDaexVoiceReady(daexVoiceStatus);
   const activeProjectStateKey = useAppStore(selectActiveProjectStateKey);
   const voiceToolStateKey = projectStateKeyForBinding(chatRuntimePin, activeProjectStateKey) || activeProjectStateKey;
@@ -4022,14 +4028,14 @@ function AgentChatComposerImpl({
     sessionId
     && voicePin
     && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
-    && !isWebClientMode()
+    && managedHost
     && !parallelChatMode
     && layoutVariant !== "grid-tile",
   );
   const codexVoiceOffered = Boolean(
     voiceHostEligible
     && codexVoicePreferences.enabled
-    && (daexVoiceReady || codexAuth === "ok"),
+    && (daexVoiceReady || (!webVoice && codexAuth === "ok")),
   );
   const codexVoice = useCodexVoice({
     sessionId: voiceHostEligible ? sessionId ?? null : null,
@@ -4862,6 +4868,18 @@ function AgentChatComposerImpl({
               sourcePath: attachmentOwnerBinding?.kind === "local" ? stagedPath : plan.sourcePath,
               filename: normalizeImageAttachmentFilename(sourceAttachmentName, file.type),
             });
+          } else if (plan.transport === "chunked") {
+            const upload = attachmentApi.stageBrowserAttachment;
+            if (!upload) throw new Error("Browser upload is unavailable.");
+            const filename = normalizeImageAttachmentFilename(sourceAttachmentName, file.type);
+            const result = await withChatPin(attachmentApiPin, (pin) => upload({
+              file, filename,
+              cancelled: () => sessionSwitched()
+                || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
+                || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
+            }, pin));
+            staged = { ...result, previewDataUrl: null };
+            rememberDraftAttachmentSource(result.path, { kind: "browser", filename, file });
           } else {
             staged = await stageAttachmentBytesFromFile({
               api: attachmentApi,
@@ -4876,6 +4894,7 @@ function AgentChatComposerImpl({
 
           // Not attached after all: bytes held for it may go.
           const notAttached = () => {
+            forgetBrowserAttachment(staged.path);
             if (isHeldAttachmentPath(staged.path)) releaseHeldAttachments([staged.path]);
           };
           if (sessionSwitched()) {
@@ -4908,7 +4927,7 @@ function AgentChatComposerImpl({
             // The line count rides with the bytes, so the chip still reads
             // "Pasted · N lines" after the draft moves to another machine.
             const source = draftAttachmentSource(staged.path);
-            if (source?.kind === "bytes") {
+            if (source && source.kind !== "local") {
               rememberDraftAttachmentSource(staged.path, { ...source, pastedLines: pastedLineCount });
             }
           }

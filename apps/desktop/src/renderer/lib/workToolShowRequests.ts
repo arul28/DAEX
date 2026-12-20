@@ -1,3 +1,5 @@
+import { isWebClientMode } from "./webClientMode";
+import { BRAND } from "../../shared/brand";
 import { useEffect, useRef } from "react";
 import type { OpenProjectBinding } from "../../shared/types";
 import { THIS_MACHINE_NAME } from "../../shared/machineIdentity";
@@ -227,8 +229,8 @@ export function useWorkToolShowRequestListener(
       void answerWorkToolShowRequest(request).then((answer) => {
         if (!answer || request.auto) return;
         return api.acknowledgeShow(
-          { requestId: request.requestId, ...answer, desktopLabel: THIS_MACHINE_NAME },
-          pinRef.current ?? currentPin,
+          { requestId: request.requestId, ...answer, desktopLabel: isWebClientMode() ? `${BRAND.NAME} Web` : THIS_MACHINE_NAME },
+          currentPin,
         );
       }).catch(() => {});
     }, currentPin);

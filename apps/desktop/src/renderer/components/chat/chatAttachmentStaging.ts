@@ -15,6 +15,7 @@ import { holdAttachmentBytes } from "./heldChatAttachments";
 import { withChatPin } from "./chatMachinePin";
 
 export type AttachmentStagingPlan =
+  | { transport: "chunked"; maxBytes: number }
   /** Send only the path; the bytes never enter the renderer. */
   | { transport: "path"; sourcePath: string; maxBytes: number }
   /** Read the file and send base64 — the legacy image-only command. */
@@ -47,6 +48,9 @@ export function planAttachmentStaging(args: {
   /** Custom byte cap when bytes are held locally for a destination with its own limit (e.g. DAEX Cloud's 25 MB upload cap). */
   holdMaxBytes?: number;
 }): AttachmentStagingPlan {
+  if (args.mode.mode === "chunked" && !args.requiresByteConversion) {
+    return { transport: "chunked", maxBytes: args.mode.maxBytes };
+  }
   const sourcePath = args.sourcePath?.trim() ?? "";
   if (
     args.mode.mode === "base64"
