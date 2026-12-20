@@ -358,6 +358,7 @@ import {
   accountMachinePresence,
   machineStatusLine,
 } from "../../desktop/src/shared/machinePresence";
+import { parseSearchQuery } from "../../desktop/src/main/services/search/searchQueryParser";
 import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
@@ -2544,9 +2545,12 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
 
   Search project-backed chat transcripts across every project registered with
   the machine brain. Terminal scrollback, CLI sessions, PRs, commits, branches,
-  lanes, files, Linear issues, and proof artifacts come from the active project.
-  Personal/no-project chats are excluded. Returns ranked matches with a deep
-  link per result. Prefer this over grepping .ade/ internals.
+  lanes, files, Linear issues, proof and automations come from the active project.
+  Personal chats are excluded. Use daex projects list for the project catalogue.
+
+  Automations require --kind automation or kind:automation. Recent runs include
+  a deep link. Rules have no link. For a rule result with ID automation:abc,
+  drop the automation: prefix and run daex automations show abc.
 
   It searches this machine only; for other machines' chats use
   daex chat list --all-machines --text. Run from inside a chat, --text marks
@@ -2570,7 +2574,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
   Flags:
     --kind, --kinds <a,b>   Comma-separated kinds to include. One or more of:
                             lane, chat, terminal, pr, commit, branch, file,
-                            linear, artifact. Unknown kinds are rejected.
+                            linear, artifact, automation. Unknown kinds are rejected.
     --lane, --lane-id <id>  Restrict to a lane (id or name; the service resolves names).
     --limit <n>             Max results to return.
     --cursor <c>            Continue from a previous query's nextCursor.
@@ -13384,7 +13388,9 @@ function buildHistoryPlan(args: string[]): CliPlan {
   );
 }
 
-const SEARCH_KIND_VALUES = SEARCH_DOC_KINDS;
+// The project catalogue belongs to the desktop palette. A CLI caller can
+// search content in its authorized scope but cannot enumerate the registry.
+const SEARCH_KIND_VALUES = SEARCH_DOC_KINDS.filter((kind) => kind !== "project");
 
 function searchResultCount(result: unknown): number {
   if (!isRecord(result)) return 0;
@@ -13463,6 +13469,9 @@ function buildSearchPlan(args: string[]): CliPlan {
     );
   }
 
+  if (parseSearchQuery(query).kinds.includes("project")) {
+    throw new CliUsageError("Project lookup is available in the desktop command palette. Use daex projects list to list projects.");
+  }
   const queryArgs: JsonObject = { query };
   if (kinds && kinds.length) queryArgs.kinds = kinds;
   if (laneId) queryArgs.laneId = laneId;

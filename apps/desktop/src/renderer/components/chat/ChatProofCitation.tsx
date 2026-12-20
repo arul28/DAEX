@@ -315,11 +315,13 @@ function CitedProofMedia({
  * machine does not hold the record or its file, instead of the spinner and
  * the failure notes.
  */
-export function CitedProofSlot({ artifactId, caption, compact, fallback }: {
+export function CitedProofSlot({ artifactId, caption, compact, fallback, renderNonMedia }: {
   artifactId: string;
   caption: string | null;
   compact?: boolean;
   fallback?: React.ReactNode;
+  /** A standalone viewer may have no surrounding chat or proof drawer. */
+  renderNonMedia?: (artifact: ComputerUseArtifactView) => React.ReactNode;
 }) {
   const scope = useChatRuntimeScope();
   const paneScope = useChatPaneScope();
@@ -408,6 +410,9 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback }: {
         ) : null}
       </CitationPlaceholder>
     );
+  }
+  if (renderNonMedia && !isImageArtifact(state.artifact) && !isVideoArtifact(state.artifact)) {
+    return <>{renderNonMedia(state.artifact)}</>;
   }
   return <CitedProofMedia artifact={state.artifact} caption={caption} compact={compact} fallback={fallback} />;
 }

@@ -303,6 +303,13 @@ h6 {
   --tab-strip-fade-end: 0px;
 }
 
+/* Tab search sits outside the scrolling mask. It shows while the strip clips
+   tabs or another window has tabs. Keep it while open or focused so resizing
+   the window doesn't drop keyboard focus. */
+.ade-shell-project-tab-strip:not([data-overflow-start], [data-overflow-end]) + .ade-tab-search:not(:focus, [data-state="open"], [data-other-windows]) {
+  display: none;
+}
+
 .ade-shell-project-tab-strip[data-overflow-start] {
   --tab-strip-fade-start: 24px;
 }

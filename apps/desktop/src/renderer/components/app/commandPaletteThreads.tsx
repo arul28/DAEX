@@ -338,7 +338,20 @@ export function threadMatchFieldLabel(field: ThreadMatchField): string {
   return MATCH_FIELD_LABELS[field];
 }
 
-type ScoredField = { field: ThreadMatchField; value: string; base: number };
+const THREAD_MATCH_FIELDS = [
+  { field: "title", key: "titleLower", base: 110 },
+  { field: "goal", key: "goalLower", base: 96 },
+  { field: "summary", key: "summaryLower", base: 88 },
+  { field: "preview", key: "previewLower", base: 80 },
+  { field: "tag", key: "tagLower", base: 74 },
+  { field: "lane", key: "laneNameLower", base: 62 },
+  { field: "provider", key: "providerLower", base: 54 },
+  { field: "type", key: "toolTypeLower", base: 48 },
+  { field: "branch", key: "branchLower", base: 42 },
+  // Machine name ranks last: it narrows a set, but rarely identifies the
+  // thread by itself.
+  { field: "machine", key: "machineNameLower", base: 24 },
+] as const;
 
 function scoreField(value: string, term: string, base: number): number {
   const index = value.indexOf(term);
@@ -352,22 +365,8 @@ function scoreTerm(
   entry: ThreadIndexEntry,
   term: string,
 ): { score: number; field: ThreadMatchField } | null {
-  const fields: ScoredField[] = [
-    { field: "title", value: entry.titleLower, base: 110 },
-    { field: "goal", value: entry.goalLower, base: 96 },
-    { field: "summary", value: entry.summaryLower, base: 88 },
-    { field: "preview", value: entry.previewLower, base: 80 },
-    { field: "tag", value: entry.tagLower, base: 74 },
-    { field: "lane", value: entry.laneNameLower, base: 62 },
-    { field: "provider", value: entry.providerLower, base: 54 },
-    { field: "type", value: entry.toolTypeLower, base: 48 },
-    { field: "branch", value: entry.branchLower, base: 42 },
-    // Machine name ranks last: it narrows a set, but rarely identifies the
-    // thread by itself.
-    { field: "machine", value: entry.machineNameLower, base: 24 },
-  ];
-  for (const candidate of fields) {
-    const score = scoreField(candidate.value, term, candidate.base);
+  for (const candidate of THREAD_MATCH_FIELDS) {
+    const score = scoreField(entry[candidate.key], term, candidate.base);
     if (score > 0) return { score, field: candidate.field };
   }
   return null;
@@ -394,16 +393,13 @@ export function rankThreads(
     effectiveSessionFilingBuckets(index.map((entry) => entry.session)),
 ): ThreadMatch[] {
   const parsed = parseWorkSearchQuery(query);
-  if (
-    parsed.terms.length === 0 &&
-    parsed.filterTokens.length === 0 &&
-    parsed.tracked === null
-  ) {
+  const hasFilters = parsed.filterTokens.length > 0 || parsed.tracked !== null;
+  if (!parsed.terms.length && !hasFilters) {
     return index.map((entry) => ({ entry, score: 0, matchFields: [] }));
   }
   const matches: ThreadMatch[] = [];
   for (const entry of index) {
-    if (!matchesThreadWorkFacets(entry, parsed, effectiveFilingBuckets)) continue;
+    if (hasFilters && !matchesThreadWorkFacets(entry, parsed, effectiveFilingBuckets)) continue;
     let total = 0;
     let matchedEveryTerm = true;
     const matchFields: ThreadMatchField[] = [];
@@ -501,7 +497,7 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
    * Takes the whole entry (foreign rows need the machine binding to route) and
    * the row's content hit, so one stable handler serves every row.
    */
-  onActivate: (entry: ThreadIndexEntry, contentHit: SearchResultItem | null) => void;
+  onActivate: (entry: ThreadIndexEntry, contentHit: SearchResultItem | null, newWindow?: boolean) => void;
   matchFields?: ThreadMatchField[];
   onAction?: (entry: ThreadIndexEntry, action: ThreadRowAction) => void;
 }) {
@@ -561,8 +557,8 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
           type="button"
           data-cmd-item
           className="flex w-full items-center gap-2.5 px-3 py-2 text-left"
-          onMouseEnter={() => selection.set(index)}
-          onClick={() => onActivate(entry, contentHit)}
+          onPointerMove={() => selection.pick(index)}
+          onClick={(event) => onActivate(entry, contentHit, event.metaKey || event.ctrlKey)}
         >
           <span
             className={cn(

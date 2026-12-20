@@ -6203,6 +6203,7 @@ export async function createAdeRuntime(args: {
     }
 
     const searchService = createProjectSearchService({
+      automations: automationService,
       linkOwnership: projectLinkOwnership,
       cacheDir: paths.cacheDir,
       transcriptsDir: paths.transcriptsDir,

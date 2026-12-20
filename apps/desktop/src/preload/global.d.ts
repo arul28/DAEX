@@ -12,7 +12,7 @@ import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, Pr
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
 import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
-import type { SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
+import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
 import type {
@@ -1543,6 +1543,17 @@ declare global {
           bindings: OpenProjectBinding[],
         ) => Promise<{ openProjectBindings: OpenProjectBinding[] }>;
         newWindow: () => Promise<{ windowId: number | null }>;
+        listOtherWindowTabs?: (options?: { includeIcons?: boolean }) => Promise<ProjectWindowTabs[]>;
+        focusWindowTab?: (target: { windowId: number; tabId: string }) => Promise<boolean>;
+        onActivateProjectTab?: (cb: (
+          request: { tabId: string; waitForBinding: boolean }, onRetire: (cancel: () => void) => void,
+        ) => Promise<boolean>) => () => void;
+        openTabInNewWindow?: (target: { windowId: number | null; tabId: string }) => Promise<boolean>;
+        listSearchPins?: () => Promise<OpenProjectBinding[]>;
+        openSearchResult?: (args: OpenSearchResultArgs) => Promise<boolean>;
+        onOpenSearchResult?: (cb: (
+          request: OpenSearchResultRequest, onRetire: (cancel: () => void) => void,
+        ) => Promise<boolean>) => () => void;
         openProjectInNewWindow: (
           binding: OpenProjectBinding,
         ) => Promise<{ windowId: number | null; project: ProjectInfo | null }>;

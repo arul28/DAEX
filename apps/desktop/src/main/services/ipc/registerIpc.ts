@@ -16135,6 +16135,12 @@ export function registerIpc({
     },
     resolveTargetIdForMachineKey: runtimeBridge.resolveTargetIdForMachineKey,
     resolveTargetNameForMachineKey: runtimeBridge.resolveTargetNameForMachineKey,
+    // Main-only. Tab search reads an existing catalog and never pairs or
+    // explicitly connects a target to resolve a renderer-supplied pin.
+    searchConnections: () => runtimeBridge.snapshot().connections,
+    async refreshSearchProjects(targetId: string) {
+      if (runtimeBridge.isTargetConnected(targetId)) await runtimeBridge.remoteForMain.projects(targetId);
+    },
     readRemoteArtifactRange: runtimeBridge.readRemoteArtifactRange,
     remoteLinkRoundTripMs: runtimeBridge.remoteLinkRoundTripMs,
     /**

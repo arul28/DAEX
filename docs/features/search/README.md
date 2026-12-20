@@ -1,11 +1,9 @@
 # Universal Search
 
-One deterministic full-text index over a project's chat transcripts,
-terminal/CLI scrollback, PRs, commits and branches, unioned at query time with
-sources delegated to their owning service (lanes, workspace files, proof
-artifacts, Linear issues). Every hit carries a `daex://` deep link to the exact
-surface (a chat message sequence, a scrollback byte offset, a PR, commit, lane,
-file line or artifact), with the portable envelope where the lane can resolve it.
+Desktop ⌘K searches open tabs, commands, settings and registered projects,
+including projects with no open tab. Each machine looks up its own projects.
+An index hit identifies a specific project and destination, such as a chat
+message, a scrollback byte offset, a PR, a file line or a proof artifact.
 
 The index is a **machine-local, disposable cache** at
 `.ade/cache/search-index.db` (SQLite + FTS5): never inside `ade.db`, never
@@ -26,6 +24,9 @@ search` still works) through the `search` action domain.
   `openSearchIndexDbReadOnly`.
 - `searchIndexQuery.ts` — the one FTS candidate query, shared by the live service
   and `querySearchIndexReadOnly`.
+- `searchLanes.ts` matches the stored and displayed lane names for both live
+  and closed projects. `searchSnippets.ts` builds bounded previews after ranking.
+  `shared/searchTitleRank.ts` keeps the router and palette in the same order.
 - `searchQueryParser.ts`, `searchRanking.ts`, `terminalChunking.ts`
   (newline-aligned, ANSI-stripped chunks keyed by byte offset;
   `sanitizeIndexedText`).
@@ -47,10 +48,12 @@ search` still works) through the `search` action domain.
 
 ## Gotchas / fragile areas
 
-- **Search runs on each machine, by pin.** The palette asks every online copy of
-  the repository (`useOnlineCopyPins`, `callEachMachine`); there is no account
-  index. An offline computer or a resting DAEX Cloud computer is not searched and
-  never woken.
+- **Search runs on each machine, by pin.** Desktop asks main for one registered
+  project per connected computer via `listSearchPins`. Local Home search uses
+  a dedicated read-only action and works without a bound project. Offline and
+  resting computers stay asleep. The hosted client searches online repository
+  copies via `useOnlineCopyPins`. Files and Work use the responding copy directly.
+  Screens that require the foreground copy switch to it before opening the result.
 - **Hot-path enqueue stays cheap.** `notify*` hooks touch only the in-memory
   queue and timer; all IO is in the drain.
 - **Schema changes mean drop-and-rebuild**: bump `SEARCH_INDEX_SCHEMA_VERSION`;
@@ -88,35 +91,51 @@ enqueues everything and drops docs of deleted sessions.
 
 ### Deterministic ranking
 
-Exact title > title prefix > title substring > BM25 body; ties by `updatedAt`
-desc, then `docId` asc. Message and chunk docs have an empty `rankTitle`. When
-the BM25 window fills, title matches are unioned in so they are never buried.
+Titles rank by exact match, whole word, prefix and substring, followed by
+body matches. Single-project and sparse searches use BM25 for body matches.
+For common terms, the desktop palette takes a bounded set of recently indexed
+matches and ranks by recency within each tier. A separate title lookup keeps
+older exact matches in contention when the prefix fills the page. A direct
+PR number like `#42` takes priority over transcripts that mention 42.
 
 ### Query syntax
 
-Bare terms AND as prefix tokens; `"quoted phrases"` match exactly; filters
-`kind:` (`kind:issue` = Linear), `lane:<id-or-name>`, `session:<id>`,
-`since:<7d|2026-06-01>`. Linear is opt-in (`kind:linear`) because it hits the
-network. An exact `session:<id>` reads the live session first and replaces stale
-index metadata, so a just-sent message appears once.
+Bare terms match as prefixes in any order. Use `"quoted phrases"` for an exact
+phrase. Search understands `kind:`, `lane:<id-or-name>`, `session:<id>` and
+`since:<7d|2026-06-01>`. An exact session lookup checks live metadata first.
+Only an explicit `kind:linear` or `kind:issue` asks Linear over the network.
+Ordinary desktop queries can match issues already linked to live lanes.
 
-### Query-time delegation
-
-Only chat, terminal, PR, commit and branch text is indexed. Lanes, files,
-artifacts and Linear are asked live, ranked with the same comparator, and paged
-with an opaque cursor.
+In the desktop palette, use `>` for commands, `kind:tab` for open tabs,
+`kind:project` for projects, and `project:"My project" kind:pr checkout`
+to restrict a search to a project name. The Type filter also offers files,
+commits, branches, proof, automation, lanes, chats, terminals and issues.
 
 ### Machine search policy
 
-`search.query` is not narrowed by the caller's chat. The router answers the
-active project fully and every other registered project for chat hits only
-(results carry `projectId`, `projectName`, `projectRoot`; ≤200 hits per project,
-`resultsTruncated` says so). Personal chats are not searched. **A search never
-loads a project's runtime**: projects not loaded are read from their index file
-read-only (`querySearchIndexReadOnly`); a missing file means no hits; a wrong
-schema or unreadable file lists the project in `projectsUnavailable` ("open it
-once"). `chat.readTranscript` follows the same rule
-(`resolveProjectBackedChatOwner`, `readSessionToolTypeFromDisk`).
+The desktop sets `allProjects` on `search.query`. The machine router checks
+the client and caller before widening scope. A regular CLI query still
+searches the selected project and project-backed chats across the registry.
+Personal chats stay outside this index. The CLI accepts `--kind automation`
+for the selected project. Use `daex projects list` for the catalogue.
+
+Desktop requests indexed results first and asks ready projects for live
+results once typing settles. Each machine searches up to four ready projects
+at once, preserving their order even when lookups finish out of order.
+Index reads include chats, terminals, PRs,
+commits and branches. Ready runtimes provide file paths and matching lines,
+lane data, proof, automation rules and up to 50 recent runs. The background
+queue caches up to 500 primary checkout paths, 200 proof records and automation
+metadata for subsequent closed-project searches. Failed proof or automation
+reads preserve the previous snapshot. File contents stay live.
+
+For a closed project, including the preferred project on Home, the router
+reads the existing search index and lane metadata without starting a runtime.
+Missing indexes have no indexed hits. Unreadable or incompatible indexes
+are reported in `projectsUnavailable`. Each hit carries `projectId`,
+`projectName` and `projectRoot`. The router interleaves projects within
+ranking tiers and bounds each page. The palette ignores stale responses and
+preserves an explicit selection by destination when new sections appear.
 
 ### With no computer awake
 
@@ -127,10 +146,16 @@ lane name.
 
 ### The ⌘K palette
 
-`CommandPalette.tsx` interleaves commands, threads and search results;
-`activateResult` routes each kind to its tab through the deep-link listener.
-Threads keep their owner machine's name; an amber marker shows only for another
-machine. With a chat on screen, **Find "…" in this chat** (`chat/chatFindPalette.ts`,
+`CommandPalette.tsx` and the tab picker use the same live tab model. The picker
+appears when tabs overflow or another window has project tabs. It lists this window’s tabs first, separates windows with dividers and marks tabs
+in other windows with an overlapping-windows icon. A check marks the active tab.
+Enter switches to the matching copy across windows. ⌘Enter (Ctrl+Enter off macOS)
+opens a separate window. For a project with no open copy, main opens a new
+window. `main/services/search/windowSearch.ts` resolves the destination from
+the registry, waits for a background tab to activate and checks the receiving
+window and binding before handing over the hit. Reloading or closing a window
+invalidates pending requests. `searchResultNavigation.ts` maps the hit to a
+typed navigation target after hydration. Threads show the owner machine. With a chat on screen, **Find "…" in this chat** (`chat/chatFindPalette.ts`,
 section `chatFind` in `commandPaletteSections.ts`) hands the words to that chat's
 find bar. A selected lane adds **Open PR #N** (or a create-PR command) from the
 same selector as the Lanes badge (`commandPaletteLanePr.ts`). Queries of three or
