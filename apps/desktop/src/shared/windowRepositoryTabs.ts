@@ -32,7 +32,6 @@ export type SavedRepositoryTab = {
 /** What another project window can show in tab search, without the bindings. */
 export type ProjectWindowTabs = {
   windowId: number;
-  title: string;
   tabs: Array<Pick<SavedRepositoryTab, "id" | "displayName"> & {
     copyKey?: string | null;
     /** Small host-provided image for a remote copy. Local copies use the project icon resolver. */

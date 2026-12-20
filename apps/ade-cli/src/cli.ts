@@ -358,6 +358,7 @@ import {
   accountMachinePresence,
   machineStatusLine,
 } from "../../desktop/src/shared/machinePresence";
+import { parseSearchQuery } from "../../desktop/src/main/services/search/searchQueryParser";
 import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
@@ -2544,7 +2545,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
 
   Search project-backed chat transcripts across every project registered with
   the machine brain. Terminal scrollback, CLI sessions, PRs, commits, branches,
-  lanes, files, Linear issues, and proof artifacts come from the active project.
+  lanes, files, Linear issues, proof and automations come from the active project.
   Personal/no-project chats are excluded. Returns ranked matches with a deep
   link per result. Prefer this over grepping .ade/ internals.
 
@@ -13384,7 +13385,9 @@ function buildHistoryPlan(args: string[]): CliPlan {
   );
 }
 
-const SEARCH_KIND_VALUES = SEARCH_DOC_KINDS;
+// The project catalogue belongs to the desktop palette. A CLI caller can
+// search content in its authorized scope but cannot enumerate the registry.
+const SEARCH_KIND_VALUES = SEARCH_DOC_KINDS.filter((kind) => kind !== "project");
 
 function searchResultCount(result: unknown): number {
   if (!isRecord(result)) return 0;
@@ -13463,6 +13466,9 @@ function buildSearchPlan(args: string[]): CliPlan {
     );
   }
 
+  if (parseSearchQuery(query).kinds.includes("project")) {
+    throw new CliUsageError("Project lookup is available in the desktop command palette. Use daex projects list to list projects.");
+  }
   const queryArgs: JsonObject = { query };
   if (kinds && kinds.length) queryArgs.kinds = kinds;
   if (laneId) queryArgs.laneId = laneId;

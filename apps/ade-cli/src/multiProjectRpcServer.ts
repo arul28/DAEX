@@ -129,7 +129,7 @@ import { readSessionToolTypeFromDisk } from "./services/sync/rosterBuilder";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
 import { mapWithLimit } from "./services/remoteMcp/remoteMcpRunSlots";
 import { parseSearchQuery } from "../../desktop/src/main/services/search/searchQueryParser";
-import { RANK_TIER_TITLE_EXACT, rankQueryText, titleRankTier } from "../../desktop/src/main/services/search/searchRanking";
+import { rankQueryText, searchResultTier } from "../../desktop/src/main/services/search/searchRanking";
 import { effectiveSearchKinds, querySearchIndexReadOnly } from "../../desktop/src/main/services/search/searchIndexQuery";
 import type { ProviderStatusReport } from "../../desktop/src/main/services/ai/providerStatusProbe";
 import { PROVIDER_STATUS_CACHE_TTL_MS } from "../../desktop/src/main/services/ai/providerStatusDetails";
@@ -3112,13 +3112,7 @@ export function createMultiProjectRpcRequestHandler(
     if (globalSearch) {
       // Stable ties retain the interleaved order and prefer the active copy.
       const needle = rankQueryText(parsed);
-      // Keep a direct PR lookup ahead of transcripts that mention its number,
-      // even when the PR belongs to the last project in the registry.
-      const prNumber = /^#?(\d+)$/.exec(needle)?.[1];
-      const tier = new Map(interleaved.map((item) => {
-        const exactPr = item.kind === "pr" && prNumber && /^#(\d+)(?:\s|$)/.exec(item.title)?.[1] === prNumber;
-        return [item, exactPr ? RANK_TIER_TITLE_EXACT + 1 : titleRankTier(item.title, needle)];
-      }));
+      const tier = new Map(interleaved.map((item) => [item, searchResultTier(item, needle)]));
       interleaved.sort((a, b) => tier.get(b)! - tier.get(a)!);
     }
     const page = interleaved.slice(offset, offset + requestedLimit);

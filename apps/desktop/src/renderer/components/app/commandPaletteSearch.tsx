@@ -4,6 +4,7 @@
  * result rows. CommandPalette.tsx keeps the flat-index interleaving,
  * selection, and render loop.
  */
+import { reportSearchFailure } from "../../../shared/searchDiagnostics";
 import React, {
   useCallback,
   useEffect,
@@ -31,6 +32,8 @@ import type {
   SearchDocKind,
   SearchMatchRange,
 } from "../../../shared/types/search";
+import { arePathsEqual } from "../../lib/pathUtils";
+import { searchResultTier } from "../../../shared/searchTitleRank";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import type { OpenTabRow } from "./useOpenTabSearch";
 import { parseDeeplink } from "../../../shared/deeplinks";
@@ -39,7 +42,7 @@ import { parseWorkSearchQuery } from "../../../shared/workSearch";
 import { cn } from "../ui/cn";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { pinKeys, useOnlineCopyPins } from "../../state/repositoryScope";
-import { withMachineTimeout } from "../../state/projectMachines";
+import { onMachine, withMachineTimeout } from "../../state/projectMachines";
 import { belongsToCopy, searchHitKey, searchMachine, type UniversalSearchHit } from "./paletteSearchScope";
 import { useAppStore } from "../../state/appStore";
 import { originUrlForBinding } from "../lanes/laneMachines";
@@ -389,7 +392,12 @@ export function useUniversalSearch(
     setDiscoveryFailed(false);
     void discover().then((pins) => {
       if (active) setWindowPins(pins);
-    }).catch(() => { if (active) setDiscoveryFailed(true); });
+    }).catch(() => {
+      if (active) {
+        reportSearchFailure("list_pins");
+        setDiscoveryFailed(true);
+      }
+    });
     return () => { active = false; setWindowPins([]); };
   }, [copiesActive]);
   const copies = useOnlineCopyPins(!desktop && copiesActive);
@@ -457,12 +465,18 @@ export function useUniversalSearch(
             }
             try {
               const pending = window.ade.search.query(args, pin);
-              const result = await withMachineTimeout(pending, pin.displayName);
+              const result = await (pin.kind === "remote"
+                ? onMachine(pending, { pin, machineName: pin.runtimeName, isActiveBinding: false })
+                : withMachineTimeout(pending, pin.displayName, 15_000));
               if (cancelled) return;
               if (!result) break;
               if (result.projectsUnavailable?.length) setPartial(true);
               if (result.resultsTruncated || result.nextCursor) setTruncated(true);
               for (const item of result.results) {
+                if (projectFilter) {
+                  const id = item.projectId ?? (pin.kind === "remote" ? pin.projectId : null);
+                  if (id !== projectFilter && !(item.projectName ?? pin.displayName).toLowerCase().includes(projectFilter.toLowerCase())) continue;
+                }
                 const hit = { ...item, sourcePin: pin };
                 const key = searchHitKey(hit);
                 if (seen.has(key)) continue;
@@ -471,7 +485,10 @@ export function useUniversalSearch(
               }
               setPage({ key: scopeKey, rows: sources.flatMap((_, i) => batches.get(i) ?? []) });
             } catch {
-              if (!cancelled) setPartial(true);
+              if (!cancelled) {
+                if (pin.kind === "local") reportSearchFailure("query");
+                setPartial(true);
+              }
             }
           }
         }
@@ -483,7 +500,7 @@ export function useUniversalSearch(
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [enabled, projectFilter, query, scopeKey]);
+  }, [desktop, enabled, projectFilter, query, scopeKey]);
 
   // Group results by kind (preserving backend order within each kind) into the
   // fixed section order. Counts cover only rows available to expand.
@@ -494,19 +511,24 @@ export function useUniversalSearch(
       if (!byLaneId.has(mention.laneId)) byLaneId.set(mention.laneId, mention);
     }
     const byKind = new Map<SearchDocKind, UniversalSearchHit[]>();
+    const text = parseWorkSearchQuery(query).terms.join(" ").toLowerCase();
+    const tiers = new Map<UniversalSearchHit, number>();
     for (const found of results) {
       // An already visible tab covers this exact checkout. Keep other
       // machines and checkouts with the same display name.
       if (found.kind === "project" && visibleTabs?.length) {
         const key = found.sourcePin?.kind === "remote" && found.projectId
           ? remoteProjectBindingKey(found.sourcePin.targetId, found.projectId) : found.projectRoot;
-        if (key && visibleTabs.some((row) => row.copyKey === key)) continue;
+        if (key && visibleTabs.some((row) => row.copyKey && (
+          found.sourcePin?.kind === "remote" ? row.copyKey === key : arePathsEqual(row.copyKey, key)
+        ))) continue;
       }
       const item = belongsToCopy(found, projectBinding) ? withIndexedLaneName(found, byLaneId, laneMentions.byPr) : found;
       // Work owns chat/terminal result presentation. Keeping these rows in the
       // generic entity sections made content hits appear below commands and
       // created a second copy of a cached Work row.
       if (item.kind === "chat" || item.kind === "terminal") continue;
+      if (text) tiers.set(item, searchResultTier(item, text));
       const bucket = byKind.get(item.kind);
       if (bucket) bucket.push(item);
       else byKind.set(item.kind, [item]);
@@ -522,14 +544,8 @@ export function useUniversalSearch(
         total: rows.length,
       });
     }
-    const text = parseWorkSearchQuery(query).terms.join(" ").toLowerCase();
     if (!text) return next;
-    const score = (row: UniversalSearchHit) => {
-      const title = row.title.toLowerCase();
-      if (title === text || (row.kind === "pr" && title.startsWith(text + " "))) return 3;
-      if (title.startsWith(text)) return 2;
-      return title.includes(text) ? 1 : 0;
-    };
+    const score = (row: UniversalSearchHit) => tiers.get(row)!;
     for (const section of next) section.rows.sort((a, b) => score(b) - score(a));
     return next.sort((a, b) => score(b.rows[0]!) - score(a.rows[0]!));
   }, [laneMentions.byPr, laneMentions.mentions, results, projectBinding, query, visibleTabs]);

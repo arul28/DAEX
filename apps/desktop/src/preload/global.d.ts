@@ -1544,7 +1544,7 @@ declare global {
         ) => Promise<{ openProjectBindings: OpenProjectBinding[] }>;
         newWindow: () => Promise<{ windowId: number | null }>;
         listOtherWindowTabs?: (options?: { includeIcons?: boolean }) => Promise<ProjectWindowTabs[]>;
-        focusWindowTab?: (target: { windowId: number; tabId: string | null }) => Promise<boolean>;
+        focusWindowTab?: (target: { windowId: number; tabId: string }) => Promise<boolean>;
         onActivateProjectTab?: (cb: (tabId: string) => Promise<boolean>) => () => void;
         openTabInNewWindow?: (target: { windowId: number | null; tabId: string }) => Promise<boolean>;
         listSearchPins?: () => Promise<OpenProjectBinding[]>;

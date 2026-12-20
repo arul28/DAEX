@@ -1,3 +1,4 @@
+import { reportSearchFailure } from "../../../shared/searchDiagnostics";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ProjectWindowTabs } from "../../../shared/windowRepositoryTabs";
 import { isAdeAvailable } from "../../lib/adeAvailability";
@@ -15,7 +16,7 @@ export type OpenTabRow = {
   copyKey?: string | null;
   /** null for this window. */
   windowId: number | null;
-  tabId: string | null;
+  tabId: string;
 };
 
 /** The lowercased words of a query: a row matches when its label has them all. */
@@ -41,10 +42,14 @@ function otherWindowRows(windows: readonly ProjectWindowTabs[]): OpenTabRow[] {
   );
 }
 
+export function canOpenTabInNewWindow(row: OpenTabRow | undefined): boolean {
+  return !!row?.copyKey && isAdeAvailable(window.ade.app.openTabInNewWindow);
+}
+
 function startActivation(row: OpenTabRow, newWindow: boolean): Promise<boolean> | undefined {
   const { windowId, tabId } = row;
-  if (newWindow) return tabId === null ? undefined : window.ade.app.openTabInNewWindow?.({ windowId, tabId });
-  if (windowId === null) return tabId === null ? undefined : activateOpenTab(tabId);
+  if (newWindow) return window.ade.app.openTabInNewWindow?.({ windowId, tabId });
+  if (windowId === null) return activateOpenTab(tabId);
   return window.ade.app.focusWindowTab?.({ windowId, tabId });
 }
 
@@ -62,6 +67,7 @@ export function useOpenTabSearch(open: boolean, query: string): {
   const tabs = useOpenTabs();
   const [others, setOthers] = useState<OpenTabRow[]>([]);
   const [notice, setNotice] = useState("");
+  const [revision, refresh] = useState(0);
 
   useEffect(() => {
     if (!open || !isAdeAvailable(window.ade.app.listOtherWindowTabs)) return;
@@ -71,13 +77,21 @@ export function useOpenTabSearch(open: boolean, query: string): {
         if (!cancelled) setOthers(otherWindowRows(windows));
       })
       .catch(() => {
-        if (!cancelled) setNotice("Couldn’t list other windows.");
+        if (!cancelled) {
+          reportSearchFailure("list_windows");
+          setNotice("Couldn’t list other windows.");
+        }
       });
     return () => {
       cancelled = true;
+    };
+  }, [open, revision]);
+
+  useEffect(() => {
+    if (!open) {
       setOthers([]);
       setNotice("");
-    };
+    }
   }, [open]);
 
   const allRows = useMemo(() => {
@@ -106,15 +120,16 @@ export function useOpenTabSearch(open: boolean, query: string): {
 
   const activate = useCallback(async (row: OpenTabRow, newWindow = false): Promise<boolean> => {
     setNotice("");
-    const ok = (await startActivation(row, newWindow)?.catch(() => false)) ?? false;
-    if (ok) return true;
-    if (row.windowId !== null) {
-      // A stale list: the tab or its window closed since it was listed.
-      setOthers((current) => current.filter((entry) => entry.key !== row.key));
-      setNotice("That tab is no longer open.");
-    } else {
-      setNotice(newWindow ? "Couldn’t open a new window." : "Couldn’t switch to that tab.");
+    newWindow = newWindow && canOpenTabInNewWindow(row);
+    try {
+      if (await startActivation(row, newWindow)) return true;
+    } catch {
+      reportSearchFailure("activate_tab");
     }
+    // A busy or reloading window may still own the tab. Refresh the list
+    // rather than claiming that every rejected switch means a closed tab.
+    if (row.windowId !== null) refresh((value) => value + 1);
+    setNotice(newWindow ? "Couldn’t open a new window." : "Couldn’t switch tabs. Try again.");
     return false;
   }, []);
 

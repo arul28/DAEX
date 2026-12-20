@@ -1,3 +1,5 @@
+import { reportSearchFailure } from "../../../shared/searchDiagnostics";
+import { pathsEqual } from "../shared/pathCompare";
 import { savedRepositoryCopyKey } from "../../../shared/windowRepositoryTabs";
 import { persistableRemoteProjectIconDataUrl } from "../state/globalState";
 import { randomUUID } from "node:crypto";
@@ -34,7 +36,7 @@ type WindowSearchDeps = {
 
 function matches(copy: SavedRepositoryTabCopy | null, pin: OpenProjectBinding): boolean {
   if (!copy) return false;
-  if (copy.kind === "local") return pin.kind === "local" && copy.rootPath === pin.rootPath;
+  if (copy.kind === "local") return pin.kind === "local" && pathsEqual(copy.rootPath, pin.rootPath);
   return pin.kind === "remote" && copy.binding.targetId === pin.targetId
     && copy.binding.projectId === pin.projectId && copy.binding.rootPath === pin.rootPath;
 }
@@ -99,12 +101,13 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
   // identifier to another, or use the host OS to normalize a peer's paths.
   const resolve = async (pin: OpenProjectBinding, item?: SearchResultItem): Promise<OpenProjectBinding | null> => {
     const find = (projects: readonly Project[], connection?: RemoteRuntimeConnectionStatus) => {
-      const source = projects.find((p) => p.rootPath === pin.rootPath && p.exists !== false
+      const sameRoot = (a: string, b: string) => pin.kind === "local" ? pathsEqual(a, b) : a === b;
+      const source = projects.find((p) => sameRoot(p.rootPath, pin.rootPath) && p.exists !== false
         && (pin.kind === "local" || p.projectId === pin.projectId));
       if (!source) return null;
       const id = item?.projectId ?? (item?.kind === "project" ? item.id.slice("project:".length) : undefined);
       const project = id || item?.projectRoot
-        ? projects.find((p) => (!id || p.projectId === id) && (!item?.projectRoot || p.rootPath === item.projectRoot))
+        ? projects.find((p) => (!id || p.projectId === id) && (!item?.projectRoot || sameRoot(p.rootPath, item.projectRoot)))
         : source;
       if (!project || project.exists === false || (item?.kind === "project" && item.id !== `project:${project.projectId}`)) return null;
       return projectPin(project, connection);
@@ -137,7 +140,7 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
     // Prefer the asking window, then another live window, then a registered
     // copy on a machine with no window at all. No connection or project open.
     for (const copy of active) {
-      if (copy?.kind === "local") add(local.filter((p) => p.rootPath === copy.rootPath));
+      if (copy?.kind === "local") add(local.filter((p) => pathsEqual(p.rootPath, copy.rootPath)));
       if (copy?.kind === "remote") {
         const peer = peers.find((c) => c.target.id === copy.binding.targetId);
         if (peer) add(peer.projects.filter((p) =>
@@ -156,7 +159,9 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
     if (!sender(event) || args?.allProjects !== true || typeof args.query !== "string") {
       return { results: [], totalByKind: {}, nextCursor: null };
     }
-    const project = deps.localProjects().find((p) => p.rootPath === input.rootPath);
+    const project = typeof input.rootPath === "string"
+      ? deps.localProjects().find((p) => pathsEqual(p.rootPath, input.rootPath) && p.exists !== false)
+      : undefined;
     if (!project) return { results: [], totalByKind: {}, nextCursor: null };
     return deps.queryLocal(project.projectId, {
       allProjects: true, query: args.query,
@@ -172,15 +177,26 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
   deps.handle(IPC.appListOtherWindowTabs, (event, options?: { includeIcons?: boolean }): ProjectWindowTabs[] => {
     const origin = sender(event);
     if (!origin) return [];
+    // Saved bindings intentionally omit images. Only open pickers need the live thumbnails.
+    const icons = new Map<string, string>();
+    if (options?.includeIcons === true) {
+      for (const { target, projects } of connected()) {
+        for (const project of projects) {
+          if (project.icon?.dataUrl) icons.set(remoteProjectBindingKey(target.id, project.projectId), project.icon.dataUrl);
+        }
+      }
+    }
     return deps.windows().filter((win) => win !== origin).map((win) => {
       const strip = deps.strip(win.id);
       return {
-        windowId: win.id, title: win.getTitle(),
+        windowId: win.id,
         tabs: (strip?.tabs ?? []).map(({ id, displayName, copy }) => ({
           id, displayName, copyKey: savedRepositoryCopyKey(copy),
           // Focus checks only need to know whether there are tabs.
           ...(options?.includeIcons === true && copy?.kind === "remote"
-            ? { iconDataUrl: persistableRemoteProjectIconDataUrl(copy.binding.iconDataUrl) }
+            ? { iconDataUrl: persistableRemoteProjectIconDataUrl(
+                icons.get(remoteProjectBindingKey(copy.binding.targetId, copy.binding.projectId)) ?? copy.binding.iconDataUrl,
+              ) }
             : {}),
         })),
       };
@@ -218,6 +234,7 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
     try {
       return await run(origin, route) && route.current;
     } catch {
+      reportSearchFailure("navigate");
       return false;
     } finally {
       for (const [id, pending] of routes) if (pending === route) routes.delete(id);
@@ -253,19 +270,20 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
     try {
       target.webContents.send(typeof payload === "string" ? IPC.appActivateProjectTab : IPC.appOpenSearchResult, ticket);
     } catch {
+      if (!target.isDestroyed()) reportSearchFailure("send");
       finish(false);
     }
   });
 
-  deps.handle(IPC.appFocusWindowTab, (event, target: { windowId: number; tabId: string | null }) =>
+  deps.handle(IPC.appFocusWindowTab, (event, target: { windowId: number; tabId: string }) =>
     navigate(event, async (origin, route) => {
       const win = windowById(target?.windowId);
       if (!win || win === origin) return false;
       const id = target.tabId;
-      if (id !== null && !tab(win.id, id)) return false;
+      if (!tab(win.id, id)) return false;
       reserve(route, win);
       deps.focus(win);
-      return id === null || deliver(route, win, id, () => !!tab(win.id, id));
+      return deliver(route, win, id, () => !!tab(win.id, id));
     }));
 
   const open = async (pin: OpenProjectBinding, route: Route) => {
@@ -302,8 +320,10 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
       if (!target || !route.current) return false;
       reserve(route, target);
       deps.focus(target);
-      if (!active(target)) {
-        const id = background(target)?.id;
+      // A project can still be bound underneath Home, a machine page or
+      // a new-tab cover. A project-only hit must reveal its actual tab.
+      const id = background(target)?.id;
+      if (!active(target) || (item.kind === "project" && id)) {
         if (!id || !await deliver(route, target, id, () => matches(tab(target.id, id)?.copy ?? null, pin))) return false;
       }
       if (!route.current || !active(target)) return false;

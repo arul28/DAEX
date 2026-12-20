@@ -1,3 +1,4 @@
+import { arePathsEqual } from "../../lib/pathUtils";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { SearchResultItem } from "../../../shared/types/search";
 
@@ -31,5 +32,5 @@ export function belongsToCopy(hit: UniversalSearchHit, copy: OpenProjectBinding 
   const root = hit.projectRoot ?? hit.sourcePin?.rootPath;
   if (searchMachine(hit.sourcePin) !== searchMachine(copy)) return false;
   if (copy?.kind === "remote" && hit.projectId) return copy.projectId === hit.projectId;
-  return !root || copy?.rootPath === root;
+  return !root || (copy?.kind === "local" ? arePathsEqual(copy.rootPath, root) : copy?.rootPath === root);
 }

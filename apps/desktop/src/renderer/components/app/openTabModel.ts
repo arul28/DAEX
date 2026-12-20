@@ -10,7 +10,7 @@ export type OpenTab = {
   /** The repository tab id main keeps for the window (the tab group id). */
   id: string;
   label: string;
-  copyKey: string;
+  copyKey: string | null;
   /** A remote tab's icon; a local tab's comes from the icon cache by `iconRoot`. */
   icon?: string;
   iconRoot?: string;

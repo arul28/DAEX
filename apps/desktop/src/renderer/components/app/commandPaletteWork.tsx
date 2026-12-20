@@ -1,5 +1,6 @@
 import React, { useCallback, useRef } from "react";
 import { Funnel, X } from "@phosphor-icons/react";
+import { Z_LAYERS } from "../ui/zLayers";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { belongsToCopy, searchHitKey, type UniversalSearchHit as SearchResultItem } from "./paletteSearchScope";
@@ -178,7 +179,7 @@ export function WorkFilterBar({
           anchorRef={filterButtonRef}
           onClose={() => onMenuKeyChange(null)}
           placement="bottom-end"
-          zIndex={130}
+          zIndex={Z_LAYERS.commandPaletteMenu}
           remeasureKey={filterMenuKey}
           role="menu"
           aria-label={

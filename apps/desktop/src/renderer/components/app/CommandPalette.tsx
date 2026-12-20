@@ -42,9 +42,9 @@ import type {
 import { SEARCH_DOC_KINDS, type SearchResultItem } from "../../../shared/types/search";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { PaletteTabRow } from "./PaletteTabRow";
-import { useOpenTabSearch, type OpenTabRow } from "./useOpenTabSearch";
+import { canOpenTabInNewWindow, useOpenTabSearch, type OpenTabRow } from "./useOpenTabSearch";
 import { navigateToAppTarget } from "../../lib/openExternal";
-import { landSearchResult } from "./searchResultNavigation";
+import { landHostedSearchResult } from "./searchResultNavigation";
 import { belongsToCopy, paletteSearchScope, searchHitKey } from "./paletteSearchScope";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { extractError } from "../../lib/format";
@@ -980,7 +980,7 @@ function CommandPaletteBody({
       {
         id: "action-new-chat",
         title: selectedLane
-          ? `Start a new chat in ${selectedLane.name}`
+          ? `Start a new chat in ${laneDisplayName(selectedLane)}`
           : "Start a new chat",
         hint: selectedLane
           ? "Create a chat in the selected lane"
@@ -1868,16 +1868,18 @@ function CommandPaletteBody({
         onOpenChange(false);
         const landed = await openResult!({ item, pin, newWindow, query: chatFindWords }).catch(() => false);
         if (landed) return;
-      } else if (pin && !newWindow && belongsToCopy(hit, pin)) {
-        // Hosted clients have no Electron window bridge. Use their pinned
-        // project and the same kind-specific targets as a desktop receiver.
+      } else if (pin && belongsToCopy(hit, pin)) {
         onOpenChange(false);
-        if (await landSearchResult({ item, pin, query: chatFindWords }, async (target) => {
+        const landed = await landHostedSearchResult({ item, pin, query: chatFindWords }, (target) => {
           navigateToAppTarget(target);
-          return true;
-        })) return;
+        }).catch(() => false);
+        if (landed) return;
       }
-      showToast({ tone: "info", title: "Couldn’t open that result", message: "The project or computer may no longer be available.", report: false });
+      showToast({
+        tone: "error", title: "Couldn’t open that result",
+        message: "The project or computer may no longer be available.",
+        report: { surface: "command_palette_search", headline: "Couldn’t open that result" },
+      });
     },
     [chatFindWords, keepFocusOnCloseRef, onOpenChange, tabCopyPin],
   );
@@ -2205,10 +2207,10 @@ function CommandPaletteBody({
         ? "w-[640px]"
         : "w-[680px]";
   const positionClass = isBrowsing
-    ? "fixed inset-0 z-[130] m-auto"
+    ? "fixed inset-0 m-auto"
     : isAddFlow
-      ? "fixed inset-0 z-[130] m-auto h-fit"
-      : "fixed left-1/2 top-[12%] z-[130] -translate-x-1/2";
+      ? "fixed inset-0 m-auto h-fit"
+      : "fixed left-1/2 top-[12%] -translate-x-1/2";
   const inputPlaceholder = isBrowsing
     ? activeRemoteTargetId
       ? `Browse ${browseMachineName} by path…`
@@ -2435,7 +2437,8 @@ function CommandPaletteBody({
                   "overflow-hidden rounded-2xl",
                   "flex flex-col focus:outline-none",
                 )}
-                style={isAddFlow || (isBrowsing && !isDragging) ? undefined : {
+                style={isAddFlow || (isBrowsing && !isDragging) ? { zIndex: Z_LAYERS.commandPalettePanel } : {
+                  zIndex: Z_LAYERS.commandPalettePanel,
                   background:
                     "radial-gradient(120% 120% at 0% 0%, rgba(167,139,250,0.10), transparent 55%), " +
                     "radial-gradient(100% 100% at 100% 100%, rgba(82,56,175,0.10), transparent 60%), " +
@@ -3180,7 +3183,7 @@ function CommandPaletteBody({
                           : "Showing top matches. Filter by project or type to narrow results.")}
                       </div>
                     )}
-                    <PaletteFooterHints selection={selection} rowKeys={rowKeys} />
+                    <PaletteFooterHints selection={selection} rowKeys={rowKeys} tabs={visibleTabs} />
                   </>
                 )}
               </motion.div>
@@ -3198,7 +3201,8 @@ function CommandPaletteBody({
  * per-row shortcut chips already use, so the palette has exactly one key-cap
  * treatment.
  */
-function PaletteFooterHints({ selection, rowKeys }: {
+function PaletteFooterHints({ selection, rowKeys, tabs }: {
+  tabs: readonly OpenTabRow[];
   selection: ReturnType<typeof usePaletteSelection>;
   rowKeys: string[];
 }) {
@@ -3207,7 +3211,9 @@ function PaletteFooterHints({ selection, rowKeys }: {
   const tab = key.startsWith("tab:");
   const command = key.startsWith("command:") || key.startsWith("suggest:");
   const more = key.startsWith("more:");
-  const newWindow = tab || key.startsWith("thread:") || key.startsWith("result:");
+  const newWindow = tab
+    ? canOpenTabInNewWindow(tabs.find((row) => row.key === key.slice(4)))
+    : key.startsWith("thread:") || key.startsWith("result:");
   return (
     <div
       className="flex shrink-0 items-center gap-2 border-t px-4 py-2 text-[11px] text-[var(--color-muted-fg)]"

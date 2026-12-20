@@ -1,3 +1,4 @@
+import { reportSearchFailure } from "../../../shared/searchDiagnostics";
 import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Browsers, CaretDown, Check, MagnifyingGlass } from "@phosphor-icons/react";
@@ -8,7 +9,7 @@ import { cn } from "../ui/cn";
 import { Z_LAYERS } from "../ui/zLayers";
 import { TabSearchIcon } from "./TabSearchIcon";
 import { activateOpenTab } from "./openTabModel";
-import { openTabSearchTerms, useOpenTabSearch, type OpenTabRow } from "./useOpenTabSearch";
+import { canOpenTabInNewWindow, openTabSearchTerms, useOpenTabSearch, type OpenTabRow } from "./useOpenTabSearch";
 
 const NEW_WINDOW_KEYS = isMac ? "⌘↵" : "Ctrl+↵";
 const wantsNewWindow = (event: { metaKey: boolean; ctrlKey: boolean }) => (isMac ? event.metaKey : event.ctrlKey);
@@ -35,7 +36,7 @@ export function ProjectTabSearch() {
         .then((windows) => {
           if (live) setOtherWindowTabs(windows.some((entry) => entry.tabs.length > 0));
         })
-        .catch(() => {});
+        .catch(() => { if (live) reportSearchFailure("list_windows"); });
     };
     refresh();
     // Another window's tabs change while that window has focus.
@@ -118,13 +119,7 @@ function TabResults({ close }: { close: () => void }) {
   }, [selected, rows]);
 
   async function choose(row: OpenTabRow, newWindow: boolean) {
-    // A switch in this window closes the menu at once: the strip shows its progress.
-    if (row.windowId === null && !newWindow) {
-      close();
-      void activate(row);
-    } else if (await activate(row, newWindow)) {
-      close();
-    }
+    if (await activate(row, newWindow)) close();
   }
 
   return (
@@ -153,7 +148,7 @@ function TabResults({ close }: { close: () => void }) {
               setIndex((selected + step + rows.length) % rows.length);
             } else if (event.key === "Enter") {
               event.preventDefault();
-              void choose(rows[selected]!, wantsNewWindow(event));
+              if (!event.repeat) void choose(rows[selected]!, wantsNewWindow(event));
             }
           }}
         />
@@ -206,7 +201,7 @@ function TabResults({ close }: { close: () => void }) {
           <>
             <span>↑↓ Move</span>
             <span>↵ Switch</span>
-            <span>{NEW_WINDOW_KEYS} New window</span>
+            {canOpenTabInNewWindow(rows[selected]) && <span>{NEW_WINDOW_KEYS} New window</span>}
           </>
         )}
       </div>

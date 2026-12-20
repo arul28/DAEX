@@ -1,3 +1,4 @@
+import { arePathsEqual } from "../../lib/pathUtils";
 import { isValidRepoRelativePath, parseDeeplink } from "../../../shared/deeplinks";
 import type { AppNavigationTarget, OpenProjectBinding } from "../../../shared/types/core";
 import type { OpenSearchResultRequest } from "../../../shared/windowRepositoryTabs";
@@ -6,8 +7,9 @@ import { setPendingSessionAnchor } from "../terminals/pendingSessionAnchors";
 import { setPendingChatFind } from "../chat/chatFindTargets";
 
 function isDestination(binding: OpenProjectBinding | null, pin: OpenProjectBinding) {
-  return binding?.kind === pin.kind && binding.rootPath === pin.rootPath
-    && (binding.kind === "local" || (pin.kind === "remote" && binding.targetId === pin.targetId && binding.projectId === pin.projectId));
+  if (pin.kind === "local") return binding?.kind === "local" && arePathsEqual(binding.rootPath, pin.rootPath);
+  return binding?.kind === "remote" && binding.rootPath === pin.rootPath
+    && binding.targetId === pin.targetId && binding.projectId === pin.projectId;
 }
 
 /** The new window can receive IPC before its first project has hydrated. */
@@ -33,6 +35,40 @@ export function waitForSearchProject(pin: OpenProjectBinding, signal: AbortSigna
       if (outcome != null) finish(outcome);
     });
     signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+/** Files and Work can target a different copy in place. Other web screens
+ * use the foreground project, so switch through the store before dispatch. */
+export async function landHostedSearchResult(
+  request: OpenSearchResultRequest,
+  navigate: (target: AppNavigationTarget) => void,
+): Promise<boolean> {
+  const { item, pin } = request;
+  const state = useAppStore.getState();
+  if (!isDestination(state.projectBinding, pin)) {
+    if (item.kind === "file") {
+      const parsed = parseDeeplink(item.deepLink);
+      if (!parsed.ok || parsed.target.kind !== "file" || !isValidRepoRelativePath(parsed.target.path)) return false;
+      const { path, line, laneId } = parsed.target;
+      navigate({ kind: "file", path, line, laneId: laneId ?? item.laneId, filesPin: pin });
+      return true;
+    }
+    if (item.kind === "chat" || item.kind === "terminal") {
+      if (!item.sessionId) return false;
+      window.dispatchEvent(new CustomEvent("ade:work:select-session", {
+        detail: { sessionId: item.sessionId, laneId: item.laneId ?? undefined, binding: pin },
+      }));
+      // A URL session id would be resolved against the foreground copy.
+      navigate({ kind: "route", route: "/work" });
+      return true;
+    }
+    if (pin.kind === "remote") await state.switchRemoteProject(pin.targetId, pin.projectId);
+    else await state.switchProjectToPath(pin.rootPath);
+  }
+  return landSearchResult(request, async (target) => {
+    navigate(target);
+    return true;
   });
 }
 

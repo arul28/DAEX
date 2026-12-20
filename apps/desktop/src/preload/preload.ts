@@ -1,3 +1,4 @@
+import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type {
   AgentChatGeminiVoiceStartArgs,
   AgentChatGeminiVoiceStartResult,
@@ -6570,7 +6571,7 @@ function bindWindowNavigation<Payload>(channel: string) {
       if (payload == null) return;
       ok = (await handler?.(payload)) === true;
     } catch {
-      // A rejected switch or a renderer going away is a failed navigation.
+      reportSearchFailure("receive");
     }
     await ipcRenderer.invoke(IPC.appAnswerWindowNavigation, ticket, ok).catch(() => {});
   };
@@ -6723,7 +6724,7 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.appSetWindowRepositoryTabs, { tabs }),
     newWindow: bindInvoke<{ windowId: number | null }>(IPC.appNewWindow),
     listOtherWindowTabs: bindInvokeWithArg<{ includeIcons?: boolean } | undefined, ProjectWindowTabs[]>(IPC.appListOtherWindowTabs),
-    focusWindowTab: bindInvokeWithArg<{ windowId: number; tabId: string | null }, boolean>(IPC.appFocusWindowTab),
+    focusWindowTab: bindInvokeWithArg<{ windowId: number; tabId: string }, boolean>(IPC.appFocusWindowTab),
     onActivateProjectTab: bindWindowNavigation<string>(IPC.appActivateProjectTab),
     openTabInNewWindow: bindInvokeWithArg<{ windowId: number | null; tabId: string }, boolean>(IPC.appOpenTabInNewWindow),
     listSearchPins: bindInvoke<OpenProjectBinding[]>(IPC.appListSearchPins),

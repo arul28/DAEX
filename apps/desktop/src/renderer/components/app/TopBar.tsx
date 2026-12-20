@@ -2301,7 +2301,7 @@ export function TopBar({
   // The strip's repository tabs for tab search and the command palette, in
   // strip order. Each switches through the same handler as a press on it.
   const openTabs = useMemo(() => {
-    const inFront = !machineRouteActive && !hubRouteActive && !isNewTabOpen;
+    const inFront = !machineRouteActive && !accountRouteActive && !hubRouteActive && !isNewTabOpen;
     return tabGroups.flatMap((group): OpenTab[] => {
       const machine = activeMachineForGroup(group);
       if (!machine) return [];
@@ -2312,7 +2312,7 @@ export function TopBar({
         return [{
           id: group.id,
           label: recordNameFor(group) ?? tab.displayName,
-          copyKey: tab.key,
+          copyKey: isAdeCloudBinding(tab) ? null : tab.key,
           icon: remoteTabIcon(group, tab) ?? undefined,
           current: inFront && remoteBinding?.key === tab.key,
           switchTo: () => handleSwitchRemoteProject(tab),
@@ -2331,6 +2331,7 @@ export function TopBar({
       }];
     });
   }, [
+    accountRouteActive,
     handleSwitchProject,
     handleSwitchRemoteProject,
     hubRouteActive,
