@@ -378,6 +378,7 @@ struct LaneShareGuestMoveSheet: View {
     let sender = (offer.starterName ?? store.activeEntry?.giverLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     if rights != nil, let email = offer.shareBackEmail,
        StreamerMode.hidesAddress(sender.isEmpty ? email : sender) {
+      store.moveErrorMessage = nil
       localErrorMessage = "Turn off Share back, or stop sharing your screen and turn off Streamer mode to verify the owner."
       return
     }
@@ -495,6 +496,7 @@ struct LaneShareGuestMoveSheet: View {
           let chatId,
           chats.contains(where: { $0.id == chatId }) else { return }
     guard !StreamerMode.hidesAddress(store.activeOwnerName) else {
+      store.moveErrorMessage = nil
       localErrorMessage = "Stop sharing your screen and turn off Streamer mode to verify the owner."
       return
     }

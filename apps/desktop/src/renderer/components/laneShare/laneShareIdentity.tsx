@@ -1,5 +1,5 @@
 import React from "react";
-import { isStreamerModeEnabled } from "../../lib/streamerMode";
+import { isStreamerModeEnabled, streamerTitle } from "../../lib/streamerMode";
 import { showToast } from "../app/toast/toastStore";
 import { laneShareDisplayName, type LaneSharePresetName } from "../../../shared/laneShareRights";
 import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
@@ -45,8 +45,7 @@ export function laneShareRequester(request: { requesterLabel: string | null; req
 // Check when the user acts, including callbacks on already visible toasts.
 // A visible name or @handle still identifies a person. A masked email does not.
 export function requireVisibleRecipient(label: string): boolean {
-  // A leading @ can be a GitHub handle. A later one can be an address.
-  if (label.indexOf("@", 1) < 0 || !isStreamerModeEnabled()) return true;
+  if (!isStreamerModeEnabled() || streamerTitle(label, true) === label) return true;
   showToast({
     tone: "warning",
     title: "Check the email address first",

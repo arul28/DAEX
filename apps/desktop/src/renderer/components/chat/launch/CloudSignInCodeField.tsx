@@ -1,8 +1,12 @@
 import { useState } from "react";
+import { isCloudSignInRestart } from "../../../../shared/cloudSignInStep";
 import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
 import { useStreamerMode } from "../../../lib/streamerMode";
 import { extractError } from "../../../lib/format";
 import { Banner } from "../../ui/notice";
+
+const notReady = "The computer isn't ready for the code yet. Try again in a moment.";
+const refused = "The code didn't work. Open the sign-in page again for a new one.";
 
 /** Give a hidden device code a copy target without putting its value into a notice. */
 export function CopyHiddenCloudCode({ code }: { code: string }) {
@@ -53,10 +57,10 @@ export function CloudSignInCodeField({
     setError(null);
     try {
       const sendCode = window.ade?.cloud?.sendLaunchSignInCode;
-      if (!sendCode || !instanceId) throw new Error("The computer isn't ready for the code yet. Try again in a moment.");
+      if (!sendCode || !instanceId) throw new Error(notReady);
       const answer = await sendCode({ instanceId, jobId, code });
       if (answer.state === "failed" || answer.verdict === "refused") {
-        setError(answer.reason ?? "The code didn't work. Open the sign-in page again for a new one.");
+        setError(answer.reason ?? refused);
         return;
       }
       setValue("");
@@ -113,7 +117,9 @@ export function CloudSignInCodeField({
             tone: "error",
             title: "The sign-in didn't go through",
             // A provider can echo the submitted code in a rejection.
-            detail: streamerMode ? "Check the code and try again." : error,
+            detail: streamerMode && error !== notReady && error !== refused && !isCloudSignInRestart(error)
+              ? "Check the code and try again."
+              : error,
           }}
         />
       ) : null}

@@ -8,8 +8,9 @@ enum StreamerMode {
   // Notices and confirmations can be assembled outside a SwiftUI view.
   // Keep names and GitHub @handles distinct from email addresses.
   static func hidesAddress(_ label: String) -> Bool {
-    // A leading @ can be a GitHub handle. A later one can be an address.
-    label.dropFirst().contains("@") && UserDefaults.standard.bool(forKey: key)
+    guard label.contains("@"), UserDefaults.standard.bool(forKey: key) else { return false }
+    // Keep a standalone @ in a display name visible, as well as @handles.
+    return label.range(of: #"[^\s@]@[^\s@]"#, options: .regularExpression) != nil
   }
 
   static func participant(_ label: String) -> String {

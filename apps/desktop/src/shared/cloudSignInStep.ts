@@ -1,3 +1,8 @@
+import {
+  CLOUD_SIGN_IN_CODE_EXPIRED,
+  CLOUD_SIGN_IN_CODE_REFUSED,
+  CLOUD_SIGN_IN_LINK_CHANGED,
+} from "../../../account-directory/src/cloud/contract";
 import { isAdeFreeModelId } from "./adeFreeModels";
 import { BRAND } from "./brand";
 import type { ChatLaunchCloudState } from "./types/chatLaunch";
@@ -44,25 +49,29 @@ function timeLeftOf(expiresAt: number | null | undefined, now: number): string |
   return minutes === 1 ? "You have 1 minute." : `You have ${minutes} minutes.`;
 }
 
+/** The account service emits these exact instructions when an old code or page expires. */
+export function isCloudSignInRestart(reason: string | null): boolean {
+  return reason === CLOUD_SIGN_IN_LINK_CHANGED || reason === CLOUD_SIGN_IN_CODE_EXPIRED || reason === CLOUD_SIGN_IN_CODE_REFUSED;
+}
+
 export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number, hideDeviceCode = false): CloudSignInStepWords {
   // The banner can repeat a device code separately from the copy button.
   const codeHidden = hideDeviceCode && Boolean(signIn.userCode);
   const pastes = signIn.needsPastedCode === true && Boolean(signIn.jobId);
   const instruction = signIn.userCode
-    ? codeHidden ? "Streamer mode hides the sign-in code." : `Open the page and type this code: ${signIn.userCode}`
+    ? codeHidden ? "Copy the code and enter it on the sign-in page." : `Open the page and type this code: ${signIn.userCode}`
     : pastes
       ? signIn.provider === "claude"
         ? "Open sign-in, then paste the code it shows here. It needs a Claude subscription."
         : "Open sign-in, then paste the code it shows here."
       : null;
   const rawReason = signIn.reason?.trim() || null;
-  // Start failures can carry provider output even when no separate code
-  // arrived. Keep the instructions for API keys and desktop sign-in.
-  let reason = rawReason;
-  if (hideDeviceCode && rawReason) {
-    if (signIn.userCode) reason = rawReason.replaceAll(signIn.userCode, "••••••");
-    else if (signIn.kind !== "api_key" && signIn.kind !== "desktop") reason = "Streamer mode hides the sign-in message.";
-  }
+  // Keep fixed recovery instructions. Other provider output can repeat
+  // a previous or reformatted code, even with no separate userCode.
+  const instructionOnly = !signIn.userCode && (signIn.kind === "api_key" || signIn.kind === "desktop");
+  const reason = hideDeviceCode && rawReason && !instructionOnly && !isCloudSignInRestart(rawReason)
+    ? "Streamer mode hides the sign-in message."
+    : rawReason;
   return {
     title: `Sign in to ${signIn.label} to start the chat`,
     instruction,
