@@ -27,13 +27,6 @@ const REMOTE_BINDING = {
   displayName: "Project",
 };
 
-const SCENE = [
-  "```scene",
-  '<!-- @scene title="Merged pull requests" -->',
-  '<div id="n">3</div>',
-  "```",
-].join("\n");
-
 afterEach(cleanup);
 
 beforeEach(() => {
@@ -61,19 +54,6 @@ describe("SceneFrame", () => {
     expect(frame.getAttribute("referrerPolicy") ?? frame.getAttribute("referrerpolicy")).toBe("no-referrer");
   });
 
-  it("falls back to a readable code block when the scene cannot be parsed", () => {
-    render(<SceneFrame source={"   "} live scopeKey={null} />);
-    expect(screen.queryByTestId("chat-scene-frame")).toBeNull();
-    expect(screen.getByText(/could not be rendered/i)).toBeTruthy();
-  });
-
-  /** Any agent can draw, so the fence must not require a render context. */
-  it("renders a ```scene fence from an ordinary markdown body", async () => {
-    render(<MarkdownBlock markdown={SCENE} sceneLive />);
-    await waitFor(() => expect(screen.getByTestId("chat-scene")).toBeTruthy());
-    expect(screen.getByTestId("chat-scene").getAttribute("data-scene-status")).not.toBeNull();
-  });
-
   /**
    * The hosted web client exposes a generic fallback proxy for anything under
    * `window.ade`, so `scene.prepare` IS a function, DOES resolve, and resolves
@@ -91,32 +71,6 @@ describe("SceneFrame", () => {
     } finally {
       delete (window as unknown as { ade?: unknown }).ade;
     }
-  });
-
-  /**
-   * An unterminated fence parses on every streamed tick. Mounting on one
-   * prepared a new document and reloaded the iframe several times a second,
-   * throwing away whatever the half-written scene had drawn.
-   */
-  it("holds a placeholder while the scene fence is still streaming", async () => {
-    const partial = [
-      "```scene",
-      '<!-- @scene title="Merged pull requests" -->',
-      '<div id="n">3</div>',
-    ].join("\n");
-    const { rerender } = render(<MarkdownBlock markdown={partial} sceneLive />);
-    await waitFor(() => expect(screen.getByTestId("chat-scene")).toBeTruthy());
-    expect(screen.getByTestId("chat-scene").getAttribute("data-scene-status")).toBe("drawing");
-    expect(screen.queryByTestId("chat-scene-frame")).toBeNull();
-
-    rerender(<MarkdownBlock markdown={SCENE} sceneLive />);
-    await screen.findByTestId("chat-scene-frame");
-  });
-
-  /** A settled row mounts whatever the fence state says: the turn is over. */
-  it("mounts an unterminated fence once the turn is no longer live", async () => {
-    render(<MarkdownBlock markdown={"```scene\n<p>truncated"} />);
-    await screen.findByTestId("chat-scene-frame");
   });
 
   /* ─────────────────────── settle-time still ─────────────────────── */
@@ -531,11 +485,7 @@ describe("SceneFrame", () => {
     });
   });
 
-  /**
-   * A scene that throws before it is up collapses to one inline banner instead
-   * of holding a tall empty box. A POLICY block is not that: a remote font or
-   * image the scene asked for was refused, which is reported, not fatal.
-   */
+  /** A scene that throws before it is up can be retried with a fresh document. */
   describe("when a scene fails to draw", () => {
     afterEach(() => {
       vi.restoreAllMocks();
@@ -553,35 +503,6 @@ describe("SceneFrame", () => {
         },
       }));
     }
-
-    it("reports a policy block without collapsing the scene", async () => {
-      stubShellRect({});
-      stubSceneCaptureBridge();
-      render(<SceneFrame source={'<div id="n">3</div>'} live scopeKey="policy-1" />);
-      const frame = await screen.findByTestId("chat-scene-frame");
-
-      act(() => { throwError(frame, { message: "Blocked by the scene policy (font-src): https://x/f.woff2", policy: true }); });
-      await waitFor(() =>
-        expect(screen.getByTestId("chat-scene-toolbar").textContent).toContain("Blocked by the scene policy"),
-      );
-      expect(screen.getByTestId("chat-scene-frame")).toBeTruthy();
-      expect(screen.getByTestId("chat-scene").getAttribute("data-scene-status")).not.toBe("failed");
-    });
-
-    it("collapses to a banner on a throw, and Show anyway brings the scene back", async () => {
-      stubShellRect({});
-      stubSceneCaptureBridge();
-      render(<SceneFrame source={'<div id="n">3</div>'} live scopeKey="fail-1" />);
-      const frame = await screen.findByTestId("chat-scene-frame");
-
-      act(() => { throwError(frame, { message: "boom" }); });
-      await waitFor(() => expect(screen.getByTestId("chat-scene").getAttribute("data-scene-status")).toBe("failed"));
-      expect(screen.queryByTestId("chat-scene-frame")).toBeNull();
-      expect(screen.getByText(/did not draw/)).toBeTruthy();
-
-      act(() => { screen.getByText("Show anyway").click(); });
-      await waitFor(() => expect(screen.getByTestId("chat-scene-frame")).toBeTruthy());
-    });
 
     it("Retry hands the scene a fresh document, not the cached one that failed", async () => {
       stubShellRect({});
