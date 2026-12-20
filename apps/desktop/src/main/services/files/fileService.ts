@@ -609,16 +609,25 @@ function readExistingWithinRoot(rootPath: string, relPath: string, offset: numbe
  * UTF-8. A base64 write is a deliberate byte-for-byte replace and stays allowed.
  */
 function refuseTextOverUtf16(rootPath: string, relPath: string): void {
-  const { absPath } = ensureSafePath(rootPath, relPath, { allowMissing: true });
+  let absPath: string;
+  try {
+    ({ absPath } = ensureSafePath(rootPath, relPath, { allowMissing: true }));
+  } catch {
+    // A link to outside the workspace may not be read; the write replaces
+    // the link itself, not its target, under its own rules.
+    return;
+  }
   let fd: number;
   try {
     // Only a regular file: a folder or a pipe is the write's to refuse (a
     // pipe would block the open).
     if (!nonAsarFs.statSync(absPath).isFile()) return;
     fd = nonAsarFs.openSync(absPath, "r");
-  } catch {
-    // Missing or unreadable: the write itself reports what is wrong.
-    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    // Unreadable (a write-only file) is not proof it is not UTF-16, and the
+    // atomic write could still replace it.
+    throw markExpected(error instanceof Error ? error : new Error(String(error)), "environment");
   }
   const head = Buffer.alloc(2);
   try {
