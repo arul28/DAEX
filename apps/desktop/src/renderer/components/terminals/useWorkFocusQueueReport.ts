@@ -42,6 +42,7 @@ export function useWorkFocusQueueReport({
   active,
   localSessions,
   localBuckets,
+  localWorkingCount,
   foreignRows,
   foldedForeignLaneIds,
   filingBucketsFor,
@@ -57,6 +58,7 @@ export function useWorkFocusQueueReport({
   localSessions: readonly TerminalSessionSummary[];
   /** Local ids partitioned into urgent and done so cross-machine urgent items sort ahead of local done items. */
   localBuckets: WorkFocusQueueBuckets;
+  localWorkingCount: number;
   foreignRows: readonly {
     machineId: string;
     lane: { id: string };
@@ -76,7 +78,7 @@ export function useWorkFocusQueueReport({
   /** Sessions anchored upstairs inside an unfolded Workstream Group (keep in Focus even if their lane folded). */
   unfoldedGroupSessionIds?: ReadonlySet<string>;
   nowMs: number;
-  onChange?: (items: readonly WorkFocusQueueItem[]) => void;
+  onChange?: (items: readonly WorkFocusQueueItem[], workingCount: number) => void;
 }): number {
   const items = useMemo<WorkFocusQueueItem[]>(() => {
     if (!active) return [];
@@ -133,12 +135,22 @@ export function useWorkFocusQueueReport({
       urgent ? "1" : "",
     ].join("|"))
     .join("\n");
+  // The empty grid reports work across the same filtered machines as its tiles.
+  const workingCount = useMemo(() => {
+    if (!active || items.length) return 0;
+    let count = localWorkingCount;
+    for (const row of foreignRows) {
+      const buckets = filingBucketsFor(row.sessions);
+      for (const session of row.sessions) if (buckets.get(session.id) === "running") count += 1;
+    }
+    return count;
+  }, [active, filingBucketsFor, foreignRows, items.length, localWorkingCount]);
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   useEffect(() => {
-    onChangeRef.current?.(itemsRef.current);
-  }, [key]);
+    onChangeRef.current?.(itemsRef.current, workingCount);
+  }, [key, workingCount]);
   return items.length;
 }

@@ -105,7 +105,6 @@ import {
 import type { WorkDraftKind, WorkGridSet, WorkSessionListOrganization, WorkViewMode } from "../../state/appStore";
 import { WorkKanbanBoard, WORK_BOARD_COLUMNS } from "./WorkKanbanBoard";
 import { WorkFocusPill, WorkFocusToolbarPager, type WorkFocusPagerModel } from "./WorkFocusGrid";
-import { useWorkSendStarts } from "./useWorkSendStarts";
 import { useWorkFocusQueueReport, type WorkFocusQueueItem } from "./useWorkFocusQueueReport";
 import type { WorkFocusCardMark } from "./SessionCard";
 import { useTurnStallClock } from "../../lib/useTurnStallClock";
@@ -1258,7 +1257,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   settledFiltered,
   snoozedFiltered = EMPTY_SESSIONS,
   effectiveFilingBuckets: effectiveFilingBucketsProp,
-  allSessionsUnfiltered: rawSessions,
+  allSessionsUnfiltered,
+  withSendStarts,
   loading,
   filterLaneId,
   setFilterLaneId,
@@ -1337,6 +1337,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   /** All sessions before the search/lane filter — the live-children badge counts
    * from this so a filtered-out running child doesn't undercount its parent. */
   allSessionsUnfiltered: TerminalSessionSummary[];
+  withSendStarts: (rows: TerminalSessionSummary[]) => TerminalSessionSummary[];
   loading: boolean;
   filterLaneId: string;
   setFilterLaneId: (v: string) => void;
@@ -1452,7 +1453,7 @@ export const SessionListPane = React.memo(function SessionListPane({
    * unfolded (`workFocusQueueBuckets`). Reported up so the Focus grid shows
    * the same set as the Focus count and unfolded sidebar, with urgent rows first.
    */
-  onFocusQueueChange?: (items: readonly WorkFocusQueueItem[]) => void;
+  onFocusQueueChange?: (items: readonly WorkFocusQueueItem[], workingCount: number) => void;
   /** Focus grid with the sidebar open: each waiting chat's page mark. */
   focusMarks?: ReadonlyMap<string, WorkFocusCardMark> | null;
   /** Focus grid with the sidebar open and several pages: the toolbar's pager. */
@@ -1541,8 +1542,6 @@ export const SessionListPane = React.memo(function SessionListPane({
   // foreign row.
   const isByLane = sessionListOrganization === "by-lane";
   const foldBusyLanesActive = workFoldBusyLanes && isByLane;
-  const withSendStarts = useWorkSendStarts(foldBusyLanesActive, workFocusGrid);
-  const allSessionsUnfiltered = useMemo(() => withSendStarts(rawSessions), [rawSessions, withSendStarts]);
   const { foreignRows: unionForeignRows, markersByLaneId } = useCrossMachineLaneUnion(
     crossMachineSyncActive,
     allSessionsUnfiltered,
@@ -1972,8 +1971,8 @@ export const SessionListPane = React.memo(function SessionListPane({
       + visibleSettled.length + visibleSnoozed.length + filteredHandoffJobs.length > 0;
 
   const allSessions = useMemo(
-    () => withSendStarts([...runningFiltered, ...awaitingInputFiltered, ...endedFiltered, ...pinnedSettled, ...visibleSnoozed, ...visibleSettled]),
-    [runningFiltered, awaitingInputFiltered, endedFiltered, pinnedSettled, visibleSnoozed, visibleSettled, withSendStarts],
+    () => [...runningFiltered, ...awaitingInputFiltered, ...endedFiltered, ...pinnedSettled, ...visibleSnoozed, ...visibleSettled],
+    [runningFiltered, awaitingInputFiltered, endedFiltered, pinnedSettled, visibleSnoozed, visibleSettled],
   );
   // Settled rows live in their own quiet tier: excluded from lane folders' main
   // run and from time buckets, rendered in a per-group settled tail instead.
@@ -5106,6 +5105,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     active: foldBusyLanesActive,
     localSessions: allSessions,
     localBuckets: focusQueueBuckets,
+    localWorkingCount: runningFiltered.length,
     foreignRows: visibleForeignRows,
     foldedForeignLaneIds,
     filingBucketsFor: filingBucketsForForeignSessions,

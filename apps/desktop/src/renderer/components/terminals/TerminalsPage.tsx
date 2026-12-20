@@ -2426,7 +2426,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       <div {...focus.pageProps}>
         {focus.members.length === 0 ? (
           <WorkFocusGridEmpty
-            workingCount={work.runningFiltered.length}
+            workingCount={focus.workingCount}
             playing={active}
           />
         ) : focus.gridSet.sessionIds.length === 1 ? (
@@ -2558,7 +2558,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             onLoadMoreSettled={work.loadMoreSettled}
             snoozedFiltered={work.snoozedFiltered}
             effectiveFilingBuckets={work.effectiveFilingBuckets}
-            allSessionsUnfiltered={work.sessions}
+            allSessionsUnfiltered={work.listSessions}
+            withSendStarts={work.withSendStarts}
             loading={work.loading}
             filterLaneId={work.filterLaneId}
             setFilterLaneId={work.setFilterLaneId}

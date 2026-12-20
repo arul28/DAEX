@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { sessionTurnLive, wakingSessionView } from "../../../shared/sessionStatusPresentation";
 import type { TerminalSessionSummary } from "../../../shared/types";
+import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { parseIsoTimestampCached } from "../../lib/isoTimestampCache";
 import { followCloudQueueWake, pendingCloudSend, subscribeAdeCloudChatQueue } from "../../state/adeCloudChatQueue";
 import { useRootAppStore } from "../../state/appStore";
@@ -11,7 +12,9 @@ function queueStates(starts: readonly ChatSendStart[] | null) {
   return starts?.map((start) => {
     if (!start.viaQueue) return "direct";
     const message = pendingCloudSend(start.sessionId, start.attemptId);
-    return message?.state ?? "inactive";
+    if (!message) return "inactive";
+    if (message.state === "delivered") return "delivered";
+    return message.launchId ? "launch" : "pending";
   }).join(",") ?? "";
 }
 
@@ -25,16 +28,20 @@ export function useWorkSendStarts(enabled: boolean, grid: boolean) {
   const starts = useSyncExternalStore(subscribeChatSendStarts, () => enabled ? getChatSendStarts() : null);
   const snapshot = useSyncExternalStore(subscribeAdeCloudChatQueue, () => queueStates(starts));
   const queued = useMemo(() => snapshot.split(","), [snapshot]);
+  const visible = useDocumentVisible();
   useEffect(() => {
-    if (!grid || !starts || !queued.includes("queued")) return;
+    if (!grid || !starts) return;
     const stops: (() => void)[] = [];
     starts.forEach((start, index) => {
-      if (queued[index] !== "queued") return;
+      // A claimed ("sending") message can still fail or need sign-in.
+      if (queued[index] !== "pending" && !(visible && queued[index] === "launch")) return;
       const message = pendingCloudSend(start.sessionId, start.attemptId);
-      if (message) stops.push(followCloudQueueWake(message.machineKey, message.chatId));
+      if (message) stops.push(followCloudQueueWake(
+        message.machineKey, message.chatId, message.messageId, message.launchId ? message.createdAt : null,
+      ));
     });
     return () => stops.forEach((stop) => stop());
-  }, [grid, queued, starts]);
+  }, [grid, queued, starts, visible]);
   return useMemo(() => {
     const since = new Map(Object.entries(waking ?? {}));
     starts?.forEach((start, index) => {

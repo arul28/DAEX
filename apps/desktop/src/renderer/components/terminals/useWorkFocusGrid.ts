@@ -46,7 +46,9 @@ export function useWorkFocusGrid({
   // report a commit later, and a caller deciding in the commit of the
   // report must see it. Null before any report.
   const reportedIdsRef = useRef<ReadonlySet<string> | null>(null);
-  const reportQueueItems = useCallback((items: readonly WorkFocusQueueItem[]) => {
+  const [workingCount, setWorkingCount] = useState(0);
+  const reportQueueItems = useCallback((items: readonly WorkFocusQueueItem[], count: number) => {
+    setWorkingCount(count);
     reportedIdsRef.current = new Set(items.map(({ session }) => session.id));
     setQueueItems(items);
   }, []);
@@ -292,6 +294,7 @@ export function useWorkFocusGrid({
 
   return {
     setQueueItems: reportQueueItems,
+    workingCount,
     bindingById,
     members,
     /** The tile that owns the keyboard: the picked one, else the first. */
