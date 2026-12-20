@@ -279,6 +279,11 @@ export type ProviderLoginProviderStatus = {
     allowedAt: string | null;
     /** Plain words for the tile, such as "Your DAEX account has a copy of this sign-in, made on Nov 10, 2026. …" */
     message: string;
+    /**
+     * The Google address of the sign-in only the OS store has (`os_store`), as
+     * agy itself names it (`agy login --status`); absent when unknown.
+     */
+    account?: string;
   };
   /** Copilot only: the account has a GitHub login (Settings › Integrations › GitHub) that Copilot uses on ADE Cloud. Absent from an older ADE. */
   gitHubLogin?: boolean;

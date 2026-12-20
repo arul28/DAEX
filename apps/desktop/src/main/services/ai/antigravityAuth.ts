@@ -278,7 +278,8 @@ const KEYRING_CACHE_MS = 30_000;
  */
 const KEYRING_TIMEOUT_CACHE_MS = 10 * 60_000;
 /** `present: null`: the check itself failed (timeout, missing command), so nobody knows. */
-let keyringCache: { at: number; ttlMs: number; present: boolean | null; createdAtMs: number | null } | null = null;
+/** `quiet`: agy reads the item without the OS asking the person (an unlocked Linux keyring; always on macOS and Windows). */
+let keyringCache: { at: number; ttlMs: number; present: boolean | null; createdAtMs: number | null; quiet: boolean } | null = null;
 let keyringInFlight: Promise<boolean> | null = null;
 /** Bumped when the cache is dropped: a check started before then must not refill it. */
 let keyringGeneration = 0;
@@ -295,7 +296,19 @@ type PresenceProbe = {
   notFoundExit?: number;
   /** When the item was created, from the same attribute-only answer (macOS `cdat`); null when it does not say. */
   createdAtMs?: (stdout: string) => number | null;
+  /** Whether reading the item would ask the person nothing; left out: it never asks. */
+  quiet?: (stdout: string) => boolean;
 };
+
+/**
+ * Secret Service `SearchItems` answers `(unlocked, locked)`. An item in the
+ * first list reads without an unlock prompt; one in the second makes the
+ * keyring ask for its password first.
+ */
+function secretServiceItemUnlocked(stdout: string): boolean {
+  const unlocked = /^\s*\(\s*(?:@ao\s*)?\[([^\]]*)\]/.exec(stdout)?.[1] ?? "";
+  return unlocked.includes("/org/freedesktop/secrets/");
+}
 
 /**
  * The `cdat` attribute of a `security find-generic-password` answer (no `-w`,
@@ -367,6 +380,7 @@ function keyringPresenceProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv)
         `{'service': '${ANTIGRAVITY_KEYCHAIN_SERVICE}', 'username': '${ANTIGRAVITY_KEYRING_USER}'}`,
       ],
       present: (stdout) => stdout.includes("objectpath"),
+      quiet: secretServiceItemUnlocked,
     };
   }
   return null;
@@ -392,36 +406,30 @@ export function antigravityKeyringItemExists(
     // No keyring probe is available here (e.g. headless Linux with neither
     // DBUS_SESSION_BUS_ADDRESS nor $XDG_RUNTIME_DIR/bus). Cache `present: null`
     // (unknown, never absent) so capture never deletes an Allowed keyring copy.
-    keyringCache = { at: Date.now(), ttlMs: KEYRING_CACHE_MS, present: null, createdAtMs: null };
+    keyringCache = { at: Date.now(), ttlMs: KEYRING_CACHE_MS, present: null, createdAtMs: null, quiet: false };
     return Promise.resolve(false);
   }
   const generation = keyringGeneration;
+  // One answer, from either spawn path: cached unless a sign-in or sign-out started a new generation meanwhile.
+  // A failed probe is "absent" only on the store's own not-found exit; else unknown.
+  const settle = (stdout: string, failed: boolean, exitCode: number | string | null | undefined, timedOut: boolean): boolean => {
+    const present = !failed ? probe.present(stdout)
+      : probe.notFoundExit !== undefined && exitCode === probe.notFoundExit ? false
+        : null;
+    const createdAtMs = present === true ? probe.createdAtMs?.(stdout) ?? null : null;
+    const quiet = present === true && (probe.quiet?.(stdout) ?? true);
+    if (generation === keyringGeneration) {
+      keyringCache = { at: Date.now(), ttlMs: timedOut ? KEYRING_TIMEOUT_CACHE_MS : KEYRING_CACHE_MS, present, createdAtMs, quiet };
+      keyringInFlight = null;
+    }
+    return present === true;
+  };
   const asked = offThreadSpawnEnabled()
-    ? execFileOffThread(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024, env }).then((result) => {
-        const hasError = Boolean(result.error) || (result.exitCode !== null && result.exitCode !== 0);
-        const present = !hasError ? probe.present(result.stdout)
-          : probe.notFoundExit !== undefined && result.exitCode === probe.notFoundExit ? false
-            : null;
-        const ttlMs = result.timedOut ? KEYRING_TIMEOUT_CACHE_MS : KEYRING_CACHE_MS;
-        const createdAtMs = present === true ? probe.createdAtMs?.(result.stdout) ?? null : null;
-        if (generation === keyringGeneration) {
-          keyringCache = { at: Date.now(), ttlMs, present, createdAtMs };
-          keyringInFlight = null;
-        }
-        return present === true;
-      })
+    ? execFileOffThread(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024, env }).then((result) =>
+        settle(result.stdout, Boolean(result.error) || (result.exitCode !== null && result.exitCode !== 0), result.exitCode, result.timedOut === true))
     : new Promise<boolean>((resolve) => {
         execFile(probe.command, probe.args, { timeout: 2_000, windowsHide: true, maxBuffer: 512 * 1024, env }, (error, stdout) => {
-          const present = !error ? probe.present(String(stdout ?? ""))
-            : probe.notFoundExit !== undefined && error.code === probe.notFoundExit ? false
-              : null;
-          const ttlMs = error?.killed ? KEYRING_TIMEOUT_CACHE_MS : KEYRING_CACHE_MS;
-          const createdAtMs = present === true ? probe.createdAtMs?.(String(stdout ?? "")) ?? null : null;
-          if (generation === keyringGeneration) {
-            keyringCache = { at: Date.now(), ttlMs, present, createdAtMs };
-            keyringInFlight = null;
-          }
-          resolve(present === true);
+          resolve(settle(String(stdout ?? ""), Boolean(error), error?.code, Boolean(error?.killed)));
         });
       });
   keyringInFlight = asked;
@@ -531,9 +539,27 @@ export function peekAntigravityKeyringCreatedAtMs(): number | null {
   return keyringCache?.present === true ? keyringCache.createdAtMs : null;
 }
 
+/** Changes whenever the cached answers are dropped (a sign-in or sign-out here): a cache keyed by it starts over. */
+export function antigravityAuthGeneration(): number {
+  return keyringGeneration;
+}
+
 /** The last keyring answer, without asking again: null before the first, and when the check failed. */
 export function peekAntigravityKeyringPresent(): boolean | null {
   return keyringCache ? keyringCache.present : null;
+}
+
+/**
+ * The keyring holds the item, and agy can read it without the OS asking the
+ * person anything: macOS and Windows, or a Linux keyring that is unlocked.
+ * An answer past its time is checked again first (attributes only, never a
+ * prompt): a keyring locked since then must not be read. `fresh`: just before
+ * agy reads it, a Linux keyring's lock is checked again even within that time.
+ */
+export async function antigravityKeyringReadsQuietly({ fresh = false }: { fresh?: boolean } = {}): Promise<boolean> {
+  if (fresh && process.platform === "linux" && keyringCache && !keyringInFlight) keyringCache = { ...keyringCache, at: 0 };
+  await antigravityKeyringItemExists();
+  return keyringCache?.present === true && keyringCache.quiet;
 }
 
 /** The settings value of a key method, as agy or a user may have written it. */

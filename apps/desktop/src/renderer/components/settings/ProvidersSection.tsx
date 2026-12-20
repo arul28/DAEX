@@ -17,38 +17,25 @@ import type {
   CursorSdkAuthEvent,
   CursorSdkAuthStatus,
 } from "../../../shared/types";
-import type {
-  AcpProviderDiagnostics,
-  OpenCodeProviderAuthMethods,
-} from "../../../shared/types/config";
-import { isUnknownAdeActionMessage, isUnsupportedAdeActionError } from "../../../shared/codedError";
-import { openCodeProviderDisplayName } from "../../../shared/opencodeProviders";
+import type { OpenCodeProviderAuthMethods } from "../../../shared/types/config";
 import { toggleDisabledProvider } from "../../../shared/providerEnablement";
-import {
-  getLocalProviderDefaultEndpoint,
-  LOCAL_PROVIDER_LABELS,
-  type LocalProviderFamily,
-} from "../../../shared/modelRegistry";
-import { AdeCloudEntry, EverywhereGrid, ProviderGrid } from "./providers/ProviderList";
+import { LOCAL_PROVIDER_LABELS, type LocalProviderFamily } from "../../../shared/modelRegistry";
+import { AdeCloudEntry, EverywhereGrid, ProviderGrid, providerSummary } from "./providers/ProviderList";
 import { connectionKeyFor, providerSignIn } from "./providers/providerSignInCommands";
 import { invalidateAiDiscoveryCache } from "../../lib/aiDiscoveryCache";
 import { catalogRefreshProviderOf, refreshRuntimeCatalogsForMachine } from "../shared/ModelPicker/sharedCatalogFetch";
 import { checkProviderSignIn } from "../../lib/providerSignInCheck";
 import { shouldRefreshAiStatusForChatEvent } from "../../lib/aiProviderStatus";
 import { showToast } from "../app/toast/toastStore";
-import {
-  OpenCodeProviderDetailModal,
-  useOpenCodeProviderDetail,
-  type ApiKeySource,
-  type OpenCodeProviderDetail,
-} from "./OpenCodeProviderDetailModal";
+import { OpenCodeProviderDetailModal, useOpenCodeProviderDetail } from "./OpenCodeProviderDetailModal";
 import { SettingsToggle } from "./primitives";
 import "./ProvidersSection.css";
 import { CustomProvidersSection } from "./harnesses/CustomProvidersSection";
 import { setUsageHeaderVisible, useUsageHeaderPreferences } from "../usage/usageHeaderPreferences";
-import { availableProviderDescriptors, providerDescriptor, providerStatusFor } from "./providers/descriptors";
+import { availableProviderDescriptors, providerDescriptor } from "./providers/descriptors";
 import { useProviderAccountCounts } from "./providers/accounts/useProviderInstances";
-import { ProviderDetailPage } from "./providers/ProviderDetailPage";
+import { ProviderDetailPage, type ProviderComputerPart } from "./providers/ProviderDetailPage";
+import { ProviderDetailsBody, ProviderSignInControls } from "./providers/ProviderDetails";
 import type { CursorSignInOutcome } from "./providers/ProviderSignInSheet";
 import { CliSignInSheet, agentCliSignInSupported } from "./providers/CliSignInSheet";
 import { TerminalSignInSheet } from "./providers/TerminalSignInSheet";
@@ -57,96 +44,33 @@ import { useProvidersPlace, useSettingsMachineScope } from "./SettingsMachineSco
 import { useSettingsProjectPin, withProjectSettingsBound } from "./ProjectCopyScope";
 import { PROJECT_AI_CONFIG_ACTION, isMachineScopePin, machineScopeActionAllowed } from "../../../shared/machineScope";
 import { AdeCloudProvidersView } from "./providers/cloud/AdeCloudProvidersView";
-import { acpLoginCommand } from "./providers/acpProviders";
+import { MachineRouted, MachineUnavailableNotice, machineSectionAvailable, useSettingsMachinePage } from "./SettingsMachinesNav";
+import { useHasActiveSignIn } from "./providers/signInTransport";
+import { useProviderComputers } from "./providers/computers/providerComputers";
+import { useAcpDiagnostics } from "./providers/useAcpDiagnostics";
+import {
+  apiKeyProviderLabel,
+  apiKeySourcesOf,
+  apiKeyStoreNoticeOf,
+  buildLocalProviderDrafts,
+  localRuntimeRows,
+  openCodeCatalogOf,
+  connectedOpenCodeProvidersOf,
+  popularOpenCodeProvidersOf,
+  searchOpenCodeProviders,
+} from "./providers/providersStatusModel";
+import { settingsProviderLabel } from "./providers/providerLabels";
+import type { ProjectMachine } from "../../state/projectMachines";
 import { isAgentCliLoginProvider, type AgentCliLoginProvider } from "../../../shared/types";
 
-import {
-  AlertBanner,
-  prettifyProviderId,
-} from "./providers/providerUi";
-import type {
-  AcpSettingsProviderId,
-  LocalProviderDraft,
-  LocalRuntimeRow,
-  ProviderDescriptor,
-  ProvidersViewContext,
-  SettingsProviderId,
-} from "./providers/types";
-import { isAdeAvailable } from "../../lib/adeAvailability";
+import { AlertBanner } from "./providers/providerUi";
+import type { LocalProviderDraft, ProvidersViewContext, SettingsProviderId } from "./providers/types";
 import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
 
 const PROVIDER_STATUS_FAILED = `${BRAND.NAME} couldn't read the provider status.`;
-
-const KIMI_PROVIDER_ID = "kimi-for-coding";
-// Providers that have a tile of their own on this page. OpenCode's inventory
-// also reports them, and listing them again under OpenCode read as a second,
-// half-empty copy ("devin · Connected · 0 models").
-const OPENCODE_CATALOG_EXCLUDED_IDS = new Set(["cursor", "ollama", "lmstudio", "devin"]);
-
-const LOCAL_PROVIDER_SPECS: Array<{
-  provider: LocalProviderFamily;
-  label: string;
-  description: string;
-}> = [
-  { provider: "lmstudio", label: "LM Studio", description: "OpenAI-compatible local server" },
-  { provider: "ollama", label: "Ollama", description: "OpenAI-compatible local server" },
-];
-
-const API_KEY_PROVIDERS: Array<{
-  provider: string;
-  label: string;
-  envVar: string;
-  placeholder: string;
-}> = [
-  { provider: "anthropic", label: "Anthropic", envVar: "ANTHROPIC_API_KEY", placeholder: "sk-ant-..." },
-  { provider: "openai", label: "OpenAI", envVar: "OPENAI_API_KEY", placeholder: "sk-..." },
-  { provider: "google", label: "Google AI", envVar: "GOOGLE_API_KEY", placeholder: "AIza..." },
-  { provider: "mistral", label: "Mistral", envVar: "MISTRAL_API_KEY", placeholder: "mistral-..." },
-  { provider: "deepseek", label: "DeepSeek", envVar: "DEEPSEEK_API_KEY", placeholder: "sk-..." },
-  { provider: "xai", label: "xAI", envVar: "XAI_API_KEY", placeholder: "xai-..." },
-  { provider: "groq", label: "Groq", envVar: "GROQ_API_KEY", placeholder: "gsk_..." },
-  { provider: "together", label: "Together AI", envVar: "TOGETHER_API_KEY", placeholder: "tg_..." },
-  { provider: "openrouter", label: "OpenRouter", envVar: "OPENROUTER_API_KEY", placeholder: "sk-or-..." },
-  { provider: "moonshotai", label: "Moonshot AI", envVar: "MOONSHOT_API_KEY", placeholder: "sk-..." },
-];
-
-/** "12 coding agents · 3 ready, 2 need you", or "Checking…" before the first answer. */
-function providerSummary(descriptors: ProviderDescriptor[], ctx: ProvidersViewContext): string {
-  if (ctx.status == null) return `${descriptors.length} coding agents · checking…`;
-  const states = descriptors.map((descriptor) => providerStatusFor(descriptor, ctx).state);
-  const ready = states.filter((state) => state === "connected").length;
-  const asking = states.filter((state) => state === "sign-in" || state === "unknown" || state === "attention").length;
-  return [
-    `${descriptors.length} coding agents`,
-    [`${ready} ready`, asking > 0 ? `${asking} need${asking === 1 ? "s" : ""} you` : null].filter(Boolean).join(", "),
-  ].join(" · ");
-}
-
-function buildLocalProviderDrafts(
-  snapshot: ProjectConfigSnapshot | null | undefined,
-  status: AiSettingsStatus | null | undefined,
-): Record<LocalProviderFamily, LocalProviderDraft> {
-  const configured = snapshot?.effective.ai?.localProviders ?? {};
-  return Object.fromEntries(
-    LOCAL_PROVIDER_SPECS.map((spec) => {
-      const runtimeConnection = status?.runtimeConnections?.[spec.provider];
-      const providerConfig = configured[spec.provider];
-      return [spec.provider, {
-        enabled: providerConfig?.enabled ?? true,
-        endpoint:
-          (typeof providerConfig?.endpoint === "string" && providerConfig.endpoint.trim().length
-            ? providerConfig.endpoint.trim()
-            : runtimeConnection?.endpoint?.trim())
-          ?? getLocalProviderDefaultEndpoint(spec.provider),
-        autoDetect: providerConfig?.autoDetect ?? true,
-        preferredModelId: typeof providerConfig?.preferredModelId === "string" ? providerConfig.preferredModelId : "",
-      }];
-    }),
-  ) as Record<LocalProviderFamily, LocalProviderDraft>;
-}
 
 type ProvidersSectionProps = {
   /** `?provider=<id>` — which provider's page to show, if any. */
@@ -156,6 +80,9 @@ type ProvidersSectionProps = {
   /** `#ai-harnesses` — scroll the Custom section into view on mount. */
   harnessesParam?: boolean;
 };
+
+/** What another computer's part of a provider's page draws (`ProviderOnComputer`). */
+const PART_VIEW = { details: ProviderDetailsBody, signin: ProviderSignInControls } as const;
 
 function toastActionError(title: string, err: unknown): void {
   showToast({ tone: "error", title, message: plainErrorText(err, "That didn't work.") });
@@ -173,16 +100,52 @@ export function ProvidersSection(props: ProvidersSectionProps = {}) {
   return <MachineProvidersSection {...props} />;
 }
 
+/**
+ * A part of a provider's page on another of the person's computers (its
+ * Details, or a sign-in there): that computer's own scope (its machine route,
+ * held while a sign-in runs there), and its own status, sheets and errors.
+ * Nothing it does can fall through to This computer.
+ */
+function ProviderOnComputer({ providerId, machine, part }: { providerId: string; machine: ProjectMachine; part: ProviderComputerPart }) {
+  const page = useSettingsMachinePage(machine);
+  // Only a sign-in on this computer holds its part: another computer's sign-in can't keep it on screen.
+  const hasActiveSignIn = useHasActiveSignIn(machine.machineId);
+  const titles = [settingsProviderLabel(providerId) ?? "These settings"];
+  if (!page) return null;
+  if (!machineSectionAvailable("machine", page) && !hasActiveSignIn) {
+    return <MachineUnavailableNotice machine={page} unavailableTitles={titles} />;
+  }
+  return (
+    <MachineRouted page={page} titles={titles} holdWhileActiveSignIn={hasActiveSignIn}>
+      <MachineProvidersSection providerParam={providerId} part={part} />
+    </MachineRouted>
+  );
+}
+
+/**
+ * `part`: the whole Providers page, or one part of a provider's page about the
+ * scope's computer, rendered by `ProviderOnComputer` under that computer's
+ * scope (no list, no Custom section).
+ */
 function MachineProvidersSection({
   providerParam = null,
   onProviderChange,
   harnessesParam = false,
-}: ProvidersSectionProps) {
+  part = "page",
+}: ProvidersSectionProps & { part?: "page" | ProviderComputerPart }) {
   const usageHeaderPreferences = useUsageHeaderPreferences();
   // The machine whose providers this page shows. Every runtime call below
-  // carries `pin` (null = the tab's binding); the page is
-  // remounted per machine, so a pin never changes under a live closure.
-  const { pin, isThisMachine, machineName } = useSettingsMachineScope();
+  // carries its pin (null = the tab's binding), read through `pinRef`; the
+  // page is remounted per machine, so a pin never changes under a live closure.
+  const { pin, isThisMachine, machineName, machineId } = useSettingsMachineScope();
+  // On a provider's page, its read of every computer: a change in another computer's part is news there too.
+  const pageComputers = useProviderComputers();
+  const pageComputersRef = useRef(pageComputers);
+  pageComputersRef.current = pageComputers;
+  // Callbacks read the pin through a ref, and effects restart only when its key changes.
+  const pinKey = pin?.key ?? null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   // The AI config on this machine (local model servers, custom slugs, and the
   // providers turned off, which count for every project there) is saved
   // through a project: it goes to this repository's copy there, never the machine route (which
@@ -226,12 +189,7 @@ function MachineProvidersSection({
   const [cursorLoginBusy, setCursorLoginBusy] = useState(false);
   const [cursorLoginUrl, setCursorLoginUrl] = useState<string | null>(null);
   const [savingDisabledFor, setSavingDisabledFor] = useState<SettingsProviderId | null>(null);
-  // ACP CLI facts. Loaded when a provider's page opens, because reading them
-  // spawns the CLI — see `acpProviderDiagnostics` in main.
-  const [acpDiagnostics, setAcpDiagnostics] = useState<Partial<Record<AcpSettingsProviderId, AcpProviderDiagnostics>>>({});
-  const [acpDiagnosticsBusy, setAcpDiagnosticsBusy] = useState<AcpSettingsProviderId | null>(null);
-  const [acpDoctorBusy, setAcpDoctorBusy] = useState<AcpSettingsProviderId | null>(null);
-  const [acpDiagnosticsError, setAcpDiagnosticsError] = useState<Partial<Record<AcpSettingsProviderId, string>>>({});
+  const { acpDiagnostics, acpDiagnosticsBusy, acpDoctorBusy, acpDiagnosticsError, loadAcpDiagnostics, runAcpDoctor } = useAcpDiagnostics(pin);
   /** The sign-in sheet the tiles and the terminal fallbacks open: the headless CLI login, or a terminal. */
   const [signInRequest, setSignInRequest] = useState<
     { kind: "cli"; provider: AgentCliLoginProvider; expectedAccount: string | null } | { kind: "terminal"; provider: SettingsProviderId } | null
@@ -285,7 +243,7 @@ function MachineProvidersSection({
     const statusRead = window.ade.ai.getStatus({
       force: options?.force === true,
       refreshOpenCodeInventory: options?.refreshOpenCodeInventory === true,
-    }, pin).then(
+    }, pinRef.current).then(
       (next) => {
         statusKnownRef.current = true;
         setStatusLoadError(null);
@@ -313,11 +271,11 @@ function MachineProvidersSection({
         return null;
       },
     );
-    const keysRead = window.ade.ai.listApiKeys(pin).then(
+    const keysRead = window.ade.ai.listApiKeys(pinRef.current).then(
       (next) => setStoredProviders(next.map((entry) => entry.trim().toLowerCase()).filter(Boolean)),
       reportError,
     );
-    const cursorRead = window.ade.ai.cursorAuthStatus(pin).then(
+    const cursorRead = window.ade.ai.cursorAuthStatus(pinRef.current).then(
       (next) => {
         if (!next) return;
         setCursorAuth(next);
@@ -338,14 +296,17 @@ function MachineProvidersSection({
     // background. An OpenCode inventory read re-probes OpenCode there as well.
     if (nextStatus && (options?.force || options?.refreshOpenCodeInventory)) {
       const catalogProvider = options.refreshOpenCodeInventory ? "opencode" : catalogRefreshProviderOf(options.refreshProvider);
-      void refreshRuntimeCatalogsForMachine(pin, catalogProvider ? { refreshProvider: catalogProvider } : undefined);
+      void refreshRuntimeCatalogsForMachine(pinRef.current, catalogProvider ? { refreshProvider: catalogProvider } : undefined);
     }
+    // Another computer's Details or sign-in: a sign-in that finished there also
+    // changes what the page's Accounts box and banner show of that computer.
+    if (nextStatus && options?.force && part !== "page") void pageComputersRef.current?.signIns.askAgain([machineId]);
     return nextStatus;
-  }, [editingLocalProvider, pin, projectCall, projectConfigEditable, projectPin, savingLocalProvider]);
+  }, [editingLocalProvider, machineId, part, projectCall, projectConfigEditable, projectPin, savingLocalProvider]);
 
   const loadAuthMethods = useCallback(async () => {
     try {
-      const result = await window.ade.ai.opencodeAuthMethods(pin);
+      const result = await window.ade.ai.opencodeAuthMethods(pinRef.current);
       setAuthMethods(result.methods ?? {});
       setAuthMethodsError(null);
     } catch (err) {
@@ -353,14 +314,15 @@ function MachineProvidersSection({
       // wipe SuperGrok / ChatGPT OAuth rows mid-session.
       setAuthMethodsError(plainErrorText(err, `${BRAND.NAME} couldn't read the sign-in options.`));
     }
-  }, [pin]);
+  }, []);
 
   useEffect(() => {
     // Cold paint is the plain status read: saved logins off disk and the
     // caches the main process already holds. It starts no CLI, agent or
     // server, so the page draws without waiting on any of them.
     void refreshStatus();
-    void loadAuthMethods();
+    // Another computer's part asks for OpenCode's sign-in options only on OpenCode's page.
+    if (part === "page" || providerParam === "opencode") void loadAuthMethods();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -381,6 +343,14 @@ function MachineProvidersSection({
   // pinned feed at its live head and drop a "success" emitted in between.
   const refreshStatusRef = useRef(refreshStatus);
   refreshStatusRef.current = refreshStatus;
+  // Another computer's Details: a sign-in or sign-out the page ran there changes this status.
+  const detailsRevision = part === "details" ? pageComputers?.detailsRevision ?? 0 : 0;
+  const seenRevisionRef = useRef(detailsRevision);
+  useEffect(() => {
+    if (seenRevisionRef.current === detailsRevision) return;
+    seenRevisionRef.current = detailsRevision;
+    void refreshStatusRef.current({ force: true, silent: true });
+  }, [detailsRevision]);
   useEffect(() => {
     const unsubscribe = window.ade.ai.onCursorAuthStatus((event: CursorSdkAuthEvent) => {
       if (event.url) setCursorLoginUrl(event.url);
@@ -399,9 +369,9 @@ function MachineProvidersSection({
       if (event.state === "success") {
         showToast({ tone: "success", title: event.email ? `Signed in as ${event.email}` : "Signed in with Cursor" });
       }
-    }, pin);
+    }, pinRef.current);
     return unsubscribe;
-  }, [pin]);
+  }, [pinKey]);
 
   useEffect(() => {
     // A convenience refresh when this machine's chats change model state.
@@ -435,78 +405,19 @@ function MachineProvidersSection({
   const isInitialCheckInFlight = status == null;
   const opencodeProviders = useMemo(() => status?.opencodeProviders ?? [], [status?.opencodeProviders]);
 
-  const apiKeySources = useMemo(() => {
-    const map = new Map<string, ApiKeySource>();
-    const sourceForKey = (source: string | undefined): ApiKeySource | null =>
-      source === "store" || source === "env" || source === "config" ? source : null;
-    for (const entry of detectedAuth) {
-      const source = sourceForKey(entry.source);
-      if (entry.type === "api-key" && entry.provider && source) {
-        map.set(entry.provider.toLowerCase(), source);
-      } else if (entry.type === "openrouter" && source) {
-        map.set("openrouter", source);
-      }
-    }
-    return map;
-  }, [detectedAuth]);
+  const apiKeySources = useMemo(() => apiKeySourcesOf(detectedAuth), [detectedAuth]);
 
   const hasKeyFor = useCallback(
     (providerId: string) => apiKeySources.has(providerId) || storedProviders.includes(providerId),
     [apiKeySources, storedProviders],
   );
 
-  const localRuntimes = useMemo((): LocalRuntimeRow[] => {
-    const availableModelIds = status?.availableModelIds ?? [];
-    const runtimeConnections = status?.runtimeConnections ?? {};
-    return LOCAL_PROVIDER_SPECS.map((spec) => {
-      const runtimeConnection = runtimeConnections[spec.provider] ?? null;
-      const detected = detectedAuth.find(
-        (entry): entry is { type: "local"; provider: LocalProviderFamily; endpoint: string } =>
-          entry.type === "local" && entry.provider === spec.provider,
-      ) ?? null;
-      const modelIds = runtimeConnection?.loadedModelIds?.length
-        ? runtimeConnection.loadedModelIds.filter((rawId) => String(rawId ?? "").trim().startsWith(`${spec.provider}/`))
-        : availableModelIds.filter((rawId) => String(rawId ?? "").trim().startsWith(`${spec.provider}/`));
-      return {
-        ...spec,
-        endpoint: runtimeConnection?.endpoint ?? detected?.endpoint ?? getLocalProviderDefaultEndpoint(spec.provider),
-        health: runtimeConnection?.health ?? null,
-        blocker: runtimeConnection?.blocker ?? null,
-        runtimeAvailable: runtimeConnection?.runtimeAvailable ?? false,
-        detected,
-        modelIds,
-        hasModels: modelIds.length > 0,
-      };
-    });
-  }, [detectedAuth, status?.availableModelIds, status?.runtimeConnections]);
+  const localRuntimes = useMemo(
+    () => localRuntimeRows(status?.availableModelIds ?? [], status?.runtimeConnections ?? {}, detectedAuth),
+    [detectedAuth, status?.availableModelIds, status?.runtimeConnections],
+  );
 
-  const apiKeyStoreNotice = useMemo((): { tone: "warning" | "info"; message: string } | null => {
-    const warning = (message: string) => ({ tone: "warning" as const, message });
-    if (status?.apiKeyStore?.legacyPlaintextDetected) {
-      return warning(`Legacy plaintext API keys were detected in secrets/api-keys.json in this project's data folder. ${BRAND.NAME} now uses encrypted safeStorage, and plaintext keys are no longer loaded. Re-enter any keys you still need.`);
-    }
-    if (status?.apiKeyStore?.macosKeychainError) {
-      return warning(status.apiKeyStore.macosKeychainError);
-    }
-    // Until the OS credential store answers, ADE has not tried to read the
-    // keys yet, so neither failure message below would be true.
-    if (status?.apiKeyStore?.secureStorageChecking) {
-      return {
-        tone: "info",
-        message: `${BRAND.NAME} is waiting for the system keychain. Your saved API keys show here after you answer its prompt.`,
-      };
-    }
-    if (status?.apiKeyStore?.decryptionFailed) {
-      if (status.apiKeyStore.macosKeychainAvailable) {
-        return warning("An older encrypted API key file could not be decrypted from this app identity. New keys are stored in macOS Keychain; re-enter any missing keys.");
-      }
-      return warning("Encrypted API keys exist but could not be decrypted on this machine. Re-enter the affected keys to continue using them.");
-    }
-    if (status?.apiKeyStore?.secureStorageAvailable === false) {
-      return warning(`OS secure storage is unavailable, so ${BRAND.NAME} cannot persist API keys locally right now.`);
-    }
-    return null;
-  }, [status?.apiKeyStore]);
+  const apiKeyStoreNotice = useMemo(() => apiKeyStoreNoticeOf(status?.apiKeyStore), [status?.apiKeyStore]);
   const visibleApiKeyStoreNotice =
     apiKeyStoreNotice && dismissedApiKeyStoreWarning !== apiKeyStoreNotice.message
       ? apiKeyStoreNotice
@@ -525,119 +436,22 @@ function MachineProvidersSection({
     return () => window.removeEventListener("focus", onFocus);
   }, [pageShown, secureStorageChecking]);
 
-  // Unified OpenCode provider catalog: inventory + auth methods + known API key rows.
-  const openCodeCatalog = useMemo((): OpenCodeProviderDetail[] => {
-    const byId = new Map<string, OpenCodeProviderDetail>();
-    const inventoryById = new Map(
-      opencodeProviders.map((p) => [p.id, p] as const),
-    );
-    const apiById = new Map(API_KEY_PROVIDERS.map((p) => [p.provider, p] as const));
-
-    const upsert = (id: string, patch: Partial<OpenCodeProviderDetail> = {}) => {
-      if (OPENCODE_CATALOG_EXCLUDED_IDS.has(id)) return;
-      const apiSpec = apiById.get(id);
-      const inventory = inventoryById.get(id);
-      const prev = byId.get(id);
-      const methods = patch.methods ?? prev?.methods ?? authMethods?.[id] ?? [];
-      byId.set(id, {
-        id,
-        name: patch.name ?? prev?.name ?? inventory?.name ?? apiSpec?.label ?? prettifyProviderId(id),
-        methods,
-        connected: patch.connected ?? prev?.connected ?? inventory?.connected === true,
-        signedIn: patch.signedIn ?? prev?.signedIn ?? inventory?.signedIn === true,
-        hasKey: hasKeyFor(id) || Boolean(patch.credentialSource ?? prev?.credentialSource ?? inventory?.credentialSource),
-        modelCount: patch.modelCount ?? prev?.modelCount ?? inventory?.modelCount,
-        envVars: patch.envVars
-          ?? prev?.envVars
-          ?? (inventory?.envVars?.length ? inventory.envVars : undefined)
-          ?? (apiSpec?.envVar ? [apiSpec.envVar] : undefined),
-        credentialSource: patch.credentialSource
-          ?? prev?.credentialSource
-          ?? inventory?.credentialSource,
-        verificationSupported: patch.verificationSupported
-          ?? prev?.verificationSupported
-          ?? (apiSpec ? true : undefined),
-        envVar: patch.envVar
-          ?? prev?.envVar
-          ?? (inventory?.envVars?.length === 1 ? inventory.envVars[0] : undefined)
-          ?? apiSpec?.envVar,
-        placeholder: patch.placeholder ?? prev?.placeholder ?? apiSpec?.placeholder,
-      });
-    };
-
-    for (const p of opencodeProviders) {
-      upsert(p.id, {
-        // The host names OpenCode's own services; a summary from an older
-        // host still carries OpenCode's name for them.
-        name: openCodeProviderDisplayName(p.id, p.name),
-        modelCount: p.modelCount,
-        connected: p.connected,
-        signedIn: p.signedIn === true,
-        envVars: p.envVars,
-      });
-    }
-    for (const [id, methods] of Object.entries(authMethods ?? {})) {
-      upsert(id, { methods });
-    }
-    for (const api of API_KEY_PROVIDERS) {
-      upsert(api.provider, {
-        name: api.label,
-        envVar: api.envVar,
-        envVars: [api.envVar],
-        placeholder: api.placeholder,
-      });
-    }
-    // Kimi for Coding is ADE's known API-key path; keep OpenCode-advertised methods if present.
-    const kimiInventory = inventoryById.get(KIMI_PROVIDER_ID);
-    upsert(KIMI_PROVIDER_ID, {
-      name: "Kimi for Coding",
-      envVar: "KIMI_API_KEY",
-      envVars: ["KIMI_API_KEY"],
-      placeholder: "sk-…",
-      connected: kimiInventory?.connected === true || hasKeyFor(KIMI_PROVIDER_ID),
-    });
-
-    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
-  }, [authMethods, opencodeProviders, hasKeyFor]);
-
-  const openCodeCatalogById = useMemo(
-    () => new Map(openCodeCatalog.map((row) => [row.id, row] as const)),
-    [openCodeCatalog],
+  const openCodeCatalog = useMemo(
+    () => openCodeCatalogOf(opencodeProviders, authMethods, hasKeyFor),
+    [authMethods, opencodeProviders, hasKeyFor],
   );
 
-  // A provider OpenCode reports as connected stays visible even when it has no
-  // models yet, so the user can inspect its status. A stored key also stays visible.
-  const connectedOpenCodeProviders = useMemo(
-    () => openCodeCatalog.filter((p) => p.hasKey || p.connected),
-    [openCodeCatalog],
+  const connectedOpenCodeProviders = useMemo(() => connectedOpenCodeProvidersOf(openCodeCatalog), [openCodeCatalog]);
+
+  const popularOpenCodeProviders = useMemo(
+    () => popularOpenCodeProvidersOf(openCodeCatalog, authMethods),
+    [openCodeCatalog, authMethods],
   );
 
-  const popularOpenCodeProviders = useMemo(() => {
-    const popularIds = [
-      ...API_KEY_PROVIDERS.map((p) => p.provider),
-      ...Object.keys(authMethods ?? {}).filter((id) => authMethods?.[id]?.some((m) => m.type === "oauth" || m.type === "cloud")),
-      KIMI_PROVIDER_ID,
-    ];
-    const connectedIds = new Set(
-      openCodeCatalog.filter((p) => p.connected || p.hasKey).map((p) => p.id),
-    );
-    const seen = new Set<string>();
-    const list: OpenCodeProviderDetail[] = [];
-    for (const id of popularIds) {
-      if (seen.has(id) || connectedIds.has(id)) continue;
-      seen.add(id);
-      const row = openCodeCatalogById.get(id);
-      if (row) list.push(row);
-    }
-    return list;
-  }, [openCodeCatalog, openCodeCatalogById, authMethods]);
-
-  const searchableOpenCodeProviders = useMemo(() => {
-    const query = providerSearch.trim().toLowerCase();
-    return openCodeCatalog
-      .filter((p) => !query || p.id.toLowerCase().includes(query) || p.name.toLowerCase().includes(query))
-      .sort((a, b) => (b.modelCount ?? 0) - (a.modelCount ?? 0));
-  }, [openCodeCatalog, providerSearch]);
+  const searchableOpenCodeProviders = useMemo(
+    () => searchOpenCodeProviders(openCodeCatalog, providerSearch),
+    [openCodeCatalog, providerSearch],
+  );
 
   const { provider: detailProvider, signInVia: detailSignInVia } = useOpenCodeProviderDetail(
     detailProviderId,
@@ -651,17 +465,14 @@ function MachineProvidersSection({
   const deleteApiKey = useCallback(async (provider: string, options?: { alsoOpenCode?: boolean }) => {
     try {
       if (options?.alsoOpenCode) {
-        const result = await window.ade.ai.clearOpencodeProviderKey({ providerId: provider }, pin);
+        const result = await window.ade.ai.clearOpencodeProviderKey({ providerId: provider }, pinRef.current);
         if (!result.ok) {
           throw new Error(result.error || "OpenCode could not remove the provider key.");
         }
       }
-      await window.ade.ai.deleteApiKey(provider, pin);
+      await window.ade.ai.deleteApiKey(provider, pinRef.current);
       invalidateAiDiscoveryCache();
-      const label =
-        API_KEY_PROVIDERS.find((row) => row.provider === provider)?.label
-        ?? (provider === KIMI_PROVIDER_ID ? "Kimi for Coding" : prettifyProviderId(provider));
-      showToast({ tone: "success", title: `${label} disconnected` });
+      showToast({ tone: "success", title: `${apiKeyProviderLabel(provider)} disconnected` });
       setVerificationByProvider((prev) => {
         const next = { ...prev };
         delete next[provider];
@@ -673,7 +484,7 @@ function MachineProvidersSection({
       // Re-throw so nested modals (detail overlay) can show the failure in-dialog.
       throw err instanceof Error ? err : new Error(String(err));
     }
-  }, [pin, refreshStatus]);
+  }, [refreshStatus]);
 
   const verifyApiKey = useCallback(async (provider: string) => {
     setVerifyingProvider(provider);
@@ -684,7 +495,7 @@ function MachineProvidersSection({
     });
     try {
       invalidateAiDiscoveryCache();
-      const result = await window.ade.ai.verifyApiKey(provider, pin);
+      const result = await window.ade.ai.verifyApiKey(provider, pinRef.current);
       invalidateAiDiscoveryCache();
       await refreshStatus({ force: true, refreshOpenCodeInventory: true });
       setVerificationByProvider((prev) => ({ ...prev, [provider]: result }));
@@ -698,12 +509,12 @@ function MachineProvidersSection({
     } finally {
       setVerifyingProvider(null);
     }
-  }, [pin, refreshStatus]);
+  }, [refreshStatus]);
 
   const loginWithCursor = useCallback(async (): Promise<CursorSignInOutcome> => {
     setCursorLoginBusy(true);
     try {
-      const result = await window.ade.ai.cursorAuthLogin(pin);
+      const result = await window.ade.ai.cursorAuthLogin(pinRef.current);
       if (!result.ok) {
         showToast({ tone: "error", title: "Cursor sign-in failed", message: result.error || undefined });
         return { ok: false, error: result.error || "Cursor sign-in failed." };
@@ -711,7 +522,7 @@ function MachineProvidersSection({
       setVerifyingProvider("cursor");
       invalidateAiDiscoveryCache();
       // The key check is Cursor's sign-in check: it asks Cursor itself.
-      const verification = await window.ade.ai.verifyApiKey("cursor", pin);
+      const verification = await window.ade.ai.verifyApiKey("cursor", pinRef.current);
       invalidateAiDiscoveryCache();
       await refreshStatus({ force: true, refreshProvider: "cursor" });
       setVerificationByProvider((prev) => ({ ...prev, cursor: verification }));
@@ -740,11 +551,11 @@ function MachineProvidersSection({
       setCursorLoginBusy(false);
       setVerifyingProvider(null);
     }
-  }, [pin, refreshStatus]);
+  }, [refreshStatus]);
 
   const logoutCursor = useCallback(async () => {
     try {
-      const result = await window.ade.ai.cursorAuthLogout(pin);
+      const result = await window.ade.ai.cursorAuthLogout(pinRef.current);
       if (!result.ok) {
         showToast({ tone: "error", title: "Cursor sign-out failed", message: result.error || undefined });
         return;
@@ -765,36 +576,36 @@ function MachineProvidersSection({
     } catch (err) {
       toastActionError("Couldn't sign out of Cursor", err);
     }
-  }, [pin, refreshStatus]);
+  }, [refreshStatus]);
 
   const cancelCursorLogin = useCallback(async () => {
     try {
-      await window.ade.ai.cursorAuthCancel(pin);
+      await window.ade.ai.cursorAuthCancel(pinRef.current);
     } catch (err) {
       toastActionError("Couldn't cancel Cursor sign-in", err);
     } finally {
       setCursorLoginBusy(false);
     }
-  }, [pin]);
+  }, []);
 
   const handleRefreshCatalog = useCallback(async () => {
     setRefreshingCatalog(true);
     try {
-      await window.ade.ai.refreshModelsDev(pin);
+      await window.ade.ai.refreshModelsDev(pinRef.current);
       await refreshStatus({ force: true, refreshOpenCodeInventory: true });
     } catch (err) {
       toastActionError("Couldn't refresh the model catalog", err);
     } finally {
       setRefreshingCatalog(false);
     }
-  }, [pin, refreshStatus]);
+  }, [refreshStatus]);
 
   const handleSubscriptionConnected = useCallback(async (providerId: string, providerName: string) => {
     const before = status?.availableModelIds?.length ?? 0;
     // OpenCode's own sign-in check asks its server for the provider list again
     // on the page's machine (what the inventory refresh here did), drops the
     // renderer's caches, and records the verdict; the read after it is fresh.
-    const check = await checkProviderSignIn("opencode", pin);
+    const check = await checkProviderSignIn("opencode", pinRef.current);
     setSignInChecks((prev) => ({ ...prev, opencode: check }));
     const next = await refreshStatus({ force: true });
     void loadAuthMethods();
@@ -807,7 +618,7 @@ function MachineProvidersSection({
       title: `${providerName} connected`,
       message: `${modelCount} model${modelCount === 1 ? "" : "s"} added`,
     });
-  }, [status?.availableModelIds, refreshStatus, loadAuthMethods, pin]);
+  }, [status?.availableModelIds, refreshStatus, loadAuthMethods]);
 
   const saveCustomModelSlugs = useCallback(async () => {
     const slugs = customModelSlugs.split(",").map((s) => s.trim()).filter(Boolean);
@@ -908,74 +719,6 @@ function MachineProvidersSection({
     }
   }, [projectCall, projectPin, projectConfigSnapshot, refreshStatus]);
 
-  const loadAcpDiagnostics = useCallback(async (provider: AcpSettingsProviderId) => {
-    const read = window.ade.ai.acpProviderDiagnostics;
-    if (!isAdeAvailable(read)) return;
-    setAcpDiagnosticsBusy(provider);
-    try {
-      const result = await read({ provider }, pin);
-      setAcpDiagnostics((prev) => ({ ...prev, [provider]: result }));
-      setAcpDiagnosticsError((prev) => {
-        const next = { ...prev };
-        delete next[provider];
-        return next;
-      });
-    } catch (err) {
-      setAcpDiagnosticsError((prev) => ({
-        ...prev,
-        [provider]: plainErrorText(err, `${BRAND.NAME} couldn't read the diagnostics.`),
-      }));
-    } finally {
-      setAcpDiagnosticsBusy((current) => (current === provider ? null : current));
-    }
-  }, [pin]);
-
-  const runAcpDoctor = useCallback(async (provider: AcpSettingsProviderId) => {
-    // The person's own action (`ai.runAcpProviderDoctor`): it wakes a sleeping
-    // cloud computer, which the page-open read (a background write) never does.
-    const runDoctor = window.ade.ai.runAcpProviderDoctor;
-    const read = window.ade.ai.acpProviderDiagnostics;
-    if (!isAdeAvailable(runDoctor) && !isAdeAvailable(read)) {
-      setAcpDiagnosticsError((prev) => ({ ...prev, [provider]: "This window cannot run provider diagnostics." }));
-      return;
-    }
-    setAcpDoctorBusy(provider);
-    try {
-      let result;
-      if (isAdeAvailable(runDoctor)) {
-        try {
-          result = await runDoctor({ provider }, pin);
-        } catch (error) {
-          // A machine on an older ADE has no `runAcpProviderDoctor`: the old
-          // doctor run still works there (it just doesn't wake a sleeping one).
-          // Only the runtime's own "no such action" answer for this one action
-          // (`Action 'ai.runAcpProviderDoctor' is not callable.`, `Unknown ADE action: …`).
-          const message = error instanceof Error ? error.message : String(error);
-          const unknownAction = message.includes("ai.runAcpProviderDoctor")
-            && (isUnsupportedAdeActionError(error) || isUnknownAdeActionMessage(message));
-          if (!isAdeAvailable(read) || !unknownAction) throw error;
-          console.warn("[providers] doctor fell back to the older diagnostics action", { provider, message });
-          result = await read({ provider, runDoctor: true }, pin);
-        }
-      } else {
-        result = await read!({ provider, runDoctor: true }, pin);
-      }
-      setAcpDiagnostics((prev) => ({ ...prev, [provider]: result }));
-      setAcpDiagnosticsError((prev) => {
-        const next = { ...prev };
-        delete next[provider];
-        return next;
-      });
-    } catch (err) {
-      setAcpDiagnosticsError((prev) => ({
-        ...prev,
-        [provider]: plainErrorText(err, `${BRAND.NAME} couldn't run the diagnostics.`),
-      }));
-    } finally {
-      setAcpDoctorBusy((current) => (current === provider ? null : current));
-    }
-  }, [pin]);
-
   const openSignIn = useCallback((provider: SettingsProviderId) => {
     if (isAgentCliLoginProvider(provider) && agentCliSignInSupported()) {
       setSignInRequest({
@@ -994,14 +737,14 @@ function MachineProvidersSection({
   const verifySignIn = useCallback(async (provider: SettingsProviderId): Promise<AiProviderSignInCheck> => {
     setSignInCheckBusy(provider);
     try {
-      const check = await checkProviderSignIn(provider, pin);
+      const check = await checkProviderSignIn(provider, pinRef.current);
       setSignInChecks((prev) => ({ ...prev, [provider]: check }));
       await refreshStatus({ force: true, silent: true, refreshProvider: provider });
       return check;
     } finally {
       setSignInCheckBusy((current) => (current === provider ? null : current));
     }
-  }, [pin, refreshStatus]);
+  }, [refreshStatus]);
 
   // No OpenCode catalog cached yet (first run, or a cache from an older
   // layout): the provider list is only the fallback names until OpenCode's
@@ -1019,11 +762,12 @@ function MachineProvidersSection({
   // carries the machine scope's own (empty) lists, and a write is a whole
   // list, so it may only be built from the project's.
   const projectConfigLoaded = projectConfigEditable && projectConfigSnapshot != null;
+  const machineScoped = isMachineScopePin(pin);
   const viewStatus = useMemo((): AiSettingsStatus | null => {
-    if (!status || !projectConfigLoaded || !isMachineScopePin(pin)) return status;
+    if (!status || !projectConfigLoaded || !machineScoped) return status;
     const ai = projectConfigSnapshot?.effective.ai;
     return { ...status, customProviders: ai?.customProviders ?? [], customModelSlugs: ai?.customModelSlugs ?? [] };
-  }, [pin, projectConfigLoaded, projectConfigSnapshot, status]);
+  }, [machineScoped, projectConfigLoaded, projectConfigSnapshot, status]);
   const ctx = useMemo((): ProvidersViewContext => ({
     status: viewStatus,
     projectConfigSnapshot,
@@ -1110,23 +854,16 @@ function MachineProvidersSection({
     ? descriptors.find((descriptor) => descriptor.id === selectedProviderId) ?? null
     : null;
 
-  // Opening an ACP provider's page is what pays for its CLI facts. Loading them
-  // for the grid would spawn four CLIs to draw four tiles.
-  const selectedAcpProvider = selectedDescriptor && acpLoginCommand(selectedDescriptor.id)
-    ? (selectedDescriptor.id as AcpSettingsProviderId)
-    : null;
-  // Only a page about one computer shows them.
-  useEffect(() => {
-    if (!selectedAcpProvider || place === "everywhere") return;
-    if (acpDiagnostics[selectedAcpProvider]) return;
-    void loadAcpDiagnostics(selectedAcpProvider);
-  }, [acpDiagnostics, loadAcpDiagnostics, place, selectedAcpProvider]);
+  // An ACP provider's CLI facts are read by the computer's panel on its page
+  // (`ProviderDetailPage`), never for the grid: that would spawn four CLIs to
+  // draw four tiles.
 
   const Grid = place === "everywhere" ? EverywhereGrid : ProviderGrid;
   const cloudOn = useAdeCloudEnabled();
 
   const terminalSignIn = signInRequest?.kind === "terminal" ? providerSignIn(signInRequest.provider) : null;
 
+  const PartView = part === "page" ? null : PART_VIEW[part];
   return (
     // The `ai-providers` anchor lives on the section below. This wrapper is
     // layout only — giving it the id too would put the anchor in the DOM twice.
@@ -1143,11 +880,16 @@ function MachineProvidersSection({
         />
       )}
 
-      {selectedDescriptor ? (
+      {selectedDescriptor && PartView ? (
+        <PartView descriptor={selectedDescriptor} ctx={ctx} />
+      ) : selectedDescriptor ? (
         <div id={`ai-provider-${selectedDescriptor.id}`}>
           <ProviderDetailPage
+            // One page per provider: nothing picked or open on one carries to the next.
+            key={selectedDescriptor.id}
             descriptor={selectedDescriptor}
             ctx={ctx}
+            OnComputer={ProviderOnComputer}
           />
         </div>
       ) : (
@@ -1175,7 +917,7 @@ function MachineProvidersSection({
         </section>
       )}
 
-      {selectedDescriptor ? null : <CustomProvidersSection status={status} storedProviders={storedProviders} />}
+      {selectedDescriptor || part !== "page" ? null : <CustomProvidersSection status={status} storedProviders={storedProviders} />}
 
       {signInRequest?.kind === "cli" ? (
         <CliSignInSheet

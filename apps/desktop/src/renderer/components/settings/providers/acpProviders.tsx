@@ -32,6 +32,7 @@ import type {
   ProvidersViewContext,
 } from "./types";
 import { statusProbeFailed } from "./types";
+import { useFreshSignIn } from "./signInFresh";
 import { providerStatusConnected } from "./providerConnected";
 import { signInStatusView } from "./providerSignInView";
 import { BRAND } from "../../../../shared/brand";
@@ -282,11 +283,15 @@ function AntigravitySwitch({ ctx }: { ctx: ProvidersViewContext }) {
 function AcpAuthActions({ ctx, id }: { ctx: ProvidersViewContext; id: AcpSettingsProviderId }) {
   const spec = specFor(id);
   const status = acpStatus(ctx, id);
+  // A sign-in for a new account starts at the form, signed in or not.
+  const fresh = useFreshSignIn();
   if (status.state === "checking") return null;
+  const signedIn = status.state === "connected";
+  const connected = signedIn && !fresh;
   // No terminal login: ADE runs the agent's own `authenticate` on that
   // machine. Shown when connected too, to switch method or account.
-  if (!spec.loginCommand) return status.state === "connected" ? <AntigravitySwitch ctx={ctx} /> : <AntigravitySignIn ctx={ctx} />;
-  if (status.state === "connected") {
+  if (!spec.loginCommand) return connected ? <AntigravitySwitch ctx={ctx} /> : <AntigravitySignIn ctx={ctx} />;
+  if (connected) {
     return isAgentCliLoginProvider(id)
       ? <SettingsAgentCliSignIn ctx={ctx} provider={id} providerLabel={spec.label} fallback={null} again="switch" />
       : <SwitchAccountButton onClick={() => ctx.actions.openSignIn(id)} />;
@@ -311,7 +316,8 @@ function AcpAuthActions({ ctx, id }: { ctx: ProvidersViewContext; id: AcpSetting
   // Grok, Kimi and Devin sign in without a terminal, like Claude and Codex;
   // an older host (and Qwen, whose "login" is a key) keeps the terminal.
   if (isAgentCliLoginProvider(id)) {
-    return <SettingsAgentCliSignIn ctx={ctx} provider={id} providerLabel={spec.label} fallback={terminalSignIn} />;
+    // A new account's sign-in on a computer that is signed in is a switch: another account is the point.
+    return <SettingsAgentCliSignIn ctx={ctx} provider={id} providerLabel={spec.label} fallback={terminalSignIn} again={signedIn ? "switch" : null} />;
   }
   return terminalSignIn;
 }

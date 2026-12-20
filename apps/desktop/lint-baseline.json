@@ -725,9 +725,6 @@
       "ade-ui/no-fixed-overlay": 1,
       "ade-ui/no-raw-z-index": 1
     },
-    "apps/desktop/src/renderer/components/chat/BrowserLoginImportDialog.tsx": {
-      "ade-ui/no-fixed-overlay": 2
-    },
     "apps/desktop/src/renderer/components/chat/ChatAppControlPanel.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
     },
@@ -891,9 +888,6 @@
     "apps/desktop/src/renderer/components/settings/PiProvidersPanel.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
     },
-    "apps/desktop/src/renderer/components/settings/ProvidersSection.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 14
-    },
     "apps/desktop/src/renderer/components/settings/SyncDevicesSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
@@ -911,12 +905,6 @@
     },
     "apps/desktop/src/renderer/components/settings/health/useHealthData.ts": {
       "ade-ui/no-pin-object-effect-dep": 3
-    },
-    "apps/desktop/src/renderer/components/settings/providers/accounts/ProviderAccountsPanel.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 4
-    },
-    "apps/desktop/src/renderer/components/settings/providers/accounts/useProviderInstances.ts": {
-      "ade-ui/no-pin-object-effect-dep": 4
     },
     "apps/desktop/src/renderer/components/settings/providers/bodies/QwenBody.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
