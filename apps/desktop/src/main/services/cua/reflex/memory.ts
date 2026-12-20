@@ -59,7 +59,7 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
       });
       if (!match.matched) {
         if (match.reason === "incomplete_tree") {
-          return { status: "miss" };
+          return { status: "incomplete", reason: "incomplete_tree" };
         }
         if (match.reason === "missing_target" || match.reason === "context_changed" || match.reason === "document_reloaded") {
           return { status: "mismatch", reason: match.reason };

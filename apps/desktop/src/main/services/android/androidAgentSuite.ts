@@ -352,6 +352,67 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
     );
   };
 
+  const dismissAndroidKeyboard = async (laneId: string): Promise<void> => {
+    await deps.input.sendKey({ laneId, key: "back" });
+    invalidateUi(laneId);
+    await sleep(KEYBOARD_DISMISS_SETTLE_MS);
+  };
+
+  const resolveUnoccludedElement = async (
+    laneId: string,
+    query: ReturnType<typeof readElementQuery>,
+    recordArgs: { source?: "user" | "agent" | null; noRecord?: boolean | null; chatSessionId?: string | null },
+    options: { allowKeyboardDismiss: boolean; skipOccludedWhenFocused?: boolean; actionVerb: "tapped" | "focused" },
+  ): Promise<Awaited<ReturnType<typeof ui.find>> & { scrolledSteps: number }> => {
+    let initial: Awaited<ReturnType<typeof ui.find>>;
+    try {
+      initial = await ui.find(laneId, query, false);
+    } catch (error) {
+      if (
+        !options.allowKeyboardDismiss
+        || signal.aborted
+        || !(error instanceof AndroidEmulatorFailure)
+        || error.code !== "ANDROID_ELEMENT_NOT_FOUND"
+      ) {
+        throw error;
+      }
+      // Views covered by the soft keyboard often report isVisibleToUser=false
+      // on Android and drop out of the tree while the IME is open. Check both
+      // keyboardBounds and dumpsys input_method before sending Back so we
+      // never navigate away when no keyboard is shown.
+      const snap = await ui.snapshot(laneId, { fresh: false }).catch(() => null);
+      let imeOpen = Boolean(snap?.keyboardBounds);
+      if (!imeOpen) {
+        const booted = await deps.requireBooted(laneId).catch(() => null);
+        const dump = booted
+          ? await runAdbOutput(booted, ["shell", "dumpsys", "input_method"], { timeoutMs: 1_500, signal }).catch(() => null)
+          : null;
+        imeOpen = Boolean(dump && dump.exitCode === 0 && /mInputShown=true/u.test(dump.text));
+      }
+      if (!imeOpen) throw error;
+      await dismissAndroidKeyboard(laneId);
+      initial = await ui.find(laneId, query, true);
+    }
+    let resolved = await ensureAndroidElementInViewport(laneId, query, initial, recordArgs);
+    const shouldCheckOcclusion =
+      resolved.element.occluded
+      && options.allowKeyboardDismiss
+      && !(options.skipOccludedWhenFocused && resolved.element.focused);
+    if (shouldCheckOcclusion) {
+      if (resolved.element.occludedBy === "keyboard") {
+        await dismissAndroidKeyboard(laneId);
+        const refreshed = await ui.find(laneId, query, true);
+        resolved = await ensureAndroidElementInViewport(laneId, query, refreshed, recordArgs);
+      }
+      if (resolved.element.occluded) {
+        throw new Error(
+          `${describeElementQuery(query)} is covered by ${resolved.element.occludedBy === "keyboard" ? "the on-screen keyboard" : "another window or dialog"} and cannot be ${options.actionVerb} safely.`,
+        );
+      }
+    }
+    return resolved;
+  };
+
   /* ---------- the API ---------- */
 
   const laneOf = (args: AndroidLaneArgs | null | undefined): string => requireLaneId(args?.laneId);
@@ -623,44 +684,10 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
     async tapElement(args) {
       const laneId = laneOf(args);
       const query = readElementQuery(args);
-      let initial: Awaited<ReturnType<typeof ui.find>>;
-      try {
-        initial = await ui.find(laneId, query, false);
-      } catch (error) {
-        // Views covered by the soft keyboard often report isVisibleToUser=false
-        // on Android and drop out of the tree while the IME is open. Check both
-        // keyboardBounds and dumpsys input_method before sending Back so we
-        // never navigate away when no keyboard is shown.
-        const snap = await ui.snapshot(laneId, { fresh: true }).catch(() => null);
-        let imeOpen = Boolean(snap?.keyboardBounds);
-        if (!imeOpen) {
-          const booted = await deps.requireBooted(laneId).catch(() => null);
-          const dump = booted
-            ? await runAdbOutput(booted, ["shell", "dumpsys", "input_method"], { timeoutMs: 1_500, signal }).catch(() => null)
-            : null;
-          imeOpen = Boolean(dump && dump.exitCode === 0 && /mInputShown=true/u.test(dump.text));
-        }
-        if (!imeOpen) throw error;
-        await deps.input.sendKey({ laneId, key: "back" });
-        invalidateUi(laneId);
-        await sleep(KEYBOARD_DISMISS_SETTLE_MS);
-        initial = await ui.find(laneId, query, true);
-      }
-      let resolved = await ensureAndroidElementInViewport(laneId, query, initial, args);
-      if (resolved.element.occluded) {
-        if (resolved.element.occludedBy === "keyboard") {
-          await deps.input.sendKey({ laneId, key: "back" });
-          invalidateUi(laneId);
-          await sleep(KEYBOARD_DISMISS_SETTLE_MS);
-          const refreshed = await ui.find(laneId, query, true);
-          resolved = await ensureAndroidElementInViewport(laneId, query, refreshed, args);
-        }
-        if (resolved.element.occluded) {
-          throw new Error(
-            `${describeElementQuery(query)} is covered by ${resolved.element.occludedBy === "keyboard" ? "the on-screen keyboard" : "another window or dialog"} and cannot be tapped safely.`,
-          );
-        }
-      }
+      const resolved = await resolveUnoccludedElement(laneId, query, args, {
+        allowKeyboardDismiss: true,
+        actionVerb: "tapped",
+      });
       const { picked, element } = resolved;
       const holdMs = args.holdMs == null ? null : clampNumber(args.holdMs, ANDROID_LONG_PRESS_DEFAULT_MS, ANDROID_LONG_PRESS_MIN_MS, ANDROID_LONG_PRESS_MAX_MS);
       const count = args.count == null ? 1 : Math.round(clampNumber(args.count, 1, 1, 3));
@@ -720,41 +747,11 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const text = typeof args.text === "string" ? args.text : "";
       if (!text) throw new Error("fill needs the text to type (--value).");
       const query = readElementQuery(args);
-      let initial: Awaited<ReturnType<typeof ui.find>>;
-      try {
-        initial = await ui.find(laneId, query, false);
-      } catch (error) {
-        if (args.focusFirst === false) throw error;
-        const snap = await ui.snapshot(laneId, { fresh: true }).catch(() => null);
-        let imeOpen = Boolean(snap?.keyboardBounds);
-        if (!imeOpen) {
-          const booted = await deps.requireBooted(laneId).catch(() => null);
-          const dump = booted
-            ? await runAdbOutput(booted, ["shell", "dumpsys", "input_method"], { timeoutMs: 1_500, signal }).catch(() => null)
-            : null;
-          imeOpen = Boolean(dump && dump.exitCode === 0 && /mInputShown=true/u.test(dump.text));
-        }
-        if (!imeOpen) throw error;
-        await deps.input.sendKey({ laneId, key: "back" });
-        invalidateUi(laneId);
-        await sleep(KEYBOARD_DISMISS_SETTLE_MS);
-        initial = await ui.find(laneId, query, true);
-      }
-      let resolved = await ensureAndroidElementInViewport(laneId, query, initial, args);
-      if (resolved.element.occluded && args.focusFirst !== false && !resolved.element.focused) {
-        if (resolved.element.occludedBy === "keyboard") {
-          await deps.input.sendKey({ laneId, key: "back" });
-          invalidateUi(laneId);
-          await sleep(KEYBOARD_DISMISS_SETTLE_MS);
-          const refreshed = await ui.find(laneId, query, true);
-          resolved = await ensureAndroidElementInViewport(laneId, query, refreshed, args);
-        }
-        if (resolved.element.occluded) {
-          throw new Error(
-            `${describeElementQuery(query)} is covered by ${resolved.element.occludedBy === "keyboard" ? "the on-screen keyboard" : "another window or dialog"} and cannot be focused safely.`,
-          );
-        }
-      }
+      const resolved = await resolveUnoccludedElement(laneId, query, args, {
+        allowKeyboardDismiss: args.focusFirst !== false,
+        skipOccludedWhenFocused: true,
+        actionVerb: "focused",
+      });
       const { picked, element } = resolved;
       await autoRecord.beforeInput(laneId, args);
       if (args.focusFirst !== false) {

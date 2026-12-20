@@ -685,7 +685,12 @@ public enum SimHelperEvent: @unchecked Sendable {
     public var payload: [String: Any] {
         switch self {
         case let .ready(pid):
-            return ["type": "ready", "protocol": SimHelperProtocol.version, "pid": Int(pid)]
+            return [
+                "type": "ready",
+                "protocol": SimHelperProtocol.version,
+                "pid": Int(pid),
+                "capabilities": ["multiTap", "clearType"],
+            ]
         case let .ok(id, payload):
             var line: [String: Any] = ["type": "ok", "id": id]
             for (key, value) in payload { line[key] = value }

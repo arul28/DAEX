@@ -8107,11 +8107,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false, measure = false, count = 1) =>
     helperGesture(async (send) => {
       const tapCount = Math.max(1, Math.min(3, Math.round(count) || 1));
+      const client = helper();
+      const helperSupportsMultiTap = client.hasCapability ? client.hasCapability("multiTap") : true;
       // Single-IPC native `tap` with adaptive early-exit settle (saves 3 IPC
       // round trips vs input-frame + touch begin + touch end + input-frame).
-      // Falls back safely on older helpers (`unknown-command`) or test mocks
-      // that do not reply `tapped: true`.
-      if (compare || measure || tapCount > 1) {
+      // For `tapCount > 1`, require a helper that advertises `multiTap` (and
+      // reports `tapsPerformed === tapCount`) so an older v1 binary never
+      // silently drops extra taps.
+      if ((compare || measure || tapCount > 1) && (tapCount === 1 || helperSupportsMultiTap)) {
         try {
           const reply = await send({
             type: "tap",
@@ -8122,11 +8125,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             checkEffect: compare || measure,
             ...(tapCount > 1 ? { count: tapCount } : {}),
           });
-          if (reply.tapped === true) {
+          const countSatisfied = tapCount === 1 || reply.tapsPerformed === tapCount;
+          if (reply.tapped === true && countSatisfied) {
             if (typeof reply.changed !== "boolean") return undefined;
             return reply.changed
               ? { status: "observed" as const, changed: true, reason: "the screen image changed" }
               : { status: "unconfirmed" as const, changed: false, reason: "no screen change during the tap check" };
+          }
+          if (reply.tapped === true && !countSatisfied) {
+            // An older helper ignored `count` and performed 1 tap; complete the remaining taps.
+            for (let i = 1; i < tapCount; i += 1) {
+              await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
+              await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+            }
+            return undefined;
           }
         } catch (error) {
           if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
@@ -8160,7 +8172,25 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     paceMs?: number,
     clear?: boolean,
   ): Promise<void> => {
-    await send({ type: "type", udid: deviceUdid, text, ...(paceMs ? { paceMs } : {}), ...(clear ? { clear: true } : {}) });
+    const client = helper();
+    const helperSupportsClear = client.hasCapability ? client.hasCapability("clearType") : true;
+    if (clear && !helperSupportsClear) {
+      // Older v1 helper does not honor `clear: true` inside `type`; send Cmd+A
+      // then Backspace explicitly over the v1 `key` verb before typing.
+      await send({ type: "key", udid: deviceUdid, phase: "down", usage: 0xe3 });
+      await send({ type: "key", udid: deviceUdid, phase: "down", usage: 0x04 });
+      await send({ type: "key", udid: deviceUdid, phase: "up", usage: 0x04 });
+      await send({ type: "key", udid: deviceUdid, phase: "up", usage: 0xe3 });
+      await send({ type: "key", udid: deviceUdid, phase: "down", usage: 0x2a });
+      await send({ type: "key", udid: deviceUdid, phase: "up", usage: 0x2a });
+    }
+    await send({
+      type: "type",
+      udid: deviceUdid,
+      text,
+      ...(paceMs ? { paceMs } : {}),
+      ...(clear && helperSupportsClear ? { clear: true } : {}),
+    });
   };
 
   /**
@@ -8607,12 +8637,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(input);
     const deviceUdid = await resolveControlDeviceUdid(input.deviceUdid, runtime);
     const checkFocus = options.checkFocus !== false && input.source !== "user";
+    const pace = appleTypingPace(runtime.key, input.text);
+    const perCharBudgetMs = Math.max(45, (pace?.paceMs ?? 0) + 25);
+    const typeTimeoutMs = Math.max(CONTROL_TIMEOUT_MS, Math.min(60_000, 4_000 + input.text.length * perCharBudgetMs));
     return enqueueControl("text", async () => {
       const focused = checkFocus ? await readFocusedElement(deviceUdid).catch(() => undefined) : undefined;
       if (focused === null || (focused && !isEditableIosElement(focused))) {
         throw new AdeExpectedError("No text field has keyboard focus. Tap a field first or use fill-element.", "user");
       }
-      const pace = appleTypingPace(runtime.key, input.text);
       const startedAtMs = Date.now();
       const effect = await helperGesture((send) => measureInput(send, deviceUdid, input.source !== "user", async () => {
         await helperType(send, deviceUdid, input.text, pace?.paceMs, options.clear);
@@ -8640,7 +8672,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return { ok: true, ...(effect ? { effect } : {}) };
       }
       return { ok: true, focus: "field", focused: describeElement(focused), ...(effect ? { effect } : {}) };
-    });
+    }, typeTimeoutMs);
   };
 
   /**

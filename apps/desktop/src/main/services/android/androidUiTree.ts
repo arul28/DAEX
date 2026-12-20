@@ -340,7 +340,8 @@ export function parseAndroidCliLayout(stdout: string): ParsedUiTree {
       windows.sort((a, b) => Number(b.window.focused === true) - Number(a.window.focused === true));
     }
     const occluders: Array<{ bounds: AndroidUiBounds; kind: "keyboard" | "window" }> = [];
-    for (const { window, index } of windows) {
+    let appWindowIndex = 0;
+    for (const { window } of windows) {
       const box = readCliBounds(window.bounds);
       if (box) grow(box);
       const wType = typeof window.type === "string" ? window.type.toLowerCase() : "";
@@ -352,7 +353,9 @@ export function parseAndroidCliLayout(stdout: string): ParsedUiTree {
         continue;
       }
       const beforeCount = raw.length;
-      (window.content as unknown[]).forEach((node, child) => visitNode(node, `w${index}.${child}`, occluders));
+      const winPrefix = `w${appWindowIndex}`;
+      appWindowIndex += 1;
+      (window.content as unknown[]).forEach((node, child) => visitNode(node, `${winPrefix}.${child}`, occluders));
       if (box && raw.length > beforeCount && (wType === "application" || wType === "overlay" || wType === "")) {
         occluders.push({ bounds: box, kind: "window" });
       }

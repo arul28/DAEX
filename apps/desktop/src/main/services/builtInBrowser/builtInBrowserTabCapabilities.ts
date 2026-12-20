@@ -104,6 +104,7 @@ import {
   buildBuiltInBrowserHar,
   builtInBrowserUploadRoots,
   resolveReadableBrowserFiles,
+  type BuiltInBrowserAllowedUploadFile,
   clampBuiltInBrowserEmulationViewScale,
   clampBuiltInBrowserZoomFactor,
   filterBuiltInBrowserConsoleLog,
@@ -166,12 +167,31 @@ const READ_TEXT_ISOLATED_WORLD_ID = 1_071_131;
 const readTextSource = (selector: string | null): string => `(() => {
   const selector = ${JSON.stringify(selector)};
   const clean = (value) => String(value || "").replace(/[ \\t]+\\n/g, "\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
+  const shadowVisibleText = (root, win) => {
+    const parts = [];
+    const visit = (node, depth) => {
+      if (!node || depth > 24) return;
+      if (node.nodeType === 3) { parts.push(node.textContent || ""); return; }
+      if (node.nodeType === 1) {
+        const tag = (node.tagName || "").toUpperCase();
+        if (tag === "STYLE" || tag === "SCRIPT" || tag === "NOSCRIPT" || tag === "TEMPLATE") return;
+        try {
+          const st = (win || window).getComputedStyle(node);
+          if (st && (st.display === "none" || st.visibility === "hidden")) return;
+        } catch {}
+        if (tag === "BR") { parts.push("\\n"); return; }
+      }
+      for (let c = node.firstChild; c; c = c.nextSibling) visit(c, depth + 1);
+    };
+    visit(root, 0);
+    return clean(parts.join(" "));
+  };
   const collectSupplementalText = (root, win, depth) => {
     if (!root || depth > 5 || typeof root.querySelectorAll !== "function") return [];
     const chunks = [];
     for (const el of Array.from(root.querySelectorAll("*"))) {
       if (el.shadowRoot) {
-        const srText = clean(el.shadowRoot.textContent);
+        const srText = shadowVisibleText(el.shadowRoot, win);
         if (srText) chunks.push(srText);
         chunks.push(...collectSupplementalText(el.shadowRoot, win, depth + 1));
       }
@@ -221,22 +241,20 @@ const readTextSource = (selector: string | null): string => `(() => {
     }
     return null;
   };
+  const readNodeText = (node, win) => {
+    const base = clean(node && (node.innerText ?? node.textContent));
+    const extra = collectSupplementalText(node, win, 0);
+    return clean([base, ...extra.filter((c) => !base.includes(c))].join("\\n"));
+  };
   if (selector) {
     const node = findSelectorDeep(document, 0);
     if (!node) return { error: "No element matches " + selector + "." };
-    const base = clean(node.innerText ?? node.textContent);
-    const extra = collectSupplementalText(node, node.ownerDocument?.defaultView || window, 0);
-    const combined = clean([base, ...extra.filter((c) => !base.includes(c))].join("\\n"));
-    return { source: "selector", text: combined };
+    return { source: "selector", text: readNodeText(node, node.ownerDocument?.defaultView || window) };
   }
   const body = document.body || document.documentElement;
-  const bodyBase = clean(body && (body.innerText ?? body.textContent));
-  const extra = collectSupplementalText(document, window, 0);
-  const bodyText = clean([bodyBase, ...extra.filter((c) => !bodyBase.includes(c))].join("\\n"));
+  const bodyText = readNodeText(body, window);
   const main = document.querySelector("main, [role=main], article");
-  const mainBase = main ? clean(main.innerText ?? main.textContent) : "";
-  const mainExtra = main ? collectSupplementalText(main, window, 0) : [];
-  const mainText = main ? clean([mainBase, ...mainExtra.filter((c) => !mainBase.includes(c))].join("\\n")) : "";
+  const mainText = main ? readNodeText(main, window) : "";
   if (mainText.length >= 500 || (mainText && mainText.length >= bodyText.length * 0.5)) {
     return { source: "main", text: mainText };
   }
@@ -525,8 +543,8 @@ export type BuiltInBrowserTabCapabilityDeps = {
   /** Optional proof-drawer filer so captioned auto-stopped browser recordings file themselves like Screen/App Control. */
   ingestArtifacts?: ((request: ComputerUseArtifactIngestionRequest) =>
     Promise<ComputerUseArtifactIngestionResult> | ComputerUseArtifactIngestionResult) | null;
-  /** Exact completed download paths from this browser session, allowed for round-trip uploads. */
-  listCompletedDownloadPaths?: () => string[];
+  /** Completed download identities visible to this upload caller, allowed for round-trip uploads. */
+  listCompletedDownloadFiles?: (input: BuiltInBrowserUploadFileArgs) => BuiltInBrowserAllowedUploadFile[];
   /** Injected for tests; production builds an off-screen capture window. */
   createRecordingWindow: (() => CaptureWindowLike | null) | null;
   /** Injected for tests; production records through `getDisplayMedia`. */
@@ -1267,56 +1285,102 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
           y: from.y,
           button: "none",
         });
-        await dispatchPageMouseEvent(tab, {
-          type: "mousePressed",
-          x: from.x,
-          y: from.y,
-          button: "left",
-          clickCount: 1,
-        });
-        await pause(DEMO_DRAG_PRESS_MS);
-        for (let step = 1; step <= steps; step += 1) {
-          // Eased while recording, so the item picks up and settles like a hand moved it.
-          const ratio = recording ? easeInOutSine(step / steps) : step / steps;
-          if (step > 1) await pause(DEMO_DRAG_STEP_MS);
-          await dispatchPageMouseEvent(tab, {
-            type: "mouseMoved",
-            x: Math.round(from.x + (to.x - from.x) * ratio),
-            y: Math.round(from.y + (to.y - from.y) * ratio),
-            button: "left",
-            buttons: 1,
-          });
-        }
-        await dispatchPageMouseEvent(tab, {
-          type: "mouseReleased",
-          x: to.x,
-          y: to.y,
-          button: "left",
-          clickCount: 1,
-        });
-        // Background/offscreen Electron WebContents do not start an OS drag
-        // loop from synthesized CDP mouse events alone. When the source element
-        // uses HTML5 `draggable="true"`, also dispatch a real DataTransfer
-        // dragstart -> dragenter -> dragover -> drop -> dragend sequence.
+        // Arm a capture-phase listener before mouse drag so we know whether
+        // native HTML5 dragstart/drop fired and which draggable element started
+        // at `(from.x, from.y)` (prevents dragging a shifted neighbor item).
         await sendDebuggerCommand(wc, "Runtime.evaluate", {
           expression: `(() => {
             const fromEl = document.elementFromPoint(${Math.round(from.x)}, ${Math.round(from.y)});
             const src = fromEl && typeof fromEl.closest === "function" ? fromEl.closest('[draggable="true"]') : null;
-            if (!src || !src.draggable) return false;
-            const dst = document.elementFromPoint(${Math.round(to.x)}, ${Math.round(to.y)}) || document.body;
-            if (!dst || dst === src) return false;
-            const dt = new DataTransfer();
-            const opts = (x, y) => ({ bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt });
-            src.dispatchEvent(new DragEvent("dragstart", opts(${Math.round(from.x)}, ${Math.round(from.y)})));
-            dst.dispatchEvent(new DragEvent("dragenter", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
-            dst.dispatchEvent(new DragEvent("dragover", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
-            dst.dispatchEvent(new DragEvent("drop", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
-            src.dispatchEvent(new DragEvent("dragend", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
-            return true;
+            const state = { src: src && src.draggable ? src : null, nativeFired: false };
+            const mark = () => { state.nativeFired = true; };
+            if (state.src) {
+              document.addEventListener("dragstart", mark, true);
+              document.addEventListener("drop", mark, true);
+            }
+            window.__daexDragProbe = { state, cleanup: () => {
+              document.removeEventListener("dragstart", mark, true);
+              document.removeEventListener("drop", mark, true);
+            } };
+            return Boolean(state.src);
           })()`,
           returnByValue: true,
           silent: true,
-        }).catch(() => {});
+        }).catch((error) => {
+          logger()?.debug("built_in_browser.drag_probe_arm_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        let mouseDragCompleted = false;
+        try {
+          await dispatchPageMouseEvent(tab, {
+            type: "mousePressed",
+            x: from.x,
+            y: from.y,
+            button: "left",
+            clickCount: 1,
+          });
+          await pause(DEMO_DRAG_PRESS_MS);
+          for (let step = 1; step <= steps; step += 1) {
+            // Eased while recording, so the item picks up and settles like a hand moved it.
+            const ratio = recording ? easeInOutSine(step / steps) : step / steps;
+            if (step > 1) await pause(DEMO_DRAG_STEP_MS);
+            await dispatchPageMouseEvent(tab, {
+              type: "mouseMoved",
+              x: Math.round(from.x + (to.x - from.x) * ratio),
+              y: Math.round(from.y + (to.y - from.y) * ratio),
+              button: "left",
+              buttons: 1,
+            });
+          }
+          await dispatchPageMouseEvent(tab, {
+            type: "mouseReleased",
+            x: to.x,
+            y: to.y,
+            button: "left",
+            clickCount: 1,
+          });
+          mouseDragCompleted = true;
+        } finally {
+          // Background/offscreen Electron WebContents do not start an OS drag
+          // loop from synthesized CDP mouse events alone. Always clean up the
+          // probe listeners; when the mouse drag completed, the source element
+          // used HTML5 `draggable="true"`, no native drag fired, AND the exact
+          // original source element is still at `(from.x, from.y)`, dispatch a
+          // real DataTransfer dragstart -> dragenter -> dragover -> drop -> dragend sequence.
+          await sendDebuggerCommand(wc, "Runtime.evaluate", {
+            expression: `(() => {
+              const probe = window.__daexDragProbe;
+              delete window.__daexDragProbe;
+              if (probe && typeof probe.cleanup === "function") probe.cleanup();
+              if (!${JSON.stringify(mouseDragCompleted)}) return false;
+              const src = probe && probe.state && !probe.state.nativeFired ? probe.state.src : null;
+              if (!src || !src.isConnected || !src.draggable) return false;
+              const currentAtFrom = document.elementFromPoint(${Math.round(from.x)}, ${Math.round(from.y)});
+              const currentDraggable = currentAtFrom && typeof currentAtFrom.closest === "function"
+                ? currentAtFrom.closest('[draggable="true"]')
+                : null;
+              if (currentDraggable !== src) return false;
+              const dst = document.elementFromPoint(${Math.round(to.x)}, ${Math.round(to.y)}) || document.body;
+              if (!dst || dst === src) return false;
+              const dt = new DataTransfer();
+              const opts = (x, y) => ({ bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt });
+              const allowed = src.dispatchEvent(new DragEvent("dragstart", opts(${Math.round(from.x)}, ${Math.round(from.y)})));
+              if (!allowed) return false;
+              dst.dispatchEvent(new DragEvent("dragenter", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+              dst.dispatchEvent(new DragEvent("dragover", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+              dst.dispatchEvent(new DragEvent("drop", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+              src.dispatchEvent(new DragEvent("dragend", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+              return true;
+            })()`,
+            returnByValue: true,
+            silent: true,
+          }).catch((error) => {
+            logger()?.debug("built_in_browser.drag_fallback_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
       });
       emitStatus();
       return actionResult(tab, input);
@@ -1391,7 +1455,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         observationRoot: observationRootPath,
         tmpDir: os.tmpdir(),
       });
-      const allowedDownloads = deps.listCompletedDownloadPaths?.() ?? [];
+      const allowedDownloads = deps.listCompletedDownloadFiles?.(input) ?? [];
       const paths = await resolveReadableBrowserFiles(input.paths as readonly unknown[], "upload", roots, allowedDownloads);
       const triggerSelector = stringOrNull(input.triggerSelector);
       if (triggerSelector) {

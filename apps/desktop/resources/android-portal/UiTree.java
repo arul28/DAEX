@@ -134,6 +134,7 @@ public final class UiTree {
                                 sorted.set(j + 1, cur);
                             }
                             JSONArray outWindows = new JSONArray();
+                            boolean hadAppRoot = false;
                             for (AccessibilityWindowInfo w : sorted) {
                                 int wType = w.getType();
                                 if (wType == AccessibilityWindowInfo.TYPE_SYSTEM) continue;
@@ -151,18 +152,21 @@ public final class UiTree {
                                     if (wRoot != null) {
                                         if (window == -1 && w.isFocused()) window = wRoot.getWindowId();
                                         JSONObject walked = node(wRoot, 0, false);
-                                        if (walked != null) content.put(walked);
+                                        if (walked != null) {
+                                            hadAppRoot = true;
+                                            content.put(walked);
+                                        }
                                     }
                                 }
                                 wObj.put("content", content);
                                 outWindows.put(wObj);
                             }
-                            if (outWindows.length() > 0) {
+                            if (hadAppRoot && outWindows.length() > 0) {
                                 payload = new JSONObject()
                                     .put("truncated", truncated)
                                     .put("truncatedReason", truncatedReason)
                                     .put("windows", outWindows);
-                                if (!lostChild && (hasContent || window == lastWindow)) break;
+                                if (!lostChild && (hasContent || (window != -1 && window == lastWindow))) break;
                                 continue;
                             }
                         }

@@ -192,7 +192,7 @@ export function keyEventsForAgentInput(input: string): {
  * synthetic key events bypass AppKit's `NSStandardKeyBindingResponding` table.
  */
 function macEditingCommandsForKey(key: string, modifiers: number): string[] | undefined {
-  if (process.platform !== "darwin") return undefined;
+  if (typeof process === "undefined" || process.platform !== "darwin") return undefined;
   const alt = (modifiers & 1) !== 0;
   const ctrl = (modifiers & 2) !== 0;
   const meta = (modifiers & 4) !== 0;
@@ -586,7 +586,7 @@ function(inputArg) {
       const style = computedStyleFor(cur, ctx);
       if (!style) continue;
       const opacity = Number(style.opacity || "1");
-      if (opacity <= 0.08) return true;
+      let animDirection = 0;
       if (opacity < 0.99 && typeof cur.getAnimations === "function") {
         try {
           for (const anim of cur.getAnimations()) {
@@ -594,11 +594,21 @@ function(inputArg) {
             const effect = anim.effect;
             if (!effect || typeof effect.getKeyframes !== "function") continue;
             const frames = effect.getKeyframes();
-            const last = frames.length ? frames[frames.length - 1] : null;
-            if (last && last.opacity !== undefined && Number(last.opacity) <= 0.05) return true;
+            const timing = typeof effect.getTiming === "function" ? effect.getTiming() : null;
+            const dir = timing && typeof timing.direction === "string" ? timing.direction : "normal";
+            const reversed = (dir === "reverse" || dir === "alternate-reverse") !== (typeof anim.playbackRate === "number" && anim.playbackRate < 0);
+            const targetFrame = frames.length ? (reversed ? frames[0] : frames[frames.length - 1]) : null;
+            if (targetFrame && targetFrame.opacity !== undefined) {
+              const targetOpacity = Number(targetFrame.opacity);
+              if (targetOpacity <= 0.05) { animDirection = -1; break; }
+              if (targetOpacity >= 0.5) animDirection = 1;
+            }
           }
         } catch {}
       }
+      if (animDirection === -1) return true;
+      if (animDirection === 1) continue;
+      if (opacity <= 0.08) return true;
       const doc = win && win.document ? win.document : document;
       if (doc && (cur === doc.body || cur === doc.documentElement)) break;
     }
@@ -629,33 +639,43 @@ function(inputArg) {
     }
     return normalizeText(parts.join(" "));
   };
-  const visibleOwnText = (node, ctx) => {
-    if (!node || node.nodeType !== Node.ELEMENT_NODE) return "";
+  const walkVisibleText = (node, opts) => {
     const doc = node.ownerDocument || document;
-    if (!doc || typeof doc.createTreeWalker !== "function") {
-      return normalizeText(node.innerText || node.textContent || "") || pseudoContentFor(node, ctx);
-    }
-    const walker = doc.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: (current) => {
-        if (current.nodeType === Node.ELEMENT_NODE) {
-          if (current.hasAttribute("inert") || isVisuallyHiddenNode(current, ctx)) return NodeFilter.FILTER_REJECT;
-          return NodeFilter.FILTER_ACCEPT;
-        }
-        return NodeFilter.FILTER_ACCEPT;
-      },
-    });
+    const { ctx, exclude, skipHidden } = opts;
+    const view = ctx ? null : (doc && doc.defaultView ? doc.defaultView : window);
     const parts = [];
-    for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+    const visit = (current, depth) => {
+      if (!current || depth > 24 || current === exclude) return;
       if (current.nodeType === Node.TEXT_NODE) {
         parts.push(current.textContent || "");
-      } else if (current.tagName === "BR") {
-        parts.push(" ");
-      } else {
-        const st = computedStyleFor(current, ctx);
-        if (st && !String(st.display || "inline").startsWith("inline")) parts.push(" ");
+        return;
       }
-    }
-    const text = normalizeText(parts.join(""));
+      if (current.nodeType !== Node.ELEMENT_NODE) return;
+      if (depth > 0) {
+        if (current.hasAttribute("inert")) return;
+        if (skipHidden && isVisuallyHiddenNode(current, ctx)) return;
+      }
+      if (current.tagName === "BR") {
+        parts.push(" ");
+        return;
+      }
+      let isBlock = false;
+      if (depth > 0) {
+        const st = ctx ? computedStyleFor(current, ctx) : view.getComputedStyle(current);
+        isBlock = Boolean(st && !String(st.display || "inline").startsWith("inline"));
+        if (isBlock) parts.push(" ");
+      }
+      for (let child = current.firstChild; child; child = child.nextSibling) {
+        visit(child, depth + 1);
+      }
+      if (isBlock) parts.push(" ");
+    };
+    visit(node, 0);
+    return parts.join("");
+  };
+  const visibleOwnText = (node, ctx) => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return "";
+    const text = normalizeText(walkVisibleText(node, { ctx, exclude: null, skipHidden: true }));
     if (text) return text;
     return pseudoContentFor(node, ctx);
   };
@@ -798,7 +818,7 @@ function(inputArg) {
     if (!wa.size || !wb.length) return false;
     return !wb.some((w) => wa.has(w));
   };
-  const labelFor = (node, ctx) => {
+  const labelFor = (node, ctx, precomputedOwnText) => {
     const id = node.getAttribute("id");
     const explicitLabel = id ? normalizeText(findLabelForId(node, id)?.textContent) : "";
     const label = node.closest("label");
@@ -811,7 +831,9 @@ function(inputArg) {
       tag === "button" || tag === "a" || role === "button" || role === "link"
       || role === "option" || role === "tab" || role === "menuitem"
     );
-    const visibleText = ctx && !textEditor ? visibleOwnText(node, ctx) : "";
+    const visibleText = ctx && !textEditor
+      ? (precomputedOwnText !== undefined ? precomputedOwnText : visibleOwnText(node, ctx))
+      : "";
     // When a button/link has non-empty rendered visible text and a completely
     // contradictory aria-label (lying/stale accessibility label), visible text is truth.
     if (isTextControl && visibleText && ariaLabel && wordsDisjoint(ariaLabel, visibleText)) {
@@ -820,12 +842,19 @@ function(inputArg) {
     // For form fields in a compact 2-child wrapper (e.g. <div><span>Amount</span><input .../></div>),
     // prefer the visible sibling label over a contradictory lying aria-label/placeholder
     // (or when the bare input has no accessible name at all).
+    const labelledBy = labelledByText(node);
     const isFieldControl = tag === "input" || tag === "textarea" || tag === "select";
-    if (isFieldControl && !explicitLabel && !implicitLabel && node.parentElement) {
+    const isVisibleSibling = (el) => Boolean(
+      el
+      && el.nodeType === Node.ELEMENT_NODE
+      && !el.hasAttribute("inert")
+      && (!ctx || !isVisuallyHiddenNode(el, ctx)),
+    );
+    if (isFieldControl && !explicitLabel && !implicitLabel && !labelledBy && node.parentElement) {
       const parent = node.parentElement;
       if (parent.children && parent.children.length === 2) {
         const sibling = parent.children[0] === node ? parent.children[1] : parent.children[0];
-        if (sibling && sibling.nodeType === Node.ELEMENT_NODE && !/^(input|textarea|select|button)$/i.test(sibling.tagName || "")) {
+        if (isVisibleSibling(sibling) && !/^(input|textarea|select|button)$/i.test(sibling.tagName || "")) {
           const sibText = ctx ? visibleOwnText(sibling, ctx) : normalizeText(sibling.innerText || sibling.textContent);
           const candidateAttr = ariaLabel || normalizeText(node.getAttribute("placeholder"));
           if (sibText && sibText.length <= 60 && (!candidateAttr || wordsDisjoint(candidateAttr, sibText))) {
@@ -837,7 +866,7 @@ function(inputArg) {
       // when the input has no accessible name at all, read a short preceding label element.
       const prev = node.previousElementSibling;
       if (
-        prev && !ariaLabel && !labelledByText(node) && !node.getAttribute("placeholder")
+        isVisibleSibling(prev) && !ariaLabel && !node.getAttribute("placeholder")
         && !/^(input|textarea|select|button|a|form|table|ul|ol)$/i.test(prev.tagName || "")
         && (prev.childElementCount ?? 0) <= 1
       ) {
@@ -847,17 +876,16 @@ function(inputArg) {
         }
       }
     }
-    const pseudo = ctx && !textEditor ? pseudoContentFor(node, ctx) : "";
     return normalizeText(
       ariaLabel
-      || labelledByText(node)
+      || labelledBy
       || explicitLabel
       || implicitLabel
       || node.getAttribute("placeholder")
       || node.getAttribute("title")
       || node.getAttribute("alt")
       || node.getAttribute("name")
-      || (textEditor ? "" : visibleText || node.innerText || node.textContent || pseudo)
+      || (textEditor ? "" : visibleText || node.innerText || node.textContent)
     ).slice(0, 300) || null;
   };
   const testIdFor = (node) => node.getAttribute("data-testid")
@@ -880,27 +908,7 @@ function(inputArg) {
   // innerText and textContent both include inert text, so a container holding
   // a hidden panel would otherwise "contain" that panel's labels.
   const hasInertInside = (node) => typeof node.querySelector === "function" && Boolean(node.querySelector("[inert]"));
-  const textOutsideInert = (node, exclude) => {
-    const doc = node.ownerDocument || document;
-    const walker = doc.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: (current) => current === exclude || (current.nodeType === Node.ELEMENT_NODE && current.hasAttribute("inert"))
-        ? NodeFilter.FILTER_REJECT
-        : NodeFilter.FILTER_ACCEPT,
-    });
-    const view = doc.defaultView || window;
-    const parts = [];
-    for (let current = walker.nextNode(); current; current = walker.nextNode()) {
-      if (current.nodeType === Node.TEXT_NODE) {
-        parts.push(current.textContent || "");
-      } else if (current.tagName === "BR") {
-        parts.push(" ");
-      } else if (!String(view.getComputedStyle(current).display || "inline").startsWith("inline")) {
-        // A block starts a new line where it renders, as innerText reads it.
-        parts.push(" ");
-      }
-    }
-    return parts.join("");
-  };
+  const textOutsideInert = (node, exclude) => walkVisibleText(node, { ctx: null, exclude, skipHidden: false });
   const PRIMARY_CONTEXT_SELECTOR = "[role='row'],tr,li,[role='listitem'],[role='dialog'],[role='alertdialog'],dialog";
   const FALLBACK_CONTEXT_SELECTOR = "article,section";
   const extractContainerContext = (container, isSectionLike, editor) => {
@@ -924,7 +932,7 @@ function(inputArg) {
       ? textOutsideInert(container, editor) : (container.innerText || container.textContent);
     return normalizeText(raw).slice(0, 140);
   };
-  const contextFor = (node, label, text) => {
+  const contextFor = (node, label, text, ctx) => {
     if (!node || !node.parentElement || typeof node.parentElement.closest !== "function") return null;
     const editor = node.localName === "textarea" || isContentEditableNode(node) ? node : null;
     const selfLower = lowerText(label || (!editor && text) || "");
@@ -948,7 +956,8 @@ function(inputArg) {
       const siblingTexts = [];
       for (const child of Array.from(parent.children)) {
         if (child === node || child.contains(node)) continue;
-        const t = normalizeText(child.innerText || child.textContent);
+        if (child.hasAttribute("inert") || (ctx && isVisuallyHiddenNode(child, ctx))) continue;
+        const t = ctx ? visibleOwnText(child, ctx) : normalizeText(child.innerText || child.textContent);
         if (t && t.length <= 80) siblingTexts.push(t);
       }
       const joined = normalizeText(siblingTexts.join(" ")).slice(0, 140);
@@ -960,9 +969,10 @@ function(inputArg) {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
     const rect = rectFor(node, ctx);
     if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-    const text = (visibleOwnText(node, ctx) || normalizeText(node.innerText || node.textContent)).slice(0, 300) || null;
-    const label = labelFor(node, ctx);
-    const context = contextFor(node, label, text);
+    const ownText = visibleOwnText(node, ctx);
+    const text = (ownText || normalizeText(node.innerText || node.textContent)).slice(0, 300) || null;
+    const label = labelFor(node, ctx, ownText);
+    const context = contextFor(node, label, text, ctx);
     const tagName = node.tagName ? node.tagName.toLowerCase() : null;
     const ariaChecked = node.getAttribute("aria-checked");
     const mixed = ariaChecked === "mixed" || (node.type === "checkbox" && node.indeterminate);

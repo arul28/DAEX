@@ -4078,7 +4078,7 @@ declare global {
         // No projectRoot: tapping drives the booted device, and the service
         // never resolves a build root for it.
         tap: (
-          args: { deviceUdid?: string | null; x: number; y: number },
+          args: { deviceUdid?: string | null; x: number; y: number; count?: number | null },
           pin: OpenProjectBinding,
         ) => Promise<{ ok: true }>;
         /** A press held at one point (a context menu). */

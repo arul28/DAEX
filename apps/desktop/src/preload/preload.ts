@@ -11950,7 +11950,7 @@ const adeBridge = {
         ipcRenderer.invoke(IPC.iosSimulatorRecordingsTotalBytes, args),
       ),
     tap: async (
-      args: { deviceUdid?: string | null; x: number; y: number; laneId?: string | null; chatSessionId?: string | null },
+      args: { deviceUdid?: string | null; x: number; y: number; count?: number | null; laneId?: string | null; chatSessionId?: string | null },
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> => {
       const stamped = asUserInput(args);

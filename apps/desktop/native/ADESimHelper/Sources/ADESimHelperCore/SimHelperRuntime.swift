@@ -324,6 +324,7 @@ public actor SimHelperRuntime {
                 emit(.ok(id: id, payload: [
                     "typed": text.count - unsupported.count,
                     "unsupported": unsupported.map(String.init),
+                    "cleared": clear,
                 ]))
 
             case let .scroll(_, udid, deltaX, deltaY, anchor, space, checkEffect):
@@ -806,9 +807,19 @@ public actor SimHelperRuntime {
         return needStamp ? stamp : nil
     }
 
+    private func preferredDisplayScreenID(udid: String) async -> UInt32? {
+        let ctx = await displayContext(udid: udid)
+        guard ctx.isFoldable else { return nil }
+        let live = ctx.displays.first(where: \.active)
+            ?? ctx.displays.first(where: { $0.screenID == 1 })
+            ?? ctx.displays.first
+        return live?.screenID
+    }
+
     private func performTap(id: String, udid: String, point: DevicePoint, checkEffect: Bool, count: Int = 1) async throws {
         trees[udid] = nil
         let session = try session(for: udid)
+        let preferredScreenID = await preferredDisplayScreenID(udid: udid)
         var beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
         let tapCount = max(1, min(3, count))
         // Failure class #2 (e2e #1682 / agent-device #4388): if the screen
@@ -824,7 +835,7 @@ public actor SimHelperRuntime {
                 let deadline = ContinuousClock.now + .milliseconds(450)
                 while ContinuousClock.now < deadline {
                     try? await Task.sleep(for: .milliseconds(50))
-                    guard let next = await session.currentFrameStamp() else { break }
+                    guard let next = await session.currentFrameStamp(preferredScreenID: preferredScreenID) else { break }
                     if next.hash == lastHash {
                         stableCount += 1
                         beforeStamp = next
@@ -852,7 +863,7 @@ public actor SimHelperRuntime {
         // post-change frames stabilize (~50–100 ms for snappy taps) or
         // 3 distinct post-change frames confirm an active push animation,
         // while still allowing up to 400 ms for delayed transitions.
-        var payload: [String: Any] = ["tapped": true]
+        var payload: [String: Any] = ["tapped": true, "tapsPerformed": tapCount]
         if let before = beforeStamp?.hash {
             let effect = await pollEffect(
                 session: session,
@@ -860,7 +871,8 @@ public actor SimHelperRuntime {
                 budgetMs: InputEffectPoller.defaultBudgetMs,
                 settleMs: 0,
                 adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
-                allowActiveTransitionExit: false
+                allowActiveTransitionExit: false,
+                preferredScreenID: preferredScreenID
             )
             payload["changed"] = effect.changed
             payload["elapsedMs"] = effect.elapsedMs
@@ -869,7 +881,7 @@ public actor SimHelperRuntime {
                 noteScreenHash(udid: udid, hash: finalHash)
             }
         }
-        if let stamp = await session.currentFrameStamp() {
+        if let stamp = await session.currentFrameStamp(preferredScreenID: preferredScreenID) {
             payload["frameSeq"] = stamp.frameSeq
             noteScreenHash(udid: udid, hash: stamp.hash)
         }

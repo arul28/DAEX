@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { resolvePathWithinRoot } from "../shared/utils";
@@ -16,7 +16,7 @@ import type {
   BuiltInBrowserRecordingFps,
 } from "../../../shared/types";
 import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
-import { isPathInside } from "../shared/pathCompare";
+import { isPathInside, pathKey } from "../shared/pathCompare";
 
 /**
  * Pure helpers behind the browser capability surface (zoom, the opt-in full
@@ -436,11 +436,49 @@ export const MAX_UPLOAD_FILE_COUNT = 20;
  * One jail (`builtInBrowserUploadRoots`), one count cap and one readability
  * check; only the noun in the error differs.
  */
+export type BuiltInBrowserDownloadFileIdentity = {
+  realPath: string;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+};
+
+export type BuiltInBrowserAllowedUploadFile = string | BuiltInBrowserDownloadFileIdentity;
+
+/**
+ * Snapshot the canonical, non-symlink filesystem identity of a regular file at
+ * download completion time so later uploads can verify the file was neither
+ * swapped with a symlink nor replaced by a different file.
+ */
+export function snapshotBuiltInBrowserDownloadFileIdentity(
+  candidate: string,
+): BuiltInBrowserDownloadFileIdentity | null {
+  try {
+    const resolved = path.resolve(candidate);
+    const stat = lstatSync(resolved);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    const realParent = realpathSync.native(path.dirname(resolved));
+    const expected = path.join(realParent, path.basename(resolved));
+    const realPath = realpathSync.native(resolved);
+    if (pathKey(expected) !== pathKey(realPath)) return null;
+    return {
+      realPath,
+      dev: stat.dev,
+      ino: stat.ino,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function resolveReadableBrowserFiles(
   rawPaths: readonly unknown[],
   verb: string,
   roots: readonly string[],
-  allowedExactFiles: readonly string[] = [],
+  allowedExactFiles: readonly BuiltInBrowserAllowedUploadFile[] = [],
 ): Promise<string[]> {
   const paths = resolveBuiltInBrowserUploadPaths(rawPaths, roots, allowedExactFiles);
   if (paths.length > MAX_UPLOAD_FILE_COUNT) {
@@ -512,7 +550,7 @@ function isDeniedBrowserUploadPath(resolvedPath: string, normalizedRoots: readon
 export function resolveBuiltInBrowserUploadPaths(
   rawPaths: readonly unknown[],
   roots: readonly string[],
-  allowedExactFiles: readonly string[] = [],
+  allowedExactFiles: readonly BuiltInBrowserAllowedUploadFile[] = [],
 ): string[] {
   if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
     throw new Error("Browser upload requires at least one file path.");
@@ -521,11 +559,16 @@ export function resolveBuiltInBrowserUploadPaths(
     throw new Error("Browser upload is unavailable because no allowed file root is configured.");
   }
   const normalizedRoots = roots.map((root) => path.resolve(root));
-  const exactAllowSet = new Set(
-    allowedExactFiles
-      .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
-      .map((entry) => realpathOrSelf(path.resolve(entry.trim()))),
-  );
+  const exactAllowMap = new Map<string, BuiltInBrowserDownloadFileIdentity | null>();
+  for (const entry of allowedExactFiles) {
+    if (typeof entry === "string") {
+      if (entry.trim().length === 0) continue;
+      const verified = snapshotBuiltInBrowserDownloadFileIdentity(entry.trim());
+      if (verified) exactAllowMap.set(pathKey(verified.realPath), null);
+    } else if (entry && typeof entry.realPath === "string" && entry.realPath.trim().length > 0) {
+      exactAllowMap.set(pathKey(entry.realPath), entry);
+    }
+  }
   return rawPaths.map((value) => {
     if (typeof value !== "string" || !value.trim()) {
       throw new Error("Browser upload paths must be non-empty strings.");
@@ -550,15 +593,28 @@ export function resolveBuiltInBrowserUploadPaths(
         // Outside this root (or the root does not exist) — try the next one.
       }
     }
-    // Allow re-uploading exact files that the built-in browser itself downloaded
-    // in this session, without opening the user's entire Downloads directory.
-    if (exactAllowSet.size > 0) {
-      const canonicalCandidate = realpathOrSelf(path.resolve(candidate));
-      if (exactAllowSet.has(canonicalCandidate)) {
-        if (isDeniedBrowserUploadPath(canonicalCandidate, normalizedRoots)) {
-          throw new Error(`Browser upload path is in a protected secrets directory: ${canonicalCandidate}`);
+    // Allow re-uploading exact regular (non-symlink) files that the built-in
+    // browser itself downloaded for this caller, verifying completion-time
+    // file identity (dev/ino/size/mtime) when recorded so neither symlink swaps
+    // nor file replacements can escape the upload boundary.
+    if (exactAllowMap.size > 0) {
+      const liveIdentity = snapshotBuiltInBrowserDownloadFileIdentity(candidate);
+      const key = liveIdentity ? pathKey(liveIdentity.realPath) : null;
+      if (liveIdentity && key && exactAllowMap.has(key)) {
+        const expected = exactAllowMap.get(key);
+        const identityMatches = expected === null || (
+          expected !== undefined
+          && liveIdentity.dev === expected.dev
+          && liveIdentity.ino === expected.ino
+          && liveIdentity.size === expected.size
+          && Math.trunc(liveIdentity.mtimeMs) === Math.trunc(expected.mtimeMs)
+        );
+        if (identityMatches) {
+          if (isDeniedBrowserUploadPath(liveIdentity.realPath, normalizedRoots)) {
+            throw new Error(`Browser upload path is in a protected secrets directory: ${liveIdentity.realPath}`);
+          }
+          return liveIdentity.realPath;
         }
-        return canonicalCandidate;
       }
     }
     throw new Error(

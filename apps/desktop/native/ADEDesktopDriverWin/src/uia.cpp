@@ -140,12 +140,6 @@ HWND cachedHwnd(IUIAutomationElement* e) {
   return out;
 }
 
-bool isOwnedByDisabledWindow(HWND hwnd) {
-  if (!hwnd) return false;
-  HWND owner = GetWindow(hwnd, GW_OWNER);
-  return owner != nullptr && !IsWindowEnabled(owner);
-}
-
 const char* roleName(int controlType) {
   switch (controlType) {
     case UIA_ButtonControlTypeId: return "Button";
@@ -255,9 +249,21 @@ bool Uia::init(std::string* error) {
   return true;
 }
 
+static bool isWindowModalBlocked(HWND hwnd, bool interactionBlocked,
+                                 const std::set<HWND>& modalBlockedOwners) {
+  // Windows controls under a modal dialog still report UIA IsEnabled=true
+  // unless we check Win32 IsWindowEnabled, UIA BlockedByModalWindow, or an
+  // active modal dialog whose GW_OWNER chain includes this window (e2e #2818).
+  return !IsWindowEnabled(hwnd) || interactionBlocked || modalBlockedOwners.count(hwnd) > 0;
+}
+
+static bool isActionableElement(const UiaElement& e) {
+  return e.element && !e.modalBlocked && (!e.window || IsWindowEnabled(e.window));
+}
+
 void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObservation& obs, int limit,
                int64_t deadline, int depth, const std::string& needle, bool modalBlocked,
-               const std::set<HWND>& observedTopHwnds, const std::set<DWORD>& modalPids) {
+               const std::set<HWND>& observedTopHwnds, const std::set<HWND>& modalBlockedOwners) {
   if (depth > 60) return;
   if (nowMs() > deadline) {
     obs.truncated = true;
@@ -272,15 +278,9 @@ void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObserva
       // directly with their own modal state; skip them inside the owner's tree
       // so an active modal dialog is never shadowed or duplicated.
       if (observedTopHwnds.count(childHwnd) > 0) return;
-      const bool childDisabled = !IsWindowEnabled(childHwnd);
-      const bool childIsModal = cachedBool(e, UIA_WindowIsModalPropertyId);
       const bool childInteractionBlocked =
         cachedInt(e, UIA_WindowWindowInteractionStatePropertyId) == WindowInteractionState_BlockedByModalWindow;
-      const bool childActiveOwnedModal = !childDisabled && !childInteractionBlocked &&
-        (childIsModal || isOwnedByDisabledWindow(childHwnd));
-      const DWORD childPid = static_cast<DWORD>(cachedInt(e, UIA_ProcessIdPropertyId));
-      modalBlocked = childDisabled || childInteractionBlocked ||
-        (!childActiveOwnedModal && childPid != 0 && modalPids.count(childPid) > 0);
+      modalBlocked = isWindowModalBlocked(childHwnd, childInteractionBlocked, modalBlockedOwners);
       window = childHwnd;
     }
   }
@@ -353,11 +353,11 @@ void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObserva
     }
     for (const auto& child : visibleChildren) {
       if (obs.truncatedReason == "timeout") break;
-      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked, observedTopHwnds, modalPids);
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked, observedTopHwnds, modalBlockedOwners);
     }
     for (const auto& child : offscreenChildren) {
       if (obs.truncatedReason == "timeout") break;
-      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked, observedTopHwnds, modalPids);
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked, observedTopHwnds, modalBlockedOwners);
     }
     return;
   }
@@ -365,7 +365,7 @@ void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObserva
     if (obs.truncatedReason == "timeout") break;
     ComPtr<IUIAutomationElement> child;
     if (SUCCEEDED(children->GetElement(i, &child)) && child) {
-      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked, observedTopHwnds, modalPids);
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked, observedTopHwnds, modalBlockedOwners);
     }
   }
 }
@@ -386,7 +386,7 @@ UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int 
   };
   std::vector<CachedWindow> ready;
   std::set<HWND> observedTopHwnds;
-  std::set<DWORD> modalPids;
+  std::set<HWND> modalBlockedOwners;
   for (const auto& w : windows) {
     if (w.minimized) continue;
     if (nowMs() > deadline) {
@@ -409,25 +409,37 @@ UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int 
     const bool isModal = cachedBool(cached.Get(), UIA_WindowIsModalPropertyId);
     const int interactionState = cachedInt(cached.Get(), UIA_WindowWindowInteractionStatePropertyId);
     const bool interactionBlocked = interactionState == WindowInteractionState_BlockedByModalWindow;
-    if (isModal && IsWindowEnabled(w.hwnd) && w.pid != 0) modalPids.insert(w.pid);
+    if (isModal && IsWindowEnabled(w.hwnd)) {
+      for (HWND owner = GetWindow(w.hwnd, GW_OWNER); owner; owner = GetWindow(owner, GW_OWNER)) {
+        if (!modalBlockedOwners.insert(owner).second) break;
+      }
+    }
     observedTopHwnds.insert(w.hwnd);
     ready.push_back({&w, cached, isModal, interactionBlocked});
   }
+  // Walk active/unblocked windows (including enabled modal dialogs) before
+  // modal-blocked owner windows so an active modal is never starved by a
+  // background owner's element limit or time budget.
+  std::stable_partition(ready.begin(), ready.end(), [&](const CachedWindow& entry) {
+    return !isWindowModalBlocked(entry.info->hwnd, entry.interactionBlocked, modalBlockedOwners);
+  });
+  // If a later provider consumed the budget during collection, still grant a
+  // brief in-memory walk grace window for already-cached trees so earlier
+  // healthy windows are not discarded.
+  int64_t walkDeadline = deadline;
+  if (!ready.empty() && nowMs() > walkDeadline) {
+    walkDeadline = nowMs() + 250;
+  }
   for (const auto& entry : ready) {
-    if (nowMs() > deadline) {
+    if (nowMs() > walkDeadline) {
       obs.truncated = true;
       obs.truncatedReason = "timeout";
       break;
     }
     const WinInfo& w = *entry.info;
-    // Windows controls under a modal dialog still report UIA IsEnabled=true
-    // unless we check Win32 IsWindowEnabled + UIA BlockedByModalWindow (e2e #2818).
-    const bool winDisabled = !IsWindowEnabled(w.hwnd);
-    const bool activeOwnedModal = !winDisabled && !entry.interactionBlocked &&
-      (entry.isModal || isOwnedByDisabledWindow(w.hwnd));
-    const bool modalBlocked = winDisabled || entry.interactionBlocked ||
-      (!activeOwnedModal && w.pid != 0 && modalPids.count(w.pid) > 0);
-    walk(entry.cached.Get(), -1, w.hwnd, obs, limit, deadline, 0, needle, modalBlocked, observedTopHwnds, modalPids);
+    const bool modalBlocked = isWindowModalBlocked(w.hwnd, entry.interactionBlocked, modalBlockedOwners);
+    walk(entry.cached.Get(), -1, w.hwnd, obs, limit, walkDeadline, 0, needle, modalBlocked,
+         observedTopHwnds, modalBlockedOwners);
   }
   obs.walkMs = static_cast<int>(nowMs() - start);
   return obs;
@@ -535,7 +547,7 @@ static HRESULT settled(HRESULT hr) {
 }
 
 bool Uia::invoke(const UiaElement& e) {
-  if (!e.element || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return false;
+  if (!isActionableElement(e)) return false;
   ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
   if (e.hasInvoke) {
     ComPtr<IUIAutomationInvokePattern> p;
@@ -571,7 +583,7 @@ bool Uia::invoke(const UiaElement& e) {
 }
 
 bool Uia::setValue(const UiaElement& e, const std::wstring& value) {
-  if (!e.element || !e.hasValue || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return false;
+  if (!isActionableElement(e) || !e.hasValue) return false;
   ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
   ComPtr<IUIAutomationValuePattern> p;
   if (FAILED(e.element->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&p))) || !p) return false;
@@ -601,13 +613,13 @@ bool Uia::appendValueUnchecked(const UiaElement& e, const std::wstring& text, bo
 }
 
 bool Uia::appendValue(const UiaElement& e, const std::wstring& text, bool clear) {
-  if (!e.element || !e.hasValue || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return false;
+  if (!isActionableElement(e) || !e.hasValue) return false;
   ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
   return appendValueUnchecked(e, text, clear);
 }
 
 size_t Uia::appendValuePaced(const UiaElement& e, const std::wstring& text, bool clear, DWORD paceMs) {
-  if (!e.element || !e.hasValue || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return 0;
+  if (!isActionableElement(e) || !e.hasValue) return 0;
   // One shield for the whole text: the app stays disabled through the pauses,
   // when it could otherwise activate itself after a character.
   ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
@@ -621,10 +633,10 @@ size_t Uia::appendValuePaced(const UiaElement& e, const std::wstring& text, bool
   return at;
 }
 
-bool Uia::focus(const UiaElement& e) { return e.element && SUCCEEDED(e.element->SetFocus()); }
+bool Uia::focus(const UiaElement& e) { return isActionableElement(e) && SUCCEEDED(e.element->SetFocus()); }
 
 bool Uia::scroll(const UiaElement& e, const std::string& direction, int amount) {
-  if (!e.element || !e.hasScroll) return false;
+  if (!isActionableElement(e) || !e.hasScroll) return false;
   ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
   ComPtr<IUIAutomationScrollPattern> p;
   if (FAILED(e.element->GetCurrentPatternAs(UIA_ScrollPatternId, IID_PPV_ARGS(&p))) || !p) return false;

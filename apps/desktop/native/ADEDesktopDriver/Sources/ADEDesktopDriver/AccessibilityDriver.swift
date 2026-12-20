@@ -315,22 +315,34 @@ struct AXWalkReader {
             || role == kAXListRole
         guard isLongList else { return all }
         // Read visible rows/children first on long lists so node caps and time
-        // budgets spend themselves on on-screen items before off-screen ones.
+        // budgets spend themselves on on-screen items before off-screen ones,
+        // while keeping the remaining children in O(n) order so `observe`
+        // accurately marks `truncated` if budgets run out.
         var prioritized: [AXUIElement] = []
+        if let header = copy(element, kAXHeaderAttribute),
+           CFGetTypeID(header) == AXUIElementGetTypeID() {
+            prioritized.append(header as! AXUIElement)
+        }
         if let visibleRows = copy(element, kAXVisibleRowsAttribute) as? [AXUIElement], !visibleRows.isEmpty {
             prioritized.append(contentsOf: visibleRows)
         } else if let visibleChildren = copy(element, kAXVisibleChildrenAttribute) as? [AXUIElement], !visibleChildren.isEmpty {
             prioritized.append(contentsOf: visibleChildren)
         }
         guard !prioritized.isEmpty else { return all }
-        if all.count > 200 {
-            // Avoid O(n*m) CFEqual scans on huge virtualized tables; return visible rows first plus a bounded tail.
-            return prioritized
-        }
-        var ordered = prioritized
-        for child in all where !prioritized.contains(where: { CFEqual($0, child) }) {
+        var seenByHash: [CFHashCode: [AXUIElement]] = [:]
+        seenByHash.reserveCapacity(prioritized.count)
+        var ordered: [AXUIElement] = []
+        ordered.reserveCapacity(all.count)
+        func appendUnique(_ child: AXUIElement) {
+            let h = CFHash(child)
+            if let bucket = seenByHash[h], bucket.contains(where: { CFEqual($0, child) }) {
+                return
+            }
+            seenByHash[h, default: []].append(child)
             ordered.append(child)
         }
+        for child in prioritized { appendUnique(child) }
+        for child in all { appendUnique(child) }
         return ordered
     }
 }

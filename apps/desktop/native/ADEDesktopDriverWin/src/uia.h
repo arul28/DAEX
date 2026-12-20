@@ -101,7 +101,7 @@ class Uia {
  private:
   void walk(IUIAutomationElement* cached, int parentIndex, HWND window, UiaObservation& obs, int limit,
             int64_t deadline, int depth, const std::string& needle, bool modalBlocked,
-            const std::set<HWND>& observedTopHwnds, const std::set<DWORD>& modalPids);
+            const std::set<HWND>& observedTopHwnds, const std::set<HWND>& modalBlockedOwners);
   bool appendValueUnchecked(const UiaElement& e, const std::wstring& text, bool clear);
   Microsoft::WRL::ComPtr<IUIAutomation> uia_;
   Microsoft::WRL::ComPtr<IUIAutomationCacheRequest> cache_;

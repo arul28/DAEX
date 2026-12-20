@@ -189,6 +189,8 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       assertAvailable(laneId);
       signal.throwIfAborted();
       const retried = await readers.read(laneId, booted).catch(() => null);
+      assertAvailable(laneId);
+      signal.throwIfAborted();
       if (retried && retried.elements.length > live.elements.length) {
         live = retried;
       }

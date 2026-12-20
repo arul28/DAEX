@@ -48,7 +48,7 @@ const VALUE_CARRIER_FLAGS = new Set([
   "--window", "--window-id", "--target", "--pattern", "--text-regex", "--app", "--bundle-id",
   "--window-title", "--region", "--require-settled-ms", "--quiet-ms", "--debounce-ms", "--cooldown-ms",
   "--max-fires", "--ttl-ms", "--max-steps", "--max-scrolls", "--on", "--display", "--intent", "--lines",
-  "--right-lines",
+  "--right-lines", "--dialog-prompt",
 ]);
 
 function isValueCarrierFlag(surface: string, verb: string, token: string): boolean {
@@ -564,6 +564,23 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
   }
 
   // ── Shared parser for `browser` and `app-control` ─────────────────────
+  const parseBrowserDialogResponse = (
+    rest: string[],
+    isBrowser: boolean,
+  ): { ok: true; dialogResponse?: { accept: boolean; promptText?: string } } | { ok: false } => {
+    if (!isBrowser) return { ok: true };
+    // Extract value-carrying `--dialog-prompt` BEFORE sweeping boolean flags so
+    // a literal prompt value like `--dialog-dismiss` is never stripped first.
+    const dialogPrompt = parseFlagValue(rest, ["--dialog-prompt"], true);
+    if (dialogPrompt === null) return { ok: false };
+    const dialogAccept = takeBoolFlag(rest, ["--dialog-accept"]);
+    const dialogDismiss = takeBoolFlag(rest, ["--dialog-dismiss"]);
+    const dialogResponse = dialogAccept || dialogPrompt !== undefined
+      ? { accept: true, ...(dialogPrompt !== undefined ? { promptText: dialogPrompt } : {}) }
+      : (dialogDismiss ? { accept: false } : undefined);
+    return { ok: true, ...(dialogResponse ? { dialogResponse } : {}) };
+  };
+
   if (surface === "browser" || surface === "app-control") {
     const isBrowser = surface === "browser";
     const tabId = isBrowser ? parseFlagValue(rest, ["--tab", "--tab-id"]) : undefined;
@@ -669,13 +686,8 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       }
       if ((cx == null) !== (cy == null)) return null;
       if (cx == null && Object.keys(target.target).length === 0) return null;
-      const dialogAccept = isBrowser && takeBoolFlag(rest, ["--dialog-accept"]);
-      const dialogDismiss = isBrowser && takeBoolFlag(rest, ["--dialog-dismiss"]);
-      const dialogPrompt = isBrowser ? parseFlagValue(rest, ["--dialog-prompt"], true) : undefined;
-      if (dialogPrompt === null) return null;
-      const dialogResponse = dialogAccept || dialogPrompt !== undefined
-        ? { accept: true, ...(dialogPrompt !== undefined ? { promptText: dialogPrompt } : {}) }
-        : (dialogDismiss ? { accept: false } : undefined);
+      const dialog = parseBrowserDialogResponse(rest, isBrowser);
+      if (!dialog.ok) return null;
       if (rest.length) return null;
       return emit(isBrowser ? "click" : "agentClick", {
         ...commonAction,
@@ -684,7 +696,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...(isBrowser ? {} : { coordinateSpace: null }),
         button: button ?? null,
         ...(clickCount != null ? { clickCount } : {}),
-        ...(dialogResponse ? { dialogResponse } : {}),
+        ...(dialog.dialogResponse ? { dialogResponse: dialog.dialogResponse } : {}),
       });
     }
     if (verb === "fill") {
@@ -713,13 +725,8 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     if (verb === "press" || verb === "key") {
       const target = parseWebTarget(rest);
       if (!target.ok) return null;
-      const dialogAccept = isBrowser && takeBoolFlag(rest, ["--dialog-accept"]);
-      const dialogDismiss = isBrowser && takeBoolFlag(rest, ["--dialog-dismiss"]);
-      const dialogPrompt = isBrowser ? parseFlagValue(rest, ["--dialog-prompt"], true) : undefined;
-      if (dialogPrompt === null) return null;
-      const dialogResponse = dialogAccept || dialogPrompt !== undefined
-        ? { accept: true, ...(dialogPrompt !== undefined ? { promptText: dialogPrompt } : {}) }
-        : (dialogDismiss ? { accept: false } : undefined);
+      const dialog = parseBrowserDialogResponse(rest, isBrowser);
+      if (!dialog.ok) return null;
       const explicitKey = parseFlagValue(rest, ["--key"]);
       if (explicitKey === null) return null;
       const key = explicitKey ?? (rest.length === 1 && !rest[0]!.startsWith("-") ? rest.shift() : null);
@@ -728,7 +735,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...commonAction,
         ...target.target,
         key,
-        ...(dialogResponse ? { dialogResponse } : {}),
+        ...(dialog.dialogResponse ? { dialogResponse: dialog.dialogResponse } : {}),
       });
     }
     if (verb === "scroll") {

@@ -83,6 +83,8 @@ export type SimHelperClient = SimHelperTransport & {
   pid(): number | null;
   /** The protocol version the running helper announced, or null. */
   protocolVersion(): number | null;
+  /** Optional capability check from the helper's `ready` payload (e.g. `multiTap`, `clearType`). */
+  hasCapability?(name: string): boolean;
   /** The protocol of a helper this client refused (see `simHelperProtocolMessage`), or null. */
   refusedProtocol(): number | null;
   /** Whether a binary exists at `binaryPath` right now. */
@@ -295,6 +297,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
   let ready = false;
   let helperPid: number | null = null;
   let helperProtocol: number | null = null;
+  let helperCapabilities = new Set<string>();
   let stdoutBuffer = "";
   let stderrTail = "";
   let restartAttempts = 0;
@@ -354,6 +357,11 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       }
       ready = true;
       helperProtocol = announced;
+      helperCapabilities = new Set(
+        Array.isArray(parsed.capabilities)
+          ? parsed.capabilities.filter((entry): entry is string => typeof entry === "string")
+          : [],
+      );
       helperPid = typeof parsed.pid === "number" ? parsed.pid : child?.pid ?? null;
       options.logger.info("sim_helper.ready", { pid: helperPid, protocol: helperProtocol });
       emit({ type, ...parsed });
@@ -396,6 +404,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     ready = false;
     helperPid = null;
     helperProtocol = null;
+    helperCapabilities.clear();
     if (stableTimer) {
       clearTimeout(stableTimer);
       stableTimer = null;
@@ -529,6 +538,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       ready = false;
       helperPid = null;
       helperProtocol = null;
+      helperCapabilities.clear();
       if (stableTimer) {
         clearTimeout(stableTimer);
         stableTimer = null;
@@ -675,6 +685,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     isReady: () => ready,
     pid: () => helperPid,
     protocolVersion: () => helperProtocol,
+    hasCapability: (name: string) => helperCapabilities.has(name),
     refusedProtocol: () => incompatibleProtocol,
     exists: () => fileIsUsable(options.binaryPath),
     dispose,

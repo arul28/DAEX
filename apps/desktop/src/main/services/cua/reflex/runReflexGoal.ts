@@ -350,9 +350,10 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
           }
         }
       }
-      // On replay mismatch (e.g. recycled row context_changed or document_reloaded),
-      // take a fresh observation before falling back to local/model resolution.
-      if (replay?.status === "mismatch" && !decision) {
+      // On replay mismatch (e.g. recycled row context_changed or document_reloaded)
+      // or an incomplete/truncated observation, take a fresh observation before
+      // falling back to local/model resolution (without falsely healing on incomplete reads).
+      if ((replay?.status === "mismatch" || replay?.status === "incomplete") && !decision) {
         const refreshed = await driver.observe();
         if (!refreshed.revision.trim()) {
           return { status: "escalate", reason: "invalid_input", steps, detail: "Driver returned an empty observation revision after replay mismatch." };
@@ -364,7 +365,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         observation = refreshed;
         step = { goal, surface, scopeKey, step: position, observation: refreshed };
       }
-      const heal = replay && replay.status !== "miss" && !decision;
+      const heal = replay && replay.status !== "miss" && replay.status !== "incomplete" && !decision;
       const activePlan = localPlanActive ? localPlan : null;
       decision ??= await decide(args, step, history, activePlan);
       if (!decision && steps === 0 && !retriedStep0) {

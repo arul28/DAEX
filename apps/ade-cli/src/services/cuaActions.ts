@@ -784,10 +784,14 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     // two consecutive matching reads instead of failing an impossible cadence.
     let stableSince = initial ? performance.now() : settleStart;
     let comparisons = 0;
+    let matchedSinceChange = false;
     const pollMs = Math.min(120, Math.max(40, Math.floor(quietMs / 2) || 40));
     while (!signal?.aborted) {
       const now = performance.now();
-      if ((comparisons > 0 || quietMs === 0) && now - stableSince >= quietMs) {
+      if (
+        (quietMs === 0 && comparisons > 0)
+        || (matchedSinceChange && now - stableSince >= quietMs)
+      ) {
         return { settled: true, observation: latest, waitedMs: Math.round(now - settleStart) };
       }
       // Always perform at least one comparison read before honoring timeout so
@@ -798,7 +802,6 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
       const remaining = Math.min(pollMs, Math.max(10, timeoutMs - (now - settleStart)));
       await abortableSleep(remaining, signal);
       if (signal?.aborted) break;
-      const readStartedAt = performance.now();
       latest = await read();
       comparisons += 1;
       const nextHash = screen(latest).baseline.frameHash;
@@ -806,6 +809,7 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
         lastHash = nextHash;
         if (ignoreOscillating && seenHashes.has(nextHash)) {
           // Bounded 2–3 frame oscillation (e.g. blinking caret): keep stableSince.
+          matchedSinceChange = true;
           continue;
         }
         if (ignoreOscillating && seenHashes.size < 3) {
@@ -813,7 +817,10 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
         } else {
           seenHashes = new Set<string>([nextHash]);
         }
-        stableSince = readStartedAt;
+        matchedSinceChange = false;
+        stableSince = performance.now();
+      } else {
+        matchedSinceChange = true;
       }
     }
     return { settled: false, observation: latest, waitedMs: Math.round(performance.now() - settleStart) };

@@ -7425,6 +7425,16 @@ function readBrowserClickTargetArgs(args: string[]): JsonObject {
   };
 }
 
+function readBrowserDialogResponse(args: string[]): JsonObject | undefined {
+  const dialogAccept = readFlag(args, ["--dialog-accept"]);
+  const dialogDismiss = readFlag(args, ["--dialog-dismiss"]);
+  const dialogPrompt = readValue(args, ["--dialog-prompt"]);
+  if (dialogAccept || dialogPrompt != null) {
+    return { accept: true, ...(dialogPrompt != null ? { promptText: dialogPrompt } : {}) };
+  }
+  return dialogDismiss ? { accept: false } : undefined;
+}
+
 function readAppControlSessionArgs(args: string[]): JsonObject {
   const sessionId = readValue(args, [
     "--session",
@@ -19568,7 +19578,7 @@ function buildIosSimulatorPlan(
     assertWordNamesFolder(command, word, { projectRoot: root ? resolveCliPathArg(root) : null, createUsageError: (message) => new CliUsageError(message) });
   };
   const numericPositionals = () =>
-    args.filter((value) => /^\d+(\.\d+)?$/.test(value));
+    standalonePositionals(args, VALUE_CARRIER_FLAGS).filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
     const value =
       readNumberOption(args, [flag]) ?? Number(numericPositionals()[index]);
@@ -21725,7 +21735,7 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
   const appControlStep = (key: string, method: string, payload: JsonObject = {}) =>
     actionStep(key, "app_control", method, { ...scope, ...payload }, callerRootArgs);
   const numericPositionals = () =>
-    args.filter((value) => /^\d+(\.\d+)?$/.test(value));
+    standalonePositionals(args, VALUE_CARRIER_FLAGS).filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
     const value =
       readNumberOption(args, [flag]) ?? Number(numericPositionals()[index]);
@@ -23394,12 +23404,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     if (!hasCoordinates && Object.keys(targetArgs).length === 0) {
       throw new CliUsageError("browser click requires --x/--y, --selector, --text-match, --test-id, --element, or --handle.");
     }
-    const dialogAccept = args.includes("--dialog-accept");
-    const dialogDismiss = args.includes("--dialog-dismiss");
-    const dialogPrompt = readValue(args, ["--dialog-prompt"]);
-    const dialogResponse = dialogAccept || dialogPrompt != null
-      ? { accept: true, ...(dialogPrompt != null ? { promptText: dialogPrompt } : {}) }
-      : (dialogDismiss ? { accept: false } : undefined);
+    const dialogResponse = readBrowserDialogResponse(args);
     return {
       kind: "execute",
       label: "browser click",
@@ -23530,6 +23535,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   if (isBrowserSubcommand(sub, "key")) {
     const actionArgs = readBrowserAgentActionArgs(args);
     const targetArgs = readBrowserClickTargetArgs(args);
+    const dialogResponse = readBrowserDialogResponse(args);
     // `firstBrowserPositional`, not `firstPositional`: any value-carrying flag
     // this branch does not itself read would otherwise have its VALUE taken as
     // the key ("browser key --button left Enter" → key "left"), and a key
@@ -23548,6 +23554,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             ...actionArgs,
             ...targetArgs,
             key,
+            ...(dialogResponse ? { dialogResponse } : {}),
           }),
         ),
       ],
@@ -28388,6 +28395,7 @@ const BROWSER_VALUE_FLAGS: readonly string[] = [
   "--description",
   "--device",
   "--device-scale-factor",
+  "--dialog-prompt",
   "--dock",
   "--dpr",
   "--drop",
@@ -28568,6 +28576,9 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   "--cols",
   "--command",
   "--comment",
+  "--count",
+  "--duration-ms",
+  "--hold-ms",
   "--comment-id",
   "--commit",
   "--compare-ref",

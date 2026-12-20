@@ -113,15 +113,21 @@ const KEYBOARD_DISMISS_SETTLE_MS = 220;
 
 const IOS_KEYBOARD_KEY_LABEL_RE = /^(?:[a-z0-9]|shift|delete|return|space|more|numbers|letters|dictation|next keyboard|emoji|go|search|done|send|join|route|yahoo|google)$/iu;
 
-function isIosKeyboardKeyElement(el: IosScreenElement, screenHeight: number): boolean {
-  const role = (el.role ?? el.elementType ?? "").toLowerCase();
+function isKeyboardElement(element: IosScreenElement, screenHeight = 0): boolean {
+  const role = (element.role ?? element.elementType ?? "").toLowerCase();
   if (role === "key" || role.includes("keyboard")) return true;
   if (role !== "button") return false;
-  if (screenHeight > 0 && el.frame.y < screenHeight * 0.45) return false;
-  const label = (el.label ?? "").trim();
+  if (screenHeight > 0 && element.frame.y < screenHeight * 0.45) return false;
+  const label = (element.label ?? "").trim();
   if (!label || !IOS_KEYBOARD_KEY_LABEL_RE.test(label)) return false;
   // Software keyboard keys are compact tiles; exclude full-width app buttons.
-  return el.frame.width <= 140 && el.frame.height <= 70;
+  return element.frame.width <= 140 && element.frame.height <= 70;
+}
+
+const IOS_EDITABLE_ROLE_RE = /textfield|securetextfield|textarea|searchfield|textbox|textinput/iu;
+
+function isEditableField(element: IosScreenElement): boolean {
+  return IOS_EDITABLE_ROLE_RE.test(`${element.role ?? ""} ${element.elementType ?? ""}`);
 }
 
 function detectIosKeyboard(snapshot: IosScreenSnapshot): {
@@ -143,16 +149,12 @@ function detectIosKeyboard(snapshot: IosScreenSnapshot): {
       keyboardTop = Math.min(keyboardTop, el.frame.y);
       continue;
     }
-    if (role === "button" && /^done$/iu.test(label) && (!screenHeight || el.frame.y >= screenHeight * 0.35) && el.frame.width <= 120) {
-      dismissButton = dismissButton ?? el;
-      continue;
-    }
     if (role.includes("keyboard") && el.frame.height >= 120) {
       explicitKeyboard = true;
       keyboardTop = Math.min(keyboardTop, el.frame.y);
       continue;
     }
-    if (isIosKeyboardKeyElement(el, screenHeight) && (!screenHeight || el.frame.y >= screenHeight * 0.45)) {
+    if (isKeyboardElement(el, screenHeight)) {
       keyCount += 1;
       keyboardTop = Math.min(keyboardTop, el.frame.y);
     }
@@ -163,18 +165,6 @@ function detectIosKeyboard(snapshot: IosScreenSnapshot): {
     topY: Number.isFinite(keyboardTop) ? keyboardTop : screenHeight * 0.55,
     dismissButton,
   };
-}
-
-function isKeyboardElement(element: IosScreenElement): boolean {
-  const role = (element.role ?? element.elementType ?? "").toLowerCase();
-  if (role === "key" || role.includes("keyboard")) return true;
-  if (role === "button") {
-    const label = (element.label ?? "").trim();
-    if (label && IOS_KEYBOARD_KEY_LABEL_RE.test(label) && element.frame.width <= 140 && element.frame.height <= 70) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function pause(ms: number): Promise<void> {
@@ -693,10 +683,9 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       });
       await pause(KEYBOARD_DISMISS_SETTLE_MS);
     }
-    // Plain non-scrollable React Native Views and WKWebViews often ignore a tap
-    // on static text; check once whether the keyboard is still up and fall back
-    // to the keyboard's return/done/search/go action key (skipping return when
-    // a multiline TextArea is visible so we don't inject a newline into notes).
+    // Verify whether the neutral tap actually dismissed the keyboard. Never
+    // send submit-capable keyboard action keys (Return/Done/Search/Go) here so
+    // automatic dismissal can never submit an incomplete form.
     const afterStatic = await deps.getScreenSnapshot({
       deviceUdid: targetUdid,
       projectRoot: scope?.projectRoot ?? null,
@@ -704,23 +693,80 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
     }).catch(() => null);
     if (!afterStatic || !detectIosKeyboard(afterStatic).visible) return true;
     const screenHeight = afterStatic.screen?.height ?? snapshot.screen?.height ?? 0;
-    const hasTextArea = afterStatic.elements.some((el) => /textarea|textview/iu.test(`${el.role ?? ""} ${el.elementType ?? ""}`));
-    const actionKey = afterStatic.elements.find((el) => {
+    const explicitHide = afterStatic.elements.find((el) => {
       const role = (el.role ?? el.elementType ?? "").toLowerCase();
       if (role !== "button" && role !== "key") return false;
       const label = (el.label ?? "").trim();
       if (screenHeight > 0 && el.frame.y < screenHeight * 0.35) return false;
-      if (/^(?:done|hide keyboard|dismiss keyboard)$/iu.test(label) && el.frame.width <= 140) return true;
-      if (!hasTextArea && /^(?:return|search|go)$/iu.test(label) && el.frame.width <= 140 && el.frame.height <= 70) return true;
-      return false;
+      return /^(?:hide keyboard|dismiss keyboard)$/iu.test(label) && el.frame.width <= 140;
     });
-    const keyPt = actionKey ? elementTapPoint(actionKey) : null;
+    const keyPt = explicitHide ? elementTapPoint(explicitHide) : null;
     if (keyPt) {
       await deps.tap({ deviceUdid: targetUdid, x: keyPt.x, y: keyPt.y, noRecord });
       await pause(KEYBOARD_DISMISS_SETTLE_MS);
-      return true;
+      const afterHide = await deps.getScreenSnapshot({
+        deviceUdid: targetUdid,
+        projectRoot: scope?.projectRoot ?? null,
+        laneId: scope?.laneId ?? null,
+      }).catch(() => null);
+      return !afterHide || !detectIosKeyboard(afterHide).visible;
     }
-    return Boolean(pt);
+    return false;
+  };
+
+  const findMatchClearingKeyboard = async (
+    args: IosSimulatorFindElementArgs & { noRecord?: boolean | null },
+    options: { tap: boolean; skipDismiss: boolean; dismissNonInput: boolean },
+  ): Promise<Awaited<ReturnType<typeof findMatch>>> => {
+    const findOpts = options.tap ? { labelPrefix: true, tap: true } : { labelPrefix: true };
+    let initial = await findMatch(args, findOpts);
+    if (options.skipDismiss) return initial;
+    const screenHeight = initial.snapshot.screen?.height ?? 0;
+    const centerY = initial.match
+      ? initial.match.element.frame.y + initial.match.element.frame.height / 2
+      : 0;
+    const targetIsKeyboard = Boolean(initial.match && isKeyboardElement(initial.match.element, screenHeight));
+    const targetIsEditable = Boolean(initial.match && isEditableField(initial.match.element));
+    const needsFullKeyboardCheck =
+      (options.dismissNonInput
+        ? (!initial.match || (!targetIsKeyboard && !targetIsEditable))
+        : (!initial.match || (screenHeight > 0 && centerY >= screenHeight * 0.45)))
+      && !detectIosKeyboard(initial.snapshot).visible
+      && initial.snapshot.elements.length <= 3;
+    const kbSnapshot = needsFullKeyboardCheck
+      ? await deps.getScreenSnapshot({
+        deviceUdid: args.deviceUdid ?? null,
+        projectRoot: args.projectRoot ?? null,
+        laneId: args.laneId ?? null,
+      }).catch(() => initial.snapshot)
+      : initial.snapshot;
+    const kb = detectIosKeyboard(kbSnapshot);
+    const occludedByKeyboard = Boolean(
+      initial.match
+      && kb.visible
+      && !targetIsKeyboard
+      && centerY >= kb.topY,
+    );
+    if ((!initial.match && kb.visible) || occludedByKeyboard) {
+      const dismissed = await dismissIosKeyboard(kbSnapshot, args.deviceUdid ?? null, args.noRecord, args);
+      if (dismissed) initial = await findMatch(args, findOpts);
+    } else if (
+      options.dismissNonInput
+      && initial.match
+      && kb.visible
+      && !targetIsKeyboard
+      && !targetIsEditable
+    ) {
+      // React Native ScrollViews default to keyboardShouldPersistTaps="never",
+      // so the first tap while the keyboard is open only dismisses the
+      // keyboard and swallows the press. Dismiss first when tapping a
+      // non-input, non-keyboard control.
+      const dismissed = await dismissIosKeyboard(kbSnapshot, args.deviceUdid ?? null, args.noRecord, args);
+      if (dismissed) {
+        initial = await findMatch(args, findOpts);
+      }
+    }
+    return initial;
   };
 
   /**
@@ -1234,58 +1280,11 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       if (holdMs !== null && tapCount > 1) {
         throw new Error("Cannot combine holdMs and count > 1 on tapElement.");
       }
-      let initial = await findMatch(args, { labelPrefix: true, tap: true });
-      const initialCenterY = initial.match
-        ? initial.match.element.frame.y + initial.match.element.frame.height / 2
-        : 0;
-      const targetIsEditableOrKeyboard = Boolean(
-        initial.match
-        && (isKeyboardElement(initial.match.element)
-          || /textfield|securetextfield|textarea|searchfield|textbox|textinput/iu.test(
-            `${initial.match.element.role ?? ""} ${initial.match.element.elementType ?? ""}`,
-          )),
-      );
-      const needsFullKeyboardCheck =
-        (!initial.match || !targetIsEditableOrKeyboard)
-        && !detectIosKeyboard(initial.snapshot).visible
-        && initial.snapshot.elements.length <= 3;
-      const kbSnapshot = needsFullKeyboardCheck
-        ? await deps.getScreenSnapshot({
-          deviceUdid: args.deviceUdid ?? null,
-          projectRoot: args.projectRoot ?? null,
-          laneId: args.laneId ?? null,
-        }).catch(() => initial.snapshot)
-        : initial.snapshot;
-      const kbInitial = detectIosKeyboard(kbSnapshot);
-      const occludedByKeyboard = Boolean(
-        initial.match
-        && kbInitial.visible
-        && !isKeyboardElement(initial.match.element)
-        && initialCenterY >= kbInitial.topY,
-      );
-      if ((!initial.match && kbInitial.visible) || occludedByKeyboard) {
-        const dismissed = await dismissIosKeyboard(kbSnapshot, args.deviceUdid ?? null, args.noRecord, args);
-        if (dismissed) {
-          initial = await findMatch(args, { labelPrefix: true, tap: true });
-        }
-      } else if (
-        initial.match
-        && kbInitial.visible
-        && !isKeyboardElement(initial.match.element)
-        && !/textfield|securetextfield|textarea|searchfield|textbox|textinput/iu.test(
-          `${initial.match.element.role ?? ""} ${initial.match.element.elementType ?? ""}`,
-        )
-      ) {
-        // React Native ScrollViews default to keyboardShouldPersistTaps="never",
-        // so the first tap while the keyboard is open only dismisses the
-        // keyboard and swallows the press. Dismiss first when tapping a
-        // non-input, non-keyboard control.
-        const dismissed = await dismissIosKeyboard(kbSnapshot, args.deviceUdid ?? null, args.noRecord, args);
-        if (dismissed) {
-          const refreshed = await findMatch(args, { labelPrefix: true, tap: true });
-          if (refreshed.match) initial = refreshed;
-        }
-      }
+      let initial = await findMatchClearingKeyboard(args, {
+        tap: true,
+        skipDismiss: false,
+        dismissNonInput: true,
+      });
       if (!initial.match) {
         return { ok: false, action: "tap", match: null, matchCount: 0, message: initial.reason, waitedMs: null, effect: NOTHING_SENT_EFFECT };
       }
@@ -1342,7 +1341,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         const durableRef = match.ref && !match.ref.startsWith("pos:") ? match.ref : null;
         for (let nudge = 0; nudge < 2 && inStickyEdgeZone(point.y); nudge += 1) {
           const hits = await deps.readElementAt(snapshot.deviceUdid, point.x, point.y).catch(() => null);
-          if (hitMatchesTarget(hits, match.element)) break;
+          if (!hits || hits.length === 0 || hitMatchesTarget(hits, match.element)) break;
           const scale = snapshot.screen.scale > 0 ? snapshot.screen.scale : 1;
           const nudgeDir = point.y >= screenH * 0.72 ? "down" : "up";
           await deps.scroll({
@@ -1356,13 +1355,35 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
             ? await findMatch({ ...args, query: { ref: durableRef } }, { labelPrefix: true })
             : null;
           if (!next?.match) next = await findMatch(args, { labelPrefix: true });
-          if (!next.match) break;
+          if (!next.match) {
+            return {
+              ok: false,
+              action: "tap",
+              match: null,
+              matchCount: 0,
+              message: next.reason ?? `${describeElement(match.element)} disappeared after scrolling clear of sticky chrome.`,
+              waitedMs: null,
+              effect: NOTHING_SENT_EFFECT,
+            };
+          }
           const nextPoint = elementTapPoint(next.match.element);
-          if (!nextPoint || Math.abs(nextPoint.y - point.y) < 4) break;
+          if (!nextPoint) {
+            return {
+              ok: false,
+              action: "tap",
+              match: next.match,
+              matchCount: next.match.matchCount,
+              message: `${describeElement(next.match.element)} has no usable frame to tap after scrolling.`,
+              waitedMs: null,
+              effect: NOTHING_SENT_EFFECT,
+            };
+          }
+          const moved = Math.abs(nextPoint.y - point.y) >= 4;
           match = next.match;
           choice = next.choice;
           snapshot = next.snapshot;
           point = nextPoint;
+          if (!moved) break;
         }
       }
       let effect = APPLE_ACTION_EFFECT;
@@ -1396,36 +1417,11 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
     },
 
     async fillElement(args: IosSimulatorFillElementArgs): Promise<IosSimulatorElementActionResult> {
-      let initial = await findMatch(args, { labelPrefix: true });
-      const fillScreenHeight = initial.snapshot.screen?.height ?? 0;
-      const fillCenterY = initial.match
-        ? initial.match.element.frame.y + initial.match.element.frame.height / 2
-        : 0;
-      const fillNeedsFullKbCheck =
-        args.focusFirst !== false
-        && (!initial.match || (fillScreenHeight > 0 && fillCenterY >= fillScreenHeight * 0.45))
-        && !detectIosKeyboard(initial.snapshot).visible
-        && initial.snapshot.elements.length <= 3;
-      const fillKbSnapshot = fillNeedsFullKbCheck
-        ? await deps.getScreenSnapshot({
-          deviceUdid: args.deviceUdid ?? null,
-          projectRoot: args.projectRoot ?? null,
-          laneId: args.laneId ?? null,
-        }).catch(() => initial.snapshot)
-        : initial.snapshot;
-      const kbInitial = detectIosKeyboard(fillKbSnapshot);
-      const occludedByKeyboard = Boolean(
-        initial.match
-        && kbInitial.visible
-        && !isKeyboardElement(initial.match.element)
-        && fillCenterY >= kbInitial.topY,
-      );
-      if (args.focusFirst !== false && ((!initial.match && kbInitial.visible) || occludedByKeyboard)) {
-        const dismissed = await dismissIosKeyboard(fillKbSnapshot, args.deviceUdid ?? null, args.noRecord, args);
-        if (dismissed) {
-          initial = await findMatch(args, { labelPrefix: true });
-        }
-      }
+      const initial = await findMatchClearingKeyboard(args, {
+        tap: false,
+        skipDismiss: args.focusFirst === false,
+        dismissNonInput: false,
+      });
       if (!initial.match) {
         return { ok: false, action: "fill", match: null, matchCount: 0, message: initial.reason, waitedMs: null, effect: NOTHING_SENT_EFFECT };
       }

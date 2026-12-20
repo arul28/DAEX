@@ -669,74 +669,58 @@ public actor DeviceSession {
     public func type(text: String, paceMs: Int = 0, clear: Bool = false) async throws -> [Character] {
         // The keyboard stack needs a brief inter-key gap so CoreDevice/Indigo
         // HID events don't outrun iOS's TextInput queue and drop tail chars.
-        let gap = UInt64(max(12, paceMs)) * 1_000_000
-        let foldableGap = UInt64(max(22, paceMs)) * 1_000_000
-        // Modifier keys (Shift) over CoreDevice HID / Indigo need a brief settle
-        // window around the shifted keystroke so iOS applies Shift cleanly
-        // instead of dropping `@` or uppercase letters.
-        let shiftSettleNs: UInt64 = 10_000_000
+        let foldable = await foldableInput()
+        if foldable == nil {
+            try await ensureHID()
+        }
+        let gapNs = UInt64(max(foldable != nil ? 22 : 12, paceMs)) * 1_000_000
+        // Modifier keys (Shift/Cmd) over CoreDevice HID / Indigo need a brief
+        // settle window around the modified keystroke so iOS applies Shift/Cmd
+        // cleanly instead of dropping `@` or uppercase letters.
         let keyHoldNs: UInt64 = 6_000_000
-        if let foldable = await foldableInput() {
-            if clear {
-                try await foldable.key(usage: KeyboardUsage.leftGUI, down: true)
-                try? await Task.sleep(nanoseconds: shiftSettleNs)
-                try await foldable.key(usage: KeyboardUsage.keyA, down: true)
-                try? await Task.sleep(nanoseconds: keyHoldNs)
-                try await foldable.key(usage: KeyboardUsage.keyA, down: false)
-                try? await Task.sleep(nanoseconds: shiftSettleNs)
-                try await foldable.key(usage: KeyboardUsage.leftGUI, down: false)
-                try? await Task.sleep(nanoseconds: foldableGap)
-                try await foldable.key(usage: KeyboardUsage.deleteOrBackspace, down: true)
-                try? await Task.sleep(nanoseconds: keyHoldNs)
-                try await foldable.key(usage: KeyboardUsage.deleteOrBackspace, down: false)
-                try? await Task.sleep(nanoseconds: foldableGap)
+        let modifierSettleNs: UInt64 = foldable != nil ? 10_000_000 : keyHoldNs
+        let sendKey: (UInt32, Bool) async throws -> Void = { usage, down in
+            if let foldable {
+                try await foldable.key(usage: usage, down: down)
+            } else {
+                await self.hid.sendKey(type: down ? "down" : "up", usage: usage)
             }
-            let (strokes, unsupported) = KeyboardUsage.usages(for: text)
-            for stroke in strokes {
-                if stroke.shifted {
-                    try await foldable.key(usage: KeyboardUsage.leftShift, down: true)
-                    try? await Task.sleep(nanoseconds: shiftSettleNs)
-                }
-                try await foldable.key(usage: stroke.usage, down: true)
-                try? await Task.sleep(nanoseconds: keyHoldNs)
-                try await foldable.key(usage: stroke.usage, down: false)
-                if stroke.shifted {
-                    try? await Task.sleep(nanoseconds: shiftSettleNs)
-                    try await foldable.key(usage: KeyboardUsage.leftShift, down: false)
-                }
-                try? await Task.sleep(nanoseconds: foldableGap)
-            }
-            return unsupported
         }
-        try await ensureHID()
-        if clear {
-            await hid.sendKey(type: "down", usage: KeyboardUsage.leftGUI)
-            try? await Task.sleep(nanoseconds: keyHoldNs)
-            await hid.sendKey(type: "down", usage: KeyboardUsage.keyA)
-            await hid.sendKey(type: "up", usage: KeyboardUsage.keyA)
-            try? await Task.sleep(nanoseconds: keyHoldNs)
-            await hid.sendKey(type: "up", usage: KeyboardUsage.leftGUI)
-            try? await Task.sleep(nanoseconds: gap)
-            await hid.sendKey(type: "down", usage: KeyboardUsage.deleteOrBackspace)
-            await hid.sendKey(type: "up", usage: KeyboardUsage.deleteOrBackspace)
-            try? await Task.sleep(nanoseconds: gap)
-        }
-        let (strokes, unsupported) = KeyboardUsage.usages(for: text)
-        for stroke in strokes {
-            if stroke.shifted {
-                await hid.sendKey(type: "down", usage: KeyboardUsage.leftShift)
-                try? await Task.sleep(nanoseconds: keyHoldNs)
-            }
-            await hid.sendKey(type: "down", usage: stroke.usage)
-            await hid.sendKey(type: "up", usage: stroke.usage)
-            if stroke.shifted {
-                try? await Task.sleep(nanoseconds: keyHoldNs)
-                await hid.sendKey(type: "up", usage: KeyboardUsage.leftShift)
+        let sendStroke: (UInt32, UInt32?) async throws -> Void = { usage, modifier in
+            if let modifier {
+                try await sendKey(modifier, true)
+                do {
+                    try? await Task.sleep(nanoseconds: modifierSettleNs)
+                    try await sendKey(usage, true)
+                    if foldable != nil {
+                        try? await Task.sleep(nanoseconds: keyHoldNs)
+                    }
+                    try await sendKey(usage, false)
+                    try? await Task.sleep(nanoseconds: modifierSettleNs)
+                    try await sendKey(modifier, false)
+                } catch {
+                    try? await sendKey(modifier, false)
+                    throw error
+                }
+            } else {
+                try await sendKey(usage, true)
+                if foldable != nil {
+                    try? await Task.sleep(nanoseconds: keyHoldNs)
+                }
+                try await sendKey(usage, false)
             }
             // The simulator's keyboard stack drops keys delivered faster than
             // it processes them; a short gap is the difference between the
             // typed string and a truncated one.
-            try? await Task.sleep(nanoseconds: gap)
+            try? await Task.sleep(nanoseconds: gapNs)
+        }
+        if clear {
+            try await sendStroke(KeyboardUsage.keyA, KeyboardUsage.leftGUI)
+            try await sendStroke(KeyboardUsage.deleteOrBackspace, nil)
+        }
+        let (strokes, unsupported) = KeyboardUsage.usages(for: text)
+        for stroke in strokes {
+            try await sendStroke(stroke.usage, stroke.shifted ? KeyboardUsage.leftShift : nil)
         }
         return unsupported
     }
