@@ -14022,11 +14022,11 @@ function AgentChatPaneContent({
         : null;
     if (!subscribe) return undefined;
     const unsubscribe = subscribe((envelope) => {
-      if (!isParentVisibleTranscriptEnvelope(envelope)) return;
       // Liveness stamp for the active-turn stall detector — recorded before any
       // filtering so an event for a sibling chat still proves the stream is up.
       lastEventReceivedAtMsRef.current = Date.now();
       recoveryLoopWakeRef.current?.();
+      if (!isParentVisibleTranscriptEnvelope(envelope)) return;
       const optimistic = optimisticOutgoingMessageRef.current;
       if (
         optimistic?.sessionId === envelope.sessionId
@@ -28251,6 +28251,7 @@ function AgentChatPaneContent({
                           : (turnActive || launchStartingFirstTurn || closingInputStartedAtMs != null || (sendStarting && !cloudWakingSince && !cloudQueueWait))
                             && selectedSession?.status !== "ended"}
                         sessionTurnActive={composerTurnActive}
+                        hostTurnId={renderedSession?.currentTurnId}
                         fallbackTurnStartedAtMs={subagentView ? null : (launchFirstTurnStartedAtMs ?? closingInputStartedAtMs)}
                         trailing={sponsoredSlot}
                         // A send waking the computer, or messages the account's
@@ -28362,7 +28363,7 @@ function AgentChatPaneContent({
                         onCancelQueuedMessage={!subagentView && selectedSessionId ? listCancelQueuedMessage : undefined}
                         onRestoreCancelledQueue={!subagentView && selectedSessionId ? listRestoreCancelledQueue : undefined}
                         onApproval={handleListApproval}
-                        onQuietTurnRecovery={subagentView || renderedSessionId !== selectedSessionId ? undefined : handleQuietTurnRecovery}
+                        onQuietTurnRecovery={subagentView || selectedDetachedFromTail || renderedSessionId !== selectedSessionId ? undefined : handleQuietTurnRecovery}
                         onRecoverContinuity={chatScope ? undefined : recoverContinuity}
                         isScoutContinuity={isScoutContinuity}
                         onRunUnprocessedMessage={handleRunUnprocessedMessage}

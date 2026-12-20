@@ -2373,6 +2373,8 @@ struct WorkTurnHealthCardView: View {
   let card: WorkEventCardModel
   let sessionId: String
   let enabled: Bool
+  var hostTurnId: String? = nil
+  var hostProvider: String? = nil
   /// The chat's model ("Claude Haiku 5.5"); the provider's name when unknown.
   var modelLabel: String? = nil
   let onRecover: (@MainActor (String, String, String) async throws -> String)?
@@ -2421,7 +2423,13 @@ struct WorkTurnHealthCardView: View {
     if busyAction == action { return true }
     // A quiet card whose turn ended (a failed restart may have stopped it):
     // its actions no longer apply; a failure still says why.
-    if card.recoveryTurnEnded && busyAction == nil { return false }
+    if !isResume {
+      guard !card.recoveryTurnEnded, hostProvider == provider else { return false }
+      // A truncated snapshot can omit the start. Only the host can fill that gap.
+      if let hostTurnId {
+        guard hostTurnId == card.recoveryTurnId else { return false }
+      } else if !card.recoveryTurnStarted { return false }
+    }
     return card.recoveryOptions.contains(action)
   }
 

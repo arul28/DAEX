@@ -2440,6 +2440,7 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// A quiet card whose own turn already ended in this transcript: its
   /// actions no longer apply (desktop `turnEnded`).
   var recoveryTurnEnded = false
+  var recoveryTurnStarted = false
   var recoveryMirrored = false
   var recoveryIdentity: String? = nil
   /// Aggregated, low-noise diagnostics disclosed from "Turn details" instead

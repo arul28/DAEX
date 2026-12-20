@@ -2,6 +2,7 @@ import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/share
 import type { AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
 import {
   isOmittedHistoryRowNotice,
+  readParentTranscriptPage,
   readTranscriptHistoryPage,
   SEQUENCE_PROBE_MAX_ROW_BYTES,
 } from "../../../../desktop/src/main/services/chat/chatTranscriptHistoryPager";
@@ -214,7 +215,7 @@ export async function readTurnAlignedTranscriptTail(args: {
   let beforeOffset = size;
   while (beforeOffset > 0 && size - beforeOffset < readBudget) {
     args.signal?.throwIfAborted();
-    const page = await readTranscriptHistoryPage({
+    const page = await readParentTranscriptPage({
       transcriptPath: args.transcriptPath,
       sessionId: args.sessionId,
       beforeOffset,
@@ -229,30 +230,23 @@ export async function readTurnAlignedTranscriptTail(args: {
     if (page.startOffset >= beforeOffset) break;
     beforeOffset = page.startOffset;
   }
-  const parentEvents: AgentChatEventEnvelope[] = [];
-  const parentOffsets: number[] = [];
-  for (let index = 0; index < events.length; index += 1) {
-    if (!isParentVisibleTranscriptEnvelope(events[index]!)) continue;
-    parentEvents.push(events[index]!);
-    parentOffsets.push(offsets[index]!);
-  }
   const cutFloor = size - maxBytes;
-  let naturalStart = parentEvents.length;
-  while (naturalStart > 0 && parentOffsets[naturalStart - 1]! >= cutFloor) naturalStart -= 1;
+  let naturalStart = events.length;
+  while (naturalStart > 0 && offsets[naturalStart - 1]! >= cutFloor) naturalStart -= 1;
   // A newest row larger than the budget starts before the cut. Keep it: an
   // empty window blanks a chat that has history.
-  if (naturalStart === parentEvents.length && naturalStart > 0) naturalStart -= 1;
+  if (naturalStart === events.length && naturalStart > 0) naturalStart -= 1;
   const start = turnAlignedSnapshotStart(
-    parentEvents,
+    events,
     naturalStart,
     maxBytes,
-    (index) => (parentOffsets[index + 1] ?? size) - parentOffsets[index]!,
+    (index) => (offsets[index + 1] ?? size) - offsets[index]!,
   );
-  const windowEvents = parentEvents.slice(start);
-  const tailStartOffset = start < parentEvents.length ? parentOffsets[start]! : size;
+  const windowEvents = events.slice(start);
+  const tailStartOffset = start < events.length ? offsets[start]! : size;
   const inWindow = new Set(windowEvents);
   const pinnedEvents = start > 0
-    ? unresolvedApprovalRequestEnvelopes(parentEvents).filter((envelope) => !inWindow.has(envelope))
+    ? unresolvedApprovalRequestEnvelopes(events).filter((envelope) => !inWindow.has(envelope))
     : [];
   return {
     events: windowEvents,

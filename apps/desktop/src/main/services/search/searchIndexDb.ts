@@ -21,10 +21,12 @@ const { DatabaseSync } = require("node:sqlite") as {
  * when doc ids change shape — mismatches drop and recreate the database
  * instead of migrating, and the delayed background backfill refills it.
  *
+ * 6: exclude private subagent rows and recompute parent chat ordinals.
+ * Older indexes expose child text even on read-only cross-project searches.
  * 5: a steer's lifecycle rows fold onto one `chat:<session>:steer:<steerId>`
  * doc; indexes built before that still hold them as per-row docs.
  */
-export const SEARCH_INDEX_SCHEMA_VERSION = 5;
+export const SEARCH_INDEX_SCHEMA_VERSION = 6;
 
 export const SEARCH_INDEX_DB_FILENAME = "search-index.db";
 

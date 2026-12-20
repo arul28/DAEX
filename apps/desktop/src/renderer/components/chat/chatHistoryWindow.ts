@@ -37,11 +37,12 @@ export function parentChatEvents(events: AgentChatEventEnvelope[]): AgentChatEve
   );
 }
 
-const liveTurns = new WeakMap<readonly AgentChatEventEnvelope[], { value: string | null }>();
+const liveTurns = new WeakMap<readonly AgentChatEventEnvelope[], { value: string | null | undefined }>();
 
-/** Health events can name other chats' turns. Only a lifecycle edge proves ownership. */
-export function liveTranscriptTurnId(events: AgentChatEventEnvelope[]): string | null {
-  const latest = (start: number, previous: string | null) => {
+/** Health events can name other chats' turns. A terminal edge beats a stale summary.
+ * If the window excludes the start, use the live host id or the one retained on trim. */
+export function liveTranscriptTurnId(events: AgentChatEventEnvelope[], hostTurnId?: string | null): string | null {
+  const latest = (start: number, previous: string | null | undefined) => {
     for (let index = events.length - 1; index >= start; index--) {
       const event = events[index]!.event;
       if (event.type === "done") return null;
@@ -49,11 +50,12 @@ export function liveTranscriptTurnId(events: AgentChatEventEnvelope[]): string |
     }
     return previous;
   };
-  return foldedOverAppends(
+  const edge = foldedOverAppends(
     liveTurns, events,
     (before, append) => append.replacedIndexes.length ? null : { value: latest(append.appendedFrom, before) },
-    () => latest(0, null),
+    () => latest(0, undefined),
   );
+  return edge === undefined ? hostTurnId ?? null : edge;
 }
 
 const chatEventResidentSizeCache = new WeakMap<AgentChatEventEnvelope, number>();
@@ -245,6 +247,8 @@ export function trimChatEventHistory(
   if (start <= 0) return events;
   const sliced = events.slice(start);
   const result = retainUnresolvedApprovalRequests(events, sliced);
+  liveTranscriptTurnId(events);
+  liveTurns.set(result, liveTurns.get(events)!);
   // Seed the resident byte cache for the trimmed list so the next flush or
   // view-cache write does not re-walk the entire kept window.
   if (Number.isFinite(maxBytes)) {

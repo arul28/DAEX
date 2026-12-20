@@ -629,6 +629,15 @@ describe("createAgentChatService", () => {
       });
       mockState.emitCodexPayload({
         jsonrpc: "2.0",
+        method: "item/started",
+        params: {
+          threadId: "agent-thread-live-capture",
+          turnId: "sub-turn-1",
+          item: { type: "agentMessage", id: "sub-message-1", text: "Partial child output before completion." },
+        },
+      });
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
         method: "item/agentMessage/delta",
         params: {
           threadId: "agent-thread-live-capture",

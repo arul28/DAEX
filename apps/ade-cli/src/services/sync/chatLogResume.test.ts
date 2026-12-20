@@ -48,6 +48,15 @@ describe("readChatEventsAfterSequence", () => {
     expect(live.events.map((event) => event.sequence)).toEqual([3]);
     expect(live.nextOffset).toBe(end);
     expect(await readChatEventsAfterSequence({ ...args, sinceSequence: 3 })).toMatchObject({ status: "ok", events: [], maxSequence: 4 });
+
+    const oversized = text(1) + row(2, { type: "text", text: "x".repeat(128_000) }, { provenance: { targetKind: "codex_subagent" } });
+    fs.writeFileSync(file, oversized);
+    for (const chatLogV2 of [false, true]) {
+      const snapshot = await readFileBackedChatSnapshot({ ...args, chatLogV2, logger: { warn: () => {} }, logPrefix: "test" });
+      expect(snapshot.events.map((event) => event.sequence)).toEqual([1]);
+      expect(snapshot.transcriptSize).toBe(Buffer.byteLength(oversized));
+      expect(snapshot.tailStartOffset).toBe(0);
+    }
   });
 
   it("returns every persisted event after the client's last sequence, in order, skipping unsequenced rows", async () => {

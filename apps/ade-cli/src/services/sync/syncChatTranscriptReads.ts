@@ -11,7 +11,7 @@ import {
   resolveReadableHistoryPath,
 } from "../../../../desktop/src/main/services/storage/historyCompression";
 import {
-  readTranscriptHistoryPage,
+  readParentTranscriptPage,
   readTranscriptHistoryPageBeforeSequence,
 } from "../../../../desktop/src/main/services/chat/chatTranscriptHistoryPager";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
@@ -203,10 +203,9 @@ export async function readFileBackedChatSnapshot(args: {
     "Sync operation aborted.",
   );
   if (tail.events.length === 0 && tail.tailStartOffset > 0) {
-    // The newest row is larger than the budget, so the byte tail held no
-    // complete row. Send that row (the pager finds its start) rather than an
-    // empty snapshot, which blanks a chat that has history.
-    const page = await readTranscriptHistoryPage({
+    // The byte tail held no complete parent row. Page past any private
+    // output to the newest visible row, even if it exceeds the budget.
+    const page = await readParentTranscriptPage({
       transcriptPath,
       sessionId,
       beforeOffset: tail.transcriptSize,
@@ -215,7 +214,7 @@ export async function readFileBackedChatSnapshot(args: {
     });
     if (page.envelopes.length > 0) {
       return {
-        events: page.envelopes.filter(isParentVisibleTranscriptEnvelope),
+        events: page.envelopes,
         pinnedEvents: [],
         transcriptSize: tail.transcriptSize,
         truncated: page.startOffset > 0,
@@ -251,7 +250,7 @@ export async function readSubscribedTranscriptHistoryPage(args: {
       maxBytes: args.maxBytes,
       ...(args.signal ? { signal: args.signal } : {}),
     })
-    : await readTranscriptHistoryPage({
+    : await readParentTranscriptPage({
       transcriptPath,
       sessionId: args.sessionId,
       beforeOffset: args.beforeOffset,

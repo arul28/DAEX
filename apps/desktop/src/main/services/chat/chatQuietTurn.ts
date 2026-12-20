@@ -210,6 +210,20 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     deps.persistChatState(managed);
   };
 
+  const unresolvedCards = (sessionId: string, entries: readonly AgentChatEventEnvelope[]) => {
+    const open = new Map<string, TurnHealthEvent>();
+    for (const { event } of entries) {
+      if (event.type === "turn_health" && event.supportedActions?.length) {
+        open.set(turnHealthKey(event, sessionId), event);
+      } else if ((event.type === "turn_recovery" || event.type === "codex_turn_recovery")
+        && event.state === "recovered" && event.action !== "resume_turn") {
+        const key = recoveryHealthKey(event, sessionId, open.values());
+        if (key) open.delete(key);
+      }
+    }
+    return open;
+  };
+
   // A restart loses the watchdog's posted set, but both copies of a quiet
   // card survive. Repair each transcript independently on load: never open or
   // write into another chat just because its id appears in this transcript.
@@ -219,16 +233,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     mayReconcile: (sessionId: string) => boolean,
   ): void => {
     const sessionId = managed.session.id;
-    const open = new Map<string, TurnHealthEvent>();
-    for (const { event } of entries) {
-      if (event.type === "turn_health" && event.supportedActions.length) {
-        open.set(turnHealthKey(event, sessionId), event);
-      } else if ((event.type === "turn_recovery" || event.type === "codex_turn_recovery")
-        && event.state === "recovered" && event.action !== "resume_turn") {
-        const key = recoveryHealthKey(event, sessionId, open.values());
-        if (key) open.delete(key);
-      }
-    }
+    const open = unresolvedCards(sessionId, entries);
     if (!open.size || !mayReconcile(sessionId)) return;
     for (const card of open.values()) {
       const sourceSessionId = card.sourceSessionId?.trim() || sessionId;
@@ -614,6 +619,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   return {
     /** The shared quiet watchdog (`chatQuietWatchdog.ts`), fed from the chat's event stream. */
     watchdog,
+    unresolvedCards,
     reconcilePersistedCards,
     postCard,
     runRecovery,

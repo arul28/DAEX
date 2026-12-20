@@ -133,7 +133,7 @@ export function TurnHealthCard({
   // the action under way keeps its busy button until it settles.
   // A quiet card's turn is over (a failed Restart may have stopped it): its
   // actions no longer apply, though a failure still says why.
-  const ended = click?.stale || (health.type === "turn_health" && (mirrored || turnEnded));
+  const ended = click?.stale || (health.type === "turn_health" && (mirrored || (turnEnded && !busyAction)));
   const actionsLive = (health.supportedActions.length > 0 || busyAction != null) && !ended;
 
   const recover = useCallback((action: AgentChatTurnRecoveryAction) => {
@@ -152,7 +152,7 @@ export function TurnHealthCard({
           testId="turn-health-receipt-line"
           logo={<ProviderLogo family={provider} size={12} />}
           state="done"
-          name={receiptLabel(recovery.action, mirrored ? label : agent)}
+          name={recovery.automatic && recovery.action === "wait" ? `${label} · Quiet notice closed` : receiptLabel(recovery.action, agent)}
           sub={recovery.message}
         />
       </div>

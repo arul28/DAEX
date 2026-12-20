@@ -1808,6 +1808,7 @@ import {
   CHAT_EVENT_HISTORY_PAGE_MAX_BYTES,
   computeTranscriptLineStartOffsets,
   omittedHistoryRowMayHoldMessage,
+  readParentTranscriptPage,
   readTranscriptHistoryPage,
   readEnvelopesBackToSequence,
   readTranscriptHistoryPageAfterOffset,
@@ -17268,6 +17269,7 @@ export function createAgentChatService(args: {
     endOffset: number;
     hasCapNotice: boolean;
     physicalEnvelopeCount: number;
+    noCompleteRow: boolean;
     envelopes: AgentChatEventEnvelope[];
     /**
      * Cursor metadata keyed by the parsed envelope object itself. Values are
@@ -20834,6 +20836,7 @@ export function createAgentChatService(args: {
       endOffset,
       hasCapNotice,
       physicalEnvelopeCount: envelopes.length,
+      noCompleteRow: raw.length === 0,
       envelopes: envelopes.filter(isParentVisibleTranscriptEnvelope),
       envelopeStartOffsetByIdentity,
     };
@@ -21136,7 +21139,7 @@ export function createAgentChatService(args: {
     // Only a history read keeps this chat's parsed windows; see releaseIdleChatHistory.
     transcriptHistoryCacheUsedAt.set(sessionId, Date.now());
     const managed = managedSessions.get(sessionId);
-    let transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(
+    const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(
       sessionId,
       managed,
       signal,
@@ -21155,13 +21158,23 @@ export function createAgentChatService(args: {
       envelopeStartOffsetByIdentity: new WeakMap(),
     });
     if (!transcriptPath) return empty();
+    const readParentTail = async (path: string) => {
+      const tail = await parseTranscriptHistoryTailAsync(sessionId, path, maxBytes, signal);
+      // Foreign or unreadable complete lines retain their original cursor.
+      if (tail.envelopes.length || !tail.truncated || (!tail.physicalEnvelopeCount && !tail.noCompleteRow)) return tail;
+      // A large child row or run of child rows can fill the physical tail.
+      // Recover the newest parent page while keeping the original end cursor.
+      const page = await readParentTranscriptPage({
+        transcriptPath: path, sessionId, beforeOffset: tail.endOffset, maxBytes, signal,
+      });
+      const envelopeStartOffsetByIdentity = new WeakMap<AgentChatEventEnvelope, number | null>();
+      page.envelopes.forEach((entry, index) => {
+        envelopeStartOffsetByIdentity.set(entry, page.envelopeStartOffsets[index] ?? null);
+      });
+      return { ...tail, envelopes: page.envelopes, envelopeStartOffsetByIdentity, startOffset: page.startOffset, truncated: page.hasMore };
+    };
     try {
-      return await parseTranscriptHistoryTailAsync(
-        sessionId,
-        transcriptPath,
-        maxBytes,
-        signal,
-      );
+      return await readParentTail(transcriptPath);
     } catch (error) {
       if (!isEnoentError(error)) throw error;
       resolvedTranscriptPathBySession.delete(sessionId);
@@ -21171,13 +21184,7 @@ export function createAgentChatService(args: {
         signal,
       );
       if (!replacementPath || replacementPath === transcriptPath) throw error;
-      transcriptPath = replacementPath;
-      return await parseTranscriptHistoryTailAsync(
-        sessionId,
-        transcriptPath,
-        maxBytes,
-        signal,
-      );
+      return await readParentTail(replacementPath);
     }
   };
 
@@ -21806,7 +21813,10 @@ export function createAgentChatService(args: {
       options?.signal,
     );
     // A rested orchestration parent may never have been detached itself.
-    if (!managedSessions.has(trimmedId) && transcriptHistory.envelopes.some(({ event }) => event.type === "turn_health")) {
+    if (!managedSessions.has(trimmedId)
+      && quietTurnHandler.unresolvedCards(trimmedId, transcriptHistory.envelopes).size
+      && !chatMoveLock(trimmedId)
+      && chatAutoAdoptable(trimmedId, readPersistedStateReadOnly(trimmedId), { quiet: true })) {
       ensureManagedSession(trimmedId);
     }
     const window: { events: readonly AgentChatEventEnvelope[] } = { events: [] };
@@ -22037,7 +22047,7 @@ export function createAgentChatService(args: {
       if (beforeSequence != null) {
         return await readTranscriptHistoryPageBeforeSequence({ ...common, beforeSequence, isVisible: visibleToClient });
       }
-      return await readTranscriptHistoryPage({ ...common, beforeOffset });
+      return await readParentTranscriptPage({ ...common, beforeOffset });
     };
 
     let page: Awaited<ReturnType<typeof readPage>>;
@@ -54136,8 +54146,14 @@ export function createAgentChatService(args: {
     const itemTimestamp = coerceProviderTimestampToIso(
       item.timestamp ?? item.startedAt ?? item.createdAt,
     );
+    const metadata = codexSubagentMetadataForThread(runtime, state.threadId);
     const messages = codexThreadItemToTranscriptMessages(item, state.threadId, turnId, 0, itemTimestamp)
-      .map((message) => transcriptMessageWithMetadata(message, codexSubagentMetadataForThread(runtime, state.threadId)));
+      .map((message) => transcriptMessageWithMetadata(
+        // A non-empty partial item can arrive before its deltas, without a
+        // status. It must neither suppress nor masquerade as the completion.
+        eventKind === "started" ? { ...message, uuid: `codex-live:${message.uuid}` } : message,
+        metadata,
+      ));
     recordCodexSubagentTranscriptMessages(managed, runtime, state.threadId, messages);
   }
 
@@ -89950,6 +89966,12 @@ export function createAgentChatService(args: {
     }
   };
 
+  // A bounded history may no longer contain the owning turn's start. Report
+  // the same identity the recovery boundary checks, never a persisted card id.
+  const recoveryTurnId = (managed: ManagedChatSession): string | null => managed.runtime?.kind === "codex"
+    ? managed.runtime.activeTurnId ?? managed.runtime.startedTurnId ?? null
+    : sessionTurnRunning(managed) ? quietTurns.get(managed.session.id)?.turnId ?? null : null;
+
   const assertRecoveryTargetOwned = async (args: {
     sessionId: string;
     turnId?: string;
@@ -89957,10 +89979,7 @@ export function createAgentChatService(args: {
   }): Promise<void> => {
     const managed = ensureManagedSession(args.sessionId);
     if (args.turnId) {
-      const activeTurnId = managed.runtime?.kind === "codex"
-        ? managed.runtime.activeTurnId ?? managed.runtime.startedTurnId
-        : sessionTurnRunning(managed) ? quietTurns.get(managed.session.id)?.turnId ?? null : null;
-      if (activeTurnId !== args.turnId) {
+      if (recoveryTurnId(managed) !== args.turnId) {
         throw staleTurnError("This recovery turn does not belong to the active chat session.");
       }
     }
@@ -90756,6 +90775,7 @@ export function createAgentChatService(args: {
         ? { importedFrom: liveSession?.importedFrom ?? persisted?.importedFrom }
         : {}),
       status: projectedStatus,
+      ...(liveManaged && liveSession?.status === "active" ? { currentTurnId: recoveryTurnId(liveManaged) } : {}),
       currentTurnStartedAt: liveSession?.status === "active"
         ? liveSession.currentTurnStartedAt ?? null
         : null,
@@ -103177,13 +103197,13 @@ export function createAgentChatService(args: {
       if (next.subagentMetadata && !existing.subagentMetadata) return true;
       return messageSignalLength(next) > messageSignalLength(existing);
     };
-    // Live UUIDs name individual deltas. A completed item replaces all
+    // Live UUIDs name starts and individual deltas. A completed item replaces all
     // deltas for that item, including indexed reasoning summaries. Keep
     // distinct file paths within a single file-change item.
     const itemKey = (message: AgentChatSubagentTranscriptMessage): string | null => {
       const event = asRecord(message.message);
       if (!event?.itemId || !event.type) return null;
-      return JSON.stringify([message.sessionId, event.turnId, event.itemId, event.type, event.path]);
+      return JSON.stringify([message.sessionId, event.turnId, event.itemId, event.type]);
     };
     const completed = new Set<string>();
     for (const message of [...left, ...right]) {
@@ -103195,7 +103215,7 @@ export function createAgentChatService(args: {
       const item = itemKey(message);
       const live = message.uuid?.startsWith("codex-live:");
       if (live && item && completed.has(item)) return;
-      const key = !live && item ? item : message.uuid || `${message.sessionId}:${message.type}:${message.text ?? JSON.stringify(message.message)}`;
+      const key = !live && item ? JSON.stringify([item, asRecord(message.message)?.path]) : message.uuid || `${message.sessionId}:${message.type}:${message.text ?? JSON.stringify(message.message)}`;
       if (byKey.has(key)) {
         const existing = byKey.get(key)!;
         byKey.set(key, preferTranscriptMessage(existing, message) ? message : existing);

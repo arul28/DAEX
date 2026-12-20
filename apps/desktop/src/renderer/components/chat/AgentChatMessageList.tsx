@@ -700,6 +700,7 @@ function turnHealthCardIsOwnSession(event: TurnHealthCardRenderEvent, sessionId:
 }
 
 function turnRecoveryLabel(event: CodexTurnRecoveryEvent): string {
+  if (event.automatic && event.action === "wait" && event.state === "recovered") return "Quiet notice closed";
   if (event.state === "recovered") return "Recovered";
   if (event.state === "failed") return "Recovery failed";
   return "Recovering";
@@ -7058,6 +7059,7 @@ function AgentChatMessageListMain({
   assistantLabel,
   threadTitle = null,
   sessionTurnActive = false,
+  hostTurnId,
   fallbackTurnStartedAtMs = null,
   wakingSinceMs = null,
   wakingLabel = null,
@@ -7160,6 +7162,7 @@ function AgentChatMessageListMain({
   /** This thread's name, for the "Back to …" pill after a handoff card opens another thread. */
   threadTitle?: string | null;
   sessionTurnActive?: boolean;
+  hostTurnId?: string | null;
   /**
    * Fallback turn-start timestamp (epoch ms) when `showStreamingIndicator` is
    * active before the transcript has received its own `status: started` event
@@ -7968,7 +7971,7 @@ function AgentChatMessageListMain({
     () => new Set((turnDiffSummaries ?? []).map((summary) => summary.turnId)),
     [turnDiffSummaries],
   );
-  const quietTurnId = sessionTurnActive && onQuietTurnRecovery ? liveTranscriptTurnId(events) : null;
+  const quietTurnId = sessionTurnActive && onQuietTurnRecovery ? liveTranscriptTurnId(events, hostTurnId) : null;
   const {
     activeTurnId,
     activeTurnStartedAt,

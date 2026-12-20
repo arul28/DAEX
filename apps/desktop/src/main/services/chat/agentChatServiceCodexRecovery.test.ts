@@ -31,6 +31,7 @@ describe("createAgentChatService", () => {
         const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.6-sol" });
         await service.sendMessage({ sessionId: session.id, text: "Keep working." }, { awaitDispatch: true });
 
+        expect((await service.getSessionSummary(session.id))?.currentTurnId).toBe("turn-1");
         const result = await service.recoverCodexTurn({
           sessionId: session.id,
           turnId: "turn-1",

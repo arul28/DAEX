@@ -5065,6 +5065,10 @@ function AgentChatComposerImpl({
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
       // Reading this computer's clipboard failed: nothing to retry with.
       dropPendingImageAttachment(pendingImage.id);
+      if (latestComposerMachineBindingRef.current?.key !== attachmentMachineBinding?.key) {
+        noteAttachmentMachineChange();
+        return;
+      }
       setAttachError(attachmentErrorMessage(error, "the clipboard image", attachmentMachineUpdatingNow(latestComposerMachineBindingRef.current, composerMachineLabelRef.current)));
     } finally {
       if (attachmentSessionEpochRef.current === ownerEpoch) fileAddInProgressRef.current = false;
@@ -8289,6 +8293,13 @@ function AgentChatComposerImpl({
   const pasteComposerChipPayload = (event: React.ClipboardEvent<HTMLElement>): boolean => {
     const payload = parseComposerClipboard(event.clipboardData.getData(COMPOSER_CLIPBOARD_MIME));
     if (!payload || !payload.text) return false;
+    if (payload.attachments?.length && (attachmentTransferPending || attachmentPersistenceUnavailableReason)) {
+      // Numbered chips are local to a draft. Without restoring their refs a
+      // pasted token could silently name an entirely different attachment.
+      event.preventDefault();
+      if (!attachmentTransferPending && attachmentPersistenceUnavailableReason) setAttachError(attachmentPersistenceUnavailableReason);
+      return true;
+    }
 
     for (const chip of payload.chips) {
       mentionLabelsRef.current.set(chip.token, chip.label);
@@ -8297,7 +8308,7 @@ function AgentChatComposerImpl({
 
     let pastedText = payload.text;
     let addedAttachments: AgentChatFileRef[] = [];
-    if (payload.attachments?.length && !attachmentTransferPending && !attachmentPersistenceUnavailableReason && !composerInputLocked) {
+    if (payload.attachments?.length && !composerInputLocked) {
       const replacedPaths = collectReplacedAttachmentPathsInSelection();
       const effectiveExisting = replacedPaths.size
         ? attachmentsRef.current.filter((candidate) => !replacedPaths.has(candidate.path))

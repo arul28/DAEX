@@ -121,9 +121,15 @@ describe("searchService", () => {
       { type: "user_message", text: "please investigate the flaky retry logic" },
       "2026-07-05T10:00:00.000Z"
     );
+    fs.appendFileSync(path.join(root, "transcripts", "chat", "chat-1.jsonl"), JSON.stringify({
+      sessionId: "chat-1", timestamp: "2026-07-05T10:00:01.000Z",
+      provenance: { targetKind: "codex_subagent" },
+      event: { type: "text", text: "private child message" },
+    }) + "\n");
     service.notifyChatEvent("chat-1");
     await service.processPendingNow();
 
+    expect((await service.query({ query: "private child" })).results).toEqual([]);
     const result = await service.query({ query: "flaky retry" });
     expect(result.results.length).toBeGreaterThan(0);
     const hit = result.results.find((item) => item.kind === "chat" && item.id.includes(":0"));
@@ -1440,7 +1446,10 @@ describe("searchService PR indexing stays off GitHub", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it("recreates search-index.db when ddlHash mismatches even if schemaVersion still matches", () => {
+  it.each([
+    ["ddlHash", "stale-ddl-hash"],
+    ["schemaVersion", "5"], // Indexed private subagent messages alongside the parent.
+  ])("rejects a stale %s for read-only search and rebuilds it on write", (key, value) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-ddl-hash-"));
     try {
       const cacheDir = path.join(root, "cache");
@@ -1448,7 +1457,7 @@ describe("searchService PR indexing stays off GitHub", () => {
       first.db.prepare(
         "INSERT INTO sources (source_id, kind, cursor, doc_seq) VALUES ('src:1', 'chat', 1, 1)",
       ).run();
-      first.db.prepare("UPDATE meta SET value = 'stale-ddl-hash' WHERE key = 'ddlHash'").run();
+      first.db.prepare("UPDATE meta SET value = ? WHERE key = ?").run(value, key);
       first.close();
 
       expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });

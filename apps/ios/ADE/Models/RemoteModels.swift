@@ -2033,6 +2033,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var lastTurnInterrupted: Bool? = nil
   /// Start of the currently active provider turn; nil when no turn is running.
   var currentTurnStartedAt: String? = nil
+  /// The live host's recovery target when the start is outside the snapshot.
+  var currentTurnId: String? = nil
   var idleSinceAt: String?
   var startedAt: String
   var endedAt: String?
@@ -2192,6 +2194,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.capabilityMode == rhs.capabilityMode,
       lhs.status == rhs.status,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
+      lhs.currentTurnId == rhs.currentTurnId,
       lhs.idleSinceAt == rhs.idleSinceAt,
       lhs.startedAt == rhs.startedAt,
       lhs.endedAt == rhs.endedAt,

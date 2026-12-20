@@ -1,4 +1,5 @@
 import {
+  isParentVisibleTranscriptEnvelope,
   parseAgentChatTranscript,
   parseTranscriptLineEnvelope,
 } from "../../../shared/chatTranscript";
@@ -81,6 +82,27 @@ export async function readTranscriptHistoryPage(args: {
   signal?: AbortSignal;
 }): Promise<TranscriptHistoryPageRead> {
   return await readHistoryPage(args, { parseOmittedRow: true });
+}
+
+/** A byte page can consist entirely of child output. Walk past those pages
+ * with the physical cursor, retaining only one page at a time. Sequence
+ * resume still needs every row, including the private ones. */
+export async function readParentTranscriptPage(args: Parameters<typeof readTranscriptHistoryPage>[0]): Promise<TranscriptHistoryPageRead> {
+  let beforeOffset = args.beforeOffset;
+  for (;;) {
+    args.signal?.throwIfAborted();
+    const page = await readTranscriptHistoryPage({ ...args, beforeOffset });
+    const visible = page.envelopes.map(isParentVisibleTranscriptEnvelope);
+    if (visible.length && visible.every(Boolean)) return page;
+    if (visible.some(Boolean) || !page.hasMore || page.startOffset >= beforeOffset) {
+      return {
+        ...page,
+        envelopes: page.envelopes.filter((_, index) => visible[index]),
+        envelopeStartOffsets: page.envelopeStartOffsets.filter((_, index) => visible[index]),
+      };
+    }
+    beforeOffset = page.startOffset;
+  }
 }
 
 /**

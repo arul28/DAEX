@@ -4168,6 +4168,7 @@ func buildWorkEventCards(
   var recoveryKeys: [Int: WorkRecoveryKey] = [:]
   var healthKeys = Set<WorkRecoveryKey>()
   var liveTurnId: String?
+  var endedTurns = terminalDoneTurnIds
   // An open card (a question or an approval) after a quiet card of its turn:
   // the agent is not stuck, so a quiet card nobody acted on goes and its
   // Restart cannot end a turn that only waits on the person (desktop
@@ -4191,8 +4192,13 @@ func buildWorkEventCards(
     }
     switch envelope.event {
     case .status(let status, _, let turnId):
-      if status == "started" { liveTurnId = normalizedWorkTurnId(turnId) }
-      else if liveTurnId == normalizedWorkTurnId(turnId) { liveTurnId = nil }
+      if status == "started", envelope.statusSilentTurn != true {
+        liveTurnId = normalizedWorkTurnId(turnId)
+      } else if let turn = normalizedWorkTurnId(turnId),
+                ["completed", "failed", "interrupted", "cancelled", "canceled", "ended"].contains(status.lowercased()) {
+        endedTurns.insert(turn)
+        if liveTurnId == turn { liveTurnId = nil }
+      }
     case .codexTurnStalled(_, _, let turnId, let source, let context):
       guard let turn = normalizedWorkTurnId(turnId) else { break }
       let owner = normalizedWorkTurnId(source) ?? envelope.sessionId
@@ -4341,7 +4347,9 @@ func buildWorkEventCards(
     if card.kind == "codexRecovery", card.recoveryContext?.resumableReason == nil,
        let turnId = normalizedWorkTurnId(card.recoveryTurnId) {
       // A mirror is informational: only the owning transcript proves a live turn.
-      card.recoveryTurnEnded = card.recoveryMirrored || liveTurnId != turnId || terminalDoneTurnIds.contains(turnId)
+      card.recoveryTurnStarted = liveTurnId == turnId
+      card.recoveryTurnEnded = card.recoveryMirrored || endedTurns.contains(turnId)
+        || (liveTurnId != nil && liveTurnId != turnId)
     }
     if let existing = byId[card.id], let merged = mergedWorkEventCard(existing, with: card) {
       var merged = merged
@@ -5853,7 +5861,9 @@ func eventCard(
       return WorkEventCardModel(
         id: "codex-recovery-receipt:\(recoveryKey ?? turnId ?? "unknown")",
         kind: "codexRecoveryReceipt",
-        title: workTurnRecoveryReceiptTitle(action: receipt.action, state: normalizedState, providerName: providerName),
+        title: receipt.automatic && receipt.action == "wait" && normalizedState == "recovered"
+          ? "Quiet notice closed"
+          : workTurnRecoveryReceiptTitle(action: receipt.action, state: normalizedState, providerName: providerName),
         icon: normalizedState == "recovered"
           ? "checkmark.circle.fill"
           : normalizedState == "failed"
