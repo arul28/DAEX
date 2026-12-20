@@ -160,7 +160,13 @@ import { THIS_MACHINE_NAME } from "../shared/machineIdentity";
 import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
 import { popoutKey, readPopoutTarget, type PopoutSize, type PopoutTarget, type PopoutWindowState } from "../shared/popout";
 import { POPOUT_ROUTE_HASH } from "../shared/popoutRoute";
-import { SCREEN_CONTROL_MODES, readScreenControlState, type ScreenControlMode } from "../shared/types/screenControl";
+import {
+  SCREEN_CONTROL_MODES,
+  readScreenControlState,
+  type LiveScreenActionArgs,
+  type LiveScreenState,
+  type ScreenControlMode,
+} from "../shared/types/screenControl";
 import type { BotEvent, BotId, BotLook, BotMachineTarget, BotRegistryChange, BotStatus, BotsCallRequest } from "../shared/types/bots";
 import type {
   RemoteMcpAction,
@@ -11729,13 +11735,50 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         for (const listener of listeners) listener(event);
       };
       const ade = () => (window as any).ade;
-      const [mockMode, mockPhase] = (new URLSearchParams(window.location.search).get("mockScreen") ?? "off:").split(":");
+      const searchParams = new URLSearchParams(window.location.search);
+      const [mockMode, mockPhase] = (searchParams.get("mockScreen") ?? "off:").split(":");
+      const mockLiveParam = searchParams.get("mockLive");
+      const initialLive: LiveScreenState | null = (() => {
+        if (!mockLiveParam || mockLiveParam === "off") return null;
+        if (mockLiveParam === "muted") {
+          return { active: true, phase: "listening", muted: true, statusText: "Muted", motorLabel: "gemini-helium-low" };
+        }
+        if (mockLiveParam === "acting") {
+          return { active: true, phase: "acting", muted: false, statusText: "Clicking Search in Slack…", motorLabel: "gemini-helium-low" };
+        }
+        if (mockLiveParam === "confirm") {
+          return {
+            active: true,
+            phase: "confirm",
+            muted: false,
+            statusText: "Confirm action",
+            confirm: {
+              id: "mock-confirm-1",
+              prompt: "Send reply to CFO in Slack?",
+              summary: "External message requires your approval.",
+            },
+            motorLabel: "gemini-helium-low",
+          };
+        }
+        if (mockLiveParam === "paused") {
+          return { active: true, phase: "paused", muted: false, statusText: "Paused — you have the mouse", motorLabel: "gemini-helium-low" };
+        }
+        if (mockLiveParam === "handoff") {
+          return { active: true, phase: "handoff", muted: false, statusText: "Handed to Scout…", handoffText: "Spinning up a lane to fix the build…", motorLabel: "gemini-helium-low" };
+        }
+        if (mockLiveParam === "error") {
+          return { active: true, phase: "error", muted: false, statusText: "Could not see the screen", error: "Grant Screen Recording access in System Settings to continue." };
+        }
+        return { active: true, phase: "listening", muted: false, statusText: "Listening…", motorLabel: "gemini-helium-low" };
+      })();
+      let mockLiveTimer: ReturnType<typeof setTimeout> | null = null;
       let screenControl = readScreenControlState({
         supported: true,
         choice: mockMode,
         session: mockMode,
         phase: mockPhase,
         modes: SCREEN_CONTROL_MODES.filter((mode) => mode !== "off"),
+        ...(initialLive ? { live: initialLive } : {}),
       })!;
       return {
         list: async () => ({ ok: true as const, value: parseBotRows(rows) }),
@@ -11804,7 +11847,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
                 return { ...session, id: browserMockScoutSessionId(botId) };
               }
             }
-            // `?mockScreen=drive:takeover`: the mode and phase that Screen control starts with.
+            // `?mockScreen=drive:takeover` / `?mockLive=listening|acting|confirm|paused|muted|handoff|error`
             case "getScreenControl": return screenControl;
             case "setScreenControl": {
               const mode = (args as any).mode as ScreenControlMode;
@@ -11812,6 +11855,162 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               screenControl = { ...screenControl, choice: mode, session, phase: session && (session === "teach" ? "watching" : "acting") };
               emit({ kind: "screen", botId, state: screenControl });
               return screenControl;
+            }
+            case "reviewScreenControl": {
+              const decision = (args as any)?.decision === "allow" ? "allow" : "cancel";
+              screenControl = {
+                ...screenControl,
+                phase: decision === "allow" ? "acting" : "watching",
+                reviewLabel: null,
+              };
+              emit({ kind: "screen", botId, state: screenControl });
+              return screenControl;
+            }
+            case "liveScreenAction": {
+              const liveArgs = (args ?? {}) as LiveScreenActionArgs;
+              if (mockLiveTimer) {
+                clearTimeout(mockLiveTimer);
+                mockLiveTimer = null;
+              }
+              const prevLive: LiveScreenState = screenControl.live ?? {
+                active: false,
+                phase: "off",
+                muted: false,
+                statusText: "",
+              };
+              const updateLive = (nextLive: LiveScreenState, turnedOn?: true) => {
+                screenControl = { ...screenControl, live: nextLive };
+                emit({ kind: "screen", botId, state: screenControl, ...(turnedOn ? { turnedOn } : {}) });
+                return screenControl;
+              };
+              switch (liveArgs.action) {
+                case "start":
+                  return updateLive({
+                    active: true,
+                    phase: "listening",
+                    muted: false,
+                    statusText: "Listening…",
+                    motorLabel: "gemini-helium-low",
+                  }, true);
+                case "stop":
+                  return updateLive({
+                    active: false,
+                    phase: "off",
+                    muted: false,
+                    statusText: "",
+                  });
+                case "mute":
+                  return updateLive({
+                    ...prevLive,
+                    active: true,
+                    muted: true,
+                    statusText: prevLive.phase === "listening" ? "Muted" : prevLive.statusText,
+                  });
+                case "unmute":
+                  return updateLive({
+                    ...prevLive,
+                    active: true,
+                    muted: false,
+                    statusText: prevLive.phase === "listening" ? "Listening…" : prevLive.statusText,
+                  });
+                case "stop_action":
+                  return updateLive({
+                    ...prevLive,
+                    active: true,
+                    phase: "listening",
+                    statusText: prevLive.muted ? "Muted" : "Stopped",
+                    confirm: null,
+                  });
+                case "confirm": {
+                  const acting = updateLive({
+                    ...prevLive,
+                    active: true,
+                    phase: "acting",
+                    statusText: "Running approved action…",
+                    confirm: null,
+                  });
+                  mockLiveTimer = setTimeout(() => {
+                    mockLiveTimer = null;
+                    updateLive({
+                      ...screenControl.live!,
+                      active: true,
+                      phase: "listening",
+                      statusText: screenControl.live?.muted ? "Muted" : "Listening…",
+                      lastReply: "Done — completed the approved action.",
+                    });
+                  }, 850);
+                  return acting;
+                }
+                case "cancel":
+                  return updateLive({
+                    ...prevLive,
+                    active: true,
+                    phase: "listening",
+                    statusText: prevLive.muted ? "Muted" : "Cancelled",
+                    confirm: null,
+                  });
+                case "resume":
+                  return updateLive({
+                    ...prevLive,
+                    active: true,
+                    phase: "listening",
+                    statusText: prevLive.muted ? "Muted" : "Listening…",
+                    error: null,
+                  });
+                case "utterance": {
+                  const text = (liveArgs.text ?? "").trim() || "Voice command";
+                  const acting = updateLive({
+                    ...prevLive,
+                    active: true,
+                    phase: "acting",
+                    lastUtterance: text,
+                    statusText: text,
+                    confirm: null,
+                    error: null,
+                  });
+                  const lower = text.toLowerCase();
+                  mockLiveTimer = setTimeout(() => {
+                    mockLiveTimer = null;
+                    const cur = screenControl.live;
+                    if (!cur?.active) return;
+                    if (lower.includes("send") || lower.includes("delete")) {
+                      updateLive({
+                        ...cur,
+                        phase: "confirm",
+                        statusText: "Confirm action",
+                        confirm: {
+                          id: `mock-confirm-${Date.now().toString(36)}`,
+                          prompt: `Confirm: "${text}"?`,
+                          summary: "External or destructive actions wait for your approval.",
+                        },
+                      });
+                    } else if (lower.includes("pause") || lower.includes("mouse")) {
+                      updateLive({
+                        ...cur,
+                        phase: "paused",
+                        statusText: "Paused — you have the mouse",
+                      });
+                    } else if (lower.includes("lane") || lower.includes("pr")) {
+                      updateLive({
+                        ...cur,
+                        phase: "handoff",
+                        statusText: "Handed to Scout…",
+                        handoffText: `Working on "${text}" in Scout chat…`,
+                      });
+                    } else {
+                      updateLive({
+                        ...cur,
+                        phase: "listening",
+                        statusText: cur.muted ? "Muted" : "Listening…",
+                        lastReply: `Done: ${text}`,
+                      });
+                    }
+                  }, 900);
+                  return acting;
+                }
+                default:
+                  return screenControl;
+              }
             }
             case "getState": return await ade().cto.getState({});
             case "getMemory": return await ade().cto.getMemory();

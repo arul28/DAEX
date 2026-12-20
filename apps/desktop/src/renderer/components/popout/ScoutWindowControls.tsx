@@ -1,15 +1,28 @@
-import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, Monitor } from "@phosphor-icons/react";
 import type { PopoutTarget } from "../../../shared/popout";
-import type { BotId } from "../../../shared/types/bots";
+import type { BotId, BotLook } from "../../../shared/types/bots";
 import { screenControlShownMode } from "../../../shared/types/screenControl";
 import { showToast } from "../app/toast/toastStore";
 import type { BotHomeView } from "../bots/botHome";
-import { ScreenControlModes, ScreenControlPill } from "../screenControl/ScreenControlPill";
-import { SCREEN_CONTROL_NAME, SCREEN_MODE_INFO, screenControlBlockedReason, screenTone, type ScreenTone } from "../screenControl/screenControlCopy";
+import { ScoutLivePill } from "../screenControl/ScoutLivePill";
+import { ScreenControlPill } from "../screenControl/ScreenControlPill";
+import {
+  LIVE_SCREEN_NAME,
+  screenControlBlockedReason,
+  screenTone,
+  type ScreenTone,
+} from "../screenControl/screenControlCopy";
 import { useScreenControl, type ScreenControlHandle } from "../screenControl/useScreenControl";
-import { PopoutBarMenu, type PopoutBarParts, type PopoutNotice } from "./PopoutBar";
-import { usePopoutAction, type ChatHost, type ChatHostMenuItem } from "./popoutChats";
+import type { PopoutBarParts, PopoutNotice } from "./PopoutBar";
+import {
+  popOutChat,
+  popoutOffered,
+  usePopoutAction,
+  usePopoutFrame,
+  type ChatHost,
+  type ChatHostMenuItem,
+} from "./popoutChats";
 
 export type ScoutWindow = {
   /** For `ChatHostContext` around the Scout's chat pane. */
@@ -22,6 +35,11 @@ export type ScoutWindow = {
   tone: ScreenTone;
   screenOpen: boolean;
   setScreenOpen: (open: boolean) => void;
+  /** The Scout's identity for Live Screen UI. */
+  scoutName: string;
+  scoutLook: BotLook | null;
+  /** Binary Live Screen toggle: starts + pops out into the floating capsule, or stops cleanly. */
+  toggleLiveScreen: () => void;
 };
 
 /**
@@ -29,15 +47,22 @@ export type ScoutWindow = {
  * its page, the project's CTO page, and the popped-out window. `scout` is null
  * while the page has none; `fallback` is what pops out then.
  */
-export function useScoutWindow(scout: { id: BotId; name: string } | null, home: BotHomeView, fallback: PopoutTarget | null = null): ScoutWindow {
+export function useScoutWindow(
+  scout: { id: BotId; name: string; look?: BotLook } | null,
+  home: BotHomeView,
+  fallback: PopoutTarget | null = null,
+): ScoutWindow {
   const botId = scout?.id ?? null;
   const name = scout?.name ?? "";
+  const look = scout?.look ?? null;
+  const frame = usePopoutFrame();
   const screen = useScreenControl(botId, home);
   const [screenOpen, setScreenOpen] = useState(false);
   const blockedReason = screenControlBlockedReason(home, screen.state);
   const machineTarget = home.kind === "this" && home.live ? home.target : null;
   const machineTargetRef = useRef(machineTarget);
   machineTargetRef.current = machineTarget;
+
   const reviewDecision = useCallback((decision: "allow" | "cancel") => {
     const to = machineTargetRef.current;
     if (!to || !botId) return;
@@ -50,42 +75,110 @@ export function useScoutWindow(scout: { id: BotId; name: string } | null, home: 
         });
       });
   }, [botId]);
-  const target = useMemo<PopoutTarget | null>(() => (botId ? { kind: "scout", botId, title: name } : fallback), [botId, fallback, name]);
+
+  const target = useMemo<PopoutTarget | null>(
+    () => (botId ? { kind: "scout", botId, title: name } : fallback),
+    [botId, fallback, name],
+  );
+
+  const liveActive = screen.live?.active === true;
+
+  // When Live Screen transitions on in a popped-out Scout window, collapse straight into the sleek Live capsule.
+  const prevLiveActiveRef = useRef(false);
+  useEffect(() => {
+    const wasActive = prevLiveActiveRef.current;
+    prevLiveActiveRef.current = liveActive;
+    if (liveActive && !wasActive && frame && frame.size === "chat") {
+      frame.setSize("bar");
+    }
+  }, [frame, liveActive]);
+
+  const { startLive, stopLive } = screen;
+  const toggleLiveScreen = useCallback(() => {
+    if (blockedReason) return;
+    if (liveActive) {
+      stopLive();
+      return;
+    }
+    startLive();
+    if (frame) {
+      if (frame.size !== "bar") frame.setSize("bar");
+    } else if (target && popoutOffered()) {
+      void popOutChat(target);
+    }
+  }, [blockedReason, frame, liveActive, startLive, stopLive, target]);
+
   const menuItems = useMemo<readonly ChatHostMenuItem[]>(() => (botId ? [{
     id: "screen-control",
-    label: `${SCREEN_CONTROL_NAME}…`,
+    label: liveActive ? `Stop ${LIVE_SCREEN_NAME}` : `Start ${LIVE_SCREEN_NAME}`,
     icon: <Monitor size={14} />,
     disabled: blockedReason != null,
     title: blockedReason ?? undefined,
-    // The modes open next to the pill and take the focus.
-    restoreFocus: false,
-    onSelect: () => setScreenOpen(true),
-  }] : []), [blockedReason, botId]);
+    onSelect: toggleLiveScreen,
+  }] : []), [blockedReason, botId, liveActive, toggleLiveScreen]);
+
   const host = useMemo<ChatHost>(() => ({ target, menuItems }), [menuItems, target]);
-  return { host, screen, reviewDecision, blockedReason, tone: blockedReason ? "" : screenTone(screen.state), screenOpen, setScreenOpen };
+  return {
+    host,
+    screen,
+    reviewDecision,
+    blockedReason,
+    tone: blockedReason ? "" : screenTone(screen.state),
+    screenOpen,
+    setScreenOpen,
+    scoutName: name,
+    scoutLook: look,
+    toggleLiveScreen,
+  };
 }
 
-/** The Screen pill, in a Scout's header and in its own window's header. */
+/** The Live Screen toggle pill, in a Scout's header and in its own window's header. */
 export function ScoutScreenPill({ scout }: { scout: ScoutWindow }) {
   return (
     <ScreenControlPill
       state={scout.screen.state}
       blockedReason={scout.blockedReason}
-      open={scout.screenOpen}
-      onOpenChange={scout.setScreenOpen}
-      onPick={scout.screen.pick}
+      look={scout.scoutLook}
+      scoutName={scout.scoutName}
+      onToggle={scout.toggleLiveScreen}
     />
   );
 }
 
-/** What the popout window (both expanded and collapsed) says while the Scout's work on the screen waits for the person. */
+/** What the expanded popout window says while the Scout's screen work waits for the person. */
 function screenNotice({ screen, reviewDecision, blockedReason }: ScoutWindow): PopoutNotice | null {
-  const { state, pick } = screen;
+  const { state, pick, live } = screen;
   if (!state || blockedReason) return null;
+  if (live?.active) {
+    if (live.phase === "confirm" && live.confirm) {
+      return {
+        text: live.confirm.prompt,
+        actions: [
+          { label: "Allow", run: screen.confirmLive },
+          { label: "Cancel", run: screen.cancelLive },
+        ],
+      };
+    }
+    if (live.phase === "paused") {
+      return {
+        text: "Paused — you have the mouse",
+        actions: [
+          { label: "Resume", run: screen.resumeLive },
+          { label: "End", run: screen.stopLive },
+        ],
+      };
+    }
+    if (live.phase === "error" && live.error) {
+      return {
+        text: live.error,
+        actions: [{ label: "End", run: screen.stopLive }],
+      };
+    }
+    return null;
+  }
   const mode = screenControlShownMode(state);
   const stop = { label: "Stop", run: () => pick("off") };
   if (state.problem) return { text: state.problem, actions: [{ label: "Try again", run: () => pick(mode) }] };
-  // A pick says that the person is here, so it also gives the screen back.
   if (state.phase === "takeover" || state.heldByPerson) {
     const resumeMode = mode === "off" ? "assist" : mode;
     return { text: "Paused. You're in control.", actions: [{ label: "Resume", run: () => pick(resumeMode) }, stop] };
@@ -103,22 +196,49 @@ function screenNotice({ screen, reviewDecision, blockedReason }: ScoutWindow): P
   return null;
 }
 
-/** A Scout's parts of the collapsed window: its face with a dot for the screen mode, which opens the modes. */
+/**
+ * A Scout's parts of the collapsed window.
+ * When `scout.screen.live?.active` is true, renders the redesigned Scout-personalized
+ * `ScoutLivePill` floating capsule; otherwise keeps the compact collapsed prompt bar
+ * with clicking the Scout's face starting Live Screen directly.
+ */
 export function useScoutBar(scout: ScoutWindow, name: string, face: ReactNode): PopoutBarParts {
-  const { screen, blockedReason, screenOpen, setScreenOpen } = scout;
-  const close = useCallback(() => setScreenOpen(false), [setScreenOpen]);
+  const frame = usePopoutFrame();
+  const { screen, blockedReason, scoutLook, toggleLiveScreen } = scout;
+  const live = screen.live;
+
   if (blockedReason) return { lead: face };
-  const mode = SCREEN_MODE_INFO[screenControlShownMode(screen.state)].label;
+
+  if (live?.active) {
+    return {
+      notice: screenNotice(scout),
+      renderLiveBar: (onContextMenu) => (
+        <ScoutLivePill
+          name={name}
+          look={scoutLook}
+          live={live}
+          onToggleMute={screen.toggleMute}
+          onStopAction={screen.stopAction}
+          onOpenChat={() => frame?.setSize("chat")}
+          onEndLive={screen.stopLive}
+          onConfirm={screen.confirmLive}
+          onCancel={screen.cancelLive}
+          onResume={screen.resumeLive}
+          onSendUtterance={screen.sendUtterance}
+          onContextMenu={onContextMenu}
+        />
+      ),
+    };
+  }
+
   return {
     lead: (
       <button
         type="button"
         className="ade-popout-face"
-        aria-haspopup="menu"
-        aria-expanded={screenOpen}
-        aria-label={`${name}. ${SCREEN_CONTROL_NAME}: ${mode}`}
-        title={`${name}\n${SCREEN_CONTROL_NAME}: ${mode}`}
-        onClick={() => setScreenOpen(!screenOpen)}
+        aria-label={`${name}. Start ${LIVE_SCREEN_NAME}`}
+        title={`${name} — Start ${LIVE_SCREEN_NAME}`}
+        onClick={toggleLiveScreen}
         data-testid="screen-control-face"
       >
         {face}
@@ -126,17 +246,6 @@ export function useScoutBar(scout: ScoutWindow, name: string, face: ReactNode): 
       </button>
     ),
     notice: screenNotice(scout),
-    menu: screenOpen ? (
-      <PopoutBarMenu label={SCREEN_CONTROL_NAME} onClose={close}>
-        <ScreenControlModes
-          state={screen.state}
-          onPick={(next) => {
-            close();
-            screen.pick(next);
-          }}
-        />
-      </PopoutBarMenu>
-    ) : null,
   };
 }
 

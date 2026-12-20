@@ -1,15 +1,16 @@
 /*
- * Screen control: one colour for each thing a Scout can do to the screen, on
- * the pill and on the edge of its popped-out window. They are the colours that
- * the border on the screen itself has.
+ * Live Screen & Screen control tones: applied to the header toggle pill and
+ * the popped-out window border.
  */
 [data-tone] { --screen-tone: transparent; }
+[data-tone="live"] { --screen-tone: var(--scout-accent, #34d399); }
 [data-tone="teach"] { --screen-tone: #22d3ee; }
 [data-tone="background"] { --screen-tone: #818cf8; }
 [data-tone="act"] { --screen-tone: #34d399; }
 [data-tone="review"] { --screen-tone: #fbbf24; }
 [data-tone="takeover"] { --screen-tone: #f43f5e; }
-/* Light themes: the same colours with more ink, so the pill's text stays legible. */
+/* Light themes: deeper shades so pill ink and window edges stay legible. */
+[data-theme="light"] [data-tone="live"] { --screen-tone: var(--scout-accent-light, #047857); }
 [data-theme="light"] [data-tone="teach"] { --screen-tone: #0e7490; }
 [data-theme="light"] [data-tone="background"] { --screen-tone: #4f46e5; }
 [data-theme="light"] [data-tone="act"] { --screen-tone: #047857; }
@@ -20,42 +21,89 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  gap: 5px;
+  gap: 6px;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
-  color: color-mix(in srgb, var(--color-fg) 58%, transparent);
+  color: color-mix(in srgb, var(--color-fg) 60%, transparent);
   font-family: var(--font-sans);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 520;
+  letter-spacing: -0.005em;
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
 }
-.ade-screen-pill:hover { background: color-mix(in srgb, var(--color-fg) 7%, transparent); color: var(--color-fg); }
-.ade-screen-pill:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 45%, transparent); outline-offset: 1px; }
+.ade-screen-pill:hover {
+  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
+  color: var(--color-fg);
+}
+.ade-screen-pill:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--color-fg) 45%, transparent);
+  outline-offset: 1px;
+}
 .ade-screen-pill:not([data-tone=""]) {
-  border-color: color-mix(in srgb, var(--screen-tone) 34%, transparent);
-  background: color-mix(in srgb, var(--screen-tone) 12%, transparent);
+  border-color: color-mix(in srgb, var(--screen-tone) 38%, transparent);
+  background: color-mix(in srgb, var(--screen-tone) 13%, transparent);
   color: var(--screen-tone);
 }
-.ade-screen-pill[aria-disabled="true"] { opacity: 0.45; cursor: default; }
-.ade-screen-pill[aria-disabled="true"]:hover { background: transparent; color: color-mix(in srgb, var(--color-fg) 58%, transparent); }
-.ade-screen-pill[data-live] > svg:first-child { animation: ade-screen-live 1.6s ease-in-out infinite; }
-@keyframes ade-screen-live { 50% { opacity: 0.35; } }
-@media (prefers-reduced-motion: reduce) {
-  .ade-screen-pill[data-live] > svg:first-child { animation: none; }
+.ade-screen-pill:not([data-tone=""]):hover {
+  border-color: color-mix(in srgb, var(--screen-tone) 54%, transparent);
+  background: color-mix(in srgb, var(--screen-tone) 19%, transparent);
+  color: var(--screen-tone);
+}
+.ade-screen-pill[aria-disabled="true"] {
+  opacity: 0.42;
+  cursor: default;
+}
+.ade-screen-pill[aria-disabled="true"]:hover {
+  background: transparent;
+  color: color-mix(in srgb, var(--color-fg) 60%, transparent);
 }
 
-.ade-screen-menu { width: 292px; padding: 4px; border-radius: 10px; }
-/* Positioned, or the glass highlight draws over the first row. */
-.ade-screen-modes { position: relative; display: flex; flex-direction: column; font-family: var(--font-sans); color: var(--color-fg); }
+.ade-screen-pill-dot {
+  position: relative;
+  display: inline-block;
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--screen-tone);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--screen-tone) 65%, transparent);
+}
+.ade-screen-pill[data-live] .ade-screen-pill-dot::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--screen-tone) 38%, transparent);
+  animation: ade-screen-live-pulse 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes ade-screen-live-pulse {
+  0% { transform: scale(0.75); opacity: 0.75; }
+  70% { transform: scale(1.65); opacity: 0; }
+  100% { transform: scale(1.65); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-screen-pill[data-live] .ade-screen-pill-dot::after { animation: none; opacity: 0; }
+}
+
+/* Shared compact menu row styles used by PopoutBar's right-click context menu. */
+.ade-screen-modes {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--font-sans);
+  color: var(--color-fg);
+}
 .ade-screen-mode {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 9px;
   padding: 7px 8px;
   border: 0;
@@ -65,22 +113,21 @@
   text-align: left;
   cursor: pointer;
 }
-.ade-screen-mode > svg { flex-shrink: 0; margin-top: 1px; color: color-mix(in srgb, var(--color-fg) 52%, transparent); }
-.ade-screen-mode:hover, .ade-screen-mode:focus-visible { background: color-mix(in srgb, var(--color-fg) 7%, transparent); outline: none; }
-.ade-screen-mode:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 45%, transparent); outline-offset: -1px; }
-.ade-screen-mode[aria-checked="true"] { background: color-mix(in srgb, var(--color-fg) 9%, transparent); }
-.ade-screen-mode[aria-checked="true"] > svg { color: var(--color-fg); }
-.ade-screen-mode[aria-disabled="true"] { opacity: 0.45; cursor: default; }
-.ade-screen-mode-text { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
-.ade-screen-mode-label { font-size: 12.5px; font-weight: 500; line-height: 16px; }
-.ade-screen-mode-hint { font-size: 11px; line-height: 14px; color: color-mix(in srgb, var(--color-fg) 56%, transparent); }
-.ade-screen-modes-line {
-  margin: 4px 4px 2px;
-  padding: 7px 4px 3px;
-  border-top: 1px solid color-mix(in srgb, var(--color-fg) 8%, transparent);
-  font-size: 11px;
-  line-height: 15px;
-  color: color-mix(in srgb, var(--color-fg) 62%, transparent);
+.ade-screen-mode > svg {
+  flex-shrink: 0;
+  color: color-mix(in srgb, var(--color-fg) 52%, transparent);
 }
-.ade-screen-modes-line[data-problem] { color: #fbbf24; }
-[data-theme="light"] .ade-screen-modes-line[data-problem] { color: #b45309; }
+.ade-screen-mode:hover,
+.ade-screen-mode:focus-visible {
+  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
+  outline: none;
+}
+.ade-screen-mode:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--color-fg) 45%, transparent);
+  outline-offset: -1px;
+}
+.ade-screen-mode-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 16px;
+}

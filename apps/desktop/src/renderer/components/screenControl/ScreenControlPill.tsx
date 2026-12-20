@@ -1,132 +1,97 @@
-import { useLayoutEffect, useRef } from "react";
-import { CaretDown, Monitor } from "@phosphor-icons/react";
-import { BRAND } from "../../../shared/brand";
-import { SCREEN_CONTROL_MODES, screenControlShownMode, type ScreenControlMode, type ScreenControlState } from "../../../shared/types/screenControl";
-import { AnchoredMenu } from "../ui/AnchoredMenu";
-import { SCREEN_CONTROL_NAME, SCREEN_MODE_INFO, screenPhaseLine, screenTone } from "./screenControlCopy";
+import type { CSSProperties } from "react";
+import { Monitor } from "@phosphor-icons/react";
+import { botColorById, type BotLook } from "../../../shared/types/bots";
+import type { ScreenControlMode, ScreenControlState } from "../../../shared/types/screenControl";
+import {
+  LIVE_SCREEN_NAME,
+  liveScreenPillLabel,
+  liveScreenStatusLabel,
+  screenPhaseLine,
+  screenTone,
+} from "./screenControlCopy";
 import "./screenControl.css";
 
-/** The five modes: the pill's menu, and the menu of a collapsed window. */
-export function ScreenControlModes({ state, onPick }: { state: ScreenControlState | null; onPick: (mode: ScreenControlMode) => void }) {
-  const shown = screenControlShownMode(state);
-  const listRef = useRef<HTMLDivElement | null>(null);
-  // The list takes the keyboard, and gives it back to what opened it.
-  useLayoutEffect(() => {
-    const list = listRef.current;
-    const opener = document.activeElement;
-    // A frame later: a menu is hidden until it has its place, and cannot take focus before.
-    const placed = requestAnimationFrame(() => list?.querySelector<HTMLElement>("[aria-checked='true']")?.focus({ preventScroll: true }));
-    return () => {
-      cancelAnimationFrame(placed);
-      if (list?.contains(document.activeElement) && opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
-    };
-  }, []);
-  const line = screenPhaseLine(state);
-  return (
-    <div
-      ref={listRef}
-      role="menu"
-      aria-label={SCREEN_CONTROL_NAME}
-      className="ade-screen-modes"
-      data-testid="screen-control-modes"
-      onKeyDown={(event) => {
-        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-        event.preventDefault();
-        const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not([aria-disabled='true'])")];
-        const at = rows.indexOf(document.activeElement as HTMLButtonElement);
-        rows[(at + (event.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length]?.focus();
-      }}
-    >
-      {SCREEN_CONTROL_MODES.map((mode) => {
-        const info = SCREEN_MODE_INFO[mode];
-        const missing = mode !== "off" && state != null && !state.modes.includes(mode);
-        const ModeIcon = info.icon;
-        return (
-          <button
-            key={mode}
-            type="button"
-            role="menuitemradio"
-            aria-checked={shown === mode}
-            aria-disabled={missing || undefined}
-            data-mode={mode}
-            className="ade-screen-mode"
-            onClick={() => {
-              if (!missing) onPick(mode);
-            }}
-          >
-            <ModeIcon size={15} weight={shown === mode ? "fill" : "regular"} aria-hidden />
-            <span className="ade-screen-mode-text">
-              <span className="ade-screen-mode-label">{info.label}</span>
-              <span className="ade-screen-mode-hint">{missing ? `Needs a newer ${BRAND.NAME}` : info.hint}</span>
-            </span>
-          </button>
-        );
-      })}
-      {line ? <p className="ade-screen-modes-line" data-problem={state?.problem ? "" : undefined} role="status">{line}</p> : null}
-    </div>
-  );
-}
+export type ScreenControlPillProps = {
+  state: ScreenControlState | null;
+  blockedReason: string | null;
+  /** Scout's look for subtle accent tinting while Live Screen is active. */
+  look?: BotLook | null;
+  /** Scout's display name for tooltips and accessibility labels. */
+  scoutName?: string;
+  /** Primary binary Live Screen toggle handler. */
+  onToggle?: () => void;
+  /** Legacy compatibility props (ignored — no 5-mode dropdown). */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  onPick?: (mode: ScreenControlMode) => void;
+};
 
 /**
- * Screen control in a Scout's header. `open` belongs to the page, because the
- * Scout's `⋯` menu opens it too.
+ * Single sleek `Live Screen` toggle button in a Scout's header (and expanded
+ * pop-out window header). Binary model: either Off or Live — zero mode menus.
  */
 export function ScreenControlPill({
   state,
   blockedReason,
-  open,
-  onOpenChange,
+  look = null,
+  scoutName,
+  onToggle,
   onPick,
-}: {
-  state: ScreenControlState | null;
-  blockedReason: string | null;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onPick: (mode: ScreenControlMode) => void;
-}) {
-  const buttonRef = useRef<HTMLButtonElement | null>(null);
-  const mode = screenControlShownMode(state);
+}: ScreenControlPillProps) {
   const blocked = blockedReason != null;
-  const line = screenPhaseLine(state);
+  const live = state?.live ?? null;
+  const isLive = live?.active === true;
+  const tone = blocked ? "" : screenTone(state);
+  const isPulsing = !blocked && isLive && (
+    live.phase === "starting"
+    || (live.phase === "listening" && !live.muted)
+    || live.phase === "acting"
+    || live.phase === "handoff"
+  );
+  const accent = look ? botColorById(look.color) : null;
+  const pillStyle = accent
+    ? ({
+        "--scout-accent": accent.dark,
+        "--scout-accent-light": accent.light,
+      } as CSSProperties)
+    : undefined;
+
+  const statusLine = isLive
+    ? liveScreenStatusLabel(live, scoutName)
+    : screenPhaseLine(state, scoutName);
+  const label = blocked ? LIVE_SCREEN_NAME : liveScreenPillLabel(live);
+  const tooltip = blockedReason
+    ?? (isLive
+      ? `${LIVE_SCREEN_NAME} — ${statusLine}. Click to stop.`
+      : statusLine ?? `Start ${LIVE_SCREEN_NAME}`);
+
   return (
-    <>
-      <button
-        ref={buttonRef}
-        type="button"
-        className="ade-screen-pill"
-        data-testid="screen-control-pill"
-        data-tone={blocked ? "" : screenTone(state)}
-        data-live={!blocked && state?.phase === "acting" ? "" : undefined}
-        aria-haspopup="menu"
-        aria-expanded={open && !blocked}
-        aria-disabled={blocked || undefined}
-        aria-label={`${SCREEN_CONTROL_NAME}: ${blocked ? blockedReason : SCREEN_MODE_INFO[mode].label}`}
-        title={blockedReason ?? line ?? `${SCREEN_CONTROL_NAME}: ${SCREEN_MODE_INFO[mode].hint}`}
-        onClick={() => {
-          if (!blocked) onOpenChange(!open);
-        }}
-      >
-        <Monitor size={13} weight={mode === "off" || blocked ? "regular" : "fill"} aria-hidden />
-        <span className="ade-screen-pill-label">{blocked ? "Screen" : SCREEN_MODE_INFO[mode].pill}</span>
-        <CaretDown size={9} weight="bold" aria-hidden />
-      </button>
-      <AnchoredMenu
-        open={open && !blocked}
-        anchorRef={buttonRef}
-        onClose={() => onOpenChange(false)}
-        placement="bottom-end"
-        className="ade-liquid-glass ade-liquid-glass-menu ade-screen-menu"
-        remeasureKey={line}
-      >
-        <ScreenControlModes
-          state={state}
-          onPick={(next) => {
-            onOpenChange(false);
-            onPick(next);
-            buttonRef.current?.focus();
-          }}
-        />
-      </AnchoredMenu>
-    </>
+    <button
+      type="button"
+      className="ade-screen-pill"
+      style={pillStyle}
+      data-testid="screen-control-pill"
+      data-tone={tone}
+      data-live={isPulsing ? "" : undefined}
+      aria-pressed={isLive && !blocked}
+      aria-disabled={blocked || undefined}
+      aria-label={blocked ? `${LIVE_SCREEN_NAME}: ${blockedReason}` : `${LIVE_SCREEN_NAME}: ${isLive ? statusLine : "Off"}`}
+      title={tooltip}
+      onClick={() => {
+        if (blocked) return;
+        if (onToggle) {
+          onToggle();
+        } else if (onPick) {
+          onPick(isLive ? "off" : "assist");
+        }
+      }}
+    >
+      {isLive && !blocked ? (
+        <span className="ade-screen-pill-dot" aria-hidden />
+      ) : (
+        <Monitor size={13} weight="regular" aria-hidden />
+      )}
+      <span className="ade-screen-pill-label">{label}</span>
+    </button>
   );
 }
