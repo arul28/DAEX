@@ -436,7 +436,8 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     const best = bestKey(copies, account);
     const via = (here ? signIns.reach(here.id) : null) ?? computers.map((other) => signIns.reach(other.id)).find(Boolean);
     // Read before the copies go: a computer with a login of its own ends it there, after them.
-    const ownOnly = computers.filter((computer) => ownUncopied(computer) && signIns.reach(computer.id));
+    // One that is off keeps it, and the result says so.
+    const ownOnly = computers.filter(ownUncopied);
     try {
       if (!via || !best || !here || !bridge?.signOutEverywhere) throw new Error(`${BRAND.NAME} couldn't reach a computer to make this change. Try again.`);
       const done = await change(here, "Sign out everywhere?", ({ evenIfInUse }) =>
@@ -445,6 +446,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       if (done.result !== "done" && done.result !== "finishing") throw new Error(done.message);
       const ended = new Set<string>();
       for (const computer of ownOnly) {
+        if (!signIns.reach(computer.id)) continue;
         await run(computer, false, async () => {
           const own = await write(computer, false);
           if (own?.result === "done" || own?.result === "finishing") ended.add(computer.id);
@@ -534,10 +536,20 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     })();
   };
 
+  /** Computers that are off with a login of their own: ending the saved copies doesn't reach it. */
+  const offOwnLine = (): string | null => {
+    const off = computers.filter((computer) => ownUncopied(computer) && !signIns.reach(computer.id)).map((computer) => computerLabel(computer));
+    if (!off.length) return null;
+    return off.length === 1
+      ? `${off[0]} is off and keeps its own sign-in until you sign out there.`
+      : `${off.join(", ")} are off and keep their own sign-ins until you sign out on each.`;
+  };
+
   const askSignOutEverywhere = () => void confirmDialog({
     title: "Sign out everywhere?",
     message: [
       `${Who} is signed out of ${providerLabel} on all your computers. A computer that is off signs out when it's back online.`,
+      offOwnLine(),
       keyringAskLine(keyringReadOnSignOut()),
     ].filter(Boolean).join(" "),
     confirmLabel: "Sign out everywhere",

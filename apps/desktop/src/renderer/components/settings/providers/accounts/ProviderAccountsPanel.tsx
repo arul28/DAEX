@@ -43,7 +43,7 @@ import {
 import { accountLimitRow, accountSignedOut } from "./accountPresentation";
 import { AccountCard, type CardState, type ClaudeAccountSettingPatch, type RowMenuAction } from "./AccountCard";
 import { useAccountSignInSheet } from "../AccountSignInSheet";
-import { pinnedProviderInstances, useProviderInstances } from "./useProviderInstances";
+import { announceProviderAccounts, pinnedProviderInstances, useProviderInstances } from "./useProviderInstances";
 import { useProvidersPlace, useSettingsMachineScope } from "../../SettingsMachineScope";
 import { checkProviderSignIn } from "../../../../lib/providerSignInCheck";
 import { providerActionMessage } from "../providerErrorMessage";
@@ -148,14 +148,20 @@ export function ProviderAccountsPanel({
     // DAEX Cloud uses the main account, never an added one. Only from This
     // computer's card: another computer's add lands there alone.
     useOn: choosing && isThisMachine && !signsInOnEach(provider) ? ownComputersOf(where.computers) : null,
-    onChanged: (signedIn) => {
+    onChanged: (signedIn, at) => {
       void reload();
       // Every other view of these accounts (this computer's Details) reads them again too.
       announce();
       where?.refresh();
-      // A new login may be another account: the provider's own check on this
-      // machine, which also drops the caches the pickers and cards read.
-      if (signedIn) void checkProviderSignIn(provider, pin);
+      // Added on another computer: its Details read its accounts and status again.
+      if ((at?.key ?? null) !== (pin?.key ?? null)) {
+        announceProviderAccounts(at, provider);
+        const there = where?.computers.find((computer) => where.signIns.reach(computer.id)?.pin?.key === at?.key);
+        if (there) page?.changedOn(there.id);
+      }
+      // A new login may be another account: the provider's own check on the
+      // machine it ran on, which also drops the caches the pickers and cards read.
+      if (signedIn) void checkProviderSignIn(provider, at);
     },
   });
   const openSheet = signInSheet.open;
@@ -512,6 +518,13 @@ export function ProviderAccountsPanel({
     onDone: () => {
       void reload();
       where?.refresh();
+      // Each computer's Details read its accounts and status again.
+      announce();
+      for (const target of targets) {
+        if ((target.pin?.key ?? null) === (pin?.key ?? null)) continue;
+        announceProviderAccounts(target.pin, provider);
+        page?.changedOn(target.computer.id);
+      }
     },
   });
   /** "Remove login" from this computer's card: every computer the account is on, or the page's one. */

@@ -26,6 +26,7 @@ vi.mock("./antigravityAuth", () => ({
   peekAntigravityKeyringCreatedAtMs: () => null,
   readAntigravitySettings: () => ({ method: "google-oauth" }),
   antigravityCredentialEnv: (env: NodeJS.ProcessEnv) => env,
+  antigravityKeyringReadsQuietly: async () => true,
 }));
 vi.mock("../providerLogins/providerLoginHooks", () => ({
   notifyProviderLoginsChanged: () => mockState.notify(),
@@ -55,6 +56,8 @@ describe("antigravityStatusEmail", () => {
   it("drops an answer about a login that a sign-in here replaced while agy ran", async () => {
     const antigravityStatusEmail = await load();
     const first = antigravityStatusEmail();
+    // agy starts once the keyring's lock is checked.
+    await vi.advanceTimersByTimeAsync(0);
     expect(mockState.calls).toHaveLength(1);
     mockState.generation = 2;
     mockState.calls[0].resolve(signedInAs("old@example.com"));
@@ -62,6 +65,7 @@ describe("antigravityStatusEmail", () => {
 
     // Not cached for the new login: the next read asks agy again and gets the new account.
     const second = antigravityStatusEmail();
+    await vi.advanceTimersByTimeAsync(0);
     expect(mockState.calls).toHaveLength(2);
     mockState.calls[1].resolve(signedInAs("new@example.com"));
     expect(await second).toBe("new@example.com");
@@ -90,6 +94,7 @@ describe("antigravityStatusEmail", () => {
   it("doesn't hold a status read again once agy gave no answer for this login", async () => {
     const antigravityStatusEmail = await load();
     const first = antigravityStatusEmail();
+    await vi.advanceTimersByTimeAsync(0);
     mockState.calls[0].resolve(noAnswer);
     expect(await first).toBeNull();
 

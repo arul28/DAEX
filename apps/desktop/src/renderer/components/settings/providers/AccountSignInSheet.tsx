@@ -9,7 +9,7 @@ import { ShieldCheck } from "@phosphor-icons/react";
 import { Banner } from "../../ui/notice/Banner";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { isUnsupportedAdeActionError } from "../../../../shared/codedError";
-import { isProviderLoginLive } from "../../../../shared/types";
+import { isProviderLoginLive, type OpenProjectBinding } from "../../../../shared/types";
 import type { ProviderInstance, ProviderInstanceProvider, ProviderLoginStatus } from "../../../../shared/types/providerInstances";
 import { accountIdentityLine } from "./accounts/accountPresentation";
 import { pinnedProviderInstances } from "./accounts/useProviderInstances";
@@ -419,8 +419,8 @@ export function useAccountSignInSheet({
   provider: ProviderInstanceProvider;
   providerLabel: string;
   useOn?: readonly SignInComputer[] | null;
-  /** `signedIn` is true only when the sign-in succeeded. */
-  onChanged: (signedIn: boolean) => void;
+  /** `signedIn` is true only when the sign-in succeeded; `at` is the machine it ran on. */
+  onChanged: (signedIn: boolean, at: OpenProjectBinding | null) => void;
 }): {
   open: (target: AccountSignInTarget) => void;
   /** Several computers, one after another. */
@@ -443,7 +443,7 @@ export function useAccountSignInSheet({
       {...(target.machine ?? { pin, isThisMachine, machineName })}
       onClose={(changed, signedIn) => {
         queue.end(signedIn === true);
-        if (changed) onChanged(signedIn === true);
+        if (changed) onChanged(signedIn === true, target.machine ? target.machine.pin : pin);
       }}
     />,
   ) : null;

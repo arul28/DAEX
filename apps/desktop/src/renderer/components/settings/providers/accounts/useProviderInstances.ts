@@ -67,6 +67,11 @@ function changeKey(pin: OpenProjectBinding | null, provider: ProviderInstancePro
   return `${pin?.key ?? ""}|${provider}`;
 }
 
+/** Every open view of `provider`'s accounts on the machine `pin` names reads them again (a change made from another computer's page). */
+export function announceProviderAccounts(pin: OpenProjectBinding | null, provider: ProviderInstanceProvider): void {
+  for (const listener of changeListeners.get(changeKey(pin, provider)) ?? []) listener();
+}
+
 export type ProviderInstancesState = {
   instances: ProviderInstance[];
   settings: ProviderInstanceSettings;

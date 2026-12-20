@@ -23,6 +23,10 @@ export type ProviderComputers = {
   pickable: ReadonlySet<string>;
   /** The provider's own sign-in (in the Accounts box or the Details), for the banner's "Sign in". */
   signInRef: MutableRefObject<HTMLElement | null>;
+  /** Bumped when a sign-in or sign-out finished on the computer whose Details (another computer's) are on screen. */
+  detailsRevision: number;
+  /** A sign-in or sign-out finished on `computerId`: its Details, when on screen, read its status again. */
+  changedOn: (computerId: string) => void;
 };
 
 export const ProviderComputersContext = createContext<ProviderComputers | null>(null);

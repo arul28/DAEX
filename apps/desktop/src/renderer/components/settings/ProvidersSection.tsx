@@ -343,6 +343,14 @@ function MachineProvidersSection({
   // pinned feed at its live head and drop a "success" emitted in between.
   const refreshStatusRef = useRef(refreshStatus);
   refreshStatusRef.current = refreshStatus;
+  // Another computer's Details: a sign-in or sign-out the page ran there changes this status.
+  const detailsRevision = part === "details" ? pageComputers?.detailsRevision ?? 0 : 0;
+  const seenRevisionRef = useRef(detailsRevision);
+  useEffect(() => {
+    if (seenRevisionRef.current === detailsRevision) return;
+    seenRevisionRef.current = detailsRevision;
+    void refreshStatusRef.current({ force: true, silent: true });
+  }, [detailsRevision]);
   useEffect(() => {
     const unsubscribe = window.ade.ai.onCursorAuthStatus((event: CursorSdkAuthEvent) => {
       if (event.url) setCursorLoginUrl(event.url);
@@ -877,6 +885,8 @@ function MachineProvidersSection({
       ) : selectedDescriptor ? (
         <div id={`ai-provider-${selectedDescriptor.id}`}>
           <ProviderDetailPage
+            // One page per provider: nothing picked or open on one carries to the next.
+            key={selectedDescriptor.id}
             descriptor={selectedDescriptor}
             ctx={ctx}
             OnComputer={ProviderOnComputer}

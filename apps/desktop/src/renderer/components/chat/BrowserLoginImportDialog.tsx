@@ -255,6 +255,7 @@ export function BrowserLoginImportDialog({
       maxHeight="76vh"
       bodyPadding={false}
       scrollBody={false}
+      bodyStyle={{ display: "flex", flexDirection: "column" }}
       material="none"
       panelClassName="flex flex-col overflow-hidden rounded-[var(--radius-xl)] font-sans text-[12px] text-fg/80"
       panelStyle={{

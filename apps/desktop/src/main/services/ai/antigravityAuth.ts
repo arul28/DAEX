@@ -553,9 +553,11 @@ export function peekAntigravityKeyringPresent(): boolean | null {
  * The keyring holds the item, and agy can read it without the OS asking the
  * person anything: macOS and Windows, or a Linux keyring that is unlocked.
  * An answer past its time is checked again first (attributes only, never a
- * prompt): a keyring locked since then must not be read.
+ * prompt): a keyring locked since then must not be read. `fresh`: just before
+ * agy reads it, a Linux keyring's lock is checked again even within that time.
  */
-export async function antigravityKeyringReadsQuietly(): Promise<boolean> {
+export async function antigravityKeyringReadsQuietly({ fresh = false }: { fresh?: boolean } = {}): Promise<boolean> {
+  if (fresh && process.platform === "linux" && keyringCache && !keyringInFlight) keyringCache = { ...keyringCache, at: 0 };
   await antigravityKeyringItemExists();
   return keyringCache?.present === true && keyringCache.quiet;
 }

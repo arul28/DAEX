@@ -26,6 +26,7 @@ import { resolveAcpExecutable } from "./acpExecutables";
 import {
   antigravityAuthGeneration,
   antigravityCredentialEnv,
+  antigravityKeyringReadsQuietly,
   peekAntigravityKeyringCreatedAtMs,
   readAntigravitySettings,
 } from "./antigravityAuth";
@@ -73,6 +74,8 @@ async function askAgy(): Promise<{ email: string | null; answered: boolean }> {
   if (method === "gemini-api-key" || method === "agent-platform") return { email: null, answered: true };
   const resolved = resolveAcpExecutable("antigravity");
   if (resolved.source === "fallback-command" || !resolved.path) return { email: null, answered: false };
+  // A Linux keyring that locked since the status read checked it would ask the person: agy isn't started.
+  if (!(await antigravityKeyringReadsQuietly({ fresh: true }))) return { email: null, answered: false };
   const result = await runReapedCommand(resolved.path, [...(resolved.args ?? []), "login", "--status"], {
     cwd: os.tmpdir(),
     env: { ...antigravityCredentialEnv(process.env, method), ...providerSelfUpdateEnv("antigravity") },

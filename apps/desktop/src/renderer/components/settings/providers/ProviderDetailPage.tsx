@@ -193,9 +193,16 @@ export function ProviderDetailPage({
     pick(computerId);
     bringIntoView(detailsRef.current);
   }, [pick]);
+  // Another computer's Details hold their own status: a sign-in or sign-out there tells them to read it again.
+  const [detailsRevision, setDetailsRevision] = useState(0);
+  const detailsOnRef = useRef<string | null>(null);
+  detailsOnRef.current = pickedIsPage ? null : picked.id;
+  const changedOn = useCallback((computerId: string) => {
+    if (computerId === detailsOnRef.current) setDetailsRevision((revision) => revision + 1);
+  }, []);
   const computersValue = useMemo<ProviderComputers>(
-    () => ({ signIns, where, pickedId: picked.id, pick: show, pickable, signInRef }),
-    [pickable, picked.id, show, signIns, where],
+    () => ({ signIns, where, pickedId: picked.id, pick: show, pickable, signInRef, detailsRevision, changedOn }),
+    [changedOn, detailsRevision, pickable, picked.id, show, signIns, where],
   );
   /** A sign-in waits for its computer's Details to be the ones on screen. */
   const pendingSignIn = useRef(false);
@@ -240,6 +247,7 @@ export function ProviderDetailPage({
     onChanged: (computerId) => {
       void signIns.askAgain([computerId]);
       if (computerId === scopeComputer.id) void refreshStatus({ force: true, silent: true });
+      else changedOn(computerId);
     },
   });
   /** Signed in there now: a new sign-in takes its place. */
@@ -297,6 +305,7 @@ export function ProviderDetailPage({
     if (!computerId) return;
     void signIns.askAgain([computerId]);
     if (computerId === scopeComputer.id) void refreshStatus({ force: true, silent: true });
+    else changedOn(computerId);
   };
   const drawer = drawerComputer ? (
     <ComputerSignInDrawer

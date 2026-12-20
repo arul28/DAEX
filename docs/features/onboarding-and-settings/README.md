@@ -970,14 +970,16 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    kept in the OS Keychain, Credential Manager or keyring (which DAEX never
    reads on its own) is named by agy itself: the status read runs DAEX's pinned
    `agy login --status` ("Signed in as person@gmail.com (Google OAuth).", about
-   0.2 s, cached per keyring item and sign-in, at most 10 min; no prompt), so
+   0.2 s, cached per keyring item and sign-in, at most 10 min; no prompt; a
+   Linux keyring's lock is checked again just before agy starts), so
    the row is the account. A status read waits for agy at most 3 s, and not at
    all after agy gave no answer for that login; a later answer makes this
    computer's open pages read again, and an answer about a login a sign-in or
    sign-out here replaced is dropped (`antigravityStatusEmail.ts`). Such a
    computer shares the account's row, so unchecking it, or "Sign out
    everywhere", also signs out its own login there; only that computer does it,
-   never relayed through another. On This computer, with no copy in the DAEX account,
+   never relayed through another, so one that is off keeps it, and the dialog
+   and the result name it. On This computer, with no copy in the DAEX account,
    the row has **Use on other computers**: the one click that reads the item
    (the row says "macOS asks you to allow it first") and saves it to the
    account. When agy can't name it (no pinned agy yet, an older DAEX there) the
@@ -1014,7 +1016,9 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    This computer's Details use the page's scope; another computer's run under
    that computer's scope (`ProviderOnComputer`, `MachineRouted`, its pin,
    `part="details"`), so nothing they do lands on This computer; an offline one
-   says what it had when last seen. With one computer the header is just
+   says what it had when last seen. A sign-in or Remove login the page runs on
+   that computer makes them read its status and accounts again
+   (`detailsRevision`, `announceProviderAccounts`). With one computer the header is just
    **Details**.
 
 Picking a computer changes only `on=` (replace navigation): nothing is asked
