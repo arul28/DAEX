@@ -439,7 +439,7 @@ inline std::string SanitizeLine(const std::string& raw, size_t max_chars) {
 }
 
 struct Act {
-  enum class Kind { Click, Drag, Type, Press, Scroll, Window, Background } kind = Kind::Click;
+  enum class Kind { Click, Hover, Drag, Type, Press, Scroll, Window, Background } kind = Kind::Click;
   std::string action;
   std::string app;
   std::string placement;
@@ -568,7 +568,11 @@ inline std::optional<Act> ActOf(const Fields& f) {
     act.app = f.Text("app");
     act.action = f.Text("action");
     act.placement = f.Text("placement");
-    static const std::set<std::string> placements{"left", "right", "full", "top-left", "top-right", "bottom-left", "bottom-right"};
+    static const std::set<std::string> placements{
+      "left", "right", "top", "bottom", "full", "center",
+      "top-left", "top-right", "bottom-left", "bottom-right",
+      "left-third", "center-third", "right-third", "left-two-thirds", "right-two-thirds"
+    };
     if (act.app.empty() || CodePoints(act.app) > 80 || act.app.find_first_of("\\/:\"*?<>|") != std::string::npos ||
         act.app.find("..") != std::string::npos || act.app.find('\0') != std::string::npos ||
         (act.action != "open" && act.action != "focus" && !(act.action == "tile" && placements.count(act.placement)))) return std::nullopt;
@@ -591,6 +595,12 @@ inline std::optional<Act> ActOf(const Fields& f) {
     act.at = *at;
     act.right = f.Text("button") == "right";
     act.count = static_cast<int>(std::clamp(f.Number("count").value_or(1), 1.0, 3.0));
+    return act;
+  }
+  if (op == "hover") {
+    if (!at) return std::nullopt;
+    act.kind = Act::Kind::Hover;
+    act.at = *at;
     return act;
   }
   if (op == "drag") {

@@ -99,10 +99,23 @@ inline std::string WindowAction(const Act& act, Gate& gate, uint64_t epoch) {
     monitor.cbSize = sizeof(monitor);
     if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return "window_failed";
     const RECT& work = monitor.rcWork;
-    const int w = (work.right - work.left) / (act.placement == "full" ? 1 : 2);
-    const int h = (work.bottom - work.top) / (act.placement.find('-') == std::string::npos ? 1 : 2);
-    const int x = act.placement.find("right") != std::string::npos ? work.right - w : work.left;
-    const int y = act.placement.find("bottom") == 0 ? work.bottom - h : work.top;
+    const int workW = work.right - work.left;
+    const int workH = work.bottom - work.top;
+    int x = work.left, y = work.top, w = workW, h = workH;
+    if (act.placement == "left") { w = workW / 2; }
+    else if (act.placement == "right") { w = workW / 2; x = work.right - w; }
+    else if (act.placement == "top") { h = workH / 2; }
+    else if (act.placement == "bottom") { h = workH / 2; y = work.bottom - h; }
+    else if (act.placement == "top-left") { w = workW / 2; h = workH / 2; }
+    else if (act.placement == "top-right") { w = workW / 2; h = workH / 2; x = work.right - w; }
+    else if (act.placement == "bottom-left") { w = workW / 2; h = workH / 2; y = work.bottom - h; }
+    else if (act.placement == "bottom-right") { w = workW / 2; h = workH / 2; x = work.right - w; y = work.bottom - h; }
+    else if (act.placement == "left-third") { w = workW / 3; }
+    else if (act.placement == "center-third") { w = workW / 3; x = work.left + w; }
+    else if (act.placement == "right-third") { w = workW / 3; x = work.right - w; }
+    else if (act.placement == "left-two-thirds") { w = (workW * 2) / 3; }
+    else if (act.placement == "right-two-thirds") { w = (workW * 2) / 3; x = work.right - w; }
+    else if (act.placement == "center") { w = (workW * 7) / 10; h = (workH * 8) / 10; x = work.left + (workW - w) / 2; y = work.top + (workH - h) / 2; }
     if (!gate.Post(epoch, [&] { ok = same() && SetWindowPos(window, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); })) return "human_hold_active";
   } else {
     if (!same()) return "target_changed";

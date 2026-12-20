@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import fs from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
@@ -24,6 +24,10 @@ export type CopilotReply = Json & { ok: boolean; code?: string };
 export interface CopilotNative {
   /** A private folder for this session's screenshots. */
   readonly folder: string;
+  /** Resolved native stage helper path & SHA-256 fingerprint for build provenance. */
+  readonly stagePath?: string;
+  readonly stageSha256?: string;
+  readonly brakePath?: string;
   brake(command: Json & { type: string }): void;
   stage(command: Json & { type: string }): void;
   /** One stage command with an answer. */
@@ -50,7 +54,11 @@ const QUIT_GRACE_MS = 1_500;
 async function findHelper(name: string, flag: string): Promise<string> {
   const binaryName = process.platform === "win32" ? `${name}.exe` : name;
   const candidates: string[] = [];
+  if (flag === STAGE_FLAG && process.env.DAEX_COPILOT_STAGE_HELPER) {
+    candidates.push(process.env.DAEX_COPILOT_STAGE_HELPER);
+  }
   if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, "native", binaryName));
+  candidates.push(path.join(process.cwd(), "apps", "desktop", "resources", "native", binaryName));
   let folder = typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
   for (let depth = 0; depth < 7; depth++) {
     candidates.push(path.join(folder, "resources", "native", binaryName), path.join(folder, "apps", "desktop", "resources", "native", binaryName));
@@ -76,6 +84,9 @@ export const startCopilotNative: StartCopilotNative = async (handlers) => {
   const windows = process.platform === "win32";
   const brakePath = await findHelper("ade-capture-helper", BRAKE_FLAG);
   const stagePath = windows ? brakePath : await findHelper("ade-notch-helper", STAGE_FLAG);
+  const stageSha256 = await readFile(stagePath)
+    .then((buf) => createHash("sha256").update(buf).digest("hex").slice(0, 16))
+    .catch(() => undefined);
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "daex-copilot-"));
   const latchPath = path.join(folder, "latch");
   fs.writeFileSync(latchPath, Buffer.alloc(8), { mode: 0o600, flag: "wx" });
@@ -169,5 +180,5 @@ export const startCopilotNative: StartCopilotNative = async (handlers) => {
     dispose();
     throw new CopilotError("copilot_native_failed", "The screen control drawing process did not answer.");
   }
-  return { folder, brake: brake.send, stage: stage.send, ask, dispose };
+  return { folder, stagePath, stageSha256, brakePath, brake: brake.send, stage: stage.send, ask, dispose };
 };

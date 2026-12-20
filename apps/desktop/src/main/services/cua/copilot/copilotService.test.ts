@@ -6,7 +6,7 @@ import type { SessionInputOrigin } from "../../../../shared/sessionInputOrigin";
 import type { ToolHold } from "../../../../shared/types/toolHolds";
 import { authorizeLocalScoutCopilot } from "./authorizeLocalScoutCopilot";
 import { createCopilotService, type CopilotService } from "./copilotService";
-import type { CopilotNative, CopilotNativeEvent, CopilotNativeHandlers } from "./copilotNative";
+import type { CopilotNative, CopilotNativeEvent, CopilotNativeHandlers, CopilotReply } from "./copilotNative";
 
 /**
  * The two native processes as the service sees them, with their real rule: a
@@ -56,7 +56,7 @@ class FakeNative implements CopilotNative {
     }
   }
 
-  async ask(command: CopilotNativeEvent) {
+  async ask(command: CopilotNativeEvent): Promise<CopilotReply> {
     this.sent.push(command);
     this.beforeReply(command);
     await new Promise((resolve) => setImmediate(resolve));
@@ -89,7 +89,7 @@ let say: (chat: string, origin: SessionInputOrigin | null) => void;
 
 let lastTakeOverArgs: Record<string, unknown>[] = [];
 
-function build(overrides: { cloud?: boolean } = {}): CopilotService {
+function build(overrides: { cloud?: boolean; skipReview?: boolean } = {}): CopilotService {
   return createCopilotService({
     holds: {
       takeOver: (input) => {
@@ -114,6 +114,7 @@ function build(overrides: { cloud?: boolean } = {}): CopilotService {
       return () => undefined;
     },
     cloud: overrides.cloud ?? false,
+    ...(overrides.skipReview ? { skipReview: true } : {}),
     platform: "darwin",
     startNative: async (handlers) => (native = new FakeNative(handlers)),
     ocr: async () => ({
@@ -250,13 +251,14 @@ describe("what screen control may do", () => {
     await service.start(call, { mode: "teach" });
     await expect(service.window(call, { op: "open", app: "Grokbot" })).rejects.toThrow("copilot_teach_no_input");
     await service.start(call, { mode: "drive" });
-    for (const app of ["DAEX Beta", "1Password", "Bitwarden", "KeePassXC", "com.ade.desktop"]) {
+    for (const app of ["1Password", "Bitwarden", "KeePassXC", "ade-notch-helper"]) {
       await expect(service.window(call, { op: "focus", app })).rejects.toThrow("copilot_target_refused");
     }
+    await expect(service.window(call, { op: "focus", app: "DAEX" })).resolves.toMatchObject({ app: "DAEX" });
     await expect(service.window(call, { op: "open", app: "/tmp/file" })).rejects.toThrow("copilot_invalid");
     native.control = { owner: "com.ade.desktop" };
     await expect(service.do(call, { goal: "open Grokbot", maxSteps: 1 }, {})).resolves.toMatchObject({ steps: 1, tier: "local" });
-    expect(native.sent.find((c) => c.type === "act")).toMatchObject({ op: "window", action: "open", app: "Grokbot" });
+    expect(native.sent.filter((c) => c.type === "act").at(-1)).toMatchObject({ op: "window", action: "open", app: "Grokbot" });
 
     await service.start(call, { mode: "background" });
     native.control = { owner: "com.example.app", role: "AXTextField", label: "Search", pid: 42 };
@@ -264,10 +266,10 @@ describe("what screen control may do", () => {
     native.control.pid = 43;
     await expect(service.input(call, { op: "type", text: "private" })).rejects.toThrow("copilot_target_changed");
     await expect(service.input(call, { op: "press", key: "return" })).rejects.toThrow("copilot_target_refused");
-    expect(native.sent.filter((c) => c.type === "act").map((c) => c.op)).toEqual(["window", "background"]);
+    expect(native.sent.filter((c) => c.type === "act").map((c) => c.op)).toEqual(["window", "window", "background"]);
     native.touch("click");
     await expect(service.input(call, { op: "click", target: { text: "Next" } })).rejects.toThrow("human_hold_active");
-    expect(native.posts).toHaveLength(2);
+    expect(native.posts).toHaveLength(3);
   });
 
   it("drops a risky click when the person cancels, and waits for Allow when nobody is there", async () => {
@@ -304,13 +306,15 @@ describe("what screen control may do", () => {
     expect(native.posts).toEqual([]);
   });
 
-  it("refuses DAEX's own windows and the system's security questions", async () => {
+  it("refuses own overlay helpers and the system's security questions while allowing DAEX desktop", async () => {
     await service.start(call, { mode: "drive" });
-    for (const owner of ["com.ade.desktop", "ADE.exe", "ADE Beta.exe", "ade-notch-helper", "com.apple.SecurityAgent", "consent.exe"]) {
+    for (const owner of ["ade-notch-helper", "dev.daex.notch", "com.apple.SecurityAgent", "consent.exe"]) {
       native.control = { owner, role: "AXButton", label: "OK" };
       await expect(service.input(call, { op: "press", key: "tab" }), owner).rejects.toThrow("copilot_target_refused");
     }
     expect(native.posts).toEqual([]);
+    native.control = { owner: "com.ade.desktop", role: "AXButton", label: "OK" };
+    await expect(service.input(call, { op: "press", key: "tab" })).resolves.toMatchObject({ reviewed: false });
   });
 
   it("ends a step that takes too long, so a second try cannot mix with it", async () => {
@@ -525,6 +529,102 @@ describe("what screen control may do", () => {
     } finally {
       customService.dispose();
       if (lookPath) rmSync(path.dirname(lookPath), { recursive: true, force: true });
+    }
+  });
+
+  it("clears targetContext on close and never reopens a closed app when scrolling in another window", async () => {
+    await service.start(call, { mode: "drive" });
+    const baseAsk = native.ask.bind(native);
+    native.ask = async (cmd) => {
+      if (cmd.type === "look") {
+        writeFileSync(String(cmd.path), `frame ${native.posts.length}`);
+        return {
+          ok: true,
+          displayId: 1,
+          windowId: 12826,
+          owner: "com.ade.desktop",
+          imageWidth: 1_000,
+          imageHeight: 500,
+          x: 0,
+          y: 0,
+          width: 2_000,
+          height: 1_000,
+          windows: [
+            { windowId: 12826, pid: 100, app: "DAEX", owner: "com.ade.desktop", title: "DAEX", x: 0, y: 0, width: 2_000, height: 1_000, region: "full", focused: true, fullScreen: false },
+          ],
+        };
+      }
+      if (cmd.type === "tree") return { ok: true, complete: true, owner: "com.ade.desktop", elements: [] };
+      return baseAsk(cmd);
+    };
+
+    // Open then close Safari -> targetContext must be cleared, not stuck on Safari.
+    await service.window(call, { op: "open", app: "Safari" });
+    expect(service.status(call).targetContext?.app).toBe("Safari");
+    await service.window(call, { op: "close", app: "Safari" });
+    expect(service.status(call).targetContext).toBeNull();
+
+    // Scrolling inside focused DAEX must NOT call window focus on Safari.
+    native.sent.length = 0;
+    native.control = { owner: "com.ade.desktop", role: "AXScrollArea", label: "Chat" };
+    const batchRes = await service.batch(call, {
+      steps: [{ op: "scroll", target: { x: 500, y: 250 }, dy: -12, autoFocus: true }],
+    });
+    expect(batchRes.ok).toBe(true);
+    const windowFocusCalls = native.sent.filter((c) => c.type === "act" && c.op === "window" && c.action === "focus");
+    expect(windowFocusCalls).toEqual([]);
+  });
+
+  it("enforces unconditional OS power, self-quit, and catastrophic terminal refusals even with skipReview, and refreshes stale copy_screenshot frames", async () => {
+    const driveService = build({ skipReview: true });
+    const call = { chatSessionId: SCOUT };
+    try {
+      await driveService.start(call, { mode: "drive" });
+      await driveService.look(call, { scope: "display" });
+
+      // 1) Refuses quitting DAEX itself via window op OR Cmd+Q even when skipReview=true.
+      await expect(driveService.window(call, { op: "quit", app: "DAEX" })).rejects.toThrow("copilot_target_refused");
+      native.control = { owner: "com.ade.desktop", role: "AXWindow", label: "DAEX" };
+      await expect(driveService.input(call, { op: "press", key: "q", modifiers: ["cmd"] })).rejects.toThrow("copilot_target_refused");
+
+      // 2) Refuses OS Apple Menu power items, while allowing normal app buttons like "Restart Server".
+      native.control = { owner: "com.apple.Safari", role: "AXMenuItem", label: "Shut Down…" };
+      await expect(driveService.input(call, { op: "click", target: { x: 40, y: 120 } })).rejects.toThrow("copilot_target_refused");
+      native.control = { owner: "com.apple.Safari", role: "AXButton", label: "Restart Server" };
+      await expect(driveService.input(call, { op: "click", target: { x: 40, y: 120 } })).resolves.toMatchObject({ done: true });
+
+      // 3) Refuses catastrophic Terminal commands, while allowing normal shell commands.
+      native.control = { owner: "com.apple.Terminal", role: "AXTextArea", label: "zsh", editable: true };
+      await expect(driveService.input(call, { op: "type", text: "rm -rf /" })).rejects.toThrow("copilot_target_refused");
+      await expect(driveService.input(call, { op: "type", text: "sudo shutdown -h now" })).rejects.toThrow("copilot_target_refused");
+      await expect(driveService.input(call, { op: "type", text: "ls -la" })).resolves.toMatchObject({ done: true });
+
+      // 4) copy_screenshot after a prior mutating step in the same batch MUST capture a fresh frame before cropping!
+      await driveService.look(call, { scope: "display" });
+      native.sent.length = 0;
+      native.control = { owner: "com.apple.Safari", role: "AXScrollArea", label: "Page" };
+      const copyAfterScroll = await driveService.batch(call, {
+        steps: [
+          { op: "scroll", target: { x: 400, y: 400 }, dy: 12 },
+          { op: "copy_screenshot", region: { x: 100, y: 100, width: 200, height: 150 } },
+        ],
+        finalLook: false,
+      });
+      expect(copyAfterScroll.ok).toBe(true);
+      const copyIdx = native.sent.findIndex((c) => c.type === "copy_screenshot");
+      const capturesBeforeCopy = native.sent.slice(0, copyIdx).filter((c) => c.type === "look");
+      expect(capturesBeforeCopy.length).toBeGreaterThanOrEqual(2);
+
+      // 5) Wide AXLink ref clicks snap to the contained OCR heading instead of dead whitespace at geometric center!
+      native.elements = [{ role: "AXLink", label: "Next Next https://next.example", x: 600, y: 200, width: 1_000, height: 80, enabled: true }];
+      await driveService.look(call, { scope: "display" });
+      native.sent.length = 0;
+      native.control = { owner: "com.apple.Safari", role: "AXLink", label: "Next Next https://next.example" };
+      await driveService.input(call, { op: "click", target: { ref: 0 } });
+      const clickCmd = native.sent.find((c) => c.type === "act" && c.op === "click");
+      expect(clickCmd).toMatchObject({ x: 200, y: 200 });
+    } finally {
+      driveService.stop(call);
     }
   });
 });

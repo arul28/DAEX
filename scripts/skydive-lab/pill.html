@@ -1,0 +1,2193 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Skydive Lab Pill</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    color: #eef2ff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  .shell {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: rgba(11, 13, 19, 0.84);
+    backdrop-filter: blur(24px) saturate(165%);
+    -webkit-backdrop-filter: blur(24px) saturate(165%);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.11),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.32);
+    overflow: hidden;
+    transition:
+      border-radius 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 180ms ease,
+      background 180ms ease;
+  }
+  .shell.is-open {
+    border-radius: 18px;
+    background: rgba(11, 13, 19, 0.88);
+  }
+  .shell[data-voice="listening"] { border-color: rgba(56, 189, 248, 0.26); }
+  .shell[data-voice="speaking"] { border-color: rgba(56, 189, 248, 0.44); }
+  .shell[data-done="1"] { border-color: rgba(52, 211, 153, 0.42); }
+  .shell[data-muted="1"] { border-color: rgba(245, 158, 11, 0.38); }
+  .shell[data-acting="1"] { border-color: rgba(167, 139, 250, 0.44); }
+
+  /* Compact Dynamic-Island capsule bar (42px inner + 2px border = exact 44px) */
+  .bar {
+    height: 42px;
+    min-height: 42px;
+    padding: 0 7px 0 11px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    -webkit-app-region: drag;
+  }
+
+  /* Animated status orb / 3-bar mini equalizer / violet acting spinner */
+  .status-orb {
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    transition: background 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+  }
+  .orb-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #94a3b8;
+    box-shadow: 0 0 6px rgba(148, 163, 184, 0.35);
+    transition: background 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+  }
+  .orb-eq {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    height: 14px;
+  }
+  .orb-eq span {
+    width: 2.25px;
+    height: 5px;
+    border-radius: 999px;
+    background: #38bdf8;
+    box-shadow: 0 0 6px rgba(56, 189, 248, 0.5);
+    transform-origin: center;
+  }
+  .orb-act {
+    display: none;
+    position: relative;
+    width: 18px;
+    height: 18px;
+    align-items: center;
+    justify-content: center;
+  }
+  .orb-act svg {
+    width: 18px;
+    height: 18px;
+    animation: orbSpin 0.85s linear infinite;
+  }
+  .orb-act-core {
+    position: absolute;
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: #ddd6fe;
+    box-shadow: 0 0 8px #a78bfa;
+    animation: orbPulse 0.9s ease-in-out infinite;
+  }
+
+  /* Connecting state */
+  .status-orb[data-voice="connecting"] {
+    background: rgba(251, 191, 36, 0.12);
+    border-color: rgba(251, 191, 36, 0.32);
+  }
+  .status-orb[data-voice="connecting"] .orb-dot {
+    background: #fbbf24;
+    box-shadow: 0 0 10px rgba(251, 191, 36, 0.7);
+    animation: orbPulse 0.9s ease-in-out infinite;
+  }
+
+  /* Listening state: sky-blue 3-bar gentle wave */
+  .status-orb[data-voice="listening"]:not([data-muted="1"]):not([data-acting="1"]):not([data-done="1"]) {
+    background: rgba(14, 165, 233, 0.14);
+    border-color: rgba(56, 189, 248, 0.36);
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.22);
+  }
+  .status-orb[data-voice="listening"]:not([data-muted="1"]):not([data-acting="1"]):not([data-done="1"]) .orb-dot { display: none; }
+  .status-orb[data-voice="listening"]:not([data-muted="1"]):not([data-acting="1"]):not([data-done="1"]) .orb-eq { display: flex; }
+  .status-orb[data-voice="listening"] .orb-eq span:nth-child(1) { animation: eqIdle 1.35s ease-in-out infinite 0s; }
+  .status-orb[data-voice="listening"] .orb-eq span:nth-child(2) { animation: eqIdle 1.35s ease-in-out infinite 0.22s; }
+  .status-orb[data-voice="listening"] .orb-eq span:nth-child(3) { animation: eqIdle 1.35s ease-in-out infinite 0.44s; }
+
+  /* Actively hearing speech: bright energetic 3-bar sky-cyan wave */
+  .status-orb[data-voice="speaking"]:not([data-muted="1"]):not([data-acting="1"]) {
+    background: rgba(14, 165, 233, 0.24);
+    border-color: rgba(125, 211, 252, 0.6);
+    box-shadow: 0 0 14px rgba(56, 189, 248, 0.4);
+  }
+  .status-orb[data-voice="speaking"]:not([data-muted="1"]):not([data-acting="1"]) .orb-dot { display: none; }
+  .status-orb[data-voice="speaking"]:not([data-muted="1"]):not([data-acting="1"]) .orb-eq { display: flex; }
+  .status-orb[data-voice="speaking"] .orb-eq span {
+    background: #7dd3fc;
+    box-shadow: 0 0 8px rgba(125, 211, 252, 0.75);
+  }
+  .status-orb[data-voice="speaking"] .orb-eq span:nth-child(1) { animation: eqActive 0.55s ease-in-out infinite 0s; }
+  .status-orb[data-voice="speaking"] .orb-eq span:nth-child(2) { animation: eqActive 0.55s ease-in-out infinite 0.12s; }
+  .status-orb[data-voice="speaking"] .orb-eq span:nth-child(3) { animation: eqActive 0.55s ease-in-out infinite 0.24s; }
+
+  /* Muted state: warm amber */
+  .status-orb[data-muted="1"]:not([data-acting="1"]) {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(251, 191, 36, 0.44);
+  }
+  .status-orb[data-muted="1"]:not([data-acting="1"]) .orb-dot {
+    display: block;
+    background: #f59e0b;
+    box-shadow: 0 0 9px rgba(245, 158, 11, 0.65);
+    animation: none;
+  }
+  .status-orb[data-muted="1"]:not([data-acting="1"]) .orb-eq { display: none; }
+
+  /* Done flash state: crisp emerald */
+  .status-orb[data-done="1"]:not([data-acting="1"]):not([data-muted="1"]) {
+    background: rgba(16, 185, 129, 0.18);
+    border-color: rgba(52, 211, 153, 0.52);
+    box-shadow: 0 0 12px rgba(52, 211, 153, 0.32);
+  }
+  .status-orb[data-done="1"]:not([data-acting="1"]):not([data-muted="1"]) .orb-dot {
+    display: block;
+    background: #34d399;
+    box-shadow: 0 0 10px rgba(52, 211, 153, 0.75);
+    animation: none;
+  }
+  .status-orb[data-done="1"]:not([data-acting="1"]):not([data-muted="1"]) .orb-eq { display: none; }
+
+  /* Acting state: violet orbital spin/pulse (highest visual priority) */
+  .status-orb[data-acting="1"] {
+    background: rgba(139, 92, 246, 0.18);
+    border-color: rgba(167, 139, 250, 0.55);
+    box-shadow: 0 0 14px rgba(139, 92, 246, 0.38);
+  }
+  .status-orb[data-acting="1"] .orb-dot,
+  .status-orb[data-acting="1"] .orb-eq { display: none; }
+  .status-orb[data-acting="1"] .orb-act { display: flex; }
+
+  @keyframes orbPulse {
+    0%, 100% { transform: scale(0.84); opacity: 0.76; }
+    50% { transform: scale(1.2); opacity: 1; }
+  }
+  @keyframes orbSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  @keyframes eqIdle {
+    0%, 100% { height: 4px; opacity: 0.65; }
+    50% { height: 10px; opacity: 1; }
+  }
+  @keyframes eqActive {
+    0%, 100% { height: 4px; opacity: 0.85; }
+    50% { height: 14px; opacity: 1; }
+  }
+
+  /* Compact single-line live status readout */
+  .subline {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: #cbd5e1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: color 150ms ease;
+  }
+  .shell[data-voice="listening"] .subline { color: #e2e8f0; }
+  .shell[data-voice="speaking"] .subline { color: #bae6fd; }
+  .shell[data-done="1"] .subline { color: #a7f3d0; }
+  .shell[data-muted="1"] .subline { color: #fcd34d; }
+  .shell[data-acting="1"] .subline { color: #ddd6fe; }
+
+  /* Compact capsule icon buttons */
+  .controls {
+    -webkit-app-region: no-drag;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+  .icon-btn {
+    -webkit-app-region: no-drag;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(255, 255, 255, 0.06);
+    color: #cbd5e1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition:
+      background 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      box-shadow 160ms ease,
+      transform 90ms ease,
+      opacity 140ms ease;
+    outline: none;
+  }
+  .icon-btn svg {
+    width: 13.5px;
+    height: 13.5px;
+    display: block;
+    flex-shrink: 0;
+  }
+  .icon-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+  }
+  .icon-btn:active:not(:disabled) { transform: scale(0.92); }
+  .icon-btn:disabled {
+    opacity: 0.30;
+    cursor: default;
+  }
+
+  /* Start / Stop Voice button */
+  .voice-btn {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(52, 211, 153, 0.38);
+    color: #6ee7b7;
+  }
+  .voice-btn:hover:not(:disabled) {
+    background: rgba(16, 185, 129, 0.28);
+    border-color: rgba(52, 211, 153, 0.62);
+    color: #d1fae5;
+  }
+  .voice-btn .icon-power { display: none; }
+  .voice-btn[data-active="1"] {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.15);
+    color: #cbd5e1;
+  }
+  .voice-btn[data-active="1"]:hover:not(:disabled) {
+    background: rgba(244, 63, 94, 0.18);
+    border-color: rgba(251, 113, 133, 0.42);
+    color: #fda4af;
+  }
+  .voice-btn[data-active="1"] .icon-play { display: none; }
+  .voice-btn[data-active="1"] .icon-power { display: block; }
+  .voice-btn[data-connecting="1"] {
+    background: rgba(251, 191, 36, 0.16);
+    border-color: rgba(251, 191, 36, 0.42);
+    color: #fde68a;
+  }
+
+  /* Mute / Unmute Mic button */
+  .mute-btn .icon-mic-off { display: none; }
+  .mute-btn.is-muted {
+    background: rgba(245, 158, 11, 0.22);
+    border-color: rgba(251, 146, 60, 0.58);
+    color: #fcd34d;
+    box-shadow: 0 0 10px rgba(245, 158, 11, 0.22);
+  }
+  .mute-btn.is-muted:hover:not(:disabled) {
+    background: rgba(245, 158, 11, 0.32);
+    border-color: rgba(251, 191, 36, 0.72);
+    color: #fef3c7;
+  }
+  .mute-btn.is-muted .icon-mic { display: none; }
+  .mute-btn.is-muted .icon-mic-off { display: block; }
+
+  /* Stop Action button */
+  .stop-btn {
+    background: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.09);
+    color: #94a3b8;
+  }
+  .stop-btn:hover:not(:disabled) {
+    background: rgba(244, 63, 94, 0.2);
+    border-color: rgba(251, 113, 133, 0.48);
+    color: #fda4af;
+  }
+  .stop-btn.is-acting {
+    background: rgba(244, 63, 94, 0.24);
+    border-color: rgba(251, 113, 133, 0.65);
+    color: #fda4af;
+    box-shadow: 0 0 12px rgba(244, 63, 94, 0.36);
+  }
+  .stop-btn.is-acting:hover:not(:disabled) {
+    background: rgba(244, 63, 94, 0.36);
+    border-color: rgba(251, 113, 133, 0.85);
+    color: #ffe4e6;
+  }
+
+  /* Expand / Drawer chevron button */
+  .expand-btn svg {
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .expand-btn.is-expanded {
+    background: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.22);
+    color: #f8fafc;
+  }
+  .expand-btn.is-expanded svg {
+    transform: rotate(180deg);
+  }
+
+  /* Shared compact buttons inside toasts & drawer */
+  .btn {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.07);
+    color: #e2e8f0;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+    outline: none;
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+  .btn.primary {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #bae6fd;
+  }
+  .btn.primary:hover {
+    background: rgba(56, 189, 248, 0.3);
+    border-color: rgba(125, 211, 252, 0.72);
+    color: #f0f9ff;
+  }
+  .btn.active {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #7dd3fc;
+  }
+  .btn.danger {
+    background: rgba(244, 63, 94, 0.16);
+    border-color: rgba(244, 63, 94, 0.45);
+    color: #fda4af;
+  }
+  .btn.danger:hover {
+    background: rgba(244, 63, 94, 0.28);
+    color: #ffe4e6;
+  }
+
+  /* Compact Confirm-Before-Send toast */
+  .confirm-bar {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 11px 9px;
+    border-top: 1px solid rgba(56, 189, 248, 0.22);
+    background: rgba(14, 165, 233, 0.11);
+    -webkit-app-region: no-drag;
+  }
+  .confirm-bar.show { display: flex; }
+  .confirm-top {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+  }
+  .confirm-text {
+    flex: 1;
+    min-width: 0;
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: #e0f2fe;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .confirm-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .confirm-actions .btn {
+    height: 24px;
+    font-size: 11px;
+    padding: 0 10px;
+  }
+
+  /* Compact Reply Card toast */
+  .reply-card {
+    display: none;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 11px 10px;
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(15, 20, 32, 0.72);
+    -webkit-app-region: no-drag;
+    user-select: text;
+  }
+  .reply-card.show { display: flex; }
+  .reply-card.err {
+    border-top-color: rgba(244, 63, 94, 0.36);
+    background: rgba(36, 12, 22, 0.78);
+  }
+  .reply-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    color: #94a3b8;
+  }
+  .reply-badge {
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.15);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    color: #7dd3fc;
+    font-weight: 600;
+    font-size: 10px;
+    flex-shrink: 0;
+  }
+  .reply-card.err .reply-badge {
+    background: rgba(244, 63, 94, 0.18);
+    border-color: rgba(244, 63, 94, 0.42);
+    color: #fda4af;
+  }
+  .reply-goal {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+  .reply-actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .mini-btn {
+    height: 20px;
+    min-width: 20px;
+    padding: 0 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    background: rgba(255, 255, 255, 0.06);
+    color: #cbd5e1;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 120ms ease, color 120ms ease;
+    outline: none;
+  }
+  .mini-btn:hover { background: rgba(255, 255, 255, 0.15); color: #fff; }
+  .mini-btn.dismiss {
+    width: 20px;
+    padding: 0;
+    font-size: 13px;
+    line-height: 1;
+  }
+  .reply-body {
+    font-size: 12px;
+    line-height: 1.42;
+    color: #f1f5f9;
+    max-height: 66px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .shell.is-drawer-open .reply-body {
+    max-height: 78px;
+  }
+
+  /* Expanded Drawer (440 x 400) */
+  .drawer {
+    flex: 1;
+    min-height: 0;
+    display: none;
+    flex-direction: column;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 9px 11px 10px;
+    gap: 7px;
+    -webkit-app-region: no-drag;
+  }
+  .drawer.open { display: flex; }
+
+  .cmd-form {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .cmd-input {
+    flex: 1;
+    min-width: 0;
+    height: 30px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(6, 9, 16, 0.72);
+    color: #f8fafc;
+    padding: 0 10px;
+    font-size: 12px;
+    outline: none;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+  .cmd-input::placeholder { color: #64748b; }
+  .cmd-input:focus {
+    border-color: rgba(56, 189, 248, 0.65);
+    background: rgba(8, 12, 22, 0.9);
+  }
+  .cmd-submit {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 9px;
+  }
+
+  .ptt-bar {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    height: 25px;
+    border-radius: 8px;
+    border: 1px dashed rgba(56, 189, 248, 0.5);
+    background: rgba(56, 189, 248, 0.09);
+    color: #7dd3fc;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .ptt-bar.show { display: flex; }
+  .ptt-bar.holding { background: rgba(56, 189, 248, 0.3); border-style: solid; color: #fff; }
+
+  .row {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+  .row.wrap { flex-wrap: wrap; }
+
+  select {
+    height: 25px;
+    min-width: 0;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    background: rgba(15, 23, 42, 0.85);
+    color: #e2e8f0;
+    font-size: 10.5px;
+    padding: 0 6px;
+    outline: none;
+    cursor: pointer;
+  }
+  select:hover { border-color: rgba(255, 255, 255, 0.22); }
+  select.grow { flex: 1; }
+
+  .chip {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(255, 255, 255, 0.05);
+    color: #cbd5e1;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  .chip:hover {
+    background: rgba(56, 189, 248, 0.18);
+    color: #fff;
+    border-color: rgba(56, 189, 248, 0.42);
+  }
+
+  .motor-badge {
+    font-size: 10px;
+    color: #38bdf8;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .feed {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    background: rgba(5, 7, 13, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 10px;
+    padding: 7px 9px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    line-height: 1.42;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    user-select: text;
+  }
+  .feed::-webkit-scrollbar,
+  .reply-body::-webkit-scrollbar { width: 4px; }
+  .feed::-webkit-scrollbar-track,
+  .reply-body::-webkit-scrollbar-track { background: transparent; }
+  .feed::-webkit-scrollbar-thumb,
+  .reply-body::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+  }
+
+  .line { word-break: break-word; color: #cbd5e1; }
+  .line.look { color: #7dd3fc; }
+  .line.llm { color: #fde68a; }
+  .line.batch { color: #c4b5fd; }
+  .line.done { color: #86efac; }
+  .line.voice { color: #6ee7b7; }
+  .line.user { color: #93c5fd; }
+  .line.err { color: #fda4af; }
+
+  .drawer-footer {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 9.5px;
+    color: #64748b;
+  }
+  .trace-info {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+</style>
+</head>
+<body>
+<div id="shell" class="shell" data-voice="idle" data-acting="0" data-muted="0" data-done="0">
+  <div class="bar">
+    <div id="orbBtn" class="status-orb" data-voice="idle" data-acting="0" data-muted="0" data-done="0" title="DAEX Live Voice status">
+      <div class="orb-dot"></div>
+      <div class="orb-eq" aria-hidden="true"><span></span><span></span><span></span></div>
+      <div class="orb-act" aria-hidden="true">
+        <svg viewBox="0 0 20 20" fill="none">
+          <circle cx="10" cy="10" r="7.5" stroke="rgba(167,139,250,0.22)" stroke-width="2" />
+          <path d="M10 2.5A7.5 7.5 0 0 1 17.5 10" stroke="#c4b5fd" stroke-width="2" stroke-linecap="round" />
+        </svg>
+        <div class="orb-act-core"></div>
+      </div>
+    </div>
+
+    <div id="subline" class="subline">Ready</div>
+
+    <div class="controls">
+      <button id="voiceBtn" class="icon-btn voice-btn" data-active="0" data-connecting="0" title="Start Voice session (Local Parakeet)" aria-label="Start or stop voice session">
+        <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M8 5.6v12.8c0 1 .9 1.6 1.8 1.1l10.2-6.4c.8-.5.8-1.7 0-2.2L9.8 4.5C8.9 4 8 4.6 8 5.6Z" />
+        </svg>
+        <svg class="icon-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3v8" />
+          <path d="M6.8 6.8a7.5 7.5 0 1 0 10.4 0" />
+        </svg>
+      </button>
+
+      <button id="muteBtn" class="icon-btn mute-btn" disabled title="Mute mic (start voice first)" aria-label="Mute or unmute microphone">
+        <svg class="icon-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="9" y="3" width="6" height="11" rx="3" />
+          <path d="M5 11a7 7 0 0 0 14 0" />
+          <path d="M12 18v3" />
+        </svg>
+        <svg class="icon-mic-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 9v2a3 3 0 0 0 5.12 2.12" />
+          <path d="M15 9.34V6a3 3 0 0 0-5.68-1.33" />
+          <path d="M5 11a7 7 0 0 0 11.95 4.95" />
+          <path d="M19 11a7 7 0 0 1-.46 2.5" />
+          <path d="M12 18v3" />
+          <path d="M3 3l18 18" />
+        </svg>
+      </button>
+
+      <button id="stopBtn" class="icon-btn stop-btn" title="Stop desktop action immediately" aria-label="Stop running action">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <rect x="6.5" y="6.5" width="11" height="11" rx="2.4" />
+        </svg>
+      </button>
+
+      <button id="expandBtn" class="icon-btn expand-btn" title="Expand controls &amp; live trace" aria-label="Toggle expanded drawer">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9" />
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <div id="confirmBar" class="confirm-bar">
+    <div class="confirm-top">
+      <div id="confirmText" class="confirm-text">Confirm send?</div>
+      <button id="confirmDismissBtn" class="mini-btn dismiss" title="Cancel &amp; dismiss" aria-label="Dismiss confirm">×</button>
+    </div>
+    <div class="confirm-actions">
+      <button id="confirmYesBtn" class="btn primary">Send (or say "yes")</button>
+      <button id="confirmNoBtn" class="btn danger">Cancel</button>
+    </div>
+  </div>
+
+  <div id="replyCard" class="reply-card">
+    <div class="reply-header">
+      <span id="replyBadge" class="reply-badge">System 1 · 0.2s</span>
+      <span id="replyGoal" class="reply-goal"></span>
+      <div class="reply-actions">
+        <button id="replyCopyBtn" class="mini-btn" title="Copy reply text">Copy</button>
+        <button id="replyDismissBtn" class="mini-btn dismiss" title="Dismiss" aria-label="Dismiss reply">×</button>
+      </div>
+    </div>
+    <div id="replyBody" class="reply-body"></div>
+  </div>
+
+  <div id="drawer" class="drawer">
+    <form id="cmdForm" class="cmd-form">
+      <input id="cmdInput" class="cmd-input" type="text" placeholder="Type a command… (Enter steers anytime)" />
+      <button type="submit" class="btn primary cmd-submit">Run</button>
+    </form>
+
+    <div id="pttBar" class="ptt-bar">Hold here to talk (Push-to-Talk)</div>
+
+    <div class="row">
+      <button id="quietBtn" class="btn" title="Mute spoken replies while keeping voice commands live">Spoken</button>
+      <button id="pttBtn" class="btn" title="Toggle Hands-Free vs Push-to-Talk">Open</button>
+      <select id="modeSel" title="DAEX Copilot mode">
+        <option value="drive" selected>Drive</option>
+        <option value="assist">Assist</option>
+        <option value="teach">Teach</option>
+      </select>
+      <button class="btn" id="btnClear" style="margin-left:auto;" title="Clear screen highlights &amp; drawings">Clear Marks</button>
+    </div>
+
+    <div class="row">
+      <select id="voiceSel" class="grow" title="Voice input engine">
+        <option value="local:parakeet" selected>Voice: Local Parakeet (Silent · $0)</option>
+        <option value="ws:gemini-4-live">Voice: 4-Live (Legacy WS)</option>
+        <option value="webrtc:gemini-live-1">Voice: live-1 (Legacy WebRTC)</option>
+      </select>
+      <select id="modelSel" class="grow" title="Execution strategy">
+        <option value="motor-only" selected>Exec: Smart Motor Direct</option>
+        <option value="hybrid">Exec: Hybrid (Legacy T0 → T1)</option>
+        <option value="tier0-only">Exec: Tier-0 Solo (Legacy)</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <select id="pickerModeSel" class="grow" title="DAEX 3-Mode CUA Motor Picker">
+        <option value="same_provider" selected>Picker: Same Provider</option>
+        <option value="fastest_across_accounts">Picker: Fastest Across Accounts</option>
+        <option value="pinned">Picker: Pin Specific Model</option>
+      </select>
+      <select id="chatProviderSel" title="Simulated owning chat provider (Mode 1)">
+        <option value="antigravity" selected>Chat: Antigravity</option>
+        <option value="claude">Chat: Claude</option>
+        <option value="codex">Chat: Codex</option>
+        <option value="opencode">Chat: OpenCode Go</option>
+        <option value="copilot">Chat: Copilot (→ send_to_chat)</option>
+      </select>
+      <select id="pinnedSel" title="Pinned verified vision motor (Mode 3)" style="display:none;max-width:190px;"></select>
+    </div>
+
+    <div class="row">
+      <span id="motorBadge" class="motor-badge">Motor: resolving…</span>
+      <button class="chip" id="btnLook">Look</button>
+      <button class="chip" id="btnSafari">Safari</button>
+      <button class="chip" id="btnRing">Ring</button>
+      <button class="chip" id="btnNotes">Notes</button>
+    </div>
+
+    <div id="feed" class="feed"></div>
+
+    <div class="drawer-footer">
+      <span id="traceInfo" class="trace-info">trace.jsonl</span>
+    </div>
+  </div>
+</div>
+
+<script>
+  const shell = document.getElementById("shell");
+  const orbBtn = document.getElementById("orbBtn");
+  const subline = document.getElementById("subline");
+  const voiceBtn = document.getElementById("voiceBtn");
+  const muteBtn = document.getElementById("muteBtn");
+  const stopBtn = document.getElementById("stopBtn");
+  const expandBtn = document.getElementById("expandBtn");
+  const cmdForm = document.getElementById("cmdForm");
+  const cmdInput = document.getElementById("cmdInput");
+  const quietBtn = document.getElementById("quietBtn");
+  const pttBtn = document.getElementById("pttBtn");
+  const pttBar = document.getElementById("pttBar");
+  const confirmBar = document.getElementById("confirmBar");
+  const confirmText = document.getElementById("confirmText");
+  const confirmYesBtn = document.getElementById("confirmYesBtn");
+  const confirmNoBtn = document.getElementById("confirmNoBtn");
+  const confirmDismissBtn = document.getElementById("confirmDismissBtn");
+  const replyCard = document.getElementById("replyCard");
+  const replyBadge = document.getElementById("replyBadge");
+  const replyGoal = document.getElementById("replyGoal");
+  const replyBody = document.getElementById("replyBody");
+  const replyCopyBtn = document.getElementById("replyCopyBtn");
+  const replyDismissBtn = document.getElementById("replyDismissBtn");
+  const drawer = document.getElementById("drawer");
+  const feed = document.getElementById("feed");
+  const voiceSel = document.getElementById("voiceSel");
+  const modelSel = document.getElementById("modelSel");
+  const modeSel = document.getElementById("modeSel");
+  const pickerModeSel = document.getElementById("pickerModeSel");
+  const chatProviderSel = document.getElementById("chatProviderSel");
+  const pinnedSel = document.getElementById("pinnedSel");
+  const motorBadge = document.getElementById("motorBadge");
+  const traceInfo = document.getElementById("traceInfo");
+
+  const SIZE_COLLAPSED = { width: 340, height: 44 };
+  const SIZE_EXPANDED = { width: 440, height: 400 };
+  const SIZE_TOAST_W = 380;
+
+  let expanded = false;
+  let hasConfirm = false;
+  let hasReplyCard = false;
+  let replyDismissTimer = null;
+  let replyHovering = false;
+  let isActing = false;
+  let actionSeq = 0;
+  let replyCardActionSeq = -1;
+  let doneFlashTimer = null;
+  let lastActingDetail = "Acting…";
+
+  // Concurrency-safe pending fragment state (Run 27 fix)
+  let pendingFragment = "";
+  let pendingFragmentTimer = null;
+  let fragmentGen = 0;
+
+  let quietMode = localStorage.getItem("skydiveLabQuietV2") !== "0";
+  let pttMode = false;
+  let pttHolding = false;
+  let isMicMuted = false;
+  let voiceStarting = false;
+  let voice = null;
+  let speakTimer = null;
+  let userTurnSeq = 0;
+  let lastSentW = SIZE_COLLAPSED.width;
+  let lastSentH = SIZE_COLLAPSED.height;
+  const transcriptRoles = new Map();
+  const transcriptBufs = new Map();
+
+  function defaultVoiceStatus() {
+    if (!voice || voice.closed) return "Ready";
+    if (isMicMuted) return "Muted";
+    return "Listening…";
+  }
+
+  function setStatus(text) {
+    const clean = String(text || "").trim();
+    if (isMicMuted && voice && !voice.closed) {
+      if (isActing && clean && clean !== "Muted") {
+        subline.textContent = `Muted · ${clean}`;
+      } else {
+        subline.textContent = "Muted";
+      }
+      return;
+    }
+    subline.textContent = clean || defaultVoiceStatus();
+  }
+
+  function clearDoneFlash() {
+    clearTimeout(doneFlashTimer);
+    doneFlashTimer = null;
+    shell.dataset.done = "0";
+    orbBtn.dataset.done = "0";
+  }
+
+  function triggerDoneFlash() {
+    if (isActing || isMicMuted) return;
+    clearTimeout(doneFlashTimer);
+    shell.dataset.done = "1";
+    orbBtn.dataset.done = "1";
+    doneFlashTimer = setTimeout(() => {
+      doneFlashTimer = null;
+      shell.dataset.done = "0";
+      orbBtn.dataset.done = "0";
+    }, 2_200);
+  }
+
+  function setVoiceVisual(state) {
+    const next = state || "idle";
+    shell.dataset.voice = next;
+    orbBtn.dataset.voice = next;
+    if (next === "speaking" || next === "connecting") clearDoneFlash();
+    syncControlButtons();
+  }
+
+  function setActingVisual(acting) {
+    isActing = Boolean(acting);
+    const val = isActing ? "1" : "0";
+    shell.dataset.acting = val;
+    orbBtn.dataset.acting = val;
+    stopBtn.classList.toggle("is-acting", isActing);
+    if (isActing) clearDoneFlash();
+  }
+
+  function syncControlButtons() {
+    const active = Boolean(voice && !voice.closed);
+    const connecting = orbBtn.dataset.voice === "connecting";
+    voiceBtn.dataset.active = active ? "1" : "0";
+    voiceBtn.dataset.connecting = connecting ? "1" : "0";
+    voiceBtn.title = active
+      ? "Stop Voice session"
+      : connecting
+        ? "Connecting voice…"
+        : "Start Voice session (Local Parakeet)";
+
+    muteBtn.disabled = !active;
+    muteBtn.classList.toggle("is-muted", active && isMicMuted);
+    muteBtn.title = !active
+      ? "Mute mic (start voice first)"
+      : isMicMuted
+        ? "Unmute mic"
+        : "Mute mic";
+
+    shell.dataset.muted = active && isMicMuted ? "1" : "0";
+    orbBtn.dataset.muted = active && isMicMuted ? "1" : "0";
+  }
+
+  function renderMotorStatus(m) {
+    if (!m) return;
+    if (m.execStrategy && [...modelSel.options].some((o) => o.value === m.execStrategy)) modelSel.value = m.execStrategy;
+    if (m.pickerMode && [...pickerModeSel.options].some((o) => o.value === m.pickerMode)) pickerModeSel.value = m.pickerMode;
+    if (m.chatProvider && [...chatProviderSel.options].some((o) => o.value === m.chatProvider)) chatProviderSel.value = m.chatProvider;
+    if (Array.isArray(m.catalog) && m.catalog.length && pinnedSel.options.length === 0) {
+      for (const item of m.catalog) {
+        const opt = document.createElement("option");
+        opt.value = item.id;
+        opt.textContent = `${item.label} (${item.benchSummary})`;
+        pinnedSel.appendChild(opt);
+      }
+    }
+    if (m.pinnedCatalogId && [...pinnedSel.options].some((o) => o.value === m.pinnedCatalogId)) pinnedSel.value = m.pinnedCatalogId;
+    pinnedSel.style.display = pickerModeSel.value === "pinned" ? "" : "none";
+    chatProviderSel.style.display = pickerModeSel.value === "same_provider" ? "" : "none";
+    const stateTag =
+      m.route?.kind === "sidecar"
+        ? m.ready ? "WARM · $0" : m.warming ? "warming…" : "cold"
+        : m.route?.kind === "send_to_chat"
+          ? "T2 fallback"
+          : "Gemini API";
+    motorBadge.textContent = `T1: ${m.label || "?"} (${stateTag})`;
+    motorBadge.style.color = m.route?.kind === "send_to_chat" ? "#fbbf24" : m.ready ? "#86efac" : "#38bdf8";
+  }
+
+  const savedVoice = localStorage.getItem("skydiveLabVoiceEngineV2");
+  if (savedVoice && [...voiceSel.options].some((o) => o.value === savedVoice)) {
+    voiceSel.value = savedVoice;
+  }
+
+  function computePillSize() {
+    if (expanded) {
+      let h = SIZE_EXPANDED.height;
+      if (hasConfirm) h += 74;
+      if (hasReplyCard) {
+        const rh = replyCard.scrollHeight || 76;
+        h += Math.min(106, Math.max(70, rh));
+      }
+      return { width: SIZE_EXPANDED.width, height: h };
+    }
+    if (hasConfirm || hasReplyCard) {
+      let h = SIZE_COLLAPSED.height;
+      if (hasConfirm) h += Math.min(92, Math.max(74, confirmBar.scrollHeight || 74));
+      if (hasReplyCard) h += Math.min(106, Math.max(74, replyCard.scrollHeight || 78));
+      if (hasConfirm !== hasReplyCard) {
+        h = Math.min(150, Math.max(118, h));
+      } else {
+        h = Math.min(238, Math.max(150, h));
+      }
+      return { width: SIZE_TOAST_W, height: h };
+    }
+    return { width: SIZE_COLLAPSED.width, height: SIZE_COLLAPSED.height };
+  }
+
+  function syncPillHeight(remeasure = false) {
+    const isOpen = expanded || hasConfirm || hasReplyCard;
+    shell.classList.toggle("is-open", isOpen);
+    shell.classList.toggle("is-drawer-open", expanded);
+    const next = computePillSize();
+    if (next.width !== lastSentW || next.height !== lastSentH) {
+      lastSentW = next.width;
+      lastSentH = next.height;
+      window.skydiveLab.setExpanded(next);
+    }
+    if (remeasure && isOpen && !expanded) {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const refined = computePillSize();
+          if (refined.width !== lastSentW || refined.height !== lastSentH) {
+            lastSentW = refined.width;
+            lastSentH = refined.height;
+            window.skydiveLab.setExpanded(refined);
+          }
+        });
+      });
+    }
+  }
+
+  function hideReplyCard() {
+    clearTimeout(replyDismissTimer);
+    replyDismissTimer = null;
+    if (!hasReplyCard) return;
+    hasReplyCard = false;
+    replyCard.classList.remove("show", "err");
+    syncPillHeight();
+  }
+
+  function showReplyCard(card) {
+    const body = String(card?.body || "").trim();
+    if (!body) return;
+    clearTimeout(replyDismissTimer);
+    hasReplyCard = true;
+    replyCardActionSeq = actionSeq;
+    replyCard.classList.toggle("err", card.ok === false);
+    replyCard.classList.add("show");
+    const secs = typeof card.ms === "number" ? `${(card.ms / 1000).toFixed(2)}s` : "";
+    replyBadge.textContent = [card.tier || "DAEX", secs].filter(Boolean).join(" · ");
+    replyGoal.textContent = card.goal ? `"${String(card.goal).slice(0, 48)}"` : "";
+    replyBody.textContent = body;
+    syncPillHeight(true);
+    // Keep errors & clarifying questions pinned until user dismisses or next action runs; auto-fade normal confirmations after 9s (pause on hover!)
+    if (card.ok !== false && !card.needsInput) {
+      const scheduleFade = () => {
+        clearTimeout(replyDismissTimer);
+        replyDismissTimer = setTimeout(() => {
+          if (replyHovering) {
+            scheduleFade();
+            return;
+          }
+          hideReplyCard();
+        }, 9_000);
+      };
+      scheduleFade();
+    }
+  }
+
+  replyCard.addEventListener("mouseenter", () => { replyHovering = true; });
+  replyCard.addEventListener("mouseleave", () => { replyHovering = false; });
+  replyDismissBtn.addEventListener("click", () => hideReplyCard());
+  replyCopyBtn.addEventListener("click", () => {
+    try { navigator.clipboard.writeText(replyBody.textContent || ""); } catch {}
+    replyCopyBtn.textContent = "Copied";
+    setTimeout(() => { replyCopyBtn.textContent = "Copy"; }, 1_200);
+  });
+
+  function setExpanded(next) {
+    expanded = Boolean(next);
+    drawer.classList.toggle("open", expanded);
+    expandBtn.classList.toggle("is-expanded", expanded);
+    expandBtn.title = expanded ? "Collapse pill" : "Expand controls & live trace";
+    syncPillHeight();
+  }
+
+  function setConfirmUI(confirm) {
+    hasConfirm = Boolean(confirm);
+    confirmBar.classList.toggle("show", hasConfirm);
+    if (confirm) {
+      confirmText.textContent = confirm.prompt || confirm.summary || "Confirm action?";
+      addLine("⏸ CONFIRM: " + confirmText.textContent, "llm");
+    }
+    syncPillHeight(hasConfirm);
+  }
+
+  confirmYesBtn.addEventListener("click", async () => {
+    setConfirmUI(null);
+    const res = await window.skydiveLab.confirmPending();
+    if (res?.summary) setStatus(res.summary);
+  });
+  confirmNoBtn.addEventListener("click", async () => {
+    setConfirmUI(null);
+    await window.skydiveLab.cancelPending();
+  });
+  confirmDismissBtn.addEventListener("click", async () => {
+    setConfirmUI(null);
+    await window.skydiveLab.cancelPending();
+  });
+
+  function addLine(text, cls = "") {
+    const d = document.createElement("div");
+    d.className = "line " + cls;
+    d.textContent = text;
+    feed.appendChild(d);
+    while (feed.children.length > 100) feed.removeChild(feed.firstChild);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function sendVoiceEvent(obj) {
+    if (!voice || voice.closed || voice.kind !== "webrtc" || !voice.dc || voice.dc.readyState !== "open") return;
+    try {
+      const payload = JSON.stringify(obj);
+      if (payload.length > 56_000) {
+        void window.skydiveLab.logVoiceEvent({ event_type: "dc_frame_oversize", bytes: payload.length, type: obj?.event_type });
+      }
+      voice.dc.send(payload);
+    } catch (err) {
+      void window.skydiveLab.logVoiceEvent({ event_type: "dc_send_error", error: String(err?.message || err) });
+    }
+  }
+
+  function flushWsPlayback() {
+    if (!voice || voice.kind !== "ws") return;
+    for (const src of voice.outSources || []) {
+      try { src.stop(); } catch {}
+    }
+    voice.outSources = [];
+    if (voice.outCtx) voice.nextPlayTime = voice.outCtx.currentTime;
+    clearTimeout(speakTimer);
+    if (!voice.closed) setVoiceVisual("listening");
+  }
+
+  function playWsPcmChunk(base64, sampleRate = 24000) {
+    if (quietMode || !voice || voice.closed || voice.kind !== "ws" || !voice.outCtx) return;
+    try {
+      const bin = atob(base64);
+      const len = bin.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+      const view = new DataView(bytes.buffer);
+      const samples = len >> 1;
+      if (samples <= 0) return;
+      const ctx = voice.outCtx;
+      if (ctx.state === "suspended") void ctx.resume();
+      const buf = ctx.createBuffer(1, samples, sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < samples; i++) ch[i] = view.getInt16(i * 2, true) / 32768;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(voice.outDest || ctx.destination);
+      const now = ctx.currentTime;
+      const startAt = Math.max(now + 0.015, voice.nextPlayTime || 0);
+      voice.nextPlayTime = startAt + buf.duration;
+      voice.outSources.push(src);
+      src.onended = () => {
+        if (!voice || voice.kind !== "ws") return;
+        const idx = voice.outSources.indexOf(src);
+        if (idx >= 0) voice.outSources.splice(idx, 1);
+      };
+      src.start(startAt);
+      setVoiceVisual("speaking");
+      clearTimeout(speakTimer);
+      const remainMs = Math.max(250, Math.round((voice.nextPlayTime - now) * 1000) + 120);
+      speakTimer = setTimeout(() => {
+        if (voice && !voice.closed && voice.kind === "ws") setVoiceVisual("listening");
+      }, remainMs);
+    } catch {}
+  }
+
+  function syncQuietUI() {
+    quietBtn.textContent = quietMode ? "Quiet" : "Spoken";
+    quietBtn.classList.toggle("active", quietMode);
+    if (voice && !voice.closed) {
+      if (voice.kind === "webrtc" && voice.audio) {
+        voice.audio.muted = quietMode;
+        voice.audio.volume = quietMode ? 0 : 1;
+      } else if (voice.kind === "ws") {
+        if (voice.outAudio) voice.outAudio.muted = quietMode;
+        if (quietMode) flushWsPlayback();
+      }
+    }
+    void window.skydiveLab.setConfig({ quietMode });
+  }
+  syncQuietUI();
+  quietBtn.addEventListener("click", () => {
+    quietMode = !quietMode;
+    localStorage.setItem("skydiveLabQuietV2", quietMode ? "1" : "0");
+    syncQuietUI();
+  });
+
+  function syncMicMute() {
+    syncControlButtons();
+    if (!voice || voice.closed || !voice.stream) return;
+    const enabled = !isMicMuted && (!pttMode || pttHolding);
+    voice.stream.getAudioTracks().forEach((t) => { t.enabled = enabled; });
+    if ((voice.kind === "ws" || voice.kind === "local") && voice.worklet) {
+      try {
+        voice.worklet.port.postMessage({
+          muted: !enabled,
+          hardMuted: isMicMuted,
+          pttMode,
+          pttHolding,
+        });
+      } catch {}
+    }
+  }
+
+  function setMicMuted(next) {
+    if (!voice || voice.closed) {
+      isMicMuted = false;
+      syncControlButtons();
+      return;
+    }
+    isMicMuted = Boolean(next);
+    if (isMicMuted) {
+      clearTimeout(pendingFragmentTimer);
+      pendingFragmentTimer = null;
+      pendingFragment = "";
+      fragmentGen += 1;
+      if (orbBtn.dataset.voice === "speaking") setVoiceVisual("listening");
+      syncMicMute();
+      setStatus("Muted");
+      addLine("🔇 Mic muted (session stays warm)", "voice");
+    } else {
+      syncMicMute();
+      setStatus(isActing ? lastActingDetail : defaultVoiceStatus());
+      addLine("🎙 Mic unmuted", "voice");
+    }
+  }
+
+  function toggleMute() {
+    if (!voice || voice.closed) return;
+    setMicMuted(!isMicMuted);
+  }
+
+  function disconnectVoice(reason = null) {
+    clearTimeout(speakTimer);
+    clearTimeout(pendingFragmentTimer);
+    pendingFragmentTimer = null;
+    pendingFragment = "";
+    fragmentGen += 1;
+    userTurnSeq = 0;
+    isMicMuted = false;
+    voiceStarting = false;
+    const cur = voice;
+    voice = null;
+    if (cur && !cur.closed) {
+      cur.closed = true;
+      if (cur.kind === "local") {
+        try { cur.worklet?.disconnect(); } catch {}
+        try { cur.inCtx?.close(); } catch {}
+        try { cur.stream?.getTracks().forEach((t) => t.stop()); } catch {}
+        if (cur.workletUrl) { try { URL.revokeObjectURL(cur.workletUrl); } catch {} }
+      } else if (cur.kind === "ws") {
+        void window.skydiveLab.wsVoiceStop();
+        for (const src of cur.outSources || []) { try { src.stop(); } catch {} }
+        try { cur.worklet?.disconnect(); } catch {}
+        try { cur.inCtx?.close(); } catch {}
+        try { cur.outCtx?.close(); } catch {}
+        try { cur.outAudio?.pause(); if (cur.outAudio) cur.outAudio.srcObject = null; } catch {}
+        try { cur.stream?.getTracks().forEach((t) => t.stop()); } catch {}
+        if (cur.workletUrl) { try { URL.revokeObjectURL(cur.workletUrl); } catch {} }
+      } else {
+        void window.skydiveLab.setVoiceActive(false);
+        try { cur.dc?.close(); } catch {}
+        try { cur.pc?.close(); } catch {}
+        try { cur.stream?.getTracks().forEach((t) => t.stop()); } catch {}
+        try { cur.audio.pause(); cur.audio.srcObject = null; } catch {}
+      }
+    } else {
+      void window.skydiveLab.setVoiceActive(false);
+    }
+    setVoiceVisual("idle");
+    setStatus(reason || "Ready");
+  }
+
+  async function startLocalVoice() {
+    setVoiceVisual("connecting");
+    setStatus("Starting Parakeet…");
+    addLine("🎙 Starting Silent Local Voice (DAEX Parakeet STT · zero talking back)", "voice");
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        video: false,
+      });
+    } catch (err) {
+      setVoiceVisual("idle");
+      setStatus("Mic unavailable");
+      addLine("✗ Mic error: " + (err?.message || err), "err");
+      return;
+    }
+
+    const vadWorkletSrc = `
+      class LocalVad16kProcessor extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.ratio = sampleRate / 16000;
+          this.acc = 0;
+          this.muted = false;
+          this.hardMuted = false;
+          this.pttMode = false;
+          this.pttHolding = false;
+          this.preRing = new Float32Array(4800); // 300ms pre-speech ring
+          this.prePos = 0;
+          this.preFilled = false;
+          this.inSpeech = false;
+          this.chunks = [];
+          this.totalSamples = 0;
+          this.silentFrames = 0;
+          this.speechFrames = 0;
+          this.port.onmessage = (e) => {
+            const d = e.data || {};
+            const prevHolding = this.pttHolding;
+            const prevHardMuted = this.hardMuted;
+            if (typeof d.muted === "boolean") this.muted = d.muted;
+            if (typeof d.hardMuted === "boolean") this.hardMuted = d.hardMuted;
+            if (typeof d.pttMode === "boolean") this.pttMode = d.pttMode;
+            if (typeof d.pttHolding === "boolean") this.pttHolding = d.pttHolding;
+            if (!prevHardMuted && this.hardMuted) {
+              this.chunks = [];
+              this.totalSamples = 0;
+              this.inSpeech = false;
+              this.silentFrames = 0;
+              this.speechFrames = 0;
+              return;
+            }
+            if (!this.hardMuted && this.pttMode && prevHolding && !this.pttHolding && this.totalSamples > 1600) {
+              this.flushSegment();
+            }
+          };
+        }
+        flushSegment() {
+          const out = new Float32Array(this.totalSamples);
+          let off = 0;
+          for (const c of this.chunks) { out.set(c, off); off += c.length; }
+          this.chunks = [];
+          this.totalSamples = 0;
+          this.inSpeech = false;
+          this.silentFrames = 0;
+          this.speechFrames = 0;
+          this.port.postMessage({ type: "segment", samples: out.buffer }, [out.buffer]);
+        }
+        process(inputs) {
+          const inp = inputs[0]?.[0];
+          if (!inp || !inp.length) return true;
+          if (this.hardMuted || (this.muted && !this.pttMode)) return true;
+          const ds = [];
+          let idx = this.acc;
+          let sumSq = 0;
+          while (idx < inp.length) {
+            const v = inp[Math.floor(idx)];
+            ds.push(v);
+            sumSq += v * v;
+            idx += this.ratio;
+          }
+          this.acc = idx - inp.length;
+          if (ds.length === 0) return true;
+          const block = Float32Array.from(ds);
+          const rms = Math.sqrt(sumSq / ds.length);
+
+          if (this.pttMode) {
+            if (this.pttHolding) {
+              if (!this.inSpeech) {
+                this.inSpeech = true;
+                this.port.postMessage({ type: "vad", speaking: true });
+              }
+              this.chunks.push(block);
+              this.totalSamples += block.length;
+              if (this.totalSamples >= 16000 * 25) this.flushSegment();
+            }
+            return true;
+          }
+
+          if (!this.inSpeech) {
+            // Write into ring buffer
+            for (let i = 0; i < block.length; i++) {
+              this.preRing[this.prePos++] = block[i];
+              if (this.prePos >= this.preRing.length) { this.prePos = 0; this.preFilled = true; }
+            }
+            if (rms > 0.016) {
+              this.speechFrames += 1;
+              if (this.speechFrames >= 3) {
+                this.inSpeech = true;
+                this.silentFrames = 0;
+                this.port.postMessage({ type: "vad", speaking: true });
+                const preLen = this.preFilled ? this.preRing.length : this.prePos;
+                const pre = new Float32Array(preLen);
+                if (this.preFilled) {
+                  const tail = this.preRing.length - this.prePos;
+                  pre.set(this.preRing.subarray(this.prePos), 0);
+                  pre.set(this.preRing.subarray(0, this.prePos), tail);
+                } else {
+                  pre.set(this.preRing.subarray(0, this.prePos), 0);
+                }
+                this.chunks.push(pre);
+                this.totalSamples += pre.length;
+              }
+            } else {
+              this.speechFrames = 0;
+            }
+          } else {
+            this.chunks.push(block);
+            this.totalSamples += block.length;
+            if (rms > 0.012) {
+              this.silentFrames = 0;
+            } else {
+              this.silentFrames += 1;
+            }
+            // ~700ms of trailing silence (avoids chopping natural mid-sentence pauses; System-1 handles semantic continuation!)
+            const silenceSamples = this.silentFrames * block.length;
+            if (silenceSamples >= 11200 || this.totalSamples >= 16000 * 20) {
+              this.port.postMessage({ type: "vad", speaking: false });
+              if (this.totalSamples >= 4000) {
+                this.flushSegment();
+              } else {
+                this.chunks = [];
+                this.totalSamples = 0;
+                this.inSpeech = false;
+                this.silentFrames = 0;
+              }
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor("local-vad-16k", LocalVad16kProcessor);
+    `;
+
+    const workletUrl = URL.createObjectURL(new Blob([vadWorkletSrc], { type: "application/javascript" }));
+    const inCtx = new AudioContext();
+    const cur = { kind: "local", stream, inCtx, worklet: null, workletUrl, closed: false };
+    voice = cur;
+
+    try {
+      await inCtx.audioWorklet.addModule(workletUrl);
+      if (cur.closed) return;
+      const src = inCtx.createMediaStreamSource(stream);
+      const worklet = new AudioWorkletNode(inCtx, "local-vad-16k");
+      cur.worklet = worklet;
+      worklet.port.onmessage = async (ev) => {
+        if (cur.closed || !ev.data || isMicMuted) return;
+        if (ev.data.type === "vad" || ev.data.type === "speech_start") {
+          const speaking = ev.data.type === "speech_start" ? true : Boolean(ev.data.speaking);
+          setVoiceVisual(speaking ? "speaking" : "listening");
+          if (speaking) {
+            clearTimeout(pendingFragmentTimer);
+            pendingFragmentTimer = null;
+            // Speculative open-mic screen capture while user is still speaking (shaves ~700ms off Turn 1!)
+            void window.skydiveLab.prewarmLook();
+            setStatus(pendingFragment ? `Continuing "${pendingFragment.slice(0, 28)}…"` : "Hearing you…");
+          }
+          return;
+        }
+        if (ev.data.type === "segment" && ev.data.samples) {
+          if (isMicMuted) return;
+          setVoiceVisual("listening");
+          setStatus("Transcribing…");
+          // Clone audio slice before IPC transfer so we can also forward it to System-1 Decision 2 for audio triage!
+          const pcmCopy = ev.data.samples.slice(0);
+          const stt = await window.skydiveLab.transcribeAudio(ev.data.samples);
+          if (cur.closed || isMicMuted) return;
+          if (!stt?.ok) {
+            addLine("✗ Local STT error: " + (stt?.error || "failed"), "err");
+            setStatus("STT error");
+            return;
+          }
+          const rawPiece = (stt.text || "").trim();
+          if (!rawPiece || /^\[.*\]$|^\(.*\)$/.test(rawPiece)) {
+            setStatus(defaultVoiceStatus());
+            return;
+          }
+
+          // Capture & clear pendingFragment BEFORE awaiting spokenCommand (prevents Run 27 concurrent-utterance race)
+          clearTimeout(pendingFragmentTimer);
+          pendingFragmentTimer = null;
+          const baseFragment = pendingFragment;
+          pendingFragment = "";
+          const myGen = ++fragmentGen;
+          const combinedText = baseFragment ? `${baseFragment} ${rawPiece}` : rawPiece;
+          addLine(`You (${stt.ms}ms): ${rawPiece}${baseFragment ? ` [joined -> "${combinedText}"]` : ""}`, "user");
+          setStatus(combinedText);
+
+          const res = await window.skydiveLab.spokenCommand({
+            text: combinedText,
+            audioPcm: baseFragment ? undefined : pcmCopy,
+          });
+          if (cur.closed) return;
+
+          if (res?.incompleteFragment) {
+            // Only store fragment & schedule timer if no newer utterance arrived while we awaited spokenCommand
+            if (fragmentGen === myGen && !isMicMuted) {
+              pendingFragment = res.normalizedText || combinedText;
+              setStatus(`Listening… "${pendingFragment.slice(0, 34)}…"`);
+              addLine(`⏳ Holding mid-sentence fragment: "${pendingFragment}"`, "voice");
+              clearTimeout(pendingFragmentTimer);
+              pendingFragmentTimer = setTimeout(async () => {
+                pendingFragmentTimer = null;
+                if (fragmentGen !== myGen || cur.closed || isMicMuted) return;
+                const held = pendingFragment.trim();
+                pendingFragment = "";
+                fragmentGen += 1;
+                if (!held) return;
+                // Only force-run a timed-out fragment if it has enough substance (>=4 words); drop tiny "Um, can you" tails cleanly!
+                if (held.split(/\s+/).filter(Boolean).length >= 4) {
+                  const forced = await window.skydiveLab.spokenCommand({ text: held, forceComplete: true });
+                  if (cur.closed) return;
+                  if (forced?.summary) {
+                    addLine((forced.ok ? "✓ " : "✗ ") + forced.summary, forced.ok ? "done" : "err");
+                    setStatus(forced.summary);
+                  }
+                } else {
+                  addLine(`↷ Dropped trailing fragment: "${held}"`, "voice");
+                  setStatus(defaultVoiceStatus());
+                }
+              }, 4_000);
+            }
+            return;
+          }
+
+          // Never wipe a newer utterance's pendingFragment if fragmentGen moved on while awaiting
+          if (fragmentGen === myGen) {
+            pendingFragment = "";
+          }
+          if (res?.ignoredSideChatter) {
+            addLine(`↷ Ignored side-chatter/filler: "${rawPiece}"`, "voice");
+            if (fragmentGen === myGen) setStatus(defaultVoiceStatus());
+            return;
+          }
+          if (res?.summary) {
+            addLine((res.ok ? "✓ " : "✗ ") + res.summary, res.ok ? "done" : "err");
+            if (fragmentGen === myGen) setStatus(res.summary);
+          }
+        }
+      };
+      src.connect(worklet);
+      const sink = inCtx.createGain();
+      sink.gain.value = 0;
+      worklet.connect(sink);
+      sink.connect(inCtx.destination);
+      syncMicMute();
+      setVoiceVisual("listening");
+      setStatus(defaultVoiceStatus());
+      addLine("🎙 Local Parakeet Voice ready — just speak (zero talking back)", "voice");
+    } catch (err) {
+      addLine("✗ Local VAD init failed: " + (err?.message || err), "err");
+      disconnectVoice("Local VAD error");
+    }
+  }
+
+  async function startWsVoice(model) {
+    setVoiceVisual("connecting");
+    setStatus(`Connecting ${model}…`);
+    addLine(`🎙 Connecting Hi-Res WebSocket (${model}, MEDIA_RESOLUTION_HIGH)…`, "voice");
+    const t0 = performance.now();
+
+    const started = await window.skydiveLab.wsVoiceStart({ model });
+    if (!started?.ok) {
+      setVoiceVisual("idle");
+      setStatus(started?.error || "WS connect failed");
+      addLine("✗ WS Voice failed: " + (started?.error || "unknown"), "err");
+      return;
+    }
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        video: false,
+      });
+    } catch (err) {
+      void window.skydiveLab.wsVoiceStop();
+      setVoiceVisual("idle");
+      setStatus("Mic unavailable");
+      addLine("✗ Mic error: " + (err?.message || err), "err");
+      return;
+    }
+
+    const workletSrc = `
+      class Pcm16Downsampler extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.ratio = sampleRate / 16000;
+          this.acc = 0;
+          this.out = new Int16Array(1024);
+          this.pos = 0;
+          this.muted = false;
+          this.port.onmessage = (e) => { if (e.data && typeof e.data.muted === "boolean") this.muted = e.data.muted; };
+        }
+        process(inputs) {
+          const inp = inputs[0]?.[0];
+          if (!inp || !inp.length) return true;
+          if (this.muted) return true;
+          let idx = this.acc;
+          while (idx < inp.length) {
+            const s = Math.max(-1, Math.min(1, inp[Math.floor(idx)]));
+            this.out[this.pos++] = s < 0 ? (s * 0x8000) : (s * 0x7fff);
+            if (this.pos >= this.out.length) {
+              const copy = this.out.slice(0);
+              this.port.postMessage(copy.buffer, [copy.buffer]);
+              this.pos = 0;
+            }
+            idx += this.ratio;
+          }
+          this.acc = idx - inp.length;
+          return true;
+        }
+      }
+      registerProcessor("pcm16-downsampler", Pcm16Downsampler);
+    `;
+    const workletUrl = URL.createObjectURL(new Blob([workletSrc], { type: "application/javascript" }));
+    const inCtx = new AudioContext();
+    const outCtx = new AudioContext({ sampleRate: 24000 });
+    let outDest = outCtx.destination;
+    let outAudio = null;
+    try {
+      const msd = outCtx.createMediaStreamDestination();
+      outAudio = new Audio();
+      outAudio.autoplay = true;
+      outAudio.muted = quietMode;
+      outAudio.srcObject = msd.stream;
+      void outAudio.play().catch(() => {});
+      outDest = msd;
+    } catch {}
+    const cur = {
+      kind: "ws",
+      model: started.model || model,
+      stream,
+      inCtx,
+      outCtx,
+      outDest,
+      outAudio,
+      worklet: null,
+      workletUrl,
+      outSources: [],
+      nextPlayTime: 0,
+      closed: false,
+    };
+    voice = cur;
+
+    try {
+      await inCtx.audioWorklet.addModule(workletUrl);
+      if (cur.closed) return;
+      const src = inCtx.createMediaStreamSource(stream);
+      const worklet = new AudioWorkletNode(inCtx, "pcm16-downsampler");
+      cur.worklet = worklet;
+      worklet.port.onmessage = (ev) => {
+        if (cur.closed || !ev.data || isMicMuted) return;
+        const u8 = new Uint8Array(ev.data);
+        let bin = "";
+        for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+        window.skydiveLab.wsVoiceAudio(btoa(bin));
+      };
+      src.connect(worklet);
+      // Connect to a silent gain node so Chromium always pulls audio frames through the worklet without echoing mic!
+      const sink = inCtx.createGain();
+      sink.gain.value = 0;
+      worklet.connect(sink);
+      sink.connect(inCtx.destination);
+      syncMicMute();
+      setVoiceVisual("listening");
+      const ms = Math.round(performance.now() - t0);
+      setStatus(defaultVoiceStatus());
+      addLine(`🎙 Hi-Res WS Voice connected in ${ms}ms (${cur.model} · 1280px vision)`, "voice");
+    } catch (err) {
+      addLine("✗ AudioWorklet init failed: " + (err?.message || err), "err");
+      disconnectVoice("AudioWorklet error");
+    }
+  }
+
+  async function toggleVoice() {
+    if (voice && !voice.closed) {
+      disconnectVoice();
+      return;
+    }
+    if (voiceStarting) return;
+    voiceStarting = true;
+    try {
+      const engine = voiceSel.value || "local:parakeet";
+      if (engine.startsWith("local:")) {
+        await startLocalVoice();
+        return;
+      }
+      if (engine.startsWith("ws:")) {
+        await startWsVoice(engine.slice(3));
+        return;
+      }
+      setVoiceVisual("connecting");
+      setStatus("Connecting WebRTC…");
+      addLine("🎙 Connecting non-blocking gemini-live-1…", "voice");
+
+      const t0 = performance.now();
+      const minted = await window.skydiveLab.mintLive();
+      if (!minted?.ok) {
+        setVoiceVisual("idle");
+        setStatus(minted?.error || "Voice mint failed");
+        addLine("✗ Voice mint failed: " + (minted?.error || "unknown"), "err");
+        return;
+      }
+
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false,
+        });
+      } catch (err) {
+        setVoiceVisual("idle");
+        setStatus("Mic unavailable");
+        addLine("✗ Mic error: " + (err?.message || err), "err");
+        return;
+      }
+
+      const audio = new Audio();
+      audio.autoplay = true;
+      audio.muted = quietMode;
+      audio.volume = quietMode ? 0 : 1;
+      const pc = new RTCPeerConnection();
+      for (const track of stream.getAudioTracks()) pc.addTrack(track, stream);
+      pc.ontrack = (ev) => {
+        audio.srcObject = ev.streams?.[0] || new MediaStream([ev.track]);
+        void audio.play().catch(() => {});
+      };
+
+      const dc = pc.createDataChannel("events");
+      const cur = { kind: "webrtc", pc, dc, stream, audio, closed: false, liveStarted: false };
+      voice = cur;
+      const decoder = new TextDecoder();
+
+      const decodeDataChannelEvents = async (rawData) => {
+        let text = "";
+        if (typeof rawData === "string") {
+          text = rawData;
+        } else if (rawData instanceof ArrayBuffer) {
+          text = decoder.decode(new Uint8Array(rawData));
+        } else if (ArrayBuffer.isView(rawData)) {
+          text = decoder.decode(rawData);
+        } else if (rawData && typeof rawData.text === "function") {
+          text = await rawData.text();
+        }
+        if (!text) return [];
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === "object" && Array.isArray(parsed.events)) {
+            return parsed.events;
+          }
+          return Array.isArray(parsed) ? parsed : [parsed];
+        } catch {
+          return [];
+        }
+      };
+
+      const handleOneServerEvent = (msg) => {
+        if (!msg || typeof msg !== "object" || cur.closed) return;
+        const type = msg.event_type || "";
+        if (type && type !== "output.audio.append" && type !== "output.transcript.delta") {
+          void window.skydiveLab.logVoiceEvent({
+            event_type: type,
+            ...(msg.source ? { source: msg.source } : {}),
+            ...(msg.name ? { name: msg.name, args: msg.arguments } : {}),
+            ...(msg.error ? { error: msg.error } : {}),
+          });
+        }
+
+        if (type === "output.transcript.start") {
+          const id = msg.transcript_id || ("tr_" + Date.now());
+          const isUser = msg.source === "user";
+          if (isUser) userTurnSeq += 1;
+          transcriptRoles.set(id, isUser ? "user" : "assistant");
+          transcriptBufs.set(id, "");
+        } else if (type === "output.transcript.delta") {
+          const id = msg.transcript_id || "";
+          const role = transcriptRoles.get(id) || "assistant";
+          const delta = msg.text || "";
+          if (msg.transcription_type !== "interim") {
+            transcriptBufs.set(id, (transcriptBufs.get(id) || "") + delta);
+          }
+          const live = ((transcriptBufs.get(id) || "") + (msg.transcription_type === "interim" ? delta : "")).trim();
+          if (live) setStatus((role === "user" ? "You: " : "DAEX: ") + live.slice(-90));
+        } else if (type === "output.transcript.stop") {
+          const id = msg.transcript_id || "";
+          const role = transcriptRoles.get(id) || "assistant";
+          const text = (transcriptBufs.get(id) || "").trim();
+          transcriptRoles.delete(id);
+          transcriptBufs.delete(id);
+          if (text) {
+            addLine((role === "user" ? "You: " : "DAEX: ") + text, role === "user" ? "user" : "voice");
+            void window.skydiveLab.logVoiceEvent({ event_type: "transcript", role, text });
+          }
+        } else if (type === "output.audio.start" || type === "output.audio.append") {
+          setVoiceVisual("speaking");
+          clearTimeout(speakTimer);
+          speakTimer = setTimeout(() => {
+            if (voice === cur && !cur.closed) setVoiceVisual("listening");
+          }, 550);
+        } else if (type === "output.interrupted") {
+          setVoiceVisual("listening");
+        } else if (type === "function_call") {
+          const callId = msg.call_id || ("c_" + Date.now());
+          const name = msg.name || "";
+          const args = (msg.arguments && typeof msg.arguments === "object") ? msg.arguments : {};
+          if (!name) return;
+          addLine(`🎙→ ${name}(${JSON.stringify(args).slice(0, 80)})`, "voice");
+          // Executes non-blocking (<10ms for do_on_screen / clear_overlays / stop_screen)!
+          void window.skydiveLab.execLiveTool({ name, arguments: args, userTurnSeq }).then((res) => {
+            if (cur.closed) return;
+            if (res?.videoFrameBase64) {
+              sendVoiceEvent({
+                event_type: "input.video.append",
+                stream_id: "screen",
+                mime_type: res.videoMimeType || "image/jpeg",
+                data: res.videoFrameBase64,
+              });
+            }
+            sendVoiceEvent({
+              event_type: "function_result",
+              call_id: callId,
+              name,
+              is_error: Boolean(res?.isError),
+              result: res?.result ?? { ok: true },
+            });
+          }).catch((err) => {
+            if (cur.closed) return;
+            sendVoiceEvent({
+              event_type: "function_result",
+              call_id: callId,
+              name,
+              is_error: true,
+              result: { error: err?.message || String(err) },
+            });
+          });
+        } else if (type === "error") {
+          const emsg = msg?.error?.message || msg?.message || "Live error";
+          addLine("✗ Voice error: " + emsg, "err");
+          disconnectVoice(emsg);
+        }
+      };
+
+      const attachChannel = (ch) => {
+        ch.binaryType = "arraybuffer";
+        ch.onopen = () => {
+          if (cur.closed) return;
+          cur.dc = ch;
+          syncMicMute();
+          setVoiceVisual("listening");
+          if (!cur.liveStarted) {
+            cur.liveStarted = true;
+            void window.skydiveLab.setVoiceActive(true);
+            const ms = Math.round(performance.now() - t0);
+            setStatus(defaultVoiceStatus());
+            addLine(`🎙 Voice + Live Vision connected in ${ms}ms (${minted.model})`, "voice");
+          }
+        };
+        ch.onmessage = (ev) => {
+          if (cur.closed) return;
+          void decodeDataChannelEvents(ev.data).then((events) => {
+            for (const item of events) handleOneServerEvent(item);
+          });
+        };
+        ch.onclose = () => {
+          if (voice === cur && cur.dc === ch) disconnectVoice("Voice channel closed");
+        };
+      };
+
+      attachChannel(dc);
+      pc.ondatachannel = (ev) => {
+        if (ev.channel && (!ev.channel.label || ev.channel.label === "events")) {
+          attachChannel(ev.channel);
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+          if (voice === cur) disconnectVoice("Voice disconnected");
+        }
+      };
+
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        // Wait briefly for ICE candidates (max 600ms) so SDP includes host/srflx candidates
+        await new Promise((resolve) => {
+          if (pc.iceGatheringState === "complete") return resolve();
+          const done = () => { pc.removeEventListener("icegatheringstatechange", onState); resolve(); };
+          const onState = () => { if (pc.iceGatheringState === "complete") done(); };
+          pc.addEventListener("icegatheringstatechange", onState);
+          setTimeout(done, 650);
+        });
+        const offerSdp = pc.localDescription?.sdp || offer.sdp;
+        const sdpRes = await window.skydiveLab.exchangeSdp({
+          interactionId: minted.interactionId,
+          authToken: minted.authToken,
+          offerSdp,
+        });
+        if (sdpRes.status < 200 || sdpRes.status >= 300) {
+          throw new Error(`SDP HTTP ${sdpRes.status}: ${(sdpRes.body || "").slice(0, 180)}`);
+        }
+        const parsed = JSON.parse(sdpRes.body);
+        if (!parsed.answer_sdp) throw new Error("Missing answer_sdp");
+        await pc.setRemoteDescription({ type: "answer", sdp: parsed.answer_sdp });
+      } catch (err) {
+        addLine("✗ WebRTC connect failed: " + (err?.message || err), "err");
+        disconnectVoice("Voice connect failed");
+      }
+    } finally {
+      voiceStarting = false;
+    }
+  }
+
+  voiceBtn.addEventListener("click", () => { void toggleVoice(); });
+  muteBtn.addEventListener("click", () => { toggleMute(); });
+
+  pttBtn.addEventListener("click", () => {
+    pttMode = !pttMode;
+    pttBtn.textContent = pttMode ? "PTT" : "Open";
+    pttBtn.classList.toggle("active", pttMode);
+    pttBar.classList.toggle("show", pttMode);
+    syncMicMute();
+  });
+  pttBar.addEventListener("pointerdown", () => { pttHolding = true; pttBar.classList.add("holding"); syncMicMute(); });
+  window.addEventListener("pointerup", () => { if (!pttHolding) return; pttHolding = false; pttBar.classList.remove("holding"); syncMicMute(); });
+
+  async function runGoal(goal) {
+    if (!goal.trim()) return;
+    addLine("▶ " + goal, "done");
+    actionSeq += 1;
+    if (hasReplyCard && replyCardActionSeq < actionSeq) hideReplyCard();
+    setActingVisual(true);
+    lastActingDetail = "Acting: " + goal;
+    setStatus(lastActingDetail);
+    const res = await window.skydiveLab.runGoal({
+      goal,
+      model: modelSel.value,
+      mode: modeSel.value,
+    });
+    if (!res.ok) addLine("✗ " + (res.summary || res.error), "err");
+  }
+
+  cmdForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const g = cmdInput.value.trim();
+    cmdInput.value = "";
+    void runGoal(g);
+  });
+
+  stopBtn.addEventListener("click", () => { void window.skydiveLab.stop(); });
+  expandBtn.addEventListener("click", () => setExpanded(!expanded));
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (hasConfirm) {
+        setConfirmUI(null);
+        void window.skydiveLab.cancelPending();
+      } else if (hasReplyCard) {
+        hideReplyCard();
+      } else if (expanded) {
+        setExpanded(false);
+      }
+    }
+  });
+
+  voiceSel.addEventListener("change", () => {
+    localStorage.setItem("skydiveLabVoiceEngineV2", voiceSel.value);
+    void window.skydiveLab.setConfig({ voiceEngine: voiceSel.value });
+    if (voice && !voice.closed) {
+      disconnectVoice("Switching voice…");
+      void toggleVoice();
+    }
+  });
+  modelSel.addEventListener("change", () =>
+    window.skydiveLab.setConfig({ execStrategy: modelSel.value, model: modelSel.value }).then((r) => renderMotorStatus(r?.motor)));
+  modeSel.addEventListener("change", () => window.skydiveLab.setConfig({ mode: modeSel.value }));
+  pickerModeSel.addEventListener("change", () =>
+    window.skydiveLab.setConfig({ pickerMode: pickerModeSel.value }).then((r) => renderMotorStatus(r?.motor)));
+  chatProviderSel.addEventListener("change", () =>
+    window.skydiveLab.setConfig({ chatProvider: chatProviderSel.value }).then((r) => renderMotorStatus(r?.motor)));
+  pinnedSel.addEventListener("change", () =>
+    window.skydiveLab.setConfig({ pinnedCatalogId: pinnedSel.value }).then((r) => renderMotorStatus(r?.motor)));
+
+  document.getElementById("btnLook").addEventListener("click", async () => {
+    if (!expanded) setExpanded(true);
+    const r = await window.skydiveLab.look("auto");
+    if (!r.ok) { addLine("LOOK ERR: " + r.error, "err"); return; }
+    addLine(`LOOK ${r.ms}ms (${r.scope} ${r.size}) owner=${r.owner || "?"} AX=${r.elementsCount} OCR=${r.textsCount} [cap=${r.timingMs?.captureMs} tree=${r.timingMs?.treeMs} ocr=${r.timingMs?.ocrMs}]`, "look");
+    if (r.sampleElements?.length) addLine("  AX: " + r.sampleElements.slice(0, 6).join(" | "), "look");
+    if (r.sampleTexts?.length) addLine("  OCR: " + r.sampleTexts.slice(0, 8).join(" | "), "look");
+  });
+
+  document.getElementById("btnSafari").addEventListener("click", () =>
+    runGoal("Open Safari, navigate to news.ycombinator.com, and click the #1 top story."));
+  document.getElementById("btnRing").addEventListener("click", () =>
+    runGoal("Focus Safari, draw a ring around Safari's address bar, wait 1.5 seconds, then scroll down on the page."));
+  document.getElementById("btnNotes").addEventListener("click", () =>
+    runGoal('Open Notes, press Cmd+N to create a new note, and type "skydive lab test".'));
+  document.getElementById("btnClear").addEventListener("click", () => window.skydiveLab.clearDrawings());
+
+  window.skydiveLab.onEvent((ev) => {
+    if (!ev) return;
+    if (ev.type === "focus_input") {
+      if (!expanded) setExpanded(true);
+      requestAnimationFrame(() => {
+        cmdInput.focus();
+        cmdInput.select();
+      });
+    } else if (ev.type === "confirm") {
+      setConfirmUI(ev.confirm || null);
+    } else if (ev.type === "reply_card" && ev.card) {
+      showReplyCard(ev.card);
+    } else if (ev.type === "stt_ready") {
+      if (!voice) setStatus("Ready · Parakeet warm");
+    } else if (ev.type === "motor_status") {
+      renderMotorStatus(ev);
+    } else if (ev.type === "state") {
+      const nextActing = ev.state === "acting";
+      const wasActing = isActing;
+      if (nextActing && !wasActing) {
+        actionSeq += 1;
+        if (hasReplyCard && replyCardActionSeq < actionSeq) hideReplyCard();
+      }
+      setActingVisual(nextActing);
+      if (nextActing) {
+        lastActingDetail = ev.detail || "Acting…";
+        setStatus(lastActingDetail);
+      } else {
+        if (wasActing && hasReplyCard && replyCardActionSeq < actionSeq) {
+          hideReplyCard();
+        }
+        if (ev.detail) setStatus(ev.detail);
+        else setStatus(defaultVoiceStatus());
+        if (wasActing && ev.state === "idle") triggerDoneFlash();
+      }
+    } else if (ev.type === "takeover") {
+      setActingVisual(false);
+      setStatus("Stopped — human takeover");
+      addLine("⛔ HUMAN TAKEOVER (native shared-memory brake)", "err");
+      if (ev.wasRunning) {
+        sendVoiceEvent({
+          event_type: "input",
+          mode: "silent",
+          content: [{ type: "text", text: "[STATE] User moved mouse/keyboard; active action stopped." }],
+        });
+      }
+    } else if (ev.type === "ws_transcript") {
+      const prefix = ev.role === "user" ? "You: " : "DAEX: ";
+      if (ev.text) {
+        if (ev.final) addLine(prefix + ev.text, ev.role === "user" ? "user" : "voice");
+        else setStatus(prefix + ev.text.slice(-90));
+      }
+    } else if (ev.type === "ws_audio_out") {
+      playWsPcmChunk(ev.data, ev.sampleRate || 24000);
+    } else if (ev.type === "ws_interrupted") {
+      flushWsPlayback();
+    } else if (ev.type === "ws_tool_call") {
+      addLine(`🎙→ ${ev.name}(${JSON.stringify(ev.args || {}).slice(0, 80)})`, "voice");
+    } else if (ev.type === "ws_closed") {
+      if (voice && voice.kind === "ws" && !voice.closed) {
+        disconnectVoice(ev.reason || "WS Voice closed");
+      }
+    } else if (ev.type === "voice_video_frame") {
+      sendVoiceEvent({
+        event_type: "input.video.append",
+        stream_id: "screen",
+        mime_type: ev.mimeType || "image/jpeg",
+        data: ev.data,
+      });
+    } else if (ev.type === "voice_desktop_state" && ev.windowsSummary) {
+      sendVoiceEvent({
+        event_type: "input",
+        mode: "silent",
+        content: [{ type: "text", text: `[DESKTOP_STATE]\nWINDOWS_NOW:\n${ev.windowsSummary}` }],
+      });
+    } else if (ev.type === "voice_task_result") {
+      const content = [];
+      if (ev.videoFrameBase64) {
+        content.push({
+          type: "image",
+          mime_type: ev.videoMimeType || "image/jpeg",
+          data: ev.videoFrameBase64,
+        });
+      }
+      const fails = Array.isArray(ev.postCheckFailures) && ev.postCheckFailures.length
+        ? `\npostCheckFailures=${JSON.stringify(ev.postCheckFailures)}`
+        : "";
+      const wins = ev.windowsSummary ? `\nWINDOWS_NOW:\n${ev.windowsSummary}` : "";
+      content.push({
+        type: "text",
+        text: `[SCREEN_TASK_RESULT]\nok=${Boolean(ev.ok)} verified=${Boolean(ev.verified ?? ev.ok)} elapsed=${((ev.totalMs || 0) / 1000).toFixed(1)}s\nsummary=${JSON.stringify(ev.summary || "")}${wins}${fails}`,
+      });
+      sendVoiceEvent({
+        event_type: "input",
+        mode: quietMode ? "silent" : "queue",
+        content,
+      });
+    } else if (ev.type === "trace" && ev.event) {
+      const e = ev.event;
+      const d = e.data || {};
+      if (e.kind === "look") {
+        addLine(`LOOK ${e.ms}ms · ${d.scope} ${d.size} · ${d.owner || ""} · AX=${d.elements} OCR=${d.texts} (cap=${d.timingMs?.captureMs} tree=${d.timingMs?.treeMs} ocr=${d.timingMs?.ocrMs})`, "look");
+      } else if (e.kind === "speculate") {
+        addLine(`SPEC ${e.ms}ms · ${d.used ? "parallel plan READY" : "skipped (>180ms)"}`, "voice");
+      } else if (e.kind === "llm") {
+        addLine(`[${d.tier || "T1"}] LLM t${d.turn} ${e.ms}ms (${d.model}) -> ${(d.calls || []).join(",")}`, "llm");
+      } else if (e.kind === "batch") {
+        const steps = (d.steps || []).map((s) => `${s.op}:${s.ok ? "ok" : "ERR"}(${s.ms}ms${s.changed != null ? `,chg=${s.changed}` : ""})`).join(" → ");
+        addLine(`[${d.tier || "T1"}] BATCH t${d.turn} ${e.ms}ms · ${steps}`, d.ok ? "batch" : "err");
+      } else if (e.kind === "done") {
+        addLine(`✓ DONE [${d.tier || "T1"}] ${(e.ms / 1000).toFixed(2)}s · ${d.summary}`, d.ok ? "done" : "err");
+        if (d.ok) triggerDoneFlash();
+      } else if (e.kind === "aborted" || e.kind === "error") {
+        addLine(`✗ ${e.kind.toUpperCase()} ${d.error || d.reason || ""}`, "err");
+      }
+    }
+  });
+
+  window.__labDebug = {
+    toggleVoice,
+    disconnectVoice,
+    toggleMute,
+    setExpanded,
+    sendVoiceEvent,
+    wsVoiceStart: (m) => window.skydiveLab.wsVoiceStart({ model: m }),
+    wsVoiceText: (t) => window.skydiveLab.wsVoiceText(t),
+    wsVoiceStop: () => window.skydiveLab.wsVoiceStop(),
+    getVoiceState: () => ({
+      connected: Boolean(voice && !voice.closed && (voice.kind === "local" || voice.kind === "ws" || voice.dc?.readyState === "open")),
+      kind: voice?.kind || null,
+      muted: isMicMuted,
+      voiceState: orbBtn.dataset.voice,
+    }),
+  };
+
+  syncControlButtons();
+
+  window.skydiveLab.getStatus().then((st) => {
+    traceInfo.textContent = st.tracePath;
+    traceInfo.title = st.tracePath;
+    if (st.motor) renderMotorStatus(st.motor);
+    if (!st.hasGeminiKey) {
+      setStatus("GEMINI_API_KEY missing");
+    } else if (st.sttReady && !voice) {
+      setStatus("Ready · Parakeet warm");
+    }
+  });
+</script>
+</body>
+</html>

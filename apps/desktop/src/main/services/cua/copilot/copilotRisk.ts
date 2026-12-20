@@ -37,8 +37,8 @@ export function soundsRisky(label: string): boolean {
 const HARMLESS_KEYS = new Set([
   "tab", "escape", "esc", "left", "right", "up", "down", "home", "end", "pageup", "pagedown",
 ]);
-/** Shortcuts that copy, find, navigate, reload, or open an empty page. All others wait for the person. */
-const HARMLESS_SHORTCUTS = new Set(["a", "c", "f", "l", "t", "z", "=", "-", "0", "[", "]", "r"]);
+/** Shortcuts that copy, find, navigate, reload, or open a new note/tab/window. All others wait for the person. */
+const HARMLESS_SHORTCUTS = new Set(["a", "c", "f", "l", "n", "t", "z", "=", "-", "0", "[", "]", "r"]);
 
 export function isTextBox(control: CopilotControl): boolean {
   if (/textarea|textfield|textbox|searchbox|combobox|contenteditable|^edit$|^document$/i.test(control.role)) return true;
@@ -59,6 +59,7 @@ export function riskOf(step: CopilotInputArgs, control: CopilotControl, seenText
   const about = (cleanLabel ? [cleanLabel, step.intent ?? ""] : [seenText, step.intent ?? ""]).filter(Boolean).join(" \n ");
   switch (step.op) {
     case "scroll":
+    case "hover":
       return null;
     case "drag":
       return soundsRisky(about) ? `Drag ${name ? `“${name}”` : "here"}` : null;
@@ -94,30 +95,87 @@ export function riskOf(step: CopilotInputArgs, control: CopilotControl, seenText
 const SYSTEM_PROMPTS = new Set([
   "com.apple.securityagent", "com.apple.localauthentication.uiagent", "com.apple.loginwindow", "com.apple.coreservices.uiagent",
   "com.apple.usernotificationcenter", "com.apple.coreservicesuiagent", "com.apple.authkituiservice", "com.apple.passwords",
-  "com.apple.screencaptureui", "consent.exe", "credentialuibroker.exe", "lockapp.exe", "logonui.exe", "securityhealthsystray.exe",
+  "consent.exe", "credentialuibroker.exe", "lockapp.exe", "logonui.exe", "securityhealthsystray.exe",
   "smartscreen.exe",
 ]);
 
+function normalizeOwnerId(owner: string): string {
+  return owner.normalize("NFKC").replace(/\p{Cf}/gu, "").trim().toLowerCase();
+}
+
 /** True when `owner` identifies DAEX itself (production or dev bundle ID, or helper process). */
 export function isDaexOwner(owner: string): boolean {
-  const id = owner.normalize("NFKC").trim().toLowerCase();
+  const id = normalizeOwnerId(owner);
   return /^(?:com|dev)\.(?:ade|daex)\./.test(id) || /^(?:ade|daex)(?:[ ._-].*)?(?:\.exe)?$/.test(id);
 }
 
+/** True when `owner` identifies DAEX's screen-control overlay / brake helper itself. */
+export function isOwnOverlayHelperOwner(owner: string): boolean {
+  const id = normalizeOwnerId(owner);
+  return /^(?:com|dev)\.(?:ade|daex)\.(?:notch|copilot-brake|capture-helper)$/.test(id)
+    || /^ade-(?:notch-helper|copilot-brake|capture-helper)(?:\.exe)?$/.test(id);
+}
+
 /**
- * Why a step may not go to this app at all, or null. DAEX is refused so that a
- * Scout cannot answer its own approval cards or write as the person.
+ * Why a step may not go to this app at all, or null. Password managers,
+ * OS security prompts, and our own overlay helper remain reserved for the person.
  */
 export function refusedOwner(owner: string): string | null {
-  const id = owner.normalize("NFKC").trim().toLowerCase();
+  const id = normalizeOwnerId(owner);
   if (!id) return "DAEX could not identify the app. Look again before acting.";
   if (/password|agilebits|bitwarden|keepass|dashlane|lastpass|proton[ .-]?pass|roboform|enpass|keeper|nordpass|keychain|credential|strongbox|safeincloud/.test(id)) {
     return "Only the person can use a password manager.";
   }
-  // Also its helpers: the notch shows approval buttons, and has a name but no bundle id.
-  if (isDaexOwner(id)) {
-    return "This is DAEX's own window. Screen control cannot act in it.";
+  if (isOwnOverlayHelperOwner(id)) {
+    return "This is the screen-control overlay helper. Screen control cannot act in it.";
   }
   if (SYSTEM_PROMPTS.has(id)) return "This is a security question of the system. Only the person can answer it: ask them.";
+  return null;
+}
+
+const OS_POWER_MENU_LABEL_RE = /^(?:shut\s*down|restart|log\s*out(?:\s+.+)?|lock\s*screen)(?:[….]+)?$/i;
+const TERMINAL_OWNER_RE = /(?:^|\.)(?:terminal|iterm2?|warp|kitty|alacritty|ghostty|wezterm|hyper|tabby)(?:\.exe)?$/i;
+const CATASTROPHIC_SHELL_RE =
+  /(?:(?:^|[;&|]\s*)(?:sudo\s+)?(?:shutdown|reboot|halt|poweroff)\b|\brm\s+-[a-z]*[rf][a-z]*\s+(?:\/(?:\s|$|\*)|~(?:\/|\s|$)|\$HOME\b|--no-preserve-root)|(?:^|[;&|]\s*)(?:sudo\s+)?(?:mkfs\b|diskutil\s+(?:erase|zerodisk|secureerase|apfs\s+deletecontainer)|dd\s+.*\bof=\/dev\/)|:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:)/i;
+
+/**
+ * Unconditional hard safety refusals for window lifecycle ops — enforced even in
+ * `drive` / `skipReview` mode so screen control can never terminate DAEX itself.
+ */
+export function hardRefusalForWindowOp(op: string, target: string): string | null {
+  if (op === "quit" && target && isDaexOwner(target)) {
+    return "Screen control cannot quit DAEX while a session is running.";
+  }
+  return null;
+}
+
+/**
+ * Unconditional hard safety refusals for input steps — enforced even in `drive` /
+ * `skipReview` mode so room pranks or hallucinations can never shut down the Mac,
+ * quit DAEX via Cmd+Q, or type catastrophic disk-wipe/power commands into a terminal.
+ */
+export function hardRefusalForStep(step: CopilotInputArgs, control: CopilotControl, seenText: string): string | null {
+  const ownerId = normalizeOwnerId(control.owner);
+  if (step.op === "press") {
+    const key = (step.key ?? "").trim().toLowerCase();
+    const mods = new Set((step.modifiers ?? []).map((m) => m.toLowerCase()));
+    if (key === "q" && mods.has("cmd") && !mods.has("shift") && !mods.has("option") && !mods.has("control") && isDaexOwner(ownerId)) {
+      return "Screen control cannot quit DAEX while a session is running.";
+    }
+  }
+  if (step.op === "click") {
+    const label = (control.label.trim() || seenText.trim()).normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/g, " ");
+    const isMenuOrSystemPower =
+      /^(?:AX)?MenuItem$/i.test(control.role)
+      || ownerId === "com.apple.windowserver"
+      || ownerId === "com.apple.systempreferences"
+      || ownerId === "com.apple.systemuiserver";
+    if (isMenuOrSystemPower && OS_POWER_MENU_LABEL_RE.test(label)) {
+      return `Only the person can perform OS power/session actions (“${label}”).`;
+    }
+  }
+  if (step.op === "type" && TERMINAL_OWNER_RE.test(ownerId) && CATASTROPHIC_SHELL_RE.test(step.text ?? "")) {
+    return "Refused catastrophic system or disk-wipe command in Terminal. Only the person can run it.";
+  }
   return null;
 }

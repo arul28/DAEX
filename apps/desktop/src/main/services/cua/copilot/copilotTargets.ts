@@ -19,6 +19,11 @@ export function plain(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+/** Punctuation-tolerant normalization so "DAEX - Cockpit" matches "DAEX · Cockpit" cleanly. */
+function loosePlain(text: string): string {
+  return plain(text).replace(/[·•—–\-_|/:,]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
 export function inside(item: Rect, x: number, y: number): boolean {
   return Math.abs(x - item.x) <= item.width / 2 + 2 && Math.abs(y - item.y) <= item.height / 2 + 2;
 }
@@ -56,9 +61,19 @@ export function mergeLabels(elements: CopilotElement[], texts: CopilotScreenText
 export function match(look: CopilotLook, text: string, exactOnly = false): CopilotScreenText | null {
   const wanted = plain(text);
   const exact = look.texts.filter((item) => plain(item.text) === wanted);
-  const found = exactOnly || exact.length ? exact : look.texts.filter((item) => wanted && plain(item.text).includes(wanted));
+  let found = exactOnly || exact.length ? exact : look.texts.filter((item) => wanted && plain(item.text).includes(wanted));
+  if (!exactOnly && found.length === 0) {
+    const looseWanted = loosePlain(text);
+    if (looseWanted) {
+      const looseExact = look.texts.filter((item) => loosePlain(item.text) === looseWanted);
+      found = looseExact.length ? looseExact : look.texts.filter((item) => loosePlain(item.text).includes(looseWanted));
+    }
+  }
   if (exactOnly && found.length > 1) return null;
-  if (found.length > 1) throw new CopilotError("copilot_invalid", "That text is on the screen " + found.length + " times. Use a position from the look.");
+  if (found.length > 1) {
+    const coords = found.slice(0, 4).map((f) => `(${Math.round(f.x)},${Math.round(f.y)})`).join(", ");
+    throw new CopilotError("copilot_invalid", `That text is on the screen ${found.length} times at ${coords}. Use a position or ref from the look.`);
+  }
   return found[0] ?? null;
 }
 

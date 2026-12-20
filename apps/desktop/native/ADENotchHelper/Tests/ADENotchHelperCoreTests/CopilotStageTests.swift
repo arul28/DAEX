@@ -28,6 +28,45 @@ final class CopilotStageTests: XCTestCase {
         ] { XCTAssertNil(CopilotCommand.parse(line: refused), refused) }
     }
 
+    func testWindowActsTargetAnExactWindowAndNeverAcceptAPathForAnApp() {
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"w1","epoch":4,"op":"window","action":"tile","app":"Safari","placement":"left","windowId":9921}"#),
+            .act(id: "w1", epoch: 4, .window(action: "tile", app: "Safari", placement: "left", windowId: 9921))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"w2","epoch":4,"op":"window","action":"close","windowId":77}"#),
+            .act(id: "w2", epoch: 4, .window(action: "close", app: nil, placement: nil, windowId: 77)),
+            "an exact windowId may stand in for the app; the helper resolves and re-checks its owner"
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"w3","epoch":4,"op":"window","action":"new_window","app":"Safari","placement":"left"}"#),
+            .act(id: "w3", epoch: 4, .window(action: "new_window", app: "Safari", placement: "left", windowId: nil))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"w4","epoch":4,"op":"window","action":"focus","app":"Safari","placement":"left"}"#),
+            .act(id: "w4", epoch: 4, .window(action: "focus", app: "Safari", placement: nil, windowId: nil))
+        )
+        for action in ["open", "focus", "minimize", "unfullscreen", "quit"] {
+            XCTAssertNotNil(CopilotCommand.parse(line: #"{"type":"act","id":"w","epoch":1,"op":"window","action":"\#(action)","app":"Notes"}"#), action)
+        }
+        for refused in [
+            #"{"type":"act","id":"w","epoch":1,"op":"window","action":"close"}"#, // neither app nor window
+            #"{"type":"act","id":"w","epoch":1,"op":"window","action":"close","app":"","windowId":5}"#, // an app, if named, is a real name
+            #"{"type":"act","id":"w","epoch":1,"op":"window","action":"open","app":"/Applications/Safari.app","windowId":5}"#,
+            #"{"type":"act","id":"w","epoch":1,"op":"window","action":"open","app":"../Safari"}"#,
+            #"{"type":"act","id":"w","epoch":1,"op":"window","action":"kill","app":"Safari"}"#,
+            #"{"type":"act","id":"w","epoch":1,"op":"window","action":"tile","app":"Safari","placement":"middle"}"#,
+            #"{"type":"act","id":"w","epoch":1,"op":"window","action":"focus","windowId":0}"#,
+        ] { XCTAssertNil(CopilotCommand.parse(line: refused), refused) }
+
+        let display = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        XCTAssertEqual(CopilotGeometry.windowRegion(CGRect(x: 0, y: 25, width: 1280, height: 1415), display: display), "left")
+        XCTAssertEqual(CopilotGeometry.windowRegion(CGRect(x: 1280, y: 25, width: 1280, height: 1415), display: display), "right")
+        XCTAssertEqual(CopilotGeometry.windowRegion(CGRect(x: 0, y: 25, width: 2560, height: 1415), display: display), "full")
+        XCTAssertEqual(CopilotGeometry.windowRegion(CGRect(x: 640, y: 200, width: 1280, height: 900), display: display), "center")
+        XCTAssertEqual(CopilotGeometry.windowRegion(CGRect(x: -2560 + 1280, y: 0, width: 1280, height: 1400), display: CGRect(x: -2560, y: 0, width: 2560, height: 1440)), "right")
+    }
+
     func testTheStageNamesItsWindowsSoNoCaptureContainsItsOwnDrawing() throws {
         let line = CopilotStageEvent.windows([41, 977]).line
         XCTAssertEqual(line, #"{"type":"windows","windowIds":[41,977]}"# + "\n")
@@ -53,10 +92,13 @@ final class CopilotStageTests: XCTestCase {
             .unique(candidates[2])
         )
         XCTAssertEqual(CopilotWindowMatcher.match(wanted: "MissingApp", candidates: candidates), .missing)
-        XCTAssertTrue(CopilotWindowMatcher.isDaex("dev.ade.desktop"))
-        XCTAssertTrue(CopilotWindowMatcher.isDaex("dev.daex.desktop"))
+        XCTAssertFalse(CopilotWindowMatcher.isForbidden("dev.ade.desktop"))
+        XCTAssertFalse(CopilotWindowMatcher.isForbidden("dev.daex.desktop"))
+        XCTAssertFalse(CopilotWindowMatcher.isForbidden("DAEX"))
         XCTAssertTrue(CopilotWindowMatcher.isForbidden("dev.daex.notch"))
-        XCTAssertFalse(CopilotWindowMatcher.isDaex("com.apple.Safari"))
+        XCTAssertTrue(CopilotWindowMatcher.isForbidden("ade-notch-helper"))
+        XCTAssertTrue(CopilotWindowMatcher.isForbidden("1Password"))
+        XCTAssertFalse(CopilotWindowMatcher.isForbidden("com.apple.Safari"))
     }
 
     func testCopilotDrawingRingBoundsClamping() {
@@ -117,6 +159,367 @@ final class CopilotStageTests: XCTestCase {
         XCTAssertNil(CopilotCommand.parse(line: #"{"type":"strokes","id":"s4","points":[[1,2,3],[4,5]]}"#))
     }
 
+    func testWireParsesExpectedWindowIdAcrossInputOpsAndProvenanceCommands() {
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"t2","epoch":5,"op":"type","text":"abc","expectedPid":1234,"expectedWindowId":8801,"requireEditable":true}"#),
+            .act(id: "t2", epoch: 5, .type("abc", expectedPid: 1234, expectedWindowId: 8801, requireEditable: true))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"p1","epoch":5,"op":"press","key":"return","expectedPid":1234,"expectedWindowId":8801}"#),
+            .act(id: "p1", epoch: 5, .press(key: "return", modifiers: [], expectedPid: 1234, expectedWindowId: 8801))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"c1","epoch":5,"op":"click","x":120,"y":240,"expectedPid":1234,"expectedWindowId":8801}"#),
+            .act(id: "c1", epoch: 5, .click(at: CGPoint(x: 120, y: 240), right: false, count: 1, modifiers: [], expectedPid: 1234, expectedWindowId: 8801))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"c2","epoch":5,"op":"click","x":120,"y":240,"pid":1234,"windowId":8802}"#),
+            .act(id: "c2", epoch: 5, .click(at: CGPoint(x: 120, y: 240), right: false, count: 1, modifiers: [], expectedPid: 1234, expectedWindowId: 8802))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"d3","epoch":5,"op":"drag","points":[[10,20],[30,40]],"expectedPid":1234,"expectedWindowId":8801}"#),
+            .act(id: "d3", epoch: 5, .drag(points: [CGPoint(x: 10, y: 20), CGPoint(x: 30, y: 40)], modifiers: [], expectedPid: 1234, expectedWindowId: 8801))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"sc1","epoch":5,"op":"scroll","x":50,"y":60,"dx":0,"dy":-6,"expectedPid":1234,"expectedWindowId":8801}"#),
+            .act(id: "sc1", epoch: 5, .scroll(at: CGPoint(x: 50, y: 60), dx: 0, dy: -6, expectedPid: 1234, expectedWindowId: 8801))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"start","id":"st1","tag":42,"latchPath":"/tmp/latch","brakePid":999}"#),
+            .start(tag: 42, latchPath: "/tmp/latch", brakePid: 999, id: "st1")
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"status","id":"stat1"}"#),
+            .status(id: "stat1")
+        )
+    }
+
+    func testFocusGuardFailsClosedOnWindowMismatchAndNilActiveWindow() {
+        // Keyboard guard: nil activeWindowId MUST fail closed when expectedWindowId is specified.
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyKeyboard(
+                frontPid: 500, frontProtected: false, activeWindowId: nil,
+                expectedPid: 500, expectedWindowId: 777, requireEditable: false, isEditable: { true }
+            ),
+            "focus_mismatch"
+        )
+        // Keyboard guard: sibling window with same PID but different windowId MUST fail closed.
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyKeyboard(
+                frontPid: 500, frontProtected: false, activeWindowId: 778,
+                expectedPid: 500, expectedWindowId: 777, requireEditable: false, isEditable: { true }
+            ),
+            "focus_mismatch"
+        )
+        // Keyboard guard: exact PID + windowId succeeds.
+        XCTAssertNil(
+            CopilotFocusGuard.verifyKeyboard(
+                frontPid: 500, frontProtected: false, activeWindowId: 777,
+                expectedPid: 500, expectedWindowId: 777, requireEditable: true, isEditable: { true }
+            )
+        )
+        // Pointer guard: decoy window under stale coordinates returns focus_mismatch + diagnostics.
+        let decoy = CopilotFocusGuard.verifyPointerHit(
+            hitOwner: "com.ade.desktop", hitPid: 999, hitWindowId: 111,
+            expectedPid: 500, expectedWindowId: 777
+        )
+        XCTAssertEqual(decoy?.code, "focus_mismatch")
+        XCTAssertEqual(decoy?.fields["hitOwner"] as? String, "com.ade.desktop")
+        XCTAssertEqual(decoy?.fields["hitPid"] as? Int32, 999)
+        XCTAssertEqual(decoy?.fields["hitWindowId"] as? UInt32, 111)
+        XCTAssertEqual(decoy?.fields["expectedPid"] as? Int32, 500)
+        XCTAssertEqual(decoy?.fields["expectedWindowId"] as? UInt32, 777)
+        // Pointer guard: nil hit window fails closed when expectedWindowId is supplied.
+        let missing = CopilotFocusGuard.verifyPointerHit(
+            hitOwner: nil, hitPid: nil, hitWindowId: nil,
+            expectedPid: nil, expectedWindowId: 777
+        )
+        XCTAssertEqual(missing?.code, "focus_mismatch")
+        // Pointer guard: exact match passes.
+        XCTAssertNil(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: "com.apple.Safari", hitPid: 500, hitWindowId: 777,
+                expectedPid: 500, expectedWindowId: 777
+            )
+        )
+    }
+
+    func testLayerAboveZeroMenuAndPopoverHitTestAndFailClosedOcclusion() {
+        let point = CGPoint(x: 420, y: 260)
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let ownPid: Int32 = 9001
+
+        let safariLayer0 = CopilotWindowCandidate(
+            windowId: 2000, pid: 200, layer: 0,
+            bounds: CGRect(x: 0, y: 25, width: 1440, height: 875),
+            owner: "com.apple.Safari", bundleId: "com.apple.Safari"
+        )
+        let textEditLayer0 = CopilotWindowCandidate(
+            windowId: 1000, pid: 100, layer: 0,
+            bounds: CGRect(x: 40, y: 60, width: 640, height: 500),
+            owner: "com.apple.TextEdit", bundleId: "com.apple.TextEdit"
+        )
+        let textEditNSMenu = CopilotWindowCandidate(
+            windowId: 1050, pid: 100, layer: 101,
+            bounds: CGRect(x: 340, y: 180, width: 200, height: 220),
+            owner: "com.apple.TextEdit", bundleId: "com.apple.TextEdit"
+        )
+        let textEditPopover = CopilotWindowCandidate(
+            windowId: 1040, pid: 100, layer: 8,
+            bounds: CGRect(x: 300, y: 150, width: 320, height: 240),
+            owner: "com.apple.TextEdit", bundleId: "com.apple.TextEdit"
+        )
+        let ownOverlay = CopilotWindowCandidate(
+            windowId: 9900, pid: ownPid, layer: 1000,
+            bounds: screen, owner: "dev.daex.notch", bundleId: "dev.daex.notch"
+        )
+        let transparentOverlay = CopilotWindowCandidate(
+            windowId: 9901, pid: 333, layer: 25,
+            bounds: screen, alpha: 0.0, owner: "com.example.Overlay", bundleId: "com.example.Overlay"
+        )
+        let tinyChrome = CopilotWindowCandidate(
+            windowId: 9902, pid: 100, layer: 25,
+            bounds: CGRect(x: 418, y: 258, width: 8, height: 8),
+            owner: "com.apple.TextEdit", bundleId: "com.apple.TextEdit"
+        )
+        let systemChrome = CopilotWindowCandidate(
+            windowId: 9903, pid: 77, layer: 25,
+            bounds: CGRect(x: 0, y: 0, width: 1440, height: 300),
+            owner: "com.apple.controlcenter", bundleId: "com.apple.controlcenter"
+        )
+
+        // 1. Active-PID NSMenu (layer 101) floating over Safari (layer 0) beats Safari, skipping own/transparent/tiny/system overlays.
+        let menuHit = CopilotFocusGuard.hitTestWindow(
+            at: point,
+            windows: [ownOverlay, transparentOverlay, tinyChrome, systemChrome, textEditNSMenu, safariLayer0],
+            frontmostPid: 100,
+            ownPid: ownPid,
+            screenBounds: screen
+        )
+        XCTAssertEqual(menuHit, CopilotWindowHit(owner: "com.apple.TextEdit", pid: 100, windowId: 1050, layer: 101))
+        XCTAssertNil(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: menuHit?.owner, hitPid: menuHit?.pid, hitWindowId: menuHit?.windowId,
+                expectedPid: 100, expectedWindowId: 1050
+            )
+        )
+
+        // 2. Active-PID NSPopover / NSSavePanel sheet (layer 8) floating over Safari (layer 0) beats Safari.
+        let popoverHit = CopilotFocusGuard.hitTestWindow(
+            at: point,
+            windows: [ownOverlay, textEditPopover, safariLayer0],
+            frontmostPid: 100,
+            ownPid: ownPid,
+            screenBounds: screen
+        )
+        XCTAssertEqual(popoverHit, CopilotWindowHit(owner: "com.apple.TextEdit", pid: 100, windowId: 1040, layer: 8))
+
+        // 3. Open AppKit NSMenu (layer 101) from sandboxed open/save XPC service beats background Safari (layer 0).
+        let xpcSaveMenu = CopilotWindowCandidate(
+            windowId: 5050, pid: 555, layer: 101,
+            bounds: CGRect(x: 340, y: 180, width: 200, height: 220),
+            owner: "com.apple.appkit.xpc.openAndSavePanelService",
+            bundleId: "com.apple.appkit.xpc.openAndSavePanelService"
+        )
+        let xpcHit = CopilotFocusGuard.hitTestWindow(
+            at: point,
+            windows: [xpcSaveMenu, safariLayer0],
+            frontmostPid: 100,
+            ownPid: ownPid,
+            screenBounds: screen
+        )
+        XCTAssertEqual(xpcHit, CopilotWindowHit(owner: "com.apple.appkit.xpc.openAndSavePanelService", pid: 555, windowId: 5050, layer: 101))
+
+        // 4. Cross-app layer == 0 occlusion MUST fail closed (Safari in front of TextEdit -> hits Safari -> focus_mismatch).
+        let occludedHit = CopilotFocusGuard.hitTestWindow(
+            at: point,
+            windows: [ownOverlay, safariLayer0, textEditLayer0],
+            frontmostPid: 100,
+            ownPid: ownPid,
+            screenBounds: screen
+        )
+        XCTAssertEqual(occludedHit, CopilotWindowHit(owner: "com.apple.Safari", pid: 200, windowId: 2000, layer: 0))
+        let mismatch = CopilotFocusGuard.verifyPointerHit(
+            hitOwner: occludedHit?.owner, hitPid: occludedHit?.pid, hitWindowId: occludedHit?.windowId,
+            expectedPid: 100, expectedWindowId: 1000
+        )
+        XCTAssertEqual(mismatch?.code, "focus_mismatch")
+        XCTAssertEqual(mismatch?.fields["hitPid"] as? Int32, 200)
+
+        // 5. Protected app at layer > 0 (e.g. 1Password Quick Access / SecurityAgent) floating over Safari MUST fail closed!
+        let onePasswordPopup = CopilotWindowCandidate(
+            windowId: 7700, pid: 700, layer: 25,
+            bounds: CGRect(x: 280, y: 180, width: 420, height: 200),
+            owner: "com.agilebits.onepassword7", bundleId: "com.agilebits.onepassword7",
+            isProtected: true
+        )
+        let protectedHit = CopilotFocusGuard.hitTestWindow(
+            at: point,
+            windows: [onePasswordPopup, safariLayer0],
+            frontmostPid: 200,
+            ownPid: ownPid,
+            screenBounds: screen
+        )
+        XCTAssertEqual(protectedHit, CopilotWindowHit(owner: "com.agilebits.onepassword7", pid: 700, windowId: 7700, layer: 25))
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: protectedHit?.owner, hitPid: protectedHit?.pid, hitWindowId: protectedHit?.windowId,
+                expectedPid: 200, expectedWindowId: 2000
+            )?.code,
+            "focus_mismatch"
+        )
+    }
+
+    func testVerifyPointerHitMenuBarXpcPanelAndSamePidLayerPopups() {
+        // 1. Top menu bar: allowed when frontmostPid == expectedPid and no occluding window covers it.
+        XCTAssertNil(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: nil, hitPid: nil, hitWindowId: nil,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: nil, frontmostPid: 100, frontProtected: false, isMenuBarPoint: true
+            )
+        )
+        // Top menu bar MUST fail closed when another app stole focus (frontmostPid != expectedPid).
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: nil, hitPid: nil, hitWindowId: nil,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: nil, frontmostPid: 200, frontProtected: false, isMenuBarPoint: true
+            )?.code,
+            "focus_mismatch"
+        )
+        // Top menu bar MUST fail closed when frontmost app is protected.
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: nil, hitPid: nil, hitWindowId: nil,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: nil, frontmostPid: 100, frontProtected: true, isMenuBarPoint: true
+            )?.code,
+            "focus_mismatch"
+        )
+        // Top menu bar MUST fail closed when an occluding window covers it (hitWindowId != nil).
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: "com.apple.Safari", hitPid: 200, hitWindowId: 2000,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: 0, frontmostPid: 100, frontProtected: false, isMenuBarPoint: true
+            )?.code,
+            "focus_mismatch"
+        )
+
+        // 2. Apple XPC openAndSavePanelService popup at layer 101: allowed when frontmostPid == expectedPid.
+        XCTAssertNil(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: "com.apple.appkit.xpc.openAndSavePanelService", hitPid: 555, hitWindowId: 81,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: 101, frontmostPid: 100, frontProtected: false, isMenuBarPoint: false
+            )
+        )
+        // XPC openAndSavePanelService MUST fail closed when another app stole focus (frontmostPid != expectedPid).
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: "com.apple.appkit.xpc.openAndSavePanelService", hitPid: 555, hitWindowId: 81,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: 101, frontmostPid: 200, frontProtected: false, isMenuBarPoint: false
+            )?.code,
+            "focus_mismatch"
+        )
+        // XPC openAndSavePanelService MUST fail closed at layer == 0.
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: "com.apple.appkit.xpc.openAndSavePanelService", hitPid: 555, hitWindowId: 81,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: 0, frontmostPid: 100, frontProtected: false, isMenuBarPoint: false
+            )?.code,
+            "focus_mismatch"
+        )
+
+        // 3. Same-PID layer 101 NSMenu when hitWindowId != expectedWindowId: allowed when frontmost matches.
+        XCTAssertNil(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: "com.apple.TextEdit", hitPid: 100, hitWindowId: 1050,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: 101, frontmostPid: 100, frontProtected: false, isMenuBarPoint: false
+            )
+        )
+        // Same-PID layer 0 sibling window (A5) MUST still fail closed!
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: "com.apple.TextEdit", hitPid: 100, hitWindowId: 1001,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: 0, frontmostPid: 100, frontProtected: false, isMenuBarPoint: false
+            )?.code,
+            "focus_mismatch"
+        )
+        // Cross-PID layer 101 popup MUST fail closed!
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: "com.apple.Safari", hitPid: 200, hitWindowId: 2050,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: 101, frontmostPid: 100, frontProtected: false, isMenuBarPoint: false
+            )?.code,
+            "focus_mismatch"
+        )
+        // Protected app at layer > 0 MUST fail closed even if frontmost matches expectedPid.
+        XCTAssertEqual(
+            CopilotFocusGuard.verifyPointerHit(
+                hitOwner: "com.agilebits.onepassword7", hitPid: 700, hitWindowId: 7700,
+                expectedPid: 100, expectedWindowId: 1000,
+                hitLayer: 101, frontmostPid: 100, frontProtected: false, isMenuBarPoint: false
+            )?.code,
+            "focus_mismatch"
+        )
+    }
+
+    func testKeyboardKeysAndModifierCoverage() {
+        // Tab vs Backtab (Shift+Tab)
+        let tab = CopilotKeys.resolve("tab")
+        XCTAssertEqual(tab?.code, 48)
+        XCTAssertEqual(tab?.impliedModifiers, [])
+
+        let backtab = CopilotKeys.resolve("backtab")
+        XCTAssertEqual(backtab?.code, 48)
+        XCTAssertEqual(backtab?.impliedModifiers, [.shift])
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"k1","epoch":1,"op":"press","key":"backtab"}"#),
+            .act(id: "k1", epoch: 1, .press(key: "backtab", modifiers: []))
+        )
+
+        // Full modifier chords and aliases
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"k2","epoch":1,"op":"press","key":"[","modifiers":["command","shift","alt","ctrl"]}"#),
+            .act(id: "k2", epoch: 1, .press(key: "[", modifiers: [.cmd, .shift, .option, .control]))
+        )
+
+        // Navigation, function, bracket, arrow, and digit keys
+        for key in [
+            "home", "end", "pageup", "pagedown", "forwarddelete", "forward_delete",
+            "left", "right", "up", "down", "[", "]", "0", "1", "9",
+            "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+        ] {
+            XCTAssertNotNil(CopilotKeys.code(key), "expected keycode for \(key)")
+        }
+        // Shifted symbol key `+` resolves to `kVK_ANSI_Equal` (24) with implied `.shift`.
+        let plus = CopilotKeys.resolve("+")
+        XCTAssertEqual(plus?.code, 24)
+        XCTAssertEqual(plus?.impliedModifiers, [.shift])
+    }
+
+    func testKnownAppleCryptexBundleLookupAndExactPrecedence() {
+        XCTAssertEqual(CopilotWindowMatcher.knownAppleBundleId(for: "Safari"), "com.apple.Safari")
+        XCTAssertEqual(CopilotWindowMatcher.knownAppleBundleId(for: "Safari.app"), "com.apple.Safari")
+        XCTAssertEqual(CopilotWindowMatcher.knownAppleBundleId(for: "Notes"), "com.apple.Notes")
+        XCTAssertEqual(CopilotWindowMatcher.knownAppleBundleId(for: "Finder"), "com.apple.finder")
+        XCTAssertEqual(CopilotWindowMatcher.knownAppleBundleId(for: "System Settings"), "com.apple.systempreferences")
+        XCTAssertNil(CopilotWindowMatcher.knownAppleBundleId(for: "DAEX"))
+
+        // Exact matcher must NOT fuzzily match Safari Technology Preview when "Safari" is requested.
+        let running = [
+            CopilotAppCandidate(name: "Safari Technology Preview", bundleId: "com.apple.SafariTechnologyPreview", pid: 401),
+        ]
+        XCTAssertEqual(CopilotWindowMatcher.matchExact(wanted: "Safari", candidates: running), .missing)
+    }
+
     /// 200 rounds: one thread posts as fast as it can, another stops the epoch
     /// at a random moment. Nothing may post after the stop returns.
     func testFuzzNothingPostsAfterAPersonTakesOver() throws {
@@ -152,6 +555,56 @@ final class CopilotStageTests: XCTestCase {
             XCTAssertFalse(gate.post(epoch: epoch) { XCTFail("posted after the stop") })
             XCTAssertFalse(gate.open(epoch: epoch), "a stopped epoch never opens again")
         }
+    }
+
+    func testCopyScreenshotWireAndNonSecurityScreenCapture() {
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"copy_screenshot","id":"cs1","path":"/tmp/look-1.png","x":100,"y":200,"width":400,"height":300,"savePath":"/Users/a/Desktop/card.png"}"#),
+            .copyScreenshot(id: "cs1", path: "/tmp/look-1.png", crop: CGRect(x: 100, y: 200, width: 400, height: 300), savePath: "/Users/a/Desktop/card.png")
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"copy_screenshot","id":"cs2","path":"/tmp/look-1.png"}"#),
+            .copyScreenshot(id: "cs2", path: "/tmp/look-1.png", crop: nil, savePath: nil)
+        )
+        XCTAssertNil(CopilotCommand.parse(line: #"{"type":"copy_screenshot","id":"cs3","path":"../etc/passwd"}"#))
+        XCTAssertNil(CopilotCommand.parse(line: #"{"type":"copy_screenshot","id":"cs4","path":"/tmp/look.png","savePath":"/tmp/../bad.png"}"#))
+        XCTAssertFalse(CopilotWindowMatcher.isForbidden("com.apple.screencaptureui"))
+        XCTAssertTrue(CopilotWindowMatcher.isForbidden("com.apple.SecurityAgent"))
+        XCTAssertTrue(CopilotWindowMatcher.isForbidden("com.agilebits.onepassword7"))
+    }
+
+    func testAmbientFloatingOverlayFilterSkipsNotchWidgetsAndPreservesRealPopups() {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        // NotchNook idle hover canvas (layer=25, accessory, inactive, 1512x250 @ y=-1) -> MUST skip!
+        XCTAssertTrue(CopilotFocusGuard.isAmbientFloatingOverlay(
+            layer: 25, bounds: CGRect(x: 0, y: -1, width: 1512, height: 250), screen: screen,
+            isRegularApp: false, isAppActive: false, isActiveOwner: false, bundleId: "lo.cafe.NotchNook"
+        ))
+        // Compact top notch pill strip (300x36 @ y=0, accessory, inactive) -> MUST skip!
+        XCTAssertTrue(CopilotFocusGuard.isAmbientFloatingOverlay(
+            layer: 25, bounds: CGRect(x: 600, y: 0, width: 300, height: 36), screen: screen,
+            isRegularApp: false, isAppActive: false, isActiveOwner: false, bundleId: "com.example.NotchWidget"
+        ))
+        // Open NSMenu (layer=101) -> NEVER skip!
+        XCTAssertFalse(CopilotFocusGuard.isAmbientFloatingOverlay(
+            layer: 101, bounds: CGRect(x: 0, y: 0, width: 1512, height: 250), screen: screen,
+            isRegularApp: false, isAppActive: false, isActiveOwner: false, bundleId: "com.apple.TextEdit"
+        ))
+        // Active Spotlight / Raycast launcher -> NEVER skip!
+        XCTAssertFalse(CopilotFocusGuard.isAmbientFloatingOverlay(
+            layer: 23, bounds: CGRect(x: 416, y: 160, width: 680, height: 430), screen: screen,
+            isRegularApp: false, isAppActive: true, isActiveOwner: false, bundleId: "com.apple.Spotlight"
+        ))
+        // Narrow menu-bar popover (CleanMyMac/Pearcleaner dropdown) -> NEVER skip!
+        XCTAssertFalse(CopilotFocusGuard.isAmbientFloatingOverlay(
+            layer: 25, bounds: CGRect(x: 1080, y: 34, width: 360, height: 420), screen: screen,
+            isRegularApp: false, isAppActive: false, isActiveOwner: false, bundleId: "com.macpaw.CleanMyMac"
+        ))
+        // XPC openAndSavePanelService -> NEVER skip!
+        XCTAssertFalse(CopilotFocusGuard.isAmbientFloatingOverlay(
+            layer: 25, bounds: CGRect(x: 0, y: 0, width: 1512, height: 250), screen: screen,
+            isRegularApp: false, isAppActive: false, isActiveOwner: false, bundleId: "com.apple.appkit.xpc.openAndSavePanelService"
+        ))
     }
 
     private final class Stop: @unchecked Sendable {

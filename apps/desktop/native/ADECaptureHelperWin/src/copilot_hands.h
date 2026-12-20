@@ -67,6 +67,12 @@ class Hands {
         on_click_(act.at);
         return "";
       }
+      case Act::Kind::Hover: {
+        if (!dry_run_ && !OnScreen(act.at)) return "off_screen";
+        std::vector<INPUT> events{Move(act.at)};
+        if (!Gesture(epoch, events)) return kHeld;
+        return "";
+      }
       case Act::Kind::Drag: {
         if (act.points.size() < 2) return "input_blocked";
         if (!dry_run_) {

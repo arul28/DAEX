@@ -1,9 +1,13 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { captureProblem } from "../../../../shared/sentry/capture";
 import type { SessionInputOrigin } from "../../../../shared/sessionInputOrigin";
 import type { ReflexResult, ReflexSurfaceDriver } from "../../../../shared/types/cuaReflex";
@@ -12,18 +16,29 @@ import {
   COPILOT_BRAKE_CAUSES,
   type CopilotAnnotateArgs,
   type CopilotAnnotateResult,
+  type CopilotBatchResult,
+  type CopilotBatchStep,
+  type CopilotBatchStepResult,
   type CopilotBrakeCause,
+  type CopilotBrowserTab,
+  type CopilotBrowserWindowTabs,
   type CopilotCapabilities,
+  type CopilotDesktopWindow,
+  type CopilotDisplayBounds,
   type CopilotEndReason,
   type CopilotInputArgs,
   type CopilotInputResult,
   type CopilotLook,
+  type CopilotLookScope,
   type CopilotMode,
   type CopilotModeCapability,
   type CopilotPoint,
+  type CopilotRect,
   type CopilotReviewDecisionResult,
   type CopilotTargetContext,
   type CopilotWindowArgs,
+  type CopilotWindowRegion,
+  type CopilotWindowResult,
   type CopilotStatus,
   type CopilotTarget,
 } from "../../../../shared/types/cuaCopilot";
@@ -35,7 +50,16 @@ import { authorizeLocalScoutCopilot } from "./authorizeLocalScoutCopilot";
 import { CopilotError, personTookOver } from "./copilotErrors";
 import { startCopilotNative, type CopilotNative, type CopilotNativeEvent, type StartCopilotNative } from "./copilotNative";
 import { controls, inside, match, mergeLabels, plain, project, reflexElements, type Located, type Point, type Rect } from "./copilotTargets";
-import { isDaexOwner, isTextBox, refusedOwner, riskOf, soundsRisky, type CopilotControl } from "./copilotRisk";
+import {
+  hardRefusalForStep,
+  hardRefusalForWindowOp,
+  isDaexOwner,
+  isTextBox,
+  refusedOwner,
+  riskOf,
+  soundsRisky,
+  type CopilotControl,
+} from "./copilotRisk";
 import type { CopilotTelemetry } from "./copilotTelemetry";
 
 /** The person's last message must be this recent for a session to start. */
@@ -104,6 +128,7 @@ type Session = {
   drawings: number;
   activeAnnotations: Set<string>;
   targetContext: CopilotTargetContext | null;
+  targetContextPinned: boolean;
   windowIds: number[];
   steps: number;
   arming: { epoch: number; settle: (event: CopilotNativeEvent | null) => void } | null;
@@ -135,6 +160,10 @@ export type CopilotServiceDeps = {
   platform?: NodeJS.Platform;
   startNative?: StartCopilotNative;
   ocr?: (file: string) => Promise<LocalOcrResult>;
+  /** Lab/prototype toggle: bypass amber countdown UI cards while ALWAYS keeping target-window binding, password, and brake guards. */
+  skipReview?: boolean;
+  /** Optional deterministic testing barrier hook (zero overhead when omitted). */
+  onBarrier?: (phase: string, data?: Record<string, unknown>) => Promise<void> | void;
 };
 
 export type CopilotCall = { chatSessionId: string | null; /** The RPC server saw the call come from another computer. */ remote?: boolean };
@@ -589,6 +618,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
         current.mode = input.mode;
         current.field = undefined;
         current.targetContext = mergeTargetContext(current.targetContext, input.targetContext);
+        if (input.targetContext) current.targetContextPinned = true;
         current.native.stage({ type: "gate_close" });
         await arm(current, "teach", generation);
         current.native.stage({ type: "border", state: "watching" });
@@ -628,6 +658,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       session = {
         chat, mode: input.mode, native, looksFolder, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0, unreadReported: false,
         drawings: 0, activeAnnotations: new Set(), targetContext: mergeTargetContext(null, input.targetContext),
+        targetContextPinned: Boolean(input.targetContext),
         windowIds: [], steps: 0, arming: null, review: null, lesson: null, relax: null, tail: Promise.resolve(),
         telemetry: deps.telemetry ?? null,
       };
@@ -656,6 +687,8 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       capabilities: capabilitiesOf(platform, mine ? activeMode : null),
       targetContext: mine ? session?.targetContext ?? null : null,
       pendingReview: mine && session?.review ? { id: session.review.id, label: session.review.label } : null,
+      ...(session?.native.stagePath ? { helperPath: session.native.stagePath } : {}),
+      ...(session?.native.stageSha256 ? { helperSha256: session.native.stageSha256 } : {}),
     };
   }
 
@@ -665,7 +698,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     screen_recording_required: () => new CopilotError("copilot_permission_needed", "macOS does not let DAEX see the screen. Ask the person to turn on DAEX in System Settings > Privacy & Security > Screen & System Audio Recording, then start again."),
     accessibility_required: () => new CopilotError("copilot_permission_needed", "macOS does not let DAEX click or type. Ask the person to turn on DAEX in System Settings > Privacy & Security > Accessibility, then try again."),
     windows_update_required: () => new CopilotError("copilot_unsupported_platform", "Screen control needs Windows 10 version 2004 or later, because older versions show its drawings in screenshots."),
-    app_refused: () => new CopilotError("copilot_target_refused", "DAEX, password managers and security prompts are reserved for the person."),
+    app_refused: () => new CopilotError("copilot_target_refused", "Password managers, security prompts, and screen-control overlays are reserved for the person."),
     app_missing: () => new CopilotError("copilot_invalid", "No matching application or window. Use the exact installed app name."),
     app_ambiguous: () => new CopilotError("copilot_app_ambiguous", "Multiple matching applications were found. Specify the exact application name or bundle ID."),
     focus_required: () => new CopilotError("copilot_target_refused", "This control requires foreground input. Ask the person before switching to assist or drive. Check the screen before trying again."),
@@ -673,7 +706,9 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     focus_not_editable: () => new CopilotError("copilot_target_refused", "The focused responder is not an editable text control. Click the target field first and look again."),
     target_changed: () => new CopilotError("copilot_target_changed", "The target changed. Look again before acting."),
     activation_denied: () => new CopilotError("copilot_target_refused", "Windows did not allow activation. Ask the person to bring the app forward."),
-    window_failed: () => new CopilotError("copilot_native_failed", "The window operation did not finish. The app may have launched or the window may have partly moved. Look again before continuing."),
+    window_failed: () => new CopilotError("copilot_native_failed", "The window operation did not finish. The app may have launched, the window may have partly moved, or a save dialog may be waiting. Look again before continuing."),
+    window_missing: () => new CopilotError("copilot_target_changed", "That window is not open any more (or belongs to another app). Look again and use a windowId from look.windows."),
+    invalid_command: () => new CopilotError("copilot_invalid", "The screen control helper refused that request as malformed."),
     secure_field: () => new CopilotError("copilot_target_refused", "This is a password field. Only the person uses it: ask them."),
     input_blocked: () => new CopilotError("copilot_target_refused", "Windows did not accept the input. The app probably runs as administrator: ask the person to do this step."),
     off_screen: () => new CopilotError("copilot_invalid", "That point is not on a screen."),
@@ -681,8 +716,18 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     no_display: () => new CopilotError("copilot_invalid", "There is no such display."),
   };
 
-  function nativeProblem(code: string | undefined): CopilotError {
-    return NATIVE_PROBLEMS[code ?? ""]?.() ?? new CopilotError("copilot_native_failed", `The screen control helper could not do it (${code ?? "unknown"}).`);
+  function nativeProblem(code: string | undefined, reply?: Record<string, unknown> | null): CopilotError {
+    const base = NATIVE_PROBLEMS[code ?? ""]?.() ?? new CopilotError("copilot_native_failed", `The screen control helper could not do it (${code ?? "unknown"}).`);
+    if (!reply) return base;
+    const diag: string[] = [];
+    if (typeof reply.reason === "string" && reply.reason) diag.push(`reason=${reply.reason}`);
+    if (typeof reply.frontApp === "string" && reply.frontApp) diag.push(`frontApp=${reply.frontApp}`);
+    if (typeof reply.frontWid === "number") diag.push(`frontWid=${reply.frontWid}`);
+    if (typeof reply.targetWid === "number") diag.push(`targetWid=${reply.targetWid}`);
+    if (typeof reply.hitOwner === "string" && reply.hitOwner) diag.push(`hitOwner=${reply.hitOwner}`);
+    if (typeof reply.hitWindowId === "number") diag.push(`hitWid=${reply.hitWindowId}`);
+    if (diag.length === 0) return base;
+    return new CopilotError(base.code, `${base.message} [${diag.join(" ")}]`);
   }
 
   /** The Scout hears it from `textsRead`; DAEX hears it once a session. Never the picture or a text. */
@@ -695,12 +740,32 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   }
 
   // Independent queue and deadline: a hung AX/UIA provider must never
-  // delay capture, inspection or a takeover.
-  async function tree(session: Session, displayId: number | null, generation: number) {
-    const reply = await session.native.ask({ type: "tree", displayId }, 58);
+  // delay capture, inspection or a takeover. Runs in parallel with look capture.
+  async function tree(
+    session: Session,
+    displayId: number | null,
+    generation: number,
+    options?: { deadlineMs?: number; pid?: number; windowId?: number },
+  ) {
+    const deadlineMs = options?.deadlineMs ?? 220;
+    const t0 = Date.now();
+    const reply = await session.native.ask({
+      type: "tree",
+      displayId,
+      deadlineMs,
+      ...(options?.pid ? { pid: options.pid } : {}),
+      ...(options?.windowId ? { windowId: options.windowId } : {}),
+    }, deadlineMs + 60);
     check(session, generation);
     const owner = String(reply.owner ?? "");
-    return { owner, complete: reply.complete === true, nodes: reply.ok && !refusedOwner(owner) ? controls(reply.elements) : [] };
+    return {
+      owner,
+      pid: typeof reply.pid === "number" ? reply.pid : undefined,
+      windowId: typeof reply.windowId === "number" ? reply.windowId : undefined,
+      complete: reply.complete === true,
+      elapsedMs: Date.now() - t0,
+      nodes: reply.ok && !refusedOwner(owner) ? controls(reply.elements) : [],
+    };
   }
 
   async function capture(
@@ -708,19 +773,35 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     displayId: number | null,
     generation: number,
     snapshot?: Awaited<ReturnType<typeof tree>>,
-    options: { withOcr?: boolean } = {},
+    scopeOrOptions: CopilotLookScope | { scope?: CopilotLookScope; windowId?: number; withOcr?: boolean } = "auto",
+    windowIdArg?: number,
   ): Promise<Look> {
-    const withOcr = options.withOcr !== false;
+    const tTotal = Date.now();
+    const scope: CopilotLookScope = typeof scopeOrOptions === "string" ? scopeOrOptions : (scopeOrOptions.scope ?? "auto");
+    const windowId = typeof scopeOrOptions === "string" ? windowIdArg : (scopeOrOptions.windowId ?? windowIdArg);
+    const withOcr = typeof scopeOrOptions === "string" ? true : (scopeOrOptions.withOcr !== false);
     const lookIndex = (session.looks += 1);
     const file = path.join(session.looksFolder, `look-${lookIndex}.png`);
     const ocrPath = withOcr ? path.join(session.native.folder, `ocr-${lookIndex}.png`) : null;
-    const [{ nodes, owner }, reply] = await Promise.all([
-      snapshot ?? tree(session, displayId, generation),
-      session.native.ask(
-        { type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(ocrPath ? { ocrPath } : {}), ...(displayId != null ? { displayId } : {}) },
-        15_000,
-      ),
+    // Only pin capture/tree to targetContext.pid in background mode (or when explicitly scoped);
+    // in foreground drive/assist/teach, ALWAYS look at the actual frontmost visible window so newly opened apps/windows are immediately seen!
+    const pid = session.mode === "background" ? session.targetContext?.pid : undefined;
+    const tCap = Date.now();
+    const [treeSnap, reply] = await Promise.all([
+      snapshot ?? tree(session, displayId, generation, { deadlineMs: 220, pid, windowId }),
+      session.native.ask({
+        type: "look",
+        maxSide: LOOK_MAX_SIDE,
+        path: file,
+        ...(ocrPath ? { ocrPath } : {}),
+        // An exact window is captured on its own unless the caller asked for the whole display.
+        scope: windowId && scope === "auto" ? "window" : scope,
+        ...(displayId != null ? { displayId } : {}),
+        ...(pid ? { pid } : {}),
+        ...(windowId ? { windowId } : {}),
+      }, 15_000),
     ]);
+    const captureMs = Date.now() - tCap;
     check(session, generation);
     if (!reply.ok) {
       if (ocrPath) void rm(ocrPath, { force: true }).catch(() => undefined);
@@ -739,16 +820,61 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     const ocrImage = ocrPath && Number.isFinite(ocrW) && Number.isFinite(ocrH) && ocrW > 0 && ocrH > 0
       ? { path: ocrPath, width: ocrW, height: ocrH }
       : null;
-    const elements = project(nodes, screen, width, height);
+    const elements = project(treeSnap.nodes, screen, width, height);
+    const owner = (typeof reply.owner === "string" && reply.owner) ? reply.owner : treeSnap.owner;
+    const windows = desktopWindows(reply.windows);
+    const display = rectOf(reply.display);
     const look: Look = {
-      screenshotPath: file, width, height, screen, elements, owner, displayId: Number(reply.displayId),
-      texts: [], boxes: [], textsRead: false, at: Date.now(), acted: false, ocrImage,
+      screenshotPath: file,
+      width,
+      height,
+      screen,
+      frameRect: screen,
+      scope: reply.scope === "window" ? "window" : "display",
+      ...(typeof reply.windowId === "number" ? { windowId: reply.windowId } : treeSnap.windowId ? { windowId: treeSnap.windowId } : {}),
+      ...(typeof reply.pid === "number" && reply.pid > 0 ? { pid: reply.pid } : treeSnap.pid ? { pid: treeSnap.pid } : {}),
+      ...(typeof reply.windowTitle === "string" && reply.windowTitle ? { windowTitle: reply.windowTitle } : {}),
+      ...(display ? { display } : {}),
+      ...(windows ? { windows } : {}),
+      elements,
+      owner,
+      displayId: Number(reply.displayId),
+      texts: [],
+      boxes: [],
+      textsRead: false,
+      at: Date.now(),
+      acted: false,
+      ocrImage,
+      timingMs: { captureMs, treeMs: treeSnap.elapsedMs ?? 0, ocrMs: 0, totalMs: Date.now() - tTotal },
     };
     session.look = look;
+    // In foreground modes, reconcile non-pinned targetContext against live visible windows so a quit,
+    // relaunched (new PID), or user-switched app never stays stuck on a stale dead PID across turns.
+    if (session.mode !== "background" && !session.targetContextPinned && windows && windows.length > 0 && session.targetContext) {
+      const ctx = session.targetContext;
+      const keep = ctx.profile || ctx.account ? { profile: ctx.profile, account: ctx.account } : null;
+      const frontWin = windows.find((w) => w.focused) ?? windows[0];
+      const ctxAlive = windows.some((w) =>
+        (ctx.pid == null || w.pid === ctx.pid)
+        && (ctx.windowId == null || w.windowId === ctx.windowId)
+        && (!ctx.owner || w.owner.toLowerCase() === ctx.owner.toLowerCase()),
+      );
+      if (look.scope === "display" && frontWin) {
+        session.targetContext = mergeTargetContext(keep, {
+          ...(frontWin.app ? { app: frontWin.app } : {}),
+          ...(frontWin.owner ? { owner: frontWin.owner } : {}),
+          ...(frontWin.pid > 0 ? { pid: frontWin.pid } : {}),
+          ...(frontWin.windowId > 0 ? { windowId: frontWin.windowId } : {}),
+        });
+      } else if (!ctxAlive) {
+        session.targetContext = keep ? mergeTargetContext(keep, {}) : null;
+      }
+    }
     return look;
   }
 
   async function readLabels(session: Session, look: Look): Promise<void> {
+    const tOcr = Date.now();
     let read: LocalOcrResult | null = null;
     let expectedW = look.width;
     let expectedH = look.height;
@@ -813,13 +939,213 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     } else {
       reportUnreadTexts(session, read?.ok ? "invalid_image" : read?.reason ?? "failed");
     }
+    const ocrMs = Date.now() - tOcr;
+    if (look.timingMs) {
+      look.timingMs.ocrMs = ocrMs;
+      look.timingMs.totalMs += ocrMs;
+    }
     const texts = look.boxes.slice(0, MAX_TEXTS).map(({ text, cx, cy, w, h }) => ({ text, x: cx, y: cy, width: w, height: h }));
     look.texts = mergeLabels(look.elements, texts);
   }
 
-  async function takeLook(session: Session, displayId: number | null, generation: number): Promise<Look> {
-    const look = await capture(session, displayId, generation);
-    await readLabels(session, look);
+  async function readBrowserTabs(session: Session, look: Look, generation: number): Promise<void> {
+    if (platform !== "darwin" || !look.windows?.length) return;
+    const hasSafari = look.windows.some((w) => /^safari$/i.test(w.app) || w.owner === "com.apple.Safari");
+    const chromiumApps = [
+      ...new Set(
+        look.windows
+          .map((w) => w.app)
+          .filter((a) => /^(?:Google Chrome|Brave Browser|Microsoft Edge)$/i.test(a)),
+      ),
+    ];
+    if (!hasSafari && chromiumApps.length === 0) return;
+
+    const results: CopilotBrowserWindowTabs[] = [];
+    const parseLines = (appName: string, raw: string) => {
+      const byWin = new Map<number, CopilotBrowserTab[]>();
+      for (const rec of raw.split("\u001e")) {
+        if (!rec) continue;
+        const parts = rec.split("\u001f");
+        if (parts.length < 5) continue;
+        const wid = Number(parts[0]);
+        const idx = Number(parts[1]);
+        const active = parts[2] === "1";
+        const title = (parts[3] ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+        const url = (parts[4] ?? "").replace(/\s+/g, "").trim().slice(0, 200);
+        if (!Number.isInteger(wid) || wid <= 0 || !Number.isInteger(idx) || idx <= 0) continue;
+        let list = byWin.get(wid);
+        if (!list) {
+          list = [];
+          byWin.set(wid, list);
+        }
+        if (list.length < 41) list.push({ index: idx, title, url, active });
+      }
+      const appWins = !/^safari$/i.test(appName)
+        ? (look.windows ?? []).filter((w) => w.app.toLowerCase() === appName.toLowerCase())
+        : [];
+      const claimedWids = new Set<number>();
+      for (const [rawWid, tabs] of byWin.entries()) {
+        let resolvedWid = rawWid;
+        if (appWins.length > 0 && !appWins.some((w) => w.windowId === rawWid)) {
+          // Chromium AppleScript window IDs are internal SessionIDs, not macOS Quartz CGWindowIDs.
+          // Map each Chromium window back to its real Quartz CGWindowID by active tab title or front-to-back order.
+          const activeTitle = (tabs.find((t) => t.active)?.title ?? "").trim().toLowerCase();
+          const byTitle = activeTitle
+            ? appWins.find((w) => !claimedWids.has(w.windowId) && w.title.toLowerCase().includes(activeTitle.slice(0, 32)))
+            : undefined;
+          const fallback = byTitle ?? appWins.find((w) => !claimedWids.has(w.windowId));
+          if (fallback) {
+            resolvedWid = fallback.windowId;
+            claimedWids.add(fallback.windowId);
+          }
+        }
+        results.push({ app: appName, windowId: resolvedWid, tabs });
+      }
+    };
+
+    const targetApps: string[] = [];
+    if (hasSafari) targetApps.push("Safari");
+    for (const appName of chromiumApps.slice(0, 2)) targetApps.push(appName);
+
+    // Fast path (~20ms): warm in-process pre-compiled NSAppleScript inside ade-notch-helper (zero osascript spawn).
+    let nativeHandled = false;
+    try {
+      const reply = await session.native.ask({ type: "browser_tabs", apps: targetApps }, 550);
+      if (reply.ok && reply.raw && typeof reply.raw === "object") {
+        for (const [appName, raw] of Object.entries(reply.raw as Record<string, unknown>)) {
+          if (typeof raw === "string" && raw) parseLines(appName, raw);
+        }
+        nativeHandled = true;
+      }
+    } catch {
+      // Fall back to batched osascript if older helper binary or timeout.
+    }
+
+    if (!nativeHandled) {
+      const tasks: Promise<void>[] = [];
+      if (hasSafari) {
+        const safariScript = [
+          "set rs to character id 30",
+          "set sep to character id 31",
+          'set out to ""',
+          'if application "Safari" is running then',
+          '  tell application "Safari"',
+          "    set wIds to id of windows",
+          "    set wCount to count of wIds",
+          "    if wCount > 12 then set wCount to 12",
+          "    repeat with wi from 1 to wCount",
+          "      try",
+          "        set w to window wi",
+          "        set wid to item wi of wIds",
+          "        set curIdx to 1",
+          "        try",
+          "          set curIdx to index of current tab of w",
+          "        end try",
+          "        set tNames to name of every tab of w",
+          "        set tCount to count of tNames",
+          "        set hasBatchUrls to false",
+          "        set tUrls to {}",
+          "        try",
+          "          set tUrls to URL of every tab of w",
+          "          if (count of tUrls) = tCount then set hasBatchUrls to true",
+          "        end try",
+          "        set maxT to tCount",
+          "        if maxT > 40 then set maxT to 40",
+          "        repeat with i from 1 to maxT",
+          "          set tName to item i of tNames",
+          '          if tName is missing value then set tName to ""',
+          '          set tUrl to ""',
+          "          if hasBatchUrls then",
+          "            set uVal to item i of tUrls",
+          "            if uVal is not missing value then set tUrl to uVal",
+          "          else",
+          "            try",
+          "              set uVal to URL of tab i of w",
+          "              if uVal is not missing value then set tUrl to uVal",
+          "            end try",
+          "          end if",
+          '          set act to "0"',
+          '          if i = curIdx then set act to "1"',
+          "          set out to out & wid & sep & i & sep & act & sep & tName & sep & tUrl & rs",
+          "        end repeat",
+          "        if curIdx > maxT and curIdx <= tCount then",
+          "          set tName to item curIdx of tNames",
+          '          if tName is missing value then set tName to ""',
+          '          set tUrl to ""',
+          "          try",
+          "            set uVal to URL of tab curIdx of w",
+          "            if uVal is not missing value then set tUrl to uVal",
+          "          end try",
+          '          set out to out & wid & sep & curIdx & sep & "1" & sep & tName & sep & tUrl & rs',
+          "        end if",
+          "      end try",
+          "    end repeat",
+          "  end tell",
+          "end if",
+          "return out",
+        ].join("\n");
+        tasks.push(
+          execCancellable(session, generation, "/usr/bin/osascript", ["-e", safariScript], 600)
+            .then((out) => parseLines("Safari", out))
+            .catch(() => undefined),
+        );
+      }
+
+      for (const appName of chromiumApps.slice(0, 2)) {
+        const quotedApp = JSON.stringify(appName);
+        const chromeScript = [
+          "set rs to character id 30",
+          "set sep to character id 31",
+          'set out to ""',
+          `if application ${quotedApp} is running then`,
+          `  tell application ${quotedApp}`,
+          "    set wIds to id of windows",
+          "    set wCount to count of wIds",
+          "    if wCount > 12 then set wCount to 12",
+          "    repeat with wi from 1 to wCount",
+          "      try",
+          "        set w to window wi",
+          "        set wid to item wi of wIds",
+          "        set curIdx to active tab index of w",
+          "        set tNames to title of every tab of w",
+          "        set tUrls to URL of every tab of w",
+          "        set tCount to count of tNames",
+          "        if tCount > 40 then set tCount to 40",
+          "        repeat with i from 1 to tCount",
+          "          set tName to item i of tNames",
+          '          if tName is missing value then set tName to ""',
+          "          set tUrl to item i of tUrls",
+          '          if tUrl is missing value then set tUrl to ""',
+          '          set act to "0"',
+          '          if i = curIdx then set act to "1"',
+          "          set out to out & wid & sep & i & sep & act & sep & tName & sep & tUrl & rs",
+          "        end repeat",
+          "      end try",
+          "    end repeat",
+          "  end tell",
+          "end if",
+          "return out",
+        ].join("\n");
+        tasks.push(
+          execCancellable(session, generation, "/usr/bin/osascript", ["-e", chromeScript], 600)
+            .then((out) => parseLines(appName, out))
+            .catch(() => undefined),
+        );
+      }
+
+      await Promise.all(tasks);
+    }
+    if (session.look === look && results.length > 0) {
+      look.browserTabs = results;
+    }
+  }
+
+  async function takeLook(session: Session, displayId: number | null, generation: number, scope: CopilotLookScope = "auto", windowId?: number): Promise<Look> {
+    const look = await capture(session, displayId, generation, undefined, scope, windowIdOf(windowId));
+    await Promise.all([
+      readLabels(session, look),
+      readBrowserTabs(session, look, generation),
+    ]);
     check(session, generation);
     return look;
   }
@@ -848,13 +1174,58 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     return locate(session, target, exactOnly);
   }
 
-  function locate(session: Session, target: CopilotTarget, exactOnly: boolean): Located | null {
+  function locate(session: Session, target: CopilotTarget, exactOnly: boolean, snapPointToControl = false): Located | null {
     const look = session.look;
     if (!look || Date.now() - look.at > LOOK_MAX_AGE_MS) {
       throw new CopilotError("copilot_look_first", "Run `daex copilot look` first. Positions are pixels of the newest screenshot, and it is good for one minute.");
     }
     const scale = look.screen.width / look.width;
-    const onScreen = (x: number, y: number) => ({ x: look.screen.x + x * scale, y: look.screen.y + y * look.screen.height / look.height });
+    const scaleY = look.screen.height / look.height;
+    const onScreen = (x: number, y: number) => ({ x: look.screen.x + x * scale, y: look.screen.y + y * scaleY });
+    if ("ref" in target) {
+      const idx = Math.floor(target.ref);
+      const el = look.elements[idx];
+      if (!el) throw new CopilotError("copilot_invalid", `Element ref #${target.ref} is not in the newest look (${look.elements.length} elements).`);
+      let clickX = el.x;
+      let clickY = el.y;
+      // Wide/tall web AXLinks (e.g. Google Search result cards spanning a 600px column) often have
+      // empty whitespace at geometric center while the clickable title sits on the left. Snap to the
+      // largest contained raw OCR text box (`look.boxes`) matching the element label when available.
+      if (/link/i.test(el.role) && (el.width >= 200 || el.height >= 44) && look.boxes.length > 0) {
+        const x0 = el.x - el.width / 2;
+        const x1 = el.x + el.width / 2;
+        const y0 = el.y - el.height / 2;
+        const y1 = el.y + el.height / 2;
+        const labelPlain = plain(el.label);
+        const insideBoxes = look.boxes.filter((b) => {
+          const bx0 = b.cx - b.w / 2;
+          const bx1 = b.cx + b.w / 2;
+          const by0 = b.cy - b.h / 2;
+          const by1 = b.cy + b.h / 2;
+          return bx0 >= x0 - 6 && bx1 <= x1 + 6 && by0 >= y0 - 6 && by1 <= y1 + 6 && b.text.trim().length >= 2;
+        });
+        if (insideBoxes.length > 0) {
+          const matching = insideBoxes.filter((b) => {
+            const bp = plain(b.text);
+            return bp.length >= 2 && labelPlain.includes(bp);
+          });
+          const pool = matching.length > 0 ? matching : insideBoxes;
+          pool.sort((a, b) => b.h - a.h || a.cy - b.cy || a.cx - b.cx);
+          clickX = pool[0]!.cx;
+          clickY = pool[0]!.cy;
+        }
+      }
+      const seen = look.texts.filter((other) => inside(other, clickX, clickY)).map((other) => other.text).join(" ") || el.label;
+      return {
+        point: onScreen(clickX, clickY),
+        size: { width: el.width * scale, height: el.height * scaleY },
+        seen,
+        label: el.label,
+        owner: look.owner,
+        enabled: el.enabled,
+        scale,
+      };
+    }
     if ("text" in target) {
       const item = match(look, target.text, exactOnly);
       if (!item) {
@@ -866,21 +1237,37 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       const enabled = !under.some((el) => !el.enabled);
       const owner = under.some((el) => plain(el.label) === plain(item.text)) ? look.owner : undefined;
       const seen = look.texts.filter((other) => inside(other, x, y)).map((other) => other.text).join(" ");
-      return { point: onScreen(x, y), size: { width: item.width * scale, height: item.height * look.screen.height / look.height }, seen, label: item.text, owner, enabled, scale };
+      return { point: onScreen(x, y), size: { width: item.width * scale, height: item.height * scaleY }, seen, label: item.text, owner, enabled, scale };
     }
     const { x, y } = target;
     if (!(x >= 0 && y >= 0 && x < look.width && y < look.height)) {
       throw new CopilotError("copilot_invalid", `The position must be inside the newest screenshot (${look.width} x ${look.height}).`);
     }
+    // Snap size to the smallest containing AX control (or OCR label) when present, so rings tightly fit controls!
+    const containingEl = look.elements
+      .filter((el) => inside(el, x, y))
+      .sort((a, b) => a.width * a.height - b.width * b.height)[0];
+    const containingText = !containingEl
+      ? look.texts.filter((item) => inside(item, x, y)).sort((a, b) => a.width * a.height - b.width * b.height)[0]
+      : undefined;
+    const hitBox = containingEl ?? containingText;
+    const size = hitBox ? { width: hitBox.width * scale, height: hitBox.height * scaleY } : null;
+    const snappedPoint = snapPointToControl && hitBox ? onScreen(hitBox.x, hitBox.y) : onScreen(x, y);
     // After an action the old text may be another control's: an unknown control is the careful answer.
     const seen = look.acted ? "" : look.texts.filter((item) => inside(item, x, y)).map((item) => item.text).join(" ");
-    return { point: onScreen(x, y), size: null, seen, scale };
+    return { point: snappedPoint, size, seen, scale };
   }
 
-  function look(call: CopilotCall, input: { displayId?: number | null }): Promise<CopilotLook> {
+  function look(call: CopilotCall, input: { displayId?: number | null; scope?: CopilotLookScope; windowId?: number | null }): Promise<CopilotLook> {
     const session = sessionOf(call);
     return inTurn(session, async (generation) => {
-      const { owner: _owner, boxes: _boxes, screen: _screen, at: _at, acted: _acted, ...seen } = await takeLook(session, input.displayId ?? null, generation);
+      const { boxes: _boxes, screen: _screen, at: _at, acted: _acted, ...seen } = await takeLook(
+        session,
+        input.displayId ?? null,
+        generation,
+        input.scope ?? "auto",
+        input.windowId ?? undefined,
+      );
       return seen;
     });
   }
@@ -895,7 +1282,9 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       return paintStrokes(session, input);
     }
     if (!input.target) throw new CopilotError("copilot_invalid", `A ${input.kind} needs a position or a text.`);
-    const located = await resolve(session, input.target, generation);
+    const located = "x" in input.target && input.kind === "ring" && !input.width && !input.height
+      ? locate(session, input.target, false, true)
+      : await resolve(session, input.target, generation);
     check(session, generation);
     return paint(session, input, located!);
   }
@@ -953,8 +1342,9 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     switch (input.kind) {
       case "ring": {
         // Pass exact control bounds; native drawing owns the single 7pt inset padding (no double padding).
+        const scaleY = session.look ? session.look.screen.height / session.look.height : scale;
         const width = input.width ? input.width * scale : (size?.width ?? 64);
-        const height = input.height ? input.height * scale : (size?.height ?? 36);
+        const height = input.height ? input.height * scaleY : (size?.height ?? 36);
         const rawRect: Rect = { x: point.x - width / 2, y: point.y - height / 2, width, height };
         const bounds = clampRectToScreen(rawRect, screen);
         session.native.stage({ type: "ring", id, x: rawRect.x, y: rawRect.y, width: rawRect.width, height: rawRect.height, label, tone });
@@ -1028,6 +1418,61 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     return control;
   }
 
+  type BoundTarget = { app?: string; owner?: string; pid?: number; windowId?: number };
+
+  /** Finds the frontmost visible window in `look.windows` covering global screen point `point`. */
+  function windowAtScreenPoint(look: Look | null, point: Point | null): BoundTarget | null {
+    if (!look?.windows?.length || !point) return null;
+    for (const w of look.windows) {
+      if (point.x >= w.x && point.x <= w.x + w.width && point.y >= w.y && point.y <= w.y + w.height) {
+        return { app: w.app || undefined, owner: w.owner || undefined, pid: w.pid, windowId: w.windowId };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * ALWAYS-ON target-window binding verification (enforced even when `skipReview` suppresses countdown UI).
+   * Prevents keyboard/pointer input intended for one window (e.g. Safari) from ever leaking into a different
+   * application (e.g. DAEX chat) or a different regular sibling window of the same app, while still allowing
+   * same-PID sheets/popovers/menus that are not regular sibling windows in `look.windows`.
+   */
+  function verifyBoundTarget(
+    session: Session,
+    bound: BoundTarget | null | undefined,
+    control: CopilotControl,
+    op: CopilotInputArgs["op"],
+  ): void {
+    if (!bound) return;
+    if (bound.pid != null && control.pid != null && control.pid !== bound.pid) {
+      throw new CopilotError(
+        "copilot_target_changed",
+        `Target binding mismatch before ${op}: expected process "${bound.app ?? bound.owner ?? bound.pid}" (pid=${bound.pid}), but "${control.owner || control.pid}" (pid=${control.pid}) holds the target. Focus the target window and look again.`,
+      );
+    }
+    if (bound.owner && control.owner && control.owner.toLowerCase() !== bound.owner.toLowerCase()) {
+      throw new CopilotError(
+        "copilot_target_changed",
+        `Target binding mismatch before ${op}: expected "${bound.app ?? bound.owner}", but "${control.owner}" is at the target. Focus the target window and look again.`,
+      );
+    }
+    if (bound.windowId != null && control.windowId != null && control.windowId !== bound.windowId) {
+      const sameProcess =
+        (bound.pid != null && control.pid != null && control.pid === bound.pid)
+        || (!!bound.owner && !!control.owner && control.owner.toLowerCase() === bound.owner.toLowerCase());
+      const isKnownSiblingWindow = !!session.look?.windows?.some((w) => w.windowId === control.windowId);
+      // Same-process transient popovers/menus/sheets (e.g. Finder Go-to-Folder, NSSavePanel, in-app command palettes —
+      // NOT listed as a pre-existing layer-0 sibling window) are allowed for clicks, typing, and shortcuts;
+      // regular sibling windows OR cross-process windows remain strictly fail-closed!
+      if (!sameProcess || isKnownSiblingWindow) {
+        throw new CopilotError(
+          "copilot_target_changed",
+          `Target window mismatch before ${op}: expected wid=${bound.windowId} (${bound.app ?? bound.owner ?? "target"}), but wid=${control.windowId} (${control.owner || "other"}) is active. Focus the intended window and look again.`,
+        );
+      }
+    }
+  }
+
   /** Verifies that `control` still matches any explicit target context pinned on the session. */
   function verifyTargetContext(session: Session, control: CopilotControl): void {
     const ctx = session.targetContext;
@@ -1039,7 +1484,13 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       throw new CopilotError("copilot_target_changed", `Expected target application "${ctx.app ?? ctx.owner}", but "${control.owner}" is at the target. Focus the target app and look again.`);
     }
     if (ctx.windowId != null && control.windowId != null && control.windowId !== ctx.windowId) {
-      throw new CopilotError("copilot_target_changed", "The target window changed before acting. Look again before continuing.");
+      const sameProcess =
+        (ctx.pid != null && control.pid != null && control.pid === ctx.pid)
+        || (!!ctx.owner && !!control.owner && control.owner.toLowerCase() === ctx.owner.toLowerCase());
+      const isKnownSiblingWindow = !!session.look?.windows?.some((w) => w.windowId === control.windowId);
+      if (!sameProcess || isKnownSiblingWindow) {
+        throw new CopilotError("copilot_target_changed", "The target window changed before acting. Look again before continuing.");
+      }
     }
   }
 
@@ -1090,20 +1541,28 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     return { decided: true, id, decision: input.decision };
   }
 
-  async function perform(session: Session, input: CopilotInputArgs, generation: number, resolved?: Located): Promise<boolean> {
+  type PerformResult = { reviewed: boolean; targetWindowId?: number; targetOwner?: string; targetPid?: number };
+
+  async function perform(
+    session: Session,
+    input: CopilotInputArgs,
+    generation: number,
+    resolved?: Located,
+    boundTarget?: BoundTarget | null,
+  ): Promise<PerformResult> {
     check(session, generation);
     if (session.relax) clearTimeout(session.relax);
     if (session.mode === "teach") {
       throw new CopilotError("copilot_teach_no_input", "Teaching only draws. Show the person where to click, or start again with `--mode assist` when they ask you to do it.");
     }
-    if ((input.op === "click" || input.op === "scroll") && !input.target) throw new CopilotError("copilot_invalid", `A ${input.op} needs a position or a text.`);
+    if ((input.op === "click" || input.op === "hover" || input.op === "scroll") && !input.target) throw new CopilotError("copilot_invalid", `A ${input.op} needs a position or a text.`);
     // The owner is checked at the point, and the keys go to the focused window: they must be the same control.
     if ((input.op === "type" || input.op === "press") && input.target) {
       throw new CopilotError("copilot_invalid", `A ${input.op} goes to the control that has the keyboard. Click that control first, then send the ${input.op} without a position.`);
     }
     const background = session.mode === "background";
     const field = background && input.op === "type" ? session.field : undefined;
-    if (background && (input.op === "press" || input.op === "scroll" || input.op === "drag" || input.button === "right" || (input.count ?? 1) !== 1 || input.modifiers?.length)) {
+    if (background && (input.op === "press" || input.op === "scroll" || input.op === "drag" || input.op === "hover" || input.button === "right" || (input.count ?? 1) !== 1 || input.modifiers?.length)) {
       throw nativeProblem("focus_required");
     }
     let dragScreenPoints: CopilotPoint[] | undefined;
@@ -1128,22 +1587,60 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     }
     check(session, generation);
     const point = target?.point ?? field?.point ?? null;
+    const isKeyboardOp = input.op === "type" || input.op === "press";
+    // Compute the immutable intended target BEFORE inspecting live focus so we NEVER circularly adopt
+    // whichever random app happens to own focus right now as the expected target!
+    const displayPointTarget = !boundTarget && !isKeyboardOp && session.look?.scope === "display"
+      ? windowAtScreenPoint(session.look, point)
+      : null;
+    const effectiveBound: BoundTarget | null = isKeyboardOp
+      ? (boundTarget ?? (session.targetContext
+          ? {
+            app: session.targetContext.app,
+            owner: session.targetContext.owner,
+            pid: session.targetContext.pid,
+            windowId: session.targetContext.windowId,
+          }
+          : null))
+      : (boundTarget ?? displayPointTarget);
+
     const control = await inspect(session, point, generation);
-    verifyTargetContext(session, control);
-    if (control.enabled === false || target?.enabled === false) throw new CopilotError("copilot_target_refused", "That control is disabled.");
+    // An open NSMenu/MenuBar dropdown owned by the frontmost app floats at layer > 0 over background layer-0 windows;
+    // never let a background window in `look.windows` masquerade as the target of a frontmost-app menu item click.
+    const focusedLookWin = session.look?.windows?.find((w) => w.focused);
+    const isFrontmostMenuOverlay =
+      !boundTarget
+      && displayPointTarget != null
+      && focusedLookWin != null
+      && displayPointTarget.windowId !== focusedLookWin.windowId
+      && /^(?:AXMenuItem|AXMenu|AXMenuBarItem)$/.test(control.role)
+      && ((control.pid != null && control.pid === focusedLookWin.pid)
+        || (!!control.owner && !!focusedLookWin.owner && control.owner.toLowerCase() === focusedLookWin.owner.toLowerCase()));
+    const verifiedBound = isFrontmostMenuOverlay ? null : effectiveBound;
+    if (verifiedBound) {
+      verifyBoundTarget(session, verifiedBound, control, input.op);
+    } else if (!deps.skipReview) {
+      verifyTargetContext(session, control);
+    }
+    if (input.op !== "scroll" && input.op !== "hover" && (control.enabled === false || target?.enabled === false)) {
+      throw new CopilotError("copilot_target_refused", "That control is disabled.");
+    }
     if (field && (field.pid !== control.pid || field.label !== control.label)) throw nativeProblem("target_changed");
     if (background && !control.pid) throw nativeProblem("focus_required");
     if (/secure/i.test(control.subrole) || control.secureInput && (input.op === "type" || input.op === "press")) throw nativeProblem("secure_field");
+    const hardBlock = hardRefusalForStep(input, control, target?.seen ?? "");
+    if (hardBlock) throw new CopilotError("copilot_target_refused", hardBlock);
 
-    const risk = riskOf(input, control, target?.seen ?? "", session.mode === "drive");
+    const risk = deps.skipReview ? null : riskOf(input, control, target?.seen ?? "", session.mode === "drive");
     // A model or a tree lookup must not silently retarget a different button.
-    if (target?.owner && (target.owner !== control.owner || !control.label || plain(target.label ?? "") !== plain(control.label))) {
+    if (!deps.skipReview && target?.owner && (target.owner !== control.owner || !control.label || plain(target.label ?? "") !== plain(control.label))) {
       throw nativeProblem("target_changed");
     }
     const armingAt = Date.now();
     let armed = await arm(session, "acting", generation);
     const unchanged = async () => {
       const now = await inspect(session, point, generation);
+      if (verifiedBound) verifyBoundTarget(session, verifiedBound, now, input.op);
       if (!now.enabled || now.secureInput !== control.secureInput || now.subrole !== control.subrole || now.pid !== control.pid
           || now.owner !== control.owner || now.role !== control.role || now.label !== control.label || now.defaultButton !== control.defaultButton) {
         throw nativeProblem("target_changed");
@@ -1173,6 +1670,26 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       try { await unchanged(); } finally { session.native.stage({ type: "clear", id: "next" }); }
     }
     const { op, text, key, button, count, modifiers, dx, dy } = input;
+    const expectedPid = verifiedBound?.pid ?? control.pid;
+    // Pass expectedWindowId on BOTH foreground and background input so native `CopilotInput` enforces
+    // exact window identity fail-closed before mouse-down, on every character of `type`, and on `press`!
+    // `verifyBoundTarget` & `verifyTargetContext` already rejected cross-process and regular sibling-window
+    // mismatches — so when `control.windowId` is an approved same-PID non-sibling sheet/popover
+    // (e.g. Finder Go-to-Folder or NSSavePanel), pin native to `control.windowId` instead of the parent behind it!
+    const expectedWindowId =
+      control.windowId ?? verifiedBound?.windowId ?? (background ? session.targetContext?.windowId : undefined);
+    if (deps.onBarrier) {
+      await deps.onBarrier(`before.${op}`, {
+        op,
+        expectedPid,
+        expectedWindowId,
+        observedOwner: control.owner,
+        observedWindowId: control.windowId,
+        textLen: text?.length,
+        key,
+      });
+      check(session, generation);
+    }
     const action = {
       op,
       ...(point ?? {}),
@@ -1184,15 +1701,39 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       modifiers,
       dx,
       dy,
-      pid: control.pid,
-      windowId: control.windowId ?? session.targetContext?.windowId,
-      ...(op === "type" ? { requireEditable: isTextBox(control) } : {}),
+      pid: expectedPid,
+      ...(expectedWindowId != null ? { windowId: expectedWindowId } : {}),
+      ...(op === "type" && !deps.skipReview ? { requireEditable: isTextBox(control) } : {}),
     };
     await dispatch(session, background ? { ...action, op: "background", action: op, label: control.label } : action, armed.epoch, generation, text?.length);
+    if (
+      op === "click"
+      && displayPointTarget
+      && !isFrontmostMenuOverlay
+      && control.owner
+      && session.targetContext?.owner
+      && (session.targetContext.owner !== control.owner
+        || (session.targetContext.pid != null && control.pid != null && session.targetContext.pid !== control.pid))
+    ) {
+      // Only update targetContext on an intentional display-overview click whose live control matched the screenshot window!
+      const keep = { profile: session.targetContext.profile, account: session.targetContext.account };
+      session.targetContext = mergeTargetContext(keep, {
+        ...(displayPointTarget.app ? { app: displayPointTarget.app } : {}),
+        owner: control.owner,
+        ...(control.pid ? { pid: control.pid } : {}),
+        ...(control.windowId != null ? { windowId: control.windowId } : {}),
+      });
+      session.targetContextPinned = false;
+    }
     if (background && op === "click") {
       session.field = point && control.pid && /TextField|TextArea|ComboBox/i.test(control.role) ? { point, pid: control.pid, label: control.label } : undefined;
     }
-    return risk != null;
+    return {
+      reviewed: risk != null,
+      targetWindowId: control.windowId,
+      targetOwner: control.owner || undefined,
+      targetPid: control.pid,
+    };
   }
 
   async function dispatch(session: Session, command: Record<string, unknown>, epoch: number, generation: number, length = 0): Promise<Record<string, unknown> | null> {
@@ -1212,7 +1753,9 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       throw new CopilotError("copilot_native_failed", "The step took too long, so DAEX stopped it. A part of it may be done: look before you try again.");
     }
     if (!reply.ok) {
-      if (reply.code === "app_missing" && command.op === "window") return null;
+      if (reply.code === "app_missing" && command.op === "window") {
+        return { appMissing: true, suggestions: Array.isArray(reply.suggestions) ? reply.suggestions : [] };
+      }
       if (reply.code === "app_ambiguous") {
         const candidates = Array.isArray(reply.candidates)
           ? reply.candidates.map((item) => {
@@ -1231,47 +1774,692 @@ export function createCopilotService(deps: CopilotServiceDeps) {
           : "Multiple matching applications were found. Specify the exact application name or bundle ID.";
         throw new CopilotError("copilot_app_ambiguous", detail);
       }
-      throw nativeProblem(reply.code);
+      throw nativeProblem(reply.code, reply);
     }
     session.steps += 1;
     return reply;
   }
 
-  async function windowStep(session: Session, { op, app, placement }: CopilotWindowArgs, generation: number) {
+  async function windowStep(
+    session: Session,
+    { op, app, placement, windowId: rawWindowId }: CopilotWindowArgs,
+    generation: number,
+    throwOnMissing = false,
+  ): Promise<CopilotWindowResult | null> {
     if (session.mode === "teach") throw new CopilotError("copilot_teach_no_input", "Teaching only draws.");
     if (session.mode === "background") throw nativeProblem("focus_required");
     if (session.relax) clearTimeout(session.relax);
-    const name = app.trim().normalize("NFKC");
-    const urlTarget = extractUrlTarget(name);
-    if (urlTarget) {
-      throw new CopilotError(
-        "copilot_invalid",
-        `"${name}" is a web URL or site, not a desktop application. Use \`daex browser open ${urlTarget}\` for websites, or open a browser app by name (such as "Safari" or "Google Chrome") first.`,
-      );
+    const name = (app ?? "").trim().normalize("NFKC");
+    const windowId = windowIdOf(rawWindowId);
+    if (rawWindowId != null && windowId == null) {
+      throw new CopilotError("copilot_invalid", "A windowId is a positive whole number from look.windows.");
     }
-    if (!/^[\p{L}\p{N}][\p{L}\p{N} ._+&'()-]{0,79}$/u.test(name) || name.includes("..")) {
-      throw new CopilotError("copilot_invalid", "Use an installed application name without a path or arguments.");
+    if (!name && windowId == null) {
+      throw new CopilotError("copilot_invalid", `${op} needs an app name, or a windowId from look.windows.`);
     }
-    const refusal = refusedOwner(name);
-    if (refusal) throw new CopilotError("copilot_target_refused", refusal);
-    const armed = await arm(session, "acting", generation);
+    if (op === "tile" && !placement) throw new CopilotError("copilot_invalid", "tile needs a placement such as left or right.");
+    if (name) {
+      const urlTarget = extractUrlTarget(name);
+      if (urlTarget) {
+        throw new CopilotError(
+          "copilot_invalid",
+          `"${name}" is a web URL or site, not a desktop application. Use \`daex browser open ${urlTarget}\` for websites, or open a browser app by name (such as "Safari" or "Google Chrome") first.`,
+        );
+      }
+      if (!/^[\p{L}\p{N}][\p{L}\p{N} ._+&'()-]{0,79}$/u.test(name) || name.includes("..")) {
+        throw new CopilotError("copilot_invalid", "Use an installed application name without a path or arguments.");
+      }
+      const refusal = refusedOwner(name) ?? hardRefusalForWindowOp(op, name);
+      if (refusal) throw new CopilotError("copilot_target_refused", refusal);
+    } else if (windowId != null) {
+      const targetWin = session.look?.windows?.find((w) => w.windowId === windowId);
+      const winRefusal = targetWin ? hardRefusalForWindowOp(op, targetWin.owner || targetWin.app) : null;
+      if (winRefusal) throw new CopilotError("copilot_target_refused", winRefusal);
+    }
+    const label = name || `window ${windowId}`;
+    let armed = await arm(session, "acting", generation);
     if (session.mode === "assist") {
-      session.native.stage({ type: "say", label: [op, name, placement].filter(Boolean).join(" "), displayId: session.look?.displayId });
-      await delay(PREVIEW_MS);
-      check(session, generation);
+      // Closing a window or quitting an app can end someone's work: while the person watches, they get the countdown.
+      if ((op === "quit" || op === "close") && !deps.skipReview) {
+        await review(session, op === "quit" ? `Quit ${label}` : `Close ${label}`, null, false, generation);
+        armed = await arm(session, "acting", generation);
+      } else {
+        session.native.stage({ type: "say", label: [op.replace("_", " "), label, placement].filter(Boolean).join(" "), displayId: session.look?.displayId });
+        await delay(PREVIEW_MS);
+        check(session, generation);
+      }
     }
-    const reply = await dispatch(session, { op: "window", action: op, app: name, placement }, armed.epoch, generation);
-    if (!reply) return null;
+    const reply = await dispatch(session, {
+      op: "window",
+      action: op,
+      ...(name ? { app: name } : {}),
+      ...((op === "tile" || op === "open" || op === "focus" || op === "new_window") && placement ? { placement } : {}),
+      ...(windowId != null ? { windowId } : {}),
+    }, armed.epoch, generation);
+    if (!reply || reply.appMissing === true) {
+      if (!throwOnMissing) return null;
+      if (!name) throw nativeProblem("window_missing");
+      const suggestions = Array.isArray(reply?.suggestions)
+        ? reply.suggestions.map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object" && typeof (item as { name?: unknown }).name === "string") {
+            return (item as { name: string }).name;
+          }
+          return "";
+        }).filter(Boolean)
+        : [];
+      const detail = suggestions.length
+        ? `No matching application "${name}". Closest installed apps: ${suggestions.join(", ")}.`
+        : `No matching application "${name}" is installed or running.`;
+      throw new CopilotError("copilot_invalid", detail);
+    }
     const pid = typeof reply.pid === "number" && Number.isFinite(reply.pid) ? reply.pid : undefined;
     const owner = typeof reply.owner === "string" && reply.owner ? reply.owner : undefined;
-    const windowId = typeof reply.windowId === "number" && Number.isFinite(reply.windowId) ? reply.windowId : undefined;
+    const resultWindowId = windowIdOf(reply.windowId);
+    const frame = rectOf(reply);
+    const region = isRegion(reply.region) ? reply.region : undefined;
     const resolvedApp = typeof reply.app === "string" && reply.app ? reply.app : name;
+    const keep = session.targetContext ? { profile: session.targetContext.profile, account: session.targetContext.account } : null;
     // Update target context when switching/opening apps, preserving any profile/account metadata.
-    session.targetContext = mergeTargetContext(
-      session.targetContext ? { profile: session.targetContext.profile, account: session.targetContext.account } : null,
-      { app: resolvedApp, ...(owner ? { owner } : {}), ...(pid ? { pid } : {}), ...(windowId ? { windowId } : {}) },
+    // A quit, closed, or minimized window is no longer an active target — clear stale app binding so
+    // subsequent scrolls/actions in another window never accidentally reopen a 0-window app!
+    // Intentionally omit `windowId` here so browser tab/sheet/navigation transitions never trigger false `copilot_target_changed` loops.
+    session.targetContext = op === "quit" || op === "close" || op === "minimize"
+      ? (keep?.profile || keep?.account ? mergeTargetContext(keep, {}) : null)
+      : mergeTargetContext(keep, {
+        app: resolvedApp,
+        ...(owner ? { owner } : {}),
+        ...(pid ? { pid } : {}),
+        ...(resultWindowId != null ? { windowId: resultWindowId } : {}),
+      });
+    session.targetContextPinned = false;
+    if (deps.onBarrier && (op === "focus" || op === "open" || op === "tile" || op === "new_window")) {
+      await deps.onBarrier("activation.confirmed", { op, app: resolvedApp, owner, pid, windowId: resultWindowId });
+      check(session, generation);
+    }
+    return {
+      submitted: true,
+      op,
+      app: resolvedApp,
+      ...(placement && (op === "tile" || op === "open" || op === "new_window") ? { placement } : {}),
+      ...(resultWindowId != null ? { windowId: resultWindowId } : {}),
+      ...(frame ? { frame } : {}),
+      ...(region ? { region } : {}),
+      ...(typeof reply.windowCount === "number" ? { windowCount: reply.windowCount } : {}),
+      targetContext: session.targetContext,
+      next: op === "quit" || op === "close"
+        ? "Done and verified. Look again before the next step."
+        : "The window is verified on screen. Look again before you use a position.",
+    };
+  }
+
+  /** Runs a helper process, killing it the moment the person takes over. Returns its stdout. */
+  async function execCancellable(session: Session, generation: number, file: string, execArgs: string[], timeout = 3_500): Promise<string> {
+    const ac = new AbortController();
+    const watcher = setInterval(() => {
+      if (session.generation !== generation || machine.session !== session) ac.abort();
+    }, 30);
+    try {
+      const { stdout } = await execFileAsync(file, execArgs, { timeout, signal: ac.signal });
+      return String(stdout);
+    } finally {
+      clearInterval(watcher);
+      check(session, generation);
+    }
+  }
+
+  /** Polls captures (of one exact window when given) until the picture differs from `beforeHash`, then lets it settle. */
+  async function waitForPictureChange(
+    session: Session,
+    generation: number,
+    beforeHash: string | null,
+    view: { displayId: number | null; scope: CopilotLookScope; windowId?: number },
+    maxWaitMs: number,
+  ): Promise<boolean> {
+    if (!beforeHash) {
+      await delay(Math.min(maxWaitMs, 550));
+      check(session, generation);
+      return false;
+    }
+    const deadline = Date.now() + maxWaitMs;
+    for (const wait of [220, 260, 320, 380, 450, 520, 600, 700]) {
+      if (Date.now() + wait > deadline) break;
+      await delay(wait);
+      check(session, generation);
+      const after = await capture(session, view.displayId, generation, undefined, view.scope, view.windowId).catch(() => null);
+      if (!after) continue;
+      after.acted = true;
+      if (digest(await readFile(after.screenshotPath)) !== beforeHash) {
+        await delay(300);
+        check(session, generation);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Opens a URL in a browser. With a `windowId`, that exact window is focused first, so the page lands in the window
+   * the caller meant. Returns once the window shows the navigation (or the wait ran out), never on a blind delay.
+   */
+  async function navigateStep(
+    session: Session,
+    step: Extract<CopilotBatchStep, { op: "navigate" }>,
+    generation: number,
+    view: { displayId: number | null; scope: CopilotLookScope },
+  ): Promise<{ changed: boolean; detail: string; windowId?: number; frame?: CopilotRect }> {
+    if (session.mode === "teach") throw new CopilotError("copilot_teach_no_input", "Teaching only draws.");
+    if (session.mode === "background") throw nativeProblem("focus_required");
+    const rawUrl = step.url.trim();
+    if (!rawUrl) throw new CopilotError("copilot_invalid", "navigate needs a URL.");
+    const targetUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+    const wantedWindow = windowIdOf(step.windowId);
+    if (step.windowId != null && wantedWindow == null) {
+      throw new CopilotError("copilot_invalid", "A windowId is a positive whole number from look.windows.");
+    }
+    // 1. The exact window comes to the front first: for Safari, "front window" below is then that window.
+    let target: CopilotWindowResult | null = null;
+    if (wantedWindow != null) {
+      target = await windowStep(session, { op: "focus", ...(step.app ? { app: step.app } : {}), windowId: wantedWindow }, generation, true);
+      await delay(120);
+      check(session, generation);
+    }
+    const ctxBrowserApp =
+      session.targetContext?.app &&
+      /^(?:safari|google chrome|chrome|chromium|brave browser|brave|microsoft edge|arc|firefox|zen|orion|vivaldi|opera)$/i.test(
+        session.targetContext.app,
+      )
+        ? session.targetContext.app
+        : undefined;
+    const openBrowserWin = session.look?.windows?.find((w) =>
+      /^(?:safari|google chrome|chrome|chromium|brave browser|brave|microsoft edge|arc|firefox|zen|orion|vivaldi|opera)$/i.test(
+        w.app || "",
+      ),
     );
-    return { submitted: true, op, app: resolvedApp, placement, targetContext: session.targetContext, next: "Check the window with a fresh look. The OS may still be applying the request." };
+    const browserApp = target?.app ?? (step.app || ctxBrowserApp || openBrowserWin?.app || "Safari");
+    const pinned = target?.windowId ?? wantedWindow;
+    const openInNewTab = step.newTab === true;
+    const result = (changed: boolean, url: string, r: CopilotWindowResult | null) => ({
+      changed,
+      detail: `${r?.app ?? browserApp}${openInNewTab ? " [newTab]" : ""} -> ${url}${r ? ` ${windowTag(r)}` : ""}`,
+      ...(r?.windowId != null ? { windowId: r.windowId } : {}),
+      ...(r?.frame ? { frame: r.frame } : {}),
+    });
+
+    // 2. Native macOS AppleScript browser adapter (Safari + Chromium family: Chrome, Brave, Edge, Arc).
+    // Supports BOTH same-tab (`newTab: false`) and new-tab (`newTab: true`) navigation on exact or front windows,
+    // waiting for URL + non-placeholder title reflection before returning.
+    const AS_BROWSERS: Record<string, { app: string; dialect: "safari" | "chromium" }> = {
+      safari: { app: "Safari", dialect: "safari" },
+      "google chrome": { app: "Google Chrome", dialect: "chromium" },
+      chrome: { app: "Google Chrome", dialect: "chromium" },
+      "brave browser": { app: "Brave Browser", dialect: "chromium" },
+      brave: { app: "Brave Browser", dialect: "chromium" },
+      "microsoft edge": { app: "Microsoft Edge", dialect: "chromium" },
+      edge: { app: "Microsoft Edge", dialect: "chromium" },
+      arc: { app: "Arc", dialect: "chromium" },
+    };
+    const asBrowser = platform === "darwin" ? AS_BROWSERS[browserApp.trim().toLowerCase()] : undefined;
+    if (asBrowser) {
+      const quotedApp = JSON.stringify(asBrowser.app);
+      const quotedUrl = JSON.stringify(targetUrl);
+      const isSafari = asBrowser.dialect === "safari";
+      const tabRef = isSafari ? "current tab" : "active tab";
+      const titleProp = isSafari ? "name" : "title";
+      const pickWinLines =
+        pinned != null
+          ? isSafari
+            ? ["  try", `    set targetWin to first window whose id is ${pinned}`, "  on error", '    return "__WINDOW_MISSING__"', "  end try"]
+            : ["  try", `    set targetWin to first window whose id is ${pinned}`, "  on error", "    set targetWin to front window", "  end try"]
+          : ["  set targetWin to front window"];
+      const emptyWinLines = isSafari
+        ? [`    make new document with properties {URL:${quotedUrl}}`]
+        : ["    set targetWin to make new window", `    set URL of active tab of targetWin to ${quotedUrl}`];
+      const navLines = openInNewTab
+        ? (isSafari
+          ? ["  tell targetWin", `    set newTab to make new tab with properties {URL:${quotedUrl}}`, "    set current tab to newTab", "  end tell"]
+          : [`  make new tab at end of tabs of targetWin with properties {URL:${quotedUrl}}`])
+        : [`  set URL of ${tabRef} of targetWin to ${quotedUrl}`];
+      const setScript = [
+        `tell application ${quotedApp}`,
+        ...(pinned == null ? ["  activate"] : []),
+        "  if (count of windows) = 0 then",
+        ...emptyWinLines,
+        '    return "" & linefeed & ""',
+        "  end if",
+        ...pickWinLines,
+        '  set beforeUrl to ""',
+        '  set beforeName to ""',
+        "  try",
+        `    set u to URL of ${tabRef} of targetWin`,
+        "    if u is not missing value then set beforeUrl to u",
+        `    set n to ${titleProp} of ${tabRef} of targetWin`,
+        "    if n is not missing value then set beforeName to n",
+        "  end try",
+        ...navLines,
+        "  return beforeUrl & linefeed & beforeName",
+        "end tell",
+      ].join("\n");
+      const readScript = [
+        `tell application ${quotedApp}`,
+        '  if (count of windows) = 0 then return ""',
+        ...pickWinLines,
+        '  set u to ""',
+        '  set n to ""',
+        "  try",
+        `    set v to URL of ${tabRef} of targetWin`,
+        "    if v is not missing value then set u to v",
+        `    set m to ${titleProp} of ${tabRef} of targetWin`,
+        "    if m is not missing value then set n to m",
+        "  end try",
+        "  return u & linefeed & n",
+        "end tell",
+      ].join("\n");
+      const lines = (out: string) => {
+        const [url = "", name = ""] = out.replace(/\r/g, "").replace(/\n$/, "").split("\n");
+        return { url: url.trim(), name: name.trim() };
+      };
+      let before: { url: string; name: string } | null = null;
+      let windowMissing = false;
+      try {
+        const rawOut = await execCancellable(session, generation, "/usr/bin/osascript", ["-e", setScript]);
+        if (rawOut.trim() === "__WINDOW_MISSING__") windowMissing = true;
+        else before = lines(rawOut);
+      } catch {
+        check(session, generation);
+        before = null; // Fall back to keyboard Cmd+T / Cmd+L below if Automation permission is denied or dialect differs.
+      }
+      if (windowMissing) throw nativeProblem("window_missing");
+      if (before) {
+        const deadline = Date.now() + Math.min(Math.max(step.waitMs ?? (isSafari ? 1_800 : 2_000), 300), 6_000);
+        let reflectedAt: number | null = null;
+        let current = before;
+        while (Date.now() < deadline) {
+          await delay(140);
+          check(session, generation);
+          const read = await execCancellable(session, generation, "/usr/bin/osascript", ["-e", readScript], 1_500).catch(() => null);
+          check(session, generation);
+          if (read == null) continue;
+          current = lines(read);
+          if (reflectedAt == null && urlReflects(current.url, targetUrl, before.url)) reflectedAt = Date.now();
+          if (reflectedAt != null) {
+            const since = Date.now() - reflectedAt;
+            const isBareHostTitle = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/?$/i.test(current.name);
+            const titled = !!current.name && !isBareHostTitle && current.name !== before.name && current.name !== current.url && !/^(untitled|loading|new tab)/i.test(current.name);
+            if (since >= 350 && (titled || since >= 900)) break;
+          }
+        }
+        if (reflectedAt != null && Date.now() - reflectedAt < 350) {
+          await delay(350 - (Date.now() - reflectedAt));
+          check(session, generation);
+        }
+        const r = target ?? await windowStep(session, { op: "focus", app: asBrowser.app }, generation).catch(() => null);
+        return result(reflectedAt != null, current.url || targetUrl, r);
+      }
+    }
+
+    // 4. Any browser, or an exact window: open a new tab (if requested) + address bar by keyboard, in the focused window.
+    let r = target;
+    if (!r) {
+      r = await windowStep(session, { op: "open", app: browserApp }, generation);
+      if (!r) throw nativeProblem("app_missing");
+      await delay(140);
+    }
+    const pinnedNow = r.windowId ?? pinned;
+    const navBound: BoundTarget = {
+      app: r.app || browserApp,
+      ...(r.targetContext?.owner ? { owner: r.targetContext.owner } : {}),
+      ...(r.targetContext?.pid ? { pid: r.targetContext.pid } : {}),
+      ...(pinnedNow != null ? { windowId: pinnedNow } : {}),
+    };
+    const navMod = platform === "darwin" ? "cmd" : "control";
+    const beforeCap = await capture(session, view.displayId, generation, undefined, view.scope, pinnedNow).catch(() => null);
+    const beforeHash = beforeCap ? digest(await readFile(beforeCap.screenshotPath)) : null;
+    if (openInNewTab) {
+      await perform(session, { op: "press", key: "t", modifiers: [navMod], intent: `open new tab in ${browserApp}` }, generation, undefined, navBound);
+      await delay(150);
+    }
+    await perform(session, { op: "press", key: "l", modifiers: [navMod], intent: `focus address bar in ${browserApp}` }, generation, undefined, navBound);
+    await delay(75);
+    await perform(session, { op: "type", text: targetUrl, intent: `enter URL ${targetUrl}` }, generation, undefined, navBound);
+    await delay(40);
+    await perform(session, { op: "press", key: "return", intent: `navigate to ${targetUrl}` }, generation, undefined, navBound);
+    const changed = await waitForPictureChange(session, generation, beforeHash, { ...view, windowId: pinnedNow }, Math.min(Math.max(step.waitMs ?? 2_200, 300), 6_000));
+    return result(changed, targetUrl, r);
+  }
+
+  /**
+   * Universal fire-all-then-wait-once pipeline for 2+ consecutive distinct-window `navigate` steps
+   * across ANY browser (Safari, Chrome, Brave, Edge, Arc, Firefox, Dia, LabBrowser, Windows/Linux).
+   * Fires all navigations back-to-back with zero inter-window blocking wait, then waits ONCE while
+   * all N pages load concurrently over the network!
+   */
+  async function navigatePipelinedBatch(
+    session: Session,
+    navItems: ReadonlyArray<{
+      stepIndex: number;
+      step: Extract<CopilotBatchStep, { op: "navigate" }>;
+      windowId: number;
+      browserApp: string;
+      targetUrl: string;
+    }>,
+    generation: number,
+    view: { displayId: number | null; scope: CopilotLookScope },
+  ): Promise<CopilotBatchStepResult[] | null> {
+    if (navItems.length < 2) return null;
+    const t0 = Date.now();
+    const rs = "\u001e";
+    const sep = "\u001f";
+    const allSafari = platform === "darwin" && navItems.every((it) => /^safari$/i.test(it.browserApp));
+
+    const parseSnapshot = (raw: string) => {
+      const map = new Map<number, { ok: boolean; url: string; name: string }>();
+      for (const rec of raw.split(rs)) {
+        if (!rec) continue;
+        const parts = rec.split(sep);
+        if (parts.length < 4) continue;
+        const wid = Number(parts[0]);
+        if (!Number.isInteger(wid) || wid <= 0) continue;
+        map.set(wid, {
+          ok: parts[1] === "1",
+          url: (parts[2] ?? "").replace(/\s+/g, "").trim(),
+          name: (parts[3] ?? "").replace(/\s+/g, " ").trim(),
+        });
+      }
+      return map;
+    };
+
+    // Fast native browser adapter when all targets expose Safari AppleScript tab APIs.
+    if (allSafari) {
+      const setLines = [
+        "set rs to character id 30",
+        "set sep to character id 31",
+        'set out to ""',
+        'tell application "Safari"',
+      ];
+      for (const item of navItems) {
+        const quoted = JSON.stringify(item.targetUrl);
+        setLines.push(
+          "  try",
+          `    set tw to first window whose id is ${item.windowId}`,
+          '    set bUrl to ""',
+          '    set bName to ""',
+          "    try",
+          "      set u to URL of current tab of tw",
+          "      if u is not missing value then set bUrl to u",
+          "      set n to name of current tab of tw",
+          "      if n is not missing value then set bName to n",
+          "    end try",
+          ...(item.step.newTab === true
+            ? [
+              "    tell tw",
+              `      set nt to make new tab with properties {URL:${quoted}}`,
+              "      set current tab to nt",
+              "    end tell",
+            ]
+            : [`    set URL of current tab of tw to ${quoted}`]),
+          `    set out to out & ${item.windowId} & sep & "1" & sep & bUrl & sep & bName & rs`,
+          "  on error",
+          `    set out to out & ${item.windowId} & sep & "0" & sep & "" & sep & "" & rs`,
+          "  end try",
+        );
+      }
+      setLines.push("end tell", "return out");
+
+      let beforeRaw: string | null = null;
+      try {
+        beforeRaw = await execCancellable(session, generation, "/usr/bin/osascript", ["-e", setLines.join("\n")], 3_000);
+      } catch {
+        check(session, generation);
+        beforeRaw = null;
+      }
+      const beforeMap = beforeRaw ? parseSnapshot(beforeRaw) : null;
+      if (beforeMap && navItems.every((item) => beforeMap.get(item.windowId)?.ok)) {
+        const readLines = [
+          "set rs to character id 30",
+          "set sep to character id 31",
+          'set out to ""',
+          'tell application "Safari"',
+        ];
+        for (const item of navItems) {
+          readLines.push(
+            "  try",
+            `    set tw to first window whose id is ${item.windowId}`,
+            '    set u to ""',
+            '    set n to ""',
+            "    try",
+            "      set v to URL of current tab of tw",
+            "      if v is not missing value then set u to v",
+            "      set m to name of current tab of tw",
+            "      if m is not missing value then set n to m",
+            "    end try",
+            `    set out to out & ${item.windowId} & sep & "1" & sep & u & sep & n & rs`,
+            "  on error",
+            `    set out to out & ${item.windowId} & sep & "0" & sep & "" & sep & "" & rs`,
+            "  end try",
+          );
+        }
+        readLines.push("end tell", "return out");
+        const readScript = readLines.join("\n");
+
+        const maxWait = Math.min(Math.max(...navItems.map((it) => it.step.waitMs ?? 2_200), 500), 6_000);
+        const deadline = Date.now() + maxWait;
+        const reflectedAt = new Map<number, number>();
+        const currentMap = new Map(beforeMap);
+
+        while (Date.now() < deadline) {
+          await delay(140);
+          check(session, generation);
+          const raw = await execCancellable(session, generation, "/usr/bin/osascript", ["-e", readScript], 1_800).catch(() => null);
+          check(session, generation);
+          if (raw == null) continue;
+          const snap = parseSnapshot(raw);
+          let allReady = true;
+          for (const item of navItems) {
+            const cur = snap.get(item.windowId);
+            const prev = beforeMap.get(item.windowId)!;
+            if (cur) currentMap.set(item.windowId, cur);
+            const eff = cur ?? prev;
+            if (!reflectedAt.has(item.windowId) && urlReflects(eff.url, item.targetUrl, prev.url)) {
+              reflectedAt.set(item.windowId, Date.now());
+            }
+            const refTs = reflectedAt.get(item.windowId);
+            if (refTs == null) {
+              allReady = false;
+            } else {
+              const since = Date.now() - refTs;
+              const titled = !!eff.name && eff.name !== prev.name && eff.name !== eff.url && !/^(untitled|loading)/i.test(eff.name);
+              if (since < 350 || (!titled && since < 900)) allReady = false;
+            }
+          }
+          if (allReady) break;
+        }
+
+        const minRef = reflectedAt.size === navItems.length ? Math.max(...reflectedAt.values()) : null;
+        if (minRef != null && Date.now() - minRef < 350) {
+          await delay(350 - (Date.now() - minRef));
+          check(session, generation);
+        }
+
+        const totalMs = Date.now() - t0;
+        const lookWins = session.look?.windows ?? [];
+        return navItems.map((item) => {
+          const cur = currentMap.get(item.windowId);
+          const win = lookWins.find((w) => w.windowId === item.windowId);
+          const frame = win ? { x: win.x, y: win.y, width: win.width, height: win.height } : undefined;
+          return {
+            step: item.stepIndex,
+            op: "navigate" as const,
+            ok: true,
+            ms: totalMs,
+            changed: reflectedAt.has(item.windowId),
+            detail: `Safari${item.step.newTab ? " [newTab]" : ""} -> ${cur?.url || item.targetUrl} [wid=${item.windowId}${win ? ` @ ${win.region} ${Math.round(win.width)}x${Math.round(win.height)}` : ""}]`,
+            windowId: item.windowId,
+            ...(frame ? { frame } : {}),
+          };
+        });
+      }
+    }
+
+    // Universal browser pipeline (Chrome, Brave, Edge, Arc, Firefox, Dia, Zen, LabBrowser, Windows/Linux):
+    // Phase 1: fire ALL navigations back-to-back without per-window 2s waits.
+    // Phase 2: ONE shared display settle wait while all pages load concurrently!
+    const beforeCap = await capture(session, view.displayId, generation, undefined, "display").catch(() => null);
+    const beforeHash = beforeCap ? digest(await readFile(beforeCap.screenshotPath)) : null;
+    const navMod = platform === "darwin" ? "cmd" : "control";
+    const targets: Array<CopilotWindowResult | null> = [];
+
+    for (const item of navItems) {
+      check(session, generation);
+      let firedViaAdapter = false;
+      const isChromium = platform === "darwin" && /^(?:google chrome|brave browser|microsoft edge)$/i.test(item.browserApp);
+      if (isChromium) {
+        const quotedApp = JSON.stringify(item.browserApp);
+        const quotedUrl = JSON.stringify(item.targetUrl);
+        const script = [
+          `tell application ${quotedApp}`,
+          `  set tw to first window whose id is ${item.windowId}`,
+          ...(item.step.newTab === true
+            ? [`  make new tab at end of tabs of tw with properties {URL:${quotedUrl}}`]
+            : [`  set URL of active tab of tw to ${quotedUrl}`]),
+          "end tell",
+        ].join("\n");
+        firedViaAdapter = await execCancellable(session, generation, "/usr/bin/osascript", ["-e", script], 1_500)
+          .then(() => true)
+          .catch(() => false);
+      }
+      if (!firedViaAdapter) {
+        const r = await windowStep(
+          session,
+          { op: "focus", ...(item.step.app ? { app: item.step.app } : {}), windowId: item.windowId },
+          generation,
+          true,
+        );
+        targets.push(r);
+        await delay(90);
+        const itemBound: BoundTarget = {
+          app: r?.app || item.browserApp,
+          ...(r?.targetContext?.owner ? { owner: r.targetContext.owner } : {}),
+          ...(r?.targetContext?.pid ? { pid: r.targetContext.pid } : {}),
+          windowId: r?.windowId ?? item.windowId,
+        };
+        if (item.step.newTab === true) {
+          await perform(session, { op: "press", key: "t", modifiers: [navMod], intent: `open new tab in ${item.browserApp}` }, generation, undefined, itemBound);
+          await delay(120);
+        }
+        await perform(session, { op: "press", key: "l", modifiers: [navMod], intent: `focus address bar in ${item.browserApp}` }, generation, undefined, itemBound);
+        await delay(60);
+        await perform(session, { op: "type", text: item.targetUrl, intent: `enter URL ${item.targetUrl}` }, generation, undefined, itemBound);
+        await delay(30);
+        await perform(session, { op: "press", key: "return", intent: `navigate to ${item.targetUrl}` }, generation, undefined, itemBound);
+      } else {
+        targets.push(null);
+      }
+    }
+
+    const maxWait = Math.min(Math.max(...navItems.map((it) => it.step.waitMs ?? 2_000), 600), 5_000);
+    const changed = await waitForPictureChange(session, generation, beforeHash, { displayId: view.displayId, scope: "display" }, maxWait);
+    const totalMs = Date.now() - t0;
+    const lookWins = session.look?.windows ?? [];
+    return navItems.map((item, idx) => {
+      const r = targets[idx] ?? null;
+      const win = lookWins.find((w) => w.windowId === item.windowId);
+      const frame = r?.frame ?? (win ? { x: win.x, y: win.y, width: win.width, height: win.height } : undefined);
+      return {
+        step: item.stepIndex,
+        op: "navigate" as const,
+        ok: true,
+        ms: totalMs,
+        changed,
+        detail: `${r?.app ?? item.browserApp}${item.step.newTab ? " [newTab]" : ""} -> ${item.targetUrl} [wid=${item.windowId}${win ? ` @ ${win.region} ${Math.round(win.width)}x${Math.round(win.height)}` : ""}]`,
+        windowId: item.windowId,
+        ...(frame ? { frame } : {}),
+      };
+    });
+  }
+
+  /**
+   * Switches to 1-based tab `index` inside a window: native AppleScript adapter for Safari/Chromium
+   * on macOS (~25ms, zero tab-bar misclicks), universal Cmd+1..9 / Ctrl+1..9 fallback for every other tabbed app!
+   */
+  async function switchTabStep(
+    session: Session,
+    step: Extract<CopilotBatchStep, { op: "switch_tab" }>,
+    generation: number,
+  ): Promise<{ detail: string; windowId?: number }> {
+    if (session.mode === "teach") throw new CopilotError("copilot_teach_no_input", "Teaching only draws.");
+    if (session.mode === "background") throw nativeProblem("focus_required");
+    const idx = Math.max(1, Math.min(99, Math.floor(step.index)));
+    const wantedWindow = windowIdOf(step.windowId);
+    const lookWins = session.look?.windows ?? [];
+    const matchedWin = wantedWindow != null ? lookWins.find((w) => w.windowId === wantedWindow) : undefined;
+    const targetApp = step.app || matchedWin?.app || session.targetContext?.app || "";
+
+    if (platform === "darwin" && /^safari$/i.test(targetApp)) {
+      const pick = wantedWindow != null
+        ? [`  try`, `    set tw to first window whose id is ${wantedWindow}`, `  on error`, `    return "__WINDOW_MISSING__"`, `  end try`]
+        : [`  set tw to front window`];
+      const script = [
+        'tell application "Safari"',
+        ...pick,
+        `  set current tab of tw to tab ${idx} of tw`,
+        '  return "ok"',
+        "end tell",
+      ].join("\n");
+      const out = await execCancellable(session, generation, "/usr/bin/osascript", ["-e", script], 1_500)
+        .then((s) => s.trim())
+        .catch(() => "");
+      if (out === "__WINDOW_MISSING__") throw nativeProblem("window_missing");
+      if (out === "ok") {
+        return { detail: `Safari tab #${idx}${wantedWindow != null ? ` [wid=${wantedWindow}]` : ""}`, ...(wantedWindow != null ? { windowId: wantedWindow } : {}) };
+      }
+    } else if (platform === "darwin" && /^(?:google chrome|brave browser|microsoft edge)$/i.test(targetApp)) {
+      const quotedApp = JSON.stringify(targetApp);
+      // Chromium AppleScript window IDs are internal SessionIDs, not Quartz CGWindowIDs:
+      // if targeting a specific Quartz window that isn't already focused, focus it first so `front window` is exact.
+      if (wantedWindow != null && matchedWin && !matchedWin.focused) {
+        await windowStep(session, { op: "focus", app: targetApp, windowId: wantedWindow }, generation, false).catch(() => undefined);
+        await delay(90);
+      }
+      const pick = wantedWindow != null
+        ? ["  try", `    set tw to first window whose id is ${wantedWindow}`, "  on error", "    set tw to front window", "  end try"]
+        : ["  set tw to front window"];
+      const script = [
+        `tell application ${quotedApp}`,
+        ...pick,
+        `  set active tab index of tw to ${idx}`,
+        '  return "ok"',
+        "end tell",
+      ].join("\n");
+      const out = await execCancellable(session, generation, "/usr/bin/osascript", ["-e", script], 1_500)
+        .then((s) => s.trim())
+        .catch(() => "");
+      if (out === "ok") {
+        return { detail: `${targetApp} tab #${idx}${wantedWindow != null ? ` [wid=${wantedWindow}]` : ""}`, ...(wantedWindow != null ? { windowId: wantedWindow } : {}) };
+      }
+    }
+
+    // Universal fallback for every tabbed app (Firefox, Arc, Dia, Finder, Terminal, VS Code, Windows/Linux):
+    let focusedWin: CopilotWindowResult | null = null;
+    if (wantedWindow != null || targetApp) {
+      focusedWin = await windowStep(session, { op: "focus", ...(targetApp ? { app: targetApp } : {}), ...(wantedWindow != null ? { windowId: wantedWindow } : {}) }, generation, true);
+      await delay(90);
+    }
+    const tabBound: BoundTarget | null = focusedWin || wantedWindow != null
+      ? {
+        app: focusedWin?.app || targetApp || undefined,
+        owner: focusedWin?.targetContext?.owner,
+        pid: focusedWin?.targetContext?.pid,
+        windowId: focusedWin?.windowId ?? wantedWindow,
+      }
+      : null;
+    const navMod = platform === "darwin" ? "cmd" : "control";
+    await perform(session, { op: "press", key: String(Math.min(idx, 9)), modifiers: [navMod], intent: `switch to tab ${idx}` }, generation, undefined, tabBound);
+    await delay(80);
+    return {
+      detail: `${targetApp || "window"} tab #${idx}${wantedWindow != null ? ` [wid=${wantedWindow}]` : ""}`,
+      ...(wantedWindow != null ? { windowId: wantedWindow } : {}),
+    };
   }
 
   /** Assist: between steps the person may use the mouse again. The gate is shut first, and the next step arms it anew. */
@@ -1292,9 +2480,388 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   function input(call: CopilotCall, args: CopilotInputArgs): Promise<CopilotInputResult> {
     const session = sessionOf(call);
     return inTurn(session, async (generation) => ({
-      done: true as const, op: args.op, reviewed: await perform(session, args, generation),
+      done: true as const, op: args.op, reviewed: (await perform(session, args, generation)).reviewed,
       next: "Look again before you use another position: the screen may have changed.",
     }));
+  }
+
+  /**
+   * Executes multiple screen-control steps in one in-process turn without extra LLM round-trips.
+   * Every step still flows through `copilotRisk`, atomic shared-memory `gate`, and voice/human takeover checks.
+   */
+  function batch(
+    call: CopilotCall,
+    args: {
+      steps: ReadonlyArray<CopilotBatchStep>;
+      stopOnError?: boolean;
+      finalLook?: boolean;
+      scope?: CopilotLookScope;
+      displayId?: number | null;
+      /** Pins `look` steps and the final look to one exact window. */
+      windowId?: number;
+    },
+  ): Promise<CopilotBatchResult> {
+    const session = sessionOf(call);
+    const steps = Array.isArray(args.steps) ? args.steps.slice(0, 48) : [];
+    const stopOnError = args.stopOnError !== false;
+    return inTurn(session, async (generation) => {
+      const tStart = Date.now();
+      const results: CopilotBatchStepResult[] = [];
+      // Durable target binding for this batch: initialized from explicit `args.windowId` or a `scope === "window"`
+      // capture (so pointer/keyboard actions calculated from a specific window can NEVER spill into another app!).
+      const resolveWindowMeta = (wid: number | undefined): BoundTarget | null => {
+        if (wid == null) return null;
+        const w = session.look?.windows?.find((win) => win.windowId === wid);
+        return w
+          ? { app: w.app || undefined, owner: w.owner || undefined, pid: w.pid, windowId: w.windowId }
+          : { windowId: wid };
+      };
+      // Durable target binding for this batch: when acting on coordinates from a `scope === "window"` capture,
+      // bind to THAT captured window (not `args.windowId`, which pins the *post-batch* finalLook window!).
+      let batchBound: BoundTarget | null =
+        session.look?.scope === "window" && (session.look.windowId != null || session.look.owner || session.look.pid != null)
+          ? {
+            owner: session.look.owner,
+            pid: session.look.pid,
+            windowId: session.look.windowId,
+          }
+          : (args.windowId != null ? resolveWindowMeta(args.windowId) : null);
+
+      for (let i = 0; i < steps.length; i++) {
+        check(session, generation);
+        const step = steps[i]!;
+        const tStep = Date.now();
+        try {
+          if (isWindowOp(step.op)) {
+            const windowArgs = step as Extract<CopilotBatchStep, { op: CopilotWindowArgs["op"] }>;
+            let r = await windowStep(session, { op: windowArgs.op, app: windowArgs.app, placement: windowArgs.placement, windowId: windowArgs.windowId }, generation, true);
+            if (!r) throw nativeProblem("app_missing");
+            // Windows/Linux parity: if `open` or `new_window` carried `placement`, follow with `tile` on non-darwin.
+            if (platform !== "darwin" && (windowArgs.op === "open" || windowArgs.op === "new_window") && windowArgs.placement && r.windowId != null) {
+              const tiled = await windowStep(session, { op: "tile", app: r.app, placement: windowArgs.placement, windowId: r.windowId }, generation, false).catch(() => null);
+              if (tiled) r = tiled;
+            }
+            // Update durable batch target binding on explicit window transitions!
+            if (r.op === "quit" || r.op === "close" || r.op === "minimize") {
+              batchBound = null;
+            } else {
+              batchBound = {
+                app: r.app,
+                owner: r.targetContext?.owner,
+                pid: r.targetContext?.pid,
+                windowId: r.windowId,
+              };
+            }
+            // Brief settle (native helper already verified the window appeared/moved on screen).
+            if (r.op !== "quit" && r.op !== "close") await delay(r.op === "open" || r.op === "new_window" ? 80 : 35);
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep, detail: windowDetail(r.app, r),
+              ...(r.windowId != null ? { windowId: r.windowId } : {}), ...(r.frame ? { frame: r.frame } : {}),
+            });
+          } else if (step.op === "navigate") {
+            // Coalesce consecutive navigate steps targeting distinct windowIds into a universal fire-all-then-wait-once pipeline!
+            const lookWins = session.look?.windows ?? [];
+            const seenWids = new Set<number>();
+            const parallelRun: Array<{
+              stepIndex: number;
+              step: Extract<CopilotBatchStep, { op: "navigate" }>;
+              windowId: number;
+              browserApp: string;
+              targetUrl: string;
+            }> = [];
+            for (let j = i; j < steps.length; j++) {
+              const cand = steps[j]!;
+              if (cand.op !== "navigate") break;
+              const wid = windowIdOf(cand.windowId);
+              const rawUrl = cand.url.trim();
+              if (wid == null || !rawUrl || seenWids.has(wid)) break;
+              const browserApp = cand.app || lookWins.find((w) => w.windowId === wid)?.app || session.targetContext?.app || "Safari";
+              seenWids.add(wid);
+              parallelRun.push({
+                stepIndex: j,
+                step: cand,
+                windowId: wid,
+                browserApp,
+                targetUrl: /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`,
+              });
+            }
+            if (parallelRun.length >= 2) {
+              const parRes = await navigatePipelinedBatch(session, parallelRun, generation, {
+                displayId: args.displayId ?? null,
+                scope: args.scope ?? "auto",
+              });
+              if (parRes) {
+                results.push(...parRes);
+                const lastNav = parRes[parRes.length - 1];
+                if (lastNav?.windowId != null) batchBound = resolveWindowMeta(lastNav.windowId);
+                i += parallelRun.length - 1;
+                continue;
+              }
+            }
+            const nav = await navigateStep(session, step, generation, { displayId: args.displayId ?? null, scope: args.scope ?? "auto" });
+            if (nav.windowId != null) {
+              batchBound = resolveWindowMeta(nav.windowId) ?? { windowId: nav.windowId, app: step.app };
+            }
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep, changed: nav.changed, detail: nav.detail,
+              ...(nav.windowId != null ? { windowId: nav.windowId } : {}), ...(nav.frame ? { frame: nav.frame } : {}),
+            });
+          } else if (step.op === "switch_tab") {
+            const sw = await switchTabStep(session, step, generation);
+            if (sw.windowId != null) {
+              batchBound = resolveWindowMeta(sw.windowId) ?? batchBound;
+              // Safari/Chrome AppleScript tab switching runs in the background without raising the window;
+              // if a subsequent step in this batch clicks/drags/types into it, focus it first so an overlapping
+              // window (like CanaryChat or DAEX) can never intercept the input!
+              const hasFollowupInput = steps.slice(i + 1).some((n) => n.op === "click" || n.op === "drag" || n.op === "type" || n.op === "press");
+              if (hasFollowupInput) {
+                await windowStep(session, { op: "focus", ...(step.app ? { app: step.app } : {}), windowId: sw.windowId }, generation, true);
+                await delay(60);
+              }
+            }
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep, detail: sw.detail,
+              ...(sw.windowId != null ? { windowId: sw.windowId } : {}),
+            });
+          } else if (step.op === "click") {
+            const res = await perform(session, {
+              op: "click",
+              target: step.target,
+              button: step.button,
+              count: step.count,
+              modifiers: step.modifiers,
+              intent: step.intent,
+            }, generation, undefined, batchBound);
+            // Lock subsequent type/press in this batch to the verified clicked window!
+            if (res.targetWindowId != null || res.targetPid != null) {
+              batchBound = {
+                ...(batchBound ?? {}),
+                ...(res.targetOwner ? { owner: res.targetOwner } : {}),
+                ...(res.targetPid != null ? { pid: res.targetPid } : {}),
+                ...(res.targetWindowId != null ? { windowId: res.targetWindowId } : {}),
+              };
+            }
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep, reviewed: res.reviewed,
+              ...(res.targetWindowId != null ? { targetWindowId: res.targetWindowId } : {}),
+              ...(res.targetOwner ? { targetOwner: res.targetOwner } : {}),
+            });
+          } else if (step.op === "hover") {
+            const res = await perform(session, {
+              op: "hover",
+              target: step.target,
+              intent: step.intent,
+            }, generation, undefined, batchBound);
+            await delay(120);
+            check(session, generation);
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep, reviewed: res.reviewed,
+              ...(res.targetWindowId != null ? { targetWindowId: res.targetWindowId } : {}),
+              ...(res.targetOwner ? { targetOwner: res.targetOwner } : {}),
+            });
+          } else if (step.op === "type") {
+            const res = await perform(session, { op: "type", text: step.text, intent: step.intent }, generation, undefined, batchBound);
+            // When another step immediately follows `type` in the same batch (e.g. click next field or Tab),
+            // let macOS IMK/WebKit finish flushing queued Unicode keystrokes so trailing chars never spill!
+            if (i + 1 < steps.length) {
+              await delay(140);
+              check(session, generation);
+            }
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep, reviewed: res.reviewed,
+              detail: `len=${step.text.length}${res.targetWindowId != null ? ` wid=${res.targetWindowId}` : ""}${res.targetOwner ? ` owner=${res.targetOwner}` : ""}`,
+              ...(res.targetWindowId != null ? { targetWindowId: res.targetWindowId } : {}),
+              ...(res.targetOwner ? { targetOwner: res.targetOwner } : {}),
+            });
+          } else if (step.op === "press") {
+            const res = await perform(session, { op: "press", key: step.key, modifiers: step.modifiers, intent: step.intent }, generation, undefined, batchBound);
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep, reviewed: res.reviewed,
+              detail: `key=${step.modifiers?.length ? `${step.modifiers.join("+")}+` : ""}${step.key}${res.targetWindowId != null ? ` wid=${res.targetWindowId}` : ""}${res.targetOwner ? ` owner=${res.targetOwner}` : ""}`,
+              ...(res.targetWindowId != null ? { targetWindowId: res.targetWindowId } : {}),
+              ...(res.targetOwner ? { targetOwner: res.targetOwner } : {}),
+            });
+          } else if (step.op === "scroll") {
+            const curLook = session.look ?? await takeLook(session, args.displayId ?? null, generation, args.scope ?? "auto");
+            // Auto-focus ONLY the exact currently-captured window when it is visibly unfocused (never a stale
+            // closed `session.targetContext.app`, which on macOS would reopen a 0-window app like Safari!).
+            if (step.autoFocus !== false && curLook.windowId != null) {
+              const curWin = curLook.windows?.find((w) => w.windowId === curLook.windowId);
+              if (curWin && !curWin.focused) {
+                await windowStep(session, { op: "focus", windowId: curLook.windowId }, generation).catch(() => undefined);
+                await delay(80);
+              }
+            }
+            const beforeHash = digest(await readFile(curLook.screenshotPath));
+            const target: CopilotTarget = step.target ?? { x: Math.round(curLook.width / 2), y: Math.round(curLook.height / 2) };
+            const res = await perform(session, {
+              op: "scroll",
+              target,
+              dx: step.dx ?? 0,
+              dy: step.dy ?? 8,
+              intent: step.intent,
+            }, generation, undefined, batchBound);
+            await delay(140);
+            const afterCap = await capture(session, curLook.displayId, generation, undefined, args.scope ?? "auto").catch(() => null);
+            const changed = afterCap ? digest(await readFile(afterCap.screenshotPath)) !== beforeHash : undefined;
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep, reviewed: res.reviewed, changed,
+              ...(res.targetWindowId != null ? { targetWindowId: res.targetWindowId } : {}),
+              ...(res.targetOwner ? { targetOwner: res.targetOwner } : {}),
+            });
+          } else if (step.op === "drag") {
+            const res = await perform(session, { op: "drag", points: step.points, modifiers: step.modifiers, intent: step.intent }, generation, undefined, batchBound);
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep, reviewed: res.reviewed,
+              ...(res.targetWindowId != null ? { targetWindowId: res.targetWindowId } : {}),
+              ...(res.targetOwner ? { targetOwner: res.targetOwner } : {}),
+            });
+          } else if (step.op === "ring" || step.op === "arrow" || step.op === "ripple") {
+            const ann = await draw(session, {
+              kind: step.op,
+              target: step.target,
+              width: step.width,
+              height: step.height,
+              label: step.label,
+              tone: step.tone,
+              id: step.id,
+            }, generation);
+            results.push({ step: i, op: step.op, ok: ann.visible, ms: Date.now() - tStep, detail: ann.id ?? ann.state });
+          } else if (step.op === "say") {
+            session.native.stage({ type: "say", label: step.label, displayId: session.look?.displayId });
+            results.push({ step: i, op: step.op, ok: true, ms: Date.now() - tStep, detail: step.label });
+          } else if (step.op === "clear") {
+            session.native.stage(step.id ? { type: "clear", id: step.id } : { type: "clear" });
+            results.push({ step: i, op: step.op, ok: true, ms: Date.now() - tStep });
+          } else if (step.op === "wait") {
+            await delay(Math.min(Math.max(step.ms, 20), 5_000));
+            results.push({ step: i, op: step.op, ok: true, ms: Date.now() - tStep });
+          } else if (step.op === "settle") {
+            const maxMs = Math.min(Math.max(step.timeoutMs ?? 1500, 150), 5_000);
+            const deadline = Date.now() + maxMs;
+            let prevHash: string | null = null;
+            let changed = false;
+            while (Date.now() < deadline) {
+              await delay(220);
+              check(session, generation);
+              const snap = await capture(session, args.displayId ?? session.look?.displayId ?? null, generation, undefined, args.scope ?? "auto").catch(() => null);
+              if (!snap) break;
+              const h = digest(await readFile(snap.screenshotPath));
+              if (prevHash && h === prevHash) break;
+              if (prevHash && h !== prevHash) changed = true;
+              prevHash = h;
+            }
+            results.push({ step: i, op: step.op, ok: true, ms: Date.now() - tStep, changed });
+          } else if (step.op === "look") {
+            const fresh = await takeLook(session, args.displayId ?? null, generation, step.scope ?? args.scope ?? "auto", step.windowId ?? args.windowId);
+            results.push({
+              step: i, op: step.op, ok: true, ms: Date.now() - tStep,
+              detail: `${fresh.width}x${fresh.height} el=${fresh.elements.length} txt=${fresh.texts.length} win=${fresh.windows?.length ?? 0}`,
+              ...(fresh.windowId != null ? { windowId: fresh.windowId } : {}),
+            });
+          } else if (step.op === "copy_screenshot") {
+            const prevLook = session.look;
+            const priorBatchMutated = results.some(
+              (r) =>
+                r.ok &&
+                r.op !== "look" &&
+                r.op !== "wait" &&
+                r.op !== "settle" &&
+                r.op !== "ring" &&
+                r.op !== "arrow" &&
+                r.op !== "ripple" &&
+                r.op !== "say" &&
+                r.op !== "clear" &&
+                r.op !== "copy_screenshot",
+            );
+            // If an earlier step mutated the screen (e.g. `[scroll/open/click, copy_screenshot]`),
+            // capture a fresh screenshot so we never silently crop the stale pre-action frame!
+            const curLook =
+              !prevLook || prevLook.acted || priorBatchMutated
+                ? await capture(
+                    session,
+                    args.displayId ?? prevLook?.displayId ?? null,
+                    generation,
+                    undefined,
+                    args.scope ?? "auto",
+                    batchBound?.windowId ?? args.windowId,
+                  )
+                : prevLook;
+            if (!curLook.screenshotPath) throw new CopilotError("copilot_look_first", "Run look first before copying a screenshot.");
+            let savePath: string | undefined;
+            if (step.saveToDesktop) {
+              const rawName = (step.filename ?? `Screenshot-${Date.now()}`).replace(/[^a-zA-Z0-9._ -]/g, "_").replace(/^\.+/, "").trim() || `Screenshot-${Date.now()}`;
+              const safeName = rawName.toLowerCase().endsWith(".png") ? rawName : `${rawName}.png`;
+              savePath = path.join(os.homedir(), "Desktop", safeName);
+            }
+            let r = step.region;
+            if (r && prevLook && prevLook !== curLook && prevLook.width > 0 && prevLook.height > 0 && (prevLook.width !== curLook.width || prevLook.height !== curLook.height)) {
+              const sx = curLook.width / prevLook.width;
+              const sy = curLook.height / prevLook.height;
+              r = { x: r.x * sx, y: r.y * sy, width: r.width * sx, height: r.height * sy };
+            }
+            const reply = await session.native.ask({
+              type: "copy_screenshot",
+              path: curLook.screenshotPath,
+              ...(r ? { x: Math.max(0, Math.round(r.x)), y: Math.max(0, Math.round(r.y)), width: Math.max(1, Math.round(r.width)), height: Math.max(1, Math.round(r.height)) } : {}),
+              ...(savePath ? { savePath } : {}),
+            }, 10_000);
+            if (!reply.ok) throw nativeProblem(reply.code);
+            const w = Number(reply.width || curLook.width);
+            const h = Number(reply.height || curLook.height);
+            results.push({
+              step: i,
+              op: step.op,
+              ok: true,
+              ms: Date.now() - tStep,
+              detail: `Copied ${w}x${h} PNG screenshot to clipboard${savePath ? ` and saved to ${savePath}` : ""}`,
+            });
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          results.push({ step: i, op: step.op, ok: false, ms: Date.now() - tStep, error: msg });
+          if (stopOnError) break;
+        }
+      }
+
+      let finalLook: CopilotLook | undefined;
+      if (args.finalLook !== false) {
+        const lastOk = results[results.length - 1];
+        // Brief settle after click/type/press so UI transitions (Like icon fill, chat send, menu open) render before finalLook!
+        if (lastOk?.ok && (lastOk.op === "click" || lastOk.op === "press" || lastOk.op === "type")) {
+          await delay(140);
+          check(session, generation);
+        }
+        let fresh = await takeLook(session, args.displayId ?? session.look?.displayId ?? null, generation, args.scope ?? "auto", args.windowId);
+        // When a batch's click/press opened a same-PID modal sheet/dialog (e.g. Cmd+S -> NSSavePanel) that took focus
+        // from the pinned `args.windowId`, follow focus to that new same-PID window so the next turn sees & binds it!
+        if (args.windowId != null && fresh.scope === "window" && fresh.windows?.length && results.some((r) => r.ok && (r.op === "click" || r.op === "press"))) {
+          const samePidFocused = fresh.windows.find(
+            (w) => w.focused && w.windowId !== args.windowId && ((fresh.pid != null && w.pid === fresh.pid) || (!!fresh.owner && w.owner.toLowerCase() === fresh.owner.toLowerCase())),
+          );
+          if (samePidFocused) {
+            fresh = await takeLook(session, args.displayId ?? fresh.displayId ?? null, generation, "window", samePidFocused.windowId).catch(() => fresh);
+          }
+        }
+        // When a batch navigated a browser tab and the initial capture caught an unhydrated SPA shell
+        // (e.g. X/Twitter, Notion, Linear splash screen with sparse AX/OCR), wait once for hydration.
+        if (results.some((r) => r.ok && r.op === "navigate") && fresh.elements.length < 18 && fresh.texts.length < 22) {
+          await delay(550);
+          check(session, generation);
+          fresh = await takeLook(session, args.displayId ?? fresh.displayId ?? null, generation, args.scope ?? "auto", args.windowId ?? fresh.windowId).catch(() => fresh);
+        }
+        const { boxes: _boxes, screen: _screen, at: _at, acted: _acted, ...seen } = fresh;
+        finalLook = seen;
+      }
+
+      return {
+        ok: results.every((r) => r.ok),
+        completedCount: results.filter((r) => r.ok).length,
+        totalMs: Date.now() - tStart,
+        results,
+        ...(finalLook ? { look: finalLook } : {}),
+      };
+    });
   }
 
   // Verify a direct goal using the same evidence that located the target.
@@ -1476,13 +3043,14 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     window(call: CopilotCall, args: CopilotWindowArgs) {
       const session = sessionOf(call);
       return inTurn(session, async (generation) => {
-        const result = await windowStep(session, args, generation);
+        const result = await windowStep(session, args, generation, true);
         if (!result) throw nativeProblem("app_missing");
         return result;
       });
     },
     clear,
     input,
+    batch,
     reviewDecision,
     do: runGoal,
 
@@ -1526,6 +3094,102 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       for (const chat of [...machine.handed.keys()]) releaseHandedHold(chat);
     },
   };
+}
+
+const WINDOW_OPS = new Set<string>(["open", "focus", "tile", "minimize", "unfullscreen", "new_window", "close", "quit"]);
+
+function isWindowOp(op: string): op is CopilotWindowArgs["op"] {
+  return WINDOW_OPS.has(op);
+}
+
+function isRegion(value: unknown): value is CopilotWindowRegion {
+  return value === "left" || value === "right" || value === "center" || value === "full";
+}
+
+/** A Quartz window number: a positive 32-bit whole number. */
+function windowIdOf(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 0xFFFF_FFFF ? value : undefined;
+}
+
+function rectOf(raw: unknown): CopilotDisplayBounds | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const { x, y, width, height } = raw as Record<string, unknown>;
+  if (![x, y, width, height].every((n) => typeof n === "number" && Number.isFinite(n))) return undefined;
+  if ((width as number) <= 0 || (height as number) <= 0) return undefined;
+  return { x: x as number, y: y as number, width: width as number, height: height as number };
+}
+
+/** The helper's window map, read defensively: a malformed entry is dropped, never guessed. */
+function desktopWindows(raw: unknown): CopilotDesktopWindow[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: CopilotDesktopWindow[] = [];
+  for (const item of raw.slice(0, 24)) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const windowId = windowIdOf(rec.windowId);
+    const frame = rectOf(rec);
+    if (windowId == null || !frame || typeof rec.pid !== "number") continue;
+    out.push({
+      windowId,
+      pid: rec.pid,
+      app: typeof rec.app === "string" ? rec.app : "",
+      owner: typeof rec.owner === "string" ? rec.owner : "",
+      title: typeof rec.title === "string" ? rec.title : "",
+      ...frame,
+      region: isRegion(rec.region) ? rec.region : "center",
+      focused: rec.focused === true,
+      fullScreen: rec.fullScreen === true,
+      ...(typeof rec.displayId === "number" ? { displayId: rec.displayId } : {}),
+    });
+  }
+  return out;
+}
+
+/** `[wid=12345 @ left 1280x1415]`, so a batch's caller sees which exact window a step ended on. */
+function windowTag(r: { windowId?: number; region?: string; frame?: CopilotDisplayBounds; windowCount?: number }): string {
+  if (r.windowId == null) return r.windowCount === 0 ? "[no window]" : "";
+  const size = r.frame ? ` ${Math.round(r.frame.width)}x${Math.round(r.frame.height)}` : "";
+  return `[wid=${r.windowId}${r.region || size ? ` @${r.region ? ` ${r.region}` : ""}${size}` : ""}]`;
+}
+
+function windowDetail(app: string, r: Parameters<typeof windowTag>[0]): string {
+  const tag = windowTag(r);
+  return tag ? `${app} ${tag}` : app;
+}
+
+/** The browser's URL shows the navigation: the same site, matching requested query params/path, and a new address unless it already was that page. */
+function urlReflects(current: string, target: string, before: string): boolean {
+  const parse = (url: string) => {
+    try {
+      const u = new URL(url);
+      return {
+        host: u.hostname.replace(/^www\./i, "").toLowerCase(),
+        path: u.pathname.replace(/\/+$/, ""),
+        params: u.searchParams,
+      };
+    } catch {
+      return null;
+    }
+  };
+  const now = parse(current);
+  const want = parse(target);
+  if (!now || !want) return false;
+  const sameSite = now.host === want.host || now.host.endsWith(`.${want.host}`) || want.host.endsWith(`.${now.host}`);
+  if (!sameSite) return false;
+  // If the requested target URL specifies query parameters (e.g. google.com/search?q=foo), require those
+  // query keys/values to appear so a bare homepage (google.com/) never falsely satisfies a search navigation!
+  for (const [k, v] of want.params.entries()) {
+    const curVal = now.params.get(k);
+    if (curVal == null) return false;
+    if (v && curVal.toLowerCase() !== v.toLowerCase()) return false;
+  }
+  const was = parse(before);
+  const alreadyThere =
+    !!was
+    && was.host === want.host
+    && was.path === want.path
+    && Array.from(want.params.entries()).every(([k, v]) => (was.params.get(k) ?? "").toLowerCase() === v.toLowerCase());
+  return current !== before || alreadyThere;
 }
 
 function middleOf(screen: Rect | undefined): Point {

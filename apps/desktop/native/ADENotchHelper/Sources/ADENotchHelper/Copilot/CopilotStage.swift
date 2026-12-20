@@ -53,6 +53,8 @@ private final class CopilotLayerView: NSView {
 
 @MainActor
 final class CopilotStage {
+    static let helperVersion = "2026-12-19-v13"
+
     private final class Screen {
         let bounds: CGRect
         let canvas: CopilotCanvas
@@ -65,6 +67,7 @@ final class CopilotStage {
     }
 
     private let treeQueue = DispatchQueue(label: "com.ade.copilot.tree", qos: .userInitiated)
+    private let browserTabsQueue = DispatchQueue(label: "com.ade.copilot.browserTabs", qos: .userInitiated)
     private let dryRun: Bool
     private let send: (CopilotStageEvent) -> Void
     private var screens: [CGDirectDisplayID: Screen] = [:]
@@ -89,9 +92,21 @@ final class CopilotStage {
     /// The gate, for the reader thread: a close must not wait for the main queue.
     private(set) nonisolated(unsafe) var sharedGate: CopilotGate?
 
+    private var provenanceFields: [String: Any] {
+        [
+            "helperVersion": Self.helperVersion,
+            "helperPid": ProcessInfo.processInfo.processIdentifier,
+        ]
+    }
+
     func handle(_ command: CopilotCommand) {
         switch command {
-        case let .start(tag, latchPath, brakePid): start(tag: tag, latchPath: latchPath, brakePid: brakePid)
+        case let .start(tag, latchPath, brakePid, id): start(id: id, tag: tag, latchPath: latchPath, brakePid: brakePid)
+        case let .status(id):
+            var fields = provenanceFields
+            fields["started"] = gate != nil
+            fields["gateOpen"] = gate?.isOpen ?? false
+            send(.result(id: id, fields: fields))
         case let .ring(id, rect, label, tone):
             on(CGPoint(x: rect.midX, y: rect.midY)) { $0.canvas.ring(id: id, rect: rect.offsetBy(dx: -$0.bounds.minX, dy: -$0.bounds.minY), label: label, tone: tone) }
         case let .arrow(id, target, from, label, tone):
@@ -131,10 +146,10 @@ final class CopilotStage {
             input.perform(act, epoch: epoch) { code, fields in
                 send(code.map { .failed(id: id, code: $0, fields: fields) } ?? .result(id: id, fields: fields))
             }
-        case let .tree(id, displayId):
+        case let .tree(id, displayId, deadlineMs, pid, windowId):
             let send = send
-            let deadline = CACurrentMediaTime() + 0.050
-            treeQueue.async { send(.result(id: id, fields: CopilotEyes.tree(displayId, deadline: deadline))) }
+            let deadline = CACurrentMediaTime() + Double(deadlineMs) / 1_000.0
+            treeQueue.async { send(.result(id: id, fields: CopilotEyes.tree(displayId, deadline: deadline, preferredPid: pid, preferredWindowId: windowId))) }
         case let .say(label, displayId):
             let allowed = CopilotDisplays.all()
             let target = displayId.flatMap { allowed.contains($0) ? $0 : nil } ?? allowed.first { CGDisplayIsMain($0) != 0 }
@@ -142,21 +157,42 @@ final class CopilotStage {
         case let .inspect(id, at):
             let send = send
             DispatchQueue.global(qos: .userInteractive).async { send(.result(id: id, fields: CopilotEyes.inspect(at))) }
-        case let .look(id, displayId, maxSide, path, ocrPath):
+        case let .look(id, displayId, maxSide, path, ocrPath, scope, pid, windowId):
             let send = send
             Task.detached(priority: .userInitiated) {
-                switch await CopilotEyes.look(displayId: displayId, maxSide: maxSide, path: path, ocrPath: ocrPath) {
+                switch await CopilotEyes.look(displayId: displayId, maxSide: maxSide, path: path, ocrPath: ocrPath, scope: scope, preferredPid: pid, preferredWindowId: windowId) {
                 case let .success(fields): send(.result(id: id, fields: fields))
                 case let .failure(.code(code)): send(.failed(id: id, code: code))
                 }
             }
-        case let .displays(id): send(.result(id: id, fields: ["displays": CopilotDisplays.payload()]))
+        case let .copyScreenshot(id, path, crop, savePath):
+            let send = send
+            DispatchQueue.global(qos: .userInitiated).async {
+                switch CopilotEyes.copyScreenshot(path: path, crop: crop, savePath: savePath) {
+                case let .success(fields): send(.result(id: id, fields: fields))
+                case let .failure(.code(code)): send(.failed(id: id, code: code))
+                }
+            }
+        case let .browserTabs(id, apps):
+            let send = send
+            browserTabsQueue.async { send(.result(id: id, fields: CopilotEyes.browserTabs(apps: apps))) }
+        case let .displays(id):
+            var fields = provenanceFields
+            fields["displays"] = CopilotDisplays.payload()
+            send(.result(id: id, fields: fields))
         case .quit: NSApp.terminate(nil)
         }
     }
 
-    private func start(tag: Int64, latchPath: String, brakePid: Int32) {
-        guard gate == nil, let latch = CopilotLatchReader(path: latchPath) else { return }
+    private func start(id: String?, tag: Int64, latchPath: String, brakePid: Int32) {
+        guard gate == nil else {
+            if let id { send(.failed(id: id, code: "already_started", fields: provenanceFields)) }
+            return
+        }
+        guard let latch = CopilotLatchReader(path: latchPath) else {
+            if let id { send(.failed(id: id, code: "start_failed", fields: provenanceFields)) }
+            return
+        }
         self.tag = tag
         // No brake, no input: a dead brake stops every epoch.
         let gate = CopilotGate { epoch in latch.stoppedEpoch >= epoch || kill(brakePid, 0) != 0 }
@@ -165,6 +201,9 @@ final class CopilotStage {
         self.gate = gate
         sharedGate = gate
         self.input = input
+        if let id {
+            send(.result(id: id, fields: provenanceFields))
+        }
     }
 
     // MARK: Screens
@@ -414,7 +453,22 @@ enum CopilotStageProcess {
         }
         Thread.detachNewThread {
             while let line = readLine(strippingNewline: true) {
-                guard let command = CopilotCommand.parse(line: line) else { continue }
+                guard let command = CopilotCommand.parse(line: line) else {
+                    // Never silently drop a request that expects an `id` reply — doing so deadlocks callers until timeout!
+                    if let data = line.data(using: .utf8),
+                       let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let id = raw["id"] as? String, !id.isEmpty {
+                        let isPressBadKey = (raw["op"] as? String) == "press"
+                            && ((raw["key"] as? String).flatMap { rawKey -> Bool? in
+                                let key = rawKey == " " ? " " : rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                return (CopilotKeys.code(key) != nil || CopilotKeys.systemMediaCode(key) != nil) ? true : nil
+                            } == nil)
+                        let code = isPressBadKey ? "unknown_key" : "invalid_command"
+                        let reply = Data(CopilotStageEvent.failed(id: id, code: code).line.utf8)
+                        output.async { FileHandle.standardOutput.write(reply) }
+                    }
+                    continue
+                }
                 // Close at once, ahead of whatever the main queue still draws.
                 if command == .gateClose { stage.sharedGate?.close() }
                 DispatchQueue.main.async { MainActor.assumeIsolated { stage.handle(command) } }

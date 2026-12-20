@@ -4,7 +4,7 @@
  */
 import {
   COPILOT_ANNOTATION_KINDS, COPILOT_INPUT_OPS, COPILOT_MODES, COPILOT_PLACEMENTS, COPILOT_MODIFIERS, COPILOT_TONES,
-  type CopilotPoint, type CopilotTarget, type CopilotTargetContext,
+  COPILOT_WINDOW_OPS, type CopilotLookScope, type CopilotPoint, type CopilotTarget, type CopilotTargetContext,
 } from "../../../../shared/types/cuaCopilot";
 import { createDomainArgReaders } from "../../adeActions/domainArgs";
 import type { CopilotCall, CopilotGoalServices, CopilotService } from "./copilotService";
@@ -83,7 +83,13 @@ export function buildCopilotDomainService(runtime: CopilotActionRuntime): Opaque
       });
     },
     stop: (args) => service.stop(callOf(args), { person: objectArgs(args).person === true }),
-    look: (args) => service.look(callOf(args), { displayId: optionalNumber(args, "displayId") }),
+    look: (args) => service.look(callOf(args), {
+      displayId: optionalNumber(args, "displayId"),
+      windowId: optionalNumber(args, "windowId"),
+      ...(objectArgs(args).scope != null
+        ? { scope: enumValue(objectArgs(args).scope, "scope", ["auto", "window", "display"] as const satisfies readonly CopilotLookScope[], "look") }
+        : {}),
+    }),
     annotate: (args) => {
       const record = objectArgs(args);
       if (record.kind === "say") return service.say(callOf(args), requiredString(args, "label", "annotate"));
@@ -113,10 +119,15 @@ export function buildCopilotDomainService(runtime: CopilotActionRuntime): Opaque
     clear: (args) => service.clear(callOf(args), { id: optionalString(args, "id") }),
     input: (args) => {
       const record = objectArgs(args);
-      if (record.op === "open" || record.op === "focus" || record.op === "tile") {
+      if ((COPILOT_WINDOW_OPS as readonly unknown[]).includes(record.op)) {
+        const op = enumValue(record.op, "op", COPILOT_WINDOW_OPS, "input");
+        const windowId = optionalNumber(args, "windowId") ?? undefined;
         return service.window(callOf(args), {
-          op: record.op, app: requiredString(args, "app", "input"),
-          placement: record.op === "tile" ? enumValue(record.placement, "placement", COPILOT_PLACEMENTS, "input") : undefined,
+          op,
+          // An exact windowId may stand in for the app; the helper resolves and re-checks its owner.
+          app: windowId != null ? optionalString(args, "app") ?? undefined : requiredString(args, "app", "input"),
+          placement: op === "tile" ? enumValue(record.placement, "placement", COPILOT_PLACEMENTS, "input") : undefined,
+          ...(windowId != null ? { windowId } : {}),
         });
       }
       const op = enumValue(record.op, "op", COPILOT_INPUT_OPS, "input");

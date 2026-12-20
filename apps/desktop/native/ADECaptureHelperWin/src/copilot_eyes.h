@@ -118,8 +118,8 @@ inline std::wstring TakeBstr(BSTR text) {
 inline bool ProtectedApp(std::wstring name) {
   std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
   if (name.empty()) return true;
-  for (const auto prefix : {L"ade", L"daex"}) {
-    if (name.find(prefix) == 0 && (name.size() == wcslen(prefix) || wcschr(L". -_", name[wcslen(prefix)]))) return true;
+  for (const auto helper : {L"ade-capture-helper", L"ade-notch-helper", L"ade-copilot-brake"}) {
+    if (name.find(helper) == 0) return true;
   }
   for (const auto word : {L"password", L"agilebits", L"bitwarden", L"keepass", L"dashlane", L"lastpass", L"protonpass",
                           L"proton pass", L"proton-pass", L"roboform", L"enpass", L"keeper", L"nordpass", L"credential",

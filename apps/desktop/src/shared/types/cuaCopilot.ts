@@ -19,7 +19,7 @@ export type CopilotTone = (typeof COPILOT_TONES)[number];
 export const COPILOT_ANNOTATION_KINDS = ["ring", "arrow", "ripple", "cursor", "strokes"] as const;
 export type CopilotAnnotationKind = (typeof COPILOT_ANNOTATION_KINDS)[number];
 
-export const COPILOT_INPUT_OPS = ["click", "type", "press", "scroll", "drag"] as const;
+export const COPILOT_INPUT_OPS = ["click", "hover", "type", "press", "scroll", "drag"] as const;
 export type CopilotInputOp = (typeof COPILOT_INPUT_OPS)[number];
 
 export const COPILOT_MODIFIERS = ["cmd", "shift", "option", "control"] as const;
@@ -62,14 +62,130 @@ export const COPILOT_ERROR_CODES = [
 ] as const;
 export type CopilotErrorCode = (typeof COPILOT_ERROR_CODES)[number];
 
-export const COPILOT_PLACEMENTS = ["left", "right", "full", "top-left", "top-right", "bottom-left", "bottom-right"] as const;
-export type CopilotWindowArgs = { op: "open" | "focus" | "tile"; app: string; placement?: typeof COPILOT_PLACEMENTS[number] };
+export const COPILOT_PLACEMENTS = [
+  "left",
+  "right",
+  "top",
+  "bottom",
+  "full",
+  "center",
+  "top-left",
+  "top-right",
+  "bottom-left",
+  "bottom-right",
+  "left-third",
+  "center-third",
+  "right-third",
+  "left-two-thirds",
+  "right-two-thirds",
+] as const;
+/** App window lifecycle ops. Each one is verified on screen before it reports success. */
+export const COPILOT_WINDOW_OPS = ["open", "focus", "tile", "minimize", "unfullscreen", "new_window", "close", "quit"] as const;
+export type CopilotWindowOp = (typeof COPILOT_WINDOW_OPS)[number];
+/**
+ * `windowId` (from `look.windows`) targets one exact window, so two windows of one app never get confused.
+ * `app` may be left out only when `windowId` is given; the helper then resolves and re-checks the owner.
+ */
+export type CopilotWindowArgs = { op: CopilotWindowOp; app?: string; placement?: typeof COPILOT_PLACEMENTS[number]; windowId?: number };
+
+/** Where a window sits on its display. */
+export type CopilotWindowRegion = "left" | "right" | "center" | "full";
+
+/** One regular, visible window on the looked-at display, front to back. Coordinates are global screen points. */
+export type CopilotDesktopWindow = {
+  windowId: number;
+  pid: number;
+  /** Display name, such as "Safari". */
+  app: string;
+  /** Bundle id, such as "com.apple.Safari". */
+  owner: string;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  region: CopilotWindowRegion;
+  /** The window with the keyboard. */
+  focused: boolean;
+  fullScreen: boolean;
+  displayId?: number;
+};
+
+/** A display's bounds in global screen points. */
+export type CopilotDisplayBounds = CopilotRect;
+
+/** What a window op ended on: the exact window and its verified frame. */
+export type CopilotWindowResult = {
+  submitted: true;
+  op: CopilotWindowOp;
+  app: string;
+  placement?: typeof COPILOT_PLACEMENTS[number];
+  windowId?: number;
+  frame?: CopilotRect;
+  region?: CopilotWindowRegion;
+  /** `focus` on an app that keeps no window open. */
+  windowCount?: number;
+  targetContext: CopilotTargetContext | null;
+  next: string;
+};
 
 export type CopilotPoint = { x: number; y: number };
 export type CopilotRect = { x: number; y: number; width: number; height: number };
 
-/** A point in the pixels of the newest look, or text that is in it exactly once. */
-export type CopilotTarget = CopilotPoint | { text: string };
+/** A point in the pixels of the newest look, an element `#ref` index, or text that is in it exactly once. */
+export type CopilotTarget = CopilotPoint | { text: string } | { ref: number };
+
+export type CopilotLookScope = "auto" | "window" | "display";
+
+export type CopilotBatchStep =
+  | { op: CopilotWindowOp; app?: string; placement?: typeof COPILOT_PLACEMENTS[number]; windowId?: number }
+  | { op: "navigate"; url: string; app?: string; windowId?: number; newTab?: boolean; waitMs?: number }
+  | { op: "switch_tab"; index: number; app?: string; windowId?: number }
+  | {
+    op: "click";
+    target: CopilotTarget;
+    button?: "left" | "right";
+    count?: number;
+    modifiers?: CopilotModifier[];
+    intent?: string;
+  }
+  | { op: "hover"; target: CopilotTarget; intent?: string }
+  | { op: "type"; text: string; intent?: string }
+  | { op: "press"; key: string; modifiers?: CopilotModifier[]; intent?: string }
+  | { op: "scroll"; target?: CopilotTarget; dx?: number; dy?: number; autoFocus?: boolean; intent?: string }
+  | { op: "drag"; points: ReadonlyArray<CopilotPoint>; modifiers?: CopilotModifier[]; intent?: string }
+  | { op: "ring" | "arrow" | "ripple"; target: CopilotTarget; width?: number; height?: number; label?: string; tone?: CopilotTone; id?: string }
+  | { op: "say"; label: string }
+  | { op: "clear"; id?: string }
+  | { op: "wait"; ms: number }
+  | { op: "settle"; timeoutMs?: number }
+  | { op: "look"; scope?: CopilotLookScope; windowId?: number }
+  | { op: "copy_screenshot"; region?: CopilotRect; saveToDesktop?: boolean; filename?: string; intent?: string };
+
+export type CopilotBatchStepResult = {
+  step: number;
+  op: CopilotBatchStep["op"];
+  ok: boolean;
+  ms: number;
+  reviewed?: boolean;
+  changed?: boolean;
+  detail?: string;
+  error?: string;
+  /** Window ops and navigate: the exact window the step ended on, and its verified frame. */
+  windowId?: number;
+  frame?: CopilotRect;
+  /** Audited recipient window/owner that received pointer/keyboard input. */
+  targetWindowId?: number;
+  targetOwner?: string;
+};
+
+export type CopilotBatchResult = {
+  ok: boolean;
+  completedCount: number;
+  totalMs: number;
+  results: CopilotBatchStepResult[];
+  look?: CopilotLook;
+};
 
 export type CopilotAnnotateArgs = {
   kind: CopilotAnnotationKind;
@@ -117,17 +233,39 @@ export type CopilotScreenText = { text: string; x: number; y: number; width: num
 
 export type CopilotElement = Omit<CopilotScreenText, "text"> & { label: string; role: string; enabled: boolean };
 
+/** One browser tab inside a visible browser window. */
+export type CopilotBrowserTab = { index: number; title: string; url: string; active: boolean };
+
+/** Read-only snapshot of open tabs for a visible browser window (populated on macOS when accessible). */
+export type CopilotBrowserWindowTabs = { app: string; windowId: number; tabs: CopilotBrowserTab[] };
+
 export type CopilotLook = {
   screenshotPath: string;
   width: number;
   height: number;
   displayId: number;
+  /** Whether this frame captured the focused window at native res or the whole display. */
+  scope?: "window" | "display";
+  windowId?: number;
+  pid?: number;
+  windowTitle?: string;
+  owner?: string;
+  /** Global screen bounds of the captured frame (window or display). */
+  frameRect?: CopilotRect;
+  /** Bounds of the looked-at display, in global screen points. */
+  display?: CopilotDisplayBounds;
+  /** Every targetable window on that display, front to back (DAEX, password managers and ghost stubs left out). */
+  windows?: CopilotDesktopWindow[];
+  /** Open tabs per visible browser window when accessible (Safari/Chromium on macOS). */
+  browserTabs?: CopilotBrowserWindowTabs[];
   /** Read on this computer. Positions are centers, in the screenshot's pixels. */
   elements: CopilotElement[];
   /** Distinct visible labels, with Accessibility bounds preferred over overlapping OCR. */
   texts: CopilotScreenText[];
   /** False when the local text reader failed, so no texts does not mean an empty screen. */
   textsRead: boolean;
+  /** Timing breakdown in milliseconds (for perf telemetry). */
+  timingMs?: { captureMs: number; treeMs: number; ocrMs: number; totalMs: number };
 };
 
 export type CopilotInputResult = {
@@ -186,6 +324,9 @@ export type CopilotStatus = {
   targetContext?: CopilotTargetContext | null;
   /** Pending review card awaiting the person's Allow/Cancel decision, if any. */
   pendingReview?: { id: string; label: string } | null;
+  /** Native stage helper build provenance (path + truncated SHA-256). */
+  helperPath?: string;
+  helperSha256?: string;
 };
 
 /** The actions that read or drive the person's screen, so a person's hold refuses them. */
