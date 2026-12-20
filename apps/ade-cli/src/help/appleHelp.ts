@@ -462,6 +462,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Flags:
     --x <n> --y <n>        Required point coordinates.
+    --count <1..3>         Tap count in one round-trip (e.g. 2 for double-tap).
     --device, --udid <id>  Simulator device.
 `,
   "long-press": `${ADE_BANNER}
@@ -908,6 +909,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Flags:
     --hold-ms <n>          Hold the press this long: a long press (100-5000).
+    --count <1..3>         Tap count in one round-trip (e.g. 2 for double-tap).
     Same element query as "find-element": --ref, --identifier, --label, --text,
     --role, --index, --device, --lane, --project.
 `,
