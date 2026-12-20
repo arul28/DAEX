@@ -166,7 +166,7 @@ export const MAC_DESKTOP_VALUE_FLAGS: readonly string[] = [
 
 export const MAC_DESKTOP_VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set(MAC_DESKTOP_VALUE_FLAGS);
 
-const NEGATIVE_COORD_PAIR_PATTERN = /^-\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/;
+const COORD_PAIR_PATTERN = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/;
 
 /**
  * Collects standalone positional tokens while preserving negative `x,y`
@@ -181,7 +181,7 @@ function macDesktopStandalonePositionals(rest: string[], valueFlags: ValueCarrie
       out.push(...rest.slice(i + 1));
       break;
     }
-    if (NEGATIVE_COORD_PAIR_PATTERN.test(token)) {
+    if (COORD_PAIR_PATTERN.test(token)) {
       out.push(token);
       continue;
     }
@@ -204,7 +204,7 @@ function parseDragPathOption(raw: string, local: boolean): Array<JsonObject> {
 function macDesktopTargetFromToken(token: string | null): JsonObject {
   if (!token) return {};
   if (isMacDesktopHandleToken(token)) return { handle: token };
-  const point = token.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+  const point = token.match(COORD_PAIR_PATTERN);
   if (point) return { x: Number(point[1]), y: Number(point[2]) };
   return { text: token };
 }
@@ -751,12 +751,15 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
       : desktopAction("screen drag", "drag", dragPayload, "mac-desktop-action");
   }
   if (sub === "move" || sub === "hover") {
-    const x = readNumberOption(args, ["--x"]);
-    const y = readNumberOption(args, ["--y"]);
-    if (x == null || y == null) {
-      throw new CliUsageError(
-        `screen ${sub} requires --x <x> and --y <y> (from the element's (x,y) in \`daex screen observe --text\`, or add --local for display-local coordinates).`,
-      );
+    const flagX = readNumberOption(args, ["--x"]);
+    const flagY = readNumberOption(args, ["--y"]);
+    const points = positionals(args);
+    const pair = points[0]?.match(COORD_PAIR_PATTERN);
+    const x = pair ? Number(pair[1]) : flagX;
+    const y = pair ? Number(pair[2]) : flagY;
+    if (points.length > 1 || (points.length && (!pair || flagX != null || flagY != null))
+      || x == null || y == null || !Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new CliUsageError(`screen ${sub} requires x,y or both --x <x> and --y <y>. Add --local for display-local coordinates.`);
     }
     const movePayload: JsonObject = {
       ...laneClaim(),

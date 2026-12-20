@@ -317,6 +317,8 @@ Lanes
                                                     Restore the worktree to the lane's recorded branch (refuses if dirty)
     $ daex lane drift resolve --lane <lane> --keep-head
                                                     Re-point the lane (and its name) at the live HEAD branch
+    $ daex chat list --lane <lane> --text            Inspect active work before adding --acknowledge-active-work
+    For drift resolve, --expected-head takes the observed branch name from lane drift.
     $ daex lanes templates list --text               List this project's lane templates
     $ daex lanes templates show <id>                 Show one lane template
     $ daex lanes templates save --json '<...>'       Save a LaneTemplate JSON object
@@ -1577,6 +1579,85 @@ Proof and computer use
   Coordinators can review and publish their spawned subagents' proof across lanes.
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
+
+## daex scene --help
+Scenes
+
+  Render a ```scene the way a chat will, before you put it in a reply: the
+  same document, SDK, policy and sandbox. Prints the path of a PNG of the drawn scene (read it to check
+  the layout) and every problem found: script errors, blocked requests, a
+  scene that never settles, and source mistakes the policy turns into blanks.
+  Needs a live DAEX brain. Without the desktop app, the brain uses
+  headless Chromium. Set DAEX_CHROMIUM_PATH on the brain host to select it.
+
+    $ daex scene guide                                 The short rules for writing a scene (read this first)
+    $ daex scene preview /tmp/chart.html --text        Preview a scene file
+    $ daex scene preview /tmp/chart.html --theme light  In the light theme
+    $ daex scene preview /tmp/chart.html --width 980   At another frame width (default 720)
+    $ daex scene preview /tmp/chart.html --out /tmp/scene.png  Write PNG to a chosen path instead of the shared cache
+    $ daex scene preview /tmp/chart.html --no-cache    Check the scene without writing a PNG to the shared cache
+    $ cat draft.md | daex scene preview - --text        A fence or a body on stdin
+
+## daex secrets --help
+DAEX secrets
+
+  A project's secrets live in Passwords & Secrets, encrypted on the person's
+  account and synced to every computer they sign in to: the secrets for every
+  project, then this project's own over them. A secret saved with
+  --storage device stays on this computer only. List output never reveals
+  values and shows where each secret lives.
+
+  Agents use secrets, they never read them: `daex secrets exec` runs a command
+  with the project's secrets in its environment, on this computer, and prints
+  its output with every value masked (also in base64 and URL-encoded form;
+  values under 8 characters are not masked, and it says which). `get` and
+  `copy` are the person's (or an app the person gave full DAEX MCP access);
+  export is in the
+  DAEX desktop app (Settings › Passwords & Secrets).
+  --env NAME (repeatable or A,B) passes only those; any other option before
+  `--` is refused. --timeout 10m (at most 60m). --cwd <dir> runs it there
+  (inside this project or a lane only). --raw prints just its masked stdout
+  (stderr to stderr), no JSON.
+  The command inherits the brain's environment and reconstructed PATH.
+  Caller shell exports stay local. Set non-secret overrides in a wrapper,
+  for example daex secrets exec -- sh -c 'MODE=preview npm run deploy'.
+  It exits with the command's own exit code (124 if it timed out).
+
+    $ daex secrets list --text                      List secret names and metadata
+    $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
+    $ daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe login --api-key "$STRIPE_API_KEY"'
+    $ daex secrets exec --stdin -- node -           Forward piped text locally (up to 1,000,000 UTF-8 bytes)
+                                                    Automatic for regular files or a standalone - in the command
+    $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only. Relative --cwd paths start in your current working directory.
+    $ daex secrets set STRIPE_API_KEY --value sk_... Save for this project, on every computer
+    $ daex secrets set TOKEN --value local --storage device  This computer only
+    $ printf %s "$TOKEN" | daex secrets set TOKEN --stdin
+    $ daex secrets set TOKEN --value-file token.txt
+    $ daex secrets delete STRIPE_API_KEY            Delete a secret
+    $ daex secrets copy --from owner/other-repo     Copy another project's own secrets here, in one go (the person's;
+                                                    an agent's shell is refused)
+    $ daex secrets copy --from /path/to/other --names STRIPE_API_KEY,SENTRY_DSN --overwrite
+      A name this project already has is skipped (and listed) unless --overwrite.
+      Values never print. --machine <name>: both projects on that machine.
+
+  Asking the person for a secret (agents: use this, never ask them to paste a
+  secret into chat). The chat shows a private card; the value is saved to this
+  project's secrets (Passwords & Secrets) and only the outcome comes back —
+  never the value:
+
+    $ daex secrets request GITHUB_WEBHOOK_SECRET --reason "Signs GitHub deliveries to your triage webhook" --generate
+      --generate offers a strong random value first; --timeout 30m (default)
+      Prints {name, saved: true} | {name, saved: false, kept: true} | {name, saved: false, declined: true}
+
+    $ daex secrets request CLOUDFLARE_API_TOKEN --reason "Deploys the worker with wrangler" --delivery file --request-id cf-deploy
+      For a token a shell CLI needs once, not kept in DAEX. The person picks
+      "Temporary private file" or "Save to Passwords & Secrets" (your --delivery is the
+      default). A file answer prints {name, saved: true, delivery: "file",
+      file, expiresAt}: an owner-only file on this chat's machine. Read it only
+      inside a command: CLOUDFLARE_API_TOKEN="$(cat <file>)" wrangler deploy.
+      Your commands can read it, so never print it. Deleted when the chat is
+      archived or deleted, or after --ttl (24h, the maximum). Re-running with
+      the same --request-id returns the same file without asking again.
 
 ## daex apple --help
 Apple Development

@@ -91,7 +91,7 @@ export function cloudMacCliGuidance(): string | null {
  */
 export function laneWriteScopeSentence(elsewhere: string): string {
   if (!isAdeCloudComputer() || isAdeCloudMac()) return elsewhere;
-  return "Keep repository changes inside this worktree. This DAEX Cloud computer is this lane's own, so you may also make your own folders under your home folder and run Docker when the task needs it (a VM, an emulator, a cache); never change another checkout of the repository or DAEX's own folders (`~/.ade`, `~/.daex`), and ask the person first before anything that takes a lot of disk, time or credits. Reading anywhere is fine.";
+  return "Keep repository changes inside this worktree. This DAEX Cloud computer is this lane's own, so you may also make your own folders under your home folder and run Docker when the task needs it (a VM, an emulator, a cache); never change another checkout of the repository or DAEX's own folders (`~/.ade`, `~/.daex`), and ask the person first before anything that takes a lot of disk, time or credits. Reading anywhere is fine. Save captures for daex proof attach in this lane workspace or an authorized OS temporary directory. A separate home folder is outside the proof roots.";
 }
 
 /** What a person or an agent reads when a cloud computer refuses a second lane. Stable: the UI and the CLI show it as is. */

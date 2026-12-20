@@ -56,6 +56,7 @@ type ChatRow = {
 };
 
 export type TerminalWatchServiceDeps = {
+  onPresence?: (active: boolean) => void;
   logger: Logger;
   ptyService: {
     onData: (listener: (event: { sessionId: string; data: string; replace?: boolean }) => void) => () => void;
@@ -236,6 +237,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     watch.pending = [];
     watch.pendingChars = 0;
     watches.delete(watch.id);
+    if (!watches.size) deps.onPresence?.(false);
     const set = byTerminal.get(watch.terminalId);
     set?.delete(watch);
     if (set && set.size === 0) byTerminal.delete(watch.terminalId);
@@ -669,6 +671,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       exitCode: null,
     };
     watches.set(watch.id, watch);
+    if (watches.size === 1) deps.onPresence?.(true);
     const set = byTerminal.get(watch.terminalId) ?? new Set<Watch>();
     set.add(watch);
     byTerminal.set(watch.terminalId, set);
@@ -816,6 +819,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
         clearTimer(watch, "heldTimer");
         clearTimer(watch, "lifetimeTimer");
       }
+      if (watches.size) deps.onPresence?.(false);
       watches.clear();
       byTerminal.clear();
       launchBuffers.clear();

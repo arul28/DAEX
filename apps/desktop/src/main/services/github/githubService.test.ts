@@ -1139,6 +1139,22 @@ describe("githubService.apiRequest", () => {
       .toBe("Bearer gho_cli_token");
   });
 
+  it("retries an unanswered GitHub GET once under the same deadline and never retries a write or TLS failure", async () => {
+    const service = makeService();
+    const request = (method: "GET" | "PUT") => service.apiRequest({ method, path: "/repos/example/project/pulls/1", token: "test" });
+    const reset = new TypeError("fetch failed", { cause: Object.assign(new Error(), { code: "ECONNRESET" }) });
+    mockFetch.mockRejectedValueOnce(reset).mockResolvedValueOnce(jsonResponse(200, { number: 1 }));
+    await expect(request("GET")).resolves.toMatchObject({ data: { number: 1 } });
+    expect(mockFetch.mock.calls[1]?.[1]?.signal).toBe(mockFetch.mock.calls[0]?.[1]?.signal);
+    mockFetch.mockRejectedValueOnce(reset);
+    await expect(request("PUT")).rejects.toThrow();
+    mockFetch.mockRejectedValueOnce(Object.assign(new Error("TLS failure"), { code: "CERT_HAS_EXPIRED" }));
+    await expect(request("GET")).rejects.toThrow();
+    mockFetch.mockRejectedValue(reset);
+    await expect(request("GET")).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(6);
+  });
+
   it("keeps conditional response data isolated by credential", async () => {
     // A credential with no ETag of its own may send another's: GitHub answers
     // 304 only when this credential's own body would be the same. Any other

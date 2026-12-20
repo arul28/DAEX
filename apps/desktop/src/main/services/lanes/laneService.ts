@@ -8468,7 +8468,7 @@ export function createLaneService({
             throw new Error(`Branch '${preview.targetBranchRef}' is already active in lane '${preview.duplicateLaneName ?? preview.duplicateLaneId}'.`);
           }
           if (preview.activeWork.length > 0 && !args.acknowledgeActiveWork) {
-            throw new Error("This lane has active sessions. Confirm the branch switch to continue.");
+            throw new Error(`This lane has active sessions. Run daex chat list --lane ${laneId} --text before confirming the switch. For drift resolve, use --expected-head with the observed branch name and add --acknowledge-active-work only after checking those sessions.`);
           }
 
           const previousBranchRef = row.branch_ref;

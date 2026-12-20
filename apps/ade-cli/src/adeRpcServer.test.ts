@@ -3830,6 +3830,23 @@ describe("adeRpcServer", () => {
     expect(deviceDeleteInstalled).toHaveBeenCalledWith({ udid: "SIM-1" });
   });
 
+  it("refuses misspelled install paths before routing a device or invoking a build", async () => {
+    const fixture = createRuntime();
+    const installApp = vi.fn();
+    fixture.runtime.iosSimulatorService = { installApp };
+    fixture.runtime.androidEmulatorService = { installApp };
+    const agent = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(agent, { callerId: "agent-a", role: "agent", chatSessionId: "chat-a" });
+    for (const [domain, field] of [["ios_simulator", "appBundlePath"], ["android_emulator", "apkPath"]]) {
+      const refused = await callTool(agent, "run_ade_action", {
+        domain, action: "installApp", args: { appPath: "build/App.app", remoteWork: {} },
+      });
+      expect(refused.isError).toBe(true);
+      expect(JSON.stringify(refused)).toContain(field);
+    }
+    expect(installApp).not.toHaveBeenCalled();
+  });
+
   it("refuses user-only verbs to a CLI process with no chat, and never lists them to it", async () => {
     const fixture = createRuntime();
     const deviceDeleteInstalled = vi.fn(async () => ({ ok: true }));

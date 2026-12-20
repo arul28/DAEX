@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { lookupOpenPrForBranch } from "./ghOpenPrLookup";
 import { resolveGithubSshAliasUrl } from "../github/githubSshAlias";
@@ -1911,9 +1912,9 @@ export function createGitOperationsService({
       return action;
     },
 
-    async push(args: GitPushArgs): Promise<GitActionResult> {
+    async push(args: GitPushArgs) {
       const forceWithLease = Boolean(args.forceWithLease);
-      const { action } = await runLaneOperation({
+      const { action, result: pushed } = await runLaneOperation({
         laneId: args.laneId,
         kind: forceWithLease ? "git_push_force_with_lease" : "git_push",
         reason: forceWithLease ? "push_force_with_lease" : "push",
@@ -1924,12 +1925,31 @@ export function createGitOperationsService({
             timeoutMs: 10_000
           });
 
-          const cmd = upstreamRes.exitCode === 0 ? ["push"] : ["push", "-u", "origin", lane.branchRef];
+          const cmd = upstreamRes.exitCode === 0 ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", lane.branchRef];
           if (forceWithLease) cmd.push("--force-with-lease");
-          await runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+          const output = await runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+          // Porcelain reports actual destinations (including pushRemote and refspecs).
+          // Never return the raw URL, which can carry credentials.
+          const updates = [];
+          let repo = null;
+          for (const line of output.split(/\r?\n/)) {
+            if (line.startsWith("To ")) {
+              repo = githubRepoRefFromRemoteUrl(line.slice(3));
+              continue;
+            }
+            const match = /^[ +*=]\t(HEAD|refs\/heads\/[^:]+):refs\/heads\/([^\t]+)\t(.+)$/.exec(line);
+            if (!match) continue;
+            const [, source, branch, summary] = match;
+            // An update names the accepted revision. New and up-to-date
+            // branches instead name only the source Git just pushed.
+            const revision = /^[a-f0-9]+\.{2,3}([a-f0-9]+)/i.exec(summary!)?.[1];
+            const sha = await resolveGitCommit(revision ?? source!, lane.worktreePath, { timeoutMs: 1500 }).catch(() => null);
+            updates.push({ repo, branch: branch!, sha });
+          }
+          return updates;
         }
       });
-      return action;
+      return { ...action, pushed };
     },
 
     async getConflictState(args: { laneId: string }): Promise<GitConflictState> {

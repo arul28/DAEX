@@ -6012,6 +6012,20 @@ describe("prService destructive paths on a PR with no local row", () => {
     );
   });
 
+  it("refreshes a pushed fork by exact head coordinates and never caches a propagating old head", async () => {
+    const fork = { owner: "contributor", name: "fork" };
+    const head = { ref: "topic", repo: { owner: { login: fork.owner }, name: fork.name }, sha: "old" };
+    const githubService = githubWithPull(makeGitHubPull({ number: 404, head }));
+    const { service } = buildService({ githubService });
+    await expect(service.getDetail(SYNTHETIC)).resolves.toMatchObject({ headSha: "old", state: "open" });
+    await expect(service.refreshAfterPush(REPO, "topic", "new")).resolves.toBeNull();
+    await expect(service.refreshAfterPush(fork, "Topic", "new")).resolves.toBeNull();
+    await expect(service.refreshAfterPush(fork, "topic", "new")).resolves.toContain("propagation pending");
+    expect(githubService.apiRequest).toHaveBeenCalledTimes(2);
+    githubService.apiRequest.mockResolvedValueOnce({ data: makeGitHubPull({ number: 404, head: { ...head, sha: "new" } }) });
+    await expect(service.getDetail(SYNTHETIC)).resolves.toMatchObject({ headSha: "new" });
+  });
+
   it("keeps the branch, and says so, when the merge did not ask for a delete", async () => {
     const db = makeMockDb();
     installPullRequestRowStore(db);
@@ -6023,6 +6037,7 @@ describe("prService destructive paths on a PR with no local row", () => {
     }));
     const { service } = buildService({ db, githubService });
 
+    githubService.apiRequest.mockRejectedValueOnce(Object.assign(new Error("Bad gateway"), { status: 502 }));
     const result = await service.land({ prId: SYNTHETIC, method: "squash" });
 
     expect(result.success).toBe(true);

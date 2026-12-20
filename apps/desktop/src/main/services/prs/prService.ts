@@ -248,7 +248,7 @@ import {
 import { redactGitOutput } from "../../utils/redaction";
 import { parseDirtyPorcelainZ, parseUntrackedPorcelainZ } from "../chat/turnDiffSummary";
 import { BRAND } from "../../../shared/brand";
-import { runWithCaller } from "../runtime/callerScope";
+import { callerSignal, runWithCaller } from "../runtime/callerScope";
 
 type CreatePrFromLaneInternalArgs = CreatePrFromLaneArgs & {
   skipBranchPush?: boolean;
@@ -5534,7 +5534,8 @@ export function createPrService({
    * nothing: the memo did not send it. Keyed by PR, not by GitHub user, like
    * the 5 s shared reads (`prGithubReadCache.ts` says why that is accepted).
    */
-  const rawPullMemo = new Map<string, { fetchedAt: number; read: Promise<GithubWatchedRead<any>> }>();
+  type PullMemo = { fetchedAt: number; read: Promise<GithubWatchedRead<any>>; pull?: unknown };
+  const rawPullMemo = new Map<string, PullMemo>();
 
   const rawPullMemoKey = (repo: GitHubRepoRef, prNumber: number): string =>
     `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${prNumber}`;
@@ -5556,6 +5557,7 @@ export function createPrService({
     readCache.notePull(repo, prNumber, pull);
     rawPullMemo.set(rawPullMemoKey(repo, prNumber), {
       fetchedAt: Date.now(),
+      pull,
       read: Promise.resolve({ value: pull, seen: { refusals: [], answeredBy: [], refusedBy: [] } }),
     });
     pruneRawPullMemo();
@@ -5569,7 +5571,11 @@ export function createPrService({
       const read = start().then((watched) => {
         // Every pull record read names the PR's current version, which decides
         // whether a saved answer may stand in for a refused read.
-        readCache.notePull(repo, prNumber, watched.value);
+        const entry = rawPullMemo.get(key);
+        if (entry?.read === read) {
+          entry.pull = watched.value;
+          readCache.notePull(repo, prNumber, watched.value);
+        }
         return watched;
       });
       // A failed read must never be replayed to the next caller.
@@ -5759,24 +5765,32 @@ export function createPrService({
     }
     // The mergeability poll is the one caller that must observe change, so it
     // always reads through — and publishes what it learns for everyone else.
-    const { data } = await githubService.apiRequest<any>({
-      method: "GET",
-      path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`
-    });
-    rememberRawPull(repo, prNumber, data);
-    if (isTerminalGithubPull(data) || !isMergeabilityPending(data)) {
-      return data;
-    }
-    let latest = data;
-    for (const delayMs of MERGEABILITY_POLL_DELAYS_MS) {
-      await delay(delayMs);
-      const next = await githubService.apiRequest<any>({
+    // One extra GET across the whole poll for a transient HTTP response.
+    // Socket errors already have their own single attempt in the transport.
+    let retried = false;
+    const read = async () => {
+      const request = () => githubService.apiRequest<any>({
         method: "GET",
-        path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`
+        path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`,
       });
-      latest = next.data;
-      rememberRawPull(repo, prNumber, latest);
-      if (!isMergeabilityPending(latest)) break;
+      const { data } = await request().catch(async (error: unknown) => {
+        const status = isRecord(error) ? error.status : null;
+        if (retried || callerSignal()?.aborted || !(typeof status === "number"
+          ? [500, 502, 503, 504].includes(status)
+          : isGithubServiceUnavailable({ message: getErrorMessage(error) }))) throw error;
+        retried = true;
+        await delay(250);
+        callerSignal()?.throwIfAborted();
+        return request();
+      });
+      rememberRawPull(repo, prNumber, data);
+      return data;
+    };
+    let latest = await read();
+    for (const delayMs of MERGEABILITY_POLL_DELAYS_MS) {
+      if (isTerminalGithubPull(latest) || !isMergeabilityPending(latest)) return latest;
+      await delay(delayMs);
+      latest = await read();
     }
     if (isMergeabilityPending(latest)) {
       logger.warn("prs.mergeability_poll_exhausted", {
@@ -7892,6 +7906,7 @@ export function createPrService({
     requestedReviewers: Array.isArray(data?.requested_reviewers) ? data.requested_reviewers.map(toUser) : [],
     requestedTeams: Array.isArray(data?.requested_teams) ? data.requested_teams.map(toTeam) : [],
     author: toUser(data?.user),
+    state: toPrState({ state: asString(data?.state), draft: Boolean(data?.draft), mergedAt: asString(data?.merged_at) || null }),
     isDraft: Boolean(data?.draft),
     milestone: asString(data?.milestone?.title) || null,
     linkedIssues: [],
@@ -12508,6 +12523,53 @@ export function createPrService({
   };
 
   return {
+    /** Invalidate only PRs whose head lives at the actual push destination.
+     * The base coordinates key the cache, even when the head is on a fork. */
+    async refreshAfterPush(head: GitHubRepoRef, branch: string, sha: string | null): Promise<string | null> {
+      const targets = new Map<string, { repo: GitHubRepoRef; number: number }>();
+      const matches = (pull: any) => pull?.head?.ref === branch
+        && sameRepoName({ owner: asString(pull?.head?.repo?.owner?.login), name: rawPullHeadRepoName(pull) }, head);
+      for (const row of db.all<GitHubPrProjectionRow>(`
+        select repo_owner, repo_name, github_pr_number from github_pr_projections
+        where project_id = ? and state in ('open', 'draft') and head_branch = ?
+          and lower(head_repo_owner) = lower(?) and lower(head_repo_name) = lower(?)
+      `, [projectId, branch, head.owner, head.name])) {
+        const repo = { owner: row.repo_owner, name: row.repo_name };
+        targets.set(rawPullMemoKey(repo, row.github_pr_number), { repo, number: row.github_pr_number });
+      }
+      // A show by URL may be the only record, or fresher than a projection.
+      for (const [key, entry] of rawPullMemo) {
+        if (!entry.pull) continue;
+        if (!matches(entry.pull)) {
+          targets.delete(key);
+          continue;
+        }
+        const [slug, number] = key.split("#");
+        const [owner, name] = slug!.split("/");
+        targets.set(key, { repo: { owner: owner!, name: name! }, number: Number(number) });
+      }
+      for (const [key, target] of targets) {
+        rawPullMemo.delete(key);
+        forgetActivityInputs(target.repo, target.number);
+      }
+      if (!targets.size) return null;
+      const caller = callerSignal();
+      const timeout = AbortSignal.timeout(2500);
+      const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
+      const results = await runWithCaller({ signal }, () => Promise.all([...targets.values()].slice(0, 3).map(async ({ repo, number }) => {
+        const { data } = await githubService.apiRequest<any>({
+          method: "GET", path: `/repos/${repo.owner}/${repo.name}/pulls/${number}`,
+        });
+        if (!matches(data)) return null;
+        if (sha && data?.head?.sha !== sha) {
+          return `GitHub propagation pending for ${repo.owner}/${repo.name}#${number}. The push succeeded. Check again shortly.`;
+        }
+        if (!signal.aborted) rememberRawPull(repo, number, data);
+        return null;
+      })));
+      return results.find(Boolean) ?? null;
+    },
+
     setLinearPrPublishedHandler(handler: LinearPrPublishedHandler | null): void {
       linearPrPublishedHandler = handler;
     },

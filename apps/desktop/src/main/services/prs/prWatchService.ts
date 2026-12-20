@@ -47,6 +47,7 @@ type PrWatchChatState = {
 };
 
 export type PrWatchServiceDeps = {
+  onPresence?: (active: boolean) => void;
   logger: Logger;
   prService: {
     listAll: () => PrSummary[];
@@ -249,6 +250,11 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
   const rerun = new Set<string>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let disposed = false;
+  const publishPresence = (records = store.list({ activeOnly: true })) => {
+    if (!disposed && !store.lastReadFailed?.()) {
+      deps.onPresence?.(records.some((record) => !deps.isChatMovedAway?.(record.sessionId)));
+    }
+  };
   /** The last read of each watched `gh:` PR, for the synchronous rest snapshot and deadline reads. */
   const unmappedPrs = new Map<string, PrSummary>();
   const isUnmappedPrId = (prId: string): boolean => prId.startsWith("gh:");
@@ -355,6 +361,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
 
   const stopWatch = (record: PrChatWatchRecord, reason: Parameters<PrChatWatchStore["stop"]>[1], pr: PrSummary | null) => {
     const stopped = store.stop(record.id, reason);
+    publishPresence();
     memory.delete(record.id);
     if (isUnmappedPrId(record.prId) && !store.list({ prId: record.prId, activeOnly: true }).length) {
       unmappedPrs.delete(record.prId);
@@ -576,7 +583,10 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       stopReason: evaluation.stop,
     });
     if (!committed) return;
-    if (evaluation.stop) memory.delete(record.id);
+    if (evaluation.stop) {
+      memory.delete(record.id);
+      publishPresence();
+    }
     if (told) {
       logger.info("prs.watch_woke_chat", {
         watchId: record.id,
@@ -615,6 +625,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     let allActive: PrChatWatchRecord[];
     try {
       allActive = store.list({ activeOnly: true });
+      publishPresence(allActive);
     } catch (error) {
       // If the initial store read throws transiently, keep the timer armed so
       // pre-existing watches retry on the next tick instead of staying dormant.
@@ -714,7 +725,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     },
     /** A watch just armed takes its first look now, not on the next tick. */
     onPrEvent(event: PrEventPayload): void {
-      if (event.type === "pr-chat-watch-changed" && event.watch?.status === "active") {
+      if (disposed || event.type !== "pr-chat-watch-changed") return;
+      if (!event.watch) publishPresence();
+      if (event.watch?.status === "active") {
         ensureTimerRunning();
         evaluateInBackground({ prIds: [event.prId], force: true });
       }
@@ -799,6 +812,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     },
     dispose(): void {
       disposed = true;
+      deps.onPresence?.(false);
       pauseTimerWhenIdle();
     },
   };
