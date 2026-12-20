@@ -2546,8 +2546,8 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
   Search project-backed chat transcripts across every project registered with
   the machine brain. Terminal scrollback, CLI sessions, PRs, commits, branches,
   lanes, files, Linear issues, proof and automations come from the active project.
-  Personal/no-project chats are excluded. Returns ranked matches with a deep
-  link per result. Prefer this over grepping .ade/ internals.
+  Personal chats are excluded. Automation rules return their ID, and runs
+  include a link. Use daex projects list for the project catalogue.
 
   It searches this machine only; for other machines' chats use
   daex chat list --all-machines --text. Run from inside a chat, --text marks
@@ -2571,7 +2571,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
   Flags:
     --kind, --kinds <a,b>   Comma-separated kinds to include. One or more of:
                             lane, chat, terminal, pr, commit, branch, file,
-                            linear, artifact. Unknown kinds are rejected.
+                            linear, artifact, automation. Unknown kinds are rejected.
     --lane, --lane-id <id>  Restrict to a lane (id or name; the service resolves names).
     --limit <n>             Max results to return.
     --cursor <c>            Continue from a previous query's nextCursor.

@@ -24,6 +24,9 @@ search` still works) through the `search` action domain.
   `openSearchIndexDbReadOnly`.
 - `searchIndexQuery.ts` — the one FTS candidate query, shared by the live service
   and `querySearchIndexReadOnly`.
+- `searchLanes.ts` matches the stored and displayed lane names for both live
+  and closed projects. `searchSnippets.ts` builds bounded previews after ranking.
+  `shared/searchTitleRank.ts` keeps the router and palette in the same order.
 - `searchQueryParser.ts`, `searchRanking.ts`, `terminalChunking.ts`
   (newline-aligned, ANSI-stripped chunks keyed by byte offset;
   `sanitizeIndexedText`).
@@ -49,7 +52,8 @@ search` still works) through the `search` action domain.
   project per connected computer via `listSearchPins`. Local Home search uses
   a dedicated read-only action and works without a bound project. Offline and
   resting computers stay asleep. The hosted client searches online repository
-  copies via `useOnlineCopyPins`.
+  copies via `useOnlineCopyPins`. Files and Work use the responding copy directly.
+  Screens that require the foreground copy switch to it before opening the result.
 - **Hot-path enqueue stays cheap.** `notify*` hooks touch only the in-memory
   queue and timer; all IO is in the drain.
 - **Schema changes mean drop-and-rebuild**: bump `SEARCH_INDEX_SCHEMA_VERSION`;
@@ -112,7 +116,8 @@ commits, branches, proof, automation, lanes, chats, terminals and issues.
 The desktop sets `allProjects` on `search.query`. The machine router checks
 the client and caller before widening scope. A regular CLI query still
 searches the selected project and project-backed chats across the registry.
-Personal chats stay outside this index.
+Personal chats stay outside this index. The CLI accepts `--kind automation`
+for the selected project. Use `daex projects list` for the catalogue.
 
 Desktop requests indexed results first and asks ready projects for live
 results once typing settles. Each machine searches up to four ready projects
@@ -121,7 +126,8 @@ Index reads include chats, terminals, PRs,
 commits and branches. Ready runtimes provide file paths and matching lines,
 lane data, proof, automation rules and up to 50 recent runs. The background
 queue caches up to 500 primary checkout paths, 200 proof records and automation
-metadata for subsequent closed-project searches. File contents stay live.
+metadata for subsequent closed-project searches. Failed proof or automation
+reads preserve the previous snapshot. File contents stay live.
 
 For a closed project, including the preferred project on Home, the router
 reads the existing search index and lane metadata without starting a runtime.
@@ -141,10 +147,9 @@ lane name.
 ### The ⌘K palette
 
 `CommandPalette.tsx` and the tab picker use the same live tab model. The picker
-lists this window’s tabs first, separates windows with dividers and marks tabs
+appears when tabs overflow or another window has project tabs. It lists this window’s tabs first, separates windows with dividers and marks tabs
 in other windows with an overlapping-windows icon. A check marks the active tab.
-Enter
-switches to the matching copy across windows. ⌘Enter (Ctrl+Enter off macOS)
+Enter switches to the matching copy across windows. ⌘Enter (Ctrl+Enter off macOS)
 opens a separate window. For a project with no open copy, main opens a new
 window. `main/services/search/windowSearch.ts` resolves the destination from
 the registry, waits for a background tab to activate and checks the receiving
