@@ -235,7 +235,10 @@ pastes inside a filter, bare numbers and issue links stay in search.
 A link to another repository can show a read-only preview. GitHub-only PRs
 need a matching project repository for edits and lane actions.
 The phone's direct GitHub view can open links for its active repository.
-For a different repository it shows which project to open.
+For a different repository it shows which project to open. If a computer
+switch is already underway, the phone opens the latest pasted link when
+the switch finishes and a project is open. If GitHub redirects a link
+after a rename, the phone shows the returned repository read-only.
 
 ### GitHub read failure ladder
 

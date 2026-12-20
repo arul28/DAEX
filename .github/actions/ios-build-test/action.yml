@@ -265,7 +265,11 @@ runs:
         results="$dd/Logs/Test/ADETests.xcresult"
         mkdir -p "$dd/Logs/Test"
         echo "Booting simulator at $(date +%T)"
-        xcrun simctl boot "$IOS_SIM_ID" || true
+        # Reclaim simulator memory before recording the pass and saving caches on
+        # this 7 GB VM. Only shut down a device this step booted itself.
+        if xcrun simctl boot "$IOS_SIM_ID"; then
+          trap 'xcrun simctl shutdown "$IOS_SIM_ID" || true' EXIT
+        fi
         xcrun simctl bootstatus "$IOS_SIM_ID" -b > /dev/null
         echo "Simulator ready at $(date +%T)"
         xcodebuild test-without-building \

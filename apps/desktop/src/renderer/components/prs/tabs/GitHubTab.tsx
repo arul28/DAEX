@@ -962,6 +962,8 @@ export function GitHubTab({
           onOpenPr: (target) => {
             pendingRestoredSelectedItemIdRef.current = null;
             pendingSelectedItemIdRef.current = null;
+            // Re-pasting the current route must still restore its bucket.
+            lastHandledSelectedRef.current = undefined;
             const item = findSelectionTargetItem(displayedItems, target);
             // The route selects the destination bucket. A row click would
             // also replace the remembered selection in the current bucket.

@@ -282,7 +282,7 @@ private struct RootContentView: View, Equatable {
           return
         }
         guard await syncService.ensureAccountMachineForNavigation(
-                request.accountMachineKey
+                request.accountMachineKey, prNavigationId: request.id
               ),
               syncService.requestedPrNavigation?.id == request.id else { return }
         landDeepLink(on: .prs)

@@ -358,7 +358,7 @@ struct PRsTabView: View, Equatable {
       await reloadGitHubProjection()
     }
     .task(id: prNavigationRequestKey) {
-      guard prNavigationRequestKey != nil else { return }
+      guard prNavigationRequestKey != nil, !Task.isCancelled else { return }
       await handleRequestedPrNavigation()
     }
     // Only while the list itself is showing: a pushed PR reads its own.
@@ -414,6 +414,12 @@ struct PRsTabView: View, Equatable {
       // The machine's PR beside the list cannot update any more, and it
       // would hide a PR picked from the GitHub list.
       if repo != nil { duoSelectedPrId = nil }
+    }
+    // Present a deferred paste after both project and direct-repository resets.
+    .onChange(of: prNavigationRequestKey, initial: true) { _, id in
+      guard let request = syncService.requestedPrNavigation, request.id == id, request.isSearchPaste,
+            case .githubNumber(let number, let owner?, let name?) = request.target else { return }
+      openPastedLink(owner: owner, name: name, number: number)
     }
     .onChange(of: remotePrs.machines) { _, _ in recomputeGitHubDerived() }
     .onChange(of: githubCategoryRawValue) { _, _ in
@@ -566,7 +572,7 @@ struct PRsTabView: View, Equatable {
 
   private func duoRowIsSelected(_ item: GitHubPrListItem) -> Bool {
     guard duoLayout.isWide, let selected = duoSelectedPrId else { return false }
-    return selected == item.linkedPrId || selected == prSyntheticGitHubId(for: item)
+    return selected == item.linkedPrId || selected.caseInsensitiveCompare(prSyntheticGitHubId(for: item)) == .orderedSame
   }
 
   /// The list column, under Work's and Lanes' two-row header: ‹ project logo
@@ -1031,8 +1037,8 @@ struct PRsTabView: View, Equatable {
   }
 
   private func openPastedLink(owner: String, name: String, number: Int) {
-    // A late reload for an earlier deep link must not replace this selection.
-    syncService.requestedPrNavigation = nil
+    let request = PrNavigationRequest(prNumber: number, repoOwner: owner, repoName: name)
+    guard !syncService.deferPrPasteIfSwitching(request) else { return }
     laneContextLaneId = nil
     if let repo = directRepo {
       guard GitHubDirectRepoRef(owner: owner, name: name)?.key == repo.key else {
@@ -1043,15 +1049,12 @@ struct PRsTabView: View, Equatable {
       return
     }
 
-    let request = PrNavigationRequest(prNumber: number, repoOwner: owner, repoName: name)
-    let target = prNavigationTarget(for: request, pullRequests: prs, githubItems: unfilteredGitHubPrItems)
-    if !openResolvedPr(target, initialTab: .overview) {
-      // A PR outside the loaded history can still open by exact coordinates.
-      let route = prSyntheticGitHubId(repoOwner: owner, repoName: name, githubPrNumber: number)
-      prDetailRouteScopes[route] = PrDetailRouteScope(repoOwner: owner, repoName: name)
-      prDetailInitialTabs[route] = .overview
-      openPrDetail(route)
-    }
+    // Keep the pasted coordinates even when a lane already tracks this PR.
+    // Detail checks the local row and GitHub's response against this route.
+    let route = prSyntheticGitHubId(repoOwner: owner, repoName: name, githubPrNumber: number)
+    prDetailRouteScopes[route] = PrDetailRouteScope(repoOwner: owner, repoName: name)
+    prDetailInitialTabs[route] = .overview
+    openPrDetail(route)
   }
 
   private func openRow(_ item: GitHubPrListItem) {
@@ -1402,9 +1405,9 @@ struct PRsTabView: View, Equatable {
 
   @MainActor
   private func handleRequestedPrNavigation() async {
-    guard let request = syncService.requestedPrNavigation else { return }
+    guard let request = syncService.requestedPrNavigation, !request.isSearchPaste else { return }
     guard await syncService.ensureAccountMachineForNavigation(
-      request.accountMachineKey
+      request.accountMachineKey, prNavigationId: request.id
     ),
     syncService.requestedPrNavigation?.id == request.id else { return }
     if let createLaneId = request.createLaneId?.trimmingCharacters(in: .whitespacesAndNewlines),
