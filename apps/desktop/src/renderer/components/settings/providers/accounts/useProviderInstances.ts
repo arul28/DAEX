@@ -67,9 +67,13 @@ function changeKey(pin: OpenProjectBinding | null, provider: ProviderInstancePro
   return `${pin?.key ?? ""}|${provider}`;
 }
 
+function notifyAccounts(key: string, except: (() => void) | null = null): void {
+  for (const listener of changeListeners.get(key) ?? []) if (listener !== except) listener();
+}
+
 /** Every open view of `provider`'s accounts on the machine `pin` names reads them again (a change made from another computer's page). */
 export function announceProviderAccounts(pin: OpenProjectBinding | null, provider: ProviderInstanceProvider): void {
-  for (const listener of changeListeners.get(changeKey(pin, provider)) ?? []) listener();
+  notifyAccounts(changeKey(pin, provider));
 }
 
 export type ProviderInstancesState = {
@@ -154,9 +158,7 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
       if (!set.size) changeListeners.delete(key);
     };
   }, [key, reload]);
-  const announce = useCallback(() => {
-    for (const listener of changeListeners.get(key) ?? []) if (listener !== listenerRef.current) listener();
-  }, [key]);
+  const announce = useCallback(() => notifyAccounts(key, listenerRef.current), [key]);
 
   /** False when the change was not saved (the switch shows its old state and the error). */
   const saveSettings = useCallback(
