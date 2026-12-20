@@ -106,7 +106,7 @@ const FILL_READBACK_RETRY_MS = 350;
 /** Maximum bounded auto-scroll strokes to bring an offscreen element into the viewport. */
 const MAX_AUTO_SCROLL_STEPS = 4;
 const MAX_EXPLICIT_SCROLL_STEPS = 40;
-const AUTO_SCROLL_SETTLE_MS = 150;
+const AUTO_SCROLL_SETTLE_MS = 250;
 
 /** Time the app gets to settle after dismissing the iOS soft keyboard. */
 const KEYBOARD_DISMISS_SETTLE_MS = 220;
@@ -235,8 +235,8 @@ export type IosDeviceHubDeps = {
   getScreenSnapshot: (args: { deviceUdid?: string | null; projectRoot?: string | null; laneId?: string | null }, tapQuery?: IosSimulatorFindElementArgs["query"]) => Promise<IosScreenSnapshot>;
   screenshot: (args: { deviceUdid?: string | null; projectRoot?: string | null; laneId?: string | null; outPath?: string | null }) => Promise<IosSimulatorScreenshot>;
   /** `noRecord` is the semantic action's own (`tap-element --no-record`): its input starts no recording. */
-  tap: (args: { deviceUdid?: string | null; x: number; y: number; noRecord?: boolean | null }) => Promise<unknown>;
-  tapWithEffect?: (args: { deviceUdid: string; x: number; y: number; noRecord?: boolean | null }) => Promise<typeof APPLE_ACTION_EFFECT>;
+  tap: (args: { deviceUdid?: string | null; x: number; y: number; count?: number | null; noRecord?: boolean | null }) => Promise<unknown>;
+  tapWithEffect?: (args: { deviceUdid: string; x: number; y: number; count?: number | null; noRecord?: boolean | null }) => Promise<typeof APPLE_ACTION_EFFECT>;
   /** A press held at one point (`tap-element --hold-ms`). */
   longPress: (args: { deviceUdid?: string | null; x: number; y: number; durationMs: number; noRecord?: boolean | null }) => Promise<unknown>;
   /** Viewport scroll, used to bring offscreen elements into view before tapping/filling. */
@@ -1226,6 +1226,14 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       if (holdMs !== null && (!Number.isFinite(holdMs) || holdMs <= 0)) {
         throw new Error("holdMs must be a positive number of milliseconds.");
       }
+      const rawCount = args.count ?? null;
+      if (rawCount !== null && (!Number.isFinite(rawCount) || rawCount < 1 || rawCount > 3)) {
+        throw new Error("count must be an integer between 1 and 3.");
+      }
+      const tapCount = rawCount !== null ? Math.round(rawCount) : 1;
+      if (holdMs !== null && tapCount > 1) {
+        throw new Error("Cannot combine holdMs and count > 1 on tapElement.");
+      }
       let initial = await findMatch(args, { labelPrefix: true, tap: true });
       const initialCenterY = initial.match
         ? initial.match.element.frame.y + initial.match.element.frame.height / 2
@@ -1299,8 +1307,8 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           effect: NOTHING_SENT_EFFECT,
         };
       }
-      const { match, choice, snapshot } = positioned;
-      const point = elementTapPoint(match.element);
+      let { match, choice, snapshot } = positioned;
+      let point = elementTapPoint(match.element);
       if (!point) {
         return {
           ok: false,
@@ -1312,17 +1320,68 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           effect: NOTHING_SENT_EFFECT,
         };
       }
+      // Sticky-chrome occlusion guard: when the target lands near the top or
+      // bottom edge of the screen, verify via point hit-test (`ax-hit`) that a
+      // sticky header/footer isn't covering its center. If covered, nudge-scroll
+      // it toward the viewport center and re-acquire before tapping.
+      const screenH = snapshot.screen?.height ?? 0;
+      const inStickyEdgeZone = (y: number) => screenH > 0 && (y >= screenH * 0.72 || y <= screenH * 0.20);
+      const hitMatchesTarget = (hits: IosScreenElement[] | null, el: IosScreenElement): boolean => {
+        if (!hits || hits.length === 0) return false;
+        const targetId = el.identifier?.trim().toLowerCase() ?? "";
+        const targetLabel = el.label?.trim().toLowerCase() ?? "";
+        return hits.some((h) => {
+          if (targetId && h.identifier?.trim().toLowerCase() === targetId) return true;
+          if (targetLabel && h.label?.trim().toLowerCase() === targetLabel) return true;
+          const dx = Math.abs((h.frame.x + h.frame.width / 2) - (el.frame.x + el.frame.width / 2));
+          const dy = Math.abs((h.frame.y + h.frame.height / 2) - (el.frame.y + el.frame.height / 2));
+          return dx <= 8 && dy <= 8 && Math.abs(h.frame.width - el.frame.width) <= 24 && Math.abs(h.frame.height - el.frame.height) <= 24;
+        });
+      };
+      if (holdMs === null && deps.readElementAt && deps.scroll && inStickyEdgeZone(point.y)) {
+        const durableRef = match.ref && !match.ref.startsWith("pos:") ? match.ref : null;
+        for (let nudge = 0; nudge < 2 && inStickyEdgeZone(point.y); nudge += 1) {
+          const hits = await deps.readElementAt(snapshot.deviceUdid, point.x, point.y).catch(() => null);
+          if (hitMatchesTarget(hits, match.element)) break;
+          const scale = snapshot.screen.scale > 0 ? snapshot.screen.scale : 1;
+          const nudgeDir = point.y >= screenH * 0.72 ? "down" : "up";
+          await deps.scroll({
+            deviceUdid: snapshot.deviceUdid,
+            direction: nudgeDir,
+            amount: Math.round(160 * scale),
+            noRecord: args.noRecord,
+          });
+          await pause(AUTO_SCROLL_SETTLE_MS);
+          let next = durableRef
+            ? await findMatch({ ...args, query: { ref: durableRef } }, { labelPrefix: true })
+            : null;
+          if (!next?.match) next = await findMatch(args, { labelPrefix: true });
+          if (!next.match) break;
+          const nextPoint = elementTapPoint(next.match.element);
+          if (!nextPoint || Math.abs(nextPoint.y - point.y) < 4) break;
+          match = next.match;
+          choice = next.choice;
+          snapshot = next.snapshot;
+          point = nextPoint;
+        }
+      }
       let effect = APPLE_ACTION_EFFECT;
       if (holdMs !== null) {
         await deps.longPress({ deviceUdid: args.deviceUdid ?? null, x: point.x, y: point.y, durationMs: holdMs, noRecord: args.noRecord });
       } else {
-        const target = { deviceUdid: snapshot.deviceUdid, x: point.x, y: point.y, noRecord: args.noRecord };
+        const target = {
+          deviceUdid: snapshot.deviceUdid,
+          x: point.x,
+          y: point.y,
+          ...(tapCount > 1 ? { count: tapCount } : {}),
+          noRecord: args.noRecord,
+        };
         if (deps.tapWithEffect) effect = await deps.tapWithEffect(target);
         else await deps.tap(target);
       }
       recordAction(
-        `${holdMs !== null ? `Long-pressed (${Math.round(holdMs)} ms)` : "Tapped"} ${describeElement(match.element)}.`,
-        `daex ios-sim tap-element ${describeQuery(args.query)}${holdMs !== null ? ` --hold-ms ${Math.round(holdMs)}` : ""}`,
+        `${holdMs !== null ? `Long-pressed (${Math.round(holdMs)} ms)` : tapCount > 1 ? `Tapped (${tapCount}x)` : "Tapped"} ${describeElement(match.element)}.`,
+        `daex ios-sim tap-element ${describeQuery(args.query)}${holdMs !== null ? ` --hold-ms ${Math.round(holdMs)}` : tapCount > 1 ? ` --count ${tapCount}` : ""}`,
         snapshot.deviceUdid,
       );
       return {

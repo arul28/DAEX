@@ -784,6 +784,9 @@ public actor DeviceSession {
                     y: start.y + (end.y - start.y) * t
                 )])
             }
+            // Brief dwell before lifting the finger so iOS UIScrollView does not
+            // fling with high inertial velocity and swallow the following tap.
+            try? await Task.sleep(nanoseconds: 60_000_000)
             _ = try await foldableTouch(.end, [end])
             return
         }

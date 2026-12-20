@@ -8104,15 +8104,24 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * the same unit idb's `ui tap` took — so no call site had to change its
    * coordinates when the engine did.
    */
-  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false, measure = false) =>
+  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false, measure = false, count = 1) =>
     helperGesture(async (send) => {
+      const tapCount = Math.max(1, Math.min(3, Math.round(count) || 1));
       // Single-IPC native `tap` with adaptive early-exit settle (saves 3 IPC
       // round trips vs input-frame + touch begin + touch end + input-frame).
       // Falls back safely on older helpers (`unknown-command`) or test mocks
       // that do not reply `tapped: true`.
-      if (compare || measure) {
+      if (compare || measure || tapCount > 1) {
         try {
-          const reply = await send({ type: "tap", udid: deviceUdid, x, y, space, checkEffect: true });
+          const reply = await send({
+            type: "tap",
+            udid: deviceUdid,
+            x,
+            y,
+            space,
+            checkEffect: compare || measure,
+            ...(tapCount > 1 ? { count: tapCount } : {}),
+          });
           if (reply.tapped === true) {
             if (typeof reply.changed !== "boolean") return undefined;
             return reply.changed
@@ -8123,7 +8132,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
         }
       }
-      if (compare) {
+      if (compare && tapCount === 1) {
         try {
           const { changed } = await send({ type: "checked-tap", udid: deviceUdid, x, y, space });
           if (typeof changed !== "boolean") return undefined;
@@ -8136,8 +8145,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         }
       }
       return measureInput(send, deviceUdid, measure, async () => {
-        await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
-        await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+        for (let i = 0; i < tapCount; i += 1) {
+          await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
+          await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+        }
       });
     });
 
@@ -8259,6 +8270,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     deviceUdid?: string | null;
     x: number;
     y: number;
+    count?: number | null;
     laneId?: string | null;
     chatSessionId?: string | null;
     source?: AppleInputSource;
@@ -8269,10 +8281,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const deviceUdid = await resolveControlDeviceUdid(point.deviceUdid, runtime);
     const x = normalizeCoordinate(point.x, "x");
     const y = normalizeCoordinate(point.y, "y");
+    const count = point.count == null ? 1 : Math.max(1, Math.min(3, Math.round(Number(point.count)) || 1));
     return enqueueControl("tap", async () => {
       // Whoever taps now, a live finger still held on this lane comes up first.
       await liftLiveTouch(runtime.key, "tap", runtime.laneId);
-      const effect = await helperTap(deviceUdid, x, y, inputPointSpace(point.source), compare, point.source !== "user");
+      const effect = await helperTap(deviceUdid, x, y, inputPointSpace(point.source), compare, point.source !== "user", count);
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       noteInput(runtime, { udid: deviceUdid, kind: "tap", x, y, source: point.source, noRecord: point.noRecord, chatSessionId: point.chatSessionId });
       return { ok: true as const, ...(effect ? { effect } : {}) };

@@ -121,7 +121,7 @@ public enum SimHelperCommand: Equatable, Sendable {
     case axDescribe(id: String, udid: String)
     case axFind(id: String, udid: String, query: [String: String])
     case inputFrame(id: String, udid: String, before: String?, timeoutMs: Int? = nil, settleMs: Int? = nil)
-    case tap(id: String, udid: String, point: DevicePoint, checkEffect: Bool = true)
+    case tap(id: String, udid: String, point: DevicePoint, checkEffect: Bool = true, count: Int = 1)
     case checkedTap(id: String, udid: String, point: DevicePoint)
     case settle(id: String, udid: String, quietMs: Int, timeoutMs: Int, waitForChange: Bool)
     case watchFrame(id: String, udid: String, sinceHash: Int?, sinceSeq: UInt64?, timeoutMs: Int, settleMs: Int)
@@ -170,7 +170,7 @@ public enum SimHelperCommand: Equatable, Sendable {
         case let .posture(id, _, _, _): return id
         case let .postureGet(id, _): return id
         case let .inputFrame(id, _, _, _, _): return id
-        case let .tap(id, _, _, _): return id
+        case let .tap(id, _, _, _, _): return id
         case let .settle(id, _, _, _, _): return id
         case let .watchFrame(id, _, _, _, _, _): return id
         case let .axDescribe(id, _), let .axFind(id, _, _), let .checkedTap(id, _, _): return id
@@ -205,7 +205,7 @@ public enum SimHelperCommand: Equatable, Sendable {
         case let .posture(_, udid, _, _): return udid
         case let .postureGet(_, udid): return udid
         case let .inputFrame(_, udid, _, _, _): return udid
-        case let .tap(_, udid, _, _): return udid
+        case let .tap(_, udid, _, _, _): return udid
         case let .settle(_, udid, _, _, _): return udid
         case let .watchFrame(_, udid, _, _, _, _): return udid
         case let .axDescribe(_, udid), let .axFind(_, udid, _), let .checkedTap(_, udid, _): return udid
@@ -510,7 +510,8 @@ public enum SimHelperCommandParser {
                 ))
             case "tap":
                 let checkEffect = (dictionary["checkEffect"] as? NSNumber)?.boolValue ?? true
-                return .success(.tap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y"), checkEffect: checkEffect))
+                let count = clampedInt("count", default: 1, min: 1, max: 3)
+                return .success(.tap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y"), checkEffect: checkEffect, count: count))
 
             case "checked-tap":
                 return .success(.checkedTap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y")))

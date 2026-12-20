@@ -234,18 +234,20 @@ function parseSteps(domain: string, steps: unknown): Step[] {
     if (rawAction === "click" || rawAction === "tap" || rawAction === "tap-element") {
       if (rawAction === "tap-element" || mobile) {
         if (mobile && args.x !== undefined && args.y !== undefined && rawAction !== "tap-element") {
-          checkAllowed("x", "y");
+          checkAllowed("x", "y", "count");
           if (!finiteNum("x") || !finiteNum("y")) throw err(`(${rawAction}): "x" and "y" must be finite numbers.`);
-          return makeAction("tap", { x: Number(args.x), y: Number(args.y) });
+          const count = readBoundedNum("count", 1, 3);
+          return makeAction("tap", { x: Number(args.x), y: Number(args.y), ...(count != null ? { count } : {}) });
         }
         if (mobile) {
-          checkAllowed("ref", "handle", "label", "identifier", "text", "role", "index", "holdMs");
+          checkAllowed("ref", "handle", "label", "identifier", "text", "role", "index", "holdMs", "count");
           const query = extractMobileQuery();
           if (Object.keys(query).filter((k) => k !== "index").length === 0) {
             throw err(`(${rawAction}): requires x/y or a target (ref, handle, label, identifier, text, or role).`);
           }
           const holdMs = readBoundedNum("holdMs", 1, 10_000);
-          return makeAction("tapElement", { query, ...(holdMs != null ? { holdMs } : {}) });
+          const count = readBoundedNum("count", 1, 3);
+          return makeAction("tapElement", { query, ...(holdMs != null ? { holdMs } : {}), ...(count != null ? { count } : {}) });
         }
       }
       if (args.x !== undefined || args.y !== undefined) {

@@ -452,7 +452,9 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     if (verb === "tap") {
       const flagX = parseNumFlag(rest, ["--x"]);
       const flagY = parseNumFlag(rest, ["--y"]);
-      if (flagX === null || flagY === null) return null;
+      const count = parseIntFlag(rest, ["--count"]);
+      if (flagX === null || flagY === null || count === null) return null;
+      if (count != null && (count < 1 || count > 3)) return null;
       let x = flagX;
       let y = flagY;
       if (x == null && y == null && rest.length === 2) {
@@ -464,17 +466,20 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         rest.length = 0;
       }
       if (x == null || y == null || x < 0 || y < 0 || rest.length) return null;
-      return mobile("tap", { x, y }, {
+      return mobile("tap", { x, y, ...(count != null ? { count } : {}) }, {
         appleActionVerb: "tap",
         ...(!apple ? { androidAsked: { laneId, action: "tap", x, y } } : {}),
       });
     }
     if (verb === "tap-element") {
       const holdMs = parseIntFlag(rest, ["--hold-ms"]);
-      if (holdMs === null) return null;
+      const count = parseIntFlag(rest, ["--count"]);
+      if (holdMs === null || count === null) return null;
+      if (count != null && (count < 1 || count > 3)) return null;
+      if (holdMs != null && count != null && count > 1) return null;
       const q = parseMobileQuery(rest);
       if (!q.ok || rest.length) return null;
-      return mobile("tapElement", { query: q.query, ...(holdMs != null ? { holdMs } : {}) }, {
+      return mobile("tapElement", { query: q.query, ...(holdMs != null ? { holdMs } : {}), ...(count != null ? { count } : {}) }, {
         appleActionVerb: "tap",
         failOnOkFalse: true,
       });

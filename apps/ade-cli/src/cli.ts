@@ -20297,10 +20297,12 @@ function buildIosSimulatorPlan(
     // No build root here: tap/drag/type act on whatever is already on the
     // device, so the service takes no root and sending one only invents a
     // contract the CLI cannot keep.
+    const count = readNumberOption(args, ["--count"]);
     return iosAction("iOS simulator tap", "tap", {
       deviceUdid: readIosSimulatorDevice(args),
       x: readCoordinate("--x", 0),
       y: readCoordinate("--y", 1),
+      ...(count == null ? {} : { count }),
     });
   }
   if (sub === "long-press" || sub === "longpress" || sub === "press-and-hold") {
@@ -20783,11 +20785,13 @@ function buildIosSimulatorPlan(
     return iosAction("iOS simulator find element", "findElement", elementTargetArgs());
   }
   if (sub === "tap-element") {
-    // `--hold-ms` holds the finger on the element: a long press.
+    // `--hold-ms` holds the finger on the element: a long press; `--count 2` double-taps in one helper call.
     const holdMs = readNumberOption(args, ["--hold-ms", "--hold", "--long-press-ms"]);
+    const count = readNumberOption(args, ["--count"]);
     return iosAction("iOS simulator tap element", "tapElement", {
       ...elementTargetArgs(),
       ...(holdMs == null ? {} : { holdMs }),
+      ...(count == null ? {} : { count }),
     });
   }
   if (sub === "scroll-to" || sub === "scroll-to-element") {
