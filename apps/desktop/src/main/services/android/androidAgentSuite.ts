@@ -623,7 +623,20 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
     async tapElement(args) {
       const laneId = laneOf(args);
       const query = readElementQuery(args);
-      const initial = await ui.find(laneId, query, false);
+      let initial: Awaited<ReturnType<typeof ui.find>>;
+      try {
+        initial = await ui.find(laneId, query, false);
+      } catch (error) {
+        // Views covered by the soft keyboard often report isVisibleToUser=false
+        // on Android and drop out of the tree while the IME is open. Dismiss
+        // the keyboard once and re-query before failing with not-found.
+        const snap = await ui.snapshot(laneId, { fresh: true }).catch(() => null);
+        if (!snap?.keyboardBounds) throw error;
+        await deps.input.sendKey({ laneId, key: "back" });
+        invalidateUi(laneId);
+        await sleep(KEYBOARD_DISMISS_SETTLE_MS);
+        initial = await ui.find(laneId, query, true);
+      }
       let resolved = await ensureAndroidElementInViewport(laneId, query, initial, args);
       if (resolved.element.occluded) {
         if (resolved.element.occludedBy === "keyboard") {
@@ -698,7 +711,18 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const text = typeof args.text === "string" ? args.text : "";
       if (!text) throw new Error("fill needs the text to type (--value).");
       const query = readElementQuery(args);
-      const initial = await ui.find(laneId, query, false);
+      let initial: Awaited<ReturnType<typeof ui.find>>;
+      try {
+        initial = await ui.find(laneId, query, false);
+      } catch (error) {
+        if (args.focusFirst === false) throw error;
+        const snap = await ui.snapshot(laneId, { fresh: true }).catch(() => null);
+        if (!snap?.keyboardBounds) throw error;
+        await deps.input.sendKey({ laneId, key: "back" });
+        invalidateUi(laneId);
+        await sleep(KEYBOARD_DISMISS_SETTLE_MS);
+        initial = await ui.find(laneId, query, true);
+      }
       let resolved = await ensureAndroidElementInViewport(laneId, query, initial, args);
       if (resolved.element.occluded && args.focusFirst !== false && !resolved.element.focused) {
         if (resolved.element.occludedBy === "keyboard") {
