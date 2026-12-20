@@ -23,22 +23,19 @@ function decodeWith(label: string, bytes: Uint8Array): string | null {
 }
 
 function decodeUtf16(bytes: Buffer, order: "utf-16le" | "utf-16be"): string {
-  if (order === "utf-16le") return new TextDecoder("utf-16le").decode(bytes);
-  const direct = decodeWith("utf-16be", bytes);
-  if (direct !== null) return direct;
-  const even = Buffer.from(bytes.subarray(0, bytes.length - (bytes.length % 2)));
-  return new TextDecoder("utf-16le").decode(even.swap16());
+  // Big-endian is little-endian after a byte swap (on a copy of the whole pairs).
+  const le = order === "utf-16le" ? bytes : Buffer.from(bytes.subarray(0, bytes.length - (bytes.length % 2))).swap16();
+  return new TextDecoder("utf-16le").decode(le);
 }
 
 /**
  * Text for the editor, decoded the way the file was written.
  *
  * UTF-8 (the common case, checked natively) is returned as-is. Anything else
- * used to be read as UTF-8 regardless: a Windows-1252 CSV's accented letters
- * became U+FFFD, the tab stayed editable, and one save wrote the replacement
- * characters into the file for good. Now such text is decoded faithfully and
- * marked with `textDecoding`, which keeps every editor read-only for it, since
- * writing it back as UTF-8 would change bytes the person never touched.
+ * is decoded as faithfully as it can be and marked with `textDecoding`, which
+ * keeps every editor read-only for it: writing it back as UTF-8 would change
+ * bytes the person never touched (a Windows-1252 CSV's accented letters would
+ * become U+FFFD on disk).
  *
  * Bytes that are mostly UTF-8 (they hold valid multi-byte characters) with a
  * few damaged ones stay a UTF-8 reading, still read-only; text with no valid
@@ -50,6 +47,6 @@ export function decodeEditorText(bytes: Buffer): { text: string; textDecoding?: 
   if (order) return { text: decodeUtf16(bytes, order), textDecoding: order };
   if (isUtf8(bytes)) return { text: bytes.toString("utf8") };
   const utf8 = bytes.toString("utf8");
-  if (/[^\x00-\x7F�]/.test(utf8)) return { text: utf8, textDecoding: "utf-8-lossy" };
+  if (/[^\x00-\x7F\uFFFD]/.test(utf8)) return { text: utf8, textDecoding: "utf-8-lossy" };
   return { text: decodeWith("windows-1252", bytes) ?? bytes.toString("latin1"), textDecoding: "windows-1252" };
 }

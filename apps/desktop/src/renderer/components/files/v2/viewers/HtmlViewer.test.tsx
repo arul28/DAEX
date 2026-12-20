@@ -15,7 +15,7 @@ const FILES_PIN: OpenProjectBinding = { kind: "local", key: "local:/repo", rootP
 
 
 vi.mock("./CodeViewer", () => ({
-  CodeViewer: () => <div data-testid="html-source-editor" />,
+  SourceCodeViewer: () => <div data-testid="html-source-editor" />,
 }));
 
 const tab: EditorTab = {

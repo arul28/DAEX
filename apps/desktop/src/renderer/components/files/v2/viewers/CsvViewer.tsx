@@ -1,11 +1,12 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import React, { useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { CaretDown, CaretUp, Code, MagnifyingGlass, Table } from "@phosphor-icons/react";
 import { plainErrorText } from "../../../../lib/plainError";
 import { COLORS, fgTint } from "../../../lanes/laneDesignTokens";
-import { CodeViewer } from "./CodeViewer";
+import { InlineErrorNotice } from "../../../ui/notice";
+import { SourceCodeViewer } from "./CodeViewer";
 import { parseCsv, parseSmallCsvNow, type CsvParseResult } from "./csvParse";
-import { streamFileRanges } from "../streamBytes";
+import { streamFileText } from "../streamBytes";
 import { formatBytes } from "../../../../../shared/formatting";
 import type { ViewerProps } from "./types";
 import { ViewerModeToggleButton } from "./ViewerModeToggle";
@@ -19,6 +20,15 @@ const MAX_STREAM_BYTES = 64 * 1024 * 1024;
 const CELL_COLLATOR = new Intl.Collator();
 
 type SortState = { col: number; dir: "asc" | "desc" } | null;
+/** The table and the status lines the effect's parse sets. */
+type ParseView = CsvParseResult & {
+  parsing: boolean;
+  byteCapped: boolean;
+  streamError: string | null;
+  parseError: string | null;
+};
+const NO_STATUS = { parsing: false, byteCapped: false, streamError: null, parseError: null } as const;
+const FIRST_PARSE: ParseView = { rows: [], truncated: false, ...NO_STATUS, parsing: true };
 type Mode = "table" | "source";
 
 /**
@@ -40,102 +50,83 @@ export function CsvViewer(props: ViewerProps) {
   // so the parse effect and the render agree on one mode.
   const mode: Mode = readOnly ? "table" : storedMode;
   const delimiter = tab.path.toLowerCase().endsWith(".tsv") ? "\t" : ",";
-  // A small, complete file parses during the first render so the table paints
-  // at once; anything larger (or streamed, or dirty) goes through the effect.
-  const [initialParse] = useState<CsvParseResult | null>(() => (
-    mode === "table" && !content.isPartial && !registry.isDirty(tab.id)
-      ? parseSmallCsvNow(content.content, delimiter, MAX_ROWS)
-      : null
-  ));
-  const [rows, setRows] = useState<string[][]>(() => initialParse?.rows ?? []);
-  const [parsing, setParsing] = useState(initialParse == null);
-  const [truncated, setTruncated] = useState(initialParse?.truncated ?? false);
-  const [byteCapped, setByteCapped] = useState(false);
-  /** The complete text the table currently shows, so an unchanged input is not parsed twice. */
-  const parsedTextRef = useRef<string | null>(initialParse ? content.content : null);
-  const [streamError, setStreamError] = useState<string | null>(null);
-  const [parseError, setParseError] = useState<string | null>(null);
+  // The text to show: the dirty Monaco buffer when Source mode holds unsaved
+  // edits, else the readFile payload (plus streamed ranges when it is partial).
+  // A clean model is deliberately ignored: external edits reload `content`,
+  // not the parked model, so a clean model may be stale. Read per render so a
+  // table reparses when the same tab's Source buffer changes in a split group.
+  const liveText = registry.isDirty(tab.id) ? registry.getValue(tab.id) : null;
+  const baseText = liveText ?? content.content;
+  const streams = liveText == null && content.isPartial === true;
+  // Small, complete text parses during render, so the table paints at once.
+  const inlineParse = useMemo(
+    () => (mode === "table" && !streams ? parseSmallCsvNow(baseText, delimiter, MAX_ROWS) : null),
+    [mode, streams, baseText, delimiter],
+  );
+  // Larger or streamed text: parsed by the effect below (`parseCsv`: a bundled
+  // worker, and every outcome ends the loading state).
+  const [effectView, setEffectView] = useState<ParseView>(FIRST_PARSE);
+  // The last table parsed inline: a file that grows past the inline size
+  // keeps it on screen while its first effect parse runs.
+  const lastInlineRef = useRef<CsvParseResult | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<SortState>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
-  // Assemble the full text (the dirty Monaco buffer when Source mode holds
-  // unsaved edits, else the authoritative readFile payload plus streamed
-  // ranges when the first chunk is partial) then parse it (`parseCsv`: inline
-  // for small files, a bundled worker for large ones, and every outcome ends
-  // the loading state). A clean model is deliberately ignored: external
-  // edits reload `content`, not the parked model, so a clean model may be
-  // stale. `liveText` is computed per render and included in the effect deps
-  // so a table view reparses when the same tab's Source buffer changes in a
-  // split editor group (dirty-change notifications re-render the workbench).
-  const liveText = registry.isDirty(tab.id) ? registry.getValue(tab.id) : null;
-  useEffect(() => {
+  // A layout effect: the table on screen is swapped for the right one before
+  // the browser paints, never after a frame of an older table or none.
+  useLayoutEffect(() => {
+    if (inlineParse) {
+      lastInlineRef.current = inlineParse;
+      return;
+    }
     if (mode !== "table") return;
-    const live = liveText;
-    const base = live ?? content.content;
-    const streams = live == null && content.isPartial;
-    // Already on screen (the first-render parse, or a return from Source
-    // mode with nothing changed).
-    if (!streams && parsedTextRef.current === base) return;
-    parsedTextRef.current = null;
+    const lastInline = lastInlineRef.current;
+    lastInlineRef.current = null;
     const controller = new AbortController();
     const { signal } = controller;
-    setParsing(true);
-    setTruncated(false);
-    setByteCapped(false);
-    setStreamError(null);
-    setParseError(null);
+    // A re-parse keeps the last table on screen until the new one is ready.
+    setEffectView((prev) => ({ ...(lastInline ?? prev), ...NO_STATUS, parsing: true }));
     (async () => {
-      let text = base;
+      let text = baseText;
+      let byteCapped = false;
+      let streamError: string | null = null;
       if (streams && content.nextOffset != null) {
-        const parts: string[] = [base];
-        // One decoder across ranges: a character split between two ranges
-        // still decodes whole.
-        const decoder = new TextDecoder();
-        try {
-          const result = await streamFileRanges(files, workspaceId, tab.path, {
-            startOffset: content.nextOffset,
-            endOffset: MAX_STREAM_BYTES,
-            isCancelled: () => signal.aborted,
-            onChunk: (bytes) => {
-              parts.push(decoder.decode(bytes, { stream: true }));
-            },
-          });
-          if (signal.aborted || result.cancelled) return;
-          parts.push(decoder.decode());
-          text = parts.join("");
-          if (result.truncated) {
-            // Cut at the last whole line so the final row is not a fragment.
-            const lastNewline = text.lastIndexOf("\n");
-            if (lastNewline > 0) text = text.slice(0, lastNewline);
-            setByteCapped(true);
-          }
-        } catch (err) {
-          if (signal.aborted) return;
-          parts.push(decoder.decode());
-          text = parts.join("");
-          setStreamError(plainErrorText(err, "Could not load the rest of this CSV."));
+        const result = await streamFileText(files, workspaceId, tab.path, {
+          prefix: baseText,
+          startOffset: content.nextOffset,
+          endOffset: MAX_STREAM_BYTES,
+          isCancelled: () => signal.aborted,
+        });
+        if (signal.aborted || result.cancelled) return;
+        text = result.text;
+        if (result.error) {
+          streamError = plainErrorText(result.error, "Could not load the rest of this CSV.");
+        } else if (result.truncated) {
+          // Cut at the last whole line so the final row is not a fragment.
+          const lastNewline = text.lastIndexOf("\n");
+          if (lastNewline > 0) text = text.slice(0, lastNewline);
+          byteCapped = true;
         }
       }
       if (signal.aborted) return;
       try {
-        const result = await parseCsv(text, delimiter, MAX_ROWS, signal);
+        const result = await parseCsv({ text, delimiter, maxRows: MAX_ROWS, cutAtCap: byteCapped }, signal);
         if (signal.aborted) return;
-        setRows(result.rows);
-        setTruncated(result.truncated);
-        if (!streams) parsedTextRef.current = base;
+        setEffectView({ ...result, parsing: false, byteCapped, streamError, parseError: null });
       } catch (err) {
         if (signal.aborted) return;
-        setRows([]);
-        setParseError(plainErrorText(err, "This CSV could not be parsed."));
+        const parseError = plainErrorText(err, "This CSV could not be parsed.");
+        setEffectView({ rows: [], truncated: false, parsing: false, byteCapped, streamError, parseError });
       }
-      setParsing(false);
     })();
     return () => {
       controller.abort();
     };
-  }, [files, workspaceId, tab.id, tab.path, content.content, content.isPartial, content.nextOffset, delimiter, liveText, mode, registry, retryNonce]);
+  }, [files, workspaceId, tab.path, baseText, streams, content.nextOffset, delimiter, inlineParse, mode, retryNonce]);
+
+  const { rows, truncated, parsing, byteCapped, streamError, parseError } = inlineParse ? { ...inlineParse, ...NO_STATUS } : effectView;
 
   const header = rows[0] ?? [];
   const bodyRows = useMemo(() => rows.slice(1), [rows]);
@@ -200,7 +191,7 @@ export function CsvViewer(props: ViewerProps) {
           {modeToggle}
         </div>
         <div className="min-h-0 min-w-0 flex-1">
-          <CodeViewer {...props} />
+          <SourceCodeViewer {...props} />
         </div>
       </div>
     );
@@ -228,24 +219,18 @@ export function CsvViewer(props: ViewerProps) {
         </div>
         <span className="ml-auto flex items-center gap-2 text-xs" style={{ color: COLORS.textDim }}>
           {parsing ? <span>Updating…</span> : null}
-          {parseError ? (
-            <>
-              <span style={{ color: COLORS.danger }}>{parseError}</span>
-              <span>·</span>
-            </>
-          ) : null}
+          {parseError ? <InlineErrorNotice id="files-csv-parse" message={parseError} maxWidth={320} /> : null}
           {streamError ? (
             <>
-              <span style={{ color: COLORS.danger }}>{streamError}</span>
+              <InlineErrorNotice id="files-csv-stream" message={streamError} maxWidth={320} />
               <button
                 type="button"
                 onClick={() => setRetryNonce((n) => n + 1)}
                 className="underline hover:opacity-80"
                 style={{ color: COLORS.textPrimary }}
               >
-                Retry
+                Try again
               </button>
-              <span>·</span>
             </>
           ) : null}
           <span>

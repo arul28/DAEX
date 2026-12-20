@@ -379,6 +379,7 @@ async function readFilePrefix(absPath: string, maxBytes: number): Promise<Buffer
 function omittedFileContent(args: {
   relPath: string;
   size: number;
+  modifiedAtMs: number;
   encoding: "utf-8" | "base64";
   mimeType?: string | null;
   reason: FileContent["omittedReason"];
@@ -387,6 +388,7 @@ function omittedFileContent(args: {
     content: "",
     encoding: args.encoding,
     size: args.size,
+    modifiedAtMs: args.modifiedAtMs,
     languageId: languageIdFromPath(args.relPath),
     isBinary: true,
     previewKind: "binary",
@@ -507,7 +509,14 @@ async function readChatAttachmentPicture(projectRoot: string, filePath: string, 
   if (!stat.isFile()) refuse("That chat attachment is not a file.");
   const relPath = path.basename(real);
   if (stat.size > limit) {
-    return omittedFileContent({ relPath, size: stat.size, encoding: "base64", mimeType: inferImageMimeType(relPath), reason: "too_large" });
+    return omittedFileContent({
+      relPath,
+      size: stat.size,
+      modifiedAtMs: stat.mtimeMs,
+      encoding: "base64",
+      mimeType: inferImageMimeType(relPath),
+      reason: "too_large",
+    });
   }
   const bytes = await nonAsarFs.promises.readFile(real);
   const mimeType = sniffWebPictureType(bytes);
@@ -516,6 +525,7 @@ async function readChatAttachmentPicture(projectRoot: string, filePath: string, 
     content: bytes.toString("base64"),
     encoding: "base64",
     size: stat.size,
+    modifiedAtMs: stat.mtimeMs,
     languageId: languageIdFromPath(relPath),
     isBinary: true,
     previewKind: "image",
@@ -1482,6 +1492,7 @@ export function createFileService({
       if (!stat.isFile()) {
         throw new Error("Path is not a file.");
       }
+      const modifiedAtMs = stat.mtimeMs;
       const imageMimeType = inferImageMimeType(normalizedRel);
       if (imageMimeType) {
         const imageLimit = imageLimitFor(args);
@@ -1489,6 +1500,7 @@ export function createFileService({
           return omittedFileContent({
             relPath: normalizedRel,
             size: stat.size,
+            modifiedAtMs,
             encoding: "base64",
             mimeType: imageMimeType,
             reason: "too_large",
@@ -1500,6 +1512,7 @@ export function createFileService({
           content: base64,
           encoding: "base64",
           size: stat.size,
+          modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: true,
           previewKind: "image",
@@ -1531,6 +1544,7 @@ export function createFileService({
           return omittedFileContent({
             relPath: normalizedRel,
             size: stat.size,
+            modifiedAtMs,
             encoding: "base64",
             mimeType,
             reason: "unsupported_binary",
@@ -1541,6 +1555,7 @@ export function createFileService({
           content: head.toString("base64"),
           encoding: "base64",
           size: stat.size,
+          modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: true,
           previewKind: "binary",
@@ -1557,6 +1572,7 @@ export function createFileService({
           content: head.subarray(0, keep).toString("utf8"),
           encoding: "utf-8",
           size: stat.size,
+          modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: false,
           previewKind: "text",
@@ -1574,6 +1590,7 @@ export function createFileService({
         content: decoded.text,
         encoding: "utf-8",
         size: stat.size,
+        modifiedAtMs,
         languageId: languageIdFromPath(normalizedRel),
         isBinary: false,
         previewKind: "text",

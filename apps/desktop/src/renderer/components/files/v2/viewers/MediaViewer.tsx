@@ -2,12 +2,11 @@ import React, { useEffect, useState } from "react";
 import { ArrowSquareOut, MusicNotes, VideoCamera } from "@phosphor-icons/react";
 import { COLORS } from "../../../lanes/laneDesignTokens";
 import { revealLabel } from "../../../../lib/platform";
-import { isWebClientMode } from "../../../../lib/webClientMode";
 import { playableVideoMime } from "../../../../lib/playableMedia";
 import { streamFileChunks } from "../streamBytes";
 import { formatBytes } from "../../../../../shared/formatting";
 import type { ViewerProps } from "./types";
-import { runPathActionHere } from "../../pathOnThisComputer";
+import { canRunPathActionsHere, runPathActionHere } from "../../pathOnThisComputer";
 import { plainErrorText } from "../../../../lib/plainError";
 import { BRAND } from "../../../../../shared/brand";
 
@@ -69,7 +68,7 @@ export function MediaViewer({ files, workspaceId, rootPath, pathPin, tab, conten
         <span className="truncate" style={{ color: COLORS.textMuted }}>{mimeType}</span>
         <span className="ml-auto" style={{ color: COLORS.textDim }}>{formatBytes(content.size)}</span>
         {/* Only reveal locally when the file actually lives on this computer. */}
-        {isWebClientMode() || pathPin.kind === "remote" ? null : (
+        {!canRunPathActionsHere(pathPin) ? null : (
           <button type="button" onClick={openExternally} title={revealLabel} className="rounded p-1 hover:bg-fg/5" style={{ color: COLORS.textMuted }}>
             <ArrowSquareOut size={14} />
           </button>

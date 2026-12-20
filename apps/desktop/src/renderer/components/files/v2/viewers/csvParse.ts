@@ -1,11 +1,7 @@
-import Papa from "papaparse";
 import { captureError } from "../../../../../shared/sentry/capture";
+import { parseCsvRows, type CsvParseRequest, type CsvParseResponse, type CsvParseResult } from "./csvRows";
 
-export type CsvParseRequest = { id: number; text: string; delimiter: string; maxRows: number };
-export type CsvParseResponse =
-  | { id: number; rows: string[][]; truncated: boolean }
-  | { id: number; error: string };
-export type CsvParseResult = { rows: string[][]; truncated: boolean };
+export type { CsvParseResult } from "./csvRows";
 
 /**
  * Below this size a parse takes a few milliseconds on the page's thread,
@@ -14,14 +10,12 @@ export type CsvParseResult = { rows: string[][]; truncated: boolean };
  */
 const INLINE_PARSE_MAX_CHARS = 256 * 1024;
 
-/** Set once a worker fails to start or run; later parses go straight inline. */
+/**
+ * Set once a worker fails to load or run; later parses go straight inline.
+ * A posted error counts: papaparse reports bad CSV in its result rather than
+ * throwing, so an error from the worker means the worker itself is broken.
+ */
 let workerUnavailable = false;
-let requestSeq = 0;
-
-function parseInline(text: string, delimiter: string, maxRows: number): CsvParseResult {
-  const data = Papa.parse<string[]>(text, { delimiter, skipEmptyLines: true }).data;
-  return data.length > maxRows ? { rows: data.slice(0, maxRows), truncated: true } : { rows: data, truncated: false };
-}
 
 /**
  * The parse of a small input, done now, or null when the input is large
@@ -32,7 +26,7 @@ function parseInline(text: string, delimiter: string, maxRows: number): CsvParse
 export function parseSmallCsvNow(text: string, delimiter: string, maxRows: number): CsvParseResult | null {
   if (text.length > INLINE_PARSE_MAX_CHARS) return null;
   try {
-    return parseInline(text, delimiter, maxRows);
+    return parseCsvRows({ text, delimiter, maxRows });
   } catch {
     return null;
   }
@@ -53,11 +47,10 @@ function canUseWorker(): boolean {
  * a posted error, a worker that fails to load (`error`), or a reply that
  * cannot be read (`messageerror`).
  */
-async function parseInWorker(text: string, delimiter: string, maxRows: number, signal: AbortSignal): Promise<CsvParseResult> {
+async function parseInWorker(request: CsvParseRequest, signal: AbortSignal): Promise<CsvParseResult> {
   const { default: CsvParseWorker } = await import("./csvParse.worker?worker");
   if (signal.aborted) throw abortError();
   const worker = new CsvParseWorker();
-  const id = ++requestSeq;
   return new Promise<CsvParseResult>((resolve, reject) => {
     const finish = () => {
       signal.removeEventListener("abort", onAbort);
@@ -70,10 +63,9 @@ async function parseInWorker(text: string, delimiter: string, maxRows: number, s
     signal.addEventListener("abort", onAbort, { once: true });
     worker.onmessage = (event: MessageEvent<CsvParseResponse>) => {
       const message = event.data;
-      if (message.id !== id) return;
       finish();
       if ("error" in message) reject(new Error(message.error));
-      else resolve({ rows: message.rows, truncated: message.truncated });
+      else resolve(message);
     };
     worker.onerror = (event: ErrorEvent) => {
       event.preventDefault();
@@ -85,7 +77,7 @@ async function parseInWorker(text: string, delimiter: string, maxRows: number, s
       reject(new Error("The CSV worker's reply could not be read."));
     };
     try {
-      worker.postMessage({ id, text, delimiter, maxRows } satisfies CsvParseRequest);
+      worker.postMessage(request);
     } catch (error) {
       finish();
       reject(error);
@@ -95,15 +87,16 @@ async function parseInWorker(text: string, delimiter: string, maxRows: number, s
 
 /**
  * Parse CSV/TSV text into rows, capped at `maxRows`. Large inputs parse in a
- * worker so the page keeps drawing; if the worker cannot run, the parse falls
- * back to this thread rather than leaving the table waiting. Rejects only with
- * an `AbortError` when `signal` fires.
+ * worker so the page keeps drawing; if the worker fails in any way, the parse
+ * falls back to this thread rather than leaving the table waiting. Rejects
+ * with an `AbortError` when `signal` fires, or with the error of an inline
+ * parse that throws.
  */
-export async function parseCsv(text: string, delimiter: string, maxRows: number, signal: AbortSignal): Promise<CsvParseResult> {
+export async function parseCsv(request: CsvParseRequest, signal: AbortSignal): Promise<CsvParseResult> {
   if (signal.aborted) throw abortError();
-  if (text.length > INLINE_PARSE_MAX_CHARS && canUseWorker()) {
+  if (request.text.length > INLINE_PARSE_MAX_CHARS && canUseWorker()) {
     try {
-      return await parseInWorker(text, delimiter, maxRows, signal);
+      return await parseInWorker(request, signal);
     } catch (error) {
       if (signal.aborted) throw abortError();
       workerUnavailable = true;
@@ -115,5 +108,5 @@ export async function parseCsv(text: string, delimiter: string, maxRows: number,
       });
     }
   }
-  return parseInline(text, delimiter, maxRows);
+  return parseCsvRows(request);
 }

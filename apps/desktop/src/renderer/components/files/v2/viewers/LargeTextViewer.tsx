@@ -3,7 +3,8 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { Lock } from "@phosphor-icons/react";
 import { plainErrorText } from "../../../../lib/plainError";
 import { COLORS, MONO_FONT } from "../../../lanes/laneDesignTokens";
-import { streamFileRanges } from "../streamBytes";
+import { InlineErrorNotice } from "../../../ui/notice";
+import { streamFileText } from "../streamBytes";
 import type { ViewerProps } from "./types";
 import { formatBytes } from "../../../../../shared/formatting";
 
@@ -32,39 +33,22 @@ export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProp
       return;
     }
     setStreaming(true);
-    (async () => {
-      const parts: string[] = [content.content];
-      // One decoder across ranges: a character split between two ranges
-      // still decodes whole.
-      const decoder = new TextDecoder();
-      let sincePaint = 0;
-      try {
-        const result = await streamFileRanges(files, workspaceId, tab.path, {
-          startOffset: content.nextOffset ?? 0,
-          endOffset: MAX_STREAM_BYTES,
-          isCancelled: () => cancelled,
-          onChunk: (bytes) => {
-            parts.push(decoder.decode(bytes, { stream: true }));
-            if (++sincePaint >= RANGES_PER_PAINT) {
-              sincePaint = 0;
-              setText(parts.join(""));
-            }
-          },
-        });
-        if (cancelled || result.cancelled) return;
-        parts.push(decoder.decode());
-        setText(parts.join(""));
-        setCapped(result.truncated);
-        setStreaming(false);
-      } catch (err) {
-        if (!cancelled) {
-          parts.push(decoder.decode());
-          setText(parts.join(""));
-          setStreamError(plainErrorText(err, "Could not load the rest of this file."));
-          setStreaming(false);
-        }
-      }
-    })();
+    void streamFileText(files, workspaceId, tab.path, {
+      prefix: content.content,
+      startOffset: content.nextOffset,
+      endOffset: MAX_STREAM_BYTES,
+      isCancelled: () => cancelled,
+      onText: (soFar) => {
+        if (!cancelled) setText(soFar);
+      },
+      textEvery: RANGES_PER_PAINT,
+    }).then((result) => {
+      if (cancelled || result.cancelled) return;
+      setText(result.text);
+      if (result.error) setStreamError(plainErrorText(result.error, "Could not load the rest of this file."));
+      else setCapped(result.truncated);
+      setStreaming(false);
+    });
     return () => {
       cancelled = true;
     };
@@ -90,15 +74,15 @@ export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProp
         {streaming ? <span style={{ color: COLORS.textDim }}>· loading…</span> : null}
         {capped ? <span style={{ color: COLORS.warning }}>· showing first {formatBytes(MAX_STREAM_BYTES)}</span> : null}
         {streamError ? (
-          <span className="ml-auto flex items-center gap-2" style={{ color: COLORS.danger }}>
-            <span>{streamError}</span>
+          <span className="ml-auto flex min-w-0 items-center gap-2">
+            <InlineErrorNotice id="files-large-text-stream" message={streamError} maxWidth={360} />
             <button
               type="button"
               onClick={() => setRetryNonce((n) => n + 1)}
               className="underline hover:opacity-80"
               style={{ color: COLORS.textPrimary }}
             >
-              Retry
+              Try again
             </button>
           </span>
         ) : null}

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { adeReactPlugins } from "./vite.reactCompiler";
+import { workerOptions } from "./vite.workerOptions";
 import { sceneThreePlugin } from "./vite.sceneThree";
 import { startupReport } from "./vite.startupReport";
 import { phosphorPrunePlugin } from "./vite.phosphorPrune";
@@ -249,12 +250,7 @@ export default defineConfig(({ command }) => ({
       },
     ],
   },
-  // Worker bundles are classic (iife) scripts. Rolldown's default `strict:
-  // "auto"` emits no "use strict" for ES module sources, yet the minifier
-  // renames on strict-mode scoping, so minified CommonJS inside a worker
-  // (papaparse) threw on its first message. Always strict, like the page's
-  // own ES modules. `check-repo-invariants.mjs` keeps both configs on it.
-  worker: { rolldownOptions: { output: { strict: true } } },
+  worker: workerOptions,
   plugins: [
     ...adeReactPlugins(command),
     webClientDevEntry(),

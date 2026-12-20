@@ -158,7 +158,7 @@ export function useMediaTilePreview(args: {
           createPinnedFilesApi(requireChatPin(pin)),
           media.target.workspaceId,
           media.target.relativePath,
-          { refuseOverBytes: THUMBNAIL_MAX_BYTES[kind], isCancelled: () => cancelled },
+          { maxBytes: THUMBNAIL_MAX_BYTES[kind], isCancelled: () => cancelled },
         );
         if (cancelled) return;
         sizeBytes = bytes.byteLength;

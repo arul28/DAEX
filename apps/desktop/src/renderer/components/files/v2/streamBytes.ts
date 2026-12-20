@@ -2,10 +2,10 @@ import { base64ToBytes } from "../../../lib/base64";
 import type { FilesReadFileRangeResult } from "../../../../shared/types";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
 
-/** The file is larger than the caller would read; `totalSize` is its size. */
+/** The file is larger than the caller would read; `totalSize` is its size when the host named it. */
 export class FileTooLargeToStreamError extends Error {
-  constructor(readonly totalSize: number) {
-    super(`File is too large to read (${totalSize} bytes).`);
+  constructor(readonly totalSize: number | null, readonly maxBytes: number) {
+    super(`File is too large to stream into memory (${maxBytes} byte limit).`);
     this.name = "FileTooLargeToStreamError";
   }
 }
@@ -13,12 +13,13 @@ export class FileTooLargeToStreamError extends Error {
 export type StreamFileBytesOptions = {
   chunkLength?: number;
   isCancelled?: () => boolean;
-  /** Refuse a file larger than this, from the first range's `totalSize` when it names one. */
+  /**
+   * Refuse a file larger than this: from the first range's `totalSize`, before
+   * the rest is read, or once the bytes pass it when the host names no size.
+   */
   maxBytes?: number;
-  /** Refuse from the first range's `totalSize`, before the rest is read. */
-  refuseOverBytes?: number;
-  /** Bytes received so far, and the file's size once the first range names it. */
-  onProgress?: (loaded: number, total: number | null) => void;
+  /** Bytes received so far. */
+  onProgress?: (loaded: number) => void;
 };
 
 export type StreamFileRangesOptions = {
@@ -42,10 +43,6 @@ export type StreamFileRangesOptions = {
  */
 const RANGE_READS_IN_FLIGHT = 4;
 
-function tooLargeError(maxBytes: number): Error {
-  return new Error(`File is too large to stream into memory (${maxBytes} byte limit).`);
-}
-
 function pageBytes(page: FilesReadFileRangeResult): Uint8Array<ArrayBuffer> {
   return page.encoding === "base64" ? base64ToBytes(page.content) : new TextEncoder().encode(page.content);
 }
@@ -63,8 +60,8 @@ function pageBytes(page: FilesReadFileRangeResult): Uint8Array<ArrayBuffer> {
  *
  * When the first range is exact and names the file's size, later ranges are
  * requested several at a time and checked in order; a host that answers with
- * anything else (a lane-share guest's host strips `raw`) is read one range at
- * a time from the first range that did not line up.
+ * anything else (an older host that ignores `raw`) is read one range at a
+ * time from the first range that did not line up.
  *
  * Returns whether the file went on past `endOffset`. Throws when a range
  * does not move forward (which would otherwise loop forever).
@@ -141,11 +138,56 @@ export async function streamFileRanges(
     if (opts.isCancelled?.()) return cancelled;
     accept(page);
     if (page.nextOffset != null && page.nextOffset <= offset) {
+      // A host that ignores `raw` returns whole characters only, so a range
+      // the cap cut to a few bytes can end inside one and come back empty:
+      // that is the cap, not a read that stopped moving.
+      if (endOffset - offset < chunkLength) return { truncated: true, cancelled: false };
       throw new Error("The file could not be read to the end.");
     }
     next = page.nextOffset;
   }
   return { truncated: next != null, cancelled: false };
+}
+
+/**
+ * `streamFileRanges` for text: the ranges decode with one streaming
+ * `TextDecoder`, so a character split between two ranges still decodes whole.
+ * `onText` gets everything decoded so far, after every `textEvery` ranges.
+ * A read that fails part way resolves with the text read so far and `error`.
+ */
+export async function streamFileText(
+  files: PinnedFilesApi,
+  workspaceId: string,
+  path: string,
+  opts: Omit<StreamFileRangesOptions, "onChunk" | "onTotalSize"> & {
+    /** Text already read (the first chunk); the result starts with it. */
+    prefix: string;
+    onText?: (text: string) => void;
+    textEvery?: number;
+  },
+): Promise<{ text: string; truncated: boolean; cancelled: boolean; error: Error | null }> {
+  const { prefix, onText, textEvery = 1, ...rangeOpts } = opts;
+  const parts: string[] = [prefix];
+  const decoder = new TextDecoder();
+  let sinceText = 0;
+  try {
+    const result = await streamFileRanges(files, workspaceId, path, {
+      ...rangeOpts,
+      onChunk: (bytes) => {
+        parts.push(decoder.decode(bytes, { stream: true }));
+        if (onText && ++sinceText >= textEvery) {
+          sinceText = 0;
+          onText(parts.join(""));
+        }
+      },
+    });
+    parts.push(decoder.decode());
+    return { text: parts.join(""), ...result, error: null };
+  } catch (err) {
+    parts.push(decoder.decode());
+    const error = err instanceof Error ? err : new Error(String(err));
+    return { text: parts.join(""), truncated: true, cancelled: false, error };
+  }
 }
 
 /**
@@ -160,24 +202,23 @@ export async function streamFileChunks(
   path: string,
   opts: StreamFileBytesOptions = {},
 ): Promise<{ parts: Uint8Array<ArrayBuffer>[]; total: number }> {
+  const { maxBytes } = opts;
   const parts: Uint8Array<ArrayBuffer>[] = [];
   let total = 0;
-  let knownTotal: number | null = null;
+  let totalSize: number | null = null;
   const result = await streamFileRanges(files, workspaceId, path, {
     chunkLength: opts.chunkLength,
     isCancelled: opts.isCancelled,
     onTotalSize: (size) => {
-      knownTotal = size;
-      if (size == null) return;
-      if (opts.refuseOverBytes != null && size > opts.refuseOverBytes) throw new FileTooLargeToStreamError(size);
+      totalSize = size;
       // Fail before transferring the rest rather than after.
-      if (opts.maxBytes != null && size > opts.maxBytes) throw tooLargeError(opts.maxBytes);
+      if (maxBytes != null && size != null && size > maxBytes) throw new FileTooLargeToStreamError(size, maxBytes);
     },
     onChunk: (bytes) => {
-      if (opts.maxBytes != null && total + bytes.length > opts.maxBytes) throw tooLargeError(opts.maxBytes);
+      if (maxBytes != null && total + bytes.length > maxBytes) throw new FileTooLargeToStreamError(totalSize, maxBytes);
       parts.push(bytes);
       total += bytes.length;
-      opts.onProgress?.(total, knownTotal);
+      opts.onProgress?.(total);
     },
   });
   if (result.cancelled) return { parts: [], total: 0 };

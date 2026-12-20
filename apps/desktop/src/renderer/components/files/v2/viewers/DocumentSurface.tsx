@@ -3,9 +3,8 @@ import { ArrowSquareOut, CircleNotch, Copy, DownloadSimple, FileText } from "@ph
 import { COLORS } from "../../../lanes/laneDesignTokens";
 import { joinDisplayPath } from "../pathDisplay";
 import { formatBytes } from "../../../../../shared/formatting";
-import { isWebClientMode } from "../../../../lib/webClientMode";
 import type { OpenProjectBinding } from "../../../../../shared/types/core";
-import { runPathActionHere } from "../../pathOnThisComputer";
+import { canRunPathActionsHere, runPathActionHere } from "../../pathOnThisComputer";
 import type { PinnedFilesApi } from "../pinnedFilesApi";
 import {
   basenameOfPath,
@@ -50,7 +49,7 @@ export function DocumentSurface({
 }) {
   const [downloading, setDownloading] = useState(false);
   const absolutePath = joinDisplayPath(rootPath, relativePath);
-  const canOpenExternallyHere = !isWebClientMode() && pathPin.kind !== "remote";
+  const canOpenExternallyHere = canRunPathActionsHere(pathPin);
   const openExternally = () => {
     runPathActionHere(
       pathPin,

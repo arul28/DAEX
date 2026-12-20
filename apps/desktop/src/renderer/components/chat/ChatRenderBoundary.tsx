@@ -2,7 +2,7 @@ import React from "react";
 import { WarningCircle } from "@phosphor-icons/react";
 import { captureError } from "../../../shared/sentry/capture";
 import { logRendererDebugEvent } from "../../lib/debugLog";
-import { isChunkLoadFailure } from "../../lib/staleChunkReload";
+import { ContainedRenderBoundary, type ContainedRenderBoundaryProps } from "../app/ContainedRenderBoundary";
 import { userMessageHasPastedPrompt } from "./userMessageBody";
 import { ERROR_PRIMARY_BUTTON, ErrorSurfaceCard, ErrorSurfaceScreen, TechnicalDetailsFold } from "../app/errorSurfaceKit";
 import type { ChatTranscriptGroupedEnvelope } from "./chatTranscriptRows";
@@ -43,51 +43,18 @@ function reportChatRenderFailure(surface: ChatRenderSurface, error: unknown, com
   logRendererDebugEvent("renderer.chat_render_failure", { surface, name, componentStack });
 }
 
-type ChatRenderBoundaryProps = {
+function ChatRenderBoundary({ surface, resetKey, fallback, children }: Omit<ContainedRenderBoundaryProps, "onCrash"> & {
   surface: ChatRenderSurface;
-  /** A new value (new text, another chat) draws the children again. */
-  resetKey: unknown;
-  /** Must not throw: an error in a fallback escapes its own boundary. */
-  fallback: (error: unknown, retry: () => void) => React.ReactNode;
-  children: React.ReactNode;
-};
-
-/** `failed` rather than `error != null`: a thrown value can be null. */
-type ChatRenderBoundaryState = { error: unknown; failed: boolean };
-
-class ChatRenderBoundary extends React.Component<ChatRenderBoundaryProps, ChatRenderBoundaryState> {
-  state: ChatRenderBoundaryState = { error: null, failed: false };
-
-  static getDerivedStateFromError(error: unknown): ChatRenderBoundaryState {
-    return { error, failed: true };
-  }
-
-  componentDidCatch(error: unknown, info: React.ErrorInfo): void {
-    // Rethrown in render below; the page boundary reports it.
-    if (isChunkLoadFailure(error)) return;
-    reportChatRenderFailure(this.props.surface, error, info.componentStack ?? null);
-  }
-
-  componentDidUpdate(prevProps: ChatRenderBoundaryProps): void {
-    if (this.state.failed && !Object.is(prevProps.resetKey, this.props.resetKey)) {
-      this.setState({ error: null, failed: false });
-    }
-  }
-
-  private readonly retry = (): void => {
-    this.setState({ error: null, failed: false });
-  };
-
-  render(): React.ReactNode {
-    if (this.state.failed) {
-      // A lazy chunk that failed to load (the web client after a deploy) is
-      // not this message's fault, and a retry here reuses the failed import.
-      // Hand it up to the page boundary, which reloads into the new build.
-      if (isChunkLoadFailure(this.state.error)) throw this.state.error;
-      return this.props.fallback(this.state.error, this.retry);
-    }
-    return this.props.children;
-  }
+}) {
+  return (
+    <ContainedRenderBoundary
+      resetKey={resetKey}
+      onCrash={(error, componentStack) => reportChatRenderFailure(surface, error, componentStack)}
+      fallback={fallback}
+    >
+      {children}
+    </ContainedRenderBoundary>
+  );
 }
 
 /** Markdown that fails to draw shows the text it was written as. */

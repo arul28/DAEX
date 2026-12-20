@@ -708,6 +708,17 @@ const FOUNDATION_CSS_REL = "apps/desktop/src/renderer/styles/foundation.css";
 // The whole class token, variant prefixes included (`focus:placeholder:text-x`).
 const PLACEHOLDER_UTILITY = /[\w:-]*placeholder:text-[^\s"'`}]+/g;
 
+/** Renderer source texts, read once per run; two checks scan them. */
+const rendererSourceCache = new Map();
+function readRendererSources(srcDir) {
+  let sources = rendererSourceCache.get(srcDir);
+  if (!sources) {
+    sources = listRendererSources(srcDir).map((file) => ({ file, text: fs.readFileSync(file, "utf8") }));
+    rendererSourceCache.set(srcDir, sources);
+  }
+  return sources;
+}
+
 function listRendererSources(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "__tests__" || entry.name === "node_modules") continue;
@@ -726,8 +737,8 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
     [...fs.readFileSync(cssPath, "utf8").matchAll(/\.((?:\\.|[\w-])*placeholder\\:text-(?:\\.|[\w-])+)/g)].map((m) => m[1].replace(/\\/g, "")),
   );
   const missing = new Set();
-  for (const file of listRendererSources(srcDir)) {
-    for (const match of fs.readFileSync(file, "utf8").matchAll(PLACEHOLDER_UTILITY)) {
+  for (const { text } of readRendererSources(srcDir)) {
+    for (const match of text.matchAll(PLACEHOLDER_UTILITY)) {
       if (!listed.has(match[0])) missing.add(match[0]);
     }
   }
@@ -736,32 +747,38 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
   );
 }
 
+const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
 const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
-const STRICT_WORKER_OUTPUT_RE = /\bworker:\s*\{[^}]*\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
+const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
+const PAPAPARSE_WORKER_RE = /["']?\bworker["']?\s*:\s*true\b/;
+
+/** Source with its comments removed, so a commented-out setting never counts as set. */
+function withoutComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\/|(^|[^:\\])\/\/.*$/gm, "$1");
+}
 
 /**
- * Worker bundles are classic scripts, and Rolldown's default `strict: "auto"`
- * leaves them sloppy while its minifier renames on strict-mode scoping; a
- * minified dependency then throws inside the worker and the viewer waits
- * forever (the Files CSV table did). papaparse's `worker: true` has the same
- * flaw with no error callback at all, so the renderer parses through
- * `csvParse.ts` instead.
+ * Worker bundles must be built strict (`vite.workerOptions.ts` says why), and
+ * papaparse's `worker: true` must not come back: both left the Files CSV
+ * table waiting forever in packaged builds.
  */
 export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
   const errors = [];
-  for (const rel of RENDERER_VITE_CONFIGS_REL) {
+  const configs = RENDERER_VITE_CONFIGS_REL.filter((rel) => fs.existsSync(path.join(root, rel)));
+  const optionsPath = path.join(root, WORKER_OPTIONS_REL);
+  if (configs.length > 0 && (!fs.existsSync(optionsPath) || !STRICT_WORKER_OUTPUT_RE.test(withoutComments(fs.readFileSync(optionsPath, "utf8"))))) {
+    errors.push(`${WORKER_OPTIONS_REL}: keep \`rolldownOptions: { output: { strict: true } }\` so worker bundles run in strict mode.`);
+  }
+  for (const rel of configs) {
     const full = path.join(root, rel);
-    if (!fs.existsSync(full)) continue;
-    if (!STRICT_WORKER_OUTPUT_RE.test(fs.readFileSync(full, "utf8"))) {
-      errors.push(`${rel}: keep \`worker: { rolldownOptions: { output: { strict: true } } }\` so worker bundles run in strict mode.`);
+    if (!/\bworker:\s*workerOptions\b/.test(withoutComments(fs.readFileSync(full, "utf8")))) {
+      errors.push(`${rel}: build workers with \`worker: workerOptions\` from ./vite.workerOptions.`);
     }
   }
   const srcDir = path.join(root, RENDERER_SRC_REL);
   if (fs.existsSync(srcDir)) {
-    for (const file of listRendererSources(srcDir)) {
-      const text = fs.readFileSync(file, "utf8");
-      // A backtick-quoted mention in a comment is not the option.
-      if (text.includes("papaparse") && /(?<!`)\bworker:\s*true\b/.test(text)) {
+    for (const { file, text } of readRendererSources(srcDir)) {
+      if (text.includes("papaparse") && PAPAPARSE_WORKER_RE.test(withoutComments(text))) {
         errors.push(`${path.relative(root, file).replace(/\\/g, "/")}: papaparse \`worker: true\` hangs in packaged builds; use files/v2/viewers/csvParse.ts.`);
       }
     }

@@ -4,7 +4,7 @@ import { showToast } from "../../../app/toast/toastStore";
 import { COLORS } from "../../../lanes/laneDesignTokens";
 import type { MermaidRenderResult } from "../../../shared/MermaidDiagram";
 import { Banner } from "../../../ui/notice";
-import { CodeViewer } from "./CodeViewer";
+import { SourceCodeViewer } from "./CodeViewer";
 import type { ViewerProps } from "./types";
 import { usePanZoom } from "./usePanZoom";
 import { ViewerModeToggleButton } from "./ViewerModeToggle";
@@ -254,7 +254,7 @@ export function MermaidViewer(props: ViewerProps) {
         onCopySource={() => void copyText(source, "Could not copy source")}
       />
       {mode === "source" ? (
-        <CodeViewer {...props} />
+        <SourceCodeViewer {...props} />
       ) : (
         <div
           ref={setViewport}

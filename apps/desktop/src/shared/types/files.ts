@@ -139,6 +139,12 @@ export type FileContent = {
   nextOffset?: number | null;
   /** Set when the file is not UTF-8 text; see `FileTextDecoding`. */
   textDecoding?: FileTextDecoding;
+  /**
+   * When the file was last written (ms since epoch), so a re-read can tell an
+   * unchanged file from one rewritten at the same size even when `content`
+   * does not hold the whole file.
+   */
+  modifiedAtMs?: number;
 };
 
 export type FilesReadFileRangeArgs = {

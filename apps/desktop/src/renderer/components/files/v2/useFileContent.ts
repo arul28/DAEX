@@ -82,9 +82,8 @@ export function getCachedFileContent(
 }
 
 /**
- * Whether a re-read produced the same bytes as a payload already held.
- * Compares the fields a viewer renders; `FileContent` carries no timestamp, so
- * a field-wise check is exact rather than heuristic.
+ * Whether a re-read produced the same payload as one already held: the
+ * fields a viewer renders, and when the file was last written.
  */
 export function sameFileContent(a: FileContent, b: FileContent): boolean {
   return a.content === b.content
@@ -92,7 +91,18 @@ export function sameFileContent(a: FileContent, b: FileContent): boolean {
     && a.totalSize === b.totalSize
     && a.encoding === b.encoding
     && a.isBinary === b.isBinary
-    && a.isPartial === b.isPartial;
+    && a.isPartial === b.isPartial
+    && a.textDecoding === b.textDecoding
+    && a.modifiedAtMs === b.modifiedAtMs;
+}
+
+/**
+ * Whether `sameFileContent` on this payload means the file is unchanged: it
+ * holds the whole file, or the time it was written. A host too old to send
+ * that time, with a payload that holds only part of the file, cannot tell.
+ */
+function provesUnchanged(content: FileContent): boolean {
+  return content.modifiedAtMs != null || (!content.contentOmitted && !content.isPartial);
 }
 
 export function primeFileContent(
@@ -168,7 +178,12 @@ export function updateCachedFileContentText(
 
 export type FileContentState =
   | { status: "loading" }
-  | { status: "ready"; content: FileContent }
+  /**
+   * `revision` is the reload it was read under. It moves when a reload lands
+   * with a changed file (or one it cannot prove unchanged), so a viewer that
+   * reads the file itself knows to read it again.
+   */
+  | { status: "ready"; content: FileContent; revision: number }
   | { status: "error"; error: string };
 
 /**
@@ -176,11 +191,7 @@ export type FileContentState =
  * account-drop epoch it was read under, so another account's bytes are never
  * kept on screen across a drop.
  */
-type KeyedFileContentState = FileContentState & { key: string | null };
-
-function stateKeyOf(key: string, accountReadEpoch: number): string {
-  return `${key}#${accountReadEpoch}`;
-}
+type KeyedFileContentState = FileContentState & { key: string | null; epoch: number };
 
 /**
  * Load (and cache) the initial `readFile` payload for a path. Viewers that need
@@ -192,7 +203,7 @@ export function useFileContent(
   path: string | null,
   reloadToken = 0,
 ): FileContentState {
-  const [state, setState] = useState<KeyedFileContentState>({ status: "loading", key: null });
+  const [state, setState] = useState<KeyedFileContentState>({ status: "loading", key: null, epoch: 0 });
   const scopeKey = resolveScopeKey(files);
   const accountReadEpoch = useAccountOwnedReadEpoch(scopeKey);
 
@@ -201,18 +212,20 @@ export function useFileContent(
     let cancelled = false;
     const stamp = accountReadStamp();
     const key = cacheKey(scopeKey, workspaceId, path);
-    const stateKey = stateKeyOf(key, accountReadEpoch);
+    const tag = { key, epoch: accountReadEpoch };
+    const isThisFile = (prev: KeyedFileContentState) => prev.key === key && prev.epoch === accountReadEpoch;
     const cached = reloadToken === 0 ? cache.get(key)?.content : undefined;
     if (cached) {
-      setState({ status: "ready", content: cached, key: stateKey });
+      setState({ status: "ready", content: cached, revision: 0, ...tag });
       return;
     }
     const savedVersionAtStart = lastSavedByKey.get(key)?.version ?? 0;
     // A reload of the file already on screen (it changed on disk) keeps it
-    // there until the new bytes land: the viewer stays mounted with its
-    // scroll, zoom and page, and a file that keeps being written is never
-    // stuck behind a loading screen that restarts on every change.
-    setState((prev) => (prev.key === stateKey && prev.status === "ready" ? prev : { status: "loading", key: stateKey }));
+    // there until the new bytes land, so a file that keeps being written is
+    // never stuck behind a loading screen that restarts on every change. The
+    // new `revision` then tells viewers that read the file themselves to
+    // read it again (see ViewerHost).
+    setState((prev) => (isThisFile(prev) && prev.status === "ready" ? prev : { status: "loading", ...tag }));
     files
       .readFile({ workspaceId, path })
       .then((content) => {
@@ -224,15 +237,18 @@ export function useFileContent(
           ? { ...content, content: latestSaved.text }
           : content;
         primeFileContent(scopeKey, workspaceId, path, resolved);
-        setState((prev) => (
-          prev.key === stateKey && prev.status === "ready" && sameFileContent(prev.content, resolved)
-            ? prev
-            : { status: "ready", content: resolved, key: stateKey }
-        ));
+        setState((prev) => {
+          if (!isThisFile(prev) || prev.status !== "ready" || !sameFileContent(prev.content, resolved)) {
+            return { status: "ready", content: resolved, revision: reloadToken, ...tag };
+          }
+          // Unchanged: nothing redraws. When the payload cannot show that, a
+          // new revision has viewers that read the file themselves read it again.
+          return provesUnchanged(resolved) ? prev : { ...prev, revision: reloadToken };
+        });
       })
       .catch((err: unknown) => {
         if (cancelled || !isReadStillOwned(scopeKey, stamp)) return;
-        setState({ status: "error", error: plainErrorText(err, `${BRAND.NAME} couldn't open the file.`), key: stateKey });
+        setState({ status: "error", error: plainErrorText(err, `${BRAND.NAME} couldn't open the file.`), ...tag });
       });
     return () => {
       cancelled = true;
@@ -248,7 +264,7 @@ export function useFileContent(
     const onSavedText = (updatedKey: string, text: string) => {
       if (updatedKey !== key) return;
       setState((prev) => (
-        prev.status === "ready" && prev.key?.startsWith(`${key}#`) && contentAcceptsTextUpdate(prev.content)
+        prev.status === "ready" && prev.key === key && contentAcceptsTextUpdate(prev.content)
           ? { ...prev, content: { ...prev.content, content: text } }
           : prev
       ));
@@ -268,10 +284,10 @@ export function useFileContent(
   const currentKey = cacheKey(scopeKey, workspaceId, path);
   if (reloadToken === 0) {
     const cached = cache.get(currentKey)?.content;
-    if (cached) return { status: "ready", content: cached };
+    if (cached) return { status: "ready", content: cached, revision: 0 };
   }
   // State left from another file (the effect for this one has not run yet)
   // is never shown as this file's.
-  if (state.key !== stateKeyOf(currentKey, accountReadEpoch)) return { status: "loading" };
+  if (state.key !== currentKey || state.epoch !== accountReadEpoch) return { status: "loading" };
   return state;
 }

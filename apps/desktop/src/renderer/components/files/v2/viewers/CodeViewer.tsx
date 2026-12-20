@@ -10,9 +10,9 @@ import { subscribePendingReveals, takePendingReveal } from "../pendingReveals";
 import { useFilesOpenProjectScopeKey } from "../filesOpenRequests";
 import { useEditorSave } from "../EditorSaveProvider";
 import type { EditorApi, ViewerProps } from "./types";
+import { ViewerCrashBoundary } from "./ViewerCrashBoundary";
 import { plainErrorText } from "../../../../lib/plainError";
 import { BRAND } from "../../../../../shared/brand";
-import { COLORS } from "../../../lanes/laneDesignTokens";
 
 /**
  * The code/text editor: a Monaco instance bound to the shared model registry so
@@ -37,9 +37,10 @@ export function CodeViewer({
   const monacoRef = useRef<typeof Monaco | null>(null);
   const changeSubRef = useRef<Monaco.IDisposable | null>(null);
   const dirtyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // A failed editor load is said, with a way to try again, instead of a blank pane.
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [loadAttempt, setLoadAttempt] = useState(0);
+  // A failed editor load, its chunk included, goes to the viewer's error
+  // boundary (a message and "Try again", which remounts this and loads the
+  // editor again) instead of leaving a blank pane.
+  const [loadError, setLoadError] = useState<{ error: unknown } | null>(null);
   const projectScopeKey = useFilesOpenProjectScopeKey();
   const saveEditor = useEditorSave();
   // Latest props for use inside long-lived Monaco callbacks.
@@ -85,7 +86,7 @@ export function CodeViewer({
     registeredTabIdRef.current = t.id;
   }).current;
 
-  // Create the editor once per mount (and again after a failed load is retried).
+  // Create the editor once per mount.
   useEffect(() => {
     let disposed = false;
     let stopLayoutObserver: (() => void) | null = null;
@@ -137,8 +138,8 @@ export function CodeViewer({
       registerApiForActiveTab();
 
       attachModel(monaco, editor);
-    }).catch((err: unknown) => {
-      if (!disposed) setLoadError(plainErrorText(err, `${BRAND.NAME} couldn't load the editor.`));
+    }).catch((error: unknown) => {
+      if (!disposed) setLoadError({ error });
     });
 
     return () => {
@@ -162,7 +163,7 @@ export function CodeViewer({
       editorRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadAttempt]);
+  }, []);
 
   // (Re)bind the model and re-register the editor API when the active tab changes.
   useEffect(() => {
@@ -270,24 +271,19 @@ export function CodeViewer({
     });
   }
 
-  if (loadError) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm" style={{ color: COLORS.textDim }}>
-        <span>{loadError}</span>
-        <button
-          type="button"
-          className="underline hover:opacity-80"
-          style={{ color: COLORS.textPrimary }}
-          onClick={() => {
-            setLoadError(null);
-            setLoadAttempt((n) => n + 1);
-          }}
-        >
-          Try again
-        </button>
-      </div>
-    );
-  }
+  if (loadError) throw loadError.error;
 
   return <div ref={hostRef} className="h-full w-full min-h-0" data-testid="files-v2-code-editor" data-ade-find-scope="code-editor" />;
+}
+
+/**
+ * The code editor inside another viewer's Source mode. A failure stays under
+ * that viewer's mode switch, so the person can go back to the table or preview.
+ */
+export function SourceCodeViewer(props: ViewerProps) {
+  return (
+    <ViewerCrashBoundary resetKey={props.tab.id} title={props.tab.title} kind="code">
+      <CodeViewer {...props} />
+    </ViewerCrashBoundary>
+  );
 }

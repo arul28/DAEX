@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useState } from "react";
 import { Code, Eye } from "@phosphor-icons/react";
 import { COLORS } from "../../../lanes/laneDesignTokens";
-import { CodeViewer } from "./CodeViewer";
+import { SourceCodeViewer } from "./CodeViewer";
 import type { ViewerProps } from "./types";
 import { ViewerModeToggleButton } from "./ViewerModeToggle";
 import { readViewerMode, rememberViewerMode } from "./viewerModeMemory";
@@ -40,7 +40,7 @@ export function MarkdownViewer(props: ViewerProps) {
       </div>
       <div className="min-h-0 min-w-0 flex-1 overflow-auto">
         {mode === "source" ? (
-          <CodeViewer {...props} />
+          <SourceCodeViewer {...props} />
         ) : (
           <Suspense fallback={<div className="px-6 py-4 text-xs" style={{ color: COLORS.textDim }}>Rendering markdown…</div>}>
             {/* break-words so long inline code / URLs wrap to the pane instead of clipping */}

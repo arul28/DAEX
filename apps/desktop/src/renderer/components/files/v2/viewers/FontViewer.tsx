@@ -3,7 +3,6 @@ import { ArrowSquareOut, CaretDown, CaretRight, Check, TextAa } from "@phosphor-
 import { showToast } from "../../../app/toast/toastStore";
 import { COLORS, fgTint } from "../../../lanes/laneDesignTokens";
 import { formatBytes } from "../../../../../shared/formatting";
-import { isWebClientMode } from "../../../../lib/webClientMode";
 import { Banner } from "../../../ui/notice";
 import { streamFileBytes } from "../streamBytes";
 import { DocumentSurface } from "./DocumentSurface";
@@ -14,7 +13,7 @@ import {
   type FontInfo,
 } from "./fontInfo";
 import type { ViewerProps } from "./types";
-import { runPathActionHere } from "../../pathOnThisComputer";
+import { canRunPathActionsHere, runPathActionHere } from "../../pathOnThisComputer";
 import { plainErrorText } from "../../../../lib/plainError";
 import { BRAND } from "../../../../../shared/brand";
 
@@ -138,7 +137,7 @@ function FontHeader({
         </span>
         {/* The web client has no OS to open the file in, and a file on another
             computer cannot open here, so both hide this instead of failing. */}
-        {isWebClientMode() || pathPin.kind === "remote" ? null : (
+        {!canRunPathActionsHere(pathPin) ? null : (
           <button
             type="button"
             onClick={openExternally}

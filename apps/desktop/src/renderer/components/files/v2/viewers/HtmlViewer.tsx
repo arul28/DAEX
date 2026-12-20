@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { Code, Eye } from "@phosphor-icons/react";
 import { COLORS } from "../../../lanes/laneDesignTokens";
-import { CodeViewer } from "./CodeViewer";
+import { SourceCodeViewer } from "./CodeViewer";
 import type { ViewerProps } from "./types";
 import { ViewerModeToggleButton } from "./ViewerModeToggle";
 import { readViewerMode, rememberViewerMode } from "./viewerModeMemory";
@@ -72,7 +72,7 @@ export function HtmlViewer(props: ViewerProps) {
       </div>
       <div className="min-h-0 min-w-0 flex-1">
         {mode === "source" ? (
-          <CodeViewer {...props} />
+          <SourceCodeViewer {...props} />
         ) : (
           <iframe
             title={`Preview of ${tab.title}`}

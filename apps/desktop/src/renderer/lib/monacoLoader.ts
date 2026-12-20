@@ -1,13 +1,6 @@
 import type * as Monaco from "monaco-editor";
 import { isInParkedSurface, observeSurfaceUnparked } from "./parkedSurface";
-
-/**
- * Lazy Monaco loader with worker wiring, shared by the v2 code editor and any
- * other Monaco surface. Mirrors the proven worker setup used elsewhere in the
- * app so language services (TS/JS) and the editor worker resolve correctly under
- * Vite + Electron CSP (workers are `'self'` / blob).
- */
-let monacoInit: Promise<typeof Monaco> | null = null;
+import { retryableLoad } from "./retryableLoad";
 
 /**
  * The worker for each Monaco language label. CSS, JSON and HTML run their
@@ -35,30 +28,27 @@ async function createMonacoWorker(label: string): Promise<Worker> {
   }
 }
 
-export async function loadMonaco(): Promise<typeof Monaco> {
-  if (!monacoInit) {
-    const init = (async () => {
-      const globalAny = globalThis as typeof globalThis & {
-        MonacoEnvironment?: { getWorker?: (workerId: string, label: string) => Promise<Worker> | Worker };
-      };
-      const existing = globalAny.MonacoEnvironment;
-      globalAny.MonacoEnvironment = {
-        ...existing,
-        getWorker: existing?.getWorker ?? ((_workerId: string, label: string) => createMonacoWorker(label)),
-      };
-      const monaco = await import("monaco-editor");
-      defineAdeThemes(monaco);
-      return monaco;
-    })();
-    monacoInit = init;
-    // A failed chunk load is not kept: the next editor tries again rather
-    // than every editor staying blank until a restart.
-    init.catch(() => {
-      if (monacoInit === init) monacoInit = null;
-    });
-  }
-  return monacoInit;
-}
+/**
+ * Lazy Monaco loader with worker wiring, shared by the v2 code editor and any
+ * other Monaco surface. Mirrors the proven worker setup used elsewhere in the
+ * app so language services (TS/JS) and the editor worker resolve correctly under
+ * Vite + Electron CSP (workers are `'self'` / blob). A failed chunk load is not
+ * kept: the next editor tries again rather than every editor staying blank
+ * until a restart.
+ */
+export const loadMonaco = retryableLoad(async (): Promise<typeof Monaco> => {
+  const globalAny = globalThis as typeof globalThis & {
+    MonacoEnvironment?: { getWorker?: (workerId: string, label: string) => Promise<Worker> | Worker };
+  };
+  const existing = globalAny.MonacoEnvironment;
+  globalAny.MonacoEnvironment = {
+    ...existing,
+    getWorker: existing?.getWorker ?? ((_workerId: string, label: string) => createMonacoWorker(label)),
+  };
+  const monaco = await import("monaco-editor");
+  defineAdeThemes(monaco);
+  return monaco;
+}).get;
 
 /**
  * The editor's surface, in the app's own colour rather than Monaco's.

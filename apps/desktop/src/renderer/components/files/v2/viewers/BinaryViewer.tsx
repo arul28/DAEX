@@ -2,9 +2,8 @@ import React, { useState } from "react";
 import { ArrowSquareOut, CircleNotch, DownloadSimple, FileX } from "@phosphor-icons/react";
 import { COLORS } from "../../../lanes/laneDesignTokens";
 import type { ViewerProps } from "./types";
-import { isWebClientMode } from "../../../../lib/webClientMode";
 import { formatBytes } from "../../../../../shared/formatting";
-import { runPathActionHere } from "../../pathOnThisComputer";
+import { canRunPathActionsHere, runPathActionHere } from "../../pathOnThisComputer";
 import {
   basenameOfPath,
   runWorkspaceDownload,
@@ -13,7 +12,7 @@ import {
 /** Fallback for unpreviewable binary files — offers Download (everywhere) and Reveal (local). */
 export function BinaryViewer({ files, workspaceId, rootPath, pathPin, tab, content }: ViewerProps) {
   const [downloading, setDownloading] = useState(false);
-  const canOpenExternallyHere = !isWebClientMode() && pathPin.kind !== "remote";
+  const canOpenExternallyHere = canRunPathActionsHere(pathPin);
   const openExternally = () => {
     runPathActionHere(
       pathPin,

@@ -31,6 +31,8 @@ export function fileContentFromBlob(blob: SyncFileBlob): FileContent {
     totalSize: blob.totalSize ?? blob.size,
     isPartial: blob.isPartial,
     nextOffset: legacy ? (restart ? 0 : new TextEncoder().encode(blob.content).length) : blob.nextOffset,
+    ...(blob.textDecoding ? { textDecoding: blob.textDecoding } : {}),
+    ...(blob.modifiedAtMs != null ? { modifiedAtMs: blob.modifiedAtMs } : {}),
   };
 }
 

@@ -4,7 +4,7 @@ import { CaretLeft, CaretRight, MagnifyingGlassMinus, MagnifyingGlassPlus } from
 import { COLORS } from "../../../lanes/laneDesignTokens";
 import { Banner } from "../../../ui/notice";
 import { streamFileBytes } from "../streamBytes";
-import { destroyPdfDocument, loadPdfjs, openPdfDocument } from "./pdfLoader";
+import { destroyPdfDocument, openPdfDocument, preloadPdfjs } from "./pdfLoader";
 import type { ViewerProps } from "./types";
 import { extractError } from "../../../../lib/format";
 
@@ -30,7 +30,7 @@ export function PdfViewer({ files, workspaceId, tab }: ViewerProps) {
     (async () => {
       try {
         // pdf.js loads while the bytes stream; `openPdfDocument` reuses it.
-        void loadPdfjs().catch(() => {});
+        preloadPdfjs();
         // `maxBytes` refuses from the first range's size, before the rest of
         // an oversized file crosses the wire.
         const bytes = await streamFileBytes(files, workspaceId, tab.path, {
@@ -142,7 +142,17 @@ export function PdfViewer({ files, workspaceId, tab }: ViewerProps) {
         ) : (
           <div className="flex flex-col items-center gap-2">
             {pageError ? (
-              <div className="text-xs" style={{ color: COLORS.danger }}>This page couldn’t be drawn: {pageError}</div>
+              <Banner
+                layout="inline"
+                style={{ maxWidth: 480 }}
+                model={{
+                  id: "files-pdf-page-error",
+                  tone: "error",
+                  title: `Page ${page} couldn’t be drawn`,
+                  detail: pageError,
+                  report: { surface: "files_pdf_page_render", technicalDetail: pageError },
+                }}
+              />
             ) : null}
             <canvas ref={canvasRef} className="shadow-lg" />
           </div>

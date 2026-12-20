@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import { strToU8, zipSync } from "fflate";
+import { FileTooLargeToStreamError } from "../../streamBytes";
 import { OoxmlError, ooxmlFailureMessage } from "./ooxmlError";
 import { openOoxmlZip } from "./ooxmlZip";
 import { classifyFormatCode, formatExcelSerial, openXlsx, scanSheetXml, SPREADSHEET_PREVIEW_MAX_ROWS } from "./xlsx";
@@ -609,7 +610,7 @@ describe("ooxmlFailureMessage", () => {
   });
 
   it("turns the stream size-limit error into a sentence instead of its byte count", () => {
-    const message = ooxmlFailureMessage(new Error("File is too large to stream into memory (26214400 byte limit)."));
+    const message = ooxmlFailureMessage(new FileTooLargeToStreamError(30_000_000, 26214400));
     expect(message).not.toContain("26214400");
     expect(message.toLowerCase()).toContain("too large");
   });
