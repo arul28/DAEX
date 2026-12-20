@@ -1,7 +1,7 @@
 import type React from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
-import { useLatestCallback } from "../../lib/stableIdentity";
+import { sameKeyList, useLatestCallback, useStableIdentity } from "../../lib/stableIdentity";
 import { useAppearanceStore } from "../../state/appearanceStore";
 import { cn } from "../ui/cn";
 import { makeGridLayoutId, MAX_WORK_GRID_TILES } from "../../lib/workGrid";
@@ -11,6 +11,7 @@ import {
   focusEvenPages,
   focusFit,
   focusPageColumns,
+  focusPagesAroundTile,
   focusPageSummary,
   stableFocusOrder,
   wheelScrollsInside,
@@ -42,8 +43,8 @@ export function useWorkFocusGrid({
   /** The chats the Focus grid shows, reported by the sidebar (`workFocusQueueBuckets`). */
   const [queueItems, setQueueItems] = useState<readonly WorkFocusQueueItem[]>([]);
   // The chats of the sidebar's last report, kept at once: the grid renders a
-  // report a commit or two later (`order` follows in an effect), and a caller
-  // deciding in the commit of the report must see it. Null before any report.
+  // report a commit later, and a caller deciding in the commit of the
+  // report must see it. Null before any report.
   const reportedIdsRef = useRef<ReadonlySet<string> | null>(null);
   const reportQueueItems = useCallback((items: readonly WorkFocusQueueItem[]) => {
     reportedIdsRef.current = new Set(items.map(({ session }) => session.id));
@@ -60,31 +61,15 @@ export function useWorkFocusGrid({
     }
   }, [queueItems, rememberSessionPin]);
 
-  // Tiles keep their order within each urgency tier while the grid is open:
-  // urgent chats always lead Done chats, and while the grid is closed the order
-  // follows the queue directly so opening the grid always lands urgent tiles on
-  // page 1.
-  const [order, setOrder] = useState<string[]>([]);
-  const urgentIds = useMemo(
-    () => queueItems.filter((item) => item.urgent).map(({ session }) => session.id),
-    [queueItems],
-  );
-  const doneIds = useMemo(
-    () => queueItems.filter((item) => !item.urgent).map(({ session }) => session.id),
-    [queueItems],
-  );
-  const urgentKey = urgentIds.join("\n");
-  const doneKey = doneIds.join("\n");
-  useEffect(() => {
-    const nextUrgent = urgentKey ? urgentKey.split("\n") : [];
-    const nextDone = doneKey ? doneKey.split("\n") : [];
-    setOrder((previous) => {
-      const next = enabled
-        ? [...stableFocusOrder(previous, nextUrgent), ...stableFocusOrder(previous, nextDone)]
-        : [...nextUrgent, ...nextDone];
-      return next.length === previous.length && next.every((id, index) => id === previous[index]) ? previous : next;
-    });
-  }, [enabled, urgentKey, doneKey]);
+  // Reconcile ids in the same render as the report. Filtering an old order
+  // against a new roster for even one commit can unmount the focused pane.
+  const urgentIds = useStableIdentity(queueItems.filter((item) => item.urgent).map(({ session }) => session.id), sameKeyList);
+  const doneIds = useStableIdentity(queueItems.filter((item) => !item.urgent).map(({ session }) => session.id), sameKeyList);
+  const previousOrder = useRef<string[]>([]);
+  const order = useMemo(() => enabled
+    ? [...stableFocusOrder(previousOrder.current, urgentIds), ...stableFocusOrder(previousOrder.current, doneIds)]
+    : [...urgentIds, ...doneIds], [enabled, urgentIds, doneIds]);
+  useLayoutEffect(() => { previousOrder.current = order; }, [order]);
   const sessionsById = useMemo(
     () => new Map(queueItems.map(({ session }) => [session.id, session] as const)),
     [queueItems],
@@ -96,13 +81,6 @@ export function useWorkFocusGrid({
     () => new Map(queueItems.map(({ session, binding }) => [session.id, binding] as const)),
     [queueItems],
   );
-  const ordered = useMemo(
-    () => order
-      .map((id) => sessionsById.get(id))
-      .filter((session): session is TerminalSessionSummary => session != null),
-    [order, sessionsById],
-  );
-
   // Page size follows the space the grid has: a small window gets fewer,
   // usable tiles per page instead of six cramped ones. Measured on the grid's
   // own box; state changes only when the number of tiles that fit changes.
@@ -129,12 +107,40 @@ export function useWorkFocusGrid({
     return () => observer.disconnect();
   }, [gridNode, maxTiles]);
 
-  // As few pages as fit, with the chats spread evenly across them.
-  // The setting is applied here too, not only in the measured fit: the box is
-  // measured while the grid is on screen, so a setting changed while it was
-  // off would otherwise mount one page at the old size.
   const capacity = Math.min(fit.capacity, maxTiles);
-  const pages = useMemo(() => focusEvenPages(ordered, capacity), [capacity, ordered]);
+  // Remember the actual layout slots, including a user's custom splits. A
+  // queue update can change their occupants without rebuilding the pane tree.
+  const anchor = useRef<{
+    id: string;
+    page: number;
+    index: number;
+    size: number;
+    seed: string[];
+    picked: boolean;
+    capacity: number;
+    columns: number;
+    projectStateKey: string | null;
+  } | null>(null);
+  // Only a new roster or fit can redistribute the pages. Picking a tile on
+  // an existing page updates the anchor without moving the other tiles.
+  const placement = useMemo(() => {
+    const tile = anchor.current;
+    if (enabled && tile && tile.projectStateKey === projectStateKey && tile.capacity === capacity
+      && tile.columns === fit.columns && order.includes(tile.id)) {
+      // Before a click or keyboard focus the first tile is active. Keep it
+      // first, but let the page fill as the initial machine lists arrive.
+      if (!tile.picked) {
+        const pages = focusEvenPages(order, capacity);
+        const page = Math.min(tile.page, pages.length - 1);
+        const size = pages[page]!.length;
+        if (size !== tile.size) return { pages: focusPagesAroundTile(order, capacity, { ...tile, size }), tile: null };
+      }
+      return { pages: focusPagesAroundTile(order, capacity, tile), tile };
+    }
+    return { pages: focusEvenPages(order, capacity), tile: null };
+  }, [capacity, enabled, fit.columns, order, projectStateKey]);
+  const pages = useMemo(() => placement.pages.map((ids) => ids.map((id) => sessionsById.get(id)!)),
+    [placement, sessionsById]);
   const pageById = useMemo(() => {
     const map = new Map<string, number>();
     pages.forEach((entries, index) => entries.forEach((session) => map.set(session.id, index)));
@@ -231,14 +237,32 @@ export function useWorkFocusGrid({
     goToPage(page + direction);
   });
 
-  // Side by side first: as few rows as the width allows.
-  const columns = focusPageColumns(members.length, fit.columns);
-  // One saved layout per SET of chats: the same chats come back exactly as the
-  // user arranged them, and a different set starts from the even auto layout
-  // instead of squeezing a newcomer into the largest tile. The column count is
-  // part of the key, so a window that now fits a different arrangement starts
-  // from that arrangement.
-  const memberKey = members.map((session) => session.id).join("\n");
+  const tile = placement.tile;
+  const anchored = tile && pageById.get(tile.id) === page ? tile : null;
+  const slots: (string | null)[] = members.map((session) => session.id);
+  if (anchored && anchored.index >= slots.length) {
+    // There are fewer chats than slots. Leave the vacant split available
+    // for the next arrival instead of pulling the editor out from under it.
+    slots.pop();
+    while (slots.length < anchored.index) slots.push(null);
+    slots.push(anchored.id);
+  }
+  const seed = anchored?.seed ?? members.map((session) => session.id);
+  useLayoutEffect(() => {
+    anchor.current = enabled && activeId ? {
+      id: activeId,
+      page,
+      index: slots.indexOf(activeId),
+      size: seed.length,
+      seed,
+      picked: focusedPage !== undefined,
+      capacity,
+      columns: fit.columns,
+      projectStateKey,
+    } : null;
+  });
+  const columns = focusPageColumns(seed.length, fit.columns);
+  const memberKey = seed.join("\n");
   const gridSet = useMemo(() => {
     const sessionIds = memberKey ? memberKey.split("\n") : [];
     const setKey = `${columns}:${[...sessionIds].sort().join(",")}`;
@@ -279,12 +303,11 @@ export function useWorkFocusGrid({
     tileState,
     columns,
     gridSet,
+    slots,
     marks,
     pager,
     /** The sidebar's one filled row while the grid shows chats. */
     selectedSessionId: enabled && members.length > 0 ? activeId : null,
-    /** Remounts the page box per page, so a new page slides in. */
-    pageKey: `focus-page-${page}`,
     /** The page box: measured for fit, swiped to flip, animated on a flip. */
     pageProps: {
       ref: setGridNode,

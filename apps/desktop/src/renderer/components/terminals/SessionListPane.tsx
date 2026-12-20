@@ -105,6 +105,7 @@ import {
 import type { WorkDraftKind, WorkGridSet, WorkSessionListOrganization, WorkViewMode } from "../../state/appStore";
 import { WorkKanbanBoard, WORK_BOARD_COLUMNS } from "./WorkKanbanBoard";
 import { WorkFocusPill, WorkFocusToolbarPager, type WorkFocusPagerModel } from "./WorkFocusGrid";
+import { useWorkSendStarts } from "./useWorkSendStarts";
 import { useWorkFocusQueueReport, type WorkFocusQueueItem } from "./useWorkFocusQueueReport";
 import type { WorkFocusCardMark } from "./SessionCard";
 import { useTurnStallClock } from "../../lib/useTurnStallClock";
@@ -1257,7 +1258,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   settledFiltered,
   snoozedFiltered = EMPTY_SESSIONS,
   effectiveFilingBuckets: effectiveFilingBucketsProp,
-  allSessionsUnfiltered,
+  allSessionsUnfiltered: rawSessions,
   loading,
   filterLaneId,
   setFilterLaneId,
@@ -1538,6 +1539,10 @@ export const SessionListPane = React.memo(function SessionListPane({
   // roster on purpose: ownership is a shape question, not a visibility one, and
   // passing the visible rows would make a chip-filtered session reappear as a
   // foreign row.
+  const isByLane = sessionListOrganization === "by-lane";
+  const foldBusyLanesActive = workFoldBusyLanes && isByLane;
+  const withSendStarts = useWorkSendStarts(foldBusyLanesActive, workFocusGrid);
+  const allSessionsUnfiltered = useMemo(() => withSendStarts(rawSessions), [rawSessions, withSendStarts]);
   const { foreignRows: unionForeignRows, markersByLaneId } = useCrossMachineLaneUnion(
     crossMachineSyncActive,
     allSessionsUnfiltered,
@@ -1564,8 +1569,11 @@ export const SessionListPane = React.memo(function SessionListPane({
     () => unionForeignRows.filter((row) =>
       rowShowsConnected(row)
       || reconnectingMachineIds.includes(row.machineId)
-      || updatingMachines.has(machineIdOfSlot(row.machineId))),
-    [reconnectingMachineIds, unionForeignRows, updatingMachines],
+      || updatingMachines.has(machineIdOfSlot(row.machineId))).map((row) => {
+        const sessions = withSendStarts(row.sessions);
+        return sessions === row.sessions ? row : { ...row, sessions };
+      }),
+    [reconnectingMachineIds, unionForeignRows, updatingMachines, withSendStarts],
   );
   // The one visible line of a machine being redialled, on its first lane:
   // when its list was last read, worked out now (nothing ticks; the next
@@ -1758,7 +1766,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     workPinnedLaneIds,
   });
 
-  const isByLane = sessionListOrganization === "by-lane";
   const isByTime = sessionListOrganization === "by-time";
   // The board is only reachable when the caller actually supplied its columns:
   // a persisted `workViewMode: "board"` on a pane wired without board data must
@@ -1965,8 +1972,8 @@ export const SessionListPane = React.memo(function SessionListPane({
       + visibleSettled.length + visibleSnoozed.length + filteredHandoffJobs.length > 0;
 
   const allSessions = useMemo(
-    () => [...runningFiltered, ...awaitingInputFiltered, ...endedFiltered, ...pinnedSettled, ...visibleSnoozed, ...visibleSettled],
-    [runningFiltered, awaitingInputFiltered, endedFiltered, pinnedSettled, visibleSnoozed, visibleSettled],
+    () => withSendStarts([...runningFiltered, ...awaitingInputFiltered, ...endedFiltered, ...pinnedSettled, ...visibleSnoozed, ...visibleSettled]),
+    [runningFiltered, awaitingInputFiltered, endedFiltered, pinnedSettled, visibleSnoozed, visibleSettled, withSendStarts],
   );
   // Settled rows live in their own quiet tier: excluded from lane folders' main
   // run and from time buckets, rendered in a per-group settled tail instead.
@@ -2405,7 +2412,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     unfilteredSessionsByLane,
     workSeenAtBySessionId,
   ]);
-  const foldBusyLanesActive = workFoldBusyLanes && isByLane;
   const focusPagerShown = Boolean(focusPager && foldBusyLanesActive && workFocusGrid);
   /**
    * Local lanes in the Working shelf. Pins never fold: a pin is the user's

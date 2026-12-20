@@ -317,7 +317,7 @@ export function peekNewComputerSize(machineKey: string): CloudTierId | null {
 
 /** `peekNewComputerSize`, re-rendering on a pick. */
 export function useNewComputerSize(machineKey: string | null | undefined): CloudTierId | null {
-  return useSyncExternalStore(subscribe, () => (machineKey ? peekNewComputerSize(machineKey) : null), () => null);
+  return useSyncExternalStore(subscribeAdeCloudChatQueue, () => (machineKey ? peekNewComputerSize(machineKey) : null), () => null);
 }
 
 /** What `withSavedChatReads` does with a send to a chat whose cloud computer is asleep. */
@@ -372,9 +372,41 @@ export const sendThroughAdeCloudQueue: SavedChatQueueSend = async (location, arg
   return "sent";
 };
 
-function subscribe(listener: () => void): () => void {
+export function subscribeAdeCloudChatQueue(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+/** A send still in the queue and able to proceed without the person. */
+export function pendingCloudSend(chatId: string, messageId: string): CloudChatQueuedMessage | null {
+  const machineKey = queuedAddresses.get(chatId);
+  const state = machineKey ? states.get(keyOf(machineKey, chatId)) : null;
+  if (!state || state.messages.some((message) => message.state === "waiting_for_sign_in")) return null;
+  return state.messages.find((message) => message.messageId === messageId) ?? null;
+}
+
+/** A Focus tile can close as soon as its send starts. Keep the same bounded
+ * wake checks while Focus is waiting for that send, including failures and
+ * sign-in requests that would otherwise only show when the chat reopens. */
+export function followCloudQueueWake(machineKey: string, chatId: string): () => void {
+  const started = Date.now();
+  let step = 0;
+  let timer: number | null = null;
+  const next = () => {
+    const delay = QUEUE_REREAD_MS[Math.min(step, QUEUE_REREAD_MS.length - 1)]!;
+    const first = step === 0;
+    step += 1;
+    if (Date.now() - started + delay > QUEUE_REREAD_LIMIT_MS) return;
+    timer = window.setTimeout(() => {
+      void refreshAdeCloudChatQueue(machineKey, chatId);
+      if (first || !cloudMachineWakeSettled(machineKey)) refreshCloudMachines();
+      next();
+    }, delay);
+  };
+  next();
+  return () => {
+    if (timer != null) window.clearTimeout(timer);
+  };
 }
 
 /**
@@ -402,7 +434,7 @@ export function useAdeCloudChatQueue(args: {
   const machineKey = location?.machineKey ?? (sessionId ? queuedAddresses.get(sessionId) : undefined) ?? null;
   const chatId = location?.chatId ?? (machineKey ? sessionId ?? null : null);
   const key = machineKey && chatId ? keyOf(machineKey, chatId) : null;
-  const state = useSyncExternalStore(subscribe, () => (key ? states.get(key) ?? EMPTY : EMPTY), () => EMPTY);
+  const state = useSyncExternalStore(subscribeAdeCloudChatQueue, () => (key ? states.get(key) ?? EMPTY : EMPTY), () => EMPTY);
   const refresh = useCallback(() => {
     if (machineKey && chatId) void refreshAdeCloudChatQueue(machineKey, chatId);
   }, [chatId, machineKey]);
@@ -431,29 +463,12 @@ export function useAdeCloudChatQueue(args: {
   // The computer list is read with them: the send's own read came before the wake moved the computer, and
   // nothing settles in that list for its re-reads to follow. The first gap always reads it (the list may be
   // older than the wake); after that, not once it shows the computer on or done trying.
-  // Keyed on the address and `waking` only (the newest `refresh` through a ref): a re-render never restarts the gaps or the limit.
+  // Keyed on the address and `waking` only so a re-render never restarts the gaps or the limit.
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
   useEffect(() => {
     if (!waking || !machineKey || !chatId) return;
-    const started = Date.now();
-    let step = 0;
-    let timer: number | null = null;
-    const next = () => {
-      const delay = QUEUE_REREAD_MS[Math.min(step, QUEUE_REREAD_MS.length - 1)]!;
-      const first = step === 0;
-      step += 1;
-      if (Date.now() - started + delay > QUEUE_REREAD_LIMIT_MS) return;
-      timer = window.setTimeout(() => {
-        refreshRef.current();
-        if (first || !cloudMachineWakeSettled(machineKey)) refreshCloudMachines();
-        next();
-      }, delay);
-    };
-    next();
-    return () => {
-      if (timer != null) window.clearTimeout(timer);
-    };
+    return followCloudQueueWake(machineKey, chatId);
   }, [chatId, machineKey, waking]);
   useLaunchFollow({ machineKey, chatId, state, onScreen, refreshRef });
   return { ...state, address: machineKey && chatId ? { machineKey, chatId } : null, waking, refresh, cancel, dismiss };
