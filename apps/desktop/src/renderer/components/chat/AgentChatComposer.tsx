@@ -699,6 +699,24 @@ function isMacPasteShortcut(event: PasteShortcutEvent): boolean {
 }
 
 /**
+ * Whether a paste brings text the editor inserts: plain text, or markup with
+ * words in it from an app that offers only HTML. Markup with only an `<img>` is
+ * not text, so a copied picture still gets the clipboard-image fallback.
+ */
+function pasteCarriesText(data: DataTransfer): boolean {
+  if (data.getData("text/plain")) return true;
+  const html = data.getData("text/html");
+  return Boolean(html && new DOMParser().parseFromString(html, "text/html").body.textContent?.trim());
+}
+
+/** Cancel the macOS clipboard-image fallback that Cmd+V armed, if it is pending. */
+function disarmClipboardImagePasteFallback(timerRef: { current: number | null }): void {
+  if (timerRef.current == null) return;
+  window.clearTimeout(timerRef.current);
+  timerRef.current = null;
+}
+
+/**
  * Returns the normalized image URL only when `value` is *exactly* a URL with no
  * other text around it (whitespace ok). We never want a paste to be silently
  * swallowed if the user actually intended to paste a paragraph of text that
@@ -4080,10 +4098,7 @@ function AgentChatComposerImpl({
   useEffect(() => {
     const objectPreviewUrls = objectPreviewUrlsRef.current;
     return () => {
-      if (clipboardImagePasteFallbackTimerRef.current != null) {
-        window.clearTimeout(clipboardImagePasteFallbackTimerRef.current);
-        clipboardImagePasteFallbackTimerRef.current = null;
-      }
+      disarmClipboardImagePasteFallback(clipboardImagePasteFallbackTimerRef);
       if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
         for (const url of objectPreviewUrls) URL.revokeObjectURL(url);
       }
@@ -4097,10 +4112,7 @@ function AgentChatComposerImpl({
     setLinearIssuePickerOpen(false);
     closeCommandMenu();
     setDragActive(false);
-    if (clipboardImagePasteFallbackTimerRef.current != null) {
-      window.clearTimeout(clipboardImagePasteFallbackTimerRef.current);
-      clipboardImagePasteFallbackTimerRef.current = null;
-    }
+    disarmClipboardImagePasteFallback(clipboardImagePasteFallbackTimerRef);
     clipboardImagePasteFallbackAttachedRef.current = false;
     // Staged attachments are deliberately NOT discarded here. A pending
     // question locks the composer, and throwing away an image the user already
@@ -7861,9 +7873,7 @@ function AgentChatComposerImpl({
       const handledPasteGeneration = clipboardImagePasteHandledRef.current;
       // The caret at Cmd+V, not wherever it is when the timer fires.
       const fallbackChipPlacement = captureAttachmentChipPlacement();
-      if (clipboardImagePasteFallbackTimerRef.current != null) {
-        window.clearTimeout(clipboardImagePasteFallbackTimerRef.current);
-      }
+      disarmClipboardImagePasteFallback(clipboardImagePasteFallbackTimerRef);
       clipboardImagePasteFallbackAttachedRef.current = false;
       clipboardImagePasteFallbackTimerRef.current = window.setTimeout(() => {
         clipboardImagePasteFallbackTimerRef.current = null;
@@ -8336,6 +8346,14 @@ function AgentChatComposerImpl({
   };
 
   const handlePaste = (event: React.ClipboardEvent<HTMLElement>) => {
+    // Cmd+V armed the macOS clipboard-image fallback for a paste event that
+    // carries nothing. One carrying text is the paste itself. Left armed, the
+    // fallback puts an uploading chip at the caret from before the paste, finds
+    // no image, and removes it with the caret still there: left of the link or
+    // text just pasted.
+    if (clipboardImagePasteFallbackTimerRef.current != null && pasteCarriesText(event.clipboardData)) {
+      disarmClipboardImagePasteFallback(clipboardImagePasteFallbackTimerRef);
+    }
     // Runs before the attachment gate: pasting a chip is text, not an upload,
     // so a composer that cannot accept files can still accept chips.
     if (!composerInputLocked && pasteComposerChipPayload(event)) return;
