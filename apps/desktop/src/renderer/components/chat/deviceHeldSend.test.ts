@@ -13,7 +13,7 @@ import { SAVED_CHATS_MACHINE_PREFIX, type CloudSavedChatRow } from "../../../sha
 import { replaceCloudConnectionTargets, replaceSavedChatLocations, withSavedChatReads } from "../../state/cloudSavedChats";
 import { deleteHeldThreadComment } from "./threadCommentsHeldOnDevice";
 import { createThreadCommentService } from "../../../main/services/chat/threadCommentService";
-import { countThreadCommentsReadyToSend, currentThreadComments, holdThreadCommentOnDevice } from "./threadCommentsStore";
+import { addLocalThreadComment, countThreadCommentsReadyToSend, currentThreadComments, holdThreadCommentOnDevice } from "./threadCommentsStore";
 
 const PIN: OpenProjectBinding = { kind: "local", key: "machine-a", rootPath: "/work/widgets", displayName: "Studio" };
 
@@ -198,18 +198,35 @@ describe("prepareDeviceHeldForSend", () => {
     // The pane is still on the saved copy and misses the live pending-list events.
     const host = createThreadCommentService({ chatSessionsDir: dir, logger: { warn: vi.fn() }, onChanged: () => {} });
     const create = vi.fn(async (args: Parameters<typeof host.create>[0], _pin: OpenProjectBinding) => host.create(args));
+    let saveDuringRead = true;
+    let queuedReview: ReturnType<typeof host.takeForSend> | undefined;
     const api = withSavedChatReads(
       {
         threadComments: {
           create,
           list: async (args: { sessionId: string }, pin: OpenProjectBinding) => {
             if (pin !== wokePin) throw new Error("The saved copy has no live comment list.");
-            return host.list(args);
+            const snapshot = host.list(args);
+            if (saveDuringRead) {
+              saveDuringRead = false;
+              const fields = { messageKey: "m2", messageExcerpt: "line", anchor, body: "New comment" };
+              const settle = addLocalThreadComment(sessionId, fields);
+              settle(host.create({ sessionId, ...fields, clientId: settle.clientId }));
+            }
+            return snapshot;
           },
         },
         send: async () => {
+          // A sidebar refresh started before wake can still report the computer offline.
+          replaceCloudConnectionTargets([]);
           expect(host.takeForSend(sessionId).count).toBe(2);
-          host.create({ sessionId, messageKey: "m2", messageExcerpt: "line", anchor, body: "New comment" });
+        },
+        steer: async () => {
+          queuedReview = host.takeForSend(sessionId);
+          return { steerId: "queued", queued: true };
+        },
+        cancelSteer: async () => {
+          queuedReview?.restore();
         },
       } as unknown as AgentChatApi,
       {} as never,
@@ -235,6 +252,13 @@ describe("prepareDeviceHeldForSend", () => {
 
       expect(countThreadCommentsReadyToSend(sessionId)).toBe(2);
       await api.send({ sessionId, text: "", includeThreadComments: true }, syntheticPin);
+      await vi.dynamicImportSettled();
+      expect(currentThreadComments(sessionId).map((comment) => comment.body)).toEqual(["New comment"]);
+
+      await api.steer({ sessionId, text: "", includeThreadComments: true }, wokePin);
+      await vi.dynamicImportSettled();
+      expect(currentThreadComments(sessionId)).toEqual([]);
+      await api.cancelSteer({ sessionId, steerId: "queued" }, wokePin);
       await vi.dynamicImportSettled();
       expect(currentThreadComments(sessionId).map((comment) => comment.body)).toEqual(["New comment"]);
     } finally {

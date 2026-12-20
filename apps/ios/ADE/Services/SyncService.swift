@@ -21573,6 +21573,7 @@ final class SyncService: ObservableObject {
     if (attachments ?? []).isEmpty, !cloudFiles.isEmpty {
       throw CloudChatFilesNeedLiveLink()
     }
+    let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
     let sendDirect: () async throws -> Any = { [self] in
       try await sendCommand(
         action: chatActionName("chat.send", sessionId: sessionId),
@@ -21631,10 +21632,9 @@ final class SyncService: ObservableObject {
         compactFirst: compactFirst
       )
     }
-    // The host takes the comments it sends and publishes the new list; the
-    // phone mirrors that update rather than guessing (a slash command or a
-    // dropped send leaves them pending there).
-    return syncChatMessageDelivery(from: response)
+    let delivery = syncChatMessageDelivery(from: response)
+    if let commentThread { reconcileThreadComments(for: commentThread, after: delivery) }
+    return delivery
   }
 
   /// A cloud chat's typing signal goes out at most this often (the desktop's
@@ -22120,6 +22120,7 @@ final class SyncService: ObservableObject {
     includeThreadComments: Bool = false
   ) async throws -> SyncChatMessageDelivery {
     let scope = chatCommandScope(for: sessionId)
+    let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
     let response = try await sendChatCommand(
       action: chatActionName("chat.steer", sessionId: sessionId),
       payload: AgentChatSteerRequest(
@@ -22132,10 +22133,9 @@ final class SyncService: ObservableObject {
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
-    // The host takes the comments it sends and publishes the new list; the
-    // phone mirrors that update rather than guessing (a slash command or a
-    // dropped send leaves them pending there).
-    return syncChatMessageDelivery(from: response)
+    let delivery = syncChatMessageDelivery(from: response)
+    if let commentThread { reconcileThreadComments(for: commentThread, after: delivery) }
+    return delivery
   }
 
   func saveChatTempAttachment(
@@ -22591,12 +22591,14 @@ final class SyncService: ObservableObject {
 
   func cancelChatSteer(sessionId: String, steerId: String) async throws {
     let scope = chatCommandScope(for: sessionId)
-    _ = try await sendChatCommand(
+    let thread = chatThreadKey(for: sessionId)
+    let response = try await sendChatCommand(
       action: chatActionName("chat.cancelSteer", sessionId: sessionId),
       payload: AgentChatCancelSteerRequest(sessionId: sessionId, steerId: steerId),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
+    if let thread { reconcileThreadComments(for: thread, after: syncChatMessageDelivery(from: response)) }
   }
 
   /// The focused machine's last-used chat model and settings, or nil when the
@@ -22660,12 +22662,14 @@ final class SyncService: ObservableObject {
 
   func editChatSteer(sessionId: String, steerId: String, text: String) async throws {
     let scope = chatCommandScope(for: sessionId)
-    _ = try await sendChatCommand(
+    let thread = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? chatThreadKey(for: sessionId) : nil
+    let response = try await sendChatCommand(
       action: chatActionName("chat.editSteer", sessionId: sessionId),
       payload: AgentChatEditSteerRequest(sessionId: sessionId, steerId: steerId, text: text),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
+    if let thread { reconcileThreadComments(for: thread, after: syncChatMessageDelivery(from: response)) }
   }
 
   /// Returns true only when the host reports it actually dispatched the row.

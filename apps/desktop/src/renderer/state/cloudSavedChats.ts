@@ -13,6 +13,8 @@ import {
   CLOUD_COMPUTER_SLEEPING_CODE,
   type CloudChatMessageSettings,
 } from "../../../../account-directory/src/cloud/contract";
+import { isAccountAnsweredPin } from "../../shared/adeCloud/binding";
+import { captureError } from "../../shared/sentry/capture";
 import { BRAND } from "../../shared/brand";
 import { parseAgentChatTranscript } from "../../shared/chatTranscript";
 import { codedError, parseCodedErrorMessage } from "../../shared/codedError";
@@ -941,15 +943,20 @@ export function withSavedChatReads(
   // The host takes comments before the pane may have subscribed to the woken
   // computer. Its pending-list event is transient. Reconcile on the connection
   // that accepted the send, even if the pane still shows the saved copy.
-  const refreshSentComments = (sessionId: string, pin: OpenProjectBinding): void => {
-    if (!isCloudPin(pin) || !api.threadComments) return;
+  const refreshChangedComments = (sessionId: string, pin: OpenProjectBinding): void => {
+    // A concurrent sidebar refresh can already have replaced the cloud target list.
+    if (pin?.kind !== "remote" || isAccountAnsweredPin(pin) || !api.threadComments) return;
     void import("../components/chat/threadCommentsStore")
-      .then(({ refreshThreadComments }) => refreshThreadComments(sessionId, pin, { afterSend: api.threadComments }))
-      .catch((error: unknown) => console.warn("[cloud] comment refresh failed", error));
+      .then(({ reconcileThreadComments }) => reconcileThreadComments(sessionId, pin, api.threadComments))
+      .catch((error: unknown) => {
+        if (!isRemoteMachineAwayError(error)) {
+          captureError(error, { fingerprint: ["thread-comments", "reconcile"], level: "warning", handled: true });
+        }
+      });
   };
   const sendDirect: AgentChatApi["send"] = (args, pin) => {
     const sent = api.send(args, pin);
-    return args.includeThreadComments ? sent.then(() => refreshSentComments(args.sessionId, pin)) : sent;
+    return args.includeThreadComments ? sent.then(() => refreshChangedComments(args.sessionId, pin)) : sent;
   };
   /**
    * A send to a chat on an ADE Cloud connection. Its computer may have gone to
@@ -1061,7 +1068,7 @@ export function withSavedChatReads(
       if (accessUnsaved || picksChangeAccessLevel(location?.row ?? { provider: null }, picks)) throw error;
     }
   };
-  const savedReads: Pick<AgentChatApi, "getEventHistory" | "getEventHistoryPage" | "openBundle" | "getSummary" | "send" | "steer" | "respondToInput" | "updateSession" | "delete" | "messageSubagent"> = {
+  const savedReads: Pick<AgentChatApi, "getEventHistory" | "getEventHistoryPage" | "openBundle" | "getSummary" | "send" | "steer" | "cancelSteer" | "editSteer" | "respondToInput" | "updateSession" | "delete" | "messageSubagent"> = {
     openBundle: async (args, pin) => {
       // Never dial or wake a resting/sleeping DAEX Cloud computer for a read.
       if (locate(args.sessionId, pin) || (isCloudPin(pin) && !machineOnline(pin.targetId))) return null;
@@ -1194,9 +1201,18 @@ export function withSavedChatReads(
     // join, so after the wake it goes in once or is refused, never twice.
     steer: async (args, pin) => wakeOnRefusal(pin, args.sessionId, async (callPin) => {
       const result = await api.steer(args, callPin);
-      if (args.includeThreadComments && result?.reason !== "queue_full") refreshSentComments(args.sessionId, callPin);
+      if (args.includeThreadComments && result?.reason !== "queue_full") refreshChangedComments(args.sessionId, callPin);
       return result;
     }),
+    // Cancelling a still-queued steer puts its comments back on the host.
+    cancelSteer: async (args, pin) => {
+      await api.cancelSteer(args, pin);
+      refreshChangedComments(args.sessionId, pin);
+    },
+    editSteer: async (args, pin) => {
+      await api.editSteer(args, pin);
+      if (!args.text.trim()) refreshChangedComments(args.sessionId, pin);
+    },
     // An answer to a card in a saved copy wakes the chat's computer, which
     // kept the card. It goes once: a second answer finds no card.
     respondToInput: async (args, pin) => forSend(args.sessionId, pin, (callPin) => api.respondToInput(args, callPin), false),

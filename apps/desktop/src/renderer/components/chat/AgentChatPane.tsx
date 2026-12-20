@@ -7361,7 +7361,14 @@ function AgentChatPaneContent({
   // While the chat's ADE Cloud computer rests, a new comment stays on this
   // device until a send hands it over, so commenting never wakes the computer
   // (the scope's `machineRests`, below).
-  const threadComments = useThreadComments(threadCommentsSessionId, chatRuntimePin);
+  const turnActive = composerSessionId ? (turnActiveBySession[composerSessionId] ?? false) : false;
+  const chatConnectionMark = useRemoteConnectionMark(chatRuntimePin?.kind === "remote" ? chatRuntimePin.targetId : null);
+  const threadComments = useThreadComments(
+    threadCommentsSessionId,
+    isTileVisible && !chatComputerAway && !isAccountAnsweredPin(chatRuntimePin) ? chatRuntimePin : null,
+    chatConnectionMark,
+    turnActive,
+  );
   // Mod UI is for a readable Claude project chat (the thread-comments gate)
   // in the desktop window: the hosted client draws none, and a subagent view
   // is another agent's transcript.
@@ -8711,7 +8718,6 @@ function AgentChatPaneContent({
       && selectedSession?.awaitingInput === true
       // The answer that clears it is on its way.
       && closingPendingInputsOf(closingInputs, composerSessionId).length === 0);
-  const turnActive = composerSessionId ? (turnActiveBySession[composerSessionId] ?? false) : false;
   // A send this window made whose turn the transcript does not show yet shows
   // the turn as starting (`useComposerSendStart`).
   const { sendStarting, composerTurnActive } = useComposerSendStart({
@@ -13170,13 +13176,6 @@ function AgentChatPaneContent({
     };
   }, [applyCachedSessionView, chatRuntimePinKey, isBoundScopePane, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, preloadHistory, readableSessionId]);
 
-  // A new connection to the chat's computer (an ADE Cloud computer's new brain
-  // after a wake, or a reconnect) starts with no feed for this chat: the brain
-  // sends a chat's events to a client that has read that chat. One forced
-  // read starts the feed and brings in what ran meanwhile, such as a turn that
-  // another window or the CLI started. The first connection needs none: the
-  // read above covers it.
-  const chatConnectionMark = useRemoteConnectionMark(chatRuntimePin?.kind === "remote" ? chatRuntimePin.targetId : null);
   // Same cloud-computer record the header's cloud button reads, so the chat's
   // wake line never says "Waking the computer…" while the header already says "Awake".
   const chatCloudLaneId = selectedSession?.laneId ?? laneId ?? null;
@@ -13197,6 +13196,12 @@ function AgentChatPaneContent({
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
   })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  // A new connection to the chat's computer (an ADE Cloud computer's new brain
+  // after a wake, or a reconnect) starts with no feed for this chat: the brain
+  // sends a chat's events to a client that has read that chat. One forced
+  // read starts the feed and brings in what ran meanwhile, such as a turn that
+  // another window or the CLI started. The first connection needs none: the
+  // read above covers it.
   const lastChatConnectionMarkRef = useRef({ pinKey: chatRuntimePinKey, mark: chatConnectionMark });
   useEffect(() => {
     const previous = lastChatConnectionMarkRef.current;
