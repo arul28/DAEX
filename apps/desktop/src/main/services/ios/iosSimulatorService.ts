@@ -3535,7 +3535,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         longPress: (pressArgs) => longPress({ ...pressArgs, laneId: runtime.laneId }),
         scroll: (scrollArgs) => scroll({ ...scrollArgs, laneId: runtime.laneId }),
         // `fill-element` reads its field back itself, a better check than focus.
-        typeText: ({ secure, ...textArgs }) => typeText({ ...textArgs, laneId: runtime.laneId }, { checkFocus: false, secure }),
+        typeText: ({ secure, clear, ...textArgs }) => typeText({ ...textArgs, laneId: runtime.laneId }, { checkFocus: false, secure, clear }),
         readElementAt: (deviceUdid, x, y) => readAccessibilityElementAt(deviceUdid, x, y),
         bootDevice: (device) => ensureDeviceBooted(device, runtime.laneId),
         powerOffDevice: (deviceUdid) => power.powerOffDevice(deviceUdid, "hub-power"),
@@ -8147,8 +8147,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     deviceUdid: string,
     text: string,
     paceMs?: number,
+    clear?: boolean,
   ): Promise<void> => {
-    await send({ type: "type", udid: deviceUdid, text, ...(paceMs ? { paceMs } : {}) });
+    await send({ type: "type", udid: deviceUdid, text, ...(paceMs ? { paceMs } : {}), ...(clear ? { clear: true } : {}) });
   };
 
   /**
@@ -8580,7 +8581,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const typeText = async (
     input: { deviceUdid?: string | null; text: string; laneId?: string | null; chatSessionId?: string | null; source?: AppleInputSource; noRecord?: boolean | null },
     /** `secure`: the caller already knows the field (fill-element); it decides whether the text shows. */
-    options: { checkFocus?: boolean; secure?: boolean } = {},
+    options: { checkFocus?: boolean; secure?: boolean; clear?: boolean } = {},
   ): Promise<{
     ok: true;
     focus?: "field" | "none" | "unsupported";
@@ -8601,7 +8602,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const pace = appleTypingPace(runtime.key, input.text);
       const startedAtMs = Date.now();
       const effect = await helperGesture((send) => measureInput(send, deviceUdid, input.source !== "user", async () => {
-        await helperType(send, deviceUdid, input.text, pace?.paceMs);
+        await helperType(send, deviceUdid, input.text, pace?.paceMs, options.clear);
       }));
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       // A secure field's text never shows on a recording ("Never for password fields").

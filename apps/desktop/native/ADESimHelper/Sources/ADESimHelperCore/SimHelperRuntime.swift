@@ -309,9 +309,9 @@ public actor SimHelperRuntime {
                 try await session(for: udid).key(phase: phase, usage: usage)
                 emit(.ok(id: id, payload: [:]))
 
-            case let .type(_, udid, text, paceMs):
+            case let .type(_, udid, text, paceMs, clear):
                 trees[udid] = nil
-                let unsupported = try await session(for: udid).type(text: text, paceMs: paceMs)
+                let unsupported = try await session(for: udid).type(text: text, paceMs: paceMs, clear: clear)
                 emit(.ok(id: id, payload: [
                     "typed": text.count - unsupported.count,
                     "unsupported": unsupported.map(String.init),
@@ -800,6 +800,9 @@ public actor SimHelperRuntime {
         let session = try session(for: udid)
         let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
         try await session.touch(phase: .begin, point: point)
+        // Brief touch-hold (~30ms) so iOS 26/27 controls (especially UISwitch
+        // and React Native Pressables) never drop a 0ms same-frame down+up tap.
+        try? await Task.sleep(for: .milliseconds(30))
         try await session.touch(phase: .end, point: point)
         // Adaptive early-exit settle: exits as soon as 2 consecutive
         // post-change frames stabilize (~50–100 ms for snappy taps) or
@@ -813,7 +816,7 @@ public actor SimHelperRuntime {
                 budgetMs: InputEffectPoller.defaultBudgetMs,
                 settleMs: 0,
                 adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
-                allowActiveTransitionExit: true
+                allowActiveTransitionExit: false
             )
             payload["changed"] = effect.changed
             payload["elapsedMs"] = effect.elapsedMs

@@ -12,7 +12,10 @@ import Foundation
 /// could not map instead.
 public enum KeyboardUsage {
     public static let leftShift: UInt32 = 0xE1
+    public static let leftGUI: UInt32 = 0xE3
+    public static let keyA: UInt32 = 0x04
     public static let returnKey: UInt32 = 0x28
+    public static let deleteOrBackspace: UInt32 = 0x2A
 
     /// One keystroke: a usage, and whether shift is held for it.
     public struct Stroke: Equatable {
