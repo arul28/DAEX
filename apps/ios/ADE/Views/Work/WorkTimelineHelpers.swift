@@ -4137,11 +4137,20 @@ private func workResolvedInlineItemIds(from transcript: [WorkChatEnvelope]) -> S
 
 // A mirrored child may use the same turn id as its parent or a sibling.
 // Old receipts have no source: only infer it from a single matching owner.
+private struct WorkRecoveryAlias: Hashable {
+  let owner: String
+  let turn: String
+  let resume: Bool
+}
+
 private struct WorkRecoveryKey: Hashable {
   let owner: String
   let provider: String
   let turn: String
   let resume: Bool
+
+  // Legacy Codex twins cannot identify the neutral row's provider.
+  var alias: WorkRecoveryAlias { WorkRecoveryAlias(owner: owner, turn: turn, resume: resume) }
 
   var id: String { [owner, provider, turn, resume ? "resume" : "quiet"].joined(separator: "\u{0}") }
 }
@@ -4167,6 +4176,10 @@ func buildWorkEventCards(
   var lastRecoveredIndexByTurn: [WorkRecoveryKey: Int] = [:]
   var recoveryKeys: [Int: WorkRecoveryKey] = [:]
   var healthKeys = Set<WorkRecoveryKey>()
+  // Siblings and unrelated events can interleave between a neutral row and
+  // its legacy twin. A health row never suppresses a recovery receipt.
+  var neutralHealth = Set<WorkRecoveryAlias>()
+  var neutralReceipts = Set<WorkRecoveryAlias>()
   var liveTurnId: String?
   var endedTurns = terminalDoneTurnIds
   // An open card (a question or an approval) after a quiet card of its turn:
@@ -4203,9 +4216,9 @@ func buildWorkEventCards(
       guard let turn = normalizedWorkTurnId(turnId) else { break }
       let owner = normalizedWorkTurnId(source) ?? envelope.sessionId
       let key = WorkRecoveryKey(owner: owner, provider: context.provider ?? "codex", turn: turn, resume: context.resumableReason != nil)
-      // Older brains also delivered a Codex alias immediately after the neutral row.
-      if !context.providerNeutral, let prior = recoveryKeys[index - 1], prior.owner == owner, prior.turn == turn,
-         case .codexTurnStalled(_, _, _, _, let twin) = transcript[index - 1].event, twin.providerNeutral { break }
+      if context.providerNeutral {
+        neutralHealth.insert(key.alias)
+      } else if neutralHealth.contains(key.alias) { break }
       healthKeys.insert(key)
       recoveryKeys[index] = key
     case .codexTurnRecovery(_, let receipt, let turnId):
@@ -4219,8 +4232,9 @@ func buildWorkEventCards(
         owner = matches.first?.owner
       }
       let key = WorkRecoveryKey(owner: owner ?? envelope.sessionId, provider: provider, turn: turn, resume: resume)
-      if !receipt.providerNeutral, let prior = recoveryKeys[index - 1], prior.owner == key.owner, prior.turn == turn,
-         case .codexTurnRecovery(_, let twin, _) = transcript[index - 1].event, twin.providerNeutral { break }
+      if receipt.providerNeutral {
+        neutralReceipts.insert(key.alias)
+      } else if neutralReceipts.contains(key.alias) { break }
       recoveryKeys[index] = key
       let state = receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       if state == "recovered" { lastRecoveredIndexByTurn[key] = index }
