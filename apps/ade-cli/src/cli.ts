@@ -23390,6 +23390,12 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     if (!hasCoordinates && Object.keys(targetArgs).length === 0) {
       throw new CliUsageError("browser click requires --x/--y, --selector, --text-match, --test-id, --element, or --handle.");
     }
+    const dialogAccept = args.includes("--dialog-accept");
+    const dialogDismiss = args.includes("--dialog-dismiss");
+    const dialogPrompt = readValue(args, ["--dialog-prompt"]);
+    const dialogResponse = dialogAccept || dialogPrompt != null
+      ? { accept: true, ...(dialogPrompt != null ? { promptText: dialogPrompt } : {}) }
+      : (dialogDismiss ? { accept: false } : undefined);
     return {
       kind: "execute",
       label: "browser click",
@@ -23406,6 +23412,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
             button: readValue(args, ["--button"]),
             clickCount: readNumberOption(args, ["--click-count", "--count"]),
+            ...(dialogResponse ? { dialogResponse } : {}),
           }),
         ),
       ],

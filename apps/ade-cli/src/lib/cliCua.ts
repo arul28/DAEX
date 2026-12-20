@@ -664,6 +664,13 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       }
       if ((cx == null) !== (cy == null)) return null;
       if (cx == null && Object.keys(target.target).length === 0) return null;
+      const dialogAccept = isBrowser && takeBoolFlag(rest, ["--dialog-accept"]);
+      const dialogDismiss = isBrowser && takeBoolFlag(rest, ["--dialog-dismiss"]);
+      const dialogPrompt = isBrowser ? parseFlagValue(rest, ["--dialog-prompt"], true) : undefined;
+      if (dialogPrompt === null) return null;
+      const dialogResponse = dialogAccept || dialogPrompt !== undefined
+        ? { accept: true, ...(dialogPrompt !== undefined ? { promptText: dialogPrompt } : {}) }
+        : (dialogDismiss ? { accept: false } : undefined);
       if (rest.length) return null;
       return emit(isBrowser ? "click" : "agentClick", {
         ...commonAction,
@@ -672,6 +679,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...(isBrowser ? {} : { coordinateSpace: null }),
         button: button ?? null,
         ...(clickCount != null ? { clickCount } : {}),
+        ...(dialogResponse ? { dialogResponse } : {}),
       });
     }
     if (verb === "fill") {
@@ -700,6 +708,13 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     if (verb === "press" || verb === "key") {
       const target = parseWebTarget(rest);
       if (!target.ok) return null;
+      const dialogAccept = isBrowser && takeBoolFlag(rest, ["--dialog-accept"]);
+      const dialogDismiss = isBrowser && takeBoolFlag(rest, ["--dialog-dismiss"]);
+      const dialogPrompt = isBrowser ? parseFlagValue(rest, ["--dialog-prompt"], true) : undefined;
+      if (dialogPrompt === null) return null;
+      const dialogResponse = dialogAccept || dialogPrompt !== undefined
+        ? { accept: true, ...(dialogPrompt !== undefined ? { promptText: dialogPrompt } : {}) }
+        : (dialogDismiss ? { accept: false } : undefined);
       const explicitKey = parseFlagValue(rest, ["--key"]);
       if (explicitKey === null) return null;
       const key = explicitKey ?? (rest.length === 1 && !rest[0]!.startsWith("-") ? rest.shift() : null);
@@ -708,6 +723,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...commonAction,
         ...target.target,
         key,
+        ...(dialogResponse ? { dialogResponse } : {}),
       });
     }
     if (verb === "scroll") {

@@ -817,6 +817,23 @@ function(inputArg) {
     if (isTextControl && visibleText && ariaLabel && wordsDisjoint(ariaLabel, visibleText)) {
       return visibleText.slice(0, 300);
     }
+    // For form fields in a compact 2-child wrapper (e.g. <div><span>Amount</span><input .../></div>),
+    // prefer the visible sibling label over a contradictory lying aria-label/placeholder
+    // (or when the bare input has no accessible name at all).
+    const isFieldControl = tag === "input" || tag === "textarea" || tag === "select";
+    if (isFieldControl && !explicitLabel && !implicitLabel && node.parentElement) {
+      const parent = node.parentElement;
+      if (parent.children && parent.children.length === 2) {
+        const sibling = parent.children[0] === node ? parent.children[1] : parent.children[0];
+        if (sibling && sibling.nodeType === Node.ELEMENT_NODE && !/^(input|textarea|select|button)$/i.test(sibling.tagName || "")) {
+          const sibText = ctx ? visibleOwnText(sibling, ctx) : normalizeText(sibling.innerText || sibling.textContent);
+          const candidateAttr = ariaLabel || normalizeText(node.getAttribute("placeholder"));
+          if (sibText && sibText.length <= 60 && (!candidateAttr || wordsDisjoint(candidateAttr, sibText))) {
+            return sibText.slice(0, 300);
+          }
+        }
+      }
+    }
     const pseudo = ctx && !textEditor ? pseudoContentFor(node, ctx) : "";
     return normalizeText(
       ariaLabel
