@@ -23,6 +23,10 @@
 import type * as Fflate from "fflate";
 import { retryableLoad } from "../../../../../lib/retryableLoad";
 import { OoxmlError } from "./ooxmlError";
+import { captureError } from "../../../../../../shared/sentry/capture";
+
+/** The async inflate's fallback is reported once per window: a broken worker fails every read. */
+let asyncInflateFallbackReported = false;
 
 /** Largest single entry this module will inflate (uncompressed). */
 const ZIP_MAX_ENTRY_BYTES = 24 * 1024 * 1024;
@@ -321,6 +325,15 @@ export async function openOoxmlZip(bytes: Uint8Array): Promise<OoxmlZip> {
       // Over the cap is an answer, not a worker fault.
       if (err instanceof OoxmlError && err.reason === "too-large") throw err;
       if (err instanceof InflateStalledError) asyncInflateStalled = true;
+      if (!asyncInflateFallbackReported) {
+        asyncInflateFallbackReported = true;
+        captureError(err, {
+          fingerprint: ["files-office", "async-inflate-fallback"],
+          tags: { area: "files_office_viewer", stalled: String(err instanceof InflateStalledError) },
+          level: "warning",
+          handled: true,
+        });
+      }
       // Once more on this thread, with only this read's charge given back
       // (other reads of the package keep theirs), so a worker fault never
       // shows as a broken file.

@@ -786,6 +786,36 @@ export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const SYNC_FILE_BLOB_ENDS = [
+  { rel: "apps/ade-cli/src/services/sync/syncFileRequests.ts", fn: "fileContentToBlob" },
+  { rel: "apps/desktop/src/renderer/webclient/adapter/infra/fileBlob.ts", fn: "fileContentFromBlob" },
+];
+// `textDecoding` keeps a non-UTF-8 file read-only (a save would rewrite its
+// bytes as UTF-8); `modifiedAtMs` lets a reload notice a same-size rewrite.
+const SYNC_FILE_BLOB_FIELDS = ["textDecoding", "modifiedAtMs"];
+
+/** A file read over sync must keep the fields that guard saves and reloads, at both ends. */
+export function checkSyncFileBlobFields(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const { rel, fn } of SYNC_FILE_BLOB_ENDS) {
+    const full = path.join(root, rel);
+    if (!fs.existsSync(full)) continue;
+    const text = withoutComments(fs.readFileSync(full, "utf8"));
+    const start = text.search(new RegExp(`\\bfunction ${fn}\\(`));
+    if (start < 0) {
+      errors.push(`${rel}: \`${fn}\` is missing; update SYNC_FILE_BLOB_ENDS in check-repo-invariants.mjs.`);
+      continue;
+    }
+    const rest = text.slice(start);
+    const end = /\r?\n\}\r?\n/.exec(rest);
+    const body = end ? rest.slice(0, end.index) : rest;
+    for (const field of SYNC_FILE_BLOB_FIELDS) {
+      if (!new RegExp(`\\b${field}\\b`).test(body)) errors.push(`${rel}: \`${fn}\` must carry \`${field}\` across sync.`);
+    }
+  }
+  return errors;
+}
+
 const KV_DB_SCHEMA_FINGERPRINT_BUILD_REL = "scripts/build/kvDbSchemaFingerprint.ts";
 const KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL = "apps/desktop/src/main/services/state/kvDbSchemaFingerprint.ts";
 const KV_DB_DDL_IMPORT_RE = /\b(?:create\s+(?:unique\s+|virtual\s+|temp(?:orary)?\s+)?(?:table|index|view|trigger)|alter\s+table|drop\s+(?:table|index|view|trigger))\b/i;
@@ -875,6 +905,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkSkillAppleExpoCliVerbs(root),
     ...checkLightPlaceholderList(root),
     ...checkStrictWorkerBundles(root),
+    ...checkSyncFileBlobFields(root),
   ];
 }
 

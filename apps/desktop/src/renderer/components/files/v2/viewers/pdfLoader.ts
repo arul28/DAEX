@@ -1,6 +1,7 @@
 import type * as PdfjsModule from "pdfjs-dist";
 import type { PDFDocumentProxy, PDFWorker } from "pdfjs-dist";
 import { retryableLoad } from "../../../../lib/retryableLoad";
+import { captureError } from "../../../../../shared/sentry/capture";
 
 /**
  * Lazy pdf.js loader with worker wiring (mirrors the Monaco loader pattern).
@@ -32,7 +33,15 @@ const runtime = retryableLoad(async (): Promise<PdfRuntime> => {
       runtime.forget();
       pdfWorker.destroy();
       worker.terminate();
-      reject(new Error(message));
+      const error = new Error(message);
+      // Reported here: a worker that dies between opens fails no open to show it.
+      captureError(error, {
+        fingerprint: ["files-pdf", "worker-failed"],
+        tags: { area: "files_pdf_viewer" },
+        level: "warning",
+        handled: true,
+      });
+      reject(error);
     };
     worker.addEventListener("error", (event) => {
       event.preventDefault();

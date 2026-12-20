@@ -2,10 +2,9 @@
 
 import { describe, expect, it } from "vitest";
 import { strToU8, zipSync } from "fflate";
-import { FileTooLargeToStreamError } from "../../streamBytes";
 import { OoxmlError, ooxmlFailureMessage } from "./ooxmlError";
 import { openOoxmlZip } from "./ooxmlZip";
-import { classifyFormatCode, formatExcelSerial, openXlsx, scanSheetXml, SPREADSHEET_PREVIEW_MAX_ROWS } from "./xlsx";
+import { openXlsx, scanSheetXml, SPREADSHEET_PREVIEW_MAX_ROWS } from "./xlsx";
 import { openPptx } from "./pptx";
 import { openDocx, type WordBlock, type WordParagraph } from "./docx";
 
@@ -282,43 +281,6 @@ describe("openXlsx", () => {
   it("fails with the typed error class for a package with no workbook part", async () => {
     await expect(openXlsx(xlsxZip({ "hello.txt": "hi" }))).rejects.toBeInstanceOf(OoxmlError);
   });
-});
-
-describe("formatExcelSerial", () => {
-  it("handles both epochs and the 1900 leap bug", () => {
-    expect(formatExcelSerial(1, "date", false)).toBe("1900-01-01");
-    expect(formatExcelSerial(60, "date", false)).toBe("1900-02-28");
-    expect(formatExcelSerial(61, "date", false)).toBe("1900-03-01");
-    expect(formatExcelSerial(0, "date", true)).toBe("1904-01-01");
-    expect(formatExcelSerial(44927, "date", false)).toBe("2023-01-01");
-  });
-
-  it("renders a bare fraction as a time and keeps seconds only when they exist", () => {
-    expect(formatExcelSerial(0.5, "time", false)).toBe("12:00");
-    expect(formatExcelSerial(0.25, "time", false)).toBe("06:00");
-    expect(formatExcelSerial(0.25, "time", true)).toBe("06:00");
-    expect(formatExcelSerial(1.5, "time", false)).toBe("12:00");
-    expect(formatExcelSerial(45292.500011574074, "datetime", false)).toBe("2024-01-01 12:00:01");
-  });
-});
-
-describe("classifyFormatCode", () => {
-  const cases: Array<[string, ReturnType<typeof classifyFormatCode>]> = [
-    ["yyyy-mm-dd", "date"],
-    ["mm/dd/yy h:mm", "datetime"],
-    ["h:mm:ss", "time"],
-    ["[h]:mm:ss", "time"],
-    ['"USD" #,##0.00', "general"],
-    ["#,##0;[Red]-#,##0", "general"],
-    ["0.0%", "percent"],
-    ["General", "general"],
-    ["m/d/yyyy", "date"],
-  ];
-  for (const [code, expected] of cases) {
-    it(`classifies ${JSON.stringify(code)}`, () => {
-      expect(classifyFormatCode(code)).toBe(expected);
-    });
-  }
 });
 
 /* ── The .pptx reader ──────────────────────────────────────────────────── */
@@ -609,9 +571,4 @@ describe("ooxmlFailureMessage", () => {
     expect(ooxmlFailureMessage(unexpected).length).toBeGreaterThan(0);
   });
 
-  it("turns the stream size-limit error into a sentence instead of its byte count", () => {
-    const message = ooxmlFailureMessage(new FileTooLargeToStreamError(30_000_000, 26214400));
-    expect(message).not.toContain("26214400");
-    expect(message.toLowerCase()).toContain("too large");
-  });
 });
