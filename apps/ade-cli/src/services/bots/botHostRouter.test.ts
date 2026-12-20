@@ -286,6 +286,38 @@ describe("a new scout's first message", () => {
     await expect(router.call(change, here)).resolves.toEqual({ choice: "drive" });
   });
 
+  it("lets only the person's DAEX app on this computer control a scout's live screen", async () => {
+    const { chat } = scoutChat();
+    const { router, hostScout } = setup([{ id: SCOUT, home: machineHome(HERE) }], chat);
+    const liveResult = { supported: true, choice: "drive", session: "drive", phase: "watching", problem: null, modes: ["drive"], live: { active: true, phase: "listening", muted: false, statusText: "Listening…" } };
+    const handleAction = vi.fn(async () => liveResult);
+    hostScout.mockResolvedValue({ runtime: { agentChatService: chat, scoutLiveScreenService: { handleAction } }, set: {} } as never);
+    const startCall = { botId: SCOUT, method: "liveScreenAction" as const, args: { action: "start", inputOrigin: { clientId: "desk", local: true } } };
+    const here = { ...person, thisDesktop: true };
+
+    for (const caller of [person, agent, { ...agent, thisDesktop: true }]) {
+      await expect(router.call(startCall, caller)).rejects.toMatchObject({ code: "policy_refused" });
+    }
+    await expect(router.call({ ...startCall, args: { action: "bogus" } }, here)).rejects.toMatchObject({ code: "invalid_params" });
+    await expect(router.call({ ...startCall, args: { action: "utterance", text: "   " } }, here)).rejects.toMatchObject({ code: "invalid_params" });
+    expect(handleAction).not.toHaveBeenCalled();
+
+    await expect(router.call(startCall, here)).resolves.toEqual(liveResult);
+    expect(handleAction).toHaveBeenCalledWith(expect.objectContaining({
+      botId: SCOUT,
+      chatSessionId: "chat-1",
+      action: { action: "start" },
+    }));
+
+    const utteranceCall = { botId: SCOUT, method: "liveScreenAction" as const, args: { action: "utterance", text: "Open Safari" } };
+    await expect(router.call(utteranceCall, here)).resolves.toEqual(liveResult);
+    expect(handleAction).toHaveBeenLastCalledWith(expect.objectContaining({
+      botId: SCOUT,
+      chatSessionId: "chat-1",
+      action: { action: "utterance", text: "Open Safari" },
+    }));
+  });
+
   it("gives a scout-made scout its job as its maker's ask through the port (the createBot tool)", async () => {
     const made = scoutChat();
     const { router } = setup([{ id: SCOUT, home: machineHome(HERE), createdBy: { kind: "bot", botId: MAKER } }, { id: MAKER, home: machineHome(HERE) }], made.chat);

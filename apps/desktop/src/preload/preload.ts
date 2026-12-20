@@ -7495,7 +7495,8 @@ const adeBridge = {
       // A pick of a screen control mode says it too: the person is at this screen.
       const message = request.method === "chat.send" || request.method === "chat.steer" || request.method === "chat.startScout"
         || request.method === "setScreenControl"
-        || request.method === "reviewScreenControl";
+        || request.method === "reviewScreenControl"
+        || request.method === "liveScreenAction";
       const stamped = message
         ? { ...request, args: { ...(request.args as Record<string, unknown>), inputOrigin: { clientId: desktopClientId, local: false } } }
         : request;

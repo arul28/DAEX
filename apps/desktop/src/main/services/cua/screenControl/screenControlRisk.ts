@@ -112,8 +112,8 @@ export function isDaexOwner(owner: string): boolean {
 /** True when `owner` identifies DAEX's screen-control overlay / brake helper itself. */
 export function isOwnOverlayHelperOwner(owner: string): boolean {
   const id = normalizeOwnerId(owner);
-  return /^(?:com|dev)\.(?:ade|daex)\.(?:notch|copilot-brake|capture-helper)$/.test(id)
-    || /^ade-(?:notch-helper|copilot-brake|capture-helper)(?:\.exe)?$/.test(id);
+  return /^(?:com|dev)\.(?:ade|daex)\.(?:notch|screen-control-brake|capture-helper)$/.test(id)
+    || /^ade-(?:notch-helper|screen-control-brake|capture-helper)(?:\.exe)?$/.test(id);
 }
 
 /**

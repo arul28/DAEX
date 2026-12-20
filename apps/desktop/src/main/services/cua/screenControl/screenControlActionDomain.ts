@@ -1,5 +1,5 @@
 /**
- * The `copilot` action domain: `daex copilot …`, for a Scout on the person's
+ * The `screen_control` action domain: `daex screen-control …`, for a Scout on the person's
  * own screen. It only reads arguments; `screenControlService.ts` decides.
  */
 import {

@@ -67,6 +67,7 @@ import {
 import type { BotHostPort } from "../../../../desktop/src/main/services/chat/botHostPort";
 import { noteSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
 import { onScreenControlChanged } from "../../../../desktop/src/main/services/cua/screenControl/screenControl";
+import { parseLiveScreenActionArgs } from "../../../../desktop/src/main/services/cua/live/scoutLiveScreenService";
 import { isScreenControlMode } from "../../../../desktop/src/shared/types/screenControl";
 import { botAskChildSessionId } from "../../../../desktop/src/main/services/chat/botAskRelay";
 import { listWebhookAutomations } from "../../../../desktop/src/main/services/automations/webhookAutomationFactory";
@@ -750,6 +751,28 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           chatSessionId: await scoutSessionId(botId, host, { create: false }),
           decision,
           ...(typeof args.id === "string" && args.id.trim() ? { id: args.id.trim() } : {}),
+        });
+      }
+      case "liveScreenAction": {
+        // Person-only by the policy, and only from this computer: Live Screen drives the local screen.
+        const live = host.runtime.scoutLiveScreenService;
+        if (!live) throw new BotCallError("Live Screen isn't available here.", "unavailable");
+        if (!caller.userClient || !caller.thisDesktop) {
+          throw new BotCallError(`Only the ${BRAND.NAME} app on the computer this ${BRAND.BOT_NOUN} runs on can control Live Screen.`, "policy_refused", "policy");
+        }
+        const action = parseLiveScreenActionArgs(args);
+        if (!action) {
+          throw new BotCallError("bots.liveScreenAction needs action: start, stop, mute, unmute, stop_action, confirm, cancel, resume or utterance.", "invalid_params", "params");
+        }
+        const chatSessionId = await scoutSessionId(botId, host, { create: action.action === "start" });
+        return await live.handleAction({
+          botId,
+          chatSessionId,
+          action,
+          inputOrigin: args.inputOrigin,
+          botSummary: registry.get(botId),
+          botServices: host.set,
+          chat: host.chat,
         });
       }
       case "ask":

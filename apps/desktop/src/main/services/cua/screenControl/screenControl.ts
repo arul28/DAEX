@@ -6,15 +6,22 @@ import {
   screenControlSessionModeOf,
   screenControlIsOn,
   screenControlModesOfBuild,
+  type LiveScreenState,
   type ScreenControlActiveMode,
   type ScreenControlEvent,
   type ScreenControlMode,
   type ScreenControlPhase,
   type ScreenControlState,
 } from "../../../../shared/types/screenControl";
+import { parseSessionInputOrigin, type SessionInputOrigin } from "../../../../shared/sessionInputOrigin";
 import { noteSessionInputOrigin } from "../../chat/sessionInputOrigins";
 import { ScreenControlError } from "./screenControlErrors";
-import { startScreenControlNative, type ScreenControlNative, type StartScreenControlNative } from "./screenControlNative";
+import {
+  startScreenControlNative,
+  type ScreenControlNative,
+  type ScreenControlNativeHandlers,
+  type StartScreenControlNative,
+} from "./screenControlNative";
 import { createScreenControlService, type ScreenControlCall, type ScreenControlService, type ScreenControlServiceDeps } from "./screenControlService";
 
 /**
@@ -71,13 +78,41 @@ export function createScreenControl(deps: ScreenControlDeps) {
   const queued = new Map<BotId, string>();
   /** The Scouts' chats that had a turn or a pick here, to their Scout. */
   const chats = new Map<string, BotId>();
+  /** Latest Live Screen state per Scout, merged into ScreenControlState.live. */
+  const liveStates = new Map<BotId, LiveScreenState>();
+  /** Chats currently owned by an active Live Screen session (survive Layer-3 turn endings). */
+  const liveChats = new Map<string, BotId>();
+  const takeoverListeners = new Set<(info: { cause: string; latencyUs?: number }) => void>();
+  const forceOffListeners = new Set<(botId: BotId) => void>();
   let phase: ScreenControlPhase | null = null;
   let reviewLabel: string | null = null;
   let disposed = false;
 
+  const normalizeLocalOrigin = (value: unknown): SessionInputOrigin => {
+    const parsed = parseSessionInputOrigin(value);
+    return { clientId: parsed?.clientId || "live-screen", local: true };
+  };
+
   /** The native processes, and what their border says. The co-pilot service does not know that it is watched. */
   const startNative: StartScreenControlNative = async (handlers) => {
-    const native = await (deps.startNative ?? startScreenControlNative)(handlers);
+    const wrappedHandlers: ScreenControlNativeHandlers = {
+      ...handlers,
+      onEvent: (event) => {
+        handlers.onEvent(event);
+        if (event.type === "human_takeover") {
+          const cause = typeof event.cause === "string" ? event.cause : "latch";
+          const latencyUs = typeof event.latencyUs === "number" ? event.latencyUs : undefined;
+          for (const listener of [...takeoverListeners]) {
+            try {
+              listener({ cause, ...(latencyUs != null ? { latencyUs } : {}) });
+            } catch {
+              // Listener failures must never disrupt the native brake path.
+            }
+          }
+        }
+      },
+    };
+    const native = await (deps.startNative ?? startScreenControlNative)(wrappedHandlers);
     phase = null;
     reviewLabel = null;
     return {
@@ -124,6 +159,7 @@ export function createScreenControl(deps: ScreenControlDeps) {
       : running
         ? (phase === "takeover" ? "watching" : phase ?? "watching")
         : null;
+    const live = liveStates.get(botId) ?? null;
     return {
       supported,
       choice: pickOf(botId),
@@ -133,6 +169,7 @@ export function createScreenControl(deps: ScreenControlDeps) {
       reviewLabel: activePhase === "review" ? (session?.pendingReview?.label ?? reviewLabel) : null,
       problem: problems.get(botId) ?? null,
       modes,
+      ...(live ? { live } : {}),
     };
   }
 
@@ -280,12 +317,16 @@ export function createScreenControl(deps: ScreenControlDeps) {
 
     noteTurnEnded(chat: string): void {
       turns.delete(chat);
-      inner.noteTurnEnded(chat);
+      // Do not tear down an active Live Screen session when a background Scout chat turn finishes.
+      if (!liveChats.has(chat)) {
+        inner.noteTurnEnded(chat);
+      }
       note(chat);
     },
 
     noteChatClosed(chat: string): void {
       turns.delete(chat);
+      liveChats.delete(chat);
       inner.noteChatClosed(chat);
       note(chat);
       chats.delete(chat);
@@ -293,6 +334,10 @@ export function createScreenControl(deps: ScreenControlDeps) {
 
     dispose(): void {
       disposed = true;
+      liveStates.clear();
+      liveChats.clear();
+      takeoverListeners.clear();
+      forceOffListeners.clear();
       stopListening?.();
       inner.dispose();
     },
@@ -329,7 +374,16 @@ export function createScreenControl(deps: ScreenControlDeps) {
       tell({ botId, state: state(botId, chat), ...(turnedOn ? { turnedOn } : {}) });
       if (!chat) return state(botId, null);
       chats.set(chat, botId);
-      if (mode === "off") inner.stop({ chatSessionId: chat }, { person: true });
+      if (mode === "off") {
+        inner.stop({ chatSessionId: chat }, { person: true });
+        for (const listener of [...forceOffListeners]) {
+          try {
+            listener(botId);
+          } catch {
+            // Ignore listener errors while turning screen control off.
+          }
+        }
+      }
       else {
         noteSessionInputOrigin(chat, input.inputOrigin);
         // A switch waits for the step in progress. A quieter pick ends that
@@ -352,6 +406,77 @@ export function createScreenControl(deps: ScreenControlDeps) {
       inner.reviewDecision({ chatSessionId: chat }, { decision, id });
       note(chat);
       return state(botId, chat);
+    },
+
+    /** Updates Live Screen state for `botId` and emits via `onScreenControlChanged` immediately when changed. */
+    setLiveState(botId: BotId, chatSessionId: string | null, liveState: LiveScreenState | null): ScreenControlState {
+      if (liveState) {
+        liveStates.set(botId, liveState);
+        if (chatSessionId) {
+          chats.set(chatSessionId, botId);
+          if (liveState.active) liveChats.set(chatSessionId, botId);
+          else liveChats.delete(chatSessionId);
+        }
+      } else {
+        liveStates.delete(botId);
+        if (chatSessionId) liveChats.delete(chatSessionId);
+      }
+      const next = state(botId, chatSessionId);
+      if (!disposed && told.get(botId) !== JSON.stringify(next)) {
+        tell({ botId, state: next });
+      }
+      return next;
+    },
+
+    /** Starts native screen control in `"drive"` mode for a local Live Screen session. */
+    async beginLiveControl(input: { botId: BotId; chatSessionId: string; inputOrigin?: unknown }): Promise<ScreenControlStatus> {
+      const { botId, chatSessionId } = input;
+      if (!supported) throw new ScreenControlError("screen_control_unsupported_platform", `Screen control needs ${BRAND.NAME} on a Mac or on Windows.`);
+      const currentPick = pickOf(botId);
+      if (!currentPick || currentPick === "off" || rank(currentPick) < rank("drive")) {
+        picks.set(botId, "drive");
+        deps.saved?.setOff(botId, false);
+      }
+      chats.set(chatSessionId, botId);
+      liveChats.set(chatSessionId, botId);
+      noteSessionInputOrigin(chatSessionId, normalizeLocalOrigin(input.inputOrigin));
+      inner.noteTurnStarted(chatSessionId);
+      const started = await inner.start({ chatSessionId }, { mode: "drive" });
+      problems.delete(botId);
+      note(chatSessionId);
+      return started;
+    },
+
+    /** Refreshes local user presence for an active Live Screen session (also releases any person hold). */
+    refreshLiveInputOrigin(chatSessionId: string, inputOrigin?: unknown): void {
+      noteSessionInputOrigin(chatSessionId, normalizeLocalOrigin(inputOrigin));
+    },
+
+    /** Ends native screen control owned by a Live Screen session. */
+    endLiveControl(input: { botId: BotId; chatSessionId: string }): void {
+      const { chatSessionId } = input;
+      liveChats.delete(chatSessionId);
+      inner.stop({ chatSessionId }, { person: true });
+      if (!turns.has(chatSessionId)) {
+        inner.noteTurnEnded(chatSessionId);
+      }
+      note(chatSessionId);
+    },
+
+    /** Subscribes to physical human takeover events from the native brake latch. */
+    onTakeover(listener: (info: { cause: string; latencyUs?: number }) => void): () => void {
+      takeoverListeners.add(listener);
+      return () => {
+        takeoverListeners.delete(listener);
+      };
+    },
+
+    /** Subscribes to explicit `set(mode: "off")` calls so Live Screen stops in lockstep. */
+    onForceOff(listener: (botId: BotId) => void): () => void {
+      forceOffListeners.add(listener);
+      return () => {
+        forceOffListeners.delete(listener);
+      };
     },
   };
 }

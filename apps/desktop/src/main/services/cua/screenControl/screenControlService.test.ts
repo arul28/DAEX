@@ -13,7 +13,7 @@ import type { ScreenControlNative, ScreenControlNativeEvent, ScreenControlNative
  * stopped epoch never posts again. `posts` is what reached the screen.
  */
 class FakeNative implements ScreenControlNative {
-  readonly folder = mkdtempSync(path.join(os.tmpdir(), "copilot-test-"));
+  readonly folder = mkdtempSync(path.join(os.tmpdir(), "screen-control-test-"));
   readonly sent: ScreenControlNativeEvent[] = [];
   readonly posts: string[] = [];
   control: Record<string, unknown> = { owner: "com.example.app", role: "AXButton", label: "Next" };

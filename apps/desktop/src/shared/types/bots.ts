@@ -430,6 +430,7 @@ export type BotsCallMethod =
   | "getScreenControl"
   | "setScreenControl"
   | "reviewScreenControl"
+  | "liveScreenAction"
   | `chat.${string}`;
 
 export type BotsCallRequest = { botId: BotId; method: BotsCallMethod; args?: unknown };

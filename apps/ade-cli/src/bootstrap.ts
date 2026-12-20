@@ -373,6 +373,10 @@ import {
 import { createWorkToolShowRequests } from "./services/workTools/workToolShowRequests";
 import type { ScreenControlGoalServices, ScreenControlService } from "../../desktop/src/main/services/cua/screenControl/screenControlService";
 import { createScreenControl, type ScreenControl } from "../../desktop/src/main/services/cua/screenControl/screenControl";
+import {
+  createScoutLiveScreenService,
+  type ScoutLiveScreenService,
+} from "../../desktop/src/main/services/cua/live/scoutLiveScreenService";
 import { createScreenControlOffFile } from "../../desktop/src/main/services/cua/screenControl/screenControlOff";
 import { createScreenControlTelemetry } from "../../desktop/src/main/services/cua/screenControl/screenControlTelemetry";
 import { joinMachineToolHolds, type ToolHolds } from "./services/workTools/toolHolds";
@@ -754,6 +758,8 @@ export type AdeRuntime = {
   screenControlService?: ScreenControlService | null;
   /** The person's side of it: the mode they chose for a Scout. */
   screenControl?: ScreenControl | null;
+  /** Live Screen voice/vision control plane for local Scouts. */
+  scoutLiveScreenService?: ScoutLiveScreenService | null;
   screenControlGoalServices?: ((chatSessionId: string) => ScreenControlGoalServices) | null;
   /**
    * The bots scope only: whose screen a chat acts on. A scout's chat, its
@@ -3546,6 +3552,12 @@ export async function createAdeRuntime(args: {
     const screenControlService = screenControl.service;
     screenControlForTurns = screenControlService;
     teardown.push(() => screenControlService.dispose());
+    const scoutLiveScreenService = createScoutLiveScreenService({
+      screenControl,
+      cloud: isAdeCloudComputer(),
+      logger,
+    });
+    teardown.push(() => scoutLiveScreenService.dispose());
     const screenControlGoalServices = (chatSessionId: string): ScreenControlGoalServices => ({
       jev: jevService,
       modelFallback: async () => {
@@ -6381,6 +6393,7 @@ export async function createAdeRuntime(args: {
       macDesktopService,
       screenControlService,
       screenControl,
+      scoutLiveScreenService,
       screenControlGoalServices,
       seatOwnerOfChat: scoutSeats ? (chatSessionId: string) => scoutSeats.ownerOfChat(chatSessionId) : null,
       androidEmulatorService,

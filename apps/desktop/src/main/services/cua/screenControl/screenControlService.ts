@@ -84,7 +84,7 @@ const OCR_MAX_SIDE = 8_192;
 /** Downscale ratio below which OCR runs against a native-resolution capture instead of the 1568 look PNG. */
 const OCR_DOWNSCALE_THRESHOLD = 0.75;
 const LOOKS_ROOT_DIR_NAME = "daex-screen-control-looks";
-/** How long session look PNGs survive after capture so `proof attach` still works after `copilot stop`. */
+/** How long session look PNGs survive after capture so `proof attach` still works after `screen-control stop`. */
 const LOOK_RETENTION_MS = 30 * 60_000;
 const LOOK_MAX_RETAINED_SESSIONS = 20;
 const MAX_TEXTS = 200;
@@ -111,7 +111,7 @@ type Session = {
   chat: string;
   mode: ScreenControlSessionMode;
   native: ScreenControlNative;
-  /** Surviving private folder for look PNGs so proof attach still works after `copilot stop`. */
+  /** Surviving private folder for look PNGs so proof attach still works after `screen-control stop`. */
   looksFolder: string;
   startedAt: number;
   /** A takeover or the end raises it, and every step in progress stops at its next line. */
@@ -237,7 +237,7 @@ const machine: {
 } = { session: null, starting: null, handed: new Map(), turns: new Set() };
 
 /**
- * Shared voice-to-copilot invalidation hook: cancels any pending review and
+ * Shared voice-to-screen-control invalidation hook: cancels any pending review and
  * interrupts queued/in-flight screen control steps for `chatSessionId` before
  * they can dispatch against stale spoken intent.
  */
@@ -430,7 +430,7 @@ export function createScreenControlService(deps: ScreenControlServiceDeps) {
   function sessionOf(call: ScreenControlCall): Session {
     const chat = authorizeStep(call, false);
     const session = machine.session;
-    if (session?.chat !== chat) throw new ScreenControlError("screen_control_not_started", "Start it first: `daex copilot start --mode teach|assist|drive|background`.");
+    if (session?.chat !== chat) throw new ScreenControlError("screen_control_not_started", "Start it first: `daex screen-control start --mode teach|assist|drive|background`.");
     return session;
   }
 
@@ -734,8 +734,8 @@ export function createScreenControlService(deps: ScreenControlServiceDeps) {
   function reportUnreadTexts(session: Session, reason: string): void {
     if (session.unreadReported) return;
     session.unreadReported = true;
-    captureProblem("cua.copilot: the texts of a look were not read", {
-      level: "warning", fingerprint: ["cua", "copilot", "ocr", reason], tags: { reason },
+    captureProblem("cua.screenControl: the texts of a look were not read", {
+      level: "warning", fingerprint: ["cua", "screen_control", "ocr", reason], tags: { reason },
     });
   }
 
@@ -1177,7 +1177,7 @@ export function createScreenControlService(deps: ScreenControlServiceDeps) {
   function locate(session: Session, target: ScreenControlTarget, exactOnly: boolean, snapPointToControl = false): Located | null {
     const look = session.look;
     if (!look || Date.now() - look.at > LOOK_MAX_AGE_MS) {
-      throw new ScreenControlError("screen_control_look_first", "Run `daex copilot look` first. Positions are pixels of the newest screenshot, and it is good for one minute.");
+      throw new ScreenControlError("screen_control_look_first", "Run `daex screen-control look` first. Positions are pixels of the newest screenshot, and it is good for one minute.");
     }
     const scale = look.screen.width / look.width;
     const scaleY = look.screen.height / look.height;
@@ -1292,7 +1292,7 @@ export function createScreenControlService(deps: ScreenControlServiceDeps) {
   function paintStrokes(session: Session, input: ScreenControlAnnotateArgs): ScreenControlAnnotateResult {
     const look = session.look;
     if (!look || Date.now() - look.at > LOOK_MAX_AGE_MS) {
-      throw new ScreenControlError("screen_control_look_first", "Run `daex copilot look` first. Stroke points are pixels of the newest screenshot.");
+      throw new ScreenControlError("screen_control_look_first", "Run `daex screen-control look` first. Stroke points are pixels of the newest screenshot.");
     }
     const rawStrokes = input.strokes;
     if (!rawStrokes || rawStrokes.length === 0) {
@@ -1570,7 +1570,7 @@ export function createScreenControlService(deps: ScreenControlServiceDeps) {
     if (input.op === "drag") {
       const look = session.look;
       if (!look || Date.now() - look.at > LOOK_MAX_AGE_MS) {
-        throw new ScreenControlError("screen_control_look_first", "Run `daex copilot look` first. Drag points are pixels of the newest screenshot.");
+        throw new ScreenControlError("screen_control_look_first", "Run `daex screen-control look` first. Drag points are pixels of the newest screenshot.");
       }
       if (!input.points || input.points.length < 2) {
         throw new ScreenControlError("screen_control_invalid", "A drag needs at least 2 points.");

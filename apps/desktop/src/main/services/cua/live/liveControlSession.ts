@@ -1,10 +1,18 @@
-import type { ScreenControlLook } from "../../../../shared/types/cuaScreenControl";
+import type { ScreenControlBatchStep, ScreenControlLook } from "../../../../shared/types/cuaScreenControl";
 import { runHybridCuaGoal, type HybridCuaExecutionMode, type HybridCuaRunResult } from "./cuaHybridOrchestrator";
+import {
+  learnFromLiveRun,
+  planToScreenControlBatchSteps,
+  recordLiveTemplateOutcome,
+  tryMatchLiveTemplate,
+  type LiveTemplateInputStep,
+} from "./paramTemplateMemory";
 import type { CuaMotorClient } from "./cuaMotorClients";
 import type { AuthorizedCuaMotorMode } from "./cuaMotorPolicy";
 import {
   formatBrowserTabsSummary,
   formatWindowsSummary,
+  runFastCuaGoal,
   type FastCuaScreenControlAdapter,
   type FastCuaRunOptions,
   type FastCuaTraceEvent,
@@ -123,6 +131,16 @@ export interface LiveControlSessionConfig {
   imagesDiffer?: FastCuaRunOptions["imagesDiffer"];
   captureVoiceFrame?: (maxW: number, maxBytes: number, fallbackPath?: string) => Promise<string | null>;
   sendToChatFallback?: (goal: string, context: string) => Promise<{ ok: boolean; summary: string }>;
+  /** Compact prompt-cached Scout brief appended once to the Layer-2 motor system instruction. */
+  scoutBrief?: string;
+  /** Optional Layer-3 bridge: query the Scout's memory/archive mid-loop. */
+  onAskScout?: (question: string) => Promise<string>;
+  /** Optional Layer-3 bridge: hand off engineering/DAEX/MCP tasks to the Scout's main thread. */
+  onHandoffScout?: (args: { instruction: string; screenContext: string }) => Promise<{ accepted: boolean; summary: string }>;
+  /** Optional hook called whenever a Live Screen run completes (for 1-line Scout chat receipts). */
+  onRunCompleted?: (receipt: { utterance: string; summary: string; ok: boolean; handedOff?: boolean }) => void;
+  /** Enable parameterized muscle-memory replay & auto-learning around System-2 runs. */
+  enableParamTemplates?: boolean;
   onStateChange?: (state: { pillState: "idle" | "acting" | "error"; sessionState: LiveSessionState; detail: string }) => void;
   onConfirmChange?: (confirm: PendingConfirmAction | null) => void;
   onReplyCard?: (card: LiveReplyCardPayload) => void;
@@ -141,6 +159,37 @@ export interface LiveControlSessionConfig {
   planChainStepImpl?: typeof planNextSystem1ChainStep;
   /** Injectable System-1 mid-run interruption classifier for deterministic testing. */
   classifyInterruptionImpl?: typeof classifyMidRunInterruption;
+}
+
+function extractLearnableTemplateSteps(steps: readonly ScreenControlBatchStep[]): LiveTemplateInputStep[] {
+  if (!steps.length || steps.length > 8) return [];
+  const out: LiveTemplateInputStep[] = [];
+  for (const step of steps) {
+    if (step.op === "click" && step.target) {
+      out.push({
+        op: "click",
+        target: step.target,
+        ...(step.button ? { button: step.button } : {}),
+        ...(step.count != null ? { count: step.count } : {}),
+      });
+      continue;
+    }
+    if (step.op === "type" && typeof step.text === "string" && step.text.length > 0) {
+      out.push({ op: "type", text: step.text });
+      continue;
+    }
+    if (step.op === "press" && typeof step.key === "string" && step.key.length > 0) {
+      out.push({
+        op: "press",
+        key: step.key,
+        ...(step.modifiers && step.modifiers.length > 0 ? { modifiers: step.modifiers } : {}),
+      });
+      continue;
+    }
+    if (step.op === "wait") continue;
+    return [];
+  }
+  return out;
 }
 
 // Immediate hard stop cues (e.g. "stop", "freeze", "don't do that") match even with trailing words,
@@ -850,6 +899,25 @@ export class LiveControlSession {
     this.cfg.onStateChange?.({ pillState, sessionState: this.state, detail });
   }
 
+  private notifyRunCompleted(receipt: { utterance: string; summary: string; ok: boolean; handedOff?: boolean }): void {
+    if (!this.cfg.onRunCompleted) return;
+    try {
+      this.cfg.onRunCompleted(receipt);
+    } catch {
+      // Receipt callbacks must never disrupt the live control session.
+    }
+  }
+
+  /** Clears a HELD state cleanly so the user can resume speaking commands. */
+  resume(): boolean {
+    if (this.state !== "HELD") return false;
+    this.state = "IDLE";
+    this.holdReason = null;
+    this.emit("step", "session", { event_type: "hold_cleared_by_resume" });
+    this.notifyPill("idle", "Listening…");
+    return true;
+  }
+
   /** Resets voice-turn counters on a fresh voice connection while NEVER silently clearing a human hold! */
   resetTransportCounters(): void {
     this.lastVoiceTurnSeq = -1;
@@ -1061,6 +1129,7 @@ export class LiveControlSession {
       this.recordMemory(`confirm: ${pending.prompt}`, batchRes.look, batchRes.ok, summary);
       this.emit("done", `confirm_${Date.now().toString(36)}`, { tier: "CONFIRM", ok: batchRes.ok, verified: batchRes.ok, summary }, ms);
       this.notifyPill(batchRes.ok ? "idle" : "error", summary);
+      this.notifyRunCompleted({ utterance: `confirm: ${pending.prompt}`, summary, ok: batchRes.ok });
       return {
         ok: batchRes.ok,
         verified: batchRes.ok,
@@ -1277,6 +1346,7 @@ export class LiveControlSession {
         ms,
         goal: text,
       });
+      this.notifyRunCompleted({ utterance: text, summary, ok });
       return await this.drainQueuedSteerOrFollowUp(
         makeTier0Result(text, t0, {
           ok,
@@ -1809,6 +1879,7 @@ export class LiveControlSession {
           ms,
           goal: opts.goal,
         });
+        this.notifyRunCompleted({ utterance: opts.goal, summary: outcome.summary, ok: true });
         return {
           completed: true,
           aborted: false,
@@ -2293,11 +2364,79 @@ export class LiveControlSession {
         return { ok: false, verified: false, aborted: true, summary: "Aborted", turns: 0, totalMs: 0, finalLook: null, executedLayer: "tier0" };
       }
 
-      const warmLook = opts.initialLook ?? this.getCachedLook(4_500) ?? undefined;
+      let warmLook = opts.initialLook ?? this.getCachedLook(4_500) ?? undefined;
       const fallbackMotorClient = this.cfg.getFallbackMotorClient?.() ?? null;
       const decisionKey = (this.cfg.isSystem1Enabled ? this.cfg.isSystem1Enabled() : Boolean(apiKey)) ? apiKey : "";
+      const hasScoutBridge = Boolean(this.cfg.scoutBrief || this.cfg.onAskScout || this.cfg.onHandoffScout);
+      const useParamTemplates = this.cfg.enableParamTemplates === true && !this.cfg.runGoalImpl && !opts.drawOnly;
       this.maybeAutoClearHighlights(clean, opts.drawOnly);
-      const res = await runHybrid({
+
+      // Fast parameterized muscle-memory lookup BEFORE escalating to System 2 (~0.02 ms local / ~120 ms semantic).
+      let res: HybridCuaRunResult | null = null;
+      if (useParamTemplates && warmLook?.owner && warmLook.elements.length > 0) {
+        const tTpl = Date.now();
+        try {
+          const tplMatch = await tryMatchLiveTemplate({
+            appScope: warmLook.owner,
+            goal: clean,
+            liveElements: warmLook.elements,
+            apiKey: decisionKey || undefined,
+            signal: abort.signal,
+          });
+          if (tplMatch.matched && !abort.signal.aborted && this.generation === myGen) {
+            const batchSteps = planToScreenControlBatchSteps(tplMatch.plan);
+            const tplBatch = await this.cfg.copilot.batch({
+              steps: batchSteps,
+              stopOnError: true,
+              finalLook: true,
+              scope: "auto",
+            });
+            if (tplBatch.ok) {
+              const totalMs = Date.now() - tTpl;
+              recordLiveTemplateOutcome({ templateId: tplMatch.templateId, outcome: "hit", savedMs: 2_500 });
+              res = {
+                ok: true,
+                verified: true,
+                summary: `Replayed learned shortcut (${tplMatch.pattern}).`,
+                turns: 1,
+                totalMs,
+                finalLook: tplBatch.look ?? warmLook,
+                executedLayer: "tier0",
+              };
+            } else {
+              recordLiveTemplateOutcome({ templateId: tplMatch.templateId, outcome: "miss" });
+              if (tplBatch.look) warmLook = tplBatch.look;
+            }
+          }
+        } catch {
+          // Muscle-memory errors must never block normal System-2 execution.
+        }
+      }
+
+      // Transparent batch recorder so single-turn verified System-2 runs auto-learn parameterized templates.
+      let batchCount = 0;
+      let recordedFirstLook: ScreenControlLook | null = warmLook ?? null;
+      let recordedSteps: LiveTemplateInputStep[] = [];
+      const copilotForRun: FastCuaScreenControlAdapter = useParamTemplates
+        ? {
+            look: async (lookInput) => {
+              const look = await this.cfg.copilot.look(lookInput);
+              if (batchCount === 0) recordedFirstLook = look;
+              return look;
+            },
+            batch: async (batchInput) => {
+              batchCount += 1;
+              const out = await this.cfg.copilot.batch(batchInput);
+              if (batchCount === 1 && out.ok) {
+                recordedSteps = extractLearnableTemplateSteps(batchInput.steps);
+              }
+              return out;
+            },
+          }
+        : this.cfg.copilot;
+
+      if (!res) {
+        res = await runHybrid({
         goal: clean,
         geminiApiKey: effectiveGeminiKey,
         decisionApiKey: decisionKey || undefined,
@@ -2306,6 +2445,17 @@ export class LiveControlSession {
         authorizedMotorMode,
         strategy: opts.strategy,
         sendToChatFallback: this.cfg.sendToChatFallback,
+        ...(hasScoutBridge
+          ? {
+              runTier1: (tier1Opts) =>
+                runFastCuaGoal({
+                  ...tier1Opts,
+                  ...(this.cfg.scoutBrief ? { scoutBrief: this.cfg.scoutBrief } : {}),
+                  ...(this.cfg.onAskScout ? { onAskScout: this.cfg.onAskScout } : {}),
+                  ...(this.cfg.onHandoffScout ? { onHandoffScout: this.cfg.onHandoffScout } : {}),
+                }),
+            }
+          : {}),
         ...(warmLook ? { initialLook: warmLook } : {}),
         recentContext: this.formatRecentContext(),
         maxTurns: 24,
@@ -2321,7 +2471,7 @@ export class LiveControlSession {
         },
         encodeImage: this.cfg.encodeImage,
         imagesDiffer: this.cfg.imagesDiffer,
-        copilot: this.cfg.copilot,
+        copilot: copilotForRun,
         onTrace: (ev) => {
           if (ev.kind === "step" && ev.data?.event_type === "passive_motor_escalated" && this.activeAbort === abort) {
             this.activePhaseDetail = "escalated to deep reasoning after primary model gave up";
@@ -2339,6 +2489,29 @@ export class LiveControlSession {
         },
         onBarrier: this.cfg.onBarrier,
       });
+        if (
+          useParamTemplates
+          && res.ok
+          && res.verified
+          && !res.aborted
+          && !res.awaitingConfirm
+          && !res.handedOffToScout
+          && batchCount === 1
+          && recordedFirstLook?.owner
+          && recordedSteps.length > 0
+        ) {
+          try {
+            learnFromLiveRun({
+              appScope: recordedFirstLook.owner,
+              goal: clean,
+              steps: recordedSteps,
+              look: recordedFirstLook,
+            });
+          } catch {
+            // Auto-learning is strictly best-effort and fail-safe.
+          }
+        }
+      }
 
       // Strict generation fence BEFORE publishing ANY state or voice result!
       const isStillCurrent = this.activeAbort === abort && this.generation === myGen && !abort.signal.aborted && !res.aborted;
@@ -2381,6 +2554,14 @@ export class LiveControlSession {
         goal: clean,
         needsInput: Boolean(res.needsClarification || res.awaitingConfirm || !res.ok),
       });
+      if (!res.awaitingConfirm) {
+        this.notifyRunCompleted({
+          utterance: clean,
+          summary: res.summary,
+          ok: res.ok,
+          ...(res.handedOffToScout ? { handedOff: true } : {}),
+        });
+      }
 
       if (opts.fromVoice) {
         const isWs = opts.transport === "ws";

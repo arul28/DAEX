@@ -81,8 +81,16 @@ export type FastCuaRunOptions = {
   confirmExternalSends?: boolean;
   /** Optional browser history search override for deterministic testing. */
   searchHistory?: typeof searchBrowserHistory;
+  /** Compact prompt-cached Scout brief appended once to the system instruction. */
+  scoutBrief?: string;
+  /** Optional Layer-3 bridge: query the Scout's long-term memory/archive mid-loop. */
+  onAskScout?: (question: string) => Promise<string>;
+  /** Optional Layer-3 bridge: hand off engineering/DAEX/MCP work to the Scout's main thread. */
+  onHandoffScout?: (args: { instruction: string; screenContext: string }) => Promise<{ accepted: boolean; summary: string }>;
   onTrace?: (ev: FastCuaTraceEvent) => void;
 };
+
+export type RunFastCuaGoalOptions = FastCuaRunOptions;
 
 export type PendingConfirmAction = {
   prompt: string;
@@ -103,6 +111,7 @@ export type FastCuaRunResult = {
   finalLook?: ScreenControlLook | null;
   awaitingConfirm?: PendingConfirmAction;
   needsClarification?: boolean;
+  handedOffToScout?: boolean;
 };
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com";
@@ -1831,6 +1840,18 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
 
   let effectiveGoal = opts.goal;
   const steerNotes: string[] = [];
+  const scoutBriefText = opts.scoutBrief?.trim() || "";
+  const effectiveSystemInstruction = scoutBriefText
+    ? [
+        SYSTEM_INSTRUCTION,
+        "",
+        "SCOUT IDENTITY & MEMORY BRIEF (you ARE this Scout — act and speak as one unified Scout, never mention a separate layer or sub-agent):",
+        scoutBriefText,
+        "SCOUT BRIDGE TOOLS:",
+        "- Use `ask_scout` ONLY when a specific fact, past decision, or saved note is missing from the brief above.",
+        "- Use `handoff_scout` ONLY for real engineering, git/repo, lane, PR, Linear, or MCP tool work that belongs in your main thread rather than clicking on screen.",
+      ].join("\n")
+    : SYSTEM_INSTRUCTION;
 
   emit("run_start", 0, {
     goal: opts.goal,
@@ -2050,6 +2071,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
     let identicalNativeFailCount = 0;
     let pendingZoomCrop: ZoomCropRegion | null = null;
     let zoomCount = 0;
+    let askScoutCount = 0;
     let activeMotorClient: CuaMotorClient | null = opts.motorClient ?? null;
     let switchedToFallbackMotor = false;
 
@@ -2388,7 +2410,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
       try {
         if (activeMotorClient) {
           const motorRes = await activeMotorClient.planTurn({
-            systemInstruction: SYSTEM_INSTRUCTION,
+            systemInstruction: effectiveSystemInstruction,
             prompt: userPrompt,
             imagePath: currentLook.screenshotPath,
             imageBase64: img.base64,
@@ -2412,6 +2434,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
             ],
             thinkingOption,
             opts.signal,
+            scoutBriefText ? { systemInstruction: effectiveSystemInstruction } : undefined,
           );
         }
       } catch (err) {
@@ -2569,6 +2592,117 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
           },
           { tier, awaitingConfirm: true, prompt: promptText, pendingStepsCount: pendingSteps.length },
         );
+      }
+
+      if (fc.name === "ask_scout") {
+        const question = typeof fc.args.question === "string" ? fc.args.question.trim() : "";
+        const tAsk = Date.now();
+        let answer = "";
+        if (!opts.onAskScout) {
+          answer = "Long-term memory bridge is not connected for this session.";
+        } else if (!question) {
+          answer = "No question was provided.";
+        } else if (askScoutCount >= 3) {
+          answer = "Memory lookup limit reached for this run; proceed using the brief and what is visible on screen.";
+        } else {
+          askScoutCount += 1;
+          opts.onProgress?.("Checking Scout memory…");
+          try {
+            answer = (await opts.onAskScout(question)).trim() || "No matching record found in Scout memory.";
+          } catch (err) {
+            answer = `Memory lookup failed: ${err instanceof Error ? err.message : String(err)}`;
+          }
+        }
+        emit("step", Date.now() - tAsk, {
+          turn,
+          tier,
+          op: "ask_scout",
+          question: question.slice(0, 160),
+          answerLen: answer.length,
+        });
+        historyLines.push(`Turn ${turn}: ask_scout("${question.slice(0, 160)}") -> ${answer.slice(0, 800)}`);
+        continue;
+      }
+
+      if (fc.name === "handoff_scout") {
+        const instruction =
+          typeof fc.args.instruction === "string" && fc.args.instruction.trim()
+            ? fc.args.instruction.trim()
+            : effectiveGoal;
+        const includeScreenContext = fc.args.includeScreenContext !== false;
+        const screenContextParts: string[] = [];
+        if (includeScreenContext && currentLook) {
+          const look = currentLook;
+          const focusedWin =
+            (look.windowId != null ? look.windows?.find((w) => w.windowId === look.windowId) : undefined) ??
+            look.windows?.find((w) => w.focused);
+          const app = focusedWin?.app || look.owner || "";
+          const title = focusedWin?.title || look.windowTitle || "";
+          const activeTab = look.browserTabs
+            ?.flatMap((g) => g.tabs.filter((t) => t.active).map((t) => `${g.app}: "${t.title}" (${t.url})`))
+            .slice(0, 2)
+            .join("; ");
+          if (app || title) screenContextParts.push(`Active window: ${[app, title].filter(Boolean).join(" — ")}`);
+          if (activeTab) screenContextParts.push(`Active tab: ${activeTab}`);
+          if (historyLines.length > 0) {
+            screenContextParts.push(`Recent Live Screen steps:\n${historyLines.slice(-4).join("\n")}`);
+          }
+        }
+        const screenContext = screenContextParts.join("\n");
+        const tHandoff = Date.now();
+        if (!opts.onHandoffScout) {
+          emit("step", 0, { turn, tier, op: "handoff_scout", accepted: false, reason: "no_handler" });
+          return finishRun(
+            {
+              ok: false,
+              verified: false,
+              handedOffToScout: false,
+              summary: "Scout thread handoff is not available in this session.",
+              turns: turn,
+              finalLook: currentLook,
+            },
+            { tier, handedOffToScout: false },
+          );
+        }
+        opts.onProgress?.("Handing off to Scout thread…");
+        try {
+          const handoff = await opts.onHandoffScout({ instruction, screenContext });
+          emit("step", Date.now() - tHandoff, {
+            turn,
+            tier,
+            op: "handoff_scout",
+            accepted: handoff.accepted,
+            instruction: instruction.slice(0, 160),
+          });
+          const summary =
+            handoff.summary?.trim() || (handoff.accepted ? "Handed off to Scout." : "Could not hand off to Scout.");
+          return finishRun(
+            {
+              ok: handoff.accepted,
+              verified: handoff.accepted,
+              handedOffToScout: handoff.accepted,
+              summary,
+              turns: turn,
+              finalLook: currentLook,
+            },
+            { tier, handedOffToScout: handoff.accepted },
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          emit("error", Date.now() - tHandoff, { turn, tier, op: "handoff_scout", error: msg });
+          return finishRun(
+            {
+              ok: false,
+              verified: false,
+              handedOffToScout: false,
+              error: msg,
+              summary: `Could not hand off to Scout: ${msg}`,
+              turns: turn,
+              finalLook: currentLook,
+            },
+            { tier, handedOffToScout: false },
+          );
+        }
       }
 
       if (fc.name === "finish") {

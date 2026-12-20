@@ -125,7 +125,9 @@ const PLAN_JSON_CONTRACT = [
   '2) {"tool":"zoom","box_2d":[ymin,xmin,ymax,xmax],"reason":"..."} — instant 2x Retina crop of a dense/tiny region in the current screenshot (~20ms, zero OS capture) when small UI text (e.g. Ableton/Figma/IDE) is hard to read.',
   '3) {"tool":"inspect_history","query":"<keywords e.g. github sentry oauth>","limit":20,"browser":"all"|"Safari"|"Chrome"} — fast read-only macOS Safari/Chrome History search (~20ms) to check OAuth redirects, prior visits, or sign-in methods without disturbing the screen.',
   '4) {"tool":"ask_confirm","prompt":"<short question e.g. Send this message to CFO in Grok Bot?>","pendingSteps":[...],"summary":"..."} — pause cleanly AFTER drafting an external message/email/post or before an irreversible action so the user can say "yes/send it" or click Confirm.',
-  '5) {"tool":"finish","ok":<bool>,"summary":"..."}',
+  '5) {"tool":"ask_scout","question":"<short factual question for the Scout\'s long-term memory/archive/tools>"} — optional; ONLY when a specific fact is missing from your Scout brief.',
+  '6) {"tool":"handoff_scout","instruction":"<real engineering/DAEX task for the Scout\'s main thread>","includeScreenContext":true} — optional; ONLY for real engineering, git/repo, lane, PR, Linear, or MCP work that belongs in your main thread rather than clicking on screen.',
+  '7) {"tool":"finish","ok":<bool>,"summary":"..."}',
   "Allowed step fields: op, windowId, app, placement, url, newTab, index (1-based for switch_tab), target ({ref}|{text}|{x,y} in 0..1000), box_2d ([ymin,xmin,ymax,xmax] — also used by copy_screenshot), points ([{x,y},...] for drag), button, count, text, key, modifiers (cmd/shift/option/control), dx, dy, label, tone, width, height, ms, timeoutMs, scope, saveToDesktop, filename.",
 ].join("\n");
 
@@ -191,6 +193,36 @@ export function parseMotorJsonResponse(raw: string, mode: "plan" | "verify"): Cu
           prompt: typeof obj.prompt === "string" && obj.prompt.trim() ? obj.prompt.trim() : "Confirm action?",
           pendingSteps: Array.isArray(obj.pendingSteps) ? obj.pendingSteps : Array.isArray(obj.steps) ? obj.steps : [],
           summary: typeof obj.summary === "string" && obj.summary.trim() ? obj.summary.trim() : (typeof obj.prompt === "string" ? obj.prompt : "Awaiting confirmation."),
+        },
+      },
+    ];
+  }
+  if (tool === "ask_scout") {
+    const question =
+      typeof obj.question === "string" && obj.question.trim()
+        ? obj.question.trim()
+        : typeof obj.prompt === "string" && obj.prompt.trim()
+          ? obj.prompt.trim()
+          : "";
+    if (!question) return [];
+    return [{ name: "ask_scout", args: { question } }];
+  }
+  if (tool === "handoff_scout") {
+    const instruction =
+      typeof obj.instruction === "string" && obj.instruction.trim()
+        ? obj.instruction.trim()
+        : typeof obj.task === "string" && obj.task.trim()
+          ? obj.task.trim()
+          : typeof obj.prompt === "string" && obj.prompt.trim()
+            ? obj.prompt.trim()
+            : "";
+    if (!instruction) return [];
+    return [
+      {
+        name: "handoff_scout",
+        args: {
+          instruction,
+          includeScreenContext: obj.includeScreenContext !== false,
         },
       },
     ];

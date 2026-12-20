@@ -812,6 +812,7 @@ export const BOTS_CALL_PERSON_ONLY_METHODS = [
   // How far a scout may go on the person's own screen.
   "setScreenControl",
   "reviewScreenControl",
+  "liveScreenAction",
   // A scout's cards and its chat's lifetime are the person's: no agent answers or deletes for them.
   "chat.approve", "chat.respondToInput", "chat.dismissPendingInput", "chat.archive", "chat.unarchive", "chat.delete",
   // A new scout's first message is the person's own words: no agent sends it as them.
