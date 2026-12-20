@@ -592,8 +592,9 @@ export function createHeadlessScenePreviewer(deps: HeadlessScenePreviewDeps): He
     } finally {
       if (timer) clearTimeout(timer);
       if (holder.aborted) {
-        // Wait for renderOnce's finally block to finish killing & removing temp dir.
-        await renderPromise.catch(() => undefined);
+        // Bound the post-kill cleanup wait so an un-cancellable pre-spawn await
+        // (such as a hung asset fetch) can never outlast the hard deadline.
+        await Promise.race([renderPromise.catch(() => undefined), sleep(3_000)]);
       }
     }
   };

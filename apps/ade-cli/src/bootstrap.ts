@@ -2992,10 +2992,17 @@ export async function createAdeRuntime(args: {
     let headlessScenePreviewer: ScenePreviewer | null = null;
     const getHeadlessScenePreviewer = (): ScenePreviewer => {
       if (!headlessScenePreviewer) {
-        const desktopRoot = path.resolve(path.dirname(currentModulePath), "../../desktop");
+        const moduleDir = path.dirname(currentModulePath);
+        const candidates = [
+          { appPath: path.resolve(moduleDir, "../../desktop"), rendererDir: path.resolve(moduleDir, "../../desktop/dist/renderer") },
+          { appPath: path.resolve(moduleDir, "../app.asar"), rendererDir: path.resolve(moduleDir, "../app.asar/dist/renderer") },
+          { appPath: path.resolve(moduleDir, ".."), rendererDir: path.resolve(moduleDir, "../renderer") },
+          { appPath: moduleDir, rendererDir: path.join(moduleDir, "renderer") },
+        ];
+        const matched = candidates.find((candidate) => fs.existsSync(candidate.rendererDir)) ?? candidates[0]!;
         headlessScenePreviewer = createHeadlessScenePreviewer({
-          appPath: desktopRoot,
-          rendererDir: path.join(desktopRoot, "dist", "renderer"),
+          appPath: matched.appPath,
+          rendererDir: matched.rendererDir,
           logger,
         });
       }
