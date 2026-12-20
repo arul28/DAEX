@@ -136,8 +136,9 @@ function FontHeader({
         <span className="min-w-0 flex-1 truncate text-xs" style={{ color: COLORS.textMuted }}>
           {info.format} font · {formatBytes(size)}
         </span>
-        {/* The web client has no OS to open the file in, so it hides this instead of no-oping. */}
-        {isWebClientMode() ? null : (
+        {/* The web client has no OS to open the file in, and a file on another
+            computer cannot open here, so both hide this instead of failing. */}
+        {isWebClientMode() || pathPin.kind === "remote" ? null : (
           <button
             type="button"
             onClick={openExternally}

@@ -212,7 +212,7 @@ export function Model3dViewer({ files, workspaceId, rootPath, pathPin, tab, cont
             <ArrowCounterClockwise size={14} />
           </button>
         ) : null}
-        {isWebClientMode() ? null : (
+        {isWebClientMode() || pathPin.kind === "remote" ? null : (
           <button type="button" onClick={() => openExternally("finder")} title={revealLabel} aria-label={revealLabel} className="rounded p-1 hover:bg-fg/5" style={{ color: COLORS.textMuted }}>
             <ArrowSquareOut size={14} />
           </button>
@@ -235,7 +235,7 @@ export function Model3dViewer({ files, workspaceId, rootPath, pathPin, tab, cont
             <div className="max-w-md text-sm" style={{ color: state.status === "error" ? COLORS.textMuted : COLORS.textDim }}>
               {state.status === "loading" ? `Loading ${tab.title}…` : state.message}
             </div>
-            {state.status === "error" && !isWebClientMode() ? (
+            {state.status === "error" && !isWebClientMode() && pathPin.kind !== "remote" ? (
               <button
                 type="button"
                 onClick={() => openExternally("default")}

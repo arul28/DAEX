@@ -37,7 +37,7 @@ async function createMonacoWorker(label: string): Promise<Worker> {
 
 export async function loadMonaco(): Promise<typeof Monaco> {
   if (!monacoInit) {
-    monacoInit = (async () => {
+    const init = (async () => {
       const globalAny = globalThis as typeof globalThis & {
         MonacoEnvironment?: { getWorker?: (workerId: string, label: string) => Promise<Worker> | Worker };
       };
@@ -50,6 +50,12 @@ export async function loadMonaco(): Promise<typeof Monaco> {
       defineAdeThemes(monaco);
       return monaco;
     })();
+    monacoInit = init;
+    // A failed chunk load is not kept: the next editor tries again rather
+    // than every editor staying blank until a restart.
+    init.catch(() => {
+      if (monacoInit === init) monacoInit = null;
+    });
   }
   return monacoInit;
 }

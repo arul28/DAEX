@@ -736,6 +736,39 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
   );
 }
 
+const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
+const STRICT_WORKER_OUTPUT_RE = /\bworker:\s*\{[^}]*\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
+
+/**
+ * Worker bundles are classic scripts, and Rolldown's default `strict: "auto"`
+ * leaves them sloppy while its minifier renames on strict-mode scoping; a
+ * minified dependency then throws inside the worker and the viewer waits
+ * forever (the Files CSV table did). papaparse's `worker: true` has the same
+ * flaw with no error callback at all, so the renderer parses through
+ * `csvParse.ts` instead.
+ */
+export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const rel of RENDERER_VITE_CONFIGS_REL) {
+    const full = path.join(root, rel);
+    if (!fs.existsSync(full)) continue;
+    if (!STRICT_WORKER_OUTPUT_RE.test(fs.readFileSync(full, "utf8"))) {
+      errors.push(`${rel}: keep \`worker: { rolldownOptions: { output: { strict: true } } }\` so worker bundles run in strict mode.`);
+    }
+  }
+  const srcDir = path.join(root, RENDERER_SRC_REL);
+  if (fs.existsSync(srcDir)) {
+    for (const file of listRendererSources(srcDir)) {
+      const text = fs.readFileSync(file, "utf8");
+      // A backtick-quoted mention in a comment is not the option.
+      if (text.includes("papaparse") && /(?<!`)\bworker:\s*true\b/.test(text)) {
+        errors.push(`${path.relative(root, file).replace(/\\/g, "/")}: papaparse \`worker: true\` hangs in packaged builds; use files/v2/viewers/csvParse.ts.`);
+      }
+    }
+  }
+  return errors;
+}
+
 const KV_DB_SCHEMA_FINGERPRINT_BUILD_REL = "scripts/build/kvDbSchemaFingerprint.ts";
 const KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL = "apps/desktop/src/main/services/state/kvDbSchemaFingerprint.ts";
 const KV_DB_DDL_IMPORT_RE = /\b(?:create\s+(?:unique\s+|virtual\s+|temp(?:orary)?\s+)?(?:table|index|view|trigger)|alter\s+table|drop\s+(?:table|index|view|trigger))\b/i;
@@ -824,6 +857,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
     ...checkLightPlaceholderList(root),
+    ...checkStrictWorkerBundles(root),
   ];
 }
 

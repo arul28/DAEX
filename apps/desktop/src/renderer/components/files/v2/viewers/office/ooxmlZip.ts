@@ -43,6 +43,25 @@ const ZIP_MAX_TOTAL_INFLATED_BYTES = 64 * 1024 * 1024;
  */
 export const ZIP_MAX_MEDIA_BYTES = 12 * 1024 * 1024;
 
+/**
+ * How long the worker inflate may go without delivering a byte before the
+ * read is retried on this thread. fflate builds that worker from its own
+ * function source with no load-error path, so a worker that never starts
+ * would otherwise leave the preview loading forever. A capped entry inflates
+ * in well under a second; this only ever fires on a stall.
+ */
+const ASYNC_INFLATE_STALL_MS = 15_000;
+
+/** Set once the worker inflate stalls; later reads go straight to the synchronous decoder. */
+let asyncInflateStalled = false;
+
+class InflateStalledError extends Error {
+  constructor() {
+    super("The background decompressor did not respond.");
+    this.name = "InflateStalledError";
+  }
+}
+
 /** One package's inflate allowance: bytes left, and the entries already charged. */
 type InflateBudget = { remaining: number; charged: Set<string> };
 
@@ -89,9 +108,19 @@ function looksLikeOleCompoundFile(bytes: Uint8Array): boolean {
 
 let fflateModule: Promise<FflateModule> | null = null;
 
-/** fflate loads on the first office preview, never on route startup. */
+/**
+ * fflate loads on the first office preview, never on route startup. A failed
+ * load is not kept, so the next preview tries again instead of every Office
+ * file failing until a restart.
+ */
 function loadFflate(): Promise<FflateModule> {
-  if (!fflateModule) fflateModule = import("fflate");
+  if (!fflateModule) {
+    const load = import("fflate");
+    fflateModule = load;
+    load.catch(() => {
+      if (fflateModule === load) fflateModule = null;
+    });
+  }
   return fflateModule;
 }
 
@@ -152,9 +181,10 @@ function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array<
  * cheap rejection. Counting `ondata` chunks is the only place the real size is
  * known before it is too late.
  *
- * Decoding runs in a worker (`AsyncUnzipInflate`) so a large sheet never
- * blocks a frame; a worker-less environment (jsdom tests, a stripped runtime)
- * falls back to the synchronous decoder, where the same cap still holds.
+ * Decoding runs in a worker (`AsyncUnzipInflate`, `inWorker`) so a large
+ * sheet never blocks a frame; a worker-less environment (jsdom tests, a
+ * stripped runtime), or a worker that faulted or stalled, uses the
+ * synchronous decoder (`readBytes` retries there), where the same cap holds.
  */
 async function readEntryStreaming(
   fflate: FflateModule,
@@ -162,6 +192,7 @@ async function readEntryStreaming(
   name: string,
   maxBytes: number,
   budget: InflateBudget,
+  inWorker: boolean,
 ): Promise<Uint8Array<ArrayBuffer> | null> {
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -175,9 +206,15 @@ async function readEntryStreaming(
 
   return new Promise<Uint8Array<ArrayBuffer> | null>((resolve, reject) => {
     let settled = false;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearStallTimer = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = null;
+    };
     const fail = (err: unknown) => {
       if (settled) return;
       settled = true;
+      clearStallTimer();
       reject(err);
     };
     const tooLarge = () => new OoxmlError(
@@ -197,8 +234,17 @@ async function readEntryStreaming(
         fail(tooLarge());
         return;
       }
+      const armStallTimer = () => {
+        if (!inWorker) return;
+        clearStallTimer();
+        stallTimer = setTimeout(() => {
+          file.terminate();
+          fail(new InflateStalledError());
+        }, ASYNC_INFLATE_STALL_MS);
+      };
       file.ondata = (err, chunk, final) => {
         if (settled) return;
+        armStallTimer();
         if (err) {
           file.terminate();
           fail(new OoxmlError("corrupt", `“${name}” could not be decompressed.`, err));
@@ -223,14 +269,16 @@ async function readEntryStreaming(
         chunks.push(chunk);
         if (final) {
           settled = true;
+          clearStallTimer();
           resolve(concatChunks(chunks, total));
         }
       };
+      armStallTimer();
       file.start();
     });
     try {
       unzip.register(fflate.UnzipPassThrough);
-      unzip.register(typeof Worker === "function" ? fflate.AsyncUnzipInflate : fflate.UnzipInflate);
+      unzip.register(inWorker ? fflate.AsyncUnzipInflate : fflate.UnzipInflate);
       unzip.push(bytes, true);
     } catch (err) {
       fail(new OoxmlError("corrupt", `“${name}” could not be decompressed.`, err));
@@ -267,7 +315,23 @@ export async function openOoxmlZip(bytes: Uint8Array): Promise<OoxmlZip> {
 
   async function readBytes(name: string, maxBytes: number = ZIP_MAX_ENTRY_BYTES): Promise<Uint8Array<ArrayBuffer> | null> {
     if (!entries.has(name)) return null;
-    return readEntryStreaming(fflate, bytes, name, maxBytes, budget);
+    if (typeof Worker !== "function" || asyncInflateStalled) {
+      return readEntryStreaming(fflate, bytes, name, maxBytes, budget, false);
+    }
+    const remainingBefore = budget.remaining;
+    const chargedBefore = budget.charged.has(name);
+    try {
+      return await readEntryStreaming(fflate, bytes, name, maxBytes, budget, true);
+    } catch (err) {
+      // Over the cap is an answer, not a worker fault.
+      if (err instanceof OoxmlError && err.reason === "too-large") throw err;
+      if (err instanceof InflateStalledError) asyncInflateStalled = true;
+      // Once more on this thread, with this read's charge given back, so a
+      // worker fault never shows as a broken file.
+      budget.remaining = remainingBefore;
+      if (!chargedBefore) budget.charged.delete(name);
+      return readEntryStreaming(fflate, bytes, name, maxBytes, budget, false);
+    }
   }
 
   return {

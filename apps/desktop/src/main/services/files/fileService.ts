@@ -54,6 +54,7 @@ import {
   withUserPath,
 } from "../shared/utils";
 import { createFileWatcherService } from "./fileWatcherService";
+import { decodeEditorText, utf16ByteOrder } from "./editorTextDecoding";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { createFileSearchIndexService } from "./fileSearchIndexService";
 import { nonAsarFs } from "../shared/nonAsarFs";
@@ -61,7 +62,7 @@ import { pathKey } from "../shared/pathCompare";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
-import { isAdeDirName, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
+import { LEGACY_ADE_DIR_NAME, isAdeDirName, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 import { isVolatileAdeRuntimePath } from "../../../shared/adeLayout";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { MAX_INLINE_PICTURE_BYTES, sniffWebPictureType } from "../../../shared/imageSniff";
@@ -1238,6 +1239,10 @@ export function createFileService({
       const rel = normalizeNativeRelative(path.join(parentPath, entry.name));
       if (isVolatileAdeRuntimePath(rel)) continue;
       if (entry.name === ".git") continue;
+      // DAEX's own `.ade` → `.daex` compatibility link (`adeDirMigration.ts`):
+      // a link's Dirent is not a directory, so it would list as a file that
+      // cannot open, beside the real folder it mirrors.
+      if (rel === LEGACY_ADE_DIR_NAME && entry.isSymbolicLink()) continue;
       if (await isIgnoredPath(rootPath, rel, includeIgnored)) continue;
       visible.push({ entry, rel });
     }
@@ -1516,7 +1521,10 @@ export function createFileService({
         : sniffBeforeFullRead
           ? await readFilePrefix(absPath, 8192)
           : await nonAsarFs.promises.readFile(absPath);
-      const isBinary = looksLikeBinary(head.subarray(0, 8192), normalizedRel);
+      // UTF-16 text (a byte-order mark) is text, though its NUL bytes sniff
+      // as binary. Within the editor cap it is decoded below, read-only.
+      const utf16Text = withinTextCap && utf16ByteOrder(head) !== null;
+      const isBinary = !utf16Text && looksLikeBinary(head.subarray(0, 8192), normalizedRel);
       if (isBinary) {
         const mimeType = inferBinaryMimeType(normalizedRel);
         if (stat.size > MAX_INLINE_BINARY_BYTES) {
@@ -1561,8 +1569,9 @@ export function createFileService({
         };
       }
       const body = sniffBeforeFullRead ? await nonAsarFs.promises.readFile(absPath) : head;
+      const decoded = decodeEditorText(body);
       return {
-        content: body.toString("utf8"),
+        content: decoded.text,
         encoding: "utf-8",
         size: stat.size,
         languageId: languageIdFromPath(normalizedRel),
@@ -1571,6 +1580,7 @@ export function createFileService({
         mimeType: null,
         totalSize: stat.size,
         isPartial: false,
+        ...(decoded.textDecoding ? { textDecoding: decoded.textDecoding } : {}),
       };
     },
 

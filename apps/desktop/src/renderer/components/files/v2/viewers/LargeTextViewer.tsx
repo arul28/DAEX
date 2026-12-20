@@ -1,21 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Lock } from "@phosphor-icons/react";
-import { base64ToBytes } from "../../../../lib/base64";
 import { plainErrorText } from "../../../../lib/plainError";
 import { COLORS, MONO_FONT } from "../../../lanes/laneDesignTokens";
+import { streamFileRanges } from "../streamBytes";
 import type { ViewerProps } from "./types";
 import { formatBytes } from "../../../../../shared/formatting";
 
 const LINE_HEIGHT = 18;
-const STREAM_CHUNK_BYTES = 512 * 1024;
 // Cap streamed text so a multi-GB file can't exhaust renderer memory.
 const MAX_STREAM_BYTES = 25 * 1024 * 1024;
-
-export function decodeFileRangeContent(content: string, encoding: "utf-8" | "base64"): string {
-  if (encoding === "utf-8") return content;
-  return new TextDecoder().decode(base64ToBytes(content));
-}
+/** Show what has arrived every few ranges, rather than only once all of it has. */
+const RANGES_PER_PAINT = 8;
 
 /** Read-only, virtualized viewer for oversized text streamed via readFileRange. */
 export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProps) {
@@ -38,40 +34,31 @@ export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProp
     setStreaming(true);
     (async () => {
       const parts: string[] = [content.content];
-      let next: number | null = content.nextOffset ?? null;
-      let guard = 0;
+      // One decoder across ranges: a character split between two ranges
+      // still decodes whole.
+      const decoder = new TextDecoder();
+      let sincePaint = 0;
       try {
-        while (next != null) {
-          const remainingBytes = MAX_STREAM_BYTES - next;
-          if (remainingBytes <= 0) {
-            setCapped(true);
-            break;
-          }
-          const requestOffset = next;
-          const page = await files.readFileRange({
-            workspaceId,
-            path: tab.path,
-            offset: requestOffset,
-            length: Math.min(STREAM_CHUNK_BYTES, remainingBytes),
-          });
-          if (cancelled) return;
-          parts.push(decodeFileRangeContent(page.content, page.encoding));
-          next = page.nextOffset;
-          if ((page.rangeEnd >= MAX_STREAM_BYTES && next != null) || page.rangeEnd <= requestOffset) {
-            setCapped(true);
-            break;
-          }
-          if (++guard > 10_000) {
-            setCapped(true);
-            break;
-          }
-        }
-        if (!cancelled) {
-          setText(parts.join(""));
-          setStreaming(false);
-        }
+        const result = await streamFileRanges(files, workspaceId, tab.path, {
+          startOffset: content.nextOffset ?? 0,
+          endOffset: MAX_STREAM_BYTES,
+          isCancelled: () => cancelled,
+          onChunk: (bytes) => {
+            parts.push(decoder.decode(bytes, { stream: true }));
+            if (++sincePaint >= RANGES_PER_PAINT) {
+              sincePaint = 0;
+              setText(parts.join(""));
+            }
+          },
+        });
+        if (cancelled || result.cancelled) return;
+        parts.push(decoder.decode());
+        setText(parts.join(""));
+        setCapped(result.truncated);
+        setStreaming(false);
       } catch (err) {
         if (!cancelled) {
+          parts.push(decoder.decode());
           setText(parts.join(""));
           setStreamError(plainErrorText(err, "Could not load the rest of this file."));
           setStreaming(false);

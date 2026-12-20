@@ -1056,7 +1056,9 @@ const GUEST_FILE_ARGS: Record<string, readonly string[]> = {
   listTree: ["parentPath", "depth"],
   listTreeChildren: ["parentPath", "offset", "limit"],
   readFile: ["path"],
-  readFileRange: ["path", "offset", "length"],
+  // `raw` changes only how the bytes travel (exact base64, not a text
+  // decoding), never which bytes a guest may read.
+  readFileRange: ["path", "offset", "length", "raw"],
   quickOpen: ["query", "limit"],
   searchText: ["query", "limit"],
 };

@@ -3,7 +3,7 @@ import type { AttachmentMediaKind } from "../../../shared/attachmentMedia";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { createPinnedFilesApi } from "../files/v2/pinnedFilesApi";
 import { FileTooLargeToStreamError, streamFileBytes } from "../files/v2/streamBytes";
-import { loadPdfjs } from "../files/v2/viewers/pdfLoader";
+import { destroyPdfDocument, openPdfDocument } from "../files/v2/viewers/pdfLoader";
 import { requireChatPin } from "./chatMachinePin";
 import { classifyMediaPath } from "./chatWorkspacePaths";
 
@@ -105,9 +105,8 @@ async function decodeAudio(
 }
 
 async function renderPdfFirstPage(bytes: Uint8Array<ArrayBuffer>): Promise<{ imageUrl: string; pages: number }> {
-  const pdfjs = await loadPdfjs();
   // pdf.js moves the buffer into its worker, so it gets a copy.
-  const doc = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+  const doc = await openPdfDocument(bytes.slice());
   try {
     const page = await doc.getPage(1);
     const base = page.getViewport({ scale: 1 });
@@ -121,7 +120,7 @@ async function renderPdfFirstPage(bytes: Uint8Array<ArrayBuffer>): Promise<{ ima
     await page.render({ canvasContext: context, viewport }).promise;
     return { imageUrl: canvas.toDataURL("image/png"), pages: doc.numPages };
   } finally {
-    void doc.destroy();
+    destroyPdfDocument(doc);
   }
 }
 

@@ -109,6 +109,12 @@ export default defineConfig(({ command, mode }) => ({
     ...(mode !== "demo" ? [startupChunks.plugin] : []),
     asciiChunksPlugin(),
   ],
+  // Worker bundles are classic (iife) scripts. Rolldown's default `strict:
+  // "auto"` emits no "use strict" for ES module sources, yet the minifier
+  // renames on strict-mode scoping, so minified CommonJS inside a worker
+  // (papaparse) threw on its first message. Always strict, like the page's
+  // own ES modules. `check-repo-invariants.mjs` keeps both configs on it.
+  worker: { rolldownOptions: { output: { strict: true } } },
   optimizeDeps: {
     // Loaded lazily by the first terminal, so the dep scan misses it; found at
     // runtime, Vite re-optimizes and the open page's import fails with

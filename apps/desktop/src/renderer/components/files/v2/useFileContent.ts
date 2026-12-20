@@ -172,6 +172,17 @@ export type FileContentState =
   | { status: "error"; error: string };
 
 /**
+ * The hook's state, tagged with the file it belongs to: its cache key and the
+ * account-drop epoch it was read under, so another account's bytes are never
+ * kept on screen across a drop.
+ */
+type KeyedFileContentState = FileContentState & { key: string | null };
+
+function stateKeyOf(key: string, accountReadEpoch: number): string {
+  return `${key}#${accountReadEpoch}`;
+}
+
+/**
  * Load (and cache) the initial `readFile` payload for a path. Viewers that need
  * more bytes stream them via `files.readFileRange` themselves.
  */
@@ -181,7 +192,7 @@ export function useFileContent(
   path: string | null,
   reloadToken = 0,
 ): FileContentState {
-  const [state, setState] = useState<FileContentState>({ status: "loading" });
+  const [state, setState] = useState<KeyedFileContentState>({ status: "loading", key: null });
   const scopeKey = resolveScopeKey(files);
   const accountReadEpoch = useAccountOwnedReadEpoch(scopeKey);
 
@@ -190,13 +201,18 @@ export function useFileContent(
     let cancelled = false;
     const stamp = accountReadStamp();
     const key = cacheKey(scopeKey, workspaceId, path);
+    const stateKey = stateKeyOf(key, accountReadEpoch);
     const cached = reloadToken === 0 ? cache.get(key)?.content : undefined;
     if (cached) {
-      setState({ status: "ready", content: cached });
+      setState({ status: "ready", content: cached, key: stateKey });
       return;
     }
     const savedVersionAtStart = lastSavedByKey.get(key)?.version ?? 0;
-    setState({ status: "loading" });
+    // A reload of the file already on screen (it changed on disk) keeps it
+    // there until the new bytes land: the viewer stays mounted with its
+    // scroll, zoom and page, and a file that keeps being written is never
+    // stuck behind a loading screen that restarts on every change.
+    setState((prev) => (prev.key === stateKey && prev.status === "ready" ? prev : { status: "loading", key: stateKey }));
     files
       .readFile({ workspaceId, path })
       .then((content) => {
@@ -208,11 +224,15 @@ export function useFileContent(
           ? { ...content, content: latestSaved.text }
           : content;
         primeFileContent(scopeKey, workspaceId, path, resolved);
-        setState({ status: "ready", content: resolved });
+        setState((prev) => (
+          prev.key === stateKey && prev.status === "ready" && sameFileContent(prev.content, resolved)
+            ? prev
+            : { status: "ready", content: resolved, key: stateKey }
+        ));
       })
       .catch((err: unknown) => {
         if (cancelled || !isReadStillOwned(scopeKey, stamp)) return;
-        setState({ status: "error", error: plainErrorText(err, `${BRAND.NAME} couldn't open the file.`) });
+        setState({ status: "error", error: plainErrorText(err, `${BRAND.NAME} couldn't open the file.`), key: stateKey });
       });
     return () => {
       cancelled = true;
@@ -228,8 +248,8 @@ export function useFileContent(
     const onSavedText = (updatedKey: string, text: string) => {
       if (updatedKey !== key) return;
       setState((prev) => (
-        prev.status === "ready" && contentAcceptsTextUpdate(prev.content)
-          ? { status: "ready", content: { ...prev.content, content: text } }
+        prev.status === "ready" && prev.key?.startsWith(`${key}#`) && contentAcceptsTextUpdate(prev.content)
+          ? { ...prev, content: { ...prev.content, content: text } }
           : prev
       ));
     };
@@ -244,9 +264,14 @@ export function useFileContent(
   // cached (the common case — openFile primes it before opening the tab), return
   // it on this render so a persistent viewer never renders the previous file's
   // content for a frame. Uncached/forced-reload paths fall through to `state`.
-  if (path && reloadToken === 0) {
-    const cached = cache.get(cacheKey(scopeKey, workspaceId, path))?.content;
+  if (!path) return state;
+  const currentKey = cacheKey(scopeKey, workspaceId, path);
+  if (reloadToken === 0) {
+    const cached = cache.get(currentKey)?.content;
     if (cached) return { status: "ready", content: cached };
   }
+  // State left from another file (the effect for this one has not run yet)
+  // is never shown as this file's.
+  if (state.key !== stateKeyOf(currentKey, accountReadEpoch)) return { status: "loading" };
   return state;
 }

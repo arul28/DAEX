@@ -109,17 +109,39 @@ export function contentSupportsTextEditing(content: {
   isPartial?: boolean;
   encoding?: string;
   contentOmitted?: boolean;
+  textDecoding?: string;
 }): boolean {
   return !content.isBinary
     && !content.isPartial
     && !content.contentOmitted
-    && content.encoding !== "base64";
+    && content.encoding !== "base64"
+    // Not UTF-8 on disk: a save would rewrite bytes nobody edited.
+    && !content.textDecoding;
+}
+
+/**
+ * The viewer a payload can actually be drawn in. A tab's kind is fixed when it
+ * opens, from its name and first read, and the bytes can say otherwise later.
+ * A text viewer handed a payload that is not text (NUL bytes read back as
+ * base64, or a file too large to inline and omitted) would draw base64 or
+ * nothing, so it gets the binary card. A text tab whose file grew past the
+ * inline limit streams read-only rather than showing its first chunk as the
+ * whole file; CSV streams the rest itself.
+ */
+export function viewerKindForContent(
+  kind: ViewerKind,
+  content: { isBinary?: boolean; isPartial?: boolean; encoding?: string; contentOmitted?: boolean },
+): ViewerKind {
+  if (!TEXT_EDITABLE_VIEWER_KINDS.has(kind)) return kind;
+  if (content.isBinary || content.encoding === "base64" || content.contentOmitted) return "binary";
+  if (content.isPartial && kind !== "csv") return "largeText";
+  return kind;
 }
 
 /** Editable = the viewer has a text surface AND the payload round-trips as text. */
 export function tabIsTextEditable(
   kind: ViewerKind,
-  content: { isBinary?: boolean; isPartial?: boolean; encoding?: string; contentOmitted?: boolean },
+  content: { isBinary?: boolean; isPartial?: boolean; encoding?: string; contentOmitted?: boolean; textDecoding?: string },
 ): boolean {
   return viewerIsEditable(kind) && contentSupportsTextEditing(content);
 }

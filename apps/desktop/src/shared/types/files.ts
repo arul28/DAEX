@@ -110,6 +110,14 @@ export type FilesGitStatusEvent = {
 
 export type FilePreviewKind = "text" | "image" | "binary";
 
+/**
+ * How `FileContent.content` was decoded when the file is not UTF-8: UTF-16 by
+ * its byte-order mark, legacy single-byte text as Windows-1252, or mostly-UTF-8
+ * bytes with a few damaged ones. Writing such content back as UTF-8 would
+ * change bytes nobody edited, so editors keep it read-only.
+ */
+export type FileTextDecoding = "utf-16le" | "utf-16be" | "windows-1252" | "utf-8-lossy";
+
 export type FileContent = {
   content: string;
   encoding: "utf-8" | "base64";
@@ -129,6 +137,8 @@ export type FileContent = {
   rangeStart?: number;
   rangeEnd?: number;
   nextOffset?: number | null;
+  /** Set when the file is not UTF-8 text; see `FileTextDecoding`. */
+  textDecoding?: FileTextDecoding;
 };
 
 export type FilesReadFileRangeArgs = {

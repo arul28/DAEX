@@ -4,7 +4,7 @@ import { COLORS } from "../../../lanes/laneDesignTokens";
 import { revealLabel } from "../../../../lib/platform";
 import { isWebClientMode } from "../../../../lib/webClientMode";
 import { playableVideoMime } from "../../../../lib/playableMedia";
-import { streamFileBytes } from "../streamBytes";
+import { streamFileChunks } from "../streamBytes";
 import { formatBytes } from "../../../../../shared/formatting";
 import type { ViewerProps } from "./types";
 import { runPathActionHere } from "../../pathOnThisComputer";
@@ -16,6 +16,7 @@ const MAX_MEDIA_STREAM_BYTES = 250 * 1024 * 1024;
 export function MediaViewer({ files, workspaceId, rootPath, pathPin, tab, content, kind }: ViewerProps & { kind: "audio" | "video" }) {
   const [src, setSrc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(0);
   const Icon = kind === "video" ? VideoCamera : MusicNotes;
   const mimeType = content.mimeType ?? (kind === "video" ? "video/mp4" : "audio/mpeg");
 
@@ -24,18 +25,23 @@ export function MediaViewer({ files, workspaceId, rootPath, pathPin, tab, conten
     let objectUrl: string | null = null;
     setSrc(null);
     setError(null);
+    setLoaded(0);
     if (content.size > MAX_MEDIA_STREAM_BYTES) {
       setError(`File is too large for inline playback (${formatBytes(content.size)}).`);
       return;
     }
     (async () => {
       try {
-        const bytes = await streamFileBytes(files, workspaceId, tab.path, {
+        const { parts } = await streamFileChunks(files, workspaceId, tab.path, {
           isCancelled: () => cancelled,
           maxBytes: MAX_MEDIA_STREAM_BYTES,
+          onProgress: (bytes) => {
+            if (!cancelled) setLoaded(bytes);
+          },
         });
         if (cancelled) return;
-        const blob = new Blob([bytes], { type: playableVideoMime(mimeType) });
+        // The Blob takes the slices as they are: no joined copy in between.
+        const blob = new Blob(parts, { type: playableVideoMime(mimeType) });
         objectUrl = URL.createObjectURL(blob);
         setSrc(objectUrl);
       } catch (err) {
@@ -77,7 +83,9 @@ export function MediaViewer({ files, workspaceId, rootPath, pathPin, tab, conten
         ) : src ? (
           <audio src={src} controls preload="metadata" className="w-full max-w-xl" onError={() => setError("This audio codec is not supported by Chromium playback.")} />
         ) : (
-          <div className="text-sm" style={{ color: COLORS.textDim }}>Loading {kind}...</div>
+          <div className="text-sm tabular-nums" style={{ color: COLORS.textDim }}>
+            Loading {kind}…{loaded > 0 && content.size > 0 ? ` ${formatBytes(loaded)} of ${formatBytes(content.size)}` : ""}
+          </div>
         )}
       </div>
     </div>
