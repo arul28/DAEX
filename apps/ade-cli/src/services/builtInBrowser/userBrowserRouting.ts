@@ -1,4 +1,5 @@
 import type { UserBrowserAttachService } from "../../../../desktop/src/main/services/userBrowser/userBrowserAttachService";
+import { DesktopBridgeTimeoutError } from "./desktopBridgeClient";
 import {
   BUILT_IN_BROWSER_ATTACH_USER_BROWSER_METHOD,
   BUILT_IN_BROWSER_DETACH_USER_BROWSER_METHOD,
@@ -100,6 +101,7 @@ export function withUserBrowserAttachment(
             } catch (error) {
               return {
                 userBrowser: userBrowserStatus,
+                availability: error instanceof DesktopBridgeTimeoutError ? "timed_out" : "unavailable",
                 builtInUnavailable: error instanceof Error ? error.message : String(error),
               };
             }
@@ -109,7 +111,11 @@ export function withUserBrowserAttachment(
             const status = await call.call(target, args);
             return status && typeof status === "object" ? { ...(status as object), ...attached } : attached;
           } catch (error) {
-            return { ...attached, builtInUnavailable: error instanceof Error ? error.message : String(error) };
+            return {
+              ...attached,
+              availability: error instanceof DesktopBridgeTimeoutError ? "timed_out" : "unavailable",
+              builtInUnavailable: error instanceof Error ? error.message : String(error),
+            };
           }
         };
       }

@@ -11,12 +11,19 @@ import {
   type JsonRpcTransport,
 } from "../../jsonrpc";
 import {
+  bridgeCallTimeoutMs,
   createBuiltInBrowserDesktopBridgeClient,
+  DesktopBridgeTimeoutError,
   DesktopBridgeUnavailableError,
   probeDesktopBridge,
 } from "./desktopBridgeClient";
 import { createDesktopBridgeConnection } from "./desktopBridgeConnection";
-import { createScenePreviewBridgeClient } from "./scenePreviewBridgeClient";
+import {
+  createScenePreviewBridgeClient,
+  createScenePreviewerWithHeadlessFallback,
+  SCENE_PREVIEW_NO_DESKTOP,
+} from "./scenePreviewBridgeClient";
+import { JsonRpcResponseError } from "../../lib/jsonRpcClient";
 import type { BuiltInBrowserDesktopBridgeClient } from "./desktopBridgeMethods";
 import {
   createRemoteBrowserForwarder,
@@ -315,6 +322,44 @@ describe("createBuiltInBrowserDesktopBridgeClient", () => {
       kind: "unreachable",
       reason: "DAEX Desktop is older than DAEX's background service. Restart DAEX Desktop to finish updating.",
     });
+  });
+
+  it("times out status probes at the short deadline without tearing down the shared bridge socket", async () => {
+    expect(bridgeCallTimeoutMs("getStatus", {})).toBeLessThanOrEqual(4_000);
+    expect(bridgeCallTimeoutMs("listTabsForAgent", {})).toBeLessThanOrEqual(4_000);
+    expect(bridgeCallTimeoutMs("navigate", {})).toBe(30_000);
+
+    const releaseHungStatus: Array<() => void> = [];
+    server = await startBridgeServer(async (request) => {
+      if (request.method === "built_in_browser.getStatus") {
+        await new Promise<void>((resolve) => {
+          releaseHungStatus.push(resolve);
+        });
+        return { tabs: [] };
+      }
+      if (request.method === "built_in_browser.navigate") {
+        return { ok: true, url: "https://example.com" };
+      }
+      return { ok: true };
+    });
+
+    const client = createBuiltInBrowserDesktopBridgeClient({
+      socketPath: server.socketPath,
+      logger: silentLogger(),
+      statusTimeoutMs: 60,
+    });
+
+    // Establish the shared connection with a healthy call first.
+    await expect(client.navigate({ url: "https://example.com" })).resolves.toEqual({ ok: true, url: "https://example.com" });
+    expect(server.connectionCount()).toBe(1);
+
+    // Status probe times out fast with DesktopBridgeTimeoutError, and leaves the shared socket open.
+    await expect(client.getStatus()).rejects.toBeInstanceOf(DesktopBridgeTimeoutError);
+    await expect(client.navigate({ url: "https://example.com" })).resolves.toEqual({ ok: true, url: "https://example.com" });
+    expect(server.connectionCount()).toBe(1);
+
+    for (const release of releaseHungStatus) release();
+    client.dispose();
   });
 });
 
@@ -856,6 +901,51 @@ describe("remote browser forwarder", () => {
     expect(emitted).toHaveLength(0);
   });
 
+  it("appends lane-screen next step on `--isolated --here` without downgrading isolation", async () => {
+    const forwarder = createRemoteBrowserForwarder({
+      emitEvent: () => {},
+      logger: forwarderLogger,
+      ackTimeoutMs: 10,
+      noDesktopNextStep: (url) => `Run \`daex screen open ${url}\`.`,
+    });
+    const bridge = withRemoteBrowserForwarding(makeBridge(), forwarder);
+
+    await expect(bridge.navigate({
+      url: "http://localhost:3000/login",
+      chatSessionId: "chat-1",
+      isolated: true,
+      here: true,
+    } as never)).rejects.toThrow(/isolated tab.*not sent anywhere else.*daex screen open http:\/\/localhost:3000\/login/i);
+  });
+
+  it("reports truthful availability and isolatedTabs when local status is unavailable or timed out", async () => {
+    const forwarder = createRemoteBrowserForwarder({
+      emitEvent: () => {},
+      logger: forwarderLogger,
+      broadcastWaitMs: { first: 10, known: 10 },
+    });
+    const timedOutBridge = withRemoteBrowserForwarding(
+      makeBridge({
+        getStatus: vi.fn(async () => {
+          throw new DesktopBridgeTimeoutError("getStatus", 3500, "Desktop browser bridge call getStatus timed out after 3500ms.");
+        }),
+        listTabsForAgent: vi.fn(async () => {
+          throw new DesktopBridgeTimeoutError("listTabsForAgent", 3500, "timed out");
+        }),
+      }),
+      forwarder,
+    );
+
+    const status = await timedOutBridge.getStatus({ allMachines: true } as never) as {
+      availability: string;
+      route: { availability: string; isolatedTabs: string; reason: string };
+    };
+    expect(status.availability).toBe("timed_out");
+    expect(status.route.availability).toBe("timed_out");
+    expect(status.route.isolatedTabs).toMatch(/unavailable/i);
+    expect(status.route.isolatedTabs).not.toBe("this machine's browser");
+  });
+
   it("keeps a file command off the user's desktop until a command ran here", async () => {
     const forwarder = createRemoteBrowserForwarder({
       emitEvent: () => {},
@@ -1064,5 +1154,28 @@ describe("createScenePreviewBridgeClient", () => {
 
     expect(results).toHaveLength(2);
     expect(maxActive).toBe(1);
+  });
+
+  it("falls back once to headless on transport-unavailable errors, never on JSON-RPC application errors", async () => {
+    const headlessResult = { title: "Headless", width: 720, height: 120, readyMs: 10, settledMs: 20, screenshotBase64: "abc", problems: [] };
+    const headlessRender = vi.fn(async () => headlessResult);
+    const desktopRender = vi.fn()
+      .mockRejectedValueOnce(new Error(SCENE_PREVIEW_NO_DESKTOP))
+      .mockRejectedValueOnce(new JsonRpcResponseError("Scene policy blocked script"));
+    const onFallback = vi.fn();
+    const previewer = createScenePreviewerWithHeadlessFallback({
+      getDesktopPreviewer: () => ({ render: desktopRender, dispose: () => {} }),
+      getHeadlessPreviewer: () => ({ render: headlessRender, dispose: () => {} }),
+      onFallback,
+    });
+
+    await expect(previewer.render({ source: "<p>ok</p>" })).resolves.toEqual(headlessResult);
+    expect(onFallback).toHaveBeenCalledTimes(1);
+    expect(headlessRender).toHaveBeenCalledTimes(1);
+
+    await expect(previewer.render({ source: "<script>bad()</script>" }))
+      .rejects.toThrow("Scene policy blocked script");
+    expect(onFallback).toHaveBeenCalledTimes(1);
+    expect(headlessRender).toHaveBeenCalledTimes(1);
   });
 });

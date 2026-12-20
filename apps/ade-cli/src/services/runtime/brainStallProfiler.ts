@@ -120,6 +120,7 @@ const FIXED_CAUSE_TITLES = {
   crypto: "hashing or crypto",
   network: "a network request",
   "worker-message": "a worker message",
+  "module-load": "loading a module",
   "node-internals": "Node's own code",
   "ade-code": `${BRAND.NAME} code`,
   "os-pause": "an OS pause or preemption",
@@ -183,7 +184,10 @@ function packageOf(url: string): string | null {
   return match ? match[1]!.replace(/\\/g, "/") : null;
 }
 
+const MODULE_LOADER_NODE_MODULES = new Set(["module", "modules"]);
+
 function causeOfNodeModule(module: string, frames: readonly CallFrame[]): BrainStallCause {
+  if (MODULE_LOADER_NODE_MODULES.has(module)) return "module-load";
   if (module === "fs") return "file-system";
   if (module === "child_process") return "process-spawn";
   if (module === "os") return frames.some((frame) => frame.functionName === "networkInterfaces") ? "network-interfaces" : "os";
@@ -193,21 +197,41 @@ function causeOfNodeModule(module: string, frames: readonly CallFrame[]): BrainS
   return "node-internals";
 }
 
+/** Bounded, privacy-safe attribution key for module-load stalls (package name or stable function name, never a path). */
+function moduleLoadAttribution(frames: readonly CallFrame[], anchor: string | null): string | null {
+  for (const frame of frames.slice(0, TRACE_FRAMES_KEPT)) {
+    if (!isAdeFrame(frame)) continue;
+    const pkg = packageOf(frame.url);
+    if (pkg) return pkg.slice(0, 64);
+  }
+  if (!anchor) return null;
+  const trimmed = anchor.trim();
+  if (!trimmed || /[\\/:]/.test(trimmed)) return null;
+  return trimmed.slice(0, 64);
+}
+
 /**
  * What the heaviest stack was doing, read from the leaf outwards: the first
  * Node module on it before ADE's own code (a native call is named by the Node
  * function that made it), then node:sqlite's native methods, then whose
- * script the code is.
+ * script the code is. Node module-loader frames anywhere in the Node-internal
+ * prefix take precedence over leaf `fs` helpers (such as `internalModuleStat`)
+ * so cold ESM/CJS resolution stalls are attributed to module loading rather
+ * than collapsing into generic `file-system` or `node-internals` buckets.
  */
 function stallCause(frames: readonly CallFrame[]): BrainStallCause {
   const leaf = frames[0];
   if (!leaf) return "unknown";
   if (leaf.functionName === GARBAGE_COLLECTOR) return "garbage-collection";
+  let firstNodeModule: string | null = null;
   for (const frame of frames) {
     if (isAdeFrame(frame)) break;
     const module = nodeModuleOf(frame.url);
-    if (module) return causeOfNodeModule(module, frames);
+    if (!module) continue;
+    if (MODULE_LOADER_NODE_MODULES.has(module)) return "module-load";
+    firstNodeModule ??= module;
   }
+  if (firstNodeModule) return causeOfNodeModule(firstNodeModule, frames);
   if (!leaf.url && SQLITE_NATIVE_METHODS.has(leaf.functionName)) return "sqlite";
   const code = frames.find(isAdeFrame);
   if (!code) return "unknown";
@@ -241,7 +265,7 @@ function stallStackTrace(title: string, frames: readonly CallFrame[]): string | 
   return lines.length > 0 ? `AdeProblem: ${title}\n${lines.join("\n")}` : null;
 }
 
-function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStallProfileSummary | null {
+export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStallProfileSummary | null {
   const samples = profile.samples ?? [];
   const deltas = profile.timeDeltas ?? [];
   if (samples.length === 0) return null;
@@ -323,12 +347,18 @@ function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStallProfile
     && heaviestMaxDeltaUs / heaviestTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE
     && heaviestMaxDeltaUs / blamedTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE;
   const cause: BrainStallCause = singleGapOsPause ? "os-pause" : rawCause;
-  const anchor = frames.slice(0, TRACE_FRAMES_KEPT).find((frame) => isAdeFrame(frame) && stableName(frame.functionName))?.functionName ?? null;
+  const anchor = frames.slice(0, TRACE_FRAMES_KEPT).find((frame) => isAdeFrame(frame) && !packageOf(frame.url) && stableName(frame.functionName))?.functionName ?? null;
   // The cause alone for Node's and SQLite's work: the stack trace says which
-  // ADE code asked. ADE's own code and a package's are split by the anchor,
-  // since two of them freezing are two bugs.
-  const splitByAnchor = cause === "ade-code" || cause.startsWith("library:");
-  const fingerprint = ["brain-stall", cause, ...(splitByAnchor && anchor ? [anchor] : [])];
+  // ADE code asked. ADE's own code, a package's code, and Node module-loader
+  // stalls are split by a bounded, privacy-safe attribution key (originating
+  // package or stable caller function) so distinct freezes do not collapse into
+  // one opaque Sentry bucket.
+  const attributionKey = cause === "module-load"
+    ? moduleLoadAttribution(frames, anchor)
+    : (cause === "ade-code" || cause.startsWith("library:"))
+      ? anchor
+      : null;
+  const fingerprint = ["brain-stall", cause, ...(attributionKey ? [attributionKey] : [])];
   return {
     frozenMs: Math.round(runs.reduce((sum, run) => sum + run.ms, 0)),
     runs: runs.length,
