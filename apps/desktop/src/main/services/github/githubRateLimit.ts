@@ -79,6 +79,53 @@ function rateLimitRetryAt(
   return rateLimit?.resetAt ?? null;
 }
 
+const RETRYABLE_CONNECTION_CODES = new Set(["UND_ERR_CONNECT_TIMEOUT", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN"]);
+
+type ConnectionFailure = { code: string; family: "IPv4" | "IPv6" | "unknown" };
+
+/** Undici wraps socket errors in a TypeError and may aggregate dual-stack attempts. */
+function connectionFailure(error: unknown, depth = 0): ConnectionFailure | null {
+  if (!error || typeof error !== "object" || depth > 4) return null;
+  const { code, name, address, family, cause, errors, status } = error as Record<string, unknown>;
+  if (name === "AbortError" || status != null) return null;
+  if (code != null && (typeof code !== "string" || !RETRYABLE_CONNECTION_CODES.has(code))) return null;
+  if (Array.isArray(errors)) {
+    if (!errors.length || errors.length > 8) return null;
+    const attempts = errors.map((item) => connectionFailure(item, depth + 1));
+    // A TLS or other permanent failure in the group vetoes a retry.
+    return attempts.every(Boolean) ? attempts[0]! : null;
+  }
+  if (cause != null) return connectionFailure(cause, depth + 1);
+  if (typeof code !== "string") return null;
+  const ip = typeof address === "string" ? address : "";
+  return { code, family: family === 6 || family === "IPv6" || ip.includes(":") ? "IPv6"
+    : family === 4 || family === "IPv4" || ip.includes(".") ? "IPv4" : "unknown" };
+}
+
+/** Both attempts share one admission, caller signal and header deadline. Only
+ * an unanswered GET can retry. Body reads and HTTP refusals stay with the caller. */
+export async function fetchGithubWithConnectionRetry(
+  send: () => Promise<Response>,
+  init: RequestInit,
+  signal: AbortSignal,
+  onFailure: (failure: ConnectionFailure, retry: boolean) => void,
+  beforeRetry?: () => void,
+): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await send();
+    } catch (error) {
+      const failure = connectionFailure(error);
+      if (!failure || signal.aborted) throw error;
+      const retry = attempt === 0 && (init.method ?? "GET").toUpperCase() === "GET" && init.body == null;
+      onFailure(failure, retry);
+      if (!retry) throw error;
+      signal.throwIfAborted();
+      beforeRetry?.();
+    }
+  }
+}
+
 export function isTransientGithubProbeFailure(error: string | null): boolean {
   return /timed out|timeout|network|fetch failed|aborted|econn(?:reset|refused|aborted)|enotfound|eai_again|socket|tls|temporarily unavailable/i
     .test(error ?? "");

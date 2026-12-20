@@ -30,6 +30,8 @@ const providerContextProviderInput = PROVIDER_CONTEXT_PROVIDER_IDS.map((value) =
  * A new CTO-facing action without an entry here fails `ctoDomainCoverage.test`.
  */
 export type AdeActionInputContract = {
+  /** Public fields, before the RPC server adds caller identity and routing. */
+  publicKeys?: readonly string[];
   description?: string;
   input?: string;
   example?: string;
@@ -37,6 +39,20 @@ export type AdeActionInputContract = {
 
 type AdeActionInputContractTable =
   Partial<Record<AdeActionDomain, Partial<Record<string, AdeActionInputContract>>>>;
+
+/** One field list for discovery and dispatch. A trailing ? marks an optional field. */
+function deviceInput(fields: Record<string, string>, description?: string, example?: string): AdeActionInputContract {
+  return {
+    input: `object { ${Object.entries(fields).map(([key, type]) => `${key}: ${type}`).join(", ")} }`,
+    publicKeys: Object.keys(fields).map((key) => key.replace(/\?$/, "")),
+    ...(description && { description }),
+    ...(example && { example }),
+  };
+}
+
+function appleInput(fields: Record<string, string>, description?: string, example?: string): AdeActionInputContract {
+  return deviceInput({ "laneId?": "string", ...fields }, description, example);
+}
 
 const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   cto_state: {
@@ -1432,15 +1448,148 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run project_config.get --json",
     },
   },
+  cloud_phone: {
+    installApp: deviceInput({ appPath: "string", "launch?": "boolean", "slot?": "string", "needs?": "string[]" },
+      "Upload and install a prebuilt simulator .app on the cloud iPhone."),
+    launch: deviceInput({ root: "string", "path?": "string", "scheme?": "string", "configuration?": "string", "env?": "object", "clean?": "boolean", "xcode?": "string", "slot?": "string", "needs?": "string[]" },
+      "Build and launch the selected project on the cloud iPhone."),
+    runTests: deviceInput({ root: "string", "path?": "string", "scheme?": "string", "only?": "string", "slot?": "string" },
+      "Run the selected project's tests on the cloud iPhone."),
+  },
   ios_simulator: {
+    claim: appleInput({ "ignoreOwnership?": "boolean", "force?": "boolean" }),
+    attachToChatSession: {
+      description: "Attach or detach the running simulator from a desktop chat.",
+      input: "argsList: [chatSessionId: string | null, callerChatSessionId?: string | null, options?: { takeOver?: boolean, laneId?: string | null }]",
+    },
+    deviceList: appleInput({ "installed?": "boolean", "disk?": "boolean", "runtimes?": "boolean" }),
+    deviceCreate: appleInput({ "runtime?": "string", "deviceType?": "string", "from?": "string", "name?": "string", "extra?": "boolean" }),
+    deviceAttach: appleInput({ simulator: "string" }),
+    deviceStart: appleInput({ "udid?": "string", "create?": "{ sourceUdid?: string; runtime?: string; deviceType?: string }" }),
+    deviceStop: appleInput({ "udid?": "string", "force?": "boolean", "ignoreOwnership?": "boolean" }),
+    deviceDetach: appleInput({ "udid?": "string", "force?": "boolean", "ignoreOwnership?": "boolean", "keep?": "boolean" }),
+    devicePromote: appleInput({ device: "string", "ignoreOwnership?": "boolean" }),
+    deviceDelete: appleInput({ "udid?": "string", "force?": "boolean", "ignoreOwnership?": "boolean" }),
+    deviceCleanup: appleInput({ "powerOffIdle?": "boolean" }),
+    deviceLease: appleInput({ "holder?": "string", "ttlMs?": "number", "waitMs?": "number", "deviceUdid?": "string", "token?": "string", "distinct?": "boolean" }),
+    deviceLeaseRelease: appleInput({ "token?": "string", "deviceUdid?": "string" }),
+    deviceLeaseStatus: appleInput({ "deviceUdid?": "string" }),
+    getAutoRecord: appleInput({}),
+    setAutoRecord: appleInput({ "enabled?": "boolean" }),
+    runtimeList: appleInput({}),
+    runtimeInstall: appleInput({ "version?": "string", "platform?": "string" }),
+    runtimeInstallCancel: appleInput({}),
+    derivedDataList: appleInput({ "measure?": "boolean" }),
+    setPosture: appleInput({ "deviceUdid?": "string", "pose?": "AppleDevicePose", "angle?": "number", "follow?": "boolean" }),
+    getPosture: appleInput({ "deviceUdid?": "string" }),
+    getDuoModel: appleInput({}),
+    duoAppStoreScreenshots: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "proof?": "boolean" }),
+    addDuoSkill: appleInput({ "projectRoot?": "string" }),
+    requestRender: appleInput({ request: "AppleRenderRequestSpec" }),
+    renderAck: appleInput({ requestId: "string" }),
+    renderComplete: appleInput({ requestId: "string", "filed?": "number", "error?": "string", "proofArtifactIds?": "string[]" }),
+    runTests: appleInput({ "projectRoot?": "string", "targetId?": "string", "scheme?": "string", "projectPath?": "string", "testPlan?": "string", "onlyTesting?": "string[]", "skipTesting?": "string[]", "buildOnly?": "boolean", "timeoutMs?": "number" }),
+    release: appleInput({ "projectRoot?": "string", "path?": "string", "scheme?": "string", "workspace?": "string", "project?": "string", "configuration?": "string", "bundleId?": "string", "teamId?": "string", "team?": "string", "buildNumber?": "string", "install?": "boolean", "exportOnly?": "boolean", "testflight?": "boolean", "dryRun?": "boolean", "outDir?": "string", "clean?": "boolean" }),
+    expoPreview: appleInput({ "projectRoot?": "string", "path?": "string", "deviceUdid?": "string", "mode?": "\"auto\" | \"expo-go\" | \"build\"", "port?": "number", "install?": "boolean", "reinstall?": "boolean", "force?": "boolean", "openDrawer?": "boolean", "physicalPreview?": "boolean", "watchOnPhone?": "boolean" }),
+    expoPreviewStatus: appleInput({}),
+    expoPreviewStop: appleInput({ "all?": "boolean" }),
+    expoSkillsSync: appleInput({ "projectRoot?": "string", "path?": "string" }),
+    scaffoldStarter: appleInput({ template: "string", targetDir: "string", "name?": "string", "bundleIdPrefix?": "string", "projectRoot?": "string" }),
+    startStream: appleInput({ "deviceUdid?": "string", "fps?": "number", "scaleFactor?": "number", "compressionQuality?": "number", "bitrateKbps?": "number", "localViewer?": "boolean", "boot?": "boolean" }),
+    stopStream: appleInput({ "localViewer?": "boolean" }),
+    getStreamStatus: appleInput({}),
+    frame: appleInput({ "deviceUdid?": "string", "outPath?": "string" }),
+    settle: appleInput({ "ignoreOscillating?": "boolean", "deviceUdid?": "string", "quietMs?": "number", "timeoutMs?": "number", "waitForChange?": "boolean" }),
+    watchFrame: appleInput({ "deviceUdid?": "string", "sinceHash?": "string", "sinceSeq?": "number", "timeoutMs?": "number", "settleMs?": "number" }),
+    launch: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "targetId?": "string", "bundleId?": "string", "appBundlePath?": "string", "projectPath?": "string", "scheme?": "string", "build?": "boolean", "mode?": "IosSimulatorLaunchMode", "keepSimulatorInBackground?": "boolean", "force?": "boolean", "environment?": "Record<string, string>", "arguments?": "string[]", "configuration?": "string", "openDrawer?": "boolean", "watchOnPhone?": "boolean", "reuseInstalledBuild?": "boolean", "codeFromDevServer?": "boolean" }, "Launch a simulator app. Supply appBundlePath for a prebuilt .app or projectPath for an Xcode project inside the workspace."),
+    installApp: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "targetId?": "string", "bundleId?": "string", "appBundlePath?": "string", "configuration?": "string", "build?": "boolean", "launch?": "boolean", "arguments?": "string[]" },
+      "Install a prebuilt .app with appBundlePath inside the workspace. Omit it to build the default lane Xcode project or targetId. Set build to false to reuse the last build.",
+      "daex actions run ios_simulator.installApp --arg appBundlePath=build/Example.app --json",
+    ),
+    relaunchApp: appleInput({ "deviceUdid?": "string", bundleId: "string", "arguments?": "string[]" }),
+    terminateApp: appleInput({ "deviceUdid?": "string", bundleId: "string" }),
+    uninstallApp: appleInput({ "deviceUdid?": "string", bundleId: "string", "force?": "boolean" }),
+    getAppState: appleInput({ "deviceUdid?": "string", bundleId: "string" }),
+    getForegroundApp: appleInput({ "deviceUdid?": "string", "waitMs?": "number" }),
+    openUrl: appleInput({ "deviceUdid?": "string", url: "string" }),
+    tap: appleInput({ x: "number", y: "number", "deviceUdid?": "string" }),
+    longPress: appleInput({ "deviceUdid?": "string", x: "number", y: "number", "durationMs?": "number" }),
+    typeText: appleInput({ "deviceUdid?": "string", text: "string" }),
+    pressKey: appleInput({ "deviceUdid?": "string", key: "string", "modifiers?": "string[]" }),
+    drag: appleInput({ "deviceUdid?": "string", startX: "number", startY: "number", endX: "number", endY: "number", "durationMs?": "number", "delta?": "number" }),
+    swipe: appleInput({ "deviceUdid?": "string", startX: "number", startY: "number", endX: "number", endY: "number", "durationMs?": "number", "delta?": "number" }),
+    scroll: appleInput({ "deviceUdid?": "string", direction: "AppleScrollDirection", "amount?": "number", "anchorX?": "number", "anchorY?": "number" }),
+    touch: appleInput({ "deviceUdid?": "string", phase: "\"begin\" | \"move\" | \"end\"", x: "number", y: "number", "second?": "{ x: number; y: number }", "space?": "HelperPointSpace" }),
+    touchPath: appleInput({ "deviceUdid?": "string", points: "IosSimulatorTouchPathPoint[]", "durationMs?": "number" }),
+    pressButton: appleInput({ "deviceUdid?": "string", name: "AppleHardwareButtonName" }),
+    rotate: appleInput({ "deviceUdid?": "string", orientation: "AppleDeviceOrientation" }),
+    selectPoint: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", x: "number", y: "number" }),
+    windowLayout: appleInput({ "deviceUdid?": "string", "action?": "AppleWindowLayoutAction", "width?": "number", "height?": "number", "x?": "number", "y?": "number" }),
+    getInspectorSnapshot: appleInput({ "deviceUdid?": "string" }),
+    inspectPoint: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", x: "number", y: "number", "includeScreenshot?": "boolean" }),
+    findElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery" }),
+    tapElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "holdMs?": "number" }),
+    fillElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", text: "string", "focusFirst?": "boolean" }),
+    scrollToElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "direction?": "AppleScrollDirection", "maxSteps?": "number" }),
+    waitForElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "timeoutMs?": "number", "state?": "\"visible\" | \"gone\"" }),
+    assertVisible: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery" }),
+    getDeviceSettings: appleInput({ "deviceUdid?": "string" }),
+    setAppearance: appleInput({ "deviceUdid?": "string", appearance: "IosSimulatorAppearance" }),
+    setContentSize: appleInput({ "deviceUdid?": "string", contentSize: "IosSimulatorContentSize" }),
+    setAccessibilityOption: appleInput({ "deviceUdid?": "string", option: "IosSimulatorAccessibilityOption", enabled: "boolean" }),
+    setLocation: appleInput({ "deviceUdid?": "string", latitude: "number", longitude: "number" }),
+    clearLocation: appleInput({ "deviceUdid?": "string" }),
+    setPermission: appleInput({ "deviceUdid?": "string", "bundleId?": "string", service: "IosSimulatorPrivacyService", action: "IosSimulatorPrivacyAction" }),
+    sendPushNotification: appleInput({ "deviceUdid?": "string", bundleId: "string", "payload?": "Record<string, unknown>", "title?": "string", "body?": "string" }),
+    setStatusBar: appleInput({ "deviceUdid?": "string", "time?": "string", "dataNetwork?": "string", "wifiBars?": "number", "cellularBars?": "number", "batteryLevel?": "number", "batteryState?": "\"charging\" | \"charged\" | \"discharging\"" }),
+    clearStatusBar: appleInput({ "deviceUdid?": "string" }),
+    startEventLog: appleInput({ "deviceUdid?": "string", bundleId: "string", "subsystem?": "string", "process?": "string", "force?": "boolean" }),
+    stopEventLog: appleInput({ "force?": "boolean" }),
+    getEventLog: appleInput({ "deviceUdid?": "string", "sinceId?": "number", "limit?": "number" }),
+    screenshot: appleInput({ "copyToCallerPath?": "string", "includeDataUrl?": "boolean", "deviceUdid?": "string", "projectRoot?": "string", "outPath?": "string", "proof?": "boolean", "caption?": "string" }),
+    captureProofBundle: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "outDir?": "string", "caption?": "string", "includeElements?": "boolean", "logRowLimit?": "number", "proof?": "boolean" }),
+    recordStart: appleInput({ "projectRoot?": "string", "overlays?": "boolean", "label?": "string", "keepIdle?": "boolean", "plain?": "boolean", "zoom?": "boolean", "maxSeconds?": "number" }),
+    recordStop: appleInput({ "projectRoot?": "string", "keep?": "boolean", "discard?": "boolean", "proof?": "boolean" }),
+    recordList: appleInput({ "projectRoot?": "string" }),
+    recordDelete: appleInput({ "projectRoot?": "string", id: "string", "force?": "boolean", "allowProof?": "boolean" }),
+    recordingsTotalBytes: appleInput({}),
+    getPreviewCapability: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "elementLabel?": "string", "componentId?": "string" }),
+    listPreviewTargets: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "elementLabel?": "string", "componentId?": "string" }),
+    resolvePreviewMatch: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "elementLabel?": "string", "componentId?": "string" }),
+    ensurePreviewWorkspace: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "openIfNeeded?": "boolean", "timeoutMs?": "number" }),
+    renderCurrentPreview: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "elementLabel?": "string", "componentId?": "string", "tabIdentifier?": "string", "timeoutSec?": "number" }),
+    renderPreview: appleInput({ "projectRoot?": "string", sourceFilePath: "string", "previewDefinitionIndexInFile?": "number", "tabIdentifier?": "string", "timeoutSec?": "number", "manageXcode?": "boolean" }),
+    openPreviewWorkspace: appleInput({ "projectRoot?": "string" }),
+    shutdown: appleInput({ "force?": "boolean", "ignoreOwnership?": "boolean", "expectedChatSessionId?": "string" }),
+    openDevice: appleInput({ "deviceUdid?": "string", "openWindow?": "boolean", "force?": "boolean" }),
+    closeDevice: appleInput({ "deviceUdid?": "string", "force?": "boolean", "ignoreOwnership?": "boolean", "shutdownDevice?": "boolean" }),
+    getDeviceSession: appleInput({}),
+    listPhysicalDevices: appleInput({}),
+    runOnPhysicalDevice: appleInput({ "path?": "string", "target?": "string", "appPath?": "string", "bundleId?": "string", "projectRoot?": "string", "projectPath?": "string", "scheme?": "string", "configuration?": "string", "teamId?": "string", "installOnly?": "boolean", "rememberDevice?": "boolean" }),
+    expoCheckPhysicalCompat: appleInput({ "projectRoot?": "string", "path?": "string", "projectSdkMajor?": "number" }),
+    expoTunnelStart: appleInput({ "port?": "number", "projectRoot?": "string", "path?": "string", "requireRunning?": "boolean", "metroPid?": "number" }),
+    expoTunnelStop: appleInput({}),
+    shareApp: appleInput({ "projectRoot?": "string", "ipaPath?": "string", "path?": "string", "preferCloud?": "boolean", "updateLink?": "string", "manageKey?": "string", "forceNewLink?": "boolean", "scheme?": "string", "configuration?": "string", "clean?": "boolean", "xcode?": "string", "label?": "string", "force?": "boolean", "dryRun?": "boolean" }),
+    shareDryRun: appleInput({ "projectRoot?": "string", "ipaPath?": "string", "path?": "string", "preferCloud?": "boolean", "updateLink?": "string", "manageKey?": "string", "forceNewLink?": "boolean" }),
+    shareRevoke: appleInput({ "projectRoot?": "string", "link?": "string", "all?": "boolean", "forget?": "boolean", "dryRun?": "boolean" }),
+    shareCrashes: appleInput({ "projectRoot?": "string", "link?": "string", "manageKey?": "string" }),
+    shareCrashesDownload: appleInput({ "projectRoot?": "string", "link?": "string", "manageKey?": "string", "outDir?": "string" }),
+    deviceDeleteInstalled: appleInput({ udid: "string", confirmedByUser: "true", "projectRoot?": "string" }),
+    runtimeDelete: appleInput({ id: "string", simulators: "AppleRuntimeSimulatorDisposition", "confirmedByUser?": "boolean" }),
+    runtimePrune: appleInput({ simulators: "AppleRuntimeSimulatorDisposition", "confirmedByUser?": "boolean" }),
+    derivedDataDelete: appleInput({ paths: "string[]", confirmedByUser: "true" }),
+    xcodeRunFirstLaunch: appleInput({ "confirmedByUser?": "boolean" }),
+    attachRenderProof: appleInput({ "projectRoot?": "string", dataUrl: "string", "title?": "string" }),
+    expoSendToPhone: appleInput({ "previewId?": "string" }),
     getStatus: {
       description: "Read the iOS simulator session status: which device is claimed, by which chat, and what is running.",
       input: "no input",
       example: "daex actions run ios_simulator.getStatus --json",
     },
     plan: {
+      publicKeys: ["intent", "ask", "path", "projectRoot", "cwd", "targetPreference", "laneId", "planId", "timeoutMs", "change"],
       description: "Deterministic Apple / mobile capability resolver (`daex apple plan <preview|my-iphone|share|ship|test> [--ask]`). Inspects host readiness, peer Macs, Cloud iPhone eligibility, app stack/capabilities, App Store Connect, saved preferences, physical iPhone hook, and spend consent; with `ask: true` posts a user-only non-technical question card when a decision or credit spend is needed.",
-      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean }",
+      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, projectRoot?: string, cwd?: string, targetPreference?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean }",
       example: "daex apple plan preview --ask --json",
     },
     getPlanPreferences: {
@@ -1449,21 +1598,25 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run ios_simulator.getPlanPreferences --json",
     },
     setPlanPreference: {
+      publicKeys: ["slot", "value", "laneId", "label", "writer"],
       description: "Save a synced Apple routing preference (user-only: desktop device picker or human question card; refused to agents).",
       input: "object { slot: string, value: string, laneId?: string, label?: string, writer?: 'device-picker' | 'question-card' | 'plan-ask-card' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     clearPlanPreference: {
+      publicKeys: ["slot", "laneId"],
       description: "Clear a synced Apple routing preference (user-only; refused to agents).",
       input: "object { slot: string, laneId?: string }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     setSpendConsent: {
+      publicKeys: ["resource", "capMinutesPerDay", "expiresAt", "laneId"],
       description: "Grant a capped, expiring Cloud spend consent for Apple targets (user-only; refused to agents).",
       input: "object { resource: 'cloud_iphone' | 'cloud_mac', capMinutesPerDay?: number, expiresAt?: string, laneId?: string }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     clearSpendConsent: {
+      publicKeys: ["resource", "laneId"],
       description: "Revoke a saved Cloud spend consent for Apple targets (user-only; refused to agents).",
       input: "object { resource: 'cloud_iphone' | 'cloud_mac', laneId?: string }",
       example: "Desktop/Web UI only (refused to agents).",
@@ -1541,6 +1694,22 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
   },
   android_emulator: {
+    scrollToElement: deviceInput({ laneId: "string", query: "object", "direction?": "string", "maxSteps?": "number" },
+      "Scroll toward a matching element on the lane's emulator."),
+    touchPath: deviceInput({ laneId: "string", points: "Array<{ x: number, y: number, atMs?: number }>", "durationMs?": "number" },
+      "Draw a continuous touch path with at least two points."),
+    settle: deviceInput({ laneId: "string", "quietMs?": "number", "timeoutMs?": "number", "pollMs?": "number" },
+      "Wait for the emulator screen to stop changing."),
+    startStream: deviceInput({ laneId: "string", "maxSize?": "number", "bitRateBps?": "number", "maxFps?": "number", "remoteViewer?": "boolean" },
+      "Start streaming the lane's emulator to a viewer."),
+    stopStream: deviceInput({ laneId: "string", "remoteViewer?": "boolean" }, "Stop streaming to a viewer."),
+    sendTouch: deviceInput({ laneId: "string", events: "object[]" }, "Send live viewer touch events."),
+    deleteDevice: deviceInput({ avdName: "string" }, "Delete the named Android virtual device."),
+    setDeviceColor: deviceInput({ laneId: "string", colorId: "string" }, "Set the device frame color."),
+    renderAck: deviceInput({ requestId: "string" }, "Acknowledge a render request."),
+    renderComplete: deviceInput({ requestId: "string", "error?": "string" }, "Finish a render request."),
+    attachRenderProof: deviceInput({ laneId: "string", "requestId?": "string", dataUrl: "string", "title?": "string" },
+      "Attach a rendered image as proof."),
     getSdkSetupPlan: {
       description: "Read what an Android SDK install would add on this machine: each part with its size, the licences, the free disk and acceleration. Reads Google's repository.",
       input: "object { sdkRoot?: string, includeAndroidCli?: boolean }",
@@ -1548,7 +1717,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     installSdk: {
       description: "Start the guided Android SDK install. User-only: the DAEX desktop app sends it (the setup card, or Settings › Android devices); an agent and a terminal are refused. Every licence the install needs must be named in acceptedLicenseIds; surface names where the user accepted them. Progress arrives as android.sdk.install events.",
-      input: "object { acceptedLicenseIds: string[], sdkRoot?: string, includeAndroidCli?: boolean, surface?: \"setup-card\" | \"settings\" }",
+      ...deviceInput({ acceptedLicenseIds: "string[]", "sdkRoot?": "string", "includeAndroidCli?": "boolean", "surface?": "\"setup-card\" | \"settings\"" }),
       example: "Desktop app only: the setup card, or Settings › Android devices. A terminal is refused.",
     },
     cancelSdkInstall: {
@@ -1574,7 +1743,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     installSystemImage: {
       description: "Download and install one system image on the guided install's job (one install per machine; progress as android.sdk.install events; cancelSdkInstall stops it). User-only: the DAEX desktop app sends it from the device picker's System images; an agent and a terminal are refused. The image's licence must be named in acceptedLicenseIds.",
-      input: "object { id: string, acceptedLicenseIds: string[], laneId?: string }",
+      ...deviceInput({ id: "string", acceptedLicenseIds: "string[]", "laneId?": "string" }),
       example: "Desktop app only: the device picker's System images. A terminal is refused.",
     },
     removeSystemImage: {
@@ -1597,12 +1766,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description:
         "Make a new AVD for the lane from a hardware profile and hold it. Boots it unless start is false. systemImage defaults to the newest installed image for the host ABI. "
         + "extra true makes it one of the lane's extra devices beside its own (at most 2 by default, ANDROID_EXTRA_DEVICE_LIMIT past that): the lane keeps its device, and the extra is reached with device on start, stop, releaseDevice, installApp and launchApp.",
-      input: "object { laneId: string, profileId: string, catalogId?: string, colorId?: string, systemImage?: string, displayName?: string, start?: boolean, extra?: boolean }",
+      ...deviceInput({ laneId: "string", profileId: "string", "catalogId?": "string", "colorId?": "string", "systemImage?": "string", "displayName?": "string", "start?": "boolean", "extra?": "boolean" }),
       example: "daex android device-create --catalog pixel-10 --extra --json",
     },
     attachDevice: {
       description: "Hold an existing AVD (one no other lane holds) for the lane. Boots it unless start is false.",
-      input: "object { laneId: string, avdName: string, start?: boolean }",
+      ...deviceInput({ laneId: "string", avdName: "string", "start?": "boolean" }),
       example: "daex android device-attach --avd Pixel_9_API_36 --json",
     },
     start: {
@@ -1611,12 +1780,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
         + "When adb refuses the device (ANDROID_ADB_UNAUTHORIZED), DAEX restarts the adb server itself if no other device uses it; restartAdb restarts it even then, "
         + "and only the person may ask for that (an agent's restartAdb is refused): an agent asks the person to press \"Restart adb and start\" in the Android pane, or to run daex android start --restart-adb in a terminal on that machine. "
         + "device names one of the lane's extra devices to boot beside the lane's device instead (the same memory guard).",
-      input: "object { laneId: string, force?: boolean, restartAdb?: boolean, device?: string }",
+      ...deviceInput({ laneId: "string", "force?": "boolean", "restartAdb?": "boolean", "device?": "string" }),
       example: "daex android start --json",
     },
     stop: {
       description: "Stop the lane's emulator, if DAEX started it. The lane keeps its AVD. device names one of the lane's extra devices to stop instead.",
-      input: "object { laneId: string, device?: string }",
+      ...deviceInput({ laneId: "string", "device?": "string" }),
       example: "daex android stop --json",
     },
     setKeepRunning: {
@@ -1677,7 +1846,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     relaunchApp: {
       description: "Force-stop an app and start it again (its launcher activity, or the named one), with new launch arguments and intent extras when given.",
-      input: "object { laneId: string, packageName: string, activity?: string, arguments?: string[], extras?: Array<{ key: string, type: \"string\" | \"int\" | \"long\" | \"float\" | \"bool\", value: string }> }",
+      ...deviceInput({ laneId: "string", packageName: "string", "activity?": "string", "arguments?": "string[]", "extras?": "Array<{ key: string, type: \"string\" | \"int\" | \"long\" | \"float\" | \"bool\", value: string }>" }),
       example: "daex android relaunch --package com.example.app --extra debug=true --json",
     },
     getAppState: {
@@ -1723,27 +1892,27 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     installApp: {
       description: "Install an app on the lane's emulator: an APK inside the lane's folder, or the project's Gradle build (gradlew :<module>:install<Variant>, module app and variant debug by default). DAEX remembers the package, so a lane release can remove it. device names one of the lane's extra devices to install on instead (booted first when off).",
-      input: "object { laneId: string, apkPath?: string, gradle?: { module?: string, variant?: string }, device?: string }",
+      ...deviceInput({ laneId: "string", "apkPath?": "string", "gradle?": "boolean | { module?: string, variant?: string }", "device?": "string" }),
       example: "daex android install --gradle --module app --variant debug --json",
     },
     runInstrumentationTests: {
       description: "Run the lane app's instrumentation tests on the lane's emulator (gradlew :<module>:connected<Variant>AndroidTest, module app and variant debug by default), one class or one method when asked. Answers with the counts and each failure, from the JUnit XML (or Gradle's output). Refused when the emulator is not booted.",
-      input: "object { laneId: string, gradle?: { module?: string, variant?: string }, className?: string, method?: string }",
+      ...deviceInput({ laneId: "string", "gradle?": "boolean | { module?: string, variant?: string }", "className?": "string", "method?": "string" }),
       example: "daex android test --class com.example.LoginTest --json",
     },
     launchApp: {
       description: "Start an app's launcher activity (or the named one) and wait for it to draw. With apkPath or gradle it installs first. device names one of the lane's extra devices to install and start on (booted first when off, through the RAM guard).",
-      input: "object { laneId: string, packageName?: string, activity?: string, apkPath?: string, gradle?: { module?, variant? }, device?: string, arguments?: string[], extras?: Array<{ key, type: \"string\" | \"int\" | \"long\" | \"float\" | \"bool\", value }> }",
+      ...deviceInput({ laneId: "string", "packageName?": "string", "activity?": "string", "apkPath?": "string", "gradle?": "boolean | { module?: string, variant?: string }", "device?": "string", "arguments?": "string[]", "extras?": "Array<{ key, type: \"string\" | \"int\" | \"long\" | \"float\" | \"bool\", value }>" }),
       example: "daex android launch --package com.example.app --json",
     },
     terminateApp: {
       description: "Force-stop an app on the lane's emulator.",
-      input: "object { laneId: string, packageName: string }",
+      ...deviceInput({ laneId: "string", packageName: "string" }),
       example: "daex android terminate --package com.example.app --json",
     },
     uninstallApp: {
       description: "Remove an app from the lane's emulator. On an AVD the lane attached (the user's own), only a package DAEX installed there.",
-      input: "object { laneId: string, packageName: string }",
+      ...deviceInput({ laneId: "string", packageName: "string" }),
       example: "daex android uninstall --package com.example.app --json",
     },
     openUrl: {
@@ -1878,12 +2047,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     listComposePreviews: {
       description: "List the Jetpack Compose @Preview functions of a Gradle module in the lane (module app by default), through Google's Android CLI. Needs no emulator. all adds the previews of the modules it depends on.",
-      input: "object { laneId: string, module?: string, all?: boolean }",
+      ...deviceInput({ laneId: "string", "module?": "string", "all?": "boolean" }),
       example: "daex android preview list --module app --json",
     },
     renderComposePreviews: {
       description: "Render Jetpack Compose @Preview functions of a Gradle module in the lane to PNG, with no emulator (Google's Android CLI and layoutlib). Every preview of the module (up to 24) when fqns is empty. Each image is filed as proof in the calling chat unless proof is false; inline adds each PNG as a data: URL.",
-      input: "object { laneId: string, module?: string, fqns?: string[], chatSessionId?: string, proof?: boolean, inline?: boolean }",
+      ...deviceInput({ laneId: "string", "module?": "string", "fqns?": "string[]", "proof?": "boolean", "inline?": "boolean" }),
       example: "daex android preview --module app --fqn com.example.ui.GreetingKt.GreetingPreview --json",
     },
     setPermission: {

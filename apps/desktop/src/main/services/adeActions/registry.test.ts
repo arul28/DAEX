@@ -64,6 +64,15 @@ describe("the automation action lookup", () => {
  * up next to do not, and live in `actionPolicy.test.ts`.
  */
 describe("runtime domain services behind the allowlist", () => {
+  it("documents every public device action and checks install arguments before dispatch", () => {
+    for (const domain of ["ios_simulator", "android_emulator"] as const) {
+      for (const action of ADE_ACTION_ALLOWLIST[domain] ?? []) {
+        expect(getAdeActionInputContract(domain, action)?.input, `${domain}.${action}`).toBeTruthy();
+      }
+      expect(getAdeActionInputContract(domain, "installApp")?.publicKeys).toBeDefined();
+    }
+  });
+
 
   it("never lets an action read or write ADE MCP's own account rows", () => {
     // Its vault rows hold the connections' token hashes and the account

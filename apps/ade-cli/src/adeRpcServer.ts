@@ -124,6 +124,7 @@ import {
   callerHasRoleAtLeast,
   getAdeActionInputContract,
   getAdeActionDomainServices,
+  pushAndRefreshPulls,
   isAllowedAdeAction,
   isCtoOnlyAdeAction,
   isSecretBearingAdeAction,
@@ -1050,7 +1051,7 @@ const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "preview_scene",
-    description: "Render a ```scene the way a chat will (same document, SDK, policy and sandbox) in a hidden desktop window, before putting it in a reply. Returns the path of a PNG of the drawn scene (written on this runtime's machine, under the project's .ade/cache/scene-previews by default, or to outPath when given, or skipped with noCache) and the problems found: script errors, blocked requests, scenes that never settle, and source mistakes the scene policy turns into blanks. Needs the DAEX desktop app on this machine.",
+    description: "Render a ```scene the way a chat will (same document, SDK, policy and sandbox) before putting it in a reply. Returns the path of a PNG of the drawn scene (written on this runtime's machine, under the project's .ade/cache/scene-previews by default, or to outPath when given, or skipped with noCache) and the problems found: script errors, blocked requests, scenes that never settle, and source mistakes the scene policy turns into blanks. Needs a live DAEX brain. Without the desktop app it uses headless Chromium (DAEX_CHROMIUM_PATH on the host).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -7933,6 +7934,63 @@ async function runTool(args: {
     }
     const argsList = Array.isArray(toolArgs.argsList) ? toolArgs.argsList : null;
     const hasScalarArg = Object.prototype.hasOwnProperty.call(toolArgs, "arg");
+    // Check public shape before work-copy preparation, approvals, leases or boot.
+    // Identity and routing have their own checks below and are never trusted here.
+    if (domain === "ios_simulator" || domain === "android_emulator" || domain === "cloud_phone") {
+      const invalid = (message: string): never => {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `${domain}.${action}: ${message}`);
+      };
+      // Desktop uses the positional attachment API. Caller authorization
+      // still runs below, including the object-only rule for scoped agents.
+      if (domain === "ios_simulator" && action === "attachToChatSession") {
+        const positional = argsList ?? (hasScalarArg ? [toolArgs.arg] : []);
+        if (!positional.length || positional.length > 3 ||
+          positional.slice(0, 2).some((id) => id !== null && !asOptionalTrimmedString(id))) {
+          invalid("Use argsList with a chat id or null, optional caller chat id and optional attachment settings.");
+        }
+        const settings = positional[2];
+        if (settings !== undefined && (!isRecord(settings)
+          || Object.keys(settings).some((key) => key !== "laneId" && key !== "takeOver")
+          || ("takeOver" in settings && typeof settings.takeOver !== "boolean")
+          || (settings.laneId != null && !asOptionalTrimmedString(settings.laneId)))) {
+          invalid("Attachment settings accept takeOver (boolean) and laneId (string or null).");
+        }
+      }
+      const keys = getAdeActionInputContract(domain, action)?.publicKeys;
+      if (keys) {
+        const input = argsList ? argsList[0] : hasScalarArg ? toolArgs.arg : toolArgs.args;
+        if (argsList && argsList.length > 1) invalid("Expected one object argument.");
+        if (input != null && !isRecord(input)) invalid("Expected object arguments.");
+        const fields = safeObject(input);
+        const routing = domain === "cloud_phone" ? ["chatSessionId", "approval"]
+          : ["chatSessionId", "source", "remoteWork", "remoteWorkFolder", "noRecord"];
+        for (const key of Object.keys(fields)) {
+          if (keys.includes(key) || routing.includes(key)) continue;
+          const replacement = domain === "android_emulator" ? "apkPath" : domain === "cloud_phone" ? "appPath" : "appBundlePath";
+          const hint = keys.includes(replacement) && /path|bundle/i.test(key) ? ` Use ${replacement}.` : "";
+          invalid(`Unknown input field '${key}'.${hint} See daex actions describe ${domain}.${action}.`);
+        }
+        if (domain === "ios_simulator" && (action === "installApp" || action === "launch")) {
+          for (const key of ["build", "launch"]) {
+            if (key in fields && typeof fields[key] !== "boolean") invalid(`${key} must be a boolean.`);
+          }
+          if (fields.appBundlePath && (fields.targetId || fields.projectPath || fields.scheme)) {
+            invalid("Use appBundlePath alone for a prebuilt .app, or specify a build target.");
+          }
+        }
+        if (domain === "android_emulator" && fields.gradle != null && typeof fields.gradle !== "boolean" && !isRecord(fields.gradle)) {
+          invalid("gradle must be a boolean or an object with module and variant.");
+        }
+        if (domain === "android_emulator" && isRecord(fields.gradle)) {
+          for (const key of Object.keys(fields.gradle)) {
+            if (key !== "module" && key !== "variant") invalid(`Unknown Gradle field '${key}'. Use module or variant.`);
+          }
+        }
+        for (const key of ["appBundlePath", "apkPath", "appPath", "projectPath"]) {
+          if ((fields[key] != null || (action === "installApp" && key in fields)) && !asOptionalTrimmedString(fields[key])) invalid(`${key} must be a non-empty path.`);
+        }
+      }
+    }
     // A name typed now must be a full model name. The desktop app is left out:
     // it sends names from its own picker, or saved ones (a preset, a rule, a
     // last-used model) that may predate this rule and must keep working.
@@ -11151,7 +11209,7 @@ async function runTool(args: {
   if (name === "git_push") {
     const laneId = requireLaneIdForTool(runtime, session, toolArgs, "git_push");
     const force = asBoolean(toolArgs.forceWithLease, asBoolean(toolArgs.force, false));
-    const action = await runtime.gitService.push({ laneId, forceWithLease: force });
+    const action = await pushAndRefreshPulls(runtime, { laneId, forceWithLease: force });
     return { laneId, action };
   }
 

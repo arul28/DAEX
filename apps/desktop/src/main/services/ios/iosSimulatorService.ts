@@ -5755,7 +5755,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         throw new IosSimulatorTargetRootMismatchError(`launch target ${target.name} resolves outside the build root ${projectRoot}.`);
       }
     }
-    if (!target && launchArgs.bundleId) {
+    if (!target && !explicitAppBundle && launchArgs.bundleId) {
       target = targets.find((candidate) => candidate.bundleId === launchArgs.bundleId) ?? null;
       if (!target && launchArgs.bundleId.startsWith("com.apple.")) {
         const system = await listInstalledLaunchTargets(deviceUdid, { systemBundleId: launchArgs.bundleId });
@@ -9975,6 +9975,33 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             : typeof rawCallArgs.projectRoot === "string" && rawCallArgs.projectRoot.trim()
               ? { ...rawCallArgs, projectRoot: await agentCheckedRoot(rawCallArgs, runtime.key) }
               : rawCallArgs;
+        // The agent marker is stripped before the device call. Resolve explicit
+        // build inputs here, while the trusted lane (or work copy) is known,
+        // before even an extra device can boot or a cache can be prepared.
+        if (action === "installApp" || action === "launch" || action === "runTests") {
+          const root = typeof callArgs.projectRoot === "string" && callArgs.projectRoot.trim()
+            ? callArgs.projectRoot : await resolveScopedRoot({ laneId: runtime.key });
+          for (const key of ["appBundlePath", "projectPath"] as const) {
+            const requested = callArgs[key];
+            if (requested == null) continue;
+            if (typeof requested !== "string" || isNetworkPath(requested)) {
+              throw new AdeExpectedError(`${key} must name a path inside the workspace.`, "user");
+            }
+            // XcodeGen can create a missing project beside project.yml. Check
+            // its real parent first. Existing entries, including dangling
+            // symlinks, always go through the full workspace check.
+            if (key === "projectPath" && requested.endsWith(".xcodeproj")) {
+              const folder = appleWorkspacePath(root, path.dirname(requested));
+              const project = path.join(folder, path.basename(requested));
+              if (!fs.lstatSync(project, { throwIfNoEntry: false })) {
+                callArgs[key] = project;
+                continue;
+              }
+            }
+            callArgs[key] = appleWorkspacePath(root, requested);
+          }
+          if (typeof callArgs.targetId === "string") assertTargetIdWithinRoot(callArgs.targetId, root);
+        }
         const explicit = [callArgs.deviceUdid, callArgs.udid]
           .map((value) => (typeof value === "string" ? value.trim() : ""))
           .find(Boolean) ?? null;

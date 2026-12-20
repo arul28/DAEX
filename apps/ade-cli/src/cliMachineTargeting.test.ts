@@ -35,7 +35,7 @@ afterEach(async () => {
  * there, and every call's wake ask. `hold` keeps an action's answer back until
  * it settles (a sleeping computer starting first).
  */
-async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, hold?: Promise<void>) {
+async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, hold?: Promise<void>, kickoffError?: { code: string; message: string }) {
   const created: Array<Record<string, unknown>> = [];
   const calls: Array<{ name: string; wake: unknown }> = [];
   // Windows serves a named pipe, never a socket file.
@@ -44,6 +44,12 @@ async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, h
     : path.join(dir, "b.sock");
   const answer = async (method: string, params: Record<string, any>): Promise<unknown> => {
     if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    if (method === "ade/actions/call" && params.arguments?.action === "land") {
+      return { structuredContent: { domain: "pr", action: "land", result: { success: false, error: "Conflict" } } };
+    }
+    if (method === "ade/actions/call" && params.arguments?.action === "installApp") {
+      return { structuredContent: { domain: "ios_simulator", action: "installApp", result: { ok: false } } };
+    }
     if (method !== "machines.call") return {};
     const request = params.request?.params ?? {};
     calls.push({ name: String(request.name), wake: params.wake });
@@ -52,6 +58,9 @@ async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, h
     if (request.name === "run_ade_action" && request.arguments?.action === "createSession") {
       created.push(request.arguments.args);
       return { machine: { name: "Box" }, result: { structuredContent: { id: "chat-there" } } };
+    }
+    if (kickoffError && request.arguments?.action === "messageSession") {
+      return { machine: { name: "Box" }, result: { isError: true, structuredContent: { error: kickoffError } } };
     }
     return { machine: { name: "Box" }, result: {} };
   };
@@ -81,7 +90,37 @@ const createChat = (args: Record<string, unknown>) => ({
   arguments: { domain: "chat", action: "createSession", args: { provider: "codex", ...args } },
 });
 
+it("preserves refused PR and raw action payloads and returns failure to scripts", async () => {
+  const { options } = await startBrain([]);
+  const result = await runCli(["--socket", options.socketPath!, "prs", "land", "42", "--method", "squash", "--json"]);
+  expect(result.exitCode).toBe(1);
+  expect(JSON.parse(result.output)).toEqual({ success: false, error: "Conflict" });
+  const install = await runCli(["--socket", options.socketPath!, "actions", "run", "ios_simulator.installApp", "--json"]);
+  expect(install.exitCode).toBe(1);
+  expect(JSON.parse(install.output)).toEqual({ domain: "ios_simulator", action: "installApp", result: { ok: false } });
+});
+
 describe("a chat created on another machine", () => {
+  it.each([
+    ["invalid_api_key", /AI Providers.*Codex.*Box/],
+    ["rate_limit_exceeded", /rate limit/],
+    ["unsupported_model", /supported model/],
+    ["policy_violation", /provider policy/],
+    ["quota_exceeded", /quota/],
+    ["-32601", /Update and restart DAEX on Box/],
+  ] as const)("keeps %s bound to the created session and remote host", async (code, guidance) => {
+    const { options } = await startBrain([], undefined, { code, message: "Rejected https://example.invalid/private" });
+    await expect(runCli(["--socket", options.socketPath!, "chat", "create", "--machine", "other", "--lane", "lane-there",
+      "--provider", "codex", "--model", "openai/gpt-5.6-sol", "--prompt", "Start"])).rejects.toMatchObject({
+      details: {
+        hostName: "Box",
+        sessionId: "chat-there",
+        cause: expect.not.stringContaining("private"),
+        nextAction: expect.stringMatching(new RegExp(guidance.source + ".*chat message chat-there.*--machine.*other")),
+      },
+    });
+  });
+
   it.each([
     ["names no lane: the project's primary lane there", {}, "lane-primary-there"],
     ["names a lane: that lane", { laneId: "lane-named" }, "lane-named"],
@@ -297,7 +336,8 @@ describe("mobile v2 machine targeting: apple build verbs, link, asc, and expo sk
     const savedLane = process.env.ADE_LANE_ID;
     const scratchApp = path.join(dir, "standalone-expo-app");
     const syntheticLane = path.join(dir, "synthetic-lane");
-    fs.mkdirSync(scratchApp, { recursive: true });
+    // Keep the standalone app independent of any checkout containing the test temp root.
+    fs.mkdirSync(path.join(scratchApp, ".git"), { recursive: true });
     fs.mkdirSync(syntheticLane, { recursive: true });
     try {
       process.env.ADE_WORKSPACE_ROOT = syntheticLane;

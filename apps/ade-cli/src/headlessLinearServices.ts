@@ -98,6 +98,7 @@ import {
   classifyGitHubAuthFailure,
   classifyGitHubGraphqlCredentialFailure,
   GitHubRateLimitError,
+  fetchGithubWithConnectionRetry,
   githubRateLimitErrorMessage,
   githubRateLimitResourceForPath,
   githubRateLimitRetryAtMs,
@@ -896,6 +897,7 @@ async function fetchGitHub(
   init: RequestInit,
   fetchImpl: typeof fetch = fetch,
   accounting?: GithubRequestAccountingContext,
+  beforeRetry?: () => void,
 ): Promise<Response> {
   // A read stops when the caller waiting on it has gone (`callerScope.ts`).
   // Waiting for a slot happens before the timeout starts: the timeout is for
@@ -913,7 +915,16 @@ async function fetchGitHub(
   const timer = setTimeout(() => controller.abort(), GITHUB_API_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetchImpl(input, { ...init, signal: controller.signal });
+    response = await fetchGithubWithConnectionRetry(
+      () => fetchImpl(input, { ...init, signal: controller.signal }),
+      init,
+      controller.signal,
+      (failure, retry) => {
+        getBrainRequestAccountingLogger().warn("github.connection_failure", { ...failure, retry });
+        if (retry) recordGithubRequestTransportFailure({ url: input, context: accounting });
+      },
+      beforeRetry,
+    );
     admission.answered(response.status);
     recordGithubRequestResponse({
       url: input,
@@ -969,7 +980,8 @@ export function createHeadlessGitHubService(
     input: string | URL,
     init: RequestInit,
     accounting?: GithubRequestAccountingContext,
-  ): Promise<Response> => fetchGitHub(input, init, options.fetchImpl, accounting);
+    beforeRetry?: () => void,
+  ): Promise<Response> => fetchGitHub(input, init, options.fetchImpl, accounting, beforeRetry);
   const credentialStore = new EncryptedFileCredentialStore();
   const appUserAuth = createGitHubAppUserAuthService({
     credentialStore,
@@ -1754,6 +1766,10 @@ export function createHeadlessGitHubService(
             body: args.body == null ? undefined : JSON.stringify(args.body),
           },
           { tokenSource: candidate.source },
+          args.token ? undefined : () => {
+            const cooling = githubCredentialCooldown(candidate, Date.now(), { resource: rateLimitResource });
+            if (cooling) throw new Error(cooling.failure.message);
+          },
         );
       } catch (error) {
         recordTransportFailure(error);

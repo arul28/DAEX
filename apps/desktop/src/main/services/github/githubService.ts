@@ -95,6 +95,7 @@ import {
   classifyGitHubAuthFailure,
   classifyGitHubGraphqlCredentialFailure,
   GitHubRateLimitError,
+  fetchGithubWithConnectionRetry,
   githubRateLimitErrorMessage,
   githubRateLimitResourceForPath,
   githubRateLimitRetryAtMs,
@@ -557,7 +558,16 @@ async function fetchGitHub(
   }, GITHUB_API_TIMEOUT_MS);
   timer.unref?.();
   try {
-    const response = await fetch(input, { ...init, signal: controller.signal });
+    const response = await fetchGithubWithConnectionRetry(
+      () => fetch(input, { ...init, signal: controller.signal }),
+      init,
+      controller.signal,
+      (failure, retry) => {
+        getMachineMainLogger().warn("github.connection_failure", { ...failure, retry });
+        if (retry) recordGithubRequestTransportFailure({ url: input, context: accounting });
+      },
+      beforeSend,
+    );
     clearTimeout(timer);
     admission.answered(response.status);
     recordGithubRequestResponse({
