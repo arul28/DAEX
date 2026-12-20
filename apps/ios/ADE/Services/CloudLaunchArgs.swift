@@ -143,7 +143,7 @@ func cloudLaunchAppArgs(
 
   lighter["contextAttachments"] = nil
   lighter["attachments"] = nil
-  return fits(lighter, includeFileIntents: false) ? args(lighter, includeFileIntents: false) : nil
+  return fits(lighter, includeFileIntents: true) ? args(lighter, includeFileIntents: true) : nil
 }
 
 /// The words `chat.permissions` takes (`CHAT_PERMISSION_MODES` in launches.ts).

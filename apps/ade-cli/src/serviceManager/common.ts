@@ -1293,12 +1293,12 @@ export function serviceManagerResultText(result: ServiceManagerProcessResult): s
   return streamToText(result.stderr) || streamToText(result.stdout);
 }
 
-/** Whether launchd has the job registered in the gui or user domain. */
-export function isLaunchAgentRegistered(label: string, run: ServiceManagerSpawnSync = spawnSync): boolean {
+/** The domain holding the job, or null while it is unregistered. */
+export function isLaunchAgentRegistered(label: string, run: ServiceManagerSpawnSync = spawnSync): string | null {
   const uid = currentUid();
-  return [`gui/${uid}`, `user/${uid}`].some(
+  return [`gui/${uid}`, `user/${uid}`].find(
     (domain) => run("launchctl", ["print", `${domain}/${label}`], { stdio: "ignore" }).status === 0,
-  );
+  ) ?? null;
 }
 
 /** The `launchctl` arguments that list launchd's disabled jobs for the gui domain. */
@@ -1349,7 +1349,7 @@ export function runServiceCommandAsync(
   });
 }
 
-export type LaunchAgentLoadResult = { ok: true } | { ok: false; detail: string };
+export type LaunchAgentLoadResult = { ok: true; domain: string } | { ok: false; detail: string };
 
 /**
  * Registers a LaunchAgent with launchd and confirms that it is registered.
@@ -1374,13 +1374,18 @@ export function loadLaunchAgent(
   for (const domain of [`gui/${uid}`, `user/${uid}`]) {
     run("launchctl", ["enable", `${domain}/${label}`], { stdio: "ignore" });
   }
+  // A job being torn down can still answer print even if bootstrap
+  // failed. Only trust a registration that is new or was accepted.
+  const previous = isLaunchAgentRegistered(label, run);
   const bootstrap = run("launchctl", ["bootstrap", `gui/${uid}`, servicePath], { encoding: "utf8" });
-  if (isLaunchAgentRegistered(label, run)) return { ok: true };
+  const registered = isLaunchAgentRegistered(label, run);
+  if (registered && (bootstrap.status === 0 || registered !== previous)) return { ok: true, domain: registered };
   const bootstrapText = serviceManagerResultText(bootstrap)
     || `launchctl bootstrap exited with status ${bootstrap.status ?? "unknown"}.`;
   const load = run("launchctl", ["load", "-w", servicePath], { encoding: "utf8" });
-  if (isLaunchAgentRegistered(label, run)) return { ok: true };
+  const domain = isLaunchAgentRegistered(label, run);
   const loadText = serviceManagerResultText(load);
+  if (domain && (domain !== previous || (load.status === 0 && !loadText))) return { ok: true, domain };
   return {
     ok: false,
     detail: loadText ? `${bootstrapText} launchctl load: ${loadText}` : bootstrapText,

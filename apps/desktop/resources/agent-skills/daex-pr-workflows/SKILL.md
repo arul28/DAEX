@@ -36,7 +36,10 @@ daex prs create --lane <lane> --base main \
   --title "fix(web): new chats no longer spike CPU" --body-file "$TMPDIR/pr.md" --text
 daex prs body <pr> --body-file "$TMPDIR/pr.md" --text     # replace the text later (--file works too)
 daex prs labels add <pr> ready-to-merge                   # add labels, keep the rest
+daex prs labels remove <pr> needs-review                 # remove only these labels (alias rm)
 ```
+
+`prs body` keeps the DAEX link and bot review blocks when it can read the current description. Use `--raw` to replace everything or `--allow-empty` to clear the description.
 
 `prs create --label <name>` (repeat it, or `a,b`) labels the new PR. Prefer
 `prs labels add` over `set`: `set` replaces every label, including ones another

@@ -1148,6 +1148,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "rerunChecks",
     "setLabels",
     "addLabels",
+    "removeLabels",
     "setAssignees",
     "setReviewThreadResolved",
     "preflightCreateLaneFromPrBranch",
