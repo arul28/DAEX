@@ -7,7 +7,7 @@ import {
 } from "../storage/historyCompression";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { ADE_DEEPLINK_SCHEME, buildDeeplink, type DeeplinkEnvelope, type DeeplinkOwnership } from "../../../shared/deeplinks";
+import { ADE_DEEPLINK_SCHEME, buildDeeplink, isValidRepoRelativePath, type DeeplinkEnvelope, type DeeplinkOwnership } from "../../../shared/deeplinks";
 import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../../shared/chatTranscript";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import type { LaneSummary } from "../../../shared/types/lanes";
@@ -17,11 +17,9 @@ import type { TerminalSessionSummary } from "../../../shared/types/sessions";
 import type {
   SearchDocKind,
   SearchIndexStatus,
-  SearchMatchRange,
   SearchQueryArgs,
   SearchQueryResult,
-  SearchRebuildResult,
-  SearchResultItem
+  SearchRebuildResult
 } from "../../../shared/types/search";
 import type { MaintenanceStepResult } from "../../../shared/types/storage";
 import type { Logger } from "../logging/logger";
@@ -40,15 +38,19 @@ import {
   type ParsedSearchQuery
 } from "./searchQueryParser";
 import {
+  matchesAllTerms,
+  substringRanges,
   rankCandidates,
   rankQueryText
 } from "./searchRanking";
 import {
+  candidateToResultItem,
   effectiveSearchKinds,
-  hydrateFtsSnippets,
   queryFtsCandidates,
   type SearchCandidate as Candidate
 } from "./searchIndexQuery";
+import { laneCandidate, resolveSearchLane, searchFileWorkspace } from "./searchLanes";
+import { hydrateFtsSnippets } from "./searchSnippets";
 import { chunkTerminalTranscript, sanitizeIndexedText } from "./terminalChunking";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 
@@ -81,10 +83,11 @@ const DEBOUNCE_MS: Record<SourceKind, number> = {
   "terminal-session": 1200,
   pr: 500,
   "pr-sweep": 1000,
-  "lane-git": 1000
+  "lane-git": 1000,
+  "palette-snapshot": 30_000
 };
 
-type SourceKind = "chat-session" | "terminal-session" | "pr" | "pr-sweep" | "lane-git";
+type SourceKind = "chat-session" | "terminal-session" | "pr" | "pr-sweep" | "lane-git" | "palette-snapshot";
 
 type QueueEntry = {
   sourceKind: SourceKind;
@@ -93,6 +96,12 @@ type QueueEntry = {
 };
 
 export type SearchServiceDeps = {
+  automations?: {
+    listRules(): Array<{ id: string; name: string; description?: string }>;
+    listRuns(args: { limit: number }): Array<{
+      id: string; automationId: string; startedAt: string; status: string; summary: string | null;
+    }>;
+  } | null;
   cacheDir: string;
   transcriptsDir: string;
   chatTranscriptsDir: string;
@@ -1559,6 +1568,8 @@ export function createSearchService(deps: SearchServiceDeps) {
         return processPrSweep();
       case "lane-git":
         return processLaneGit(entry.id);
+      case "palette-snapshot":
+        return refreshPaletteSnapshot();
     }
   };
 
@@ -1598,6 +1609,7 @@ export function createSearchService(deps: SearchServiceDeps) {
           if (!isChatToolType(session.toolType)) enqueue("terminal-session", session.id, 0);
         }
         if (deps.prs) enqueue("pr-sweep", "all", 0);
+        if (deps.files || deps.artifacts || deps.automations) enqueue("palette-snapshot", "all", 0);
         if (deps.lanes && deps.git) {
           const lanes = await deps.lanes.list();
           for (const lane of lanes) {
@@ -1641,36 +1653,16 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (!deps.lanes) return requested;
     try {
       const lanes = await deps.lanes.list();
-      const needle = requested.toLowerCase();
-      const match =
-        lanes.find((lane) => lane.id === requested) ??
-        lanes.find((lane) => lane.name.toLowerCase() === needle) ??
-        // The UI's name ("Main checkout"), which the command palette offers as a lane filter.
-        lanes.find((lane) => laneDisplayName(lane).toLowerCase() === needle) ??
-        lanes.find((lane) => lane.name.toLowerCase().includes(needle));
-      return match?.id ?? requested;
+      return resolveSearchLane(lanes, requested) ?? requested;
     } catch {
       return requested;
     }
   };
 
-  const substringRanges = (text: string, needle: string): SearchMatchRange[] => {
-    if (!needle) return [];
-    const idx = text.toLowerCase().indexOf(needle.toLowerCase());
-    return idx >= 0 ? [{ start: idx, end: idx + needle.length }] : [];
-  };
-
-  const matchesAllTerms = (haystack: string, parsed: ParsedSearchQuery): boolean => {
-    const lower = haystack.toLowerCase();
-    return (
-      parsed.terms.every((term) => lower.includes(term.toLowerCase())) &&
-      parsed.phrases.every((phrase) => lower.includes(phrase.toLowerCase()))
-    );
-  };
-
   const delegatedLaneCandidates = async (
     parsed: ParsedSearchQuery,
-    matchAll: boolean
+    matchAll: boolean,
+    includeLinkedIssues: boolean
   ): Promise<Candidate[]> => {
     if (!deps.lanes) return [];
     let lanes: LaneSummary[] = [];
@@ -1683,34 +1675,32 @@ export function createSearchService(deps: SearchServiceDeps) {
     const out: Candidate[] = [];
     for (const lane of lanes) {
       if (lane.archivedAt) continue;
-      const haystack = `${lane.name}\n${lane.description ?? ""}\n${lane.branchRef}`;
-      if (!matchAll && !matchesAllTerms(haystack, parsed)) continue;
-      if (parsed.sinceIso && lane.createdAt < parsed.sinceIso) continue;
-      let deepLink: string;
+      // A plain palette query can match issues already attached to the lane.
+      // Only an explicit kind:issue may send the query to Linear.
+      if (includeLinkedIssues) {
+        for (const issue of [lane.linearIssue, ...(lane.linearIssueLinks ?? []).map((link) => link.issue)]) {
+          if (!issue || (parsed.sinceIso && issue.updatedAt < parsed.sinceIso)) continue;
+          const title = `${issue.identifier} ${issue.title}`;
+          if (!matchesAllTerms(title, parsed)) continue;
+          out.push({
+            kind: "linear", docId: `linear:${issue.identifier}`, title, rankTitle: issue.title,
+            laneId: lane.id, laneName: laneDisplayName(lane), sessionId: null, updatedAt: issue.updatedAt, bm25: 0,
+            deepLink: buildDeeplink({ kind: "linear-issue", issueIdentifier: issue.identifier }, { form: "ade" }),
+            snippet: issue.stateName, matchRanges: [],
+          });
+        }
+      }
+      const candidate = laneCandidate(lane, parsed, matchAll, queryText);
+      if (!candidate) continue;
       try {
         const envelope = await envelopeForLane(lane.id, lane.branchRef);
-        deepLink = buildDeeplink(
-          { kind: "lane", laneId: lane.id, ...(envelope ? { envelope } : {}) },
-          { form: "ade" }
-        );
+        if (envelope) {
+          candidate.deepLink = buildDeeplink({ kind: "lane", laneId: lane.id, envelope }, { form: "ade" });
+        }
       } catch {
-        deepLink = `${ADE_DEEPLINK_SCHEME}://lane/${encodeURIComponent(lane.id)}`;
+        // A missing envelope leaves the project-local link usable.
       }
-      const snippet = (lane.description || lane.branchRef).slice(0, 240);
-      out.push({
-        docId: `lane:${lane.id}`,
-        kind: "lane",
-        title: lane.name,
-        rankTitle: lane.name,
-        laneId: lane.id,
-        laneName: lane.name,
-        sessionId: null,
-        deepLink,
-        updatedAt: lane.createdAt,
-        bm25: 0,
-        snippet,
-        matchRanges: substringRanges(snippet, queryText)
-      });
+      out.push(candidate);
     }
     return out;
   };
@@ -1720,12 +1710,11 @@ export function createSearchService(deps: SearchServiceDeps) {
     matchAll: boolean,
     laneId: string | null
   ): Promise<Candidate[]> => {
-    if (!deps.files || matchAll) return [];
+    if (!deps.files || (matchAll && !parsed.kinds.includes("file"))) return [];
     // File hits carry no timestamps, so a since: filter cannot be honored for
     // them — skip rather than return results of unknown recency.
     if (parsed.sinceIso) return [];
     const queryText = rankQueryText(parsed);
-    if (!queryText) return [];
     const out: Candidate[] = [];
     const seen = new Set<string>();
     try {
@@ -1755,6 +1744,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     } catch {
       // file index unavailable
     }
+    if (!queryText) return out;
     try {
       const matches = await deps.files.searchText(queryText, DELEGATED_FILE_LIMIT, laneId);
       for (const match of matches) {
@@ -1785,13 +1775,22 @@ export function createSearchService(deps: SearchServiceDeps) {
     return out;
   };
 
-  const delegatedArtifactCandidates = (parsed: ParsedSearchQuery, matchAll: boolean): Candidate[] => {
+  // A transient service failure must not replace a good snapshot with an empty one.
+  const failedSources = new Set<string>();
+  const reportSourceFailure = (source: string) => {
+    if (failedSources.has(source)) return;
+    failedSources.add(source);
+    logger?.warn("search.palette_source_failed", { source });
+  };
+
+  const delegatedArtifactCandidates = (parsed: ParsedSearchQuery, matchAll: boolean): Candidate[] | null => {
     if (!deps.artifacts) return [];
     let artifacts: ReturnType<NonNullable<SearchServiceDeps["artifacts"]>["list"]>;
     try {
       artifacts = deps.artifacts.list(DELEGATED_ARTIFACT_LIMIT);
     } catch {
-      return [];
+      reportSourceFailure("artifact");
+      return null;
     }
     const queryText = rankQueryText(parsed);
     const out: Candidate[] = [];
@@ -1817,6 +1816,92 @@ export function createSearchService(deps: SearchServiceDeps) {
       });
     }
     return out;
+  };
+
+  // Only rule metadata and recent run summaries. Never read execution logs or
+  // evaluate rules from a keystroke. A broken automation should not block search.
+  const automationCandidates = (parsed: ParsedSearchQuery): Candidate[] | null => {
+    const service = deps.automations;
+    if (!service) return [];
+    try {
+      const rules = new Map(service.listRules().map((rule) => [rule.id, rule]));
+      const found: Candidate[] = [];
+      const add = (docId: string, title: string, snippet: string, updatedAt: string, deepLink: string) => {
+        if (parsed.sinceIso && updatedAt < parsed.sinceIso) return;
+        if (!matchesAllTerms([title, snippet, docId].join("\n"), parsed)) return;
+        found.push({
+          docId, kind: "automation", title, rankTitle: title, updatedAt, deepLink,
+          snippet: snippet.slice(0, 240), matchRanges: substringRanges(snippet.slice(0, 240), rankQueryText(parsed)),
+          bm25: 0, laneId: null, laneName: null, sessionId: null,
+        });
+      };
+      for (const rule of rules.values()) {
+        add(`automation:${rule.id}`, rule.name, rule.description ?? "", "", "");
+      }
+      if (rules.size) {
+        for (const run of service.listRuns({ limit: 50 })) {
+          const rule = rules.get(run.automationId);
+          if (!rule) continue;
+          const link = buildDeeplink({ kind: "automation-run", ruleId: rule.id, runId: run.id }, { form: "ade" });
+          add(`automation-run:${run.id}`, `${rule.name} · ${run.status}`, run.summary ?? "", run.startedAt, link);
+        }
+      }
+      return found;
+    } catch {
+      reportSourceFailure("automation");
+      return null;
+    }
+  };
+
+  // Only the background queue populates the closed-project catalogue. Never
+  // walk a closed checkout, read file bodies or run a service on a keystroke.
+  const refreshPaletteSnapshot = async (): Promise<void> => {
+    const update = (kind: "file" | "artifact" | "automation", rows: Candidate[] | null) => {
+      if (disposed) return;
+      if (!rows) {
+        enqueue("palette-snapshot", "all", BACKFILL_RETRY_MS);
+        return;
+      }
+      failedSources.delete(kind);
+      const key = `${kind}:snapshot`;
+      const fingerprint = createHash("sha1").update(JSON.stringify(rows)).digest("base64");
+      if (getSource(key).state === fingerprint) return;
+      withTransaction(() => {
+        deleteDocsWhere("kind = ?", [kind]);
+        for (const row of rows) {
+          upsertDoc({
+            ...row, snippetSource: row.snippet,
+            body: sanitizeIndexedText([row.title, row.snippet].join("\n")),
+          });
+        }
+        putSource(key, kind, 0, 0, fingerprint);
+      });
+    };
+    const all = parseSearchQuery("");
+    if (deps.artifacts) update("artifact", delegatedArtifactCandidates(all, true));
+    if (deps.automations) update("automation", automationCandidates(all));
+    if (deps.files) {
+      let workspace: ReturnType<typeof searchFileWorkspace>;
+      let paths: Array<{ path: string }>;
+      try {
+        if (deps.lanes) {
+          lanesPass ??= deps.lanes.list();
+          workspace = searchFileWorkspace(await lanesPass);
+        }
+        paths = deps.lanes && !workspace ? [] : await deps.files.quickOpen("", 500, workspace?.id);
+      } catch {
+        reportSourceFailure("file");
+        update("file", null);
+        return;
+      }
+      const laneId = workspace?.id ?? null;
+      const laneName = workspace ? laneDisplayName(workspace) : null;
+      update("file", paths.filter((file) => isValidRepoRelativePath(file.path)).map((file) => ({
+        kind: "file", docId: `file:${file.path}`, title: file.path, rankTitle: path.basename(file.path),
+        snippet: file.path, matchRanges: [], bm25: 0, laneId, laneName, sessionId: null,
+        updatedAt: "", deepLink: buildDeeplink({ kind: "file", path: file.path, laneId: workspace?.id }, { form: "ade" }),
+      })));
+    }
   };
 
   const delegatedLinearCandidates = async (parsed: ParsedSearchQuery): Promise<Candidate[]> => {
@@ -1894,7 +1979,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       sessionId: parsed.sessionId,
       scopeChatSessionId,
       excludeSessionContent,
-    });
+    }, args.allProjects ? { includeExactTotals: false } : undefined);
 
     const delegated: Candidate[] = [];
     // `session:<id>` is also an exact lookup contract, not merely an FTS
@@ -1929,10 +2014,13 @@ export function createSearchService(deps: SearchServiceDeps) {
       }
     }
     if (!parsed.sessionId) {
+      if (kinds.includes("automation") && !laneId && (args.allProjects || parsed.kinds.includes("automation") || args.kinds?.includes("automation"))) {
+        delegated.push(...(automationCandidates(parsed) ?? []));
+      }
       const delegatedBatches = await Promise.all([
-        kinds.includes("lane") && !laneId ? delegatedLaneCandidates(parsed, matchAll) : Promise.resolve([]),
+        kinds.includes("lane") && !laneId ? delegatedLaneCandidates(parsed, matchAll, !!args.allProjects && !parsed.kinds.length && !matchAll) : Promise.resolve([]),
         kinds.includes("file") ? delegatedFileCandidates(parsed, matchAll, laneId) : Promise.resolve([]),
-        kinds.includes("artifact") && !laneId ? Promise.resolve(delegatedArtifactCandidates(parsed, matchAll)) : Promise.resolve([]),
+        kinds.includes("artifact") && !laneId ? Promise.resolve(delegatedArtifactCandidates(parsed, matchAll) ?? []) : Promise.resolve([]),
         kinds.includes("linear") && !matchAll ? delegatedLinearCandidates(parsed) : Promise.resolve([]),
       ]);
       for (const batch of delegatedBatches) delegated.push(...batch);
@@ -1957,18 +2045,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     // keep the already-populated `snippet_source` fallback instead of reopening
     // or throwing from a closed index handle.
     if (!disposed) hydrateFtsSnippets(all, page, parsed);
-    const results: SearchResultItem[] = page.map((candidate) => ({
-      kind: candidate.kind,
-      id: candidate.docId,
-      title: candidate.title,
-      snippet: candidate.snippet,
-      matchRanges: candidate.matchRanges,
-      laneId: candidate.laneId,
-      laneName: candidate.laneName,
-      sessionId: candidate.sessionId,
-      deepLink: candidate.deepLink,
-      updatedAt: candidate.updatedAt
-    }));
+    const results = page.map((candidate) => candidateToResultItem(candidate, args.allProjects === true));
 
     return {
       results,
@@ -2092,6 +2169,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     /** Hook: lane commits/branches likely changed. */
     notifyLaneActivity(laneId: string): void {
       enqueue("lane-git", laneId);
+      if (deps.files || deps.artifacts || deps.automations) enqueue("palette-snapshot", "all");
     },
 
     /** Drain the ingestion queue now (tests + rebuild). */

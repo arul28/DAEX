@@ -178,6 +178,8 @@ import { AccountAvatar } from "../account/AccountAvatar";
 import { useAccountStatus, useAccountUserId } from "../../lib/account";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { ProjectTabSearch } from "./ProjectTabSearch";
+import { publishOpenTabs, type OpenTab } from "./openTabModel";
 import { useProjectTabStripOverflow } from "./useProjectTabStripOverflow";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -1933,6 +1935,8 @@ export function TopBar({
   // strip re-checks its clipped edges and scrolls the active tab into view.
   const tabStripLayoutKey = [
     tabGroups.length,
+    laneShareTabCount,
+    sharedLaneGrantId,
     remoteBinding?.key ?? project?.rootPath ?? "",
     personalChatsRouteActive,
     browserRouteActive,
@@ -1944,7 +1948,7 @@ export function TopBar({
     isSettingsTabOpen,
     isNewTabOpen,
   ].join("|");
-  useProjectTabStripOverflow(tabStripRef, tabStripLayoutKey);
+  const revealActiveTab = useProjectTabStripOverflow(tabStripRef, tabStripLayoutKey);
 
   const confirmAndCloseRemoteTargetTabs = useCallback(
     async (
@@ -2282,6 +2286,69 @@ export function TopBar({
       }
     }
   }, [knownRemoteProjectTabs, liveRemoteBindingKeys, recordNames]);
+  const remoteTabIcon = useCallback(
+    (group: ProjectTabGroup, tab: RemoteOpenProjectBinding) => resolveRemoteTabIconDataUrl({
+      liveHostIcon: hostIconByKey.get(tab.key),
+      hostConnected: liveRemoteBindingKeys.has(tab.key),
+      tabIcon: tab.iconDataUrl,
+      recordIcon: recordIconFor(group),
+      recordCleared: recordNames.clearedIcons.has(projectRecordScope(group.origin ?? null) ?? ""),
+      cacheKeys: [projectRecordScope(group.origin ?? null), tab.key],
+    }),
+    [hostIconByKey, liveRemoteBindingKeys, recordIconFor, recordNames.clearedIcons],
+  );
+
+  // The strip's repository tabs for tab search and the command palette, in
+  // strip order. Each switches through the same handler as a press on it.
+  const openTabs = useMemo(() => {
+    const inFront = !machineRouteActive && !accountRouteActive && !hubRouteActive && !isNewTabOpen;
+    return tabGroups.flatMap((group): OpenTab[] => {
+      const machine = activeMachineForGroup(group);
+      if (!machine) return [];
+      if (!machine.isLocal) {
+        const tab = openRemoteProjectTabs.find((entry) => entry.key === machine.bindingKey)
+          ?? (machine.binding?.kind === "remote" ? machine.binding : null);
+        if (!tab) return [];
+        return [{
+          id: group.id,
+          label: recordNameFor(group) ?? tab.displayName,
+          copyKey: isAdeCloudBinding(tab) ? null : tab.key,
+          icon: remoteTabIcon(group, tab) ?? undefined,
+          current: inFront && remoteBinding?.key === tab.key,
+          switchTo: () => handleSwitchRemoteProject(tab),
+        }];
+      }
+      const rp = projectTabs.find((entry) => entry.rootPath === machine.rootPath);
+      // A missing folder's tab can't be switched to.
+      if (!rp?.exists) return [];
+      return [{
+        id: group.id,
+        label: recordNameFor(group) ?? rp.displayName,
+        copyKey: rp.rootPath,
+        iconRoot: rp.rootPath,
+        current: inFront && !remoteBinding && project?.rootPath === rp.rootPath,
+        switchTo: () => handleSwitchProject(rp.rootPath),
+      }];
+    });
+  }, [
+    accountRouteActive,
+    handleSwitchProject,
+    handleSwitchRemoteProject,
+    hubRouteActive,
+    isNewTabOpen,
+    machineRouteActive,
+    openRemoteProjectTabs,
+    project?.rootPath,
+    projectTabs,
+    recordNameFor,
+    remoteBinding,
+    remoteTabIcon,
+    tabGroups,
+  ]);
+  useEffect(() => {
+    publishOpenTabs({ tabs: openTabs, busy: isPressBlocked, reveal: revealActiveTab });
+  }, [isPressBlocked, openTabs, revealActiveTab]);
+  useEffect(() => () => publishOpenTabs(null), []);
 
   const cloneTargetForGroup = useCallback(
     (group: ProjectTabGroup): CloneLocallyTarget | null => {
@@ -3023,14 +3090,7 @@ export function TopBar({
                         isCurrent={isCurrentRemote}
                         animate={false}
                         disabled={false}
-                        iconDataUrlOverride={resolveRemoteTabIconDataUrl({
-                          liveHostIcon: hostIconByKey.get(remoteTab.key),
-                          hostConnected: liveRemoteBindingKeys.has(remoteTab.key),
-                          tabIcon: remoteTab.iconDataUrl,
-                          recordIcon: recordIconFor(group),
-                          recordCleared: recordNames.clearedIcons.has(projectRecordScope(group.origin ?? null) ?? ""),
-                          cacheKeys: [projectRecordScope(group.origin ?? null), remoteTab.key],
-                        })}
+                        iconDataUrlOverride={remoteTabIcon(group, remoteTab)}
                       />
                       <span className="min-w-0 flex-1 truncate text-center text-[12px]">
                         {recordNameFor(group) ?? remoteTab.displayName}
@@ -3374,6 +3434,8 @@ export function TopBar({
             </>
           ) : null}
         </div>
+
+        <ProjectTabSearch />
 
         {/* Add project button */}
         <button

@@ -1,3 +1,4 @@
+import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type {
   AgentChatGeminiVoiceStartArgs,
   AgentChatGeminiVoiceStartResult,
@@ -48,7 +49,7 @@ import type {
 } from "../shared/composioConnections";
 import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowserLoginCapture";
 import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
-import type { SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
+import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
 import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
@@ -6556,6 +6557,61 @@ function bindScopedInvoke<Input extends Record<string, unknown>, Result>(
     callPinnedOrBoundRuntimeActionOr(pin, domain, action, { args }, () => ipcRenderer.invoke(channel, args));
 }
 
+// A new window can receive a request before its app shell mounts. Keep only
+// the ticket here. Main hands out its payload once, to the intended frame,
+// while the request is still current and its destination still matches.
+function bindWindowNavigation<Payload>(channel: string) {
+  // AbortSignal cannot be proxied by contextBridge. Register a callback
+  // instead, so each renderer can cancel its own wait in its own world.
+  type Handler = (payload: Payload, onRetire: (cancel: () => void) => void) => Promise<boolean>;
+  let handler: Handler | undefined;
+  let pending: string | undefined;
+  let active: { ticket: string; cancel?: () => void } | undefined;
+  const retire = () => {
+    const previous = active;
+    active = undefined;
+    previous?.cancel?.();
+  };
+  ipcRenderer.on(IPC.appRetireWindowNavigation, (_event, ticket: string) => {
+    if (active?.ticket === ticket) retire();
+  });
+  const deliver = async (ticket: string) => {
+    retire();
+    const delivery: NonNullable<typeof active> = { ticket };
+    active = delivery;
+    let ok = false;
+    try {
+      const payload = await ipcRenderer.invoke(IPC.appClaimWindowNavigation, ticket);
+      if (payload == null || active !== delivery) return;
+      ok = (await handler?.(payload, (cancel) => {
+        if (active === delivery) delivery.cancel = cancel;
+        else cancel();
+      })) === true;
+    } catch {
+      reportSearchFailure("receive");
+    } finally {
+      if (active === delivery) active = undefined;
+    }
+    await ipcRenderer.invoke(IPC.appAnswerWindowNavigation, ticket, ok).catch(() => reportSearchFailure("receive"));
+  };
+  ipcRenderer.on(channel, (_event, ticket: string) => {
+    if (handler) void deliver(ticket);
+    else pending = ticket;
+  });
+  return (cb: Handler) => {
+    handler = cb;
+    if (pending) {
+      void deliver(pending);
+      pending = undefined;
+    }
+    return () => {
+      if (handler !== cb) return;
+      handler = undefined;
+      if (active?.cancel) retire();
+    };
+  };
+}
+
 function bindEvent<Payload>(channel: string) {
   return (cb: (payload: Payload) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: Payload) => cb(payload);
@@ -6690,6 +6746,13 @@ const adeBridge = {
     setWindowRepositoryTabs: async (tabs: SavedWindowRepositoryTabs): Promise<{ ok: true }> =>
       ipcRenderer.invoke(IPC.appSetWindowRepositoryTabs, { tabs }),
     newWindow: bindInvoke<{ windowId: number | null }>(IPC.appNewWindow),
+    listOtherWindowTabs: bindInvokeWithArg<{ includeIcons?: boolean } | undefined, ProjectWindowTabs[]>(IPC.appListOtherWindowTabs),
+    focusWindowTab: bindInvokeWithArg<{ windowId: number; tabId: string }, boolean>(IPC.appFocusWindowTab),
+    onActivateProjectTab: bindWindowNavigation<{ tabId: string; waitForBinding: boolean }>(IPC.appActivateProjectTab),
+    openTabInNewWindow: bindInvokeWithArg<{ windowId: number | null; tabId: string }, boolean>(IPC.appOpenTabInNewWindow),
+    listSearchPins: bindInvoke<OpenProjectBinding[]>(IPC.appListSearchPins),
+    openSearchResult: bindInvokeWithArg<OpenSearchResultArgs, boolean>(IPC.appOpenSearchResult),
+    onOpenSearchResult: bindWindowNavigation<OpenSearchResultRequest>(IPC.appOpenSearchResult),
     openProjectInNewWindow: async (
       binding: OpenProjectBinding,
     ): Promise<{ windowId: number | null; project: ProjectInfo | null }> =>
@@ -13156,6 +13219,9 @@ const adeBridge = {
   // and remote-bound windows behave identically.
   search: {
     query: async (args: SearchQueryArgs, pin?: OpenProjectBinding | null): Promise<SearchQueryResult> => {
+      if (pin?.kind === "local" && args.allProjects === true) {
+        return ipcRenderer.invoke(IPC.appQueryLocalSearch, { rootPath: pin.rootPath, args });
+      }
       const outcome = await callPinnedOrBoundRuntimeActionIfBound<SearchQueryResult>(pin, "search", "query", { args });
       if (outcome.handled && outcome.result) return outcome.result;
       return { results: [], totalByKind: {}, nextCursor: null };

@@ -144,7 +144,8 @@ import { accountProjectOrigins, type AccountProjectView } from "../shared/accoun
 import { isAdeCloudBinding } from "../shared/adeCloud/binding";
 import { normalizeGitRemoteIdentity } from "../shared/crossMachineHandoff";
 import { sameMachineKey } from "../shared/machineAddress";
-import { createTrustedIpcHandle, isTrustedAdeRendererSender } from "./services/ipc/trustedRendererSender";
+import { registerWindowSearch } from "./services/search/windowSearch";
+import { createTrustedIpcHandle, isTrustedAdeRendererSender, isTrustedAdeRendererUrl } from "./services/ipc/trustedRendererSender";
 import { connectBrowserToNowPlaying, registerHomeWidgetsIpc } from "./services/home/registerHomeWidgetsIpc";
 import { registerAppBundleOwnershipIpc } from "./services/updates/registerAppBundleOwnershipIpc";
 import { createClientUpdateGateService, registerClientUpdateGateIpc } from "./services/updates/clientUpdateGate";
@@ -359,6 +360,7 @@ import { mobileProjectRepositoryIdentityFromGitOrigin } from "../shared/syncMobi
 import type {
   OpenProjectBinding,
   RemoteOpenProjectBinding,
+  SearchQueryResult,
   AppNavigationFailure,
   AppNavigationRequest,
   AgentChatArmUpdateResumeResult,
@@ -7762,6 +7764,7 @@ app.whenReady().then(async () => {
     // Backfill starts well past the boot window so index writes never compete
     // with project startup.
     const searchService = createProjectSearchService({
+      automations: automationService,
       linkOwnership: projectLinkOwnership,
       cacheDir: adePaths.cacheDir,
       transcriptsDir: adePaths.transcriptsDir,
@@ -12298,16 +12301,19 @@ app.whenReady().then(async () => {
       }
     });
     win.webContents.on("did-navigate", () => {
+      windowSearch.invalidate(win.id);
       windowCommandSubscribers.delete(win.id);
       forgetRendererActivityState(windowWebContentsId);
     });
     win.webContents.on("render-process-gone", () => {
+      windowSearch.invalidate(win.id);
       windowCommandSubscribers.delete(win.id);
       forgetRendererActivityState(windowWebContentsId);
     });
     win.on("closed", () => {
       forgetRendererActivityState(windowWebContentsId);
       const previousRoot = windowProjectRoots.get(win.id) ?? null;
+      windowSearch.invalidate(win.id);
       windowCommandSubscribers.delete(win.id);
       windowProjectRoots.delete(win.id);
       windowProjectTabRoots.delete(win.id);
@@ -13148,6 +13154,40 @@ app.whenReady().then(async () => {
     win.show();
     win.focus();
   };
+
+  const searchRegistry = new ProjectRegistry(machineAdeLayout);
+  const windowSearch = registerWindowSearch({
+    handle: createTrustedIpcHandle(getMachineMainLogger()),
+    windows: () => liveProjectWindows().filter((win) =>
+      !win.webContents.isDestroyed() && isTrustedAdeRendererUrl(win.webContents.getURL())),
+    strip: (id) => windowRepositoryTabs.get(id),
+    active: (id) => {
+      const binding = windowProjectBindings.get(id);
+      if (binding) return { kind: "remote", binding };
+      const rootPath = windowProjectRoots.get(id);
+      return rootPath ? { kind: "local", rootPath } : null;
+    },
+    localProjects: () => searchRegistry.list({ skipOrigins: true }),
+    connections: () => ipcBridge?.searchConnections() ?? [],
+    refreshProjects: async (targetId) => { await ipcBridge?.refreshSearchProjects(targetId); },
+    queryLocal: async (projectId, args) => {
+      // An index read must not ensure/open even the preferred project.
+      const response = await localRuntimePool.callSync<{ result: SearchQueryResult }>("ade/actions/call", {
+        projectId,
+        name: "run_ade_action",
+        arguments: { domain: "search", action: "query", args },
+      }, { timeoutMs: 15_000 });
+      return response.result;
+    },
+    open: async (pin) => {
+      // A missing checkout must not resolve up to an enclosing repository.
+      if (pin.kind === "local" && (localRuntimePool.isKnownRefused(pin.rootPath) || !isLikelyRepoRoot(pin.rootPath))) return null;
+      return (await openAdeWindow(pin.kind === "local"
+        ? { projectRoot: pin.rootPath }
+        : { remoteBinding: pin })).windowId;
+    },
+    focus: foregroundAttentionWindow,
+  });
 
   /**
    * Bring ADE itself in front of other apps. Window show/focus alone does not

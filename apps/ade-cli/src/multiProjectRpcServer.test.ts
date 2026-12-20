@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // Load the real project handler during collection. Its first Vite transform
 // otherwise runs inside the first scoped RPC's five-second test deadline.
 import "./adeRpcServer";
+import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
+import { createSearchService } from "../../desktop/src/main/services/search/searchService";
 import { createEventBuffer, type BufferedEvent } from "./eventBuffer";
 import {
   createMultiProjectRpcRequestHandler,
@@ -12,6 +14,7 @@ import {
   rearmMachineTimersAfterWake,
 } from "./multiProjectRpcServer";
 import * as gitModule from "../../desktop/src/main/services/git/git";
+import * as projectRoots from "./services/projects/projectRoots";
 import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { ProjectScopeRegistry } from "./services/projects/projectScope";
 import { JsonRpcErrorCode } from "./jsonrpc";
@@ -158,6 +161,108 @@ function makeRuntime(label: string) {
 }
 
 describe("multi-project RPC server", () => {
+  it("searches closed project indexes from Home without booting either project or mixing equal PR ids", async () => {
+    const { root, registry, projectRoot } = createRegistry();
+    // TMPDIR can itself be inside a managed worktree. Never follow it up to
+    // the real owner's search index when seeding the two test projects.
+    vi.spyOn(projectRoots, "normalizeProjectRootPath").mockImplementation(projectRoots.realpathIfExists);
+    const other = path.join(root, "other");
+    fs.mkdirSync(other);
+    const a = registry.add(projectRoot);
+    const b = registry.add(other);
+    expect([a.rootPath, b.rootPath]).toEqual([projectRoot, fs.realpathSync.native(other)]);
+    const scopeRegistry = new ProjectScopeRegistry(registry);
+    const boot = vi.spyOn(scopeRegistry, "get").mockRejectedValue(new Error("search attempted to start a project"));
+    const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, scopeRegistry });
+    try {
+      for (const record of [a, b]) {
+        const layout = resolveAdeLayout(record.rootPath);
+        expect(layout.cacheDir.startsWith(record.rootPath + path.sep)).toBe(true);
+        const search = createSearchService({
+          cacheDir: layout.cacheDir, transcriptsDir: layout.transcriptsDir, chatTranscriptsDir: layout.chatTranscriptsDir,
+          sessions: { list: async () => [] },
+          files: { quickOpen: async () => [{ path: "src/checkout.ts" }], searchText: async () => [] },
+          artifacts: { list: () => [{ id: "proof1", title: "Checkout flow", description: null, createdAt: null }] },
+          automations: { listRules: () => [{ id: "rule1", name: "Verify checkout" }], listRuns: () => [] },
+          prs: { listAll: () => [{
+            id: "same", githubPrNumber: 421, title: "Restore checkout", repoOwner: "example", repoName: record.displayName,
+            githubUrl: `https://github.com/example/${record.displayName}/pull/421`, updatedAt: "2026-05-01T00:00:00Z",
+          } as never] },
+        });
+        try {
+          search.notifyPrChanged("same");
+          search.notifyLaneActivity("primary");
+          await search.processPendingNow();
+        } finally {
+          search.dispose();
+        }
+      }
+      const identify = (identity: Record<string, string>) => handler({
+        jsonrpc: "2.0", id: 1, method: "ade/initialize",
+        params: { clientInfo: { name: DESKTOP_CLIENT_NAMES.local }, identity },
+      });
+      const page = async (args: Record<string, unknown>) => (await handler({
+        jsonrpc: "2.0", id: 2, method: "ade/actions/call",
+        params: { projectId: a.projectId, name: "run_ade_action", arguments: { domain: "search", action: "query", args: { ...args, allProjects: true } } },
+      }) as { result: { results: Array<{ projectId: string; kind: string }>; nextCursor: string | null } }).result;
+      const query = async (args: Record<string, unknown>) => (await page(args)).results;
+      // A client name and a requested role cannot lift the runtime ceiling
+      // or the restrictions on a session-bound caller, even for cold reads.
+      vi.stubEnv("ADE_DEFAULT_ROLE", "agent");
+      await identify({ role: "cto" });
+      await expect(query({ query: "#421" })).rejects.toThrow(/authorized desktop/);
+      vi.stubEnv("ADE_DEFAULT_ROLE", "cto");
+      await identify({ role: "cto", chatSessionId: "agent-chat" });
+      await expect(query({ query: "#421" })).rejects.toThrow(/authorized desktop/);
+      await identify({ role: "cto" });
+      const both = await query({ query: "#421", paletteSource: "index" });
+      expect(await query({ query: "#421", paletteSource: "live" })).toEqual([]);
+      expect(both.map((hit) => hit.projectId)).toEqual([a.projectId, b.projectId]);
+      const filtered = await query({ query: "kind:pr checkout", projectFilter: "other" });
+      expect(filtered).toMatchObject([{ projectId: b.projectId, kind: "pr" }]);
+      expect(await query({ query: "kind:project other" })).toMatchObject([{ projectId: b.projectId, kind: "project" }]);
+      const snapshots = await query({ query: "checkout", projectFilter: "other", paletteSource: "index" });
+      expect(snapshots.map((hit) => hit.kind).sort()).toEqual(["artifact", "automation", "file", "pr"]);
+      expect(snapshots.every((hit) => hit.projectId === b.projectId)).toBe(true);
+      const first = await page({ query: "checkout", projectFilter: "other", limit: 2 });
+      expect(first.nextCursor).toBeTruthy();
+      const second = await page({ query: "checkout", projectFilter: "other", limit: 2, cursor: first.nextCursor });
+      expect([...first.results, ...second.results]).toEqual(snapshots);
+      expect(second.nextCursor).toBeNull();
+      expect(boot).not.toHaveBeenCalled();
+
+      // With one runtime ready, the second pass must call only live services
+      // in that project. A file result must keep the matched line and owner.
+      const layout = resolveAdeLayout(b.rootPath);
+      const service = createSearchService({
+        cacheDir: layout.cacheDir, transcriptsDir: layout.transcriptsDir, chatTranscriptsDir: layout.chatTranscriptsDir,
+        sessions: { list: async () => [] },
+        files: {
+          quickOpen: async () => [],
+          searchText: async () => [{ path: "src/checkout.ts", line: 18, column: 3, preview: "restoreCheckout()" }],
+        },
+      });
+      try {
+        const ready = { registryProjectId: b.projectId, record: b, runtime: { ...makeRuntime("other"), searchService: service } } as never;
+        vi.spyOn(scopeRegistry, "getIfReady").mockImplementation((id) => id === b.projectId ? ready : null);
+        boot.mockImplementation(async (id) => {
+          if (id !== b.projectId) throw new Error("woke the cold project");
+          return ready;
+        });
+        expect(await query({ query: "kind:file checkout", paletteSource: "live" })).toMatchObject([
+          { projectId: b.projectId, kind: "file", id: "file:src/checkout.ts:18" },
+        ]);
+        expect(boot).toHaveBeenCalledTimes(1);
+      } finally {
+        service.dispose();
+      }
+    } finally {
+      handler.dispose();
+      await scopeRegistry.disposeAll();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("refuses an unscoped disconnect, even with a failing project, and disconnects nothing", async () => {
     const { root, registry, projectRoot } = createRegistry();
     const projectA = registry.add(projectRoot);

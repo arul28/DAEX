@@ -9,12 +9,13 @@ const TAB_STRIP_EDGE_PX = 20;
  * are clipped (CSS fades them), brings the active tab into view whenever
  * `layoutKey` changes, and lets a plain mouse wheel scroll it too; trackpads
  * and shift-wheel already scroll it natively. Attributes are written straight
- * to the DOM so scrolling never re-renders the top bar.
+ * to the DOM so scrolling never re-renders the top bar. Returns the reveal, for
+ * a switch that keeps the same tab in front (tab search picking it again).
  */
 export function useProjectTabStripOverflow(
   stripRef: RefObject<HTMLDivElement | null>,
   layoutKey: string,
-): void {
+): () => void {
   const pressedRef = useRef(false);
 
   const syncEdges = useCallback(() => {
@@ -70,17 +71,12 @@ export function useProjectTabStripOverflow(
     strip.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);
-    const observer = typeof ResizeObserver === "function"
-      ? new ResizeObserver(syncEdges)
-      : null;
-    observer?.observe(strip);
     return () => {
       strip.removeEventListener("scroll", syncEdges);
       strip.removeEventListener("wheel", onWheel);
       strip.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerUp);
-      observer?.disconnect();
     };
   }, [revealActiveTab, stripRef, syncEdges]);
 
@@ -101,11 +97,12 @@ export function useProjectTabStripOverflow(
       run();
       return;
     }
-    const observer = new ResizeObserver(() => {
-      observer.disconnect();
-      run();
-    });
+    // Keep observing: the search button and other header controls can take
+    // space after a switch and clip the tab we just brought into view.
+    const observer = new ResizeObserver(run);
     observer.observe(strip);
     return () => observer.disconnect();
   }, [layoutKey, revealActiveTab, stripRef, syncEdges]);
+
+  return revealActiveTab;
 }

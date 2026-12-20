@@ -343,7 +343,12 @@ import { createAppControlRecorderBridgeClient } from "./services/builtInBrowser/
 import { createDemoEngineBridgeClient } from "./services/builtInBrowser/demoEngineBridgeClient";
 import { createDesktopSettingsBridgeClient } from "./services/builtInBrowser/desktopSettingsBridgeClient";
 import type { DesktopAppSettingsPort } from "../../desktop/src/shared/desktopAppSettings";
-import { createScenePreviewBridgeClient, type ScenePreviewer } from "./services/builtInBrowser/scenePreviewBridgeClient";
+import { desktopBridgeSocketMissing } from "./services/builtInBrowser/desktopBridgeConnection";
+import {
+  createScenePreviewBridgeClient,
+  createScenePreviewerWithHeadlessFallback,
+  type ScenePreviewer,
+} from "./services/builtInBrowser/scenePreviewBridgeClient";
 import { createCloudDesktopBridgeClient } from "./services/builtInBrowser/cloudDesktopBridgeClient";
 import type { CloudDesktopBridge } from "../../desktop/src/main/services/adeCloud/cloudAgentActions";
 import { createDemoEngineSet } from "../../desktop/src/main/services/demoVideo/demoEngines";
@@ -2959,17 +2964,18 @@ export async function createAdeRuntime(args: {
     };
     const desktopBridgeAttached = (): boolean => {
       const probe = readDesktopBridgeProbe();
-      if (probe?.attached === true) return true;
-      // A stale negative result should not win a race with a desktop that has
-      // just connected. The bridge clients are already live, so let the next
-      // operation use them while the fresh probe settles; an actually absent
-      // desktop will still return its normal bridge-unavailable error.
-      return Boolean(probe && desktopBridgeProbeInFlight && desktopBridgeHolder.current);
+      if (probe?.attached === true) {
+        if (desktopBridgeSocketMissing(builtInBrowserBridgeSocketPath)) {
+          void refreshDesktopBridgeProbe();
+          return false;
+        }
+        return true;
+      }
+      return false;
     };
     /** Why the desktop app does not answer; null while it does or before the first probe. */
     const desktopBridgeUnattachedReason = (): string | null => {
       const probe = readDesktopBridgeProbe();
-      if (desktopBridgeProbeInFlight) return null;
       return probe && !probe.attached ? probe.reason : null;
     };
     // Windows/Linux App Control recording prefers the desktop's encoder over
@@ -6197,6 +6203,7 @@ export async function createAdeRuntime(args: {
     }
 
     const searchService = createProjectSearchService({
+      automations: automationService,
       linkOwnership: projectLinkOwnership,
       cacheDir: paths.cacheDir,
       transcriptsDir: paths.transcriptsDir,
@@ -6356,7 +6363,16 @@ export async function createAdeRuntime(args: {
       iosSimulatorService,
       appControlService,
       desktopAppSettings,
-      getScenePreviewer: () => (desktopBridgeAttached() ? desktopBridgeHolder.scenePreview : getHeadlessScenePreviewer()),
+      getScenePreviewer: () => createScenePreviewerWithHeadlessFallback({
+        getDesktopPreviewer: () => (desktopBridgeAttached() ? desktopBridgeHolder.scenePreview : null),
+        getHeadlessPreviewer: getHeadlessScenePreviewer,
+        onFallback: (error) => {
+          logger.warn("scene_preview.desktop_bridge_fallback_headless", {
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          void refreshDesktopBridgeProbe();
+        },
+      }),
       getCloudDesktop: () => (desktopBridgeAttached() ? desktopBridgeHolder.cloud : null),
       macDesktopService,
       copilotService,
