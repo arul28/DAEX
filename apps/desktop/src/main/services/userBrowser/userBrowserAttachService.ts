@@ -64,6 +64,11 @@ import {
   type DiscoveredUserBrowser,
   type UserBrowserId,
 } from "./userBrowserDiscovery";
+import {
+  createUserBrowserRecordingController,
+  type UserBrowserRecordingDeps,
+  type UserBrowserRecordingTarget,
+} from "./userBrowserRecording";
 
 export { UserBrowserAttachError };
 
@@ -172,6 +177,14 @@ export type UserBrowserAttachServiceDeps = {
    * takeover check as the brain's own attach; callers cannot set the lane.
    */
   laneScreenOfProfile?: ((userDataDir: string) => string | null) | null;
+  /** Desktop Chromium demo engine when attached; falls back to ffmpeg otherwise. */
+  getChromiumDemoEngine?: UserBrowserRecordingDeps["getChromiumDemoEngine"];
+  /** Why the desktop Chromium demo engine is unavailable, if known. */
+  getChromiumUnavailableReason?: UserBrowserRecordingDeps["getChromiumUnavailableReason"];
+  /** Proof ingestion hook for auto-stopped captioned recordings. */
+  ingestArtifacts?: UserBrowserRecordingDeps["ingestArtifacts"];
+  /** Resolves a chat's lane id when filing proof for an auto-stopped recording. */
+  resolveChatLaneId?: UserBrowserRecordingDeps["resolveChatLaneId"];
 };
 
 /** Commands that only read the page; every other routed one changes it. */
@@ -252,8 +265,6 @@ const METHOD_COMMAND_WORDS: Record<string, string> = {
   drag: "drag",
   selectOption: "select-option",
   uploadFile: "upload",
-  startRecording: "record start",
-  stopRecording: "record stop",
   startInspect: "inspect-start",
   stopInspect: "inspect-stop",
   selectPoint: "select",
@@ -265,6 +276,14 @@ export type UserBrowserAttachService = ReturnType<typeof createUserBrowserAttach
 
 export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDeps) {
   const attachments = new Map<string, Attachment>();
+  const recordingController = createUserBrowserRecordingController({
+    projectRoot: deps.projectRoot,
+    logger: deps.logger,
+    getChromiumDemoEngine: deps.getChromiumDemoEngine ?? null,
+    getChromiumUnavailableReason: deps.getChromiumUnavailableReason ?? null,
+    ingestArtifacts: deps.ingestArtifacts ?? null,
+    resolveChatLaneId: deps.resolveChatLaneId ?? null,
+  });
 
   const machine = async (): Promise<string> => {
     try {
@@ -286,6 +305,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
   };
 
   const closeAttachment = async (attachment: Attachment): Promise<void> => {
+    recordingController.abortForChat(attachment.chatSessionId);
     if (attachment.idleTimer) clearTimeout(attachment.idleTimer);
     attachment.idleTimer = null;
     try {
@@ -929,6 +949,33 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
     listSessions: async (attachment) => ({ sessions: [pseudoSession(attachment)] }),
     // The attachment is the session; `detach` ends it.
     endSession: async (attachment) => ({ session: { ...pseudoSession(attachment), endedAt: null } }),
+    startRecording: async (attachment, args, input) => {
+      const target: UserBrowserRecordingTarget = {
+        chatSessionId: attachment.chatSessionId,
+        targetId: attachment.targetId,
+        url: attachment.url,
+        title: attachment.title,
+        laneScreenLaneId: attachment.laneScreenLaneId,
+        page: attachment.page,
+        ensurePageEnabled: () => ensurePageEnabled(attachment),
+      };
+      return await recordingController.startRecording(target, {
+        ...args,
+        laneId: stringOrNull(input.laneId),
+      });
+    },
+    stopRecording: async (attachment, args) => {
+      const target: UserBrowserRecordingTarget = {
+        chatSessionId: attachment.chatSessionId,
+        targetId: attachment.targetId,
+        url: attachment.url,
+        title: attachment.title,
+        laneScreenLaneId: attachment.laneScreenLaneId,
+        page: attachment.page,
+        ensurePageEnabled: () => ensurePageEnabled(attachment),
+      };
+      return await recordingController.stopRecording(target, args);
+    },
   };
 
   /**
@@ -973,6 +1020,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
     // An attach still waiting on the browser's prompt sees itself superseded
     // and closes its connection instead of storing it on a disposed service.
     disposed = true;
+    recordingController.dispose();
     for (const chatSessionId of [...pendingAttaches.keys()]) cancelPendingAttach(chatSessionId);
     for (const attachment of attachments.values()) void closeAttachment(attachment);
     attachments.clear();

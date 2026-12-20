@@ -347,6 +347,8 @@ import { createScenePreviewBridgeClient, type ScenePreviewer } from "./services/
 import { createCloudDesktopBridgeClient } from "./services/builtInBrowser/cloudDesktopBridgeClient";
 import type { CloudDesktopBridge } from "../../desktop/src/main/services/adeCloud/cloudAgentActions";
 import { createDemoEngineSet } from "../../desktop/src/main/services/demoVideo/demoEngines";
+import { createAppControlScreencastRecorderHost } from "../../desktop/src/main/services/appControl/appControlScreencastRecorderHost";
+import { createHeadlessScenePreviewer } from "../../desktop/src/main/services/scenes/headlessScenePreviewRenderer";
 import type { BuiltInBrowserDesktopBridgeClient } from "./services/builtInBrowser/desktopBridgeMethods";
 import {
   createRemoteBrowserForwarder,
@@ -2970,9 +2972,9 @@ export async function createAdeRuntime(args: {
       if (desktopBridgeProbeInFlight) return null;
       return probe && !probe.attached ? probe.reason : null;
     };
-    // Windows/Linux App Control recording runs in the desktop's encoder, over
-    // the desktop bridge. Set once the bridge client exists (below); null
-    // while no desktop has attached here, which refuses a screencast start.
+    // Windows/Linux App Control recording prefers the desktop's encoder over
+    // the desktop bridge when attached, and falls back to a lazy Brain-local
+    // pure-Node `.aderaw` recorder when headless.
     const desktopBridgeHolder: {
       current: ReturnType<typeof createAppControlRecorderBridgeClient> | null;
       /** The desktop's Chromium demo engine, over the same bridge. */
@@ -2982,6 +2984,23 @@ export async function createAdeRuntime(args: {
       /** The desktop's cloud machine making, over the same bridge. */
       cloud: (CloudDesktopBridge & { dispose(): void }) | null;
     } = { current: null, demoEngine: null, scenePreview: null, cloud: null };
+    let localScreencastRecorder: ReturnType<typeof createAppControlScreencastRecorderHost> | null = null;
+    const getLocalScreencastRecorder = () => {
+      localScreencastRecorder ??= createAppControlScreencastRecorderHost({ logger });
+      return localScreencastRecorder;
+    };
+    let headlessScenePreviewer: ScenePreviewer | null = null;
+    const getHeadlessScenePreviewer = (): ScenePreviewer => {
+      if (!headlessScenePreviewer) {
+        const desktopRoot = path.resolve(path.dirname(currentModulePath), "../../desktop");
+        headlessScenePreviewer = createHeadlessScenePreviewer({
+          appPath: desktopRoot,
+          rendererDir: path.join(desktopRoot, "dist", "renderer"),
+          logger,
+        });
+      }
+      return headlessScenePreviewer;
+    };
     const appControlService = !devices
       ? null
       : devices.createAppControlService({
@@ -3000,7 +3019,7 @@ export async function createAdeRuntime(args: {
           return chatSession?.laneId ?? null;
         },
         getScreencastRecorder: () =>
-          desktopBridgeAttached() ? desktopBridgeHolder.current : null,
+          desktopBridgeAttached() ? desktopBridgeHolder.current : getLocalScreencastRecorder(),
         getChromiumDemoEngine: () =>
           desktopBridgeAttached() ? desktopBridgeHolder.demoEngine : null,
         // A lane may not attach to an app another lane's Mac Desktop holds.
@@ -3056,6 +3075,10 @@ export async function createAdeRuntime(args: {
       const cloud = desktopBridgeHolder.cloud;
       desktopBridgeHolder.cloud = null;
       cloud?.dispose();
+      localScreencastRecorder?.dispose();
+      localScreencastRecorder = null;
+      headlessScenePreviewer?.dispose();
+      headlessScenePreviewer = null;
     });
     teardown.push(() => appControlService?.dispose());
     if (appControlService) {
@@ -3364,6 +3387,15 @@ export async function createAdeRuntime(args: {
               ?? /[\\/]linux-desktop[\\/]lanes[\\/]([^\\/]+)[\\/]profiles(?:[\\/]|$)/.exec(resolved)?.[1]
               ?? /[\\/]common[\\/]daex-lanes[\\/]([^\\/]+)-[0-9a-f]{10}(?:[\\/]|$)/.exec(resolved)?.[1]
               ?? null;
+          },
+          getChromiumDemoEngine: () =>
+            desktopBridgeAttached() ? desktopBridgeHolder.demoEngine : null,
+          getChromiumUnavailableReason: () => desktopBridgeUnattachedReason(),
+          ingestArtifacts: (request) => computerUseArtifactBrokerService.ingest(request),
+          resolveChatLaneId: async (chatId) => {
+            if (!agentChatServiceHolder.current) return null;
+            const chatSession = await agentChatServiceHolder.current.getSessionSummary(chatId).catch(() => null);
+            return chatSession?.laneId ?? null;
           },
         }),
       };
@@ -6317,7 +6349,7 @@ export async function createAdeRuntime(args: {
       iosSimulatorService,
       appControlService,
       desktopAppSettings,
-      getScenePreviewer: () => (desktopBridgeAttached() ? desktopBridgeHolder.scenePreview : null),
+      getScenePreviewer: () => (desktopBridgeAttached() ? desktopBridgeHolder.scenePreview : getHeadlessScenePreviewer()),
       getCloudDesktop: () => (desktopBridgeAttached() ? desktopBridgeHolder.cloud : null),
       macDesktopService,
       copilotService,
