@@ -5,6 +5,8 @@
  */
 
 export const SEARCH_DOC_KINDS = [
+  "project",
+  "automation",
   "lane",
   "chat",
   "terminal",
@@ -47,13 +49,18 @@ export type SearchResultItem = {
   deepLink: string;
   /** ISO timestamp used for the deterministic recency tie-break. */
   updatedAt: string;
-  /** Present when the machine router combines chat hits across projects. */
+  /** Present when the machine router combines hits across projects. */
   projectId?: string;
   projectName?: string;
   projectRoot?: string;
 };
 
 export type SearchQueryArgs = {
+  /** Desktop palette: consult existing indexes across this machine, even from Home. */
+  allProjects?: boolean;
+  projectFilter?: string;
+  /** Desktop can show indexed hits before consulting live project services. */
+  paletteSource?: "index" | "live";
   query: string;
   kinds?: SearchDocKind[];
   laneId?: string;
@@ -68,7 +75,7 @@ export type SearchQueryArgs = {
 
 export type SearchQueryResult = {
   results: SearchResultItem[];
-  /** Total matched docs per kind (pre-limit), for "show more" affordances. */
+  /** Pre-limit counts per kind. Capped desktop searches report lower bounds. */
   totalByKind: Partial<Record<SearchDocKind, number>>;
   nextCursor: string | null;
   /** Registered project scopes consulted for machine-wide chat discovery. */

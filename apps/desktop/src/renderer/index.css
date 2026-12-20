@@ -303,9 +303,10 @@ h6 {
   --tab-strip-fade-end: 0px;
 }
 
-/* Keep the search button outside the scrolling mask. While its popover
-   is open it remains a focus target even if the window grows. */
-.ade-shell-project-tab-strip:not([data-overflow-start], [data-overflow-end]) + .ade-tab-search:not([data-state="open"]) {
+/* Tab search sits outside the scrolling mask. It shows while the strip clips
+   tabs or another window has tabs. Keep it while open or focused so resizing
+   the window doesn't drop keyboard focus. */
+.ade-shell-project-tab-strip:not([data-overflow-start], [data-overflow-end]) + .ade-tab-search:not(:focus, [data-state="open"], [data-other-windows]) {
   display: none;
 }
 

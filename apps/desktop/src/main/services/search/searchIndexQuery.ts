@@ -1,3 +1,8 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
+import { ADE_DEEPLINK_SCHEME, buildDeeplink } from "../../../shared/deeplinks";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type {
   SearchDocKind,
   SearchMatchRange,
@@ -5,17 +10,22 @@ import type {
   SearchResultItem
 } from "../../../shared/types/search";
 import { SEARCH_DOC_KINDS, isSearchDocKind } from "../../../shared/types/search";
+import { hasColumn, hasTable, openReadOnlyDatabase } from "../projects/readOnlySqlite";
 import { openSearchIndexDbReadOnly } from "./searchIndexDb";
 import {
   buildFtsMatchExpression,
+  isMatchAllQuery,
   parseSearchQuery,
   type ParsedSearchQuery
 } from "./searchQueryParser";
 import {
+  RANK_TIER_BODY,
   SNIPPET_MARK_END,
   SNIPPET_MARK_START,
   extractSnippetRanges,
-  rankCandidates
+  rankCandidates,
+  rankQueryText,
+  titleRankTier
 } from "./searchRanking";
 
 /**
@@ -27,8 +37,33 @@ import {
 
 const FTS_KINDS: readonly SearchDocKind[] = ["chat", "terminal", "pr", "commit", "branch"];
 
+/**
+ * Every doc kind `querySearchIndexReadOnly` can answer without booting a
+ * project runtime: the core FTS kinds plus cached `lane` (from `search-index.db`
+ * or read-only `ade.db`), file names, proof and automation metadata.
+ */
+export const READ_ONLY_INDEX_KINDS: readonly SearchDocKind[] = [
+  "chat",
+  "terminal",
+  "pr",
+  "commit",
+  "branch",
+  "lane",
+  "file",
+  "artifact",
+  "automation"
+];
+
 const FTS_CANDIDATE_LIMIT = 400;
+const COLD_FTS_CANDIDATE_LIMIT_MIN = 80;
+const TITLE_SCAN_LIMIT = 400;
 const MATCH_ALL_LIMIT = 200;
+const PR_NUMBER_LOOKUP_LIMIT = 50;
+const COLD_LANES_CACHE_MAX = 256;
+const COLD_LANES_LIMIT = 500;
+const PR_TAG_RE = /^#(\d+)(?:\s|$)/;
+const HASH_PR_TERM_RE = /^#(\d+)$/;
+const BARE_PR_TERM_RE = /^(\d+)$/;
 
 /** Runs one read against an open index; the caller owns the handle. */
 export type SearchIndexAll = <T>(sql: string, params?: Array<string | number | null>) => T[];
@@ -89,15 +124,41 @@ export const effectiveSearchKinds = (args: SearchQueryArgs, parsed: ParsedSearch
   return SEARCH_DOC_KINDS.filter((kind) => kind !== "linear");
 };
 
+/**
+ * PR docs store `title = "#1183 Fix quota"` and `rank_title = "Fix quota"`.
+ * Pick whichever of `[rank_title, "#1183", title]` yields the highest rank tier
+ * for `normalizedQuery` so `#1183` ranks exact-title (5), `#118` ranks prefix (3),
+ * `1183` ranks whole-word (4), and `"Fix quota"` keeps exact-title (5) — on both
+ * live and already-indexed cold `search-index.db` files without a schema bump.
+ */
+function effectiveRankTitleForRow(row: DocRow, normalizedQuery: string): string {
+  const base = row.rank_title ?? "";
+  if (row.kind !== "pr" || !normalizedQuery) return base;
+  const tagMatch = PR_TAG_RE.exec(row.title.trim());
+  if (!tagMatch) return base;
+  const prTag = `#${tagMatch[1]}`;
+  let best = base;
+  let bestTier = base ? titleRankTier(base, normalizedQuery) : 0;
+  for (const candidateTitle of [prTag, row.title]) {
+    const tier = titleRankTier(candidateTitle, normalizedQuery);
+    if (tier > bestTier) {
+      bestTier = tier;
+      best = candidateTitle;
+    }
+  }
+  return best;
+}
+
 const docRowToCandidate = (
   row: DocRow,
   bm25: number,
+  normalizedQuery: string,
   ftsSnippetRef?: FtsSnippetRef
 ): SearchCandidate => ({
   docId: row.doc_id,
   kind: row.kind as SearchDocKind,
   title: row.title,
-  rankTitle: row.rank_title ?? "",
+  rankTitle: effectiveRankTitleForRow(row, normalizedQuery),
   laneId: row.lane_id,
   laneName: row.lane_name,
   sessionId: row.session_id,
@@ -143,15 +204,43 @@ function isSpaceCharAt(text: string, index: number): boolean {
   return SPACE_CHAR_RE.test(text[index] ?? "");
 }
 
+const UNICODE61_TOKEN_RE = /[\p{L}\p{N}]+/gu;
+
+function extractUnicode61Tokens(value: string): string[] {
+  return value.match(UNICODE61_TOKEN_RE) ?? [];
+}
+
+/**
+ * Mirror SQLite FTS5's `unicode61` tokenizer when building JS snippet needles.
+ * Passing raw punctuation-bearing terms like `#42`, `foo-bar`, or `file.ts`
+ * literally caused `buildBodySnippetFromText` to miss on docs that matched the
+ * stripped FTS5 tokens (`42`, `foo_bar`), falling back to per-row SQLite
+ * `snippet()` queries (measured >150 ms for 60 rows on `#42`).
+ */
 function buildSnippetNeedles(parsed: ParsedSearchQuery): SnippetNeedle[] {
   const needles: SnippetNeedle[] = [];
   for (const phrase of parsed.phrases) {
     const norm = phrase.trim().toLowerCase();
-    if (norm) needles.push({ text: norm, isPhrase: true });
+    if (!norm) continue;
+    const tokens = extractUnicode61Tokens(norm);
+    if (tokens.length === 0) continue;
+    // Keep clean whitespace-separated phrases verbatim so the highlight range
+    // covers the full phrase; split punctuation-wrapped phrases into tokens.
+    if (tokens.join(" ") === norm) {
+      needles.push({ text: norm, isPhrase: true });
+    } else {
+      for (const token of tokens) needles.push({ text: token, isPhrase: true });
+    }
   }
   for (const term of parsed.terms) {
     const norm = term.trim().toLowerCase();
-    if (norm) needles.push({ text: norm, isPhrase: false });
+    if (!norm) continue;
+    const tokens = extractUnicode61Tokens(norm);
+    if (tokens.length === 0) continue;
+    for (let i = 0; i < tokens.length; i += 1) {
+      // For `"foo-bar"*`, FTS5 matches whole `"foo"` followed by prefix `"bar"*`.
+      needles.push({ text: tokens[i]!, isPhrase: i < tokens.length - 1 });
+    }
   }
   return needles;
 }
@@ -378,26 +467,156 @@ export type FtsScope = {
   excludeSessionContent: boolean;
 };
 
+export type QueryFtsOptions = {
+  /** Override the default live FTS kind set (used by read-only cold queries). */
+  ftsKindsOverride?: readonly SearchDocKind[];
+  /** Override the FTS candidate cap (defaults to 400). */
+  candidateLimit?: number;
+  /**
+   * When false, skips the secondary `GROUP BY d.kind` count scan on capped
+   * queries and derives lower-bound totals from the returned candidate set.
+   * Defaults to true.
+   */
+  includeExactTotals?: boolean;
+  /**
+   * When true and no row-level filter is active across all indexed kinds, avoids
+   * joining `docs` during FTS5 top-K probing.
+   */
+  allowUnfilteredFtsFastPath?: boolean;
+  /**
+   * Desktop page size. With approximate totals, bound common-term scans to
+   * this page's candidate window and give titles a separate lookup.
+   */
+  pageLimit?: number;
+};
+
+function matchesAllTermsText(haystack: string, parsed: ParsedSearchQuery): boolean {
+  const lower = haystack.toLowerCase();
+  return (
+    parsed.terms.every((term) => lower.includes(term.toLowerCase())) &&
+    parsed.phrases.every((phrase) => lower.includes(phrase.toLowerCase()))
+  );
+}
+
+function substringRanges(text: string, needle: string): SearchMatchRange[] {
+  if (!needle) return [];
+  const idx = text.toLowerCase().indexOf(needle.toLowerCase());
+  return idx >= 0 ? [{ start: idx, end: idx + needle.length }] : [];
+}
+
+function prNumberTerm(parsed: ParsedSearchQuery): string | undefined {
+  for (const pattern of [HASH_PR_TERM_RE, BARE_PR_TERM_RE]) {
+    for (const term of parsed.terms) {
+      const digits = pattern.exec(term)?.[1];
+      if (digits) return digits;
+    }
+  }
+}
+
+/** Native rowid order lets FTS stop at the limit without collecting BM25
+ * statistics across all postings of a high-frequency prefix. */
+function probeFtsRowIds(
+  all: SearchIndexAll,
+  matchExpr: string,
+  limit: number,
+  filters: readonly string[],
+  filterParams: ReadonlyArray<string | number>,
+  unfilteredFastPath: boolean
+): number[] {
+  const rows = unfilteredFastPath
+    ? all<{ id: number }>(
+        `SELECT rowid AS id
+         FROM docs_fts
+         WHERE docs_fts MATCH ?
+         ORDER BY rowid DESC
+         LIMIT ${limit}`,
+        [matchExpr]
+      )
+    : all<{ id: number }>(
+        `SELECT d.id
+         FROM docs_fts
+         CROSS JOIN docs d ON d.id = docs_fts.rowid
+         WHERE docs_fts MATCH ? AND ${filters.join(" AND ")}
+         ORDER BY docs_fts.rowid DESC
+         LIMIT ${limit}`,
+        [matchExpr, ...filterParams]
+      );
+  return rows.map((row) => row.id);
+}
+
+/** Materialize `docs` payload rows for bounded integer PKs (`score = 0`). */
+function fetchDocsByRowIds(
+  all: SearchIndexAll,
+  rowIds: readonly number[],
+  kindFilter?: { placeholders: string; kinds: readonly SearchDocKind[] }
+): FtsDocRow[] {
+  if (rowIds.length === 0) return [];
+  const out: FtsDocRow[] = [];
+  const CHUNK_SIZE = 200;
+  for (let i = 0; i < rowIds.length; i += CHUNK_SIZE) {
+    const chunk = rowIds.slice(i, i + CHUNK_SIZE);
+    const idPlaceholders = chunk.map(() => "?").join(", ");
+    const sql = kindFilter
+      ? `SELECT d.id, d.doc_id, d.kind, d.lane_id, d.lane_name, d.session_id, d.title, d.rank_title,
+                d.snippet_source, d.deep_link, d.updated_at,
+                0.0 AS score
+         FROM docs d
+         WHERE d.id IN (${idPlaceholders}) AND d.kind IN (${kindFilter.placeholders})`
+      : `SELECT d.id, d.doc_id, d.kind, d.lane_id, d.lane_name, d.session_id, d.title, d.rank_title,
+                d.snippet_source, d.deep_link, d.updated_at,
+                0.0 AS score
+         FROM docs d
+         WHERE d.id IN (${idPlaceholders})`;
+    const params: Array<string | number> = kindFilter ? [...chunk, ...kindFilter.kinds] : [...chunk];
+    out.push(...all<FtsDocRow>(sql, params));
+  }
+  return out;
+}
+
 export const queryFtsCandidates = (
   all: SearchIndexAll,
   parsed: ParsedSearchQuery,
   kinds: SearchDocKind[],
-  scope: FtsScope
-): { candidates: SearchCandidate[]; totals: Partial<Record<SearchDocKind, number>> } => {
+  scope: FtsScope,
+  options?: QueryFtsOptions
+): { candidates: SearchCandidate[]; totals: Partial<Record<SearchDocKind, number>>; saturated?: boolean } => {
   const { laneId, sessionId, scopeChatSessionId, excludeSessionContent } = scope;
-  const ftsKinds = kinds.filter((kind) => FTS_KINDS.includes(kind));
+  const allowedFtsKinds = options?.ftsKindsOverride ?? FTS_KINDS;
+  const matchExpr = buildFtsMatchExpression(parsed);
+  const ftsKinds = kinds.filter((kind) => {
+    if (!allowedFtsKinds.includes(kind)) return false;
+    // Mirror live searchService.ts filter contracts for cached lane/file rows:
+    // lane hits do not appear inside a lane- or session-scoped query, and file
+    // hits have no timestamps. Only an explicit kind:file browses paths without terms.
+    if ((kind === "lane" || kind === "artifact" || kind === "automation") && (laneId || sessionId)) return false;
+    if (kind === "file" && ((!matchExpr && !parsed.kinds.includes("file")) || parsed.sinceIso || sessionId)) return false;
+    return true;
+  });
   if (ftsKinds.length === 0) return { candidates: [], totals: {} };
+
+  const normalizedQuery = rankQueryText(parsed);
+  const candidateLimit = Math.max(
+    1,
+    Math.min(FTS_CANDIDATE_LIMIT, Math.floor(options?.candidateLimit ?? FTS_CANDIDATE_LIMIT))
+  );
+  const includeExactTotals = options?.includeExactTotals !== false;
 
   const kindPlaceholders = ftsKinds.map(() => "?").join(", ");
   const filters: string[] = [`d.kind IN (${kindPlaceholders})`];
   const filterParams: Array<string | number> = [...ftsKinds];
+  const nonKindFilters: string[] = [];
+  const nonKindParams: Array<string | number> = [];
   if (laneId) {
     filters.push("d.lane_id = ?");
     filterParams.push(laneId);
+    nonKindFilters.push("d.lane_id = ?");
+    nonKindParams.push(laneId);
   }
   if (sessionId) {
     filters.push("(d.session_id = ? OR d.owner_session_id = ?)");
     filterParams.push(sessionId, sessionId);
+    nonKindFilters.push("(d.session_id = ? OR d.owner_session_id = ?)");
+    nonKindParams.push(sessionId, sessionId);
   }
   if (excludeSessionContent) {
     // Internal callers may explicitly request a metadata-only view.
@@ -415,9 +634,10 @@ export const queryFtsCandidates = (
   if (parsed.sinceIso) {
     filters.push("d.updated_at >= ?");
     filterParams.push(parsed.sinceIso);
+    nonKindFilters.push("d.updated_at >= ?");
+    nonKindParams.push(parsed.sinceIso);
   }
 
-  const matchExpr = buildFtsMatchExpression(parsed);
   if (!matchExpr) {
     const rows = all<DocRow>(
       `SELECT d.doc_id, d.kind, d.lane_id, d.lane_name, d.session_id, d.title, d.rank_title,
@@ -434,7 +654,7 @@ export const queryFtsCandidates = (
       filterParams
     );
     for (const row of totalRows) totals[row.kind as SearchDocKind] = row.n;
-    return { candidates: rows.map((row) => docRowToCandidate(row, 0)), totals };
+    return { candidates: rows.map((row) => docRowToCandidate(row, 0, normalizedQuery)), totals };
   }
 
   // CROSS JOIN pins docs_fts as the outer loop. With a plain JOIN, SQLite
@@ -442,48 +662,164 @@ export const queryFtsCandidates = (
   // the MATCH once per doc row; a one-letter prefix on a 16k-doc index then
   // ran for minutes on the brain's main thread and the watchdog killed it.
   //
+  // Narrow the ORDER BY + LIMIT to `(id, score, updated_at, doc_id)` inside a
+  // CTE and materialize the wide `docs` payload columns only for the surviving
+  // <= candidateLimit rows, keeping the TEMP B-TREE small.
+  //
   // Omit `snippet(docs_fts, ...)` from this ORDER BY query: SQLite evaluates
   // SELECT expressions before sorting + LIMIT, so computing snippets here ran
   // the FTS5 tokenizer on EVERY matching doc in the index instead of only the
   // final ranked page (`hydrateFtsSnippets`).
-  const candidateSql = `SELECT d.id, d.doc_id, d.kind, d.lane_id, d.lane_name, d.session_id, d.title, d.rank_title,
+  const narrowCandidateSql = `WITH top AS (
+       SELECT d.id, bm25(docs_fts) AS score, d.updated_at, d.doc_id
+       FROM docs_fts
+       CROSS JOIN docs d ON d.id = docs_fts.rowid
+       WHERE docs_fts MATCH ? AND ${filters.join(" AND ")}
+       ORDER BY score ASC, d.updated_at DESC, d.doc_id ASC
+       LIMIT ${candidateLimit}
+     )
+     SELECT d.id, d.doc_id, d.kind, d.lane_id, d.lane_name, d.session_id, d.title, d.rank_title,
             d.snippet_source, d.deep_link, d.updated_at,
-            bm25(docs_fts) AS score
-     FROM docs_fts
-     CROSS JOIN docs d ON d.id = docs_fts.rowid
-     WHERE docs_fts MATCH ? AND ${filters.join(" AND ")}
-     ORDER BY score ASC, d.updated_at DESC, d.doc_id ASC
-     LIMIT ${FTS_CANDIDATE_LIMIT}`;
-  const mainRows = all<FtsDocRow>(candidateSql, [
-    matchExpr,
-    ...filterParams
-  ]);
-  const hitCandidateCap = mainRows.length === FTS_CANDIDATE_LIMIT;
-  const rowsWithExpr: Array<{ row: FtsDocRow; expr: string }> = mainRows.map(
-    (row) => ({ row, expr: matchExpr })
-  );
-  // The candidate window above is capped in bm25 order, so on very
-  // high-frequency terms a strong TITLE match could fall outside it and
-  // never reach the title-tier promotion. Union in a title-scoped candidate
-  // set so the specified ranking (exact title > prefix > substring > body)
-  // holds regardless of body-match volume.
-  if (hitCandidateCap) {
-    const titleExpr = buildFtsMatchExpression(parsed, { column: "rank_title" });
-    if (titleExpr) {
-      const seenDocIds = new Set(mainRows.map((row) => row.doc_id));
-      for (const row of all<FtsDocRow>(candidateSql, [
-        titleExpr,
-        ...filterParams
-      ])) {
-        if (!seenDocIds.has(row.doc_id)) {
-          seenDocIds.add(row.doc_id);
-          rowsWithExpr.push({ row, expr: titleExpr });
-        }
+            top.score
+     FROM top
+     JOIN docs d ON d.id = top.id
+     ORDER BY top.score ASC, top.updated_at DESC, top.doc_id ASC`;
+
+  const noRowFilters =
+    !laneId &&
+    !sessionId &&
+    !scopeChatSessionId &&
+    !excludeSessionContent &&
+    !parsed.sinceIso;
+  const coversAllReadOnlyKinds = READ_ONLY_INDEX_KINDS.every((kind) => ftsKinds.includes(kind));
+  const useUnfilteredFtsFastPath =
+    options?.allowUnfilteredFtsFastPath === true && noRowFilters && coversAllReadOnlyKinds;
+  const kindFilterForPkFetch = useUnfilteredFtsFastPath
+    ? { placeholders: kindPlaceholders, kinds: ftsKinds }
+    : undefined;
+
+  const pageLimit = options?.pageLimit ?? 0;
+  const bounded = !includeExactTotals && pageLimit > 0;
+  const probe = (expr: string, limit: number) =>
+    probeFtsRowIds(all, expr, limit, filters, filterParams, useUnfilteredFtsFastPath);
+  const readRows = (ids: number[]) => fetchDocsByRowIds(all, ids, kindFilterForPkFetch);
+  const titleExpr = buildFtsMatchExpression(parsed, { column: "rank_title" });
+  const readTitles = (expr: string) => {
+    if (!bounded) return all<FtsDocRow>(narrowCandidateSql, [expr, ...filterParams]);
+    const ids = probe(expr, TITLE_SCAN_LIMIT);
+    if (ids.length === TITLE_SCAN_LIMIT) {
+      // An old exact title can sit behind thousands of newer prefix matches.
+      // Look up the complete phrase, retaining the same scope as the main scan.
+      const phrase = buildFtsMatchExpression(
+        { ...parsed, terms: [], phrases: [normalizedQuery] },
+        { column: "rank_title" }
+      );
+      if (phrase) {
+        const exact = all<{ id: number }>(
+          `SELECT d.id FROM docs_fts CROSS JOIN docs d ON d.id = docs_fts.rowid
+           WHERE docs_fts MATCH ? AND ${filters.join(" AND ")}
+             AND d.rank_title = ? COLLATE NOCASE
+           ORDER BY d.updated_at DESC, d.doc_id ASC LIMIT ?`,
+          [phrase, ...filterParams, normalizedQuery, pageLimit]
+        );
+        return readRows([...new Set([...ids, ...exact.map((row) => row.id)])]);
+      }
+    }
+    return readRows(ids);
+  };
+
+  // For short prefixes, skip the body probe only if we already have more
+  // verified title-tier hits than can fit on this page.
+  let titles: FtsDocRow[] | undefined;
+  let titlesFillPage = false;
+  if (bounded && titleExpr && parsed.terms.length === 1 && !parsed.phrases.length
+      && normalizedQuery.length <= 2 && !prNumberTerm(parsed)) {
+    titles = readTitles(titleExpr);
+    let verified = 0;
+    for (const row of titles) {
+      const title = effectiveRankTitleForRow(row, normalizedQuery);
+      if (!title || titleRankTier(title, normalizedQuery) <= RANK_TIER_BODY) continue;
+      verified += 1;
+      if (verified > pageLimit) {
+        titlesFillPage = true;
+        break;
       }
     }
   }
+
+  const ids = bounded && !titlesFillPage ? probe(matchExpr, candidateLimit + 1) : null;
+  let mainRows: FtsDocRow[];
+  if (titlesFillPage) {
+    mainRows = [];
+  } else if (ids && (ids.length <= 1 || ids.length > candidateLimit)) {
+    // A single candidate needs no scoring. For common terms, use a bounded
+    // set of recently indexed rows and rank within tiers by recency.
+    mainRows = readRows(ids.slice(0, candidateLimit));
+  } else {
+    // Preserve BM25 for sparse queries and for callers requesting exact totals.
+    mainRows = useUnfilteredFtsFastPath
+      ? all<FtsDocRow>(
+          `WITH top AS (
+             SELECT rowid AS id, bm25(docs_fts) AS score
+             FROM docs_fts
+             WHERE docs_fts MATCH ?
+             ORDER BY score ASC, rowid ASC
+             LIMIT ${candidateLimit}
+           )
+           SELECT d.id, d.doc_id, d.kind, d.lane_id, d.lane_name, d.session_id, d.title, d.rank_title,
+                  d.snippet_source, d.deep_link, d.updated_at, top.score
+           FROM top JOIN docs d ON d.id = top.id
+           WHERE d.kind IN (${kindPlaceholders})
+           ORDER BY top.score ASC, d.updated_at DESC, d.doc_id ASC`,
+          [matchExpr, ...ftsKinds]
+        )
+      : all<FtsDocRow>(narrowCandidateSql, [matchExpr, ...filterParams]);
+  }
+  const hitCandidateCap = titlesFillPage || (ids ? ids.length > candidateLimit : mainRows.length === candidateLimit);
+  const rowsWithExpr = mainRows.map((row) => ({ row, expr: matchExpr }));
+  const seenDocIds = hitCandidateCap ? new Set(mainRows.map((row) => row.doc_id)) : null;
+  if (seenDocIds && titleExpr) {
+    for (const row of titles ?? readTitles(titleExpr)) {
+      if (seenDocIds.has(row.doc_id)) continue;
+      seenDocIds.add(row.doc_id);
+      rowsWithExpr.push({ row, expr: titleExpr });
+    }
+  }
+
+  // PR docs store `rank_title = summary.title` (without `#<number>`), so on a
+  // saturated query where a common PR number like `42` appears in >candidateLimit
+  // chat/terminal docs, both the main cap and the `rank_title` union can miss PR
+  // `#42`. Only run this bounded supplement when `hitCandidateCap` is true;
+  // sparse `#digits` already returned every matching PR from FTS body.
+  if (seenDocIds && ftsKinds.includes("pr") && !sessionId) {
+    const digits = prNumberTerm(parsed);
+    if (digits) {
+      const prWhere = ["d.kind = 'pr'", "d.title LIKE ?", ...nonKindFilters].join(" AND ");
+      const prRows = all<FtsDocRow>(
+        `SELECT d.id, d.doc_id, d.kind, d.lane_id, d.lane_name, d.session_id, d.title, d.rank_title,
+                d.snippet_source, d.deep_link, d.updated_at,
+                0.0 AS score
+         FROM docs d
+         WHERE ${prWhere}
+         ORDER BY (d.title = ? OR d.title LIKE ?) DESC, d.updated_at DESC, d.doc_id ASC
+         LIMIT ${PR_NUMBER_LOOKUP_LIMIT}`,
+        [`#${digits}%`, ...nonKindParams, `#${digits}`, `#${digits} %`]
+      );
+      const hasExtraTerms = parsed.terms.length > 1 || parsed.phrases.length > 0;
+      for (const row of prRows) {
+        if (seenDocIds.has(row.doc_id)) continue;
+        if (hasExtraTerms) {
+          const prHaystack = `${row.title}\n${row.snippet_source ?? ""}`;
+          if (!matchesAllTermsText(prHaystack, parsed)) continue;
+        }
+        seenDocIds.add(row.doc_id);
+        rowsWithExpr.push({ row, expr: matchExpr });
+      }
+    }
+  }
+
   const totals: Partial<Record<SearchDocKind, number>> = {};
-  if (hitCandidateCap) {
+  if (hitCandidateCap && includeExactTotals) {
     const totalRows = all<{ kind: string; n: number }>(
       `SELECT d.kind, COUNT(*) AS n
        FROM docs_fts
@@ -494,9 +830,9 @@ export const queryFtsCandidates = (
     );
     for (const row of totalRows) totals[row.kind as SearchDocKind] = row.n;
   }
-  // When the candidate query did not hit FTS_CANDIDATE_LIMIT, `rowsWithExpr`
-  // already holds every matching row, so per-kind totals need no second scan.
-  // When the title-union ran, keep totals >= visible candidates per kind so
+  // When the candidate query did not hit candidateLimit (or exact totals were
+  // opted out), `rowsWithExpr` provides the counts without a second scan.
+  // When the title/PR unions ran, keep totals >= visible candidates per kind so
   // "show more" affordances never under-count.
   const candidateCountByKind = new Map<string, number>();
   for (const { row } of rowsWithExpr) {
@@ -507,10 +843,192 @@ export const queryFtsCandidates = (
     totals[key] = Math.max(totals[key] ?? 0, count);
   }
   const candidates = rowsWithExpr.map(({ row, expr }) =>
-    docRowToCandidate(row, row.score, { rowId: row.id, matchExpr: expr })
+    docRowToCandidate(row, row.score, normalizedQuery, { rowId: row.id, matchExpr: expr })
   );
-  return { candidates, totals };
+  return { candidates, totals, saturated: hitCandidateCap };
 };
+
+// ---------------------------------------------------------------------------
+// Fingerprint-memoized read-only lane reader for cold projects (`ade.db`)
+// ---------------------------------------------------------------------------
+
+type ColdLaneRecord = {
+  id: string;
+  name: string;
+  displayName: string;
+  description: string | null;
+  branchRef: string;
+  createdAt: string;
+};
+
+type ColdLanesCacheEntry = {
+  fingerprint: string;
+  lanes: ColdLaneRecord[];
+};
+
+const coldLanesCache = new Map<string, ColdLanesCacheEntry>();
+
+function sqliteFileFingerprint(dbPath: string): string | null {
+  let main: fs.Stats;
+  try {
+    main = fs.statSync(dbPath);
+  } catch {
+    return null;
+  }
+  let wal: fs.Stats | null = null;
+  try {
+    wal = fs.statSync(`${dbPath}-wal`);
+  } catch {
+    // no active WAL
+  }
+  return `${main.mtimeMs}:${main.size}:${wal ? wal.mtimeMs : "-"}:${wal ? wal.size : "-"}`;
+}
+
+/**
+ * Read active, non-archived lanes from a cold project's `ade.db` without
+ * booting its runtime. Memoized by the WAL-safe `(ade.db, ade.db-wal)` stat
+ * fingerprint so repeated Cmd+K keystrokes cost ~0.005 ms (zero SQLite opens).
+ * Always closes the handle immediately (Windows-safe).
+ *
+ * Returns `null` when `ade.db` does not exist or cannot be read.
+ */
+function readColdProjectLanes(adeDbPath: string): ColdLaneRecord[] | null {
+  const fingerprint = sqliteFileFingerprint(adeDbPath);
+  if (!fingerprint) {
+    coldLanesCache.delete(adeDbPath);
+    return null;
+  }
+  const cached = coldLanesCache.get(adeDbPath);
+  if (cached && cached.fingerprint === fingerprint) {
+    coldLanesCache.delete(adeDbPath);
+    coldLanesCache.set(adeDbPath, cached);
+    return cached.lanes;
+  }
+  let db: DatabaseSyncType | null = null;
+  try {
+    db = openReadOnlyDatabase(adeDbPath);
+    db.exec("PRAGMA busy_timeout = 10");
+    if (!hasTable(db, "lanes")) {
+      const empty: ColdLaneRecord[] = [];
+      rememberColdLanes(adeDbPath, fingerprint, empty);
+      return empty;
+    }
+    const hasDescription = hasColumn(db, "lanes", "description");
+    const hasLaneType = hasColumn(db, "lanes", "lane_type");
+    const hasBranchRef = hasColumn(db, "lanes", "branch_ref");
+    const hasStatus = hasColumn(db, "lanes", "status");
+    const hasArchivedAt = hasColumn(db, "lanes", "archived_at");
+    const hasCreatedAt = hasColumn(db, "lanes", "created_at");
+
+    const whereParts: string[] = [];
+    if (hasStatus) whereParts.push("coalesce(status, 'active') != 'archived'");
+    if (hasArchivedAt) whereParts.push("archived_at is null");
+    const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+
+    const rows = db
+      .prepare(
+        `SELECT id, name,
+                ${hasDescription ? "description" : "null AS description"},
+                ${hasLaneType ? "lane_type" : "'worktree' AS lane_type"},
+                ${hasBranchRef ? "branch_ref" : "'' AS branch_ref"},
+                ${hasCreatedAt ? "created_at" : "'' AS created_at"}
+         FROM lanes
+         ${whereClause}
+         ORDER BY id ASC
+         LIMIT ${COLD_LANES_LIMIT}`
+      )
+      .all() as Array<{
+        id?: unknown;
+        name?: unknown;
+        description?: unknown;
+        lane_type?: unknown;
+        branch_ref?: unknown;
+        created_at?: unknown;
+      }>;
+
+    const lanes: ColdLaneRecord[] = [];
+    for (const row of rows) {
+      if (typeof row.id !== "string" || !row.id) continue;
+      const name = typeof row.name === "string" ? row.name : row.id;
+      const laneType = row.lane_type === "primary" ? "primary" : "worktree";
+      lanes.push({
+        id: row.id,
+        name,
+        displayName: laneDisplayName({ name, laneType }),
+        description: typeof row.description === "string" ? row.description : null,
+        branchRef: typeof row.branch_ref === "string" ? row.branch_ref : "",
+        createdAt: typeof row.created_at === "string" ? row.created_at : "",
+      });
+    }
+    rememberColdLanes(adeDbPath, fingerprint, lanes);
+    return lanes;
+  } catch {
+    // Transient open/busy failure: do not cache so a later call can retry.
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+function rememberColdLanes(adeDbPath: string, fingerprint: string, lanes: ColdLaneRecord[]): void {
+  if (coldLanesCache.size >= COLD_LANES_CACHE_MAX) {
+    const oldest = coldLanesCache.keys().next().value;
+    if (oldest !== undefined) coldLanesCache.delete(oldest);
+  }
+  coldLanesCache.set(adeDbPath, { fingerprint, lanes });
+}
+
+function matchColdLaneCandidates(
+  lanes: readonly ColdLaneRecord[],
+  parsed: ParsedSearchQuery,
+  matchAll: boolean
+): SearchCandidate[] {
+  const queryText = rankQueryText(parsed);
+  const out: SearchCandidate[] = [];
+  for (const lane of lanes) {
+    const haystack = lane.displayName !== lane.name
+      ? `${lane.name}\n${lane.displayName}\n${lane.description ?? ""}\n${lane.branchRef}`
+      : `${lane.name}\n${lane.description ?? ""}\n${lane.branchRef}`;
+    if (!matchAll && !matchesAllTermsText(haystack, parsed)) continue;
+    if (parsed.sinceIso && lane.createdAt < parsed.sinceIso) continue;
+    let deepLink: string;
+    try {
+      deepLink = buildDeeplink({ kind: "lane", laneId: lane.id }, { form: "ade" });
+    } catch {
+      deepLink = `${ADE_DEEPLINK_SCHEME}://lane/${encodeURIComponent(lane.id)}`;
+    }
+    const snippet = (lane.description || lane.branchRef).slice(0, 240);
+    out.push({
+      docId: `lane:${lane.id}`,
+      kind: "lane",
+      title: lane.name,
+      rankTitle: lane.name,
+      laneId: lane.id,
+      laneName: lane.name,
+      sessionId: null,
+      deepLink,
+      updatedAt: lane.createdAt,
+      bm25: 0,
+      snippet,
+      matchRanges: substringRanges(snippet, queryText),
+    });
+  }
+  return out;
+}
+
+function resolveLaneIdInColdLanes(lanes: readonly ColdLaneRecord[], requested: string): string | null {
+  const needle = requested.toLowerCase();
+  const match =
+    lanes.find((lane) => lane.id === requested) ??
+    lanes.find((lane) => lane.name.toLowerCase() === needle) ??
+    lanes.find((lane) => lane.displayName.toLowerCase() === needle) ??
+    lanes.find((lane) => lane.name.toLowerCase().includes(needle));
+  return match?.id ?? null;
+}
 
 /**
  * Resolve a lane filter against one project's index, in the order the live
@@ -518,22 +1036,43 @@ export const queryFtsCandidates = (
  * lane name, else a lane name containing the value (case-insensitive for
  * names). When several lanes share a name or substring, the lowest lane id
  * wins. Returns null when no lane in this index matches.
+ *
+ * Uses the covering `docs_lane_idx` (`SELECT DISTINCT lane_id`) + one indexed
+ * point lookup per distinct lane instead of `GROUP BY lane_id, lane_name`,
+ * which avoids scanning all rows of `docs` (~129x faster on 10k-doc indexes).
  */
-const resolveLaneIdInIndex = (all: SearchIndexAll, requested: string): string | null => {
+const resolveLaneIdInIndex = (
+  all: SearchIndexAll,
+  requested: string,
+  adeDbPath?: string | null
+): string | null => {
   if (all<{ found: number }>("SELECT 1 AS found FROM docs WHERE lane_id = ? LIMIT 1", [requested]).length > 0) {
     return requested;
   }
-  const namedLanes = all<{ lane_id: string; lane_name: string }>(
-    `SELECT lane_id, lane_name FROM docs
-     WHERE lane_id IS NOT NULL AND lane_name IS NOT NULL
-     GROUP BY lane_id, lane_name
-     ORDER BY lane_id ASC, lane_name ASC`
+  const distinctLaneIds = all<{ lane_id: string }>(
+    "SELECT DISTINCT lane_id FROM docs WHERE lane_id IS NOT NULL ORDER BY lane_id ASC"
   );
   const needle = requested.toLowerCase();
-  const match =
-    namedLanes.find((lane) => lane.lane_name.toLowerCase() === needle) ??
-    namedLanes.find((lane) => lane.lane_name.toLowerCase().includes(needle));
-  return match?.lane_id ?? null;
+  let partialMatch: string | null = null;
+  for (const { lane_id } of distinctLaneIds) {
+    const nameRow = all<{ lane_name: string }>(
+      "SELECT lane_name FROM docs WHERE lane_id = ? AND lane_name IS NOT NULL LIMIT 1",
+      [lane_id]
+    )[0];
+    if (!nameRow?.lane_name) continue;
+    const lowerName = nameRow.lane_name.toLowerCase();
+    if (lowerName === needle) return lane_id;
+    if (partialMatch === null && lowerName.includes(needle)) partialMatch = lane_id;
+  }
+  if (partialMatch) return partialMatch;
+  if (adeDbPath) {
+    const coldLanes = readColdProjectLanes(adeDbPath);
+    if (coldLanes && coldLanes.length > 0) {
+      const fromAdeDb = resolveLaneIdInColdLanes(coldLanes, requested);
+      if (fromAdeDb) return fromAdeDb;
+    }
+  }
+  return null;
 };
 
 export type SearchIndexReadOnlyResult =
@@ -551,80 +1090,172 @@ export type SearchIndexReadOnlyResult =
   /** The index opened but the query failed (a writer held it past the busy timeout). */
   | { status: "busy" };
 
+function candidateToResultItem(candidate: SearchCandidate): SearchResultItem {
+  return {
+    kind: candidate.kind,
+    id: candidate.docId,
+    title: candidate.title,
+    snippet: candidate.snippet,
+    matchRanges: candidate.matchRanges,
+    laneId: candidate.laneId,
+    laneName: candidate.laneName,
+    sessionId: candidate.sessionId,
+    deepLink: candidate.deepLink,
+    updatedAt: candidate.updatedAt
+  };
+}
+
 /**
  * Answer a query from a project's index file, without that project's runtime.
  *
  * Only the caller's project and projects whose runtime is already loaded are
- * searched through their runtime. Every other project is answered here,
- * because loading a runtime per project would stall the brain's event loop
- * when a machine has many projects. The index is a plain SQLite file, so the indexed kinds are
- * read from it directly. Kinds a runtime resolves live (lanes, files,
- * artifacts, Linear) are not in the file and are not answered here.
+ * searched through their runtime (or, in all-projects mode, only already-booted
+ * projects). Every other project is answered here, because loading a runtime
+ * per project would stall the brain's event loop when a machine has many
+ * projects. Reads indexed kinds (`chat`, `terminal`, `pr`, `commit`, `branch`,
+ * plus cached `lane` and `file` docs when indexed) directly from `search-index.db`,
+ * and supplements `lane` coverage from a fingerprint-memoized read-only view of
+ * `<adeDir>/ade.db` when lanes are not yet indexed in `search-index.db`.
  */
 export function querySearchIndexReadOnly(args: {
   cacheDir: string;
+  /** Optional explicit path to `<adeDir>/ade.db`; derived from `cacheDir` when omitted. */
+  adeDbPath?: string | null;
   query: string;
   kinds?: SearchQueryArgs["kinds"];
   laneId?: string | null;
   limit: number;
   now?: Date;
+  /** Optional FTS candidate cap (defaults to `min(400, max(80, limit * 2))`). */
+  candidateLimit?: number;
+  /** Set false to skip the secondary GROUP BY count scan on capped queries. */
+  includeExactTotals?: boolean;
 }): SearchIndexReadOnlyResult {
+  const answered = (
+    results: SearchResultItem[],
+    totalByKind: Partial<Record<SearchDocKind, number>>,
+    truncated: boolean
+  ): SearchIndexReadOnlyResult => ({ status: "answered", results, totalByKind, truncated });
+
+  // Parse and validate BEFORE opening any SQLite file on disk so invalid
+  // filters or live-only kind queries cost zero disk/SQLite I/O.
+  const parsed = parseSearchQuery(args.query, { now: args.now ?? new Date() });
+  if (parsed.invalidFilters.length > 0) return answered([], {}, false);
+  const kinds = effectiveSearchKinds({ query: args.query, kinds: args.kinds }, parsed);
+  const coldKinds = kinds.filter((kind) => READ_ONLY_INDEX_KINDS.includes(kind));
+  if (coldKinds.length === 0) return answered([], {}, false);
+
+  const limit = Math.max(1, Math.floor(args.limit));
+  const requestedLane = args.laneId?.trim() || parsed.lane || null;
+  const matchAll = isMatchAllQuery(parsed);
+  const wantsColdLanes = coldKinds.includes("lane") && !requestedLane && !parsed.sessionId;
+  const adeDbPath = args.adeDbPath ?? path.join(path.dirname(args.cacheDir), "ade.db");
+
+  // Fast path: when only `lane` is requested and `ade.db` is present, answer
+  // straight from the fingerprint-memoized lane cache without opening `search-index.db`.
+  if (wantsColdLanes && coldKinds.length === 1) {
+    const coldLanes = readColdProjectLanes(adeDbPath);
+    if (coldLanes !== null) {
+      const laneCandidates = matchColdLaneCandidates(coldLanes, parsed, matchAll);
+      const ranked = rankCandidates(laneCandidates, parsed);
+      const page = ranked.slice(0, limit);
+      const totals: Partial<Record<SearchDocKind, number>> = laneCandidates.length > 0
+        ? { lane: laneCandidates.length }
+        : {};
+      return answered(page.map(candidateToResultItem), totals, ranked.length > limit);
+    }
+  }
+
   const opened = openSearchIndexDbReadOnly(args.cacheDir);
-  if (opened.status === "missing") return { status: "missing" };
+  if (opened.status === "missing") {
+    if (wantsColdLanes) {
+      const coldLanes = readColdProjectLanes(adeDbPath);
+      if (coldLanes && coldLanes.length > 0) {
+        const laneCandidates = matchColdLaneCandidates(coldLanes, parsed, matchAll);
+        if (laneCandidates.length > 0) {
+          const ranked = rankCandidates(laneCandidates, parsed);
+          const page = ranked.slice(0, limit);
+          return answered(
+            page.map(candidateToResultItem),
+            { lane: laneCandidates.length },
+            ranked.length > limit
+          );
+        }
+      }
+    }
+    return { status: "missing" };
+  }
   if (opened.status === "unusable") return { status: "unusable" };
+
   const index = opened.index;
   try {
-    const parsed = parseSearchQuery(args.query, { now: args.now ?? new Date() });
-    const answered = (
-      results: SearchResultItem[],
-      totalByKind: Partial<Record<SearchDocKind, number>>,
-      truncated: boolean
-    ): SearchIndexReadOnlyResult => ({ status: "answered", results, totalByKind, truncated });
-    if (parsed.invalidFilters.length > 0) return answered([], {}, false);
-    const kinds = effectiveSearchKinds({ query: args.query, kinds: args.kinds }, parsed);
     const all: SearchIndexAll = <T,>(sql: string, params: Array<string | number | null> = []) =>
-      index.db.prepare(sql).all(...params) as T[];
+      index.prepare(sql).all(...params) as T[];
+    const coldCandidateLimit = args.candidateLimit ?? Math.min(
+      FTS_CANDIDATE_LIMIT,
+      Math.max(COLD_FTS_CANDIDATE_LIMIT_MIN, limit * 2)
+    );
     // Keep candidate selection and deferred snippet hydration on one read
     // snapshot so concurrent writes in the owning runtime cannot skew a hit's
     // title/metadata against its hydrated body.
     index.db.exec("BEGIN");
     let txOpen = true;
     try {
-      const requestedLane = args.laneId?.trim() || parsed.lane || null;
-      const laneId = requestedLane ? resolveLaneIdInIndex(all, requestedLane) : null;
+      const laneId = requestedLane ? resolveLaneIdInIndex(all, requestedLane, adeDbPath) : null;
       // A lane this index does not know has no hits here, as in the live service.
       if (requestedLane && !laneId) {
         index.db.exec("COMMIT");
         txOpen = false;
         return answered([], {}, false);
       }
-      const { candidates, totals } = queryFtsCandidates(all, parsed, kinds, {
-        laneId,
-        sessionId: parsed.sessionId,
-        scopeChatSessionId: null,
-        excludeSessionContent: false,
-      });
+      const { candidates, totals, saturated } = queryFtsCandidates(
+        all,
+        parsed,
+        coldKinds,
+        {
+          laneId,
+          sessionId: parsed.sessionId,
+          scopeChatSessionId: null,
+          excludeSessionContent: false,
+        },
+        {
+          ftsKindsOverride: READ_ONLY_INDEX_KINDS,
+          candidateLimit: coldCandidateLimit,
+          includeExactTotals: args.includeExactTotals,
+          allowUnfilteredFtsFastPath: true,
+          pageLimit: limit,
+        }
+      );
+
+      if (wantsColdLanes) {
+        const hasIndexedLaneSnapshot = all<{ found: number }>(
+          "SELECT 1 AS found FROM sources WHERE source_id = 'lanes:snapshot' LIMIT 1"
+        ).length > 0;
+        if (!hasIndexedLaneSnapshot) {
+          const coldLanes = readColdProjectLanes(adeDbPath);
+          if (coldLanes && coldLanes.length > 0) {
+            const seenIds = new Set(candidates.map((candidate) => candidate.docId));
+            let added = 0;
+            for (const laneCandidate of matchColdLaneCandidates(coldLanes, parsed, matchAll)) {
+              if (seenIds.has(laneCandidate.docId)) continue;
+              seenIds.add(laneCandidate.docId);
+              candidates.push(laneCandidate);
+              added += 1;
+            }
+            if (added > 0) totals.lane = (totals.lane ?? 0) + added;
+          }
+        }
+      }
+
       const ranked = rankCandidates(candidates, parsed);
-      const limit = Math.max(1, Math.floor(args.limit));
       const page = ranked.slice(0, limit);
       hydrateFtsSnippets(all, page, parsed);
       index.db.exec("COMMIT");
       txOpen = false;
       return answered(
-        page.map((candidate) => ({
-          kind: candidate.kind,
-          id: candidate.docId,
-          title: candidate.title,
-          snippet: candidate.snippet,
-          matchRanges: candidate.matchRanges,
-          laneId: candidate.laneId,
-          laneName: candidate.laneName,
-          sessionId: candidate.sessionId,
-          deepLink: candidate.deepLink,
-          updatedAt: candidate.updatedAt
-        })),
+        page.map(candidateToResultItem),
         totals,
-        ranked.length > limit
+        ranked.length > limit || Boolean(saturated)
       );
     } finally {
       if (txOpen) {

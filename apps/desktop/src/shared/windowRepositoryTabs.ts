@@ -1,4 +1,14 @@
-import type { RemoteOpenProjectBinding } from "./types";
+import type { OpenProjectBinding, RemoteOpenProjectBinding, SearchResultItem } from "./types";
+
+/** In the request to main, pin identifies the searched machine. In the
+ * callback it identifies the exact copy containing the hit. */
+export type OpenSearchResultRequest = {
+  item: SearchResultItem;
+  pin: OpenProjectBinding;
+  query?: string;
+};
+
+export type OpenSearchResultArgs = OpenSearchResultRequest & { newWindow?: boolean };
 
 /**
  * A window's repository tabs as main keeps and saves them (S5, spec 5.1).
@@ -23,7 +33,11 @@ export type SavedRepositoryTab = {
 export type ProjectWindowTabs = {
   windowId: number;
   title: string;
-  tabs: Pick<SavedRepositoryTab, "id" | "displayName">[];
+  tabs: Array<Pick<SavedRepositoryTab, "id" | "displayName"> & {
+    copyKey?: string | null;
+    /** Small host-provided image for a remote copy. Local copies use the project icon resolver. */
+    iconDataUrl?: string | null;
+  }>;
 };
 
 export type SavedWindowRepositoryTabs = {

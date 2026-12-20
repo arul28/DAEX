@@ -127,7 +127,10 @@ import { readRuntimeBusyFacts, readRuntimePrWatchSnapshots, summarizeRuntimeActi
 import type { CloudBusyFacts } from "./services/power/cloudKeepAwake";
 import { readSessionToolTypeFromDisk } from "./services/sync/rosterBuilder";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
-import { querySearchIndexReadOnly } from "../../desktop/src/main/services/search/searchIndexQuery";
+import { mapWithLimit } from "./services/remoteMcp/remoteMcpRunSlots";
+import { parseSearchQuery } from "../../desktop/src/main/services/search/searchQueryParser";
+import { RANK_TIER_TITLE_EXACT, rankQueryText, titleRankTier } from "../../desktop/src/main/services/search/searchRanking";
+import { effectiveSearchKinds, querySearchIndexReadOnly } from "../../desktop/src/main/services/search/searchIndexQuery";
 import type { ProviderStatusReport } from "../../desktop/src/main/services/ai/providerStatusProbe";
 import { PROVIDER_STATUS_CACHE_TTL_MS } from "../../desktop/src/main/services/ai/providerStatusDetails";
 import { createHeadlessGitHubService } from "./headlessLinearServices";
@@ -2831,7 +2834,7 @@ export function createMultiProjectRpcRequestHandler(
   };
 
   const orderedProjectRecords = (preferredProjectId: ProjectId) => {
-    const records = projectRegistry.list();
+    const records = projectRegistry.list({ skipOrigins: true });
     return [
       ...records.filter((record) => record.projectId === preferredProjectId),
       ...records
@@ -2896,7 +2899,7 @@ export function createMultiProjectRpcRequestHandler(
     | { status: "unavailable"; entry: string };
 
   /**
-   * Answers a chat search for one project whose runtime is not loaded, from its
+   * Answers a search for one project whose runtime is not loaded, from its
    * index file. A project with no index yet has no indexed chats, so it is
    * searched with no hits. A project whose folder is gone, or whose index this
    * build cannot read, is unavailable; the index is rebuilt when the project is
@@ -2904,7 +2907,7 @@ export function createMultiProjectRpcRequestHandler(
    */
   const searchUnloadedProjectIndex = (
     record: ProjectRecordForSearch,
-    query: { query: string; laneId: string | null },
+    query: { query: string; laneId: string | null; kinds: SearchDocKind[]; limit: number; includeExactTotals: boolean },
   ): UnloadedProjectSearch => {
     // A refused project's folder is not read here, on the brain's thread.
     if (scopeRegistry.isOpenBlocked(record.projectId)) {
@@ -2919,9 +2922,10 @@ export function createMultiProjectRpcRequestHandler(
     const indexed = querySearchIndexReadOnly({
       cacheDir: resolveAdeLayout(record.rootPath).cacheDir,
       query: query.query,
-      kinds: ["chat"],
+      kinds: query.kinds,
       laneId: query.laneId,
-      limit: 200,
+      includeExactTotals: query.includeExactTotals,
+      limit: query.limit,
     });
     if (indexed.status === "unusable") {
       return {
@@ -2958,10 +2962,15 @@ export function createMultiProjectRpcRequestHandler(
     actionEnvelope: Record<string, unknown>;
     queryArgs: Record<string, unknown>;
   }): Promise<unknown> => {
+    // Only the desktop requests cross-project non-chat content. In particular
+    // an agent cannot widen its existing scope by sending palette arguments.
+    const globalSearch = args.queryArgs.allProjects === true && isDesktopClientName(callerClientName())
+      && !callerIdentityIsAgent(callerIdentity());
+    const query = typeof args.queryArgs.query === "string" ? args.queryArgs.query : "";
     const explicitKinds = Array.isArray(args.queryArgs.kinds)
       ? args.queryArgs.kinds.filter((kind): kind is SearchDocKind => typeof kind === "string")
       : null;
-    if (explicitKinds && !explicitKinds.includes("chat")) {
+    if (!globalSearch && explicitKinds && !explicitKinds.includes("chat")) {
       const entry = await getProjectHandler(args.preferredProjectId);
       return entry.handler({
         ...args.request,
@@ -2983,45 +2992,76 @@ export function createMultiProjectRpcRequestHandler(
         return 0;
       }
     })();
-    const records = orderedProjectRecords(args.preferredProjectId);
-    const buckets: SearchResultItem[][] = [];
+    const parsed = parseSearchQuery(query);
+    const kinds = effectiveSearchKinds({ query, kinds: explicitKinds ?? undefined }, parsed);
+    const filter = globalSearch && typeof args.queryArgs.projectFilter === "string"
+      ? args.queryArgs.projectFilter.trim().toLowerCase() : "";
+    const records = orderedProjectRecords(args.preferredProjectId).filter((record) =>
+      !globalSearch || (!parsed.invalidFilters.length && kinds.length > 0 &&
+        (!filter || record.projectId === filter || record.displayName.toLowerCase().includes(filter))));
+    const projectHits: SearchResultItem[] = [];
+    const source = globalSearch ? args.queryArgs.paletteSource : undefined;
+    const liveKinds = kinds.filter((kind) => {
+      const indexed = kind === "chat" || kind === "terminal" || kind === "pr" || kind === "commit" || kind === "branch";
+      return kind !== "project" && (source === "index" ? indexed : source === "live" ? !indexed : true);
+    });
+    const searchNames = globalSearch && source !== "live" && kinds.includes("project") && !parsed.lane && !parsed.sinceIso
+      && !parsed.sessionId && !args.queryArgs.laneId;
+    const terms = [...parsed.terms, ...parsed.phrases].map((term) => term.toLowerCase());
+    const perProject = globalSearch ? Math.min(200, requestedLimit + offset) : 200;
+
     const totals: Partial<Record<SearchDocKind, number>> = {};
     const unavailableProjects: string[] = [];
     let baseResponse: Record<string, unknown> | null = null;
     let firstError: unknown = null;
     let resultsTruncated = false;
 
-    for (const record of records) {
+    // Overlap slow file lookups across ready runtimes, but keep a ceiling on
+    // simultaneous searches. Index reads stay serial to yield between DBs.
+    // mapWithLimit preserves registry order even when the last project wins.
+    const parallelism = source === "live" ? 4 : 1;
+    const responses = await mapWithLimit(records, parallelism, async (record): Promise<SearchResultItem[] | null> => {
       const isPreferred = record.projectId === args.preferredProjectId;
       try {
-        // The caller's project and projects whose runtime is already loaded
-        // answer through their own search service. Every other project is
-        // answered from its index file, so a search never loads a runtime per
-        // registered project and the brain's event loop stays responsive.
-        if (!isPreferred && !scopeRegistry.getIfBooted(record.projectId)) {
+        if (searchNames && !scopeRegistry.isOpenBlocked(record.projectId) &&
+            terms.every((term) => record.displayName.toLowerCase().includes(term)) && fs.existsSync(record.rootPath)) {
+          projectHits.push({
+            kind: "project", id: `project:${record.projectId}`, title: record.displayName,
+            projectName: record.displayName, projectRoot: record.rootPath, projectId: record.projectId,
+            laneId: null, laneName: null, sessionId: null, deepLink: "", snippet: record.rootPath,
+            updatedAt: new Date(record.lastOpenedAt).toISOString(), matchRanges: [],
+          });
+        }
+        if (globalSearch && kinds.every((kind) => kind === "project")) return null;
+        // Even the preferred project may be cold when searching from Home.
+        const cold = globalSearch ? !scopeRegistry.getIfReady(record.projectId)
+          : !isPreferred && !scopeRegistry.getIfBooted(record.projectId);
+        if (cold) {
+          if (source === "live") return null;
           await yieldToEventLoop();
           const unloaded = searchUnloadedProjectIndex(record, {
-            query: typeof args.queryArgs.query === "string" ? args.queryArgs.query : "",
+            query,
+            kinds: globalSearch ? kinds : ["chat"],
+            includeExactTotals: !globalSearch,
+            limit: perProject,
             laneId: typeof args.queryArgs.laneId === "string" ? args.queryArgs.laneId : null,
           });
           if (unloaded.status === "unavailable") {
             unavailableProjects.push(unloaded.entry);
-            continue;
+            return null;
           }
           resultsTruncated ||= unloaded.truncated;
-          buckets.push(unloaded.items);
           for (const [kind, count] of Object.entries(unloaded.totalByKind)) {
             totals[kind as SearchDocKind] = (totals[kind as SearchDocKind] ?? 0) + count;
           }
-          continue;
+          return unloaded.items;
         }
+        if (globalSearch && !liveKinds.length) return null;
         const entry = await getProjectHandler(record.projectId);
         const projectQueryArgs: Record<string, unknown> = {
           ...args.queryArgs,
-          ...(isPreferred
-            ? {}
-            : { kinds: ["chat"] }),
-          limit: 200,
+          ...(globalSearch ? { kinds: liveKinds } : isPreferred ? {} : { kinds: ["chat"] }),
+          limit: perProject,
         };
         delete projectQueryArgs.cursor;
         delete projectQueryArgs.callerScope;
@@ -3035,7 +3075,7 @@ export function createMultiProjectRpcRequestHandler(
             },
           },
         });
-        if (!isRecord(response) || !isRecord(response.result)) continue;
+        if (!isRecord(response) || !isRecord(response.result)) return null;
         if (isPreferred) baseResponse = response;
         const result = decodeSearchQueryResult(response.result);
         resultsTruncated ||= result.nextCursor != null;
@@ -3045,26 +3085,41 @@ export function createMultiProjectRpcRequestHandler(
           projectName: record.displayName,
           projectRoot: record.rootPath,
         }));
-        buckets.push(projectResults);
         for (const [kind, count] of Object.entries(result.totalByKind)) {
           totals[kind as SearchDocKind] = (totals[kind as SearchDocKind] ?? 0) + count;
         }
+        return projectResults;
       } catch (error) {
         firstError ??= error;
         unavailableProjects.push(record.displayName);
+        return null;
       }
-    }
-    if (!buckets.length && firstError) throw firstError;
+    });
+    const buckets = responses.filter((items): items is SearchResultItem[] => items !== null);
+    if (!buckets.length && !projectHits.length && firstError) throw firstError;
+    if (projectHits.length) totals.project = projectHits.length;
 
     // Preserve each project's relevance order while preventing one project
     // from burying every other project's top chat hit.
-    const interleaved: SearchResultItem[] = [];
+    const interleaved: SearchResultItem[] = [...projectHits];
     const maxBucketLength = Math.max(0, ...buckets.map((bucket) => bucket.length));
     for (let index = 0; index < maxBucketLength; index += 1) {
       for (const bucket of buckets) {
         const item = bucket[index];
         if (item) interleaved.push(item);
       }
+    }
+    if (globalSearch) {
+      // Stable ties retain the interleaved order and prefer the active copy.
+      const needle = rankQueryText(parsed);
+      // Keep a direct PR lookup ahead of transcripts that mention its number,
+      // even when the PR belongs to the last project in the registry.
+      const prNumber = /^#?(\d+)$/.exec(needle)?.[1];
+      const tier = new Map(interleaved.map((item) => {
+        const exactPr = item.kind === "pr" && prNumber && /^#(\d+)(?:\s|$)/.exec(item.title)?.[1] === prNumber;
+        return [item, exactPr ? RANK_TIER_TITLE_EXACT + 1 : titleRankTier(item.title, needle)];
+      }));
+      interleaved.sort((a, b) => tier.get(b)! - tier.get(a)!);
     }
     const page = interleaved.slice(offset, offset + requestedLimit);
     const nextCursor = offset + requestedLimit < interleaved.length
@@ -3074,7 +3129,7 @@ export function createMultiProjectRpcRequestHandler(
       results: page,
       totalByKind: totals,
       nextCursor,
-      projectsSearched: buckets.length,
+      projectsSearched: globalSearch ? records.length - unavailableProjects.length : buckets.length,
       ...(unavailableProjects.length ? { projectsUnavailable: unavailableProjects } : {}),
       ...(resultsTruncated ? { resultsTruncated: true } : {}),
     };

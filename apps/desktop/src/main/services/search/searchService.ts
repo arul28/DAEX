@@ -7,7 +7,7 @@ import {
 } from "../storage/historyCompression";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { ADE_DEEPLINK_SCHEME, buildDeeplink, type DeeplinkEnvelope, type DeeplinkOwnership } from "../../../shared/deeplinks";
+import { ADE_DEEPLINK_SCHEME, buildDeeplink, isValidRepoRelativePath, type DeeplinkEnvelope, type DeeplinkOwnership } from "../../../shared/deeplinks";
 import { parseAgentChatTranscript } from "../../../shared/chatTranscript";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import type { LaneSummary } from "../../../shared/types/lanes";
@@ -81,10 +81,11 @@ const DEBOUNCE_MS: Record<SourceKind, number> = {
   "terminal-session": 1200,
   pr: 500,
   "pr-sweep": 1000,
-  "lane-git": 1000
+  "lane-git": 1000,
+  "palette-snapshot": 30_000
 };
 
-type SourceKind = "chat-session" | "terminal-session" | "pr" | "pr-sweep" | "lane-git";
+type SourceKind = "chat-session" | "terminal-session" | "pr" | "pr-sweep" | "lane-git" | "palette-snapshot";
 
 type QueueEntry = {
   sourceKind: SourceKind;
@@ -93,6 +94,12 @@ type QueueEntry = {
 };
 
 export type SearchServiceDeps = {
+  automations?: {
+    listRules(): Array<{ id: string; name: string; description?: string }>;
+    listRuns(args: { limit: number }): Array<{
+      id: string; automationId: string; startedAt: string; status: string; summary: string | null;
+    }>;
+  } | null;
   cacheDir: string;
   transcriptsDir: string;
   chatTranscriptsDir: string;
@@ -1559,6 +1566,8 @@ export function createSearchService(deps: SearchServiceDeps) {
         return processPrSweep();
       case "lane-git":
         return processLaneGit(entry.id);
+      case "palette-snapshot":
+        return refreshPaletteSnapshot();
     }
   };
 
@@ -1598,6 +1607,7 @@ export function createSearchService(deps: SearchServiceDeps) {
           if (!isChatToolType(session.toolType)) enqueue("terminal-session", session.id, 0);
         }
         if (deps.prs) enqueue("pr-sweep", "all", 0);
+        if (deps.files || deps.artifacts || deps.automations) enqueue("palette-snapshot", "all", 0);
         if (deps.lanes && deps.git) {
           const lanes = await deps.lanes.list();
           for (const lane of lanes) {
@@ -1670,7 +1680,8 @@ export function createSearchService(deps: SearchServiceDeps) {
 
   const delegatedLaneCandidates = async (
     parsed: ParsedSearchQuery,
-    matchAll: boolean
+    matchAll: boolean,
+    includeLinkedIssues: boolean
   ): Promise<Candidate[]> => {
     if (!deps.lanes) return [];
     let lanes: LaneSummary[] = [];
@@ -1683,6 +1694,21 @@ export function createSearchService(deps: SearchServiceDeps) {
     const out: Candidate[] = [];
     for (const lane of lanes) {
       if (lane.archivedAt) continue;
+      // A plain palette query can match issues already attached to the lane.
+      // Only an explicit kind:issue may send the query to Linear.
+      if (includeLinkedIssues) {
+        for (const issue of [lane.linearIssue, ...(lane.linearIssueLinks ?? []).map((link) => link.issue)]) {
+          if (!issue || (parsed.sinceIso && issue.updatedAt < parsed.sinceIso)) continue;
+          const title = `${issue.identifier} ${issue.title}`;
+          if (!matchesAllTerms(title, parsed)) continue;
+          out.push({
+            kind: "linear", docId: `linear:${issue.identifier}`, title, rankTitle: issue.title,
+            laneId: lane.id, laneName: lane.name, sessionId: null, updatedAt: issue.updatedAt, bm25: 0,
+            deepLink: buildDeeplink({ kind: "linear-issue", issueIdentifier: issue.identifier }, { form: "ade" }),
+            snippet: issue.stateName, matchRanges: [],
+          });
+        }
+      }
       const haystack = `${lane.name}\n${lane.description ?? ""}\n${lane.branchRef}`;
       if (!matchAll && !matchesAllTerms(haystack, parsed)) continue;
       if (parsed.sinceIso && lane.createdAt < parsed.sinceIso) continue;
@@ -1720,12 +1746,11 @@ export function createSearchService(deps: SearchServiceDeps) {
     matchAll: boolean,
     laneId: string | null
   ): Promise<Candidate[]> => {
-    if (!deps.files || matchAll) return [];
+    if (!deps.files || (matchAll && !parsed.kinds.includes("file"))) return [];
     // File hits carry no timestamps, so a since: filter cannot be honored for
     // them — skip rather than return results of unknown recency.
     if (parsed.sinceIso) return [];
     const queryText = rankQueryText(parsed);
-    if (!queryText) return [];
     const out: Candidate[] = [];
     const seen = new Set<string>();
     try {
@@ -1755,6 +1780,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     } catch {
       // file index unavailable
     }
+    if (!queryText) return out;
     try {
       const matches = await deps.files.searchText(queryText, DELEGATED_FILE_LIMIT, laneId);
       for (const match of matches) {
@@ -1817,6 +1843,72 @@ export function createSearchService(deps: SearchServiceDeps) {
       });
     }
     return out;
+  };
+
+  // Only rule metadata and recent run summaries. Never read execution logs or
+  // evaluate rules from a keystroke. A broken automation should not block search.
+  const automationCandidates = (parsed: ParsedSearchQuery): Candidate[] => {
+    const service = deps.automations;
+    if (!service) return [];
+    try {
+      const rules = new Map(service.listRules().map((rule) => [rule.id, rule]));
+      const found: Candidate[] = [];
+      const add = (docId: string, title: string, snippet: string, updatedAt: string, deepLink: string) => {
+        if (parsed.sinceIso && updatedAt < parsed.sinceIso) return;
+        if (!matchesAllTerms([title, snippet, docId].join("\n"), parsed)) return;
+        found.push({
+          docId, kind: "automation", title, rankTitle: title, updatedAt, deepLink,
+          snippet: snippet.slice(0, 240), matchRanges: substringRanges(snippet.slice(0, 240), rankQueryText(parsed)),
+          bm25: 0, laneId: null, laneName: null, sessionId: null,
+        });
+      };
+      for (const rule of rules.values()) {
+        add(`automation:${rule.id}`, rule.name, rule.description ?? "", "", "");
+      }
+      if (rules.size) {
+        for (const run of service.listRuns({ limit: 50 })) {
+          const rule = rules.get(run.automationId);
+          if (!rule) continue;
+          const link = buildDeeplink({ kind: "automation-run", ruleId: rule.id, runId: run.id }, { form: "ade" });
+          add(`automation-run:${run.id}`, `${rule.name} · ${run.status}`, run.summary ?? "", run.startedAt, link);
+        }
+      }
+      return found;
+    } catch {
+      return [];
+    }
+  };
+
+  // Only the background queue populates the closed-project catalogue. Never
+  // walk a closed checkout, read file bodies or run a service on a keystroke.
+  const refreshPaletteSnapshot = async (): Promise<void> => {
+    const update = (kind: "file" | "artifact" | "automation", rows: Candidate[]) => {
+      if (disposed) return;
+      const key = `${kind}:snapshot`;
+      const fingerprint = createHash("sha1").update(JSON.stringify(rows)).digest("base64");
+      if (getSource(key).state === fingerprint) return;
+      withTransaction(() => {
+        deleteDocsWhere("kind = ?", [kind]);
+        for (const row of rows) {
+          upsertDoc({
+            ...row, snippetSource: row.snippet,
+            body: sanitizeIndexedText([row.title, row.snippet].join("\n")),
+          });
+        }
+        putSource(key, kind, 0, 0, fingerprint);
+      });
+    };
+    const all = parseSearchQuery("");
+    if (deps.artifacts) update("artifact", delegatedArtifactCandidates(all, true));
+    if (deps.automations) update("automation", automationCandidates(all));
+    if (deps.files) {
+      const paths = await deps.files.quickOpen("", 500);
+      update("file", paths.filter((file) => isValidRepoRelativePath(file.path)).map((file) => ({
+        kind: "file", docId: `file:${file.path}`, title: file.path, rankTitle: path.basename(file.path),
+        snippet: file.path, matchRanges: [], bm25: 0, laneId: null, laneName: null, sessionId: null,
+        updatedAt: "", deepLink: buildDeeplink({ kind: "file", path: file.path }, { form: "ade" }),
+      })));
+    }
   };
 
   const delegatedLinearCandidates = async (parsed: ParsedSearchQuery): Promise<Candidate[]> => {
@@ -1894,7 +1986,11 @@ export function createSearchService(deps: SearchServiceDeps) {
       sessionId: parsed.sessionId,
       scopeChatSessionId,
       excludeSessionContent,
-    });
+    }, args.allProjects ? {
+      includeExactTotals: false,
+      candidateLimit: Math.max(80, (limit + offset) * 2),
+      pageLimit: limit + offset,
+    } : undefined);
 
     const delegated: Candidate[] = [];
     // `session:<id>` is also an exact lookup contract, not merely an FTS
@@ -1929,8 +2025,11 @@ export function createSearchService(deps: SearchServiceDeps) {
       }
     }
     if (!parsed.sessionId) {
+      if (kinds.includes("automation") && !laneId && (args.allProjects || parsed.kinds.includes("automation") || args.kinds?.includes("automation"))) {
+        delegated.push(...automationCandidates(parsed));
+      }
       const delegatedBatches = await Promise.all([
-        kinds.includes("lane") && !laneId ? delegatedLaneCandidates(parsed, matchAll) : Promise.resolve([]),
+        kinds.includes("lane") && !laneId ? delegatedLaneCandidates(parsed, matchAll, !!args.allProjects && !parsed.kinds.length && !matchAll) : Promise.resolve([]),
         kinds.includes("file") ? delegatedFileCandidates(parsed, matchAll, laneId) : Promise.resolve([]),
         kinds.includes("artifact") && !laneId ? Promise.resolve(delegatedArtifactCandidates(parsed, matchAll)) : Promise.resolve([]),
         kinds.includes("linear") && !matchAll ? delegatedLinearCandidates(parsed) : Promise.resolve([]),
@@ -2092,6 +2191,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     /** Hook: lane commits/branches likely changed. */
     notifyLaneActivity(laneId: string): void {
       enqueue("lane-git", laneId);
+      if (deps.files || deps.artifacts || deps.automations) enqueue("palette-snapshot", "all");
     },
 
     /** Drain the ingestion queue now (tests + rebuild). */

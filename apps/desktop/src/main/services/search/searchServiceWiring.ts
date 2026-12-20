@@ -33,6 +33,7 @@ export type ProjectSearchServiceArgs = {
   transcriptsDir: string;
   chatTranscriptsDir: string;
   logger: Logger;
+  automations?: SearchServiceDeps["automations"];
   sessionService: {
     list: (args: { limit: number | null }) => TerminalSessionSummary[];
     get: (sessionId: string) => TerminalSessionSummary | null;
@@ -97,6 +98,7 @@ export function createProjectSearchService(args: ProjectSearchServiceArgs): Sear
     logger: args.logger,
     repoSlug: args.repoSlug,
     linkOwnership: args.linkOwnership,
+    automations: args.automations,
     sessions: {
       list: async () => sessionService.list({ limit: null }),
       get: async (sessionId) => sessionService.get(sessionId)

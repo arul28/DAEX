@@ -1,39 +1,50 @@
-import { useEffect, useId, useRef, useState, type CSSProperties, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import * as Popover from "@radix-ui/react-popover";
-import { AppWindow, CaretDown, Check, Folder, MagnifyingGlass } from "@phosphor-icons/react";
+import { Browsers, CaretDown, Check, MagnifyingGlass } from "@phosphor-icons/react";
+import { isAdeAvailable } from "../../lib/adeAvailability";
 import { isImeComposing } from "../../lib/imeComposition";
+import { isMac } from "../../lib/platform";
 import { cn } from "../ui/cn";
 import { Z_LAYERS } from "../ui/zLayers";
+import { TabSearchIcon } from "./TabSearchIcon";
+import { activateOpenTab } from "./openTabModel";
+import { openTabSearchTerms, useOpenTabSearch, type OpenTabRow } from "./useOpenTabSearch";
 
-type StripRef = RefObject<HTMLDivElement | null>;
+const NEW_WINDOW_KEYS = isMac ? "⌘↵" : "Ctrl+↵";
+const wantsNewWindow = (event: { metaKey: boolean; ctrlKey: boolean }) => (isMac ? event.metaKey : event.ctrlKey);
 
-type TabResult = {
-  label: string;
-  section: string;
-} & (
-  | { element: HTMLElement; current: boolean; icon?: string }
-  | { target: { windowId: number; tabId: string | null } }
-);
-
-// As in useProjectTabShortcuts, activate the actual tab so switching, busy
-// guards and remote reconnection all behave exactly like a press in the strip.
-function stripTabs(strip: HTMLDivElement) {
-  return Array.from(strip.querySelectorAll<HTMLElement>(':scope > [role="button"]'));
-}
-
-function activateTab(tab: HTMLElement) {
-  // Selecting the current tab again doesn't change the strip's layout key.
-  if (tab.dataset.state === "active") tab.scrollIntoView({ block: "nearest", inline: "center" });
-  tab.click();
-}
-
-export function ProjectTabSearch({ stripRef }: { stripRef: StripRef }) {
+/**
+ * Tab search: the strip's overflow menu. It shows while tabs are clipped or
+ * another window has tabs, and answers main's "activate this tab" for the
+ * window.
+ */
+export function ProjectTabSearch() {
   const [open, setOpen] = useState(false);
-  useEffect(() => window.ade.app.onActivateProjectTab?.((id) => {
-    const strip = stripRef.current;
-    const tab = strip && stripTabs(strip).find((entry) => entry.dataset.repositoryTabId === id);
-    if (tab) activateTab(tab);
-  }), [stripRef]);
+  const [otherWindowTabs, setOtherWindowTabs] = useState(false);
+
+  useEffect(() => {
+    const listen = window.ade.app.onActivateProjectTab;
+    if (isAdeAvailable(listen)) return listen(activateOpenTab);
+  }, []);
+
+  useEffect(() => {
+    if (!isAdeAvailable(window.ade.app.listOtherWindowTabs)) return;
+    let live = true;
+    const refresh = () => {
+      void window.ade.app.listOtherWindowTabs?.()
+        .then((windows) => {
+          if (live) setOtherWindowTabs(windows.some((entry) => entry.tabs.length > 0));
+        })
+        .catch(() => {});
+    };
+    refresh();
+    // Another window's tabs change while that window has focus.
+    window.addEventListener("focus", refresh);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
@@ -41,6 +52,8 @@ export function ProjectTabSearch({ stripRef }: { stripRef: StripRef }) {
         <button
           type="button"
           className="ade-tab-search ade-shell-control inline-flex h-5.5 w-5.5 shrink-0 items-center justify-center"
+          data-variant="ghost"
+          data-other-windows={otherWindowTabs || undefined}
           title="Search open tabs"
           aria-label="Search open tabs"
           style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
@@ -54,82 +67,70 @@ export function ProjectTabSearch({ stripRef }: { stripRef: StripRef }) {
           sideOffset={8}
           collisionPadding={8}
           aria-label="Search open tabs"
-          className="flex w-80 max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-xl border border-fg/10 bg-(color:--work-popover-bg) text-fg shadow-xl outline-none backdrop-blur-xl"
-          style={{ zIndex: Z_LAYERS.sheet, maxHeight: "min(420px, var(--radix-popover-content-available-height))" }}
+          className="flex w-72 max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-xl border border-fg/10 bg-(color:--work-popover-bg) text-fg shadow-xl outline-none backdrop-blur-xl"
+          style={{ zIndex: Z_LAYERS.sheet, maxHeight: "min(400px, var(--radix-popover-content-available-height))" }}
         >
-          <TabResults stripRef={stripRef} close={() => setOpen(false)} />
+          <TabResults close={() => setOpen(false)} />
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
   );
 }
 
-function TabResults({ stripRef, close }: { stripRef: StripRef; close: () => void }) {
+/** Rows split into runs of one window each, keeping each row's list index. */
+function sections(rows: readonly OpenTabRow[]) {
+  const out: { windowId: number | null; first: number; rows: OpenTabRow[] }[] = [];
+  rows.forEach((row, index) => {
+    const last = out[out.length - 1];
+    if (last?.windowId === row.windowId) last.rows.push(row);
+    else out.push({ windowId: row.windowId, first: index, rows: [row] });
+  });
+  return out;
+}
+
+function Highlighted({ text, terms }: { text: string; terms: string[] }) {
+  if (!terms.length) return <>{text}</>;
+  const pattern = [...terms]
+    .sort((a, b) => b.length - a.length)
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  // Split on a capture group: matches land at the odd indexes.
+  return (
+    <>
+      {text.split(new RegExp(`(${pattern})`, "gi")).map((part, i) => (i % 2
+        ? <mark key={i} className="rounded-[2px] bg-accent/20 text-inherit">{part}</mark>
+        : part))}
+    </>
+  );
+}
+
+function TabResults({ close }: { close: () => void }) {
   const listId = useId();
   const selectedRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
-  const [local, setLocal] = useState<TabResult[]>([]);
-  const [others, setOthers] = useState<TabResult[]>([]);
-  const [notice, setNotice] = useState("");
+  const { rows, activate, notice } = useOpenTabSearch(true, query);
+  const terms = openTabSearchTerms(query);
+  const selected = Math.min(index, rows.length - 1);
 
-  useEffect(() => {
-    const strip = stripRef.current;
-    if (!strip) return;
-    const update = () => setLocal(stripTabs(strip).map((element) => ({
-      label: element.getAttribute("aria-label") || element.title,
-      section: "This window",
-      element,
-      current: element.dataset.state === "active",
-      icon: element.querySelector("img")?.src,
-    })));
-    update();
-    const observer = new MutationObserver(update);
-    observer.observe(strip, { childList: true, subtree: true, attributeFilter: ["title", "aria-label", "data-state", "src"] });
-    return () => observer.disconnect();
-  }, [stripRef]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void window.ade.app.listOtherWindowTabs?.().then((windows) => {
-      if (cancelled) return;
-      setOthers(windows.flatMap(({ windowId, title, tabs }, i) => {
-        const section = `Window ${i + 2}`;
-        const entries = tabs.length ? tabs : [{ id: null, displayName: title }];
-        return entries.map(({ id, displayName }) => ({
-          label: displayName,
-          section,
-          target: { windowId, tabId: id },
-        }));
-      }));
-    }).catch(() => {
-      if (!cancelled) setNotice("Couldn’t load other windows.");
-    });
-    return () => { cancelled = true; };
-  }, []);
-
-  const needle = query.trim().toLowerCase();
-  const results = [...local, ...others].filter((row) => row.label.toLowerCase().includes(needle));
-  const selected = Math.min(index, results.length - 1);
   useEffect(() => {
     selectedRef.current?.scrollIntoView({ block: "nearest" });
-  }, [selected, query]);
+  }, [selected, rows]);
 
-  async function choose(row: TabResult) {
-    if ("element" in row) {
-      if (row.element.isConnected) activateTab(row.element);
-    } else if (!await window.ade.app.focusWindowTab?.(row.target).catch(() => false)) {
-      setOthers((rows) => rows.filter((entry) => entry !== row));
-      setNotice("That tab is no longer available.");
-      return;
+  async function choose(row: OpenTabRow, newWindow: boolean) {
+    // A switch in this window closes the menu at once: the strip shows its progress.
+    if (row.windowId === null && !newWindow) {
+      close();
+      void activate(row);
+    } else if (await activate(row, newWindow)) {
+      close();
     }
-    close();
   }
 
   return (
     <>
       <div className="flex h-10 shrink-0 items-center gap-2 border-b border-fg/10 px-3">
-        <MagnifyingGlass size={15} className="shrink-0 text-fg/60" />
+        <MagnifyingGlass size={15} className="shrink-0 text-fg/55" aria-hidden />
         <input
           role="combobox"
           aria-label="Search open tabs"
@@ -145,52 +146,70 @@ function TabResults({ stripRef, close }: { stripRef: StripRef; close: () => void
             setIndex(0);
           }}
           onKeyDown={(event) => {
-            if (isImeComposing(event) || !results.length) return;
+            if (isImeComposing(event) || !rows.length) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               const step = event.key === "ArrowDown" ? 1 : -1;
-              setIndex((selected + step + results.length) % results.length);
+              setIndex((selected + step + rows.length) % rows.length);
             } else if (event.key === "Enter") {
               event.preventDefault();
-              void choose(results[selected]!);
+              void choose(rows[selected]!, wantsNewWindow(event));
             }
           }}
         />
       </div>
       <div role="listbox" id={listId} aria-label="Open tabs" className="min-h-0 overflow-y-auto overscroll-contain p-1">
-        {results.map((row, i) => {
-          const current = "element" in row && row.current;
-          const icon = "element" in row && row.icon;
-          const project = "element" in row ? row.element.dataset.repositoryTabId : row.target.tabId;
-          return (
-            <div key={i} role="presentation">
-              {results[i - 1]?.section !== row.section && (
-                <div className="truncate px-2.5 pb-1 pt-2 text-[11px] font-semibold text-fg/55">{row.section}</div>
-              )}
-              <div
-                ref={selected === i ? selectedRef : undefined}
-                id={`${listId}-${i}`}
-                role="option"
-                aria-selected={selected === i}
-                aria-current={current || undefined}
-                aria-label={`${row.label}, ${row.section}`}
-                title={row.label}
-                className={cn("flex h-8 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[13px]", selected === i && "bg-fg/[0.08]")}
-                onPointerMove={() => setIndex(i)}
-                onClick={() => void choose(row)}
-              >
-                {icon ? <img src={icon} className="size-4 shrink-0 rounded" alt="" />
-                  : project ? <Folder size={16} className="shrink-0 text-fg/65" />
-                  : <AppWindow size={16} className="shrink-0 text-fg/65" />}
-                <span className="flex-1 truncate">{row.label}</span>
-                {current && <Check size={14} weight="bold" className="shrink-0 text-accent" />}
-              </div>
-            </div>
-          );
-        })}
-        {!results.length && !notice && <div className="p-4 text-center text-[13px] text-fg/60" role="status">No matching tabs</div>}
+        {sections(rows).map((section) => (
+          <div
+            key={section.windowId ?? "local"}
+            role="group"
+            aria-label={section.windowId == null ? "This window" : "Another window"}
+            className={section.first > 0 ? "mt-1 border-t border-fg/10 pt-1" : undefined}
+          >
+            {section.rows.map((row, offset) => {
+              const i = section.first + offset;
+              return (
+                <div
+                  key={row.key}
+                  ref={selected === i ? selectedRef : undefined}
+                  id={`${listId}-${i}`}
+                  role="option"
+                  aria-selected={selected === i}
+                  aria-current={row.current ? "true" : undefined}
+                  title={row.windowId == null ? row.label : `${row.label} · Switch to another window`}
+                  className={cn(
+                    "flex h-8 cursor-pointer items-center gap-2.5 rounded-md px-2 text-[13px] text-fg/80",
+                    selected === i && "bg-fg/[0.06] text-fg",
+                  )}
+                  onPointerMove={() => setIndex(i)}
+                  onClick={(event) => void choose(row, wantsNewWindow(event))}
+                >
+                  <TabSearchIcon row={row} />
+                  <span className={cn("min-w-0 flex-1 truncate", row.current && "font-semibold text-fg")}>
+                    <Highlighted text={row.label} terms={terms} />
+                  </span>
+                  {row.windowId != null && <Browsers size={14} className="shrink-0 text-fg/55" aria-hidden />}
+                  {row.current ? <Check size={13} weight="bold" className="shrink-0 text-accent" aria-hidden /> : null}
+                </div>
+              );
+            })}
+          </div>
+        ))}
+        {!rows.length ? (
+          <div className="px-3 py-5 text-center text-[12px] text-fg/55">
+            {query.trim() ? "No matching tabs" : "No open tabs"}
+          </div>
+        ) : null}
       </div>
-      {notice && <div role="status" className="px-3 py-2 text-xs text-fg/65">{notice}</div>}
+      <div role="status" className="flex h-7 shrink-0 items-center gap-3 border-t border-fg/10 px-3 text-[11px] text-fg/50">
+        {notice || (
+          <>
+            <span>↑↓ Move</span>
+            <span>↵ Switch</span>
+            <span>{NEW_WINDOW_KEYS} New window</span>
+          </>
+        )}
+      </div>
     </>
   );
 }

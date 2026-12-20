@@ -20,6 +20,8 @@ import { openLaneShareByGrantId } from "../laneShare/guest/laneShareOpen";
 import { shallow } from "zustand/shallow";
 import { useShallow } from "zustand/react/shallow";
 
+import { isAdeAvailable } from "../../lib/adeAvailability";
+import { landSearchResult, waitForSearchProject } from "./searchResultNavigation";
 import { AppShell } from "./AppShell";
 import {
   ACCOUNT_SETTINGS_ROUTE,
@@ -1685,7 +1687,10 @@ function CrossMachineLookupSync(): null {
  */
 const LOCAL_SESSION_LOOKUP_MS = 4_000;
 
+const SearchProofDialog = React.lazy(() => import("./SearchProofDialog").then((module) => ({ default: module.SearchProofDialog })));
+
 function AppNavigationBridge() {
+  const [proof, setProof] = React.useState<{ id: string; pin: OpenProjectBinding } | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
   const thisMachineKey = useThisMachineKey(true);
@@ -2267,7 +2272,7 @@ function AppNavigationBridge() {
         navigate(`/lanes?${params.toString()}`);
         return true;
       }
-      const commitMachineId = await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
+      const commitMachineId = options.forceLocal ? null : await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
       if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) {
         return true;
       }
@@ -2304,9 +2309,9 @@ function AppNavigationBridge() {
     }
 
     if (target.kind === "artifact") {
-      // History does not expose a stable focused-artifact URL yet; route to the
-      // local proof/history surface optimistically.
-      navigate("/history");
+      const pin = useAppStore.getState().projectBinding;
+      if (!pin) return false;
+      setProof({ id: target.artifactId, pin });
       return true;
     }
 
@@ -2470,7 +2475,7 @@ function AppNavigationBridge() {
       if (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey) {
         return true;
       }
-      const laneMachineId = lane ? null : await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
+      const laneMachineId = lane || options.forceLocal ? null : await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
       if (superseded()) return true;
       if (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey) {
         return true;
@@ -2587,6 +2592,20 @@ function AppNavigationBridge() {
       dispatchTargetRef.current(target, options),
     [],
   );
+
+  React.useEffect(() => {
+    const onSearchResult = window.ade?.app?.onOpenSearchResult;
+    if (!isAdeAvailable(onSearchResult)) return;
+    let pending: AbortController | undefined;
+    const unsubscribe = onSearchResult(async (request) => {
+      pending?.abort();
+      const controller = new AbortController();
+      pending = controller;
+      if (!await waitForSearchProject(request.pin, controller.signal) || controller.signal.aborted) return false;
+      return landSearchResult(request, (target) => dispatchLatest(target, { forceLocal: true }));
+    });
+    return () => { pending?.abort(); unsubscribe?.(); };
+  }, [dispatchLatest]);
 
   React.useEffect(() => {
     const onNavigate = window.ade?.app?.onNavigate;
@@ -2720,6 +2739,16 @@ function AppNavigationBridge() {
   }, [dispatchLatest]);
 
   const lookupSync = otherMachineLookups > 0 ? <CrossMachineLookupSync /> : null;
+  React.useEffect(() => {
+    if (proof && proof.pin.key !== projectBinding?.key) setProof(null);
+  }, [proof, projectBinding?.key]);
+  if (proof && proof.pin.key === projectBinding?.key) {
+    return (
+      <React.Suspense fallback={null}>
+        <SearchProofDialog id={proof.id} pin={proof.pin} close={() => setProof(null)} />
+      </React.Suspense>
+    );
+  }
   if (!inboundTarget) return lookupSync;
   return (
     <>

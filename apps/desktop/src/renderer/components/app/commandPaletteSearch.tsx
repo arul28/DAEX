@@ -2,7 +2,7 @@
  * Universal-search seam for the command palette: the debounced backend query
  * (`useUniversalSearch`), the pure highlight/icon/path helpers, and the entity
  * result rows. CommandPalette.tsx keeps the flat-index interleaving,
- * `activateResult`'s kind→navigate switch, and the render loop.
+ * selection, and render loop.
  */
 import React, {
   useCallback,
@@ -13,6 +13,8 @@ import React, {
 } from "react";
 import {
   Camera,
+  Folder,
+  Lightning,
   CaretDown,
   ChatCircle,
   Circle,
@@ -28,20 +30,23 @@ import type { OpenProjectBinding } from "../../../shared/types/core";
 import type {
   SearchDocKind,
   SearchMatchRange,
-  SearchResultItem,
 } from "../../../shared/types/search";
+import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
+import type { OpenTabRow } from "./useOpenTabSearch";
 import { parseDeeplink } from "../../../shared/deeplinks";
 import { relativeTimeCompact } from "../../lib/format";
 import { parseWorkSearchQuery } from "../../../shared/workSearch";
 import { cn } from "../ui/cn";
 import { isAdeAvailable } from "../../lib/adeAvailability";
-import { callEachMachine, pinKeys, useOnlineCopyPins, useTabCopyPin } from "../../state/repositoryScope";
+import { pinKeys, useOnlineCopyPins } from "../../state/repositoryScope";
+import { withMachineTimeout } from "../../state/projectMachines";
+import { belongsToCopy, searchHitKey, searchMachine, type UniversalSearchHit } from "./paletteSearchScope";
 import { useAppStore } from "../../state/appStore";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { laneMentionLabel, useLaneMentions, type LaneMention } from "../prs/state/accountLaneMentions";
 
 // Debounce before hitting the universal search backend as the user types.
-const SEARCH_DEBOUNCE_MS = 150;
+const SEARCH_DEBOUNCE_MS = 85;
 // Rows rendered per entity section before a "Show N more" affordance appears.
 export const ENTITY_SECTION_PREVIEW = 5;
 // Batch of results requested per query; enough to fill several sections at once.
@@ -49,6 +54,7 @@ const SEARCH_QUERY_LIMIT = 60;
 
 // Section order + labels for typed entity results, matching the task spec.
 const ENTITY_KIND_ORDER: SearchDocKind[] = [
+  "project",
   "chat",
   "terminal",
   "pr",
@@ -58,9 +64,12 @@ const ENTITY_KIND_ORDER: SearchDocKind[] = [
   "file",
   "linear",
   "artifact",
+  "automation",
 ];
 
 const ENTITY_KIND_LABEL: Record<SearchDocKind, string> = {
+  project: "Projects",
+  automation: "Automations",
   chat: "Chats",
   terminal: "Terminals",
   pr: "PRs",
@@ -69,10 +78,12 @@ const ENTITY_KIND_LABEL: Record<SearchDocKind, string> = {
   branch: "Branches",
   file: "Files",
   linear: "Issues",
-  artifact: "Artifacts",
+  artifact: "Proof",
 };
 
 const KIND_COLOR: Record<SearchDocKind, string> = {
+  project: "var(--color-muted-fg)",
+  automation: "var(--color-accent)",
   chat: "#c4b5fd",
   terminal: "#c4b5fd",
   pr: "#3fb950",
@@ -88,6 +99,10 @@ function KindIcon({ kind }: { kind: SearchDocKind }) {
   const color = KIND_COLOR[kind];
   const icon = (() => {
     switch (kind) {
+      case "project":
+        return <Folder size={15} />;
+      case "automation":
+        return <Lightning size={15} />;
       case "chat":
         return <ChatCircle size={15} weight="fill" />;
       case "terminal":
@@ -194,28 +209,7 @@ export function highlightRanges(
   return nodes;
 }
 
-// Recover the repo-relative file path (+ optional line anchor) from a `file`
-// result's deepLink (falling back to its doc id, which is `file:<path>` or
-// `file:<path>:<line>`).
-export function relativeFilePathForResult(
-  item: SearchResultItem,
-): { path: string; line: number | null } | null {
-  const parsed = parseDeeplink(item.deepLink);
-  if (parsed.ok && parsed.target.kind === "file") {
-    return { path: parsed.target.path, line: parsed.target.line ?? null };
-  }
-  let rest = item.id.startsWith("file:") ? item.id.slice(5) : item.id;
-  const lineMatch = rest.match(/:(\d+)$/);
-  rest = rest.replace(/:\d+$/, "");
-  return rest.length > 0
-    ? { path: rest, line: lineMatch ? Number(lineMatch[1]) : null }
-    : null;
-}
-
-/** Search hit augmented with the responding machine's binding when it isn't the tab's own copy. */
-export type UniversalSearchHit = SearchResultItem & {
-  sourcePin?: OpenProjectBinding;
-};
+export type { UniversalSearchHit } from "./paletteSearchScope";
 
 export type EntitySection = {
   kind: SearchDocKind;
@@ -240,11 +234,16 @@ export const SearchResultRow = React.memo(function SearchResultRow({
   index: number;
   /** The palette's highlight; the row re-renders only when it gains or loses it. */
   selection: PaletteSelection;
-  onActivate: (item: UniversalSearchHit) => void;
+  onActivate: (item: UniversalSearchHit, newWindow?: boolean) => void;
 }) {
   const isSelected = usePaletteRowSelected(selection, index);
-  const time = relativeTimeCompact(item.updatedAt);
-  const rawSnippet = item.snippet?.trim() ? item.snippet : "";
+  const time = item.updatedAt ? relativeTimeCompact(item.updatedAt) : null;
+  const context = [
+    item.kind === "project" ? null : item.projectName ?? item.sourcePin?.displayName,
+    item.laneName,
+    item.sourcePin?.kind === "remote" ? item.sourcePin.runtimeName : null,
+  ].filter(Boolean).join(" · ");
+  const rawSnippet = item.snippet?.trim() && item.snippet.trim() !== item.title.trim() ? item.snippet : "";
   const clipped = rawSnippet ? clipCaption(rawSnippet) : null;
   const snippet = clipped?.text ?? "";
   const snippetRanges = clipped
@@ -264,8 +263,8 @@ export const SearchResultRow = React.memo(function SearchResultRow({
           "mx-2 flex w-[calc(100%-1rem)] items-center gap-2.5 rounded-lg border border-transparent px-2.5 py-2 text-left transition-colors",
           isSelected ? "bg-fg/[0.06]" : "hover:bg-fg/[0.04]",
         )}
-        onMouseEnter={() => selection.set(index)}
-        onClick={() => onActivate(item)}
+        onPointerMove={() => selection.pick(index)}
+        onClick={(event) => onActivate(item, event.metaKey || event.ctrlKey)}
       >
         <KindIcon kind={item.kind} />
         <div className="min-w-0 flex-1">
@@ -279,9 +278,9 @@ export const SearchResultRow = React.memo(function SearchResultRow({
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {item.laneName ? (
-            <span className="max-w-[140px] truncate rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] px-1.5 py-0.5 text-[10px] text-[var(--color-muted-fg)]">
-              {item.laneName}
+          {context ? (
+            <span title={context} className="max-w-[min(30vw,200px)] truncate text-[11px] text-muted-fg">
+              {context}
             </span>
           ) : null}
           {time ? (
@@ -320,7 +319,7 @@ export const ShowMoreRow = React.memo(function ShowMoreRow({
             ? "bg-fg/[0.06] text-[var(--color-fg)]"
             : "text-[var(--color-muted-fg)] hover:bg-fg/[0.04]",
         )}
-        onMouseEnter={() => selection.set(index)}
+        onPointerMove={() => selection.pick(index)}
         onClick={() => onToggle(kind)}
       >
         <PaletteIconTile color="#a78bfa">
@@ -335,19 +334,15 @@ export const ShowMoreRow = React.memo(function ShowMoreRow({
 export type UseUniversalSearchResult = {
   loading: boolean;
   /** Chat/terminal content hits are promoted into the Work-first result group. */
-  sessionResults: SearchResultItem[];
+  sessionResults: UniversalSearchHit[];
+  partial: boolean;
+  truncated: boolean;
   sections: EntitySection[];
   flatEntities: FlatEntity[];
   expandedKinds: Set<SearchDocKind>;
   toggleExpandKind: (kind: SearchDocKind) => void;
 };
 
-/**
- * Owns the debounced `window.ade.search.query` call, its generation guard,
- * loading state, kind-grouped sections, and the expand-per-kind state. `query`
- * is the already-trimmed needle; `enabled` gates the fetch (false in project-*
- * modes or with no active project). Returns empty sections when disabled.
- */
 /**
  * A result the searching machine left without a lane name, named from the
  * account lane index: its own lane id first, else the lanes of its PR (which
@@ -373,133 +368,125 @@ export function useUniversalSearch(
   enabled: boolean,
   /** Read the repository's copies while true (the palette is open), so the first query already knows them. */
   copiesActive: boolean = enabled,
+  projectFilter?: string,
+  visibleTabs?: readonly OpenTabRow[],
 ): UseUniversalSearchResult {
-  const [results, setResults] = useState<UniversalSearchHit[] | null>(null);
-  const [totalByKind, setTotalByKind] = useState<
-    Partial<Record<SearchDocKind, number>>
-  >({});
   const [loading, setLoading] = useState(false);
   const [expandedKinds, setExpandedKinds] = useState<Set<SearchDocKind>>(
     () => new Set(),
   );
-  // Monotonic generation guard so a slow search response can never overwrite the
-  // results of a newer query.
-  const requestRef = useRef(0);
-  // Search asks every online copy of the repository (C-fan), the tab's first.
-  // A hit from another machine opens through the cross-machine Work and Lanes
-  // lists. No copy online: no call and no results.
-  const searchPins = useOnlineCopyPins(copiesActive || enabled);
-  const searchPinsRef = useRef(searchPins);
-  searchPinsRef.current = searchPins;
-  const searchPinsKey = pinKeys(searchPins);
-  const tabPinKey = useTabCopyPin()?.key ?? null;
-  const tabPinKeyRef = useRef(tabPinKey);
-  tabPinKeyRef.current = tabPinKey;
-  // One read of the account lane index each time the palette opens: a result
-  // with no lane name gets it from there (a PR's lane, on any machine).
+  // Main knows the other windows and can supply a registered local reader
+  // even on Home. One machine query already covers every project on that host.
+  const desktop = isAdeAvailable(window.ade.app.listSearchPins);
+  const [windowPins, setWindowPins] = useState<OpenProjectBinding[]>([]);
+  const [discoveryFailed, setDiscoveryFailed] = useState(false);
+  const [partial, setPartial] = useState(false);
+  const [truncated, setTruncated] = useState(false);
+  useEffect(() => {
+    const discover = window.ade.app.listSearchPins;
+    if (!copiesActive || !isAdeAvailable(discover)) return;
+    let active = true;
+    setDiscoveryFailed(false);
+    void discover().then((pins) => {
+      if (active) setWindowPins(pins);
+    }).catch(() => { if (active) setDiscoveryFailed(true); });
+    return () => { active = false; setWindowPins([]); };
+  }, [copiesActive]);
+  const copies = useOnlineCopyPins(!desktop && copiesActive);
+  const pins = useMemo(() => {
+    const unique = new Map<string, OpenProjectBinding>();
+    for (const pin of desktop ? windowPins : copies) {
+      if (!unique.has(searchMachine(pin))) unique.set(searchMachine(pin), pin);
+    }
+    return [...unique.values()].sort((a, b) => Number(a.kind === "remote") - Number(b.kind === "remote"));
+  }, [copies, desktop, windowPins]);
+  const pinsRef = useRef(pins);
+  pinsRef.current = pins;
+  const scopeKey = JSON.stringify([query, projectFilter, pinKeys(pins)]);
   const projectBinding = useAppStore((s) => s.projectBinding);
   const laneMentions = useLaneMentions(originUrlForBinding(projectBinding), copiesActive);
+  const [page, setPage] = useState<{ key: string; rows: UniversalSearchHit[] } | null>(null);
+  // Never leave the last query's destinations actionable while typing.
+  const results = enabled && page?.key === scopeKey ? page.rows : null;
 
-  // Collapse every section whenever the query changes (including on close, when
-  // the caller resets the query to ""), matching a fresh search.
   useEffect(() => {
     setExpandedKinds(new Set());
-  }, [query]);
-
-  // Debounced universal entity search. Generation-guarded so stale responses
-  // never clobber newer ones, and previously-rendered results stay visible
-  // while a fresh query is in flight (we only clear on an empty/disabled query).
-  useEffect(() => {
-    if (!enabled) {
-      requestRef.current += 1;
-      setResults(null);
-      setTotalByKind({});
+    setPartial(false);
+    setTruncated(false);
+    const sources = pinsRef.current;
+    if (!enabled || !sources.length || !isAdeAvailable(window.ade.search?.query)) {
       setLoading(false);
+      setPage(null);
       return;
     }
-    const queryApi = window.ade.search?.query;
-    // The web client has no project search: nothing to ask, so no results.
-    if (!isAdeAvailable(queryApi)) return;
-    const pins = searchPinsRef.current;
-    if (pins.length === 0) {
-      requestRef.current += 1;
-      setResults(null);
-      setTotalByKind({});
-      setLoading(false);
-      return;
-    }
-    const parsedQuery = parseWorkSearchQuery(query);
-    const backendQueries = parsedQuery.backendQueries.length > 0
-      ? parsedQuery.backendQueries
-      : [parsedQuery.backendQuery];
-    const requestId = ++requestRef.current;
+    let cancelled = false;
     setLoading(true);
-    const timeout = globalThis.setTimeout(() => {
-      void Promise.resolve()
-        .then(() => callEachMachine(
-          pins,
-          (pin) => Promise.all(
-            backendQueries.map((backendQuery) => queryApi({
-              query: backendQuery,
-              limit: SEARCH_QUERY_LIMIT,
-            }, pin)),
-          ),
-          { tabPinKey: tabPinKeyRef.current },
-        ))
-        .then((machineResults) => {
-          if (requestRef.current !== requestId) return;
-          // Every machine failed: keep the last results, as one failed call did.
-          if (machineResults.every((entry) => !entry.ok)) {
-            setLoading(false);
-            return;
-          }
-          const seen = new Set<string>();
-          const mergedResults: UniversalSearchHit[] = [];
-          const mergedTotals: Partial<Record<SearchDocKind, number>> = {};
-          for (const entry of machineResults) {
-            if (!entry.ok) continue;
-            const foreignPin = entry.pin.key !== tabPinKeyRef.current ? entry.pin : undefined;
-            const machineTotals: Partial<Record<SearchDocKind, number>> = {};
-            for (const result of entry.value) {
-              // A client without project search (the web client) answers null.
-              if (!result) continue;
-              // A synced chat or a shared PR answers from each machine: keep the first.
+    const timer = window.setTimeout(() => {
+      const liveAfter = performance.now() + 110;
+      const batches = new Map<number, UniversalSearchHit[]>();
+      const seen = new Set<string>();
+      const parsed = parseWorkSearchQuery(query);
+      const workOnly = parsed.tracked != null || parsed.filterTokens.some((t) => t.key !== "lane" && !/^kind:/i.test(t.raw));
+      const explicit = parsed.filterTokens.filter((t) => /^kind:/i.test(t.raw)).flatMap((t) => t.value.toLowerCase().split("|"));
+      const needsLive = !workOnly && (!explicit.length || explicit.some((kind) =>
+        ["lane", "file", "linear", "issue", "issues", "artifact", "automation"].includes(kind)));
+      const passes = !desktop ? [undefined] : needsLive ? ["index", "live"] as const : ["index"] as const;
+      const queries = passes.flatMap((paletteSource) => parsed.backendQueries.map((backendQuery) => ({
+        query: backendQuery, limit: SEARCH_QUERY_LIMIT,
+        ...(workOnly ? { kinds: ["chat", "terminal"] as SearchDocKind[] } : {}),
+        ...(desktop ? { allProjects: true, projectFilter, paletteSource } : {}),
+      })));
+      let cursor = 0;
+      // Limit in-flight machines and serialize multiple lane filters on a host.
+      // Each response paints independently, including while a remote is slow.
+      const worker = async () => {
+        while (!cancelled && cursor < sources.length) {
+          const index = cursor++;
+          const pin = sources[index]!;
+          const rows: UniversalSearchHit[] = [];
+          batches.set(index, rows);
+          let firstLive = true;
+          for (const args of queries) {
+            if (cancelled) return;
+            if (args.paletteSource === "live" && firstLive) {
+              firstLive = false;
+              // Let a burst of typing settle before asking for file contents.
+              const remaining = liveAfter - performance.now();
+              if (remaining > 0) await new Promise<void>((resume) => window.setTimeout(resume, remaining));
+              if (cancelled) return;
+            }
+            try {
+              const pending = window.ade.search.query(args, pin);
+              const result = await withMachineTimeout(pending, pin.displayName);
+              if (cancelled) return;
+              if (!result) break;
+              if (result.projectsUnavailable?.length) setPartial(true);
+              if (result.resultsTruncated || result.nextCursor) setTruncated(true);
               for (const item of result.results) {
-                const key = `${item.kind}:${item.id}`;
+                const hit = { ...item, sourcePin: pin };
+                const key = searchHitKey(hit);
                 if (seen.has(key)) continue;
                 seen.add(key);
-                mergedResults.push(foreignPin ? { ...item, sourcePin: foreignPin } : item);
+                rows.push(hit);
               }
-              for (const [kind, total] of Object.entries(result.totalByKind)) {
-                if (typeof total !== "number") continue;
-                const searchKind = kind as SearchDocKind;
-                machineTotals[searchKind] = (machineTotals[searchKind] ?? 0) + total;
-              }
-            }
-            // Machines share most rows, so a kind's total is the largest one
-            // machine reports; "show more" never promises rows it cannot show.
-            for (const [kind, total] of Object.entries(machineTotals)) {
-              const searchKind = kind as SearchDocKind;
-              mergedTotals[searchKind] = Math.max(mergedTotals[searchKind] ?? 0, total ?? 0);
+              setPage({ key: scopeKey, rows: sources.flatMap((_, i) => batches.get(i) ?? []) });
+            } catch {
+              if (!cancelled) setPartial(true);
             }
           }
-          setResults(mergedResults);
-          setTotalByKind(mergedTotals);
-          setLoading(false);
-        })
-        .catch(() => {
-          if (requestRef.current !== requestId) return;
-          // Keep the last results rather than blanking the surface on error.
-          setLoading(false);
-        });
+        }
+      };
+      void Promise.all(Array.from({ length: Math.min(4, sources.length) }, worker))
+        .finally(() => { if (!cancelled) setLoading(false); });
     }, SEARCH_DEBOUNCE_MS);
     return () => {
-      globalThis.clearTimeout(timeout);
+      cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [enabled, query, searchPinsKey]);
+  }, [enabled, projectFilter, query, scopeKey]);
 
   // Group results by kind (preserving backend order within each kind) into the
-  // fixed section order, carrying the pre-limit total for the "show more" copy.
+  // fixed section order. Counts cover only rows available to expand.
   const sections = useMemo<EntitySection[]>(() => {
     if (!results || results.length === 0) return [];
     const byLaneId = new Map<string, LaneMention>();
@@ -508,7 +495,14 @@ export function useUniversalSearch(
     }
     const byKind = new Map<SearchDocKind, UniversalSearchHit[]>();
     for (const found of results) {
-      const item = withIndexedLaneName(found, byLaneId, laneMentions.byPr);
+      // An already visible tab covers this exact checkout. Keep other
+      // machines and checkouts with the same display name.
+      if (found.kind === "project" && visibleTabs?.length) {
+        const key = found.sourcePin?.kind === "remote" && found.projectId
+          ? remoteProjectBindingKey(found.sourcePin.targetId, found.projectId) : found.projectRoot;
+        if (key && visibleTabs.some((row) => row.copyKey === key)) continue;
+      }
+      const item = belongsToCopy(found, projectBinding) ? withIndexedLaneName(found, byLaneId, laneMentions.byPr) : found;
       // Work owns chat/terminal result presentation. Keeping these rows in the
       // generic entity sections made content hits appear below commands and
       // created a second copy of a cached Work row.
@@ -521,16 +515,24 @@ export function useUniversalSearch(
     for (const kind of ENTITY_KIND_ORDER) {
       const rows = byKind.get(kind);
       if (!rows || rows.length === 0) continue;
-      const reportedTotal = totalByKind[kind] ?? rows.length;
       next.push({
         kind,
         label: ENTITY_KIND_LABEL[kind],
         rows,
-        total: Math.max(rows.length, reportedTotal),
+        total: rows.length,
       });
     }
-    return next;
-  }, [laneMentions.byPr, laneMentions.mentions, results, totalByKind]);
+    const text = parseWorkSearchQuery(query).terms.join(" ").toLowerCase();
+    if (!text) return next;
+    const score = (row: UniversalSearchHit) => {
+      const title = row.title.toLowerCase();
+      if (title === text || (row.kind === "pr" && title.startsWith(text + " "))) return 3;
+      if (title.startsWith(text)) return 2;
+      return title.includes(text) ? 1 : 0;
+    };
+    for (const section of next) section.rows.sort((a, b) => score(b) - score(a));
+    return next.sort((a, b) => score(b.rows[0]!) - score(a.rows[0]!));
+  }, [laneMentions.byPr, laneMentions.mentions, results, projectBinding, query, visibleTabs]);
 
   // Flattened, keyboard-navigable sequence of entity rows + show-more rows,
   // continuing after the command items in the shared flat index.
@@ -574,6 +576,8 @@ export function useUniversalSearch(
 
   return {
     loading,
+    partial: partial || discoveryFailed,
+    truncated,
     sessionResults,
     sections,
     flatEntities,

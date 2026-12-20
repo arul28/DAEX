@@ -9,12 +9,13 @@ const TAB_STRIP_EDGE_PX = 20;
  * are clipped (CSS fades them), brings the active tab into view whenever
  * `layoutKey` changes, and lets a plain mouse wheel scroll it too; trackpads
  * and shift-wheel already scroll it natively. Attributes are written straight
- * to the DOM so scrolling never re-renders the top bar.
+ * to the DOM so scrolling never re-renders the top bar. Returns the reveal, for
+ * a switch that keeps the same tab in front (tab search picking it again).
  */
 export function useProjectTabStripOverflow(
   stripRef: RefObject<HTMLDivElement | null>,
   layoutKey: string,
-): void {
+): () => void {
   const pressedRef = useRef(false);
 
   const syncEdges = useCallback(() => {
@@ -102,4 +103,6 @@ export function useProjectTabStripOverflow(
     observer.observe(strip);
     return () => observer.disconnect();
   }, [layoutKey, revealActiveTab, stripRef, syncEdges]);
+
+  return revealActiveTab;
 }
