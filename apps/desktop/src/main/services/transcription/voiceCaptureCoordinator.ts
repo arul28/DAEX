@@ -402,6 +402,7 @@ function createOwnerHandle(
 export function registerVoiceCaptureIpc(args: {
   logger: Logger;
   windows: () => BrowserWindow[];
+  removeModel: () => Promise<void>;
   focusWindow: (win: BrowserWindow) => void;
 }): {
   getState: () => VoiceCaptureState | null;
@@ -426,8 +427,22 @@ export function registerVoiceCaptureIpc(args: {
     logger: args.logger,
   });
 
+  // Capture spans windows, including time spent recording before the first
+  // transcription reaches the worker. Keep capture and uninstall exclusive.
+  let removingModel = false;
+  handle(IPC.transcriptionRemoveModel, async () => {
+    if (coordinator.getState()) throw new Error("Finish dictation before removing the speech model.");
+    if (removingModel) throw new Error("The speech model is already being removed.");
+    removingModel = true;
+    try {
+      await args.removeModel();
+    } finally {
+      removingModel = false;
+    }
+  });
+
   handle(IPC.transcriptionCaptureClaim, (event, rawId: unknown): boolean =>
-    coordinator.claim(rawId, createOwnerHandle(event.sender, args.focusWindow)),
+    !removingModel && coordinator.claim(rawId, createOwnerHandle(event.sender, args.focusWindow)),
   );
 
   handle(IPC.transcriptionCaptureGetState, (): VoiceCaptureState | null =>
@@ -450,6 +465,7 @@ export function registerVoiceCaptureIpc(args: {
   return {
     getState: coordinator.getState,
     dispose: () => {
+      ipcMain.removeHandler(IPC.transcriptionRemoveModel);
       ipcMain.removeHandler(IPC.transcriptionCaptureClaim);
       ipcMain.removeHandler(IPC.transcriptionCaptureGetState);
       ipcMain.removeListener(IPC.transcriptionCaptureUpdate, onUpdate);

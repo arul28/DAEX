@@ -9,6 +9,7 @@ import {
   type HeicConversionErrorCode,
 } from "../../../shared/types/chat";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import { withAttachmentRetry } from "../../lib/attachmentRetry";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { rememberDraftAttachmentSource } from "./draftAttachmentSources";
 import { holdAttachmentBytes } from "./heldChatAttachments";
@@ -137,6 +138,14 @@ export class AttachmentConversionError extends Error {
   }
 }
 
+export async function uploadChatAttachment<T extends { path: string }>(
+  pin: OpenProjectBinding | null | undefined,
+  save: (pin: OpenProjectBinding) => Promise<T>,
+  canRetry?: () => boolean,
+): Promise<T> {
+  return withAttachmentRetry(() => withChatPin(pin, save), pin ? canRetry : undefined);
+}
+
 /**
  * The bytes leg of {@link planAttachmentStaging}: read the file in the
  * renderer, convert it first when the host cannot read the format, and hand the
@@ -159,6 +168,7 @@ export async function stageAttachmentBytesFromFile(args: {
   /** The pane's chat API; the project chat domain when omitted. */
   api?: Pick<Window["ade"]["agentChat"], "saveTempAttachment">;
   holdOnDevice?: boolean;
+  canRetry?: () => boolean;
 }): Promise<StagedAttachment> {
   const buffer = await args.file.arrayBuffer();
   let filename = normalizeImageAttachmentFilename(args.filename, args.file.type);
@@ -193,7 +203,8 @@ export async function stageAttachmentBytesFromFile(args: {
     }
     return { path: heldPath, mimeType, previewDataUrl };
   }
-  const { path } = await withChatPin(args.pin, (chatPin) => (args.api ?? window.ade.agentChat).saveTempAttachment({ data, filename }, chatPin));
+  const { path } = await uploadChatAttachment(args.pin, (chatPin) =>
+    (args.api ?? window.ade.agentChat).saveTempAttachment({ data, filename }, chatPin), args.canRetry);
   // Kept so a draft that moves to another machine can save it there again.
   rememberDraftAttachmentSource(path, { kind: "bytes", data, filename });
   return { path, mimeType, previewDataUrl };

@@ -585,6 +585,7 @@ export type LaneReclaimBlockReason =
   | "symlink_path"
   | "active_work"
   | "dirty_worktree"
+  | "ignored_files"
   | "unmerged_work";
 
 export type LaneReclaimRisk = LaneDeleteRisk & {
@@ -600,9 +601,12 @@ export type LaneReclaimRisk = LaneDeleteRisk & {
    * its git metadata is gone. Reclaim finishes removing it.
    */
   finishRemoval?: boolean;
+  /** Identifies the ignored files covered by the existing RECLAIM confirmation. */
+  ignoredFilesReview?: string;
   blockedReasons: Array<{
     code: LaneReclaimBlockReason;
     message: string;
+    detail?: string;
     disposition: "blocked" | "confirmation_required";
   }>;
   lastFailure: string | null;
@@ -613,6 +617,8 @@ export type ArchiveAndReclaimLaneArgs = {
   laneId: string;
   /** Required for every reclaim so a stale or accidental action cannot remove files. */
   confirmation: "RECLAIM";
+  /** From the single-lane preview. Never supplied by automatic or bulk cleanup. */
+  ignoredFilesReview?: string;
   /** Allows confirmed removal of uncommitted files. Never used by scheduled cleanup. */
   forceDirty?: boolean;
 };

@@ -255,7 +255,7 @@ function ManageLaneRenameControls({
         </div>
       </div>
       {duplicateLane ? (
-        <div className="text-xs text-red-300">A lane named &quot;{duplicateLane.name}&quot; already exists.</div>
+        <div className="text-xs text-red-300">A lane named &quot;{laneDisplayName(duplicateLane)}&quot; already exists.</div>
       ) : null}
       {renameError ? (
         <Banner
@@ -683,6 +683,7 @@ export function ManageLaneDialog({
       const args = {
         laneId: singleLane.id,
         confirmation: "RECLAIM" as const,
+        ignoredFilesReview: reclaimRisk.ignoredFilesReview,
         ...(reclaimRisk.dirty && discardDirtyConfirmed ? { forceDirty: true } : {}),
       };
       await window.ade.lanes.archiveAndReclaim(args, requireLanePin(runtimePin));
@@ -883,7 +884,12 @@ export function ManageLaneDialog({
                     {reclaimRisk?.blockedReasons.map((reason) => (
                       <Banner
                         key={reason.code}
-                        model={{ id: `lane-reclaim-blocked-${reason.code}`, tone: "warning", title: reason.message }}
+                        model={{
+                          id: `lane-reclaim-blocked-${reason.code}`,
+                          tone: "warning",
+                          title: reason.message,
+                          detail: reason.detail && <span data-ph-mask="">{reason.detail}</span>,
+                        }}
                         layout="inline"
                         style={{ marginTop: 8 }}
                       />

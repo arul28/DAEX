@@ -149,7 +149,7 @@ import { COMMIT_STATUS_APP_SLUG, rollupChecks, rollupPrChecks } from "../../../s
 import { describeAutoMergeFailure } from "../../../shared/prAutoMerge";
 import { classifyPrAuthor } from "../../../shared/prBotIdentity";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
-import { resolvePrNextStepFromStatus } from "../../../shared/prNextStep";
+import { latestReviewOpinionByLogin, resolvePrNextStepFromStatus } from "../../../shared/prNextStep";
 import type { ChecksRollup, ChecksRollupCheckRun, ChecksRollupCommitStatus } from "../../../shared/prChecksRollup";
 import { createRequiredChecksResolver } from "./requiredChecks";
 import { isPrNews } from "./prNews";
@@ -7630,14 +7630,24 @@ export function createPrService({
     });
     const checksStatus = checksRollup.status;
     const visibility = mergeState ? null : await fetchPrVisibility(repo, prNumber);
+    const reviewDecision = mergeState ? mergeState.reviewDecision : visibility?.reviewDecision;
     const reviewStatus = computeReviewStatus({
-      reviewDecision: mergeState ? mergeState.reviewDecision : visibility?.reviewDecision,
+      reviewDecision,
       ...(visibility?.verdictKnown === false ? { verdictUnavailable: { previousStatus: getRowById(prId)?.review_status } } : {}),
       reviewsUnavailable: reviewsFetchFailed,
       requestedReviewers,
       requestedTeams,
       reviewStatesByUser,
     });
+    // Read both facts together. In particular, the unmapped PR pane can have
+    // a fresh merge box and an old timeline. Never cache a viewer-specific "you".
+    const pendingReviewApprovers = nextState === "open" && reviewDecision === "review_required"
+      && reviewStatus === "requested" && !reviewsFetchFailed
+      && !(mergeState?.headSha && restHeadSha && mergeState.headSha !== restHeadSha)
+      ? [...latestReviewOpinionByLogin(reviews.filter((review) => !review.reviewerIsBot)).values()]
+        .filter(({ state }) => state === "approved")
+        .map(({ login }) => login)
+      : [];
     const behindBaseBy = compare.behindBy;
 
     const mergeStateStatus = mergeState?.mergeStateStatus ?? null;
@@ -7670,6 +7680,7 @@ export function createPrService({
         behindBaseBy,
         mergeStateStatus,
         reviewDecision: mergeState?.reviewDecision ?? undefined,
+        ...(pendingReviewApprovers.length ? { pendingReviewApprovers } : {}),
         approvalsCount: mergeState?.approvalsCount ?? null,
         requiredApprovals: mergeState?.requiredApprovals ?? null,
         mergeabilityComputing,

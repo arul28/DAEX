@@ -1,107 +1,160 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
+import { GITHUB_ORIGIN_UNKNOWN_MESSAGE } from "../../../shared/githubRemote";
+import type { GitHubRemoteStatus, GitHubRepoRef } from "../../../shared/types/git";
+import { resolveGitExecutable, runGit } from "../git/git";
+import { GIT_ENGLISH_MESSAGES_ENV, GIT_PROJECT_ENV } from "../git/gitReadEnv";
+import { GIT_REPO_CACHE_STABLE_TTL_MS } from "../git/gitRepoCache";
+import type { Logger } from "../logging/logger";
+import { resolveCanonicalGitOrigin, resolveGithubRepoRef } from "./githubSshAlias";
 
-/**
- * The project's `origin` URL read straight from its git config files, with no
- * process started. For synchronous paths (a chat's environment is built
- * synchronously) that cannot wait for `git remote get-url`. Handles a linked
- * worktree (`.git` file, `commondir`) and `config.worktree`.
- */
+type Origin = Omit<GitHubRemoteStatus, "projectRoot">;
 
-/** A git config value: a quoted one without its quotes, an unquoted one up to a comment. */
-function gitConfigValue(raw: string): string {
-  const quoted = raw.match(/^"((?:[^"\\]|\\.)*)"/);
-  if (quoted) return quoted[1]!.replace(/\\(.)/g, "$1").trim();
-  return raw.replace(/\s*[#;].*$/, "").trim();
+function readSmallFile(file: string): string | null {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile() || stat.size > 256 * 1024) throw new Error("Unexpected Git config file");
+  return fs.readFileSync(file, "utf8");
 }
 
-/**
- * The first value of `key` in the first matching section of one config file,
- * or null. A key with no `=` is git's shorthand for true.
- */
-function readGitConfigValue(
-  configPath: string,
-  isSection: (name: string) => boolean,
-  key: string,
-): string | null {
+/** Reuse a status only for a simple, unchanged checkout. Never interpret URLs here. */
+function configKey(root: string, git: string, checkIncludes = false): string | null {
+  const env = process.env;
+  if (!root || env.GIT_CONFIG_PARAMETERS || env.GIT_CONFIG_COUNT) return null;
   try {
-    // Reading a FIFO here would freeze the whole process.
-    if (!fs.statSync(configPath, { throwIfNoEntry: false })?.isFile()) return null;
-    const raw = fs.readFileSync(configPath, "utf8");
-    const keyLine = new RegExp(`^\\s*${key}\\s*(?:=\\s*(.*?))?\\s*$`, "i");
-    let inSection = false;
-    for (const line of raw.split(/\r?\n/)) {
-      // A section header may carry a trailing comment.
-      const section = line.match(/^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/);
-      if (section) {
-        inSection = isSection(section[1]?.trim() ?? "");
+    const dotGit = path.join(root, ".git");
+    let gitDir = dotGit;
+    const stat = fs.statSync(dotGit, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (!stat.isDirectory()) {
+      const match = /^gitdir: (.+)$/.exec(readSmallFile(dotGit)?.trim() ?? "");
+      if (!match) return null;
+      gitDir = path.resolve(root, match[1]!);
+    }
+    const common = path.resolve(gitDir, readSmallFile(path.join(gitDir, "commondir"))?.trim() || ".");
+    const home = env.HOME || os.homedir();
+    const files = [
+      path.join(common, "config"),
+      path.join(gitDir, "config.worktree"),
+      ...(env.GIT_CONFIG_GLOBAL ? [path.resolve(root, env.GIT_CONFIG_GLOBAL)] : [
+        path.join(home, ".gitconfig"),
+        path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "git", "config"),
+      ]),
+    ];
+    if (!/^(1|yes|true|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? "")) {
+      if (env.GIT_CONFIG_SYSTEM) files.push(path.resolve(root, env.GIT_CONFIG_SYSTEM));
+      else {
+        if (!path.isAbsolute(git)) return null;
+        // Git for Windows can run from Git/cmd or Git/<build>/bin.
+        const prefix = path.dirname(path.dirname(git));
+        files.push(path.join(prefix, "etc", "gitconfig"));
+        if (process.platform === "win32") {
+          files.push(path.join(prefix, "..", "etc", "gitconfig"));
+          if (env.ProgramData) files.push(path.join(env.ProgramData, "Git", "config"));
+        } else files.push("/etc/gitconfig");
+      }
+    }
+    const stamps: string[] = [];
+    for (const file of files) {
+      const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!stat) {
+        if (file === files[0]) return null;
+        stamps.push("-");
         continue;
       }
-      if (!inSection) continue;
-      const match = line.match(keyLine);
-      if (!match) continue;
-      if (match[1] === undefined) return "true";
-      const value = gitConfigValue(match[1]);
-      if (value) return value;
+      // Inspect the files once on cache fill. An include can change without
+      // touching the parent file, even on a branch switch.
+      if (checkIncludes) {
+        const text = readSmallFile(file);
+        if (text == null || /\[\s*include/i.test(text)) return null;
+      }
+      stamps.push(`${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`);
     }
-    return null;
+    return JSON.stringify([files, stamps]);
   } catch {
     return null;
   }
 }
 
-/** The section name ("remote") is case-insensitive; the subsection ("origin") is not. */
-const isOriginRemote = (name: string): boolean => /^[Rr][Ee][Mm][Oo][Tt][Ee]\s+"origin"$/.test(name);
+// A file can name a valid GitHub URL that Git resets or rewrites. Only Git
+// supplies the target. A chat can ask for an already verified owner without
+// waiting for Git or starting a synchronous process.
+export function createGithubOriginReader(projectRoot: string, logger?: Pick<Logger, "warn">, timeoutMs = 8_000) {
+  let git = "";
+  let cached: { key: string; origin: Origin; until: number; sessionOnly: boolean } | null = null;
+  let pending: { key: string | null; work: Promise<Origin> } | null = null;
+  let warned = false;
 
-function resolveGitDir(projectRoot: string): string | null {
-  try {
-    const gitPath = path.join(projectRoot, ".git");
-    if (!fs.existsSync(gitPath)) return null;
-    const stat = fs.statSync(gitPath);
-    if (stat.isDirectory()) return gitPath;
-    if (!stat.isFile()) return null;
-    const raw = fs.readFileSync(gitPath, "utf8");
-    const match = raw.match(/^gitdir:\s*(.+)\s*$/im);
-    if (!match?.[1]) return null;
-    return path.resolve(projectRoot, match[1].trim());
-  } catch {
-    return null;
-  }
-}
+  const lookup = async (): Promise<Origin> => {
+    const result = await runGit(["remote", "get-url", "origin"], {
+      cwd: projectRoot, timeoutMs, maxOutputBytes: 64 * 1024, env: { ...GIT_PROJECT_ENV, ...GIT_ENGLISH_MESSAGES_ENV },
+    });
+    if (result && !result.timedOut && !result.stdoutTruncated && result.exitCode === 0) {
+      const url = result.stdout.trim();
+      const repo = url ? await resolveGithubRepoRef(url) : null;
+      // Leave failed alias lookups on the SSH resolver's short retry timer.
+      if (!repo && url && resolveCanonicalGitOrigin(url, { lookup: "cached" }).lookupFailed) {
+        return { repo: null, hasOrigin: true, originUnknown: true };
+      }
+      warned = false;
+      return { repo, hasOrigin: Boolean(url) };
+    }
+    if (result && !result.timedOut && (
+      result.exitCode === 2 || /no such remote/i.test(result.stderr)
+      || (/not a git repository/i.test(result.stderr) && !fs.existsSync(path.join(projectRoot, ".git")))
+    )) {
+      warned = false;
+      return { repo: null, hasOrigin: false };
+    }
+    return unknown(result);
+  };
 
-function resolveCommonGitDir(gitDir: string): string {
-  try {
-    const commonDirPath = path.join(gitDir, "commondir");
-    if (!fs.existsSync(commonDirPath)) return gitDir;
-    const raw = fs.readFileSync(commonDirPath, "utf8").trim();
-    if (!raw) return gitDir;
-    return path.resolve(gitDir, raw);
-  } catch {
-    return gitDir;
-  }
-}
+  const unknown = (result?: { exitCode: number; timedOut?: boolean }): Origin => {
+    if (!warned) {
+      warned = true;
+      logger?.warn("github.origin_read_failed", { exitCode: result?.exitCode, timedOut: result?.timedOut === true });
+    }
+    return { repo: null, hasOrigin: false, originUnknown: true };
+  };
 
-export function readOriginUrlFromGitConfig(projectRoot: string): string | null {
-  const gitDir = resolveGitDir(projectRoot);
-  if (!gitDir) return null;
-  const commonGitDir = resolveCommonGitDir(gitDir);
-  // Git reads config.worktree only with extensions.worktreeConfig on.
-  const worktreeConfig = readGitConfigValue(
-    path.join(commonGitDir, "config"),
-    (name) => name.toLowerCase() === "extensions",
-    "worktreeConfig",
-  );
-  const worktreeConfigOn = /^(true|yes|on|1)$/i.test(worktreeConfig ?? "");
-  return (
-    (worktreeConfigOn ? readGitConfigValue(path.join(gitDir, "config.worktree"), isOriginRemote, "url") : null) ??
-    readGitConfigValue(path.join(commonGitDir, "config"), isOriginRemote, "url") ??
-    readGitConfigValue(path.join(gitDir, "config"), isOriginRemote, "url")
-  );
-}
+  const read = async (fresh = false): Promise<Origin> => {
+    if (!git) git = await resolveGitExecutable().catch(() => "");
+    const key = configKey(projectRoot, git);
+    if (!fresh && cached && !cached.sessionOnly && cached.key === key && cached.until > Date.now()) return cached.origin;
+    if (!fresh && pending?.key === key) return pending.work;
+    cached = null;
+    const current = { key, work: lookup().catch(() => unknown()) };
+    pending = current;
+    try {
+      const origin = await current.work;
+      if (pending === current && key && !origin.originUnknown) {
+        const checked = configKey(projectRoot, git, true);
+        if (checked === key) {
+          cached = { key, origin, until: Date.now() + GIT_REPO_CACHE_STABLE_TTL_MS, sessionOnly: false };
+        } else if (!checked && origin.repo && configKey(projectRoot, git) === key) {
+          // Includes can change independently. Keep only a brief hint for
+          // synchronous chats without a live shim. All Git reads still refresh.
+          cached = { key, origin, until: Date.now() + 30_000, sessionOnly: true };
+        }
+      }
+      return origin;
+    } finally {
+      if (pending === current) pending = null;
+    }
+  };
 
-/** The GitHub owner of the project's `origin`, from its git config alone; null when it does not say. */
-export function peekGithubRepoOwnerFromGitConfig(projectRoot: string): string | null {
-  const originUrl = readOriginUrlFromGitConfig(projectRoot);
-  return originUrl ? githubRepoRefFromRemoteUrl(originUrl)?.owner ?? null : null;
+  return {
+    read,
+    peekOwner: (allowSessionHint = false) => cached && (!cached.sessionOnly || allowSessionHint)
+      && cached.until > Date.now() && configKey(projectRoot, git) === cached.key
+      ? cached.origin.repo?.owner ?? null : null,
+    // A write with an inferred target always asks Git again, even during a poll.
+    async getRepoOrThrow(): Promise<GitHubRepoRef> {
+      const origin = await read(true);
+      if (origin.originUnknown) throw new Error(GITHUB_ORIGIN_UNKNOWN_MESSAGE);
+      if (!origin.repo) throw new Error("Unable to detect GitHub repo from git remote 'origin'.");
+      return origin.repo;
+    },
+  };
 }

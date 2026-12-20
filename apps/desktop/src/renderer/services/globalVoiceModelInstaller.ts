@@ -16,7 +16,7 @@
  * push the new state and the mic enables everywhere immediately; no app restart.
  */
 
-export type VoiceModelPhase = "idle" | "downloading" | "installed" | "error";
+export type VoiceModelPhase = "idle" | "downloading" | "installed" | "removing" | "error";
 
 export interface VoiceModelInstallState {
   phase: VoiceModelPhase;
@@ -24,6 +24,7 @@ export interface VoiceModelInstallState {
   binaryInstalled: boolean;
   /** Downloaded model present on disk. */
   modelInstalled: boolean;
+  removableModelBytes?: number;
   receivedBytes: number;
   totalBytes: number | null;
   error: string | null;
@@ -58,6 +59,8 @@ class VoiceModelInstaller {
   private readonly listeners = new Set<Listener>();
   private progressUnsub: (() => void) | null = null;
   private refreshing = false;
+  private refreshVersion = 0;
+  private unsubscribeChanges?: () => void;
   private inFlight: Promise<void> | null = null;
 
   getState(): VoiceModelInstallState {
@@ -65,9 +68,16 @@ class VoiceModelInstaller {
   }
 
   subscribe(listener: Listener): () => void {
+    if (!this.listeners.size) {
+      this.unsubscribeChanges = window.ade?.transcription?.onModelChanged?.(() => void this.refresh(true));
+    }
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+      if (!this.listeners.size) {
+        this.unsubscribeChanges?.();
+        this.unsubscribeChanges = undefined;
+      }
     };
   }
 
@@ -87,16 +97,18 @@ class VoiceModelInstaller {
    * clobbers an in-flight download. Marks `probed` so consumers can distinguish
    * "unknown" from "known absent".
    */
-  async refresh(): Promise<void> {
+  async refresh(force = false): Promise<void> {
     const api = window.ade?.transcription;
     if (!api?.status) {
       this.set({ binaryInstalled: false, modelInstalled: false, probed: true });
       return;
     }
-    if (this.refreshing) return;
+    if (this.refreshing && !force) return;
+    const version = ++this.refreshVersion;
     this.refreshing = true;
     try {
       const status = await api.status();
+      if (version !== this.refreshVersion || this.state.phase === "removing") return;
       const modelInstalled = Boolean(status.modelInstalled);
       // Never downgrade an in-flight download or a sticky error; otherwise
       // reflect on-disk presence.
@@ -111,13 +123,35 @@ class VoiceModelInstaller {
       this.set({
         binaryInstalled: Boolean(status.binaryInstalled),
         modelInstalled,
+        removableModelBytes: api.removeModel && !status.downloading ? status.removableModelBytes : undefined,
         phase,
         probed: true,
       });
     } catch {
       // Best-effort probe — leave prior state intact on failure.
     } finally {
-      this.refreshing = false;
+      if (version === this.refreshVersion) this.refreshing = false;
+    }
+  }
+
+  async remove(): Promise<void> {
+    const api = window.ade?.transcription;
+    if (!api?.removeModel || this.state.phase !== "installed" || !this.state.removableModelBytes) {
+      throw new Error("The download has changed. Check the speech model and try again.");
+    }
+    this.set({ phase: "removing" });
+    try {
+      await api.removeModel();
+      this.set({
+        phase: "idle", modelInstalled: false, removableModelBytes: undefined,
+        error: null, receivedBytes: 0, totalBytes: null,
+      });
+    } catch (error) {
+      this.set({ phase: "installed" });
+      throw error;
+    } finally {
+      // Recheck even after failure or a lost reply, including the dev fallback.
+      await this.refresh(true);
     }
   }
 
@@ -177,6 +211,7 @@ class VoiceModelInstaller {
         this.set({
           phase: "installed",
           modelInstalled: next?.modelInstalled ?? true,
+          removableModelBytes: api.removeModel ? next.removableModelBytes : undefined,
           binaryInstalled: next?.binaryInstalled ?? this.state.binaryInstalled,
           probed: true,
           error: null,

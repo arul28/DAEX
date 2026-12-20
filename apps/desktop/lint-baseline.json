@@ -832,9 +832,6 @@
     "apps/desktop/src/renderer/components/lanes/LaneGitActionsPane.tsx": {
       "ade-ui/no-pin-object-effect-dep": 5
     },
-    "apps/desktop/src/renderer/components/lanes/ManageLaneDialog.tsx": {
-      "ade-ui/no-raw-lane-name": 1
-    },
     "apps/desktop/src/renderer/components/lanes/laneCatchUp.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
@@ -914,9 +911,6 @@
     },
     "apps/desktop/src/renderer/components/settings/health/useHealthData.ts": {
       "ade-ui/no-pin-object-effect-dep": 3
-    },
-    "apps/desktop/src/renderer/components/settings/lanes/useLaneReclaim.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/settings/providers/accounts/ProviderAccountsPanel.tsx": {
       "ade-ui/no-pin-object-effect-dep": 4

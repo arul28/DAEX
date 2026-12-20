@@ -3287,6 +3287,7 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
           laneId,
           confirmation: "RECLAIM",
           ...(args.forceDirty === true ? { forceDirty: true } : {}),
+          ...(typeof args.ignoredFilesReview === "string" ? { ignoredFilesReview: args.ignoredFilesReview } : {}),
         },
         {
           onArchived: () => releaseLaneRuntimeResources(runtime, laneId),

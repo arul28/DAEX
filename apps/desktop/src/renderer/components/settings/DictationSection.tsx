@@ -1,10 +1,14 @@
 import React from "react";
-import { CheckCircle, DownloadSimple } from "@phosphor-icons/react";
+import { DownloadSimple } from "@phosphor-icons/react";
 import { useAppStore } from "../../state/appStore";
 import type { UseVoiceModelInstall } from "../../hooks/useVoiceModelInstall";
 import { VOICE_MODEL_SIZE_LABEL } from "../../services/globalVoiceModelInstaller";
 import { ModernRow, ModernRows, SettingsToggle } from "./primitives";
 import { Banner } from "../ui/notice";
+import { useDictation } from "../../services/globalVoiceRecorder";
+import { ipcErrorMessage } from "../../lib/format";
+import { confirmDialog } from "../ui/dialog";
+import { showToast } from "../app/toast/toastStore";
 
 function formatMb(bytes: number): string {
   return `${Math.round(bytes / 1024 / 1024)} MB`;
@@ -27,6 +31,41 @@ export function DictationSection({ install }: { install: UseVoiceModelInstall })
   const isDownloading = install.phase === "downloading";
   const isWarmingUp = isDownloading && install.warmingUp;
   const alreadyInstalled = install.modelInstalled && !isDownloading;
+  const capturing = useDictation((state) => Boolean(state.capture));
+  const removing = install.phase === "removing";
+  const size = install.removableModelBytes ? formatMb(install.removableModelBytes) : null;
+  const showModel = voiceInputEnabled || isDownloading || Boolean(size);
+  const installedHint = voiceInputEnabled ? "Ready for offline dictation" : "Saved on this computer";
+  const modelHint = removing ? size : alreadyInstalled
+    ? capturing && size
+      ? "Finish dictation before removing the model."
+      : [size, installedHint].filter(Boolean).join(" · ")
+    : isDownloading
+      ? "Keeps going if you leave Settings."
+      : "About " + VOICE_MODEL_SIZE_LABEL + " · Works offline";
+
+  const remove = async () => {
+    if (!size || removing || capturing) return;
+    const confirmed = await confirmDialog({
+      title: "Remove the speech model?",
+      message: "Free " + size + " on this computer. You’ll need to download the model again before you can dictate. Your chats and drafts won’t change.",
+      confirmLabel: "Remove model",
+      cancelLabel: "Cancel",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    try {
+      await install.remove();
+      showToast({ tone: "success", title: "Speech model removed", message: "Download it again here to use dictation." });
+    } catch (error) {
+      showToast({
+        tone: "error",
+        title: "Couldn’t remove the speech model",
+        message: ipcErrorMessage(error) || "Try again after dictation finishes.",
+        report: false,
+      });
+    }
+  };
 
   return (
     <section data-settings-group="Voice" className="ade-voice-section">
@@ -45,26 +84,28 @@ export function DictationSection({ install }: { install: UseVoiceModelInstall })
         />
         <div
           className="ade-voice-collapse"
-          data-open={voiceInputEnabled}
-          aria-hidden={!voiceInputEnabled}
-          ref={(el) => { if (el) el.inert = !voiceInputEnabled; }}
+          data-open={showModel}
+          aria-hidden={!showModel}
+          ref={(el) => { if (el) el.inert = !showModel; }}
         >
           <div className="ade-voice-collapse-inner">
             <ModernRow
               title="Speech model"
-              hint={
-                alreadyInstalled
-                  ? "Ready. Tap the mic in any composer, fully offline."
-                  : isDownloading
-                    ? "Keeps going if you leave Settings."
-                    : `One ~${VOICE_MODEL_SIZE_LABEL} download, then fully offline.`
-              }
+              hint={modelHint}
               control={
-                alreadyInstalled ? (
-                  <span className="kit-tag" data-tone="ok" aria-label="Speech model installed">
-                    <CheckCircle size={11} weight="fill" style={{ marginRight: 4 }} />
-                    Installed
-                  </span>
+                alreadyInstalled && size ? (
+                  <button
+                    type="button"
+                    className="ade-modern-btn"
+                    data-size="sm"
+                    disabled={capturing || removing}
+                    aria-label="Remove speech model"
+                    onClick={() => void remove()}
+                  >
+                    {removing ? "Removing…" : "Remove"}
+                  </button>
+                ) : alreadyInstalled ? (
+                  <span className="kit-tag" data-tone="ok">Installed</span>
                 ) : isDownloading ? null : (
                   <button
                     type="button"

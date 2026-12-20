@@ -179,11 +179,13 @@ const FOLDER_RELEASE_POLL_MS = 500;
  */
 export async function moveLaneFolderAsideWhenReleased(
   target: string,
-  options: { waitMs?: number } = {},
+  options: { waitMs?: number; beforeRename?: () => Promise<void> } = {},
 ): Promise<string> {
   const trashPath = path.join(path.dirname(target), deletingTrashName(path.basename(target)));
   const deadline = Date.now() + (options.waitMs ?? FOLDER_RELEASE_WAIT_MS);
   for (;;) {
+    // A busy folder may have changed while waiting for a handle to close.
+    if (options.beforeRename) await options.beforeRename();
     try {
       await fs.promises.rename(target, trashPath);
       return trashPath;

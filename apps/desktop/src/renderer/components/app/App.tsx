@@ -322,6 +322,7 @@ import { useTabCopyPin } from "../../state/repositoryScope";
 import { useTabLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
 import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
 import { useHomeAppEffects } from "../home/useHomeAppEffects";
+import { StartupProgress } from "./StartupProgress";
 import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplashReveal";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
@@ -353,18 +354,20 @@ const usesBrowserRouter =
   import.meta.env.BASE_URL === "/";
 const Router = usesBrowserRouter ? BrowserRouter : HashRouter;
 
-const StartupSplashScreen = (
-  <div className="flex h-full w-full flex-col items-center justify-center relative overflow-hidden" style={{ background: "var(--color-bg)" }}>
-    <div className="relative z-10 flex flex-col items-center animate-fade-in-up">
-      {/* The canvas paints the page colour itself, so no glow sits behind it. */}
-      <BootSplashReveal tileSize={300} className="mb-2 h-[460px] w-[520px] max-h-[58vh] max-w-[80vw]" />
-      <div className="flex flex-col items-center gap-2">
-        <div className="text-xl font-bold tracking-tight text-fg">Starting {BRAND.NAME}</div>
-        <div className="text-[12px] font-mono text-muted-fg/70 animate-pulse">Initializing local workspace...</div>
+function StartupSplashScreen({ launching }: { launching: boolean }) {
+  return (
+    <div className="flex h-full w-full flex-col items-center justify-center relative overflow-hidden" style={{ background: "var(--color-bg)" }}>
+      <div className="relative z-10 flex flex-col items-center animate-fade-in-up">
+        {/* The canvas paints the page colour itself, so no glow sits behind it. */}
+        <BootSplashReveal tileSize={300} className="mb-2 h-[460px] w-[520px] max-h-[58vh] max-w-[80vw]" />
+        <div className="flex flex-col items-center gap-2">
+          <div className="text-xl font-bold tracking-tight text-fg">Starting {BRAND.NAME}</div>
+          {launching ? <StartupProgress /> : <div className="h-5" />}
+        </div>
       </div>
     </div>
-  </div>
-);
+  );
+}
 
 const RouteLoadingFallback = (
   <div
@@ -406,13 +409,15 @@ const RouteLoadingFallback = (
 
 /**
  * Used by React.lazy Suspense boundaries while route chunks load. The web
- * client has its own start screens, so the logo reveal (and its "local
- * workspace" line) never plays there. Neither does the public demo on the
+ * client has its own start screens, so the logo reveal and startup
+ * progress never appear there. Neither does the public demo on the
  * website: it is a mock with nothing to start, and the reveal would hold the
  * splash for seconds after the page's poster has faded.
  */
-function StartupFallback() {
-  return isWebClientMode() || import.meta.env.MODE === "demo" || skipBootSplash() ? RouteLoadingFallback : StartupSplashScreen;
+function StartupFallback({ launching = false }: { launching?: boolean }) {
+  return isWebClientMode() || import.meta.env.MODE === "demo" || skipBootSplash()
+    ? RouteLoadingFallback
+    : <StartupSplashScreen launching={launching} />;
 }
 const GuardLoadingFallback = <StartupFallback />;
 
@@ -1532,7 +1537,7 @@ function ProjectTabHost() {
   }
 
   if ((!projectHydrated && !activeProject) || bootSplashHeld) {
-    return GuardLoadingFallback;
+    return <StartupFallback launching={!projectHydrated && !activeProject} />;
   }
 
   const standaloneSettingsRoute = isSettingsRoute && !activeProject?.rootPath && standaloneSettingsOpen;

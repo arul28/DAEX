@@ -791,8 +791,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes reclaim-preview lane-123 --text",
     },
     archiveAndReclaim: {
-      description: "Archive a lane and remove only its DAEX-managed local worktree and generated data. The lane, branch, chat, and metadata remain.",
-      input: "object { laneId: string, confirmation: \"RECLAIM\", forceDirty?: boolean }",
+      description: "Archive a lane and remove only its DAEX-managed local worktree and generated data. The lane, branch, chat, and metadata remain. For ignored files pass ignoredFilesReview from the preview after review.",
+      input: "object { laneId: string, confirmation: \"RECLAIM\", forceDirty?: boolean, ignoredFilesReview?: string }",
       example: "daex lanes archive-and-reclaim lane-123 --confirm RECLAIM --text",
     },
     cloudStartBranch: {

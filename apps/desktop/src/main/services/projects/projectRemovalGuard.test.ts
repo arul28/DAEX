@@ -142,13 +142,19 @@ describe("readProjectCopyState", () => {
       const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
       git("init");
       fs.writeFileSync(path.join(root, ".gitignore"), "config/\nnode_modules/\n.env\n", "utf8");
-      git("add", ".gitignore");
+      // A tracked sibling makes Git name the ignored file directly, even
+      // inside a folder we would skip when walking an ignored directory.
+      fs.mkdirSync(path.join(root, "vendor"));
+      fs.writeFileSync(path.join(root, "vendor", "readme"), "");
+      git("add", ".gitignore", "vendor/readme");
       git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init");
       for (const [rel, text] of [
         [".env", "A=1"],
         ["config/.env.production", "B=2"],
         ["config/deep/server.pem", "KEY"],
         ["config/notes.txt", "plain"],
+        ["vendor/.env", "D=4"],
+        ["配置/.env", "E=5"],
         ["node_modules/pkg/.env", "C=3"],
       ] as const) {
         fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
@@ -156,7 +162,9 @@ describe("readProjectCopyState", () => {
       }
       const state = await readProjectCopyState(root, { chats: 0, terminals: 0 });
       const main = state.checkouts.find((checkout) => checkout.isMain)!;
-      expect([...main.ignoredEnvFiles].sort()).toEqual([".env", "config/.env.production", "config/deep/server.pem"]);
+      expect([...main.ignoredEnvFiles].sort()).toEqual([
+        ".env", "config/.env.production", "config/deep/server.pem", "vendor/.env", "配置/.env",
+      ]);
       expect(summarizeCopyWork(state).summary).toContain("config/deep/server.pem");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });

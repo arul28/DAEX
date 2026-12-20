@@ -189,6 +189,8 @@ export type PrStatus = {
   mergeStateStatus?: MergeStateStatus | null;
   /** GitHub GraphQL `reviewDecision`. */
   reviewDecision?: PrReviewDecision;
+  /** Standing approvals while GitHub still requires review. These are not a count of qualifying votes. */
+  pendingReviewApprovers?: string[];
   /** Approving reviews counted, and required count, when GitHub exposes them (for "0 of 1"). */
   approvalsCount?: number | null;
   requiredApprovals?: number | null;
