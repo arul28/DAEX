@@ -81,7 +81,8 @@ function makeElement(input: {
   className: string | null;
   packageName: string | null;
   bounds: AndroidUiBounds;
-  flags: Partial<Pick<RawElement, "clickable" | "longClickable" | "scrollable" | "focusable" | "focused" | "enabled" | "selected" | "password">>;
+  flags: Partial<Pick<RawElement, "clickable" | "longClickable" | "scrollable" | "focusable" | "focused" | "enabled" | "selected" | "password" | "showingHint" | "occluded">>;
+  occludedBy?: "keyboard" | "window" | null;
   checked: boolean | null;
 }): RawElement {
   const { bounds } = input;
@@ -105,6 +106,8 @@ function makeElement(input: {
     checked: input.checked,
     selected: input.flags.selected ?? false,
     password: input.flags.password ?? false,
+    ...(input.flags.showingHint ? { showingHint: true } : {}),
+    ...(input.flags.occluded ? { occluded: true, occludedBy: input.occludedBy ?? "window" } : {}),
   };
 }
 
@@ -113,6 +116,9 @@ export type ParsedUiTree = {
   /** The screen in device pixels (the root node's box), when it has one. */
   width: number | null;
   height: number | null;
+  truncated?: boolean;
+  truncatedReason?: string | null;
+  keyboardBounds?: AndroidUiBounds | null;
 };
 
 /**
@@ -243,13 +249,32 @@ export function parseAndroidCliLayout(stdout: string): ParsedUiTree {
   const raw: RawElement[] = [];
   let width: number | null = null;
   let height: number | null = null;
+  let truncated = false;
+  let truncatedReason: string | null = null;
+  let keyboardBounds: AndroidUiBounds | null = null;
+
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const rootObj = parsed as Record<string, unknown>;
+    if (rootObj.truncated === true) {
+      truncated = true;
+      truncatedReason = pickString(rootObj, ["truncatedReason", "reason"]) ?? "limit";
+    }
+  }
+
+  const pointInBounds = (point: { x: number; y: number }, box: AndroidUiBounds): boolean =>
+    point.x >= box.x && point.x <= box.x + box.width && point.y >= box.y && point.y <= box.y + box.height;
+
   const grow = (bounds: AndroidUiBounds) => {
     width = Math.max(width ?? 0, bounds.x + bounds.width);
     height = Math.max(height ?? 0, bounds.y + bounds.height);
   };
-  const visitNode = (value: unknown, path: string) => {
+  const visitNode = (
+    value: unknown,
+    path: string,
+    occluders: readonly { bounds: AndroidUiBounds; kind: "keyboard" | "window" }[],
+  ) => {
     if (Array.isArray(value)) {
-      value.forEach((entry, index) => visitNode(entry, path ? `${path}.${index}` : String(index)));
+      value.forEach((entry, index) => visitNode(entry, path ? `${path}.${index}` : String(index), occluders));
       return;
     }
     if (!value || typeof value !== "object") return;
@@ -257,6 +282,8 @@ export function parseAndroidCliLayout(stdout: string): ParsedUiTree {
     const bounds = readCliBounds(node.bounds ?? node.boundsInScreen ?? node.rect ?? node.frame);
     if (bounds) {
       grow(bounds);
+      const center = { x: Math.round(bounds.x + bounds.width / 2), y: Math.round(bounds.y + bounds.height / 2) };
+      const occluder = occluders.find((entry) => pointInBounds(center, entry.bounds)) ?? null;
       const interactions = readInteractions(node);
       const has = (name: string) => (interactions.has(name) ? true : undefined);
       const checkable = pickBoolean(node, ["checkable", "isCheckable"]) ?? has("CHECKABLE");
@@ -277,32 +304,70 @@ export function parseAndroidCliLayout(stdout: string): ParsedUiTree {
           enabled: pickBoolean(node, ["enabled", "isEnabled"]) ?? (interactions.has("DISABLED") ? false : undefined),
           selected: pickBoolean(node, ["selected", "isSelected"]) ?? has("SELECTED"),
           password: pickBoolean(node, ["password", "isPassword"]) ?? has("PASSWORD"),
+          showingHint: pickBoolean(node, ["showingHint", "isShowingHintText"]),
+          occluded: occluder !== null,
         },
+        occludedBy: occluder?.kind ?? null,
         checked: checkable ? pickBoolean(node, ["checked", "isChecked"]) ?? interactions.has("CHECKED") : null,
       }));
     }
     for (const key of ["children", "nodes", "elements"]) {
       if (Array.isArray(node[key])) {
-        (node[key] as unknown[]).forEach((child, index) => visitNode(child, `${path || "0"}.${index}`));
+        (node[key] as unknown[]).forEach((child, index) => visitNode(child, `${path || "0"}.${index}`, occluders));
       }
     }
   };
   const isWindow = (value: unknown): value is Record<string, unknown> =>
     Boolean(value && typeof value === "object" && Array.isArray((value as Record<string, unknown>).content));
-  if (Array.isArray(parsed) && parsed.some(isWindow)) {
-    const windows = parsed.map((window, index) => ({ window, index })).filter((entry) => isWindow(entry.window));
-    // The focused window first; then the rest in the CLI's order.
-    windows.sort((a, b) => Number((b.window as Record<string, unknown>).focused === true) - Number((a.window as Record<string, unknown>).focused === true));
+  const rawWindowList = Array.isArray(parsed)
+    ? parsed
+    : (parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).windows))
+      ? ((parsed as Record<string, unknown>).windows as unknown[])
+      : null;
+
+  if (rawWindowList && rawWindowList.some(isWindow)) {
+    const windows = rawWindowList.map((window, index) => ({ window, index })).filter((entry) => isWindow(entry.window));
+    const hasLayer = windows.some((entry) => typeof entry.window.layer === "number");
+    if (hasLayer) {
+      // Highest z-layer first so dialogs/IME/overlays precede underlying windows.
+      windows.sort((a, b) => {
+        const layerDiff = (Number(b.window.layer) || 0) - (Number(a.window.layer) || 0);
+        if (layerDiff !== 0) return layerDiff;
+        return Number(b.window.focused === true) - Number(a.window.focused === true);
+      });
+    } else {
+      // Focused window first; then the rest in the CLI's order.
+      windows.sort((a, b) => Number(b.window.focused === true) - Number(a.window.focused === true));
+    }
+    const occluders: Array<{ bounds: AndroidUiBounds; kind: "keyboard" | "window" }> = [];
     for (const { window, index } of windows) {
-      const box = readCliBounds((window as Record<string, unknown>).bounds);
+      const box = readCliBounds(window.bounds);
       if (box) grow(box);
-      ((window as Record<string, unknown>).content as unknown[]).forEach((node, child) => visitNode(node, `w${index}.${child}`));
+      const wType = typeof window.type === "string" ? window.type.toLowerCase() : "";
+      if (wType === "input_method" || wType === "ime") {
+        if (box) {
+          keyboardBounds = box;
+          occluders.push({ bounds: box, kind: "keyboard" });
+        }
+        continue;
+      }
+      const beforeCount = raw.length;
+      (window.content as unknown[]).forEach((node, child) => visitNode(node, `w${index}.${child}`, occluders));
+      if (box && raw.length > beforeCount && (wType === "application" || wType === "overlay" || wType === "")) {
+        occluders.push({ bounds: box, kind: "window" });
+      }
     }
   } else {
-    visitNode(parsed, "");
+    visitNode(parsed, "", []);
   }
   if (raw.length === 0) throw new Error("The Android CLI's layout held no element with bounds.");
-  return { elements: assignRefs(raw), width, height };
+  return {
+    elements: assignRefs(raw),
+    width,
+    height,
+    ...(truncated ? { truncated: true, truncatedReason } : {}),
+    ...(keyboardBounds ? { keyboardBounds } : {}),
+  };
 }
 
 /* ---------- refs ---------- */
@@ -446,7 +511,11 @@ export function matchElements(
       }
     }
   }
-  const ranked = [...matches].sort((a, b) => Number(b.clickable) - Number(a.clickable));
+  const ranked = [...matches].sort((a, b) => {
+    const occDiff = Number(Boolean(a.occluded)) - Number(Boolean(b.occluded));
+    if (occDiff !== 0) return occDiff;
+    return Number(b.clickable) - Number(a.clickable);
+  });
   return { matches: ranked, note };
 }
 

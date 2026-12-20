@@ -206,12 +206,22 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
     const probe = () => service.inputFrameHash?.(input.laneId).catch(() => null) ?? Promise.resolve(null);
     const before = await probe();
     const result = await dispatch(input);
-    if (result && typeof result === "object" && (result as Record<string, unknown>).alreadyVisible === true) {
-      return withEffect(result, {
-        status: "observed",
-        changed: false,
-        reason: "element already in viewport",
-      });
+    if (result && typeof result === "object") {
+      const rec = result as Record<string, unknown>;
+      if (rec.alreadyVisible === true) {
+        return withEffect(result, {
+          status: "observed",
+          changed: false,
+          reason: "element already in viewport",
+        });
+      }
+      if (rec.typed === "verified") {
+        return withEffect(result, {
+          status: "observed",
+          changed: true,
+          reason: "typed text verified in UI tree",
+        });
+      }
     }
     if (!before) {
       return withEffect(result, {
@@ -435,6 +445,7 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       ...inputRecordArgs(args),
       x: requiredNumber(args, "x", "tap"),
       y: requiredNumber(args, "y", "tap"),
+      ...(optionalNumber(args, "count") == null ? {} : { count: optionalNumber(args, "count") }),
     }, (input) => service.tap(input)),
     swipe: (args?: unknown) => checked({
       ...laneArgs(args, "swipe"),
@@ -615,6 +626,7 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       ...inputRecordArgs(args),
       query: elementQuery(args, "tapElement"),
       holdMs: optionalNumber(args, "holdMs"),
+      ...(optionalNumber(args, "count") == null ? {} : { count: optionalNumber(args, "count") }),
     }, (input) => service.tapElement(input)),
     fillElement: (args?: unknown) => {
       // Not trimmed: a leading or trailing space is part of what is typed.

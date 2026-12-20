@@ -1332,10 +1332,16 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       );
       const startedAtMs = now().getTime();
       let lastReason: string | null = null;
+      let sawIncomplete = false;
       for (;;) {
-        const { match, reason } = await findMatch(args);
+        const { match, reason, snapshot } = await findMatch(args);
         lastReason = reason;
-        const satisfied = wantGone ? !match : Boolean(match);
+        const hasLiveTreeProvider = snapshot.providers.some((p) => p.source !== "screenshot" && p.available);
+        const isTruncated = snapshot.truncated === true || snapshot.providers.some((p) => p.truncated === true);
+        // A truncated or failed accessibility read means "unknown", never "absent" (e2e #3334).
+        const incompleteRead = isTruncated || (!hasLiveTreeProvider && snapshot.elements.length === 0);
+        const satisfied = wantGone ? (!match && !incompleteRead) : Boolean(match);
+        if (wantGone && !match && incompleteRead) sawIncomplete = true;
         const waitedMs = now().getTime() - startedAtMs;
         if (satisfied) {
           return {
@@ -1355,7 +1361,9 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
             match: wantGone ? match : null,
             matchCount: match?.matchCount ?? 0,
             message: wantGone
-              ? `${describeQuery(args.query)} is still on screen after ${timeoutMs}ms.`
+              ? sawIncomplete && !match
+                ? `${describeQuery(args.query)} absence could not be verified after ${timeoutMs}ms because accessibility reads were truncated or unavailable.`
+                : `${describeQuery(args.query)} is still on screen after ${timeoutMs}ms.`
               : lastReason ?? `${describeQuery(args.query)} did not appear within ${timeoutMs}ms.`,
             waitedMs,
             effect: READ_ONLY_EFFECT,

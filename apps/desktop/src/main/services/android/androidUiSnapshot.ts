@@ -147,7 +147,12 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   };
 
   const geometry = (tree: ParsedUiTree) => ({
-    screenshotScale: 1, coordinateSpace: "device pixels", truncated: false, totalCount: tree.elements.length,
+    screenshotScale: 1,
+    coordinateSpace: "device pixels",
+    truncated: tree.truncated === true,
+    ...(tree.truncatedReason ? { truncatedReason: tree.truncatedReason } : {}),
+    ...(tree.keyboardBounds ? { keyboardBounds: tree.keyboardBounds } : {}),
+    totalCount: tree.elements.length,
   });
 
   const snapshot = async (laneId: string, options: { fresh: boolean }): Promise<AndroidUiSnapshot & { frameSeq?: number | null }> => {

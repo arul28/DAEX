@@ -75,7 +75,8 @@ const SCROLL_STROKE_MS = 350;
 const LOG_DEFAULT_LINES = 200;
 const LOG_MAX_LINES = 2_000;
 const FILL_CLEAR_MAX = 200;
-const FILL_FOCUS_SETTLE_MS = 120;
+const FILL_FOCUS_SETTLE_MS = 60;
+const KEYBOARD_DISMISS_SETTLE_MS = 180;
 const MAX_AUTO_SCROLL_STEPS = 4;
 const MAX_EXPLICIT_SCROLL_STEPS = 10;
 const AUTO_SCROLL_SETTLE_MS = 180;
@@ -83,7 +84,7 @@ const KEYCODE_A = 29;
 const KEYCODE_MOVE_END = 123;
 const KEYCODE_DEL = 67;
 
-type InputApi = Pick<AndroidEmulatorServiceApi, "tap" | "swipe"> & {
+type InputApi = Pick<AndroidEmulatorServiceApi, "tap" | "swipe" | "sendKey"> & {
   sendText: (args: Parameters<AndroidEmulatorServiceApi["sendText"]>[0] & { checkFocus?: boolean; allowUnfocused?: boolean }) => Promise<void>;
 };
 
@@ -623,13 +624,29 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const laneId = laneOf(args);
       const query = readElementQuery(args);
       const initial = await ui.find(laneId, query, false);
-      const { picked, element } = await ensureAndroidElementInViewport(laneId, query, initial, args);
+      let resolved = await ensureAndroidElementInViewport(laneId, query, initial, args);
+      if (resolved.element.occluded) {
+        if (resolved.element.occludedBy === "keyboard") {
+          await deps.input.sendKey({ laneId, key: "back" });
+          invalidateUi(laneId);
+          await sleep(KEYBOARD_DISMISS_SETTLE_MS);
+          const refreshed = await ui.find(laneId, query, true);
+          resolved = await ensureAndroidElementInViewport(laneId, query, refreshed, args);
+        }
+        if (resolved.element.occluded) {
+          throw new Error(
+            `${describeElementQuery(query)} is covered by ${resolved.element.occludedBy === "keyboard" ? "the on-screen keyboard" : "another window or dialog"} and cannot be tapped safely.`,
+          );
+        }
+      }
+      const { picked, element } = resolved;
       const holdMs = args.holdMs == null ? null : clampNumber(args.holdMs, ANDROID_LONG_PRESS_DEFAULT_MS, ANDROID_LONG_PRESS_MIN_MS, ANDROID_LONG_PRESS_MAX_MS);
+      const count = args.count == null ? 1 : Math.round(clampNumber(args.count, 1, 1, 3));
       const { x, y } = element.center;
       await autoRecord.around(
         laneId,
         args,
-        () => (holdMs ? longPressAt(laneId, x, y, holdMs) : deps.input.tap({ laneId, x, y })),
+        () => (holdMs ? longPressAt(laneId, x, y, holdMs) : deps.input.tap({ laneId, x, y, count })),
         () => ({ kind: "tap", x, y }),
       );
       invalidateUi(laneId);
@@ -682,13 +699,30 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       if (!text) throw new Error("fill needs the text to type (--value).");
       const query = readElementQuery(args);
       const initial = await ui.find(laneId, query, false);
-      const { picked, element } = await ensureAndroidElementInViewport(laneId, query, initial, args);
+      let resolved = await ensureAndroidElementInViewport(laneId, query, initial, args);
+      if (resolved.element.occluded && args.focusFirst !== false && !resolved.element.focused) {
+        if (resolved.element.occludedBy === "keyboard") {
+          await deps.input.sendKey({ laneId, key: "back" });
+          invalidateUi(laneId);
+          await sleep(KEYBOARD_DISMISS_SETTLE_MS);
+          const refreshed = await ui.find(laneId, query, true);
+          resolved = await ensureAndroidElementInViewport(laneId, query, refreshed, args);
+        }
+        if (resolved.element.occluded) {
+          throw new Error(
+            `${describeElementQuery(query)} is covered by ${resolved.element.occludedBy === "keyboard" ? "the on-screen keyboard" : "another window or dialog"} and cannot be focused safely.`,
+          );
+        }
+      }
+      const { picked, element } = resolved;
       await autoRecord.beforeInput(laneId, args);
       if (args.focusFirst !== false) {
-        const tappedAtMs = Date.now();
-        await deps.input.tap({ laneId, x: element.center.x, y: element.center.y });
-        autoRecord.note({ laneId, chatSessionId: args.chatSessionId ?? null, kind: "tap", x: element.center.x, y: element.center.y, atMs: tappedAtMs, source: args.source });
-        await sleep(FILL_FOCUS_SETTLE_MS);
+        if (!element.focused) {
+          const tappedAtMs = Date.now();
+          await deps.input.tap({ laneId, x: element.center.x, y: element.center.y });
+          autoRecord.note({ laneId, chatSessionId: args.chatSessionId ?? null, kind: "tap", x: element.center.x, y: element.center.y, atMs: tappedAtMs, source: args.source });
+          await sleep(FILL_FOCUS_SETTLE_MS);
+        }
       } else {
         // Verify editable focus BEFORE clearing existing text so `--no-focus`
         // never sends Ctrl+A + DEL into an unintended non-editable control.
@@ -698,9 +732,9 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
           throw new Error("No editable text field has keyboard focus. Tap a text field first or omit --no-focus.");
         }
       }
-      // Replace what the field holds: prefer Ctrl+A + DEL over scrcpy (2 events,
-      // no long DEL burst that can race with subsequent injectText on the IME queue).
-      const existing = Math.min(FILL_CLEAR_MAX, element.text?.length ?? 0);
+      // Replace what the field holds: skip clearing when Android reports the
+      // visible text is only a placeholder hint (`showingHint: true`).
+      const existing = element.showingHint ? 0 : Math.min(FILL_CLEAR_MAX, element.text?.length ?? 0);
       if (existing > 0) {
         const serial = deps.liveStreamSerial(laneId) ?? await deps.inputSerial(laneId);
         if (serial) {
@@ -782,16 +816,26 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       const timeoutMs = clampNumber(args.timeoutMs, WAIT_DEFAULT_MS, 0, WAIT_MAX_MS);
       const wantGone = args.state === "gone";
       const startedAt = Date.now();
+      let sawIncomplete = false;
       for (;;) {
         const snapshot = await ui.snapshot(laneId, { fresh: true });
         const picked = pickElement(snapshot.elements, query);
         const waitedMs = Date.now() - startedAt;
-        if (wantGone ? !picked.match : Boolean(picked.match)) return elementActionResult("wait", picked, { waitedMs });
+        // A truncated or empty read means "unknown", never "absent" (e2e #3334).
+        const incompleteRead = snapshot.truncated === true || snapshot.elements.length === 0;
+        if (wantGone) {
+          if (!picked.match && !incompleteRead) return elementActionResult("wait", picked, { waitedMs });
+          if (!picked.match && incompleteRead) sawIncomplete = true;
+        } else if (picked.match) {
+          return elementActionResult("wait", picked, { waitedMs });
+        }
         if (waitedMs >= timeoutMs || signal.aborted) {
           throw new AndroidEmulatorFailure(
             "ANDROID_WAIT_TIMEOUT",
             wantGone
-              ? `${describeElementQuery(query)} was still on screen after ${Math.round(waitedMs / 100) / 10} s.`
+              ? sawIncomplete && !picked.match
+                ? `${describeElementQuery(query)} absence could not be verified within ${Math.round(waitedMs / 100) / 10} s because UI tree reads were truncated or empty.`
+                : `${describeElementQuery(query)} was still on screen after ${Math.round(waitedMs / 100) / 10} s.`
               : `${describeElementQuery(query)} did not appear within ${Math.round(waitedMs / 100) / 10} s. Run ade android snapshot to see the screen.`,
           );
         }

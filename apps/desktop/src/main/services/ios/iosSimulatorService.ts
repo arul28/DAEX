@@ -2356,27 +2356,32 @@ function accessibilityValueOf(record: Record<string, unknown>): string | null {
 
 function collectAccessibilityElements(raw: unknown): IosScreenElement[] {
   const elements: IosScreenElement[] = [];
+  const webViewPaths: string[] = [];
   const visit = (value: unknown, indexPath: number[]) => {
     if (Array.isArray(value)) {
       value.forEach((child, index) => visit(child, [...indexPath, index]));
       return;
     }
     if (!isRecord(value)) return;
+    const pathId = `accessibility:${indexPath.join(".")}`;
+    const role = readString(value, ["role", "traits", "class", "type", "role_description"]);
+    const elementType = readString(value, ["type", "className", "class"]);
+    const isWebView = /webview|webarea|axwebarea/iu.test(`${role ?? ""} ${elementType ?? ""}`);
+    if (isWebView) webViewPaths.push(pathId);
     const frame = normalizeAnyFrame(value.frame)
       ?? normalizeAnyFrame(value.rect)
       ?? normalizeAnyFrame(value.bounds);
     if (frame && frame.width > 0 && frame.height > 0) {
       const label = readString(value, ["label", "name", "title", "text", "accessibilityLabel", "AXLabel", "AXTitle"]);
       const identifier = readString(value, ["identifier", "accessibilityIdentifier", "id", "AXIdentifier", "AXUniqueId"]);
-      const role = readString(value, ["role", "traits", "class", "type", "role_description"]);
       elements.push({
-        id: `accessibility:${indexPath.join(".")}`,
+        id: pathId,
         source: "accessibility",
         layer: "accessibility",
         label,
         value: accessibilityValueOf(value),
         role,
-        elementType: readString(value, ["type", "className", "class"]),
+        elementType,
         identifier,
         frame,
         pixelFrame: frame,
@@ -2392,6 +2397,37 @@ function collectAccessibilityElements(raw: unknown): IosScreenElement[] {
     }
   };
   visit(raw, []);
+  // iOS WebKit frequently reports `focused`/`AXFocused: true` on every element
+  // inside a WKWebView simultaneously (e2e #2331). When multiple elements
+  // report focused inside a WebView, keep focus only on the deepest editable
+  // leaf (or drop spurious focus flags when none is an input).
+  const isFocusedMeta = (el: IosScreenElement): boolean => {
+    const m = el.metadata;
+    return Boolean(m && (m.focused === true || m.AXFocused === true));
+  };
+  const focusedElements = elements.filter(isFocusedMeta);
+  if (focusedElements.length > 1) {
+    const inWeb = (el: IosScreenElement): boolean =>
+      webViewPaths.length === 0
+      || webViewPaths.some((prefix) => el.id === prefix || el.id.startsWith(`${prefix}.`));
+    const webFocused = focusedElements.filter(inWeb);
+    if (webFocused.length > 1) {
+      const isEditable = (el: IosScreenElement): boolean =>
+        /textfield|securetextfield|textarea|searchfield|textbox|textinput/iu.test(`${el.role ?? ""} ${el.elementType ?? ""}`);
+      const editableCandidates = webFocused.filter(isEditable);
+      const winner = editableCandidates.length > 0
+        ? editableCandidates.reduce((best, cur) => (cur.id.length >= best.id.length ? cur : best))
+        : null;
+      for (const el of webFocused) {
+        if (el === winner || !el.metadata) continue;
+        el.metadata = {
+          ...el.metadata,
+          ...(el.metadata.focused === true ? { focused: false } : {}),
+          ...(el.metadata.AXFocused === true ? { AXFocused: false } : {}),
+        };
+      }
+    }
+  }
   return elements;
 }
 
