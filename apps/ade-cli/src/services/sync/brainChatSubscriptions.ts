@@ -1,3 +1,4 @@
+import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
 import fs from "node:fs";
 import path from "node:path";
 import type { WebSocket } from "ws";
@@ -569,6 +570,7 @@ export function createBrainChatSubscriptions(args: {
         }
         let allDelivered = true;
         for (const event of next.events) {
+          if (event.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(event)) continue;
           if (subscription.sentKeys.has(chatEventDeliveryKey(event))) continue;
           const wire = peerWantsSlimChat(peer)
             ? compactChatEventEnvelopeForMobileSync(event)

@@ -1317,6 +1317,7 @@ struct WorkCodexRecoveryReceipt: Hashable {
   var provider: String? = nil
   var recoveryCount: Int = 0
   var providerNeutral: Bool = false
+  var sourceSessionId: String? = nil
   /// The host's words for this step (why it failed), when a card shows it.
   var message: String? = nil
 }
@@ -2439,6 +2440,9 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// A quiet card whose own turn already ended in this transcript: its
   /// actions no longer apply (desktop `turnEnded`).
   var recoveryTurnEnded = false
+  var recoveryTurnStarted = false
+  var recoveryMirrored = false
+  var recoveryIdentity: String? = nil
   /// Aggregated, low-noise diagnostics disclosed from "Turn details" instead
   /// of rendering each routine moderation or optional integration event.
   let diagnosticModerationChecks: Int

@@ -9,7 +9,7 @@
  *
  *   NEITHER FILE MAY USE THE OTHER'S IMPORTS AS A VALUE AT MODULE SCOPE.
  */
-import { parseAgentChatTranscript } from "../../desktop/src/shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../desktop/src/shared/chatTranscript";
 import { PRIMARY_LANE_DISPLAY_NAME } from "../../desktop/src/shared/laneDisplayName";
 import { formatCloudHoursRate } from "../../desktop/src/shared/adeCloud";
 import { cloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
@@ -163,7 +163,7 @@ export function formatCloudChatRead(value: unknown): string {
   const chat = raw.chat;
   const parts = rows(raw.parts);
   // A part may end without a line break: each one starts a new line, so two events never share one.
-  const events = parseAgentChatTranscript([...parts].reverse().map((part) => str(part.text)).map((text) => (text.endsWith("\n") ? text : `${text}\n`)).join(""));
+  const events = parseAgentChatTranscript([...parts].reverse().map((part) => str(part.text)).map((text) => (text.endsWith("\n") ? text : `${text}\n`)).join("")).filter(isParentVisibleTranscriptEnvelope);
   const lines: string[] = [`${str(chat.title) || "Untitled"} · ${str(chat.provider)} ${str(chat.model)} · ${str(chat.laneName)}`.trim(), ""];
   let agent = "";
   const flush = () => {

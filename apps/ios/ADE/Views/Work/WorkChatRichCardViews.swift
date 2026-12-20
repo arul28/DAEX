@@ -2373,6 +2373,8 @@ struct WorkTurnHealthCardView: View {
   let card: WorkEventCardModel
   let sessionId: String
   let enabled: Bool
+  var hostTurnId: String? = nil
+  var hostProvider: String? = nil
   /// The chat's model ("Claude Haiku 5.5"); the provider's name when unknown.
   var modelLabel: String? = nil
   let onRecover: (@MainActor (String, String, String) async throws -> String)?
@@ -2380,6 +2382,9 @@ struct WorkTurnHealthCardView: View {
   @State private var pendingAction: String?
   @State private var errorMessage: String?
   @State private var moreOpen = false
+  @State private var retiredReading: String?
+  private var reading: String { card.recoveryContext?.detectedAt ?? card.timestamp }
+  private var retired: Bool { retiredReading == reading }
   @Environment(\.colorScheme) private var colorScheme
 
   private var isResume: Bool { card.recoveryContext?.resumableReason != nil }
@@ -2399,6 +2404,7 @@ struct WorkTurnHealthCardView: View {
   }
 
   private var title: String {
+    if card.recoveryMirrored { return "Child chat · \(providerName)" }
     let label = modelLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return label.isEmpty ? providerName : label
   }
@@ -2413,10 +2419,15 @@ struct WorkTurnHealthCardView: View {
   /// Offered by the host, plus the one under way (the host withdraws a
   /// Resume offer the moment the resume takes the chat).
   private func offered(_ action: String) -> Bool {
+    if retired || card.recoveryMirrored { return false }
     if busyAction == action { return true }
     // A quiet card whose turn ended (a failed restart may have stopped it):
     // its actions no longer apply; a failure still says why.
-    if card.recoveryTurnEnded && busyAction == nil { return false }
+    if !isResume {
+      guard !card.recoveryTurnEnded, hostProvider == provider else { return false }
+      // A current start beats an older summary. The host fills a missing start.
+      guard card.recoveryTurnStarted || (hostTurnId != nil && hostTurnId == card.recoveryTurnId) else { return false }
+    }
     return card.recoveryOptions.contains(action)
   }
 
@@ -2426,6 +2437,7 @@ struct WorkTurnHealthCardView: View {
   private var moreActions: [String] { ["steer", "interrupt_retry_same_thread"].filter(offered) }
 
   private var failureText: String? {
+    if retired { return nil }
     if let errorMessage { return errorMessage }
     guard let receipt = card.recoveryReceipt, receipt.state == "failed" else { return nil }
     return receipt.message ?? "\(providerName) recovery failed"
@@ -2440,6 +2452,8 @@ struct WorkTurnHealthCardView: View {
 
   /// What happened, in a few words (desktop `turnHealthSummary`).
   private var summary: String {
+    if retired { return "This turn ended" }
+    if card.recoveryMirrored { return "Check the child chat" }
     if isResume {
       switch card.recoveryContext?.resumableReason {
       case "failed": return WorkAgentCardLabels.resumeFailedShort
@@ -2597,7 +2611,7 @@ struct WorkTurnHealthCardView: View {
 
   @MainActor
   private func recover(_ action: String) async {
-    guard canRecover,
+    guard canRecover, offered(action),
           busyAction == nil,
           let turnId = card.recoveryTurnId,
           let onRecover else { return }
@@ -2607,6 +2621,14 @@ struct WorkTurnHealthCardView: View {
     do {
       _ = try await onRecover(sessionId, turnId, action)
     } catch {
+      let message = error.localizedDescription
+      if message.contains("stale_turn") || message.contains("This stalled Codex turn is no longer active.")
+        || message.contains("turn is no longer running.") || message.contains("This Cursor turn can no longer be resumed.")
+        || message.contains("This recovery turn does not belong to the active chat session.")
+        || message.contains("This turn belongs to a previous provider.") {
+        retiredReading = reading
+        return
+      }
       ADEHaptics.error()
       errorMessage = error.localizedDescription
     }

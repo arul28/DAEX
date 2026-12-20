@@ -11837,7 +11837,7 @@ final class ADETests: XCTestCase {
 
     let raw = """
     {"sessionId":"chat-parent","timestamp":"2026-07-09T00:01:00.000Z","sequence":1,"event":{"type":"turn_health","provider":"claude","turnId":"turn-1","state":"stalled","reason":"no_output","message":"Provider-neutral health","turnStartedAt":"2026-07-09T00:00:00.000Z","lastProgressAt":"2026-07-09T00:00:10.000Z","detectedAt":"2026-07-09T00:01:00.000Z","recoveryCount":2,"supportedActions":["wait","nudge","retry_same_runtime","restart_resume"],"automaticRecoveryAttempted":true,"sourceSessionId":"chat-child"}}
-    {"sessionId":"chat-parent","timestamp":"2026-07-09T00:01:00.100Z","sequence":2,"event":{"type":"codex_turn_stalled","turnId":"turn-1","reason":"no_output","message":"Legacy alias","recoveryOptions":["wait","steer","interrupt_retry_same_thread","restart_resume_thread"],"sourceSessionId":"chat-child","automaticRecoveryAttempted":true}}
+    {"sessionId":"chat-parent","timestamp":"2026-07-09T00:01:00.100Z","sequence":3,"event":{"type":"codex_turn_stalled","turnId":"turn-1","reason":"no_output","message":"Legacy alias","recoveryOptions":["wait","steer","interrupt_retry_same_thread","restart_resume_thread"],"sourceSessionId":"chat-child","automaticRecoveryAttempted":true}}
     """
     let cards = buildWorkEventCards(from: parseWorkChatTranscript(raw))
     XCTAssertEqual(cards.count, 1)
@@ -11848,6 +11848,18 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(cards[0].recoveryContext?.provider, "claude")
     XCTAssertEqual(cards[0].recoveryContext?.recoveryCount, 2)
     XCTAssertTrue(cards[0].recoveryContext?.providerNeutral == true)
+    XCTAssertTrue(cards[0].recoveryTurnEnded)
+
+    // Siblings share a turn id. Each neutral row arrives before either alias.
+    let sibling = raw.replacingOccurrences(of: "chat-child", with: "chat-sibling")
+      .replacingOccurrences(of: #""sequence":1"#, with: #""sequence":2"#)
+      .replacingOccurrences(of: #""sequence":3"#, with: #""sequence":4"#)
+    let childRows = raw.components(separatedBy: "\n")
+    let siblingRows = sibling.components(separatedBy: "\n")
+    let receipt = #"{"sessionId":"chat-parent","timestamp":"2026-07-09T00:02:00.000Z","sequence":5,"event":{"type":"turn_recovery","provider":"claude","sourceSessionId":"chat-child","turnId":"turn-1","action":"wait","state":"recovered","message":"Ended","at":"2026-07-09T00:02:00.000Z"}}"#
+    let settled = buildWorkEventCards(from: parseWorkChatTranscript([childRows[0], siblingRows[0], childRows[1], siblingRows[1], receipt].joined(separator: "\n")))
+    XCTAssertEqual(settled.filter { $0.kind == "codexRecovery" }.map(\.recoverySessionId), ["chat-sibling"])
+    XCTAssertEqual(settled.first { $0.kind == "codexRecoveryReceipt" }?.recoveryReceipt?.sourceSessionId, "chat-child")
   }
 
   func testProviderNeutralRecoveryEventsDefaultOmittedCompatibilityFields() throws {
@@ -11891,9 +11903,10 @@ final class ADETests: XCTestCase {
       "message": "Output resumed.",
       "at": "2026-07-09T00:02:00.000Z",
     ])
-    guard case .turnRecovery(_, _, _, _, _, let automatic, _, let count) = recovery else {
+    guard case .turnRecovery(_, _, _, _, _, let automatic, _, let count, let source) = recovery else {
       return XCTFail("Expected provider-neutral turn recovery.")
     }
+    XCTAssertNil(source)
     XCTAssertFalse(automatic)
     XCTAssertEqual(count, 0)
   }
@@ -11967,7 +11980,8 @@ final class ADETests: XCTestCase {
 
     let raw = """
     {"sessionId":"chat-1","timestamp":"2026-07-09T00:02:00.000Z","sequence":1,"event":{"type":"turn_recovery","provider":"claude","turnId":"turn-1","action":"restart_resume","state":"recovered","message":"Provider-neutral recovery receipt","automatic":false,"at":"2026-07-09T00:02:00.000Z","recoveryCount":3}}
-    {"sessionId":"chat-1","timestamp":"2026-07-09T00:02:00.100Z","sequence":2,"event":{"type":"codex_turn_recovery","turnId":"turn-1","action":"restart_resume_thread","state":"recovered","message":"Legacy recovery receipt","automatic":false,"at":"2026-07-09T00:02:00.100Z"}}
+    {"sessionId":"chat-1","timestamp":"2026-07-09T00:02:00.050Z","sequence":2,"event":{"type":"text","text":"Interleaved reply","turnId":"turn-2"}}
+    {"sessionId":"chat-1","timestamp":"2026-07-09T00:02:00.100Z","sequence":3,"event":{"type":"codex_turn_recovery","turnId":"turn-1","action":"restart_resume_thread","state":"recovered","message":"Legacy recovery receipt","automatic":false,"at":"2026-07-09T00:02:00.100Z"}}
     """
     let transcript = parseWorkChatTranscript(raw)
     guard case .codexTurnRecovery(_, let fallbackReceipt, _) = transcript[0].event else {

@@ -1,3 +1,4 @@
+import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import type { LaneShareEvent } from "../../../../desktop/src/shared/types/laneShare";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
@@ -7167,6 +7168,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       }
       let allEventsDelivered = true;
       for (const event of events) {
+        if (event.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(event)) continue;
         const seq = recordChatEventSeq(event);
         if (sendChatEvent(peer, event, seq) === "failed") {
           allEventsDelivered = false;
@@ -7221,7 +7223,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     if (isClaudePluginUiOnlyMetaEvent(event.event)) return;
     // A shell password prompt is live state for the person's window, answered
     // by the chat's pin. It never enters the replay buffer a phone reads.
-    if (isCopilotShellAuthOnlyMetaEvent(event.event)) return;
+    if (!isParentVisibleTranscriptEnvelope(event) || isCopilotShellAuthOnlyMetaEvent(event.event)) return;
     // Record unconditionally (even with no subscribed peers) so the replay
     // buffer can cover events that happened while a phone was disconnected.
     const seq = recordChatEventSeq(event);
@@ -10395,8 +10397,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             ?? (history?.truncated === true && tailStartOffset > 0);
         }
         const prepared = prepareChatSnapshotEventsForPeer({
-          events,
-          pinnedEvents,
+          events: events.filter(isParentVisibleTranscriptEnvelope),
+          pinnedEvents: pinnedEvents.filter(isParentVisibleTranscriptEnvelope),
           capabilities: peer.metadata?.capabilities,
           sessionId,
           logger: args.logger,

@@ -1,6 +1,39 @@
 import { steerNoticeMovesSteer, steerNoticeResolvesSteer } from "./steerOrder";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatUserMessageDeliveryState } from "./types";
 
+/** Parent transcripts share storage and sequence space with private child threads.
+ * Filter by ownership, never by event type: parent-facing lifecycle and approval
+ * events are ordinary parent rows. Keep the physical parser lossless. */
+export function isParentVisibleTranscriptEnvelope(entry: Pick<AgentChatEventEnvelope, "provenance">): boolean {
+  const kind = entry.provenance?.targetKind;
+  return typeof kind !== "string" || (kind !== "subagent" && !kind.endsWith("_subagent"));
+}
+
+export const STALE_TURN_CODE = "stale_turn";
+
+type TurnIdentity = { sourceSessionId?: string; provider?: string; turnId: string };
+
+export function turnHealthKey(event: TurnIdentity, sessionId: string): string {
+  return JSON.stringify([event.sourceSessionId?.trim() || sessionId, event.provider || "codex", event.turnId.trim()]);
+}
+
+/** Old receipts omit the owner. Only infer it when there is exactly one candidate. */
+export function recoveryHealthKey(
+  receipt: TurnIdentity,
+  sessionId: string,
+  candidates: Iterable<TurnIdentity>,
+): string | null {
+  if (receipt.sourceSessionId?.trim()) return turnHealthKey(receipt, sessionId);
+  let match: string | null = null;
+  for (const card of candidates) {
+    if (card.turnId.trim() !== receipt.turnId.trim() || (card.provider || "codex") !== (receipt.provider || "codex")) continue;
+    const key = turnHealthKey(card, sessionId);
+    if (match && match !== key) return null;
+    match = key;
+  }
+  return match;
+}
+
 const MATERIAL_WORKER_EVENT_TYPES = new Set<AgentChatEvent["type"]>([
   "text",
   "reasoning",
@@ -215,11 +248,11 @@ export async function parseAgentChatTranscriptAsync(
 }
 
 export function hasMaterialWorkerChatEvent(events: AgentChatEventEnvelope[]): boolean {
-  return events.some((entry) => MATERIAL_WORKER_EVENT_TYPES.has(entry.event.type));
+  return events.some((entry) => isParentVisibleTranscriptEnvelope(entry) && MATERIAL_WORKER_EVENT_TYPES.has(entry.event.type));
 }
 
 export function hasWorkerChatLifecycleEvent(events: AgentChatEventEnvelope[]): boolean {
-  return events.some((entry) => entry.event.type !== "user_message");
+  return events.some((entry) => isParentVisibleTranscriptEnvelope(entry) && entry.event.type !== "user_message");
 }
 
 export function deriveAgentChatTranscriptSummary(
@@ -227,6 +260,7 @@ export function deriveAgentChatTranscriptSummary(
   maxChars = 280,
 ): string | null {
   const candidates = events
+    .filter(isParentVisibleTranscriptEnvelope)
     .map((entry) => readSummaryCandidate(entry.event))
     .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
   if (!candidates.length) return null;
@@ -513,6 +547,7 @@ export function canonicalSteerRows(
   for (let index = 0; index < envelopes.length; index += 1) {
     const envelope = envelopes[index]!;
     const event = envelope.event;
+    if (!isParentVisibleTranscriptEnvelope(envelope)) continue;
     if (options?.sessionId != null && envelope.sessionId !== options.sessionId) continue;
     if (isSteerDeliveringNotice(event)) {
       deliveringAtBySteerId.set(event.steerId.trim(), index);

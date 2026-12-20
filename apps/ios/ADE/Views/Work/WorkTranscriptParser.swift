@@ -433,6 +433,9 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         return nil
       }
 
+      if let provenance = envelope["provenance"] as? [String: Any],
+         let target = provenance["targetKind"] as? String,
+         target == "subagent" || target.hasSuffix("_subagent") { return nil }
       let sequence = envelope["sequence"] as? Int
       let turnId = eventDict["turnId"] as? String
       let itemId = eventDict["itemId"] as? String
@@ -1047,7 +1050,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
             action: optionalString(eventDict["action"]) ?? "restart_resume_thread",
             state: optionalString(eventDict["state"]) ?? "recovering",
             automatic: eventDict["automatic"] as? Bool ?? false,
-            at: optionalString(eventDict["at"]) ?? timestamp
+            at: optionalString(eventDict["at"]) ?? timestamp,
+            sourceSessionId: optionalString(eventDict["sourceSessionId"])
           ),
           turnId: turnId
         )
@@ -1061,7 +1065,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
             at: optionalString(eventDict["at"]) ?? timestamp,
             provider: optionalString(eventDict["provider"]),
             recoveryCount: max(0, optionalWorkInt(eventDict["recoveryCount"]) ?? 0),
-            providerNeutral: true
+            providerNeutral: true,
+            sourceSessionId: optionalString(eventDict["sourceSessionId"])
           ),
           turnId: turnId
         )

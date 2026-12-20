@@ -198,7 +198,7 @@ import {
   repairSplicedEnvelopeFileAsync,
 } from "./chatEnvelopeSpliceRepair";
 import { createClientSendLedger, heldSendSentAt, normalizeClientSendId } from "./chatClientSendLedger";
-import { createQuietTurnHandler, type TurnHealthCardAction, type TurnRecoveryState } from "./chatQuietTurn";
+import { createQuietTurnHandler, staleTurnError, type TurnHealthCardAction, type TurnRecoveryState } from "./chatQuietTurn";
 import {
   INTERRUPTED_TURN_REASK_TEXT,
   cursorFailureOffersResume,
@@ -1737,6 +1737,7 @@ import {
   AGENT_DOWNLOAD_NOTICE_STATUS,
   isDroppedSteerDeliveryState,
   isSettledSteerDeliveryState,
+  isParentVisibleTranscriptEnvelope,
   parseAgentChatTranscript,
   readSteerQueueStanding,
   steerReachedModel,
@@ -1807,6 +1808,7 @@ import {
   CHAT_EVENT_HISTORY_PAGE_MAX_BYTES,
   computeTranscriptLineStartOffsets,
   omittedHistoryRowMayHoldMessage,
+  readParentTranscriptPage,
   readTranscriptHistoryPage,
   readEnvelopesBackToSequence,
   readTranscriptHistoryPageAfterOffset,
@@ -17129,6 +17131,8 @@ export function createAgentChatService(args: {
   const CHAT_EVENT_HISTORY_BUFFER_MAX_CHARS = 4_000_000;
   const CHAT_EVENT_HISTORY_RESPONSE_MAX_CHARS = 8_000_000;
   const eventHistoryBySession = new Map<string, AgentChatEventEnvelope[]>();
+  // A busy child must not evict parent messages, even before disk flush.
+  const childHistoryBySession = new Map<string, AgentChatEventEnvelope[]>();
   const envelopeSpliceRepairAttemptedSessionIds = new Set<string>();
   // The count caps above bound these caches per project, not over time: a brain
   // kept every recent chat's ring and parsed transcript windows until restart.
@@ -17250,6 +17254,7 @@ export function createAgentChatService(args: {
       const oldestSessionId = eventHistoryBySession.keys().next().value;
       if (typeof oldestSessionId !== "string" || oldestSessionId === sessionId) break;
       eventHistoryBySession.delete(oldestSessionId);
+      childHistoryBySession.delete(oldestSessionId);
     }
   };
   type TranscriptHistoryCacheEntry = {
@@ -17263,6 +17268,8 @@ export function createAgentChatService(args: {
     /** Logical transcript end offset (decompressed bytes for gzip files). */
     endOffset: number;
     hasCapNotice: boolean;
+    physicalEnvelopeCount: number;
+    noCompleteRow: boolean;
     envelopes: AgentChatEventEnvelope[];
     /**
      * Cursor metadata keyed by the parsed envelope object itself. Values are
@@ -17306,7 +17313,8 @@ export function createAgentChatService(args: {
   const ringCharTotals = new WeakMap<AgentChatEventEnvelope[], number>();
 
   const recordChatEventInHistory = (envelope: AgentChatEventEnvelope): void => {
-    const current = eventHistoryBySession.get(envelope.sessionId) ?? [];
+    const parent = isParentVisibleTranscriptEnvelope(envelope);
+    const current = (parent ? eventHistoryBySession : childHistoryBySession).get(envelope.sessionId) ?? [];
     let total = ringCharTotals.get(current);
     if (total == null) {
       total = 0;
@@ -17321,7 +17329,8 @@ export function createAgentChatService(args: {
     );
     const ring = drop > 0 ? current.slice(drop) : current;
     ringCharTotals.set(ring, keptTotal);
-    touchEventHistoryRing(envelope.sessionId, ring);
+    if (!parent) childHistoryBySession.set(envelope.sessionId, ring);
+    touchEventHistoryRing(envelope.sessionId, parent ? ring : eventHistoryBySession.get(envelope.sessionId) ?? []);
   };
 
   const rememberTranscriptHistoryCache = (
@@ -20182,14 +20191,14 @@ export function createAgentChatService(args: {
   } => {
     let todoItems: Extract<AgentChatEvent, { type: "todo_update" }>["items"] = [];
     let maxEventSequence = 0;
-    const transcriptEvents = readTranscriptEnvelopes(managed);
-    for (const entry of transcriptEvents) {
+    const transcriptEvents: AgentChatEventEnvelope[] = [];
+    for (const entry of readRawTranscriptEnvelopes(managed)) {
+      if (typeof entry.sequence === "number" && entry.sequence > maxEventSequence) maxEventSequence = entry.sequence;
+      if (!isParentVisibleTranscriptEnvelope(entry)) continue;
+      transcriptEvents.push(entry);
       if (entry.event.type === "user_message") rememberChildNote(managed, entry.event);
       if (entry.event.type === "todo_update") {
         todoItems = entry.event.items;
-      }
-      if (typeof entry.sequence === "number" && entry.sequence > maxEventSequence) {
-        maxEventSequence = entry.sequence;
       }
     }
     return {
@@ -20474,7 +20483,7 @@ export function createAgentChatService(args: {
       const pageRows = page.envelopes.map((envelope, index) => ({
         envelope,
         offset: page.envelopeStartOffsets[index] ?? page.startOffset,
-      }));
+      })).filter(({ envelope }) => isParentVisibleTranscriptEnvelope(envelope));
       collected.unshift(...pageRows);
       cursor = page.startOffset;
       const sourceOffsetByEnvelope = new WeakMap<AgentChatEventEnvelope, number>();
@@ -20566,6 +20575,18 @@ export function createAgentChatService(args: {
     };
   };
 
+  const readRawTranscriptEnvelopes = (managed: ManagedChatSession): AgentChatEventEnvelope[] => {
+    try {
+      const transcriptPath = resolveBestTranscriptPathForSessionId(managed.session.id, managed);
+      if (!transcriptPath) return [];
+      return parseAgentChatTranscript(readHistoryFileSync(transcriptPath).toString("utf8"), {
+        sessionIdFilter: managed.session.id,
+      });
+    } catch {
+      return [];
+    }
+  };
+
   const readTranscriptEnvelopes = (
     managed: ManagedChatSession,
     options?: {
@@ -20583,17 +20604,8 @@ export function createAgentChatService(args: {
       ? (eventHistoryBySession.get(managed.session.id) ?? [])
           .filter((entry) => entry.sessionId === managed.session.id)
       : [];
-    try {
-      const transcriptPath = resolveBestTranscriptPathForSessionId(managed.session.id, managed);
-      if (!transcriptPath) return buffered;
-      const fromFile = parseAgentChatTranscript(readHistoryFileSync(transcriptPath).toString("utf8"))
-        .filter((entry) => entry.sessionId === managed.session.id);
-      if (!buffered.length) return fromFile;
-      return mergeEnvelopeStreams(fromFile, buffered)
-        .filter((entry) => entry.sessionId === managed.session.id);
-    } catch {
-      return buffered;
-    }
+    const fromFile = readRawTranscriptEnvelopes(managed).filter(isParentVisibleTranscriptEnvelope);
+    return buffered.length ? mergeEnvelopeStreams(fromFile, buffered) : fromFile;
   };
 
   /**
@@ -20631,6 +20643,7 @@ export function createAgentChatService(args: {
       if (!transcriptPath) return buffered;
       const tail = readTranscriptTailForHistory(transcriptPath, fs.statSync(transcriptPath), maxBytes);
       const fromFile = parseAgentChatTranscript(tail.raw)
+        .filter(isParentVisibleTranscriptEnvelope)
         .filter((entry) => entry.sessionId === managed.session.id);
       if (!buffered.length) return fromFile;
       return mergeEnvelopeStreams(fromFile, buffered)
@@ -20822,7 +20835,9 @@ export function createAgentChatService(args: {
       startOffset,
       endOffset,
       hasCapNotice,
-      envelopes,
+      physicalEnvelopeCount: envelopes.length,
+      noCompleteRow: raw.length === 0,
+      envelopes: envelopes.filter(isParentVisibleTranscriptEnvelope),
       envelopeStartOffsetByIdentity,
     };
     rememberTranscriptHistoryCache(sessionId, entry);
@@ -20928,7 +20943,7 @@ export function createAgentChatService(args: {
     );
     return {
       endOffset: cachedWindow.endOffset,
-      envelopeCount: cachedWindow.envelopes.length,
+      envelopeCount: cachedWindow.physicalEnvelopeCount,
       hasCapNotice: cachedWindow.hasCapNotice,
     };
   };
@@ -20946,7 +20961,7 @@ export function createAgentChatService(args: {
     );
     return {
       endOffset: cachedWindow.endOffset,
-      envelopeCount: cachedWindow.envelopes.length,
+      envelopeCount: cachedWindow.physicalEnvelopeCount,
       hasCapNotice: cachedWindow.hasCapNotice,
     };
   };
@@ -21124,7 +21139,7 @@ export function createAgentChatService(args: {
     // Only a history read keeps this chat's parsed windows; see releaseIdleChatHistory.
     transcriptHistoryCacheUsedAt.set(sessionId, Date.now());
     const managed = managedSessions.get(sessionId);
-    let transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(
+    const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(
       sessionId,
       managed,
       signal,
@@ -21143,13 +21158,23 @@ export function createAgentChatService(args: {
       envelopeStartOffsetByIdentity: new WeakMap(),
     });
     if (!transcriptPath) return empty();
+    const readParentTail = async (path: string) => {
+      const tail = await parseTranscriptHistoryTailAsync(sessionId, path, maxBytes, signal);
+      // Foreign or unreadable complete lines retain their original cursor.
+      if (tail.envelopes.length || !tail.truncated || (!tail.physicalEnvelopeCount && !tail.noCompleteRow)) return tail;
+      // A large child row or run of child rows can fill the physical tail.
+      // Recover the newest parent page while keeping the original end cursor.
+      const page = await readParentTranscriptPage({
+        transcriptPath: path, sessionId, beforeOffset: tail.endOffset, maxBytes, signal,
+      });
+      const envelopeStartOffsetByIdentity = new WeakMap<AgentChatEventEnvelope, number | null>();
+      page.envelopes.forEach((entry, index) => {
+        envelopeStartOffsetByIdentity.set(entry, page.envelopeStartOffsets[index] ?? null);
+      });
+      return { ...tail, envelopes: page.envelopes, envelopeStartOffsetByIdentity, startOffset: page.startOffset, truncated: page.hasMore };
+    };
     try {
-      return await parseTranscriptHistoryTailAsync(
-        sessionId,
-        transcriptPath,
-        maxBytes,
-        signal,
-      );
+      return await readParentTail(transcriptPath);
     } catch (error) {
       if (!isEnoentError(error)) throw error;
       resolvedTranscriptPathBySession.delete(sessionId);
@@ -21159,13 +21184,7 @@ export function createAgentChatService(args: {
         signal,
       );
       if (!replacementPath || replacementPath === transcriptPath) throw error;
-      transcriptPath = replacementPath;
-      return await parseTranscriptHistoryTailAsync(
-        sessionId,
-        transcriptPath,
-        maxBytes,
-        signal,
-      );
+      return await readParentTail(replacementPath);
     }
   };
 
@@ -21317,6 +21336,7 @@ export function createAgentChatService(args: {
       cursor = page.startOffset;
       for (let index = page.envelopes.length - 1; index >= 0; index -= 1) {
         const envelope = page.envelopes[index]!;
+        if (!isParentVisibleTranscriptEnvelope(envelope)) continue;
         const conversational = envelope.event.type === "user_message" || envelope.event.type === "text";
         // What `transcriptTurnFailuresFromEnvelopes` reads: a failed turn and
         // the error that ended it. Kept as they are (within the same budget),
@@ -21375,7 +21395,7 @@ export function createAgentChatService(args: {
     if (!transcriptPath) return [];
     try {
       return parseAgentChatTranscript(readHistoryFileSync(transcriptPath).toString("utf8"))
-        .filter((entry) => entry.sessionId === sessionId);
+        .filter((entry) => entry.sessionId === sessionId && isParentVisibleTranscriptEnvelope(entry));
     } catch {
       return [];
     }
@@ -21393,7 +21413,7 @@ export function createAgentChatService(args: {
     const envelopes: AgentChatEventEnvelope[] = [];
     const scan = await scanTranscriptEnvelopesForSessionIdAsync(
       sessionId,
-      (envelope) => envelopes.push(envelope),
+      (envelope) => { if (isParentVisibleTranscriptEnvelope(envelope)) envelopes.push(envelope); },
       undefined,
       parseAgentChatTranscript,
       (line) => staleRunEventNeedles.some((needle) => line.includes(needle)),
@@ -21428,7 +21448,7 @@ export function createAgentChatService(args: {
       const map = new Map<string, AgentChatSubagentSnapshot>();
       const lifecycleNeedle = Buffer.from("\"subagent_");
       await scanTranscriptEnvelopesForSessionIdAsync(sessionId, (envelope) => {
-        if (envelope.sessionId !== sessionId || isCodexSubagentTranscriptEnvelope(envelope)) return;
+        if (envelope.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(envelope)) return;
         const event = envelope.event;
         if (!event || typeof event !== "object" || !isSubagentLifecycleEvent(event)) return;
         trackSubagentEventInMap(map, event, envelope.timestamp || nowIso());
@@ -21632,13 +21652,13 @@ export function createAgentChatService(args: {
       transcriptHistory,
     } = args;
     const bufferExisting = eventHistoryBySession.get(sessionId) ?? [];
-    let merged = mergeEnvelopeStreams(transcriptHistory.envelopes, bufferExisting);
+    let merged = mergeEnvelopeStreams(transcriptHistory.envelopes, bufferExisting).filter(isParentVisibleTranscriptEnvelope);
     const mergedLengthBeforeResponseCap = merged.length;
     if (merged.length > CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION) {
       merged = merged.slice(-CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION);
     }
 
-    const parentVisibleMerged = merged.filter((entry) => !isCodexSubagentTranscriptEnvelope(entry));
+    const parentVisibleMerged = merged;
     const parentVisibleLength = parentVisibleMerged.length;
     const transcriptTruncated = transcriptHistory.truncated;
     const countWindowed = parentVisibleLength > maxEvents
@@ -21792,6 +21812,13 @@ export function createAgentChatService(args: {
       options?.turnBoundaryAligned ? tailBytes * 2 : tailBytes,
       options?.signal,
     );
+    // A rested orchestration parent may never have been detached itself.
+    if (!managedSessions.has(trimmedId)
+      && quietTurnHandler.unresolvedCards(trimmedId, transcriptHistory.envelopes).size
+      && !chatMoveLock(trimmedId)
+      && chatAutoAdoptable(trimmedId, readPersistedStateReadOnly(trimmedId), { quiet: true })) {
+      ensureManagedSession(trimmedId);
+    }
     const window: { events: readonly AgentChatEventEnvelope[] } = { events: [] };
     const snapshot = buildChatEventHistorySnapshot({
       sessionId: trimmedId,
@@ -22010,7 +22037,7 @@ export function createAgentChatService(args: {
     // Rows this page shows the client. The pager's sequence-cursor invariant
     // (a usable next cursor or `hasMore: false`) holds only if it judges rows
     // by this same predicate.
-    const visibleToClient = (entry: AgentChatEventEnvelope): boolean => !isCodexSubagentTranscriptEnvelope(entry);
+    const visibleToClient = isParentVisibleTranscriptEnvelope;
     const readPage = async (
       readPath: string,
     ): Promise<TranscriptHistoryPageRead | TranscriptHistoryNewerPageRead | TranscriptHistoryWindowRead> => {
@@ -22020,7 +22047,7 @@ export function createAgentChatService(args: {
       if (beforeSequence != null) {
         return await readTranscriptHistoryPageBeforeSequence({ ...common, beforeSequence, isVisible: visibleToClient });
       }
-      return await readTranscriptHistoryPage({ ...common, beforeOffset });
+      return await readParentTranscriptPage({ ...common, beforeOffset });
     };
 
     let page: Awaited<ReturnType<typeof readPage>>;
@@ -22083,7 +22110,7 @@ export function createAgentChatService(args: {
   ): UnsettledParentTurn | null => {
     let latest: UnsettledParentTurn | null = null;
     for (const entry of entries) {
-      if (isCodexSubagentTranscriptEnvelope(entry)) continue;
+      if (!isParentVisibleTranscriptEnvelope(entry)) continue;
       const event = entry.event;
 
       // Active/queued steers have no messageId and belong to an already-running
@@ -29174,8 +29201,10 @@ export function createAgentChatService(args: {
         continue;
       }
       const key = codexSubagentTranscriptMessageKey(threadId, message);
-      if (state?.transcriptKeys.has(key)) continue;
-      state?.transcriptKeys.add(key);
+      // Started and completed items share a UUID. Persist the completion too.
+      const storageKey = JSON.stringify([key, asRecord(event)?.turnId, asRecord(event)?.status]);
+      if (state?.transcriptKeys.has(storageKey)) continue;
+      state?.transcriptKeys.add(storageKey);
       const storedEvent = compactChatEventForStorage(event);
       const envelope: AgentChatEventEnvelope = {
         sessionId: managed.session.id,
@@ -36406,6 +36435,7 @@ export function createAgentChatService(args: {
     for (let start = 0; start < envelopes.length; start += IMPORTED_CHAT_EVENT_CHUNK_SIZE) {
       const chunk = envelopes.slice(start, start + IMPORTED_CHAT_EVENT_CHUNK_SIZE);
       for (const envelope of chunk) {
+        if (!isParentVisibleTranscriptEnvelope(envelope)) continue;
         const liveEvent = envelope.event;
         const storedEvent = compactChatEventForStorage(liveEvent);
         trackSubagentEvent(managed, liveEvent);
@@ -39438,6 +39468,12 @@ export function createAgentChatService(args: {
     // Any status, not only `detached`: a clean shutdown can also end the
     // process mid-steer.
     failOrphanedAcceptedSteerRows(managed, transcriptHydration.transcriptEvents, persisted);
+    quietTurnHandler.reconcilePersistedCards(managed, transcriptHydration.transcriptEvents, (id) => {
+      // A missing child cannot own a live turn. Never look up an arbitrary
+      // transcript-supplied path outside this project's session registry.
+      if (id !== sessionId && !sessionService.get(id)) return true;
+      return !chatMoveLock(id) && chatAutoAdoptable(id, id === sessionId ? persisted : readPersistedStateReadOnly(id), { quiet: true });
+    });
     // A fallback move was waiting for a limited turn to end when the brain
     // stopped: that turn is over now, so the move runs (after the scheduler
     // loads, like the heal above, so a resume it arms is not healed away).
@@ -54110,8 +54146,14 @@ export function createAgentChatService(args: {
     const itemTimestamp = coerceProviderTimestampToIso(
       item.timestamp ?? item.startedAt ?? item.createdAt,
     );
+    const metadata = codexSubagentMetadataForThread(runtime, state.threadId);
     const messages = codexThreadItemToTranscriptMessages(item, state.threadId, turnId, 0, itemTimestamp)
-      .map((message) => transcriptMessageWithMetadata(message, codexSubagentMetadataForThread(runtime, state.threadId)));
+      .map((message) => transcriptMessageWithMetadata(
+        // A non-empty partial item can arrive before its deltas, without a
+        // status. It must neither suppress nor masquerade as the completion.
+        eventKind === "started" ? { ...message, uuid: `codex-live:${message.uuid}` } : message,
+        metadata,
+      ));
     recordCodexSubagentTranscriptMessages(managed, runtime, state.threadId, messages);
   }
 
@@ -61210,6 +61252,7 @@ export function createAgentChatService(args: {
     // A kept thread heard turns this rewrite took out of the chat.
     dropParkedProviderThreads(managed, "history_rewritten");
     eventHistoryBySession.delete(sessionId);
+    childHistoryBySession.delete(sessionId);
     transcriptHistoryCacheBySession.delete(sessionId);
     resolvedTranscriptPathBySession.delete(sessionId);
     const historyGeneration = bumpHistoryGeneration(managed);
@@ -70429,7 +70472,7 @@ export function createAgentChatService(args: {
             crossMachineHandoffId: capsule.handoffId,
           },
         };
-      });
+      }).filter(isParentVisibleTranscriptEnvelope);
     } catch {
       throw new Error("The handoff capsule transcript history is not valid JSONL.");
     }
@@ -71538,7 +71581,7 @@ export function createAgentChatService(args: {
             parseCrossMachineTranscriptEnvelopes(capsule, session.id),
           );
           if (capsule.origin) {
-            const localSequenceAtArrival = readTranscriptEnvelopes(destinationManaged).reduce((highest, envelope) => {
+            const localSequenceAtArrival = readRawTranscriptEnvelopes(destinationManaged).reduce((highest, envelope) => {
               if (
                 envelope.provenance?.crossMachineHandoffId === handoffId
                 && envelope.provenance.sourceSessionId === capsule.source.sessionId
@@ -72535,7 +72578,7 @@ export function createAgentChatService(args: {
   const readKeptChatTranscript = (kept: NonNullable<ImportReopenSource["keptTranscript"]>): AgentChatEventEnvelope[] => {
     try {
       return parseAgentChatTranscript(readHistoryFileSync(kept.path).toString("utf8"))
-        .filter((envelope) => envelope.sessionId === kept.sessionId);
+        .filter((envelope) => envelope.sessionId === kept.sessionId && isParentVisibleTranscriptEnvelope(envelope));
     } catch (error) {
       logger.warn("agent_chat.reopen_kept_transcript_unreadable", { sessionId: kept.sessionId, error: getErrorMessage(error) });
       return [];
@@ -84123,7 +84166,7 @@ export function createAgentChatService(args: {
         maxBytes: CHAT_EVENT_HISTORY_PAGE_MAX_BYTES,
       });
       cursor = page.startOffset;
-      const pageEvents = page.envelopes.map((entry) => entry.event).filter(namesTarget);
+      const pageEvents = page.envelopes.filter(isParentVisibleTranscriptEnvelope).map((entry) => entry.event).filter(namesTarget);
       kept = [...pageEvents, ...kept];
       if (found) break;
       found = pageEvents.some((event) => event.type === "text");
@@ -89147,7 +89190,7 @@ export function createAgentChatService(args: {
     }
     const deduped = new Map<string, AgentChatEventEnvelope>();
     for (const envelope of envelopes) {
-      if (envelope.sessionId !== managed.session.id) continue;
+      if (envelope.sessionId !== managed.session.id || !isParentVisibleTranscriptEnvelope(envelope)) continue;
       const key = envelope.sequence != null
         ? `sequence:${envelope.sequence}`
         : `${envelope.timestamp}:${JSON.stringify(envelope.event)}`;
@@ -89629,15 +89672,15 @@ export function createAgentChatService(args: {
   }: AgentChatRecoverCodexTurnArgs): Promise<AgentChatRecoverCodexTurnResult> => {
     assertChatNotMovedAway(sessionId, "codex_recovery");
     const normalizedTurnId = turnId.trim();
-    if (!normalizedTurnId) throw new Error("Codex recovery requires a turn id.");
+    if (!normalizedTurnId) throw new AdeExpectedError("Codex recovery requires a turn id.", "user");
     const managed = ensureManagedSession(sessionId);
     if (managed.session.provider !== "codex") {
-      throw new Error("Turn recovery is only available for Codex chats.");
+      throw staleTurnError("Turn recovery is only available for Codex chats.");
     }
     const runtime = managed.runtime?.kind === "codex" ? managed.runtime : null;
     const activeTurnId = runtime?.activeTurnId ?? runtime?.startedTurnId ?? null;
     if (!runtime || activeTurnId !== normalizedTurnId) {
-      throw new Error("This stalled Codex turn is no longer active.");
+      throw staleTurnError("This stalled Codex turn is no longer active.");
     }
 
     return await quietTurnHandler.runRecovery(sessionId, normalizedTurnId, "A recovery action is already running for this Codex turn.", async () => {
@@ -89646,7 +89689,7 @@ export function createAgentChatService(args: {
         return { action, turnId: normalizedTurnId, status: "waiting" as const };
       }
       if (action !== "steer" && action !== "interrupt_retry_same_thread" && action !== "restart_resume_thread") {
-        throw new Error(`Unsupported Codex recovery action: ${String(action)}`);
+        throw new AdeExpectedError(`Unsupported Codex recovery action: ${String(action)}`, "user");
       }
       /** Progress every client draws on the card: `recovering` before any work, then the outcome. */
       const emitProgress = (state: TurnRecoveryState, message: string): void => {
@@ -89743,7 +89786,7 @@ export function createAgentChatService(args: {
     { sessionId, turnId, action }: AgentChatRecoverTurnArgs,
   ): Promise<AgentChatRecoverTurnResult> => {
     const interruptedTurnId = turnId.trim();
-    if (!interruptedTurnId) throw new Error("Resuming a turn requires a turn id.");
+    if (!interruptedTurnId) throw new AdeExpectedError("Resuming a turn requires a turn id.", "user");
     assertChatRuntimeOwnedHere(sessionId, "resume a turn in");
     if (managed.session.provider !== "cursor") {
       throw new AdeExpectedError(`${providerDisplayLabel(managed.session.provider, "The agent")} turns cannot be resumed.`, "user");
@@ -89754,7 +89797,7 @@ export function createAgentChatService(args: {
     const resumable = managed.cursorResumableTurn;
     if (!resumable || resumable.turnId !== interruptedTurnId) {
       // A later turn started, or this one never reached Cursor: a stale card, not a fault.
-      throw new AdeExpectedError("This Cursor turn can no longer be resumed.", "user");
+      throw staleTurnError("This Cursor turn can no longer be resumed.");
     }
     if (sessionTurnRunning(managed)) {
       throw new AdeExpectedError("Cursor is working on another turn.", "user");
@@ -89769,7 +89812,7 @@ export function createAgentChatService(args: {
     if (capRefusal) throw new AdeExpectedError(capRefusal, "user");
     // The cap check yielded: a turn may have started meanwhile.
     if (sessionTurnRunning(managed) || managed.cursorResumableTurn?.turnId !== interruptedTurnId) {
-      throw new AdeExpectedError("This Cursor turn can no longer be resumed.", "user");
+      throw staleTurnError("This Cursor turn can no longer be resumed.");
     }
     return await quietTurnHandler.runRecovery(sessionId, interruptedTurnId, "This Cursor turn is already being resumed.", async () => {
       const emit = (state: TurnRecoveryState, message: string): void => {
@@ -89865,7 +89908,7 @@ export function createAgentChatService(args: {
       const refusal = first.kind === "resume_refused" ? first.code : "resume_failed";
       if (refusal === "resume_superseded") {
         emit("failed", "Another Cursor turn started first.");
-        throw new AdeExpectedError("This Cursor turn can no longer be resumed.", "user");
+        throw staleTurnError("This Cursor turn can no longer be resumed.");
       }
       // Stopped before Cursor took the resume: no fallback, and it stays resumable.
       if (first.kind === "resume_refused" && first.interrupted) {
@@ -89923,6 +89966,12 @@ export function createAgentChatService(args: {
     }
   };
 
+  // A bounded history may no longer contain the owning turn's start. Report
+  // the same identity the recovery boundary checks, never a persisted card id.
+  const recoveryTurnId = (managed: ManagedChatSession): string | null => managed.runtime?.kind === "codex"
+    ? managed.runtime.activeTurnId ?? managed.runtime.startedTurnId ?? null
+    : sessionTurnRunning(managed) ? quietTurns.get(managed.session.id)?.turnId ?? null : null;
+
   const assertRecoveryTargetOwned = async (args: {
     sessionId: string;
     turnId?: string;
@@ -89930,11 +89979,8 @@ export function createAgentChatService(args: {
   }): Promise<void> => {
     const managed = ensureManagedSession(args.sessionId);
     if (args.turnId) {
-      const activeTurnId = managed.runtime?.kind === "codex"
-        ? managed.runtime.activeTurnId ?? managed.runtime.startedTurnId
-        : sessionTurnRunning(managed) ? quietTurns.get(managed.session.id)?.turnId ?? null : null;
-      if (activeTurnId !== args.turnId) {
-        throw new Error("This recovery turn does not belong to the active chat session.");
+      if (recoveryTurnId(managed) !== args.turnId) {
+        throw staleTurnError("This recovery turn does not belong to the active chat session.");
       }
     }
     if (args.steerId) {
@@ -90729,6 +90775,7 @@ export function createAgentChatService(args: {
         ? { importedFrom: liveSession?.importedFrom ?? persisted?.importedFrom }
         : {}),
       status: projectedStatus,
+      ...(liveManaged && liveSession?.status === "active" ? { currentTurnId: recoveryTurnId(liveManaged) } : {}),
       currentTurnStartedAt: liveSession?.status === "active"
         ? liveSession.currentTurnStartedAt ?? null
         : null,
@@ -91721,7 +91768,7 @@ export function createAgentChatService(args: {
     let preservedPartialEnvelopes: AgentChatEventEnvelope[] = [];
     if (
       importArgs.full
-      && importArgs.envelopes.length > 0
+      && importArgs.envelopes.some(isParentVisibleTranscriptEnvelope)
       && contentEnvelopes.length > 0
       && contentEnvelopes.every((entry) => entry.provenance?.providerOrigin === "cto_copy_tail" || entry.provenance?.providerOrigin === "scout_move_partial")
     ) {
@@ -91734,6 +91781,7 @@ export function createAgentChatService(args: {
       managed.eventSequence = 0;
       managed.recentConversationEntries.length = 0;
       managed.previewTextBuffer = null;
+      childHistoryBySession.delete(managed.session.id);
       touchEventHistoryRing(managed.session.id, []);
       currentEnvelopes = [];
     }
@@ -91764,6 +91812,7 @@ export function createAgentChatService(args: {
     const toAppend: AgentChatEventEnvelope[] = [];
     for (let index = 0; index < importArgs.envelopes.length; index += 1) {
       const envelope = importArgs.envelopes[index]!;
+      if (!isParentVisibleTranscriptEnvelope(envelope)) continue;
       const originSessionId = envelope.provenance?.sourceSessionId?.trim() || importArgs.sourceSessionId;
       const originSequence = typeof envelope.provenance?.sourceSequence === "number"
         ? envelope.provenance.sourceSequence
@@ -93943,6 +93992,7 @@ export function createAgentChatService(args: {
     remoteDeviceTargetsBySession.delete(sessionId);
     releaseChatBrowser(sessionId);
     eventHistoryBySession.delete(sessionId);
+    childHistoryBySession.delete(sessionId);
     transcriptHistoryCacheBySession.delete(sessionId);
     resolvedTranscriptPathBySession.delete(sessionId);
     forgetCursorCloudHydrationState(sessionId);
@@ -96786,8 +96836,8 @@ export function createAgentChatService(args: {
         // The cheap test first: only a line naming this card can be the marker.
         if (!line.includes(itemId)) continue;
         try {
-          const parsed = JSON.parse(line) as { event?: { type?: unknown; metadata?: { planHandoff?: { itemId?: unknown } } } };
-          if (parsed?.event?.type === "user_message" && parsed.event.metadata?.planHandoff?.itemId === itemId) {
+          const parsed = JSON.parse(line) as { provenance?: AgentChatEventEnvelope["provenance"]; event?: { type?: unknown; metadata?: { planHandoff?: { itemId?: unknown } } } };
+          if (parsed?.event?.type === "user_message" && isParentVisibleTranscriptEnvelope(parsed) && parsed.event.metadata?.planHandoff?.itemId === itemId) {
             return "present";
           }
         } catch {
@@ -99066,6 +99116,7 @@ export function createAgentChatService(args: {
       clearSubagentSnapshots(trimmedSessionId);
     }
     eventHistoryBySession.delete(trimmedSessionId);
+    childHistoryBySession.delete(trimmedSessionId);
     transcriptHistoryCacheBySession.delete(trimmedSessionId);
     resolvedTranscriptPathBySession.delete(trimmedSessionId);
     freeModelHelperDecisionsLogged.delete(trimmedSessionId);
@@ -99539,6 +99590,7 @@ export function createAgentChatService(args: {
         : idleMs;
       if (now - touchedAt >= effectiveIdleMs) {
         eventHistoryBySession.delete(sessionId);
+        childHistoryBySession.delete(sessionId);
         eventHistoryTouchedAt.delete(sessionId);
         continue;
       }
@@ -99548,6 +99600,7 @@ export function createAgentChatService(args: {
       settledIdleSessions.sort((a, b) => a.touchedAt - b.touchedAt);
       for (const { sessionId } of settledIdleSessions.slice(0, settledIdleSessions.length - MAX_IDLE_EVENT_HISTORY_SESSIONS)) {
         eventHistoryBySession.delete(sessionId);
+        childHistoryBySession.delete(sessionId);
         eventHistoryTouchedAt.delete(sessionId);
       }
     }
@@ -102772,7 +102825,7 @@ export function createAgentChatService(args: {
 
     const mapCommandStatusLocal = (value: unknown): "running" | "completed" | "failed" => {
       const status = typeof value === "string" ? value.toLowerCase() : "";
-      if (status === "failed" || status === "error") return "failed";
+      if (status === "failed" || status === "error" || status === "declined") return "failed";
       if (status === "inprogress" || status === "running" || status === "in_progress") return "running";
       return "completed";
     };
@@ -102957,6 +103010,11 @@ export function createAgentChatService(args: {
     }
   };
 
+  type CodexTranscriptSnapshotItem = {
+    message: AgentChatSubagentTranscriptMessage;
+    complete: boolean;
+  };
+
   /**
    * Pull the subagent's transcript directly from the Codex app-server by
    * listing the turns of the subagent thread with `itemsView: "full"`. Each
@@ -102969,12 +103027,12 @@ export function createAgentChatService(args: {
     runtime: CodexRuntime,
     threadId: string,
     signal?: AbortSignal,
-  ): Promise<AgentChatSubagentTranscriptMessage[] | null> => {
+  ): Promise<CodexTranscriptSnapshotItem[] | null> => {
     type CodexTurnsListResponse = {
-      data?: Array<{ id?: unknown; items?: unknown; startedAt?: unknown }>;
+      data?: Array<{ id?: unknown; items?: unknown; startedAt?: unknown; status?: unknown }>;
       nextCursor?: unknown;
     };
-    const collected: AgentChatSubagentTranscriptMessage[] = [];
+    const collected: CodexTranscriptSnapshotItem[] = [];
     let cursor: string | null = null;
     let pages = 0;
     const MAX_PAGES = 10;
@@ -103008,10 +103066,14 @@ export function createAgentChatService(args: {
             const itemTimestamp = coerceProviderTimestampToIso(
               itemRecord.timestamp ?? itemRecord.startedAt ?? itemRecord.createdAt,
             ) ?? turnTimestamp;
-            collected.push(
-              ...codexThreadItemToTranscriptMessages(itemRecord, threadId, turnId, idx, itemTimestamp)
-                .map((message) => transcriptMessageWithMetadata(message, metadata)),
-            );
+            // A running turn can return partial text and reasoning. Conversion
+            // drops item status, so retain completion evidence before mapping.
+            const complete = isTerminalCodexTurnStatusValue(itemRecord.status)
+              || itemRecord.status === "declined" || itemRecord.status === "error"
+              || (isTerminalCodexTurnStatusValue(turn.status) && !isCodexReconciledItemInProgress(itemRecord.status));
+            for (const message of codexThreadItemToTranscriptMessages(itemRecord, threadId, turnId, idx, itemTimestamp)) {
+              collected.push({ message: transcriptMessageWithMetadata(message, metadata), complete });
+            }
           }
         }
         cursor = typeof response?.nextCursor === "string" ? response.nextCursor : null;
@@ -103114,8 +103176,8 @@ export function createAgentChatService(args: {
   };
 
   function mergeSubagentTranscriptMessages(
-    left: AgentChatSubagentTranscriptMessage[],
-    right: AgentChatSubagentTranscriptMessage[],
+    captured: AgentChatSubagentTranscriptMessage[],
+    fetched: CodexTranscriptSnapshotItem[],
   ): AgentChatSubagentTranscriptMessage[] {
     const byKey = new Map<string, AgentChatSubagentTranscriptMessage>();
     const order: string[] = [];
@@ -103137,14 +103199,41 @@ export function createAgentChatService(args: {
       existing: AgentChatSubagentTranscriptMessage,
       next: AgentChatSubagentTranscriptMessage,
     ): boolean => {
-      if (next.subagentMetadata && !existing.subagentMetadata) return true;
       const existingStatus = messageStatus(existing);
       const nextStatus = messageStatus(next);
       if (existingStatus === "running" && nextStatus && nextStatus !== "running") return true;
+      if (nextStatus === "running" && existingStatus && existingStatus !== "running") return false;
+      if (next.subagentMetadata && !existing.subagentMetadata) return true;
       return messageSignalLength(next) > messageSignalLength(existing);
     };
+    // Live UUIDs name starts and individual deltas. A completed item replaces all
+    // deltas for that item, including indexed reasoning summaries. Keep
+    // distinct file paths within a single file-change item.
+    const itemKey = (message: AgentChatSubagentTranscriptMessage): string | null => {
+      const event = asRecord(message.message);
+      const itemId = event?.type === "user_message" ? event.messageId : event?.itemId;
+      if (!itemId || !event?.type) return null;
+      return JSON.stringify([message.sessionId, event.turnId, itemId, event.type]);
+    };
+    const buffered = new Set<string>();
+    const completed = new Set<string>();
+    for (const message of captured) {
+      const key = itemKey(message);
+      if (!key) continue;
+      buffered.add(key);
+      if (message.uuid?.startsWith("codex-thread-item:") && messageStatus(message) !== "running") completed.add(key);
+    }
+    for (const { message, complete } of fetched) {
+      const key = itemKey(message);
+      if (complete && key) completed.add(key);
+    }
     const add = (message: AgentChatSubagentTranscriptMessage) => {
-      const key = message.uuid || `${message.sessionId}:${message.type}:${message.text ?? JSON.stringify(message.message)}`;
+      const item = itemKey(message);
+      const live = message.uuid?.startsWith("codex-live:");
+      if (live && item && completed.has(item)) return;
+      const key = !live && item
+        ? JSON.stringify([item, asRecord(message.message)?.path])
+        : message.uuid || `${message.sessionId}:${message.type}:${message.text ?? JSON.stringify(message.message)}`;
       if (byKey.has(key)) {
         const existing = byKey.get(key)!;
         byKey.set(key, preferTranscriptMessage(existing, message) ? message : existing);
@@ -103153,8 +103242,14 @@ export function createAgentChatService(args: {
       byKey.set(key, message);
       order.push(key);
     };
-    left.forEach(add);
-    right.forEach(add);
+    captured.forEach(add);
+    for (const { message, complete } of fetched) {
+      // A partial fetch is a fallback only. Live notifications can arrive
+      // while thread/turns/list is in flight, even after it read this item.
+      const key = itemKey(message);
+      if (!complete && key && buffered.has(key)) continue;
+      add(message);
+    }
     return order.map((key) => byKey.get(key)!).filter(Boolean);
   }
 
@@ -103206,7 +103301,7 @@ export function createAgentChatService(args: {
       parseAgentChatTranscript,
       (line) => line.includes(threadNeedle) && line.includes(targetKindNeedle),
     );
-    for (const envelope of eventHistoryBySession.get(sessionId) ?? []) capture(envelope);
+    for (const envelope of childHistoryBySession.get(sessionId) ?? []) capture(envelope);
     return boundSubagentTranscriptResponse(
       mergeSubagentTranscriptMessages(captured.slice(capturedHead), []),
     );
@@ -103218,13 +103313,13 @@ export function createAgentChatService(args: {
     runtime: CodexRuntime | null,
   ): AgentChatSubagentTranscriptMessage[] {
     const metadata = codexSubagentMetadataForThread(runtime, threadId);
-    const captured = (eventHistoryBySession.get(sessionId) ?? [])
+    const captured = (childHistoryBySession.get(sessionId) ?? [])
       .filter((envelope) =>
         isCodexSubagentTranscriptEnvelope(envelope)
         && envelope.provenance?.threadId === threadId)
       .map((envelope) => codexSubagentEnvelopeToTranscriptMessage(envelope, metadata))
       .filter((message): message is AgentChatSubagentTranscriptMessage => message !== null);
-    return boundSubagentTranscriptResponse(captured);
+    return boundSubagentTranscriptResponse(mergeSubagentTranscriptMessages(captured, []));
   }
 
   async function readClaudeSubagentProviderSessionId(
@@ -103236,6 +103331,7 @@ export function createAgentChatService(args: {
     let exactTaskMatch: string | null = null;
     let identityMatch: string | null = null;
     const inspect = (envelope: AgentChatEventEnvelope): void => {
+      if (!isParentVisibleTranscriptEnvelope(envelope)) return;
       const event = envelope.event;
       if (event.type !== "subagent_started") return;
       const providerSessionId = event.providerSessionId?.trim();

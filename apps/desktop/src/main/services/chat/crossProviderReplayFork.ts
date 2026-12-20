@@ -4,7 +4,7 @@ import type {
   AgentChatProvider,
   AgentChatReplayForkDisclosure,
 } from "../../../shared/types/chat";
-import { canonicalSteerRows, steerReachedModel } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, canonicalSteerRows, steerReachedModel } from "../../../shared/chatTranscript";
 
 /**
  * Cross-provider (and native-fork-unsupported) transcript replay.
@@ -401,6 +401,7 @@ export function buildTranscriptReplayDocument(
   envelopes: readonly AgentChatEventEnvelope[],
   options?: TranscriptReplayOptions,
 ): TranscriptReplayDocument {
+  envelopes = envelopes.filter(isParentVisibleTranscriptEnvelope);
   const compact = options?.detail === "compact" || Boolean(options?.missedTurns);
   const render = compact ? compactEventText : eventText;
   // A compact line names its call's transcript sequence (`#n`) when the
@@ -702,7 +703,7 @@ export function envelopesAfterSequence(
     const sequence = envelope.sequence;
     if (typeof sequence !== "number") continue;
     const start = typeof envelope.sequenceStart === "number" ? envelope.sequenceStart : sequence;
-    if (anchor >= start && anchor <= sequence) return envelopes.slice(index + 1);
+    if (anchor >= start && anchor <= sequence) return envelopes.slice(index + 1).filter(isParentVisibleTranscriptEnvelope);
   }
   return null;
 }
@@ -766,6 +767,7 @@ export function sliceTranscriptThroughTurn(
   envelopes: readonly AgentChatEventEnvelope[],
   turnId: string,
 ): TranscriptForkPoint | null {
+  envelopes = envelopes.filter(isParentVisibleTranscriptEnvelope);
   const turnOf = (envelope: AgentChatEventEnvelope): string | null => {
     const id = (envelope.event as { turnId?: unknown }).turnId;
     return typeof id === "string" && id.length ? id : null;

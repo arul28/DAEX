@@ -1,3 +1,4 @@
+import { isParentVisibleTranscriptEnvelope } from "../../../shared/chatTranscript";
 import { transcriptEntriesFromEnvelopes } from "../chat/chatTranscriptEntries";
 import {
   CHAT_EVENT_HISTORY_PAGE_DEFAULT_BYTES,
@@ -73,7 +74,7 @@ const readCtoTranscriptBack = async (
     rows.unshift(...page.envelopes.map((envelope, index) => ({
       envelope,
       offset: page.envelopeStartOffsets[index] ?? page.startOffset,
-    })));
+    })).filter(({ envelope }) => isParentVisibleTranscriptEnvelope(envelope)));
     cursor = page.startOffset;
     if (stop(rows, cursor)) break;
   }

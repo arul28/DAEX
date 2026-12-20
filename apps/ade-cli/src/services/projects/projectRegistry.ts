@@ -17,7 +17,7 @@ import {
 } from "./machineLayout";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { codedError } from "../../../../desktop/src/shared/codedError";
-import { markExpected } from "../../../../desktop/src/shared/expectedError";
+import { AdeExpectedError, markExpected } from "../../../../desktop/src/shared/expectedError";
 import { isFsAccessRefusal } from "../../../../desktop/src/shared/fsAccessRefusal";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
@@ -606,8 +606,9 @@ export class ProjectRegistry {
   ): ProjectRecord {
     const normalized = normalizeRoot(rootPath);
     if (isDisallowedProjectRoot(normalized, os.homedir(), this.layout.adeDir)) {
-      throw new Error(
+      throw new AdeExpectedError(
         `Refusing to register the user home directory or filesystem root as a ${BRAND.NAME} project. Choose a project folder.`,
+        "user",
       );
     }
     assertDevTestMachineMayOpenProject(normalized, this.layout.adeDir);
@@ -616,13 +617,17 @@ export class ProjectRegistry {
       stat = fs.statSync(normalized);
     } catch (error) {
       // A recent project whose folder was moved or deleted since.
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        throw new Error(`Project folder not found: ${normalized}. It may have been moved or deleted.`);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOTDIR") {
+        throw new AdeExpectedError(`Project root is not a directory: ${normalized}`, "user");
+      }
+      if (code === "ENOENT") {
+        throw new AdeExpectedError(`Project folder not found: ${normalized}. It may have been moved or deleted.`, "user");
       }
       throw error;
     }
     if (!stat.isDirectory()) {
-      throw new Error(`Project root is not a directory: ${normalized}`);
+      throw new AdeExpectedError(`Project root is not a directory: ${normalized}`, "user");
     }
 
     assertProjectNotMovedAway(normalized);

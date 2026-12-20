@@ -2634,6 +2634,7 @@ function AgentChatComposerImpl({
   modelRuntimePin = null,
   catalogScopeKey,
   attachmentPersistenceUnavailableReason = null,
+  attachmentTransferPending = false,
   onUseThisComputer,
   contextAttachments = [],
   allowAttachmentOnlySubmit = false,
@@ -2960,6 +2961,7 @@ function AgentChatComposerImpl({
   catalogScopeKey?: string;
   /** Fail-closed reason shown when the selected runtime cannot own new attachments. */
   attachmentPersistenceUnavailableReason?: string | null;
+  attachmentTransferPending?: boolean;
   /** Clears an unavailable draft machine without changing the project tab. */
   onUseThisComputer?: () => void;
   contextAttachments?: AgentChatContextAttachment[];
@@ -3327,7 +3329,10 @@ function AgentChatComposerImpl({
   // drag it in again. Size rejections deliberately do NOT land here: retrying
   // a too-large file cannot succeed, so offering it would be a lie.
   const [attachRetryFiles, setAttachRetryFiles] = useState<File[] | null>(null);
-  const [attachNotice, setAttachNotice] = useState<{ message: string; undoPath: string } | null>(null);
+  const [attachNotice, setAttachNotice] = useState<{ message: string; undoPath?: string } | null>(null);
+  const noteAttachmentMachineChange = () => setAttachNotice({
+    message: "The selected machine changed. Attach any unfinished uploads again.",
+  });
   const [pendingImageAttachments, setPendingImageAttachments] = useState<ChatAttachmentPendingImage[]>([]);
   const [imagePreviewUrls, setImagePreviewUrls] = useState<Record<string, string>>({});
   const [attachmentSizes, setAttachmentSizes] = useState<Record<string, number>>({});
@@ -3979,7 +3984,7 @@ function AgentChatComposerImpl({
   // is not a question, or an external `inputLockMessage` — letting files be
   // staged into a composer that refuses text and sending, to ride some later
   // turn the user never connected them to.
-  const canAttach = !attachmentPersistenceUnavailableReason
+  const canAttach = !attachmentTransferPending && !attachmentPersistenceUnavailableReason
     && !composerInputLocked
     && (!parallelChatMode || attachmentSlotsUsed < PARALLEL_CHAT_MAX_ATTACHMENTS);
   // A retry belongs to the original draft and destination, even if the user
@@ -3993,10 +3998,12 @@ function AgentChatComposerImpl({
     scope === uploadScopeRef.current
     && !holdWritesOnDevice
     && !composerInputLocked
+    && !attachmentTransferPending
     && !attachmentPersistenceUnavailableReason
     && (!pendingId || !cancelledPendingImageAttachmentsRef.current.has(pendingId))
     && !attachmentMachineUpdatingNow(attachmentMachineBinding, composerMachineLabelRef.current));
-  const attachBlockedReason = attachmentPersistenceUnavailableReason ?? getAttachBlockedReason({
+  const transferProgress = attachmentTransferPending ? "Moving attached images to the selected machine." : null;
+  const attachBlockedReason = transferProgress ?? attachmentPersistenceUnavailableReason ?? getAttachBlockedReason({
     composerInputLocked,
     composerInputLockMessage,
     parallelChatMode,
@@ -4584,13 +4591,14 @@ function AgentChatComposerImpl({
   }, []);
 
   const retryPendingImageAttachment = useCallback((id: string) => {
+    if (attachmentTransferPending) return;
     const entry = pendingImageRetriesRef.current.get(id);
     if (!entry) return;
     pendingImageRetriesRef.current.delete(id);
     if (entry.epoch !== attachmentSessionEpochRef.current) return;
     setPendingImageAttachments((current) => current.map((record) => (record.id === id ? { ...record, error: null, connectionTrouble: false } : record)));
     entry.retry();
-  }, []);
+  }, [attachmentTransferPending]);
 
   // A chat switch takes the previous chat's uploading and failed images with
   // it: tiles, tokens (a draft saved with one keeps only a placeholder, which
@@ -4801,6 +4809,7 @@ function AgentChatComposerImpl({
       if (sessionSwitched()) return;
       if (retryPending) failPendingImageAttachment(retryPending.id, message, () => void addFileAttachmentsRef.current(pickedFiles, options));
     };
+    if (attachmentTransferPending) return;
     if (attachmentPersistenceUnavailableReason) {
       setAttachError(attachmentPersistenceUnavailableReason);
       failRetry(attachmentPersistenceUnavailableReason);
@@ -4840,7 +4849,7 @@ function AgentChatComposerImpl({
       for (const file of pickedFiles) {
         if (sessionSwitched()) break;
         if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
-          setAttachError("Files were not attached because the selected project or machine changed. Attach them again.");
+          noteAttachmentMachineChange();
           if (retryPending) dropPendingImageAttachment(retryPending.id);
           break;
         }
@@ -4942,7 +4951,7 @@ function AgentChatComposerImpl({
           if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
             notAttached();
             if (pendingImage) dropPendingImageAttachment(pendingImage.id);
-            setAttachError(`"${sourceAttachmentName}" was not attached because the selected machine changed. Attach it again.`);
+            noteAttachmentMachineChange();
             break;
           }
           if (pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)) {
@@ -4980,6 +4989,11 @@ function AgentChatComposerImpl({
           addedInBatch += 1;
         } catch (error) {
           if (sessionSwitched()) break;
+          if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+            if (pendingImage) dropPendingImageAttachment(pendingImage.id);
+            noteAttachmentMachineChange();
+            break;
+          }
           const message = attachmentErrorMessage(error, sourceAttachmentName, attachmentMachineUpdatingNow(latestComposerMachineBindingRef.current, composerMachineLabelRef.current));
           if (pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)) {
             cancelledPendingImageAttachmentsRef.current.delete(pendingImage.id);
@@ -5004,6 +5018,11 @@ function AgentChatComposerImpl({
     } catch (error) {
       // Only a retry has a tile to mark; a batch's probe failing reads as before.
       if (sessionSwitched()) return;
+      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+        if (retryPending) dropPendingImageAttachment(retryPending.id);
+        noteAttachmentMachineChange();
+        return;
+      }
       if (!retryPending) throw error;
       failRetry(attachmentErrorMessage(error, retryPending.name, attachmentMachineUpdatingNow(latestComposerMachineBindingRef.current, composerMachineLabelRef.current)));
     } finally {
@@ -5027,6 +5046,7 @@ function AgentChatComposerImpl({
     chipPlacement: AttachmentChipPlacement = { kind: "end" },
     fallbackFiles?: File[],
   ) => {
+    if (attachmentTransferPending) return;
     if (attachmentPersistenceUnavailableReason) {
       setAttachError(attachmentPersistenceUnavailableReason);
       return;
@@ -5054,6 +5074,11 @@ function AgentChatComposerImpl({
     try {
       const image = await window.ade.app.readClipboardImage();
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
+      if (latestComposerMachineBindingRef.current?.key !== attachmentMachineBinding?.key) {
+        dropPendingImageAttachment(pendingImage.id);
+        noteAttachmentMachineChange();
+        return;
+      }
       if (!image) {
         dropPendingImageAttachment(pendingImage.id);
         clipboardWasEmpty = true;
@@ -5072,6 +5097,10 @@ function AgentChatComposerImpl({
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
       // Reading this computer's clipboard failed: nothing to retry with.
       dropPendingImageAttachment(pendingImage.id);
+      if (latestComposerMachineBindingRef.current?.key !== attachmentMachineBinding?.key) {
+        noteAttachmentMachineChange();
+        return;
+      }
       setAttachError(attachmentErrorMessage(error, "the clipboard image", attachmentMachineUpdatingNow(latestComposerMachineBindingRef.current, composerMachineLabelRef.current)));
     } finally {
       if (attachmentSessionEpochRef.current === ownerEpoch) fileAddInProgressRef.current = false;
@@ -5141,7 +5170,7 @@ function AgentChatComposerImpl({
       if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
         notAttached();
         dropPendingImageAttachment(pendingImage.id);
-        setAttachError("Clipboard image was not attached because the selected machine changed. Paste it again.");
+        noteAttachmentMachineChange();
         return;
       }
       if (cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)) {
@@ -5161,6 +5190,11 @@ function AgentChatComposerImpl({
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
       if (cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)) {
         cancelledPendingImageAttachmentsRef.current.delete(pendingImage.id);
+        return;
+      }
+      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+        dropPendingImageAttachment(pendingImage.id);
+        noteAttachmentMachineChange();
         return;
       }
       failPendingImageAttachment(pendingImage.id, attachmentErrorMessage(error, filename, attachmentMachineUpdatingNow(latestComposerMachineBindingRef.current, composerMachineLabelRef.current)), retry);
@@ -8292,6 +8326,13 @@ function AgentChatComposerImpl({
   const pasteComposerChipPayload = (event: React.ClipboardEvent<HTMLElement>): boolean => {
     const payload = parseComposerClipboard(event.clipboardData.getData(COMPOSER_CLIPBOARD_MIME));
     if (!payload || !payload.text) return false;
+    if (payload.attachments?.length && (attachmentTransferPending || attachmentPersistenceUnavailableReason)) {
+      // Numbered chips are local to a draft. Without restoring their refs a
+      // pasted token could silently name an entirely different attachment.
+      event.preventDefault();
+      if (!attachmentTransferPending && attachmentPersistenceUnavailableReason) setAttachError(attachmentPersistenceUnavailableReason);
+      return true;
+    }
 
     for (const chip of payload.chips) {
       mentionLabelsRef.current.set(chip.token, chip.label);
@@ -8300,7 +8341,7 @@ function AgentChatComposerImpl({
 
     let pastedText = payload.text;
     let addedAttachments: AgentChatFileRef[] = [];
-    if (payload.attachments?.length && !attachmentPersistenceUnavailableReason && !composerInputLocked) {
+    if (payload.attachments?.length && !composerInputLocked) {
       const replacedPaths = collectReplacedAttachmentPathsInSelection();
       const effectiveExisting = replacedPaths.size
         ? attachmentsRef.current.filter((candidate) => !replacedPaths.has(candidate.path))
@@ -8591,7 +8632,7 @@ function AgentChatComposerImpl({
       // to it: it is inserted as a pointer chip and nothing is attached.
       const isDirectory = item.isDirectory === true;
       if (!isDirectory && !canAttach) {
-        setAttachError(attachBlockedReason ?? "Attachments are unavailable right now.");
+        if (!attachmentTransferPending) setAttachError(attachBlockedReason ?? "Attachments are unavailable right now.");
         closeCommandMenu();
         return;
       }
@@ -8706,7 +8747,7 @@ function AgentChatComposerImpl({
       }
     }
     closeCommandMenu();
-  }, [attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openModelChipSegment, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
+  }, [attachmentTransferPending, attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openModelChipSegment, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
 
   const handleRichEditorInput = useCallback((event?: React.FormEvent<HTMLDivElement>) => {
     if (suppressRichInputSyncRef.current) return;
@@ -10264,7 +10305,7 @@ function AgentChatComposerImpl({
         </>
       ) : undefined}
       trays={
-        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || attachError || attachNotice || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
+        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || transferProgress || attachError || attachNotice || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
           <div className="space-y-2 px-1 py-2">
             {promptSearchOpen ? (
               <PromptHistorySearch entries={promptHistory} onPick={pickPromptFromSearch} onClose={closePromptSearch} />
@@ -10464,6 +10505,13 @@ function AgentChatComposerImpl({
                 </div>
               </div>
             ) : null}
+            {transferProgress ? (
+              <Banner
+                layout="inline"
+                style={{ margin: "0 12px" }}
+                model={{ id: "chat-composer-attachment-transfer", tone: "info", title: transferProgress, report: false }}
+              />
+            ) : null}
             {failedPendingImageAttachments.length ? (() => {
               // One line for the images that didn't attach; each tile and its
               // token in the prompt also has Retry and Remove.
@@ -10480,12 +10528,12 @@ function AgentChatComposerImpl({
                     tone: "error",
                     title,
                     actions: [
-                      {
+                      ...(!attachmentTransferPending ? [{
                         label: "Try again",
                         onClick: () => {
                           for (const attachment of failedPendingImageAttachments) retryPendingImageAttachment(attachment.id);
                         },
-                      },
+                      }] : []),
                       {
                         label: "Remove",
                         onClick: () => {
@@ -10519,7 +10567,7 @@ function AgentChatComposerImpl({
                           },
                         }]
                       : []),
-                    ...(attachRetryFiles?.length
+                    ...(!attachmentTransferPending && attachRetryFiles?.length
                       ? [{
                           label: "Try again",
                           onClick: () => {
@@ -10551,16 +10599,18 @@ function AgentChatComposerImpl({
                 <span className="text-[length:calc(var(--chat-font-size)*10/14)] text-sky-200/85">
                   {attachNotice.message}
                 </span>
-                <button
-                  type="button"
-                  className="rounded px-1.5 py-0.5 text-[length:calc(var(--chat-font-size)*10/14)] text-sky-200/65 underline-offset-2 transition-colors hover:text-sky-100 hover:underline"
-                  onClick={() => {
-                    handleRemoveAttachment(attachNotice.undoPath);
-                    setAttachNotice(null);
-                  }}
-                >
-                  undo
-                </button>
+                {attachNotice.undoPath ? (
+                  <button
+                    type="button"
+                    className="rounded px-1.5 py-0.5 text-[length:calc(var(--chat-font-size)*10/14)] text-sky-200/65 underline-offset-2 transition-colors hover:text-sky-100 hover:underline"
+                    onClick={() => {
+                      if (attachNotice.undoPath) handleRemoveAttachment(attachNotice.undoPath);
+                      setAttachNotice(null);
+                    }}
+                  >
+                    undo
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   aria-label="Dismiss"
@@ -10606,7 +10656,7 @@ function AgentChatComposerImpl({
                 }
               }}
               onRemovePendingImageAttachment={removePendingImageAttachment}
-              onRetryPendingImageAttachment={retryPendingImageAttachment}
+              onRetryPendingImageAttachment={attachmentTransferPending ? undefined : retryPendingImageAttachment}
               onFocusPrompt={focusComposerInput}
               highlightedPath={hoveredAttachmentPath}
               onHoverAttachment={setHoveredAttachmentPath}
@@ -10858,6 +10908,7 @@ function AgentChatComposerImpl({
                   aria-label={answer ? "Answer" : composerInputAccessibleLabel}
                   suppressContentEditableWarning
                   className={cn(
+                    attachmentTransferPending && "[&_[data-composer-pending-retry]]:hidden",
                     // `text-start` is load-bearing: without it the contenteditable
                     // inherits `text-align: center` from centered empty-state
                     // ancestors, so pasting a URL (which swaps textarea → rich

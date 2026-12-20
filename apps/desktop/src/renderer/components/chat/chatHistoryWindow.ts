@@ -15,9 +15,60 @@ import {
 } from "../../../shared/chatHistoryMerge";
 import { retainUnresolvedApprovalRequests } from "../../../shared/chatPendingInputRetention";
 import { steerNoticeResolvesSteer } from "../../../shared/steerOrder";
-import { isSteerDeliveringNotice } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import { isQueuedSteer } from "../../../shared/chatUserMessageStatus";
 import type { DerivedRuntimeState } from "./chatRuntimeState";
+
+// Older hosts may still return private rows. Keep the common streaming path
+// proportional to the append and preserve array identity for unchanged windows.
+const parentWindows = new WeakMap<readonly AgentChatEventEnvelope[], { value: AgentChatEventEnvelope[] }>();
+export function parentChatEvents(events: AgentChatEventEnvelope[]): AgentChatEventEnvelope[] {
+  return foldedOverAppends(
+    parentWindows,
+    events,
+    (before, append) => {
+      if (before !== append.base || append.replacedIndexes.some((index) => !isParentVisibleTranscriptEnvelope(events[index]!))) return null;
+      for (let index = append.appendedFrom; index < events.length; index++) {
+        if (!isParentVisibleTranscriptEnvelope(events[index]!)) return null;
+      }
+      return { value: events };
+    },
+    () => events.every(isParentVisibleTranscriptEnvelope) ? events : events.filter(isParentVisibleTranscriptEnvelope),
+  );
+}
+
+const liveTurns = new WeakMap<readonly AgentChatEventEnvelope[], { value: string | null | undefined }>();
+
+/** Health events can name other chats' turns. A terminal edge beats a stale summary.
+ * If the window excludes the start, use the live host id or the one retained on trim. */
+export function liveTranscriptTurnId(events: AgentChatEventEnvelope[], hostTurnId?: string | null): string | null {
+  const edge = liveTurnEdge(events);
+  return edge === undefined ? hostTurnId ?? null : edge;
+}
+
+function liveTurnEdge(events: AgentChatEventEnvelope[]): string | null | undefined {
+  const latest = (start: number, previous: string | null | undefined) => {
+    for (let index = events.length - 1; index >= start; index--) {
+      const event = events[index]!.event;
+      if (event.type === "done") return null;
+      if (event.type === "status") return event.turnStatus === "started" && !event.silentTurn ? event.turnId ?? null : null;
+    }
+    return previous;
+  };
+  return foldedOverAppends(
+    liveTurns, events,
+    (before, append) => {
+      // A resent tool call replaces an older row, not the trimmed start.
+      for (const index of append.replacedIndexes) {
+        const prior = append.base[index]?.event.type;
+        const next = events[index]?.event.type;
+        if (prior === "status" || prior === "done" || next === "status" || next === "done") return null;
+      }
+      return { value: latest(append.appendedFrom, before) };
+    },
+    () => latest(0, undefined),
+  );
+}
 
 const chatEventResidentSizeCache = new WeakMap<AgentChatEventEnvelope, number>();
 
@@ -182,6 +233,9 @@ export function trimChatEventHistory(
   maxEvents: number,
   maxBytes = Number.POSITIVE_INFINITY,
 ): AgentChatEventEnvelope[] {
+  events = parentChatEvents(events);
+  // Every append inherits from its immediate base, even between trims.
+  const turnEdge = liveTurnEdge(events);
   const overCount = events.length > maxEvents;
   const totalBytes = Number.isFinite(maxBytes) ? residentChatEventBytes(events) : 0;
   const overBytes = Number.isFinite(maxBytes) && totalBytes > maxBytes;
@@ -206,10 +260,14 @@ export function trimChatEventHistory(
   const start = Math.max(countStart, byteStart);
   if (start <= 0) return events;
   const sliced = events.slice(start);
-  const result = retainUnresolvedApprovalRequests(events, sliced);
+  const retained = retainUnresolvedApprovalRequests(events, sliced);
+  // A slice loses the live merge's deduplication marker. Restore it so the
+  // first append after a trim also records its base and inherits the turn.
+  const result = foldRepeatedAgentChatToolCalls(retained);
+  liveTurns.set(result, { value: turnEdge });
   // Seed the resident byte cache for the trimmed list so the next flush or
   // view-cache write does not re-walk the entire kept window.
-  if (Number.isFinite(maxBytes)) {
+  if (Number.isFinite(maxBytes) && result === retained) {
     const extraPinned = result.length - sliced.length;
     let resultBytes: number | null = null;
     if (overBytes && start === byteStart) {
@@ -418,6 +476,8 @@ export function prependOlderChatHistoryPage(
   held: AgentChatEventEnvelope[],
   dedupeAll = false,
 ): AgentChatEventEnvelope[] {
+  olderRead = parentChatEvents(olderRead);
+  held = parentChatEvents(held);
   if (!olderRead.length) return held;
   // A saved copy's row and the live row it was copied from are one event,
   // wherever on screen the other one sits.
@@ -621,8 +681,9 @@ export function planChatHistoryWindowJump(args: {
   /** A join that went over the resident cap kept its oldest rows (see `mergeOlderChatHistoryPageWithCap`). */
   hitResidentCap: boolean;
 } {
-  const { window, held } = args;
-  noteChatHistoryRowOffsets(window.events, window.envelopeStartOffsets);
+  noteChatHistoryRowOffsets(args.window.events, args.window.envelopeStartOffsets);
+  const window = { ...args.window, events: parentChatEvents(args.window.events) };
+  const held = parentChatEvents(args.held);
   const windowOlderCursor = window.hasMore && window.startOffset > 0 ? window.startOffset : 0;
   const heldCursor = args.heldOlderCursor;
   const heldByteCursor = typeof heldCursor === "number" && heldCursor > 0 && savedCopyPartOf(heldCursor) == null
@@ -653,7 +714,7 @@ export function planChatHistoryWindowJump(args: {
     };
   }
   if (!window.hasNewer) {
-    const buffered = args.heldDetached ? (args.buffered ?? []) : held;
+    const buffered = args.heldDetached ? (args.buffered ?? []).filter(isParentVisibleTranscriptEnvelope) : held;
     const merged = buffered.length ? mergeAgentChatLiveEvents(window.events, buffered) : window.events;
     const events = trimChatEventHistory(merged, args.maxEvents, args.maxBytes);
     return {
@@ -703,9 +764,9 @@ export function appendNewerChatHistoryPage(args: {
 } {
   const { page } = args;
   noteChatHistoryRowOffsets(page.events, page.envelopeStartOffsets);
-  const appended = mergeAgentChatLiveEvents(args.held, page.events);
+  const appended = mergeAgentChatLiveEvents(parentChatEvents(args.held), parentChatEvents(page.events));
   const rejoined = !page.hasNewer;
-  const merged = rejoined && args.buffered?.length ? mergeAgentChatLiveEvents(appended, args.buffered) : appended;
+  const merged = rejoined && args.buffered?.length ? mergeAgentChatLiveEvents(appended, args.buffered.filter(isParentVisibleTranscriptEnvelope)) : appended;
   const events = trimChatEventHistory(merged, args.maxEvents, args.maxBytes);
   const trimmedHead = events.length < merged.length;
   return {
@@ -965,7 +1026,7 @@ export async function readOlderHistoryBatch(args: {
     }
     nextCursor = advancedCursor;
 
-    const pageEvents = (page.events ?? []).filter((event) => event.sessionId === args.sessionId);
+    const pageEvents = (page.events ?? []).filter((event) => event.sessionId === args.sessionId && isParentVisibleTranscriptEnvelope(event));
     if (args.held) {
       const latest = args.held() ?? null;
       if (latest !== heldList) {
@@ -1229,14 +1290,14 @@ export function mergeChatHistoryRead(args: {
   bufferedAtReadStart?: ReadonlySet<string>;
 }): AgentChatEventEnvelope[] {
   if (!args.detached) {
-    return mergeAgentChatHistorySnapshot(args.read, args.existing, {
+    return mergeAgentChatHistorySnapshot(parentChatEvents(args.read), parentChatEvents(args.existing), {
       arrivalWatermark: args.arrivalWatermark,
       resumed: args.resumed,
     });
   }
-  const merged = mergeAgentChatHistorySnapshot(args.read, []);
+  const merged = mergeAgentChatHistorySnapshot(parentChatEvents(args.read), []);
   const atStart = args.bufferedAtReadStart;
-  const arrived = (args.buffered ?? []).filter((entry) => !atStart?.has(chatEventDedupKey(entry)));
+  const arrived = (args.buffered ?? []).filter((entry) => isParentVisibleTranscriptEnvelope(entry) && !atStart?.has(chatEventDedupKey(entry)));
   return arrived.length ? mergeAgentChatLiveEvents(merged, arrived) : merged;
 }
 
@@ -1366,7 +1427,8 @@ function filterChatDisplayEvents(events: AgentChatEventEnvelope[]): ChatDisplayF
  * so it takes the full filter.
  */
 export function chatDisplayEvents(events: AgentChatEventEnvelope[]): AgentChatEventEnvelope[] {
-  return foldedOverAppends(
+  events = parentChatEvents(events);
+  const displayEvents = foldedOverAppends(
     chatDisplayFilterByEvents,
     events,
     (before, append) => {
@@ -1396,4 +1458,9 @@ export function chatDisplayEvents(events: AgentChatEventEnvelope[]): AgentChatEv
     },
     () => filterChatDisplayEvents(events),
   ).display;
+  // Hiding queue notices or lifecycle twins must not forget a trimmed start.
+  if (displayEvents !== events && !liveTurns.has(displayEvents)) {
+    liveTurns.set(displayEvents, { value: liveTurnEdge(events) });
+  }
+  return displayEvents;
 }

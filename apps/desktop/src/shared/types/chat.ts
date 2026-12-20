@@ -3074,6 +3074,8 @@ export type AgentChatEvent =
     }
   | {
       type: "codex_turn_recovery";
+      sourceSessionId?: string;
+      provider?: string;
       turnId: string;
       action: "restart_resume_thread";
       state: "recovering" | "recovered" | "failed";
@@ -3083,11 +3085,13 @@ export type AgentChatEvent =
     }
   | {
       type: "turn_recovery";
+      sourceSessionId?: string;
       provider: string;
       turnId: string;
       action: AgentChatTurnRecoveryAction;
       state: "recovering" | "recovered" | "failed";
       message: string;
+      /** Automatic recovered wait receipts close a notice without a user action. */
       automatic: boolean;
       at: string;
       recoveryCount: number;
@@ -4258,6 +4262,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; null when no turn is running. */
   currentTurnStartedAt?: string | null;
+  /** Live runtime identity for quiet cards whose start is outside the loaded window. */
+  currentTurnId?: string | null;
   /** Other machines this chat ran commands on; see `AgentChatRemoteWorkUse`. */
   remoteWork?: AgentChatRemoteWorkUse[] | null;
   /** The tools this chat uses now (`shared/sessionToolUse.ts`); the header's marks. Absent when none. */
@@ -7991,6 +7997,8 @@ export function isUnsupportedAgentChatRecoveryActionError(error: unknown): boole
 }
 
 export type AgentChatRecoverTurnArgs = {
+  /** Refuse an old card after a provider switch. */
+  provider?: string;
   sessionId: string;
   turnId: string;
   action: AgentChatTurnRecoveryAction;
