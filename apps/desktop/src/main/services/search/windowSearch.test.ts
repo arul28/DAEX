@@ -91,7 +91,7 @@ describe("window search IPC", () => {
     const [target, ticket] = await activation;
     expect(target).toBe(other);
     expect(invoke(origin, IPC.appClaimWindowNavigation, ticket)).toBeNull();
-    expect(invoke(other, IPC.appClaimWindowNavigation, ticket)).toBe("repo");
+    expect(invoke(other, IPC.appClaimWindowNavigation, ticket)).toEqual({ tabId: "repo", waitForBinding: true });
     expect(invoke(other, IPC.appClaimWindowNavigation, ticket)).toBeNull();
     invoke(origin, IPC.appAnswerWindowNavigation, ticket, false);
     active.set(other, copy);
@@ -147,6 +147,19 @@ describe("window search IPC", () => {
     expect(await pending).toBe(false);
     expect(invoke(target, IPC.appClaimWindowNavigation, ticket)).toBeNull();
 
+    // The receiver can be waiting for hydration after a successful claim.
+    // Losing the source must cancel that work even without a new delivery.
+    active.delete(origin);
+    const next = once(messages, IPC.appOpenSearchResult);
+    const waiting = invoke(origin, IPC.appOpenSearchResult, { item: hit, pin: homePin });
+    const [receiver, claimed] = await next;
+    expect(invoke(receiver, IPC.appClaimWindowNavigation, claimed)).toMatchObject({ item: hit });
+    const retired = once(messages, IPC.appRetireWindowNavigation);
+    invalidate(origin);
+    expect(await retired).toEqual([receiver, claimed]);
+    invoke(receiver, IPC.appAnswerWindowNavigation, claimed, true);
+    expect(await waiting).toBe(false);
+
     strips.set(other, { activeId: "repo", tabs: [{ id: "repo", displayName: "B", copy }] });
     const focus = () => invoke(origin, IPC.appFocusWindowTab, { windowId: other, tabId: "repo" });
     const activation = once(messages, IPC.appActivateProjectTab);
@@ -157,7 +170,7 @@ describe("window search IPC", () => {
     const [, second] = await latest;
     expect(await stale).toBe(false);
     expect(invoke(other, IPC.appClaimWindowNavigation, first)).toBeNull();
-    expect(invoke(other, IPC.appClaimWindowNavigation, second)).toBe("repo");
+    expect(invoke(other, IPC.appClaimWindowNavigation, second)).toEqual({ tabId: "repo", waitForBinding: false });
     invoke(other, IPC.appAnswerWindowNavigation, first, false);
     invoke(other, IPC.appAnswerWindowNavigation, second, true);
     expect(await current).toBe(true);

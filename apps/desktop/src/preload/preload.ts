@@ -6561,19 +6561,38 @@ function bindScopedInvoke<Input extends Record<string, unknown>, Result>(
 // the ticket here. Main hands out its payload once, to the intended frame,
 // while the request is still current and its destination still matches.
 function bindWindowNavigation<Payload>(channel: string) {
-  type Handler = (payload: Payload) => Promise<boolean>;
+  // AbortSignal cannot be proxied by contextBridge. Register a callback
+  // instead, so each renderer can cancel its own wait in its own world.
+  type Handler = (payload: Payload, onRetire: (cancel: () => void) => void) => Promise<boolean>;
   let handler: Handler | undefined;
   let pending: string | undefined;
+  let active: { ticket: string; cancel?: () => void } | undefined;
+  const retire = () => {
+    const previous = active;
+    active = undefined;
+    previous?.cancel?.();
+  };
+  ipcRenderer.on(IPC.appRetireWindowNavigation, (_event, ticket: string) => {
+    if (active?.ticket === ticket) retire();
+  });
   const deliver = async (ticket: string) => {
+    retire();
+    const delivery: NonNullable<typeof active> = { ticket };
+    active = delivery;
     let ok = false;
     try {
       const payload = await ipcRenderer.invoke(IPC.appClaimWindowNavigation, ticket);
-      if (payload == null) return;
-      ok = (await handler?.(payload)) === true;
+      if (payload == null || active !== delivery) return;
+      ok = (await handler?.(payload, (cancel) => {
+        if (active === delivery) delivery.cancel = cancel;
+        else cancel();
+      })) === true;
     } catch {
       reportSearchFailure("receive");
+    } finally {
+      if (active === delivery) active = undefined;
     }
-    await ipcRenderer.invoke(IPC.appAnswerWindowNavigation, ticket, ok).catch(() => {});
+    await ipcRenderer.invoke(IPC.appAnswerWindowNavigation, ticket, ok).catch(() => reportSearchFailure("receive"));
   };
   ipcRenderer.on(channel, (_event, ticket: string) => {
     if (handler) void deliver(ticket);
@@ -6585,7 +6604,11 @@ function bindWindowNavigation<Payload>(channel: string) {
       void deliver(pending);
       pending = undefined;
     }
-    return () => { if (handler === cb) handler = undefined; };
+    return () => {
+      if (handler !== cb) return;
+      handler = undefined;
+      if (active?.cancel) retire();
+    };
   };
 }
 
@@ -6725,7 +6748,7 @@ const adeBridge = {
     newWindow: bindInvoke<{ windowId: number | null }>(IPC.appNewWindow),
     listOtherWindowTabs: bindInvokeWithArg<{ includeIcons?: boolean } | undefined, ProjectWindowTabs[]>(IPC.appListOtherWindowTabs),
     focusWindowTab: bindInvokeWithArg<{ windowId: number; tabId: string }, boolean>(IPC.appFocusWindowTab),
-    onActivateProjectTab: bindWindowNavigation<string>(IPC.appActivateProjectTab),
+    onActivateProjectTab: bindWindowNavigation<{ tabId: string; waitForBinding: boolean }>(IPC.appActivateProjectTab),
     openTabInNewWindow: bindInvokeWithArg<{ windowId: number | null; tabId: string }, boolean>(IPC.appOpenTabInNewWindow),
     listSearchPins: bindInvoke<OpenProjectBinding[]>(IPC.appListSearchPins),
     openSearchResult: bindInvokeWithArg<OpenSearchResultArgs, boolean>(IPC.appOpenSearchResult),

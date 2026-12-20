@@ -2962,10 +2962,20 @@ export function createMultiProjectRpcRequestHandler(
     actionEnvelope: Record<string, unknown>;
     queryArgs: Record<string, unknown>;
   }): Promise<unknown> => {
-    // Only the desktop requests cross-project non-chat content. In particular
-    // an agent cannot widen its existing scope by sending palette arguments.
-    const globalSearch = args.queryArgs.allProjects === true && isDesktopClientName(callerClientName())
-      && !callerIdentityIsAgent(callerIdentity());
+    const globalSearch = args.queryArgs.allProjects === true;
+    if (globalSearch) {
+      // The client name selects the surface, it does not confer authority.
+      // Require the same server-clamped role as other machine-wide reads.
+      // Never fall back to booting a project on a denied palette request.
+      const identity = callerIdentity();
+      const name = callerClientName();
+      const desktop = name === DESKTOP_CLIENT_NAMES.remote ||
+        (name === DESKTOP_CLIENT_NAMES.local && !options.peerDeviceId);
+      if (!desktop || options.runtimeProfile === "embedded" || identity?.role !== "cto"
+          || callerIdentityIsAgent(identity) || !callerHasRoleAtLeast(callerRole(), "cto")) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "Project-wide search requires an authorized desktop connection.");
+      }
+    }
     const query = typeof args.queryArgs.query === "string" ? args.queryArgs.query : "";
     const explicitKinds = Array.isArray(args.queryArgs.kinds)
       ? args.queryArgs.kinds.filter((kind): kind is SearchDocKind => typeof kind === "string")
@@ -3008,7 +3018,9 @@ export function createMultiProjectRpcRequestHandler(
     const searchNames = globalSearch && source !== "live" && kinds.includes("project") && !parsed.lane && !parsed.sinceIso
       && !parsed.sessionId && !args.queryArgs.laneId;
     const terms = [...parsed.terms, ...parsed.phrases].map((term) => term.toLowerCase());
-    const perProject = globalSearch ? Math.min(200, requestedLimit + offset) : 200;
+    // One look-ahead row distinguishes an exact page from a continuation.
+    // Beyond the existing per-project cap, resultsTruncated signals narrowing.
+    const perProject = globalSearch ? Math.min(200, requestedLimit + offset + 1) : 200;
 
     const totals: Partial<Record<SearchDocKind, number>> = {};
     const unavailableProjects: string[] = [];

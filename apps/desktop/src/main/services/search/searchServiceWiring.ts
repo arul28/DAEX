@@ -10,6 +10,7 @@ import type { GitBranchSummary, GitCommitSummary } from "../../../shared/types/g
 import type { PrSummary } from "../../../shared/types/prs";
 import type { TerminalSessionSummary } from "../../../shared/types/sessions";
 import type { Logger } from "../logging/logger";
+import { searchFileWorkspace } from "./searchLanes";
 import { createSearchService, type SearchService, type SearchServiceDeps } from "./searchService";
 
 /**
@@ -85,7 +86,7 @@ export function createProjectSearchService(args: ProjectSearchServiceArgs): Sear
   const resolvePrimaryLaneId = async (): Promise<string | null> => {
     try {
       const lanes = await laneService.list({ includeArchived: false, includeStatus: false });
-      return lanes.find((lane) => lane.laneType === "primary")?.id ?? lanes[0]?.id ?? null;
+      return searchFileWorkspace(lanes)?.id ?? null;
     } catch {
       return null;
     }

@@ -52,6 +52,7 @@ export const READ_ONLY_INDEX_KINDS: readonly SearchDocKind[] = [
 const FTS_CANDIDATE_LIMIT = 400;
 const COLD_FTS_CANDIDATE_LIMIT_MIN = 80;
 const TITLE_SCAN_LIMIT = 400;
+const RECENT_PER_MUTABLE_KIND = 2;
 const MATCH_ALL_LIMIT = 200;
 const PR_NUMBER_LOOKUP_LIMIT = 50;
 const PR_TAG_RE = /^#(\d+)(?:\s|$)/;
@@ -445,9 +446,31 @@ export const queryFtsCandidates = (
   if (titlesFillPage) {
     mainRows = [];
   } else if (ids && (ids.length <= 1 || ids.length > candidateLimit)) {
-    // A single candidate needs no scoring. For common terms, use a bounded
-    // set of recently indexed rows and rank within tiers by recency.
-    mainRows = readRows(ids.slice(0, candidateLimit));
+    // Session and PR updates keep their old rowids. Supplement a full probe
+    // from docs_kind_idx (kind, updated_at), without sorting all postings or
+    // re-running a broad prefix MATCH for every document in the index.
+    const selected = new Set(ids.slice(0, candidateLimit));
+    if (ids.length > candidateLimit) {
+      const recent: number[] = [];
+      for (const kind of ["chat", "terminal", "pr"] as const) {
+        if (!ftsKinds.includes(kind)) continue;
+        const newest = all<{ id: number }>(
+          `SELECT id FROM docs WHERE kind = ? ORDER BY updated_at DESC LIMIT ${RECENT_PER_MUTABLE_KIND}`,
+          [kind]
+        );
+        for (const row of newest) if (!selected.has(row.id)) recent.push(row.id);
+      }
+      if (recent.length) {
+        const hits = all<{ id: number }>(
+          `SELECT d.id FROM docs_fts CROSS JOIN docs d ON d.id = docs_fts.rowid
+           WHERE docs_fts.rowid IN (${recent.map(() => "?").join(", ")})
+             AND docs_fts MATCH ? AND ${filters.join(" AND ")}`,
+          [...recent, matchExpr, ...filterParams]
+        );
+        for (const row of hits) selected.add(row.id);
+      }
+    }
+    mainRows = readRows([...selected]);
   } else {
     // Preserve BM25 for sparse queries and for callers requesting exact totals.
     mainRows = useUnfilteredFtsFastPath
@@ -577,8 +600,8 @@ const resolveLaneIdInIndex = (
   }
   if (adeDbPath) {
     const coldLanes = readColdProjectLanes(adeDbPath);
-    if (coldLanes && coldLanes.length > 0) {
-      const fromAdeDb = resolveSearchLane(coldLanes, requested);
+    if (coldLanes?.lanes.length) {
+      const fromAdeDb = resolveSearchLane(coldLanes.lanes, requested);
       if (fromAdeDb) return fromAdeDb;
     }
   }
@@ -590,7 +613,7 @@ export type SearchIndexReadOnlyResult =
       status: "answered";
       results: SearchResultItem[];
       totalByKind: Partial<Record<SearchDocKind, number>>;
-      /** More ranked hits exist than `limit` returned. */
+      /** A candidate scan or the ranked page was capped. */
       truncated: boolean;
     }
   /** The project has no index yet, so it has no indexed hits. */
@@ -661,38 +684,19 @@ export function querySearchIndexReadOnly(args: {
   const wantsColdLanes = coldKinds.includes("lane") && !requestedLane && !parsed.sessionId;
   const adeDbPath = args.adeDbPath ?? path.join(path.dirname(args.cacheDir), "ade.db");
 
-  // Fast path: when only `lane` is requested and `ade.db` is present, answer
-  // straight from the fingerprint-memoized lane cache without opening `search-index.db`.
-  if (wantsColdLanes && coldKinds.length === 1) {
-    const coldLanes = readColdProjectLanes(adeDbPath);
-    if (coldLanes !== null) {
-      const laneCandidates = matchColdLaneCandidates(coldLanes, parsed, matchAll);
-      const ranked = rankCandidates(laneCandidates, parsed);
-      const page = ranked.slice(0, limit);
-      const totals: Partial<Record<SearchDocKind, number>> = laneCandidates.length > 0
-        ? { lane: laneCandidates.length }
-        : {};
-      return answered(page.map(candidateToResultItem), totals, ranked.length > limit);
-    }
-  }
+  // Carry the raw read cap even if the only matching lane was beyond it.
+  const coldLanes = wantsColdLanes ? readColdProjectLanes(adeDbPath) : null;
+  const laneCandidates = coldLanes ? matchColdLaneCandidates(coldLanes.lanes, parsed, matchAll) : [];
+  const lanePage = () => answered(
+    rankCandidates(laneCandidates, parsed).slice(0, limit).map(candidateToResultItem),
+    laneCandidates.length ? { lane: laneCandidates.length } : {},
+    !!coldLanes?.truncated || laneCandidates.length > limit
+  );
+  if (coldLanes && coldKinds.length === 1) return lanePage();
 
   const opened = openSearchIndexDbReadOnly(args.cacheDir);
   if (opened.status === "missing") {
-    if (wantsColdLanes) {
-      const coldLanes = readColdProjectLanes(adeDbPath);
-      if (coldLanes && coldLanes.length > 0) {
-        const laneCandidates = matchColdLaneCandidates(coldLanes, parsed, matchAll);
-        if (laneCandidates.length > 0) {
-          const ranked = rankCandidates(laneCandidates, parsed);
-          const page = ranked.slice(0, limit);
-          return answered(
-            page.map(candidateToResultItem),
-            { lane: laneCandidates.length },
-            ranked.length > limit
-          );
-        }
-      }
-    }
+    if (laneCandidates.length || coldLanes?.truncated) return lanePage();
     return { status: "missing" };
   }
   if (opened.status === "unusable") return { status: "unusable" };
@@ -737,13 +741,9 @@ export function querySearchIndexReadOnly(args: {
         }
       );
 
-      if (wantsColdLanes) {
-        const lanes = readColdProjectLanes(adeDbPath);
-        if (lanes?.length) {
-          const hits = matchColdLaneCandidates(lanes, parsed, matchAll);
-          candidates.push(...hits);
-          if (hits.length) totals.lane = hits.length;
-        }
+      if (laneCandidates.length) {
+        candidates.push(...laneCandidates);
+        totals.lane = laneCandidates.length;
       }
 
       const ranked = rankCandidates(candidates, parsed);
@@ -754,7 +754,7 @@ export function querySearchIndexReadOnly(args: {
       return answered(
         page.map(candidateToResultItem),
         totals,
-        ranked.length > limit || Boolean(saturated)
+        ranked.length > limit || Boolean(saturated) || !!coldLanes?.truncated
       );
     } finally {
       if (txOpen) {

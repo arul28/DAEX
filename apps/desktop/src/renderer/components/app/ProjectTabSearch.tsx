@@ -25,7 +25,12 @@ export function ProjectTabSearch() {
 
   useEffect(() => {
     const listen = window.ade.app.onActivateProjectTab;
-    if (isAdeAvailable(listen)) return listen(activateOpenTab);
+    if (!isAdeAvailable(listen)) return;
+    return listen(({ tabId, waitForBinding }, onRetire) => {
+      const controller = new AbortController();
+      onRetire(() => controller.abort());
+      return activateOpenTab(tabId, { waitForBinding, signal: controller.signal });
+    });
   }, []);
 
   useEffect(() => {

@@ -197,11 +197,24 @@ describe("multi-project RPC server", () => {
           search.dispose();
         }
       }
-      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientName: DESKTOP_CLIENT_NAMES.local } });
-      const query = async (args: Record<string, unknown>) => (await handler({
+      const identify = (identity: Record<string, string>) => handler({
+        jsonrpc: "2.0", id: 1, method: "ade/initialize",
+        params: { clientInfo: { name: DESKTOP_CLIENT_NAMES.local }, identity },
+      });
+      const page = async (args: Record<string, unknown>) => (await handler({
         jsonrpc: "2.0", id: 2, method: "ade/actions/call",
         params: { projectId: a.projectId, name: "run_ade_action", arguments: { domain: "search", action: "query", args: { ...args, allProjects: true } } },
-      }) as { result: { results: Array<{ projectId: string; kind: string }> } }).result.results;
+      }) as { result: { results: Array<{ projectId: string; kind: string }>; nextCursor: string | null } }).result;
+      const query = async (args: Record<string, unknown>) => (await page(args)).results;
+      // A client name and a requested role cannot lift the runtime ceiling
+      // or the restrictions on a session-bound caller, even for cold reads.
+      vi.stubEnv("ADE_DEFAULT_ROLE", "agent");
+      await identify({ role: "cto" });
+      await expect(query({ query: "#421" })).rejects.toThrow(/authorized desktop/);
+      vi.stubEnv("ADE_DEFAULT_ROLE", "cto");
+      await identify({ role: "cto", chatSessionId: "agent-chat" });
+      await expect(query({ query: "#421" })).rejects.toThrow(/authorized desktop/);
+      await identify({ role: "cto" });
       const both = await query({ query: "#421", paletteSource: "index" });
       expect(await query({ query: "#421", paletteSource: "live" })).toEqual([]);
       expect(both.map((hit) => hit.projectId)).toEqual([a.projectId, b.projectId]);
@@ -211,6 +224,11 @@ describe("multi-project RPC server", () => {
       const snapshots = await query({ query: "checkout", projectFilter: "other", paletteSource: "index" });
       expect(snapshots.map((hit) => hit.kind).sort()).toEqual(["artifact", "automation", "file", "pr"]);
       expect(snapshots.every((hit) => hit.projectId === b.projectId)).toBe(true);
+      const first = await page({ query: "checkout", projectFilter: "other", limit: 2 });
+      expect(first.nextCursor).toBeTruthy();
+      const second = await page({ query: "checkout", projectFilter: "other", limit: 2, cursor: first.nextCursor });
+      expect([...first.results, ...second.results]).toEqual(snapshots);
+      expect(second.nextCursor).toBeNull();
       expect(boot).not.toHaveBeenCalled();
 
       // With one runtime ready, the second pass must call only live services

@@ -62,6 +62,7 @@ export const IPC = {
   appQueryLocalSearch: "ade.app.queryLocalSearch",
   appOpenSearchResult: "ade.app.openSearchResult",
   appClaimWindowNavigation: "ade.app.claimWindowNavigation",
+  appRetireWindowNavigation: "ade.app.retireWindowNavigation",
   appAnswerWindowNavigation: "ade.app.answerWindowNavigation",
   appOpenProjectInNewWindow: "ade.app.openProjectInNewWindow",
   appProjectTabDragStart: "ade.app.projectTabDragStart",

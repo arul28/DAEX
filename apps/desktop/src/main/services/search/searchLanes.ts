@@ -22,6 +22,7 @@ type SearchLane = {
 type ColdLanesCacheEntry = {
   fingerprint: string;
   lanes: SearchLane[];
+  truncated: boolean;
 };
 
 const coldLanesCache = new Map<string, ColdLanesCacheEntry>();
@@ -50,7 +51,7 @@ function sqliteFileFingerprint(dbPath: string): string | null {
  *
  * Returns `null` when `ade.db` does not exist or cannot be read.
  */
-export function readColdProjectLanes(adeDbPath: string): SearchLane[] | null {
+export function readColdProjectLanes(adeDbPath: string): ColdLanesCacheEntry | null {
   const fingerprint = sqliteFileFingerprint(adeDbPath);
   if (!fingerprint) {
     coldLanesCache.delete(adeDbPath);
@@ -60,16 +61,14 @@ export function readColdProjectLanes(adeDbPath: string): SearchLane[] | null {
   if (cached && cached.fingerprint === fingerprint) {
     coldLanesCache.delete(adeDbPath);
     coldLanesCache.set(adeDbPath, cached);
-    return cached.lanes;
+    return cached;
   }
   let db: DatabaseSyncType | null = null;
   try {
     db = openReadOnlyDatabase(adeDbPath);
     db.exec("PRAGMA busy_timeout = 10");
     if (!hasTable(db, "lanes")) {
-      const empty: SearchLane[] = [];
-      rememberColdLanes(adeDbPath, fingerprint, empty);
-      return empty;
+      return rememberColdLanes(adeDbPath, { fingerprint, lanes: [], truncated: false });
     }
     const hasDescription = hasColumn(db, "lanes", "description");
     const hasLaneType = hasColumn(db, "lanes", "lane_type");
@@ -93,7 +92,7 @@ export function readColdProjectLanes(adeDbPath: string): SearchLane[] | null {
          FROM lanes
          ${whereClause}
          ORDER BY id ASC
-         LIMIT ${COLD_LANES_LIMIT}`
+         LIMIT ${COLD_LANES_LIMIT + 1}`
       )
       .all() as Array<{
         id?: unknown;
@@ -105,7 +104,7 @@ export function readColdProjectLanes(adeDbPath: string): SearchLane[] | null {
       }>;
 
     const lanes: SearchLane[] = [];
-    for (const row of rows) {
+    for (const row of rows.slice(0, COLD_LANES_LIMIT)) {
       if (typeof row.id !== "string" || !row.id) continue;
       const name = typeof row.name === "string" ? row.name : row.id;
       const laneType = row.lane_type === "primary" ? "primary" : "worktree";
@@ -118,8 +117,7 @@ export function readColdProjectLanes(adeDbPath: string): SearchLane[] | null {
         createdAt: typeof row.created_at === "string" ? row.created_at : "",
       });
     }
-    rememberColdLanes(adeDbPath, fingerprint, lanes);
-    return lanes;
+    return rememberColdLanes(adeDbPath, { fingerprint, lanes, truncated: rows.length > COLD_LANES_LIMIT });
   } catch {
     // Transient open/busy failure: do not cache so a later call can retry.
     return null;
@@ -132,12 +130,13 @@ export function readColdProjectLanes(adeDbPath: string): SearchLane[] | null {
   }
 }
 
-function rememberColdLanes(adeDbPath: string, fingerprint: string, lanes: SearchLane[]): void {
+function rememberColdLanes(adeDbPath: string, entry: ColdLanesCacheEntry): ColdLanesCacheEntry {
   if (coldLanesCache.size >= COLD_LANES_CACHE_MAX) {
     const oldest = coldLanesCache.keys().next().value;
     if (oldest !== undefined) coldLanesCache.delete(oldest);
   }
-  coldLanesCache.set(adeDbPath, { fingerprint, lanes });
+  coldLanesCache.set(adeDbPath, entry);
+  return entry;
 }
 
 export function resolveSearchLane(lanes: readonly SearchLane[], requested: string): string | null {
@@ -148,6 +147,11 @@ export function resolveSearchLane(lanes: readonly SearchLane[], requested: strin
     lanes.find((lane) => laneDisplayName(lane).toLowerCase() === needle) ??
     lanes.find((lane) => lane.name.toLowerCase().includes(needle));
   return match?.id ?? null;
+}
+
+/** Unscoped file searches and their cached paths must refer to the same workspace. */
+export function searchFileWorkspace(lanes: readonly SearchLane[]): SearchLane | undefined {
+  return lanes.find((lane) => lane.laneType === "primary") ?? lanes[0];
 }
 
 /** Match both the stored and visible name. Only the visible name belongs in the result. */

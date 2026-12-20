@@ -2596,15 +2596,16 @@ function AppNavigationBridge() {
   React.useEffect(() => {
     const onSearchResult = window.ade?.app?.onOpenSearchResult;
     if (!isAdeAvailable(onSearchResult)) return;
-    let pending: AbortController | undefined;
-    const unsubscribe = onSearchResult(async (request) => {
-      pending?.abort();
+    return onSearchResult(async (request, onRetire) => {
       const controller = new AbortController();
-      pending = controller;
-      if (!await waitForSearchProject(request.pin, controller.signal) || controller.signal.aborted) return false;
+      onRetire(() => controller.abort());
+      const seqAtArrival = navigationSeqRef.current;
+      if (lastProjectBindingKeyRef.current == null) linkAwaitsFirstBindingRef.current = true;
+      const ready = await waitForSearchProject(request.pin, controller.signal);
+      if (!useAppStore.getState().projectBinding) linkAwaitsFirstBindingRef.current = false;
+      if (!ready || controller.signal.aborted || navigationSeqRef.current !== seqAtArrival) return false;
       return landSearchResult(request, (target) => dispatchLatest(target, { forceLocal: true }));
     });
-    return () => { pending?.abort(); unsubscribe?.(); };
   }, [dispatchLatest]);
 
   React.useEffect(() => {

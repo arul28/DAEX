@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { reportSearchFailure } from "../../../shared/searchDiagnostics";
 
 /**
  * The window's repository tabs as the top bar shows them, for tab search and
@@ -47,33 +48,47 @@ export function useOpenTabs(): readonly OpenTab[] {
   return useSyncExternalStore(subscribe, () => model).tabs;
 }
 
-/** Resolves true once the tab is in front, false if it isn't soon after. */
-function whenCurrent(id: string, timeoutMs: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const isCurrent = () => model.tabs.some((tab) => tab.id === id && tab.current);
-    if (isCurrent()) return resolve(true);
-    const finish = (ok: boolean) => {
+/**
+ * A warm tab comes to the front while its remote open is still running.
+ * Only a follow-up result needs the binding confirmed by that open.
+ */
+export async function activateOpenTab(
+  id: string,
+  { waitForBinding = false, signal }: { waitForBinding?: boolean; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  const tab = model.tabs.find((entry) => entry.id === id);
+  if (!tab || model.busy || signal?.aborted) return false;
+  const opening = tab.switchTo();
+  const ok = await new Promise<boolean>((resolve) => {
+    let settled = false;
+    let finished = false;
+    let timer: number | undefined;
+    const finish = (current: boolean) => {
+      finished = true;
       window.clearTimeout(timer);
       unsubscribe();
-      resolve(ok);
+      signal?.removeEventListener("abort", cancel);
+      resolve(current);
     };
-    const unsubscribe = subscribe(() => {
-      if (isCurrent()) finish(true);
+    const cancel = () => finish(false);
+    const check = () => {
+      if ((!waitForBinding || settled) && model.tabs.some((entry) => entry.id === id && entry.current)) finish(true);
+    };
+    const unsubscribe = subscribe(check);
+    signal?.addEventListener("abort", cancel, { once: true });
+    opening.then(() => {
+      if (finished) return;
+      settled = true;
+      // The switch can settle just before the top bar publishes its new front.
+      timer = window.setTimeout(cancel, 2_000);
+      check();
+    }, () => {
+      reportSearchFailure("activate_tab");
+      if (!finished) cancel();
     });
-    const timer = window.setTimeout(() => finish(isCurrent()), timeoutMs);
+    check();
   });
-}
-
-/**
- * Brings a tab of this window to the front and into view. True only once the
- * top bar shows it in front; false for a closed tab or a blocked switch.
- */
-export async function activateOpenTab(id: string): Promise<boolean> {
-  const tab = model.tabs.find((entry) => entry.id === id);
-  if (!tab || model.busy) return false;
-  await tab.switchTo();
-  // The switch settles before the top bar re-renders with the new front tab.
-  const ok = await whenCurrent(id, 2_000);
-  if (ok) model.reveal();
-  return ok;
+  if (!ok || signal?.aborted) return false;
+  model.reveal();
+  return true;
 }

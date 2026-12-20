@@ -49,7 +49,7 @@ import {
   queryFtsCandidates,
   type SearchCandidate as Candidate
 } from "./searchIndexQuery";
-import { laneCandidate, resolveSearchLane } from "./searchLanes";
+import { laneCandidate, resolveSearchLane, searchFileWorkspace } from "./searchLanes";
 import { hydrateFtsSnippets } from "./searchSnippets";
 import { chunkTerminalTranscript, sanitizeIndexedText } from "./terminalChunking";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
@@ -1857,7 +1857,12 @@ export function createSearchService(deps: SearchServiceDeps) {
   // walk a closed checkout, read file bodies or run a service on a keystroke.
   const refreshPaletteSnapshot = async (): Promise<void> => {
     const update = (kind: "file" | "artifact" | "automation", rows: Candidate[] | null) => {
-      if (disposed || !rows) return;
+      if (disposed) return;
+      if (!rows) {
+        enqueue("palette-snapshot", "all", BACKFILL_RETRY_MS);
+        return;
+      }
+      failedSources.delete(kind);
       const key = `${kind}:snapshot`;
       const fingerprint = createHash("sha1").update(JSON.stringify(rows)).digest("base64");
       if (getSource(key).state === fingerprint) return;
@@ -1876,11 +1881,25 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (deps.artifacts) update("artifact", delegatedArtifactCandidates(all, true));
     if (deps.automations) update("automation", automationCandidates(all));
     if (deps.files) {
-      const paths = await deps.files.quickOpen("", 500);
+      let workspace: ReturnType<typeof searchFileWorkspace>;
+      let paths: Array<{ path: string }>;
+      try {
+        if (deps.lanes) {
+          lanesPass ??= deps.lanes.list();
+          workspace = searchFileWorkspace(await lanesPass);
+        }
+        paths = deps.lanes && !workspace ? [] : await deps.files.quickOpen("", 500, workspace?.id);
+      } catch {
+        reportSourceFailure("file");
+        update("file", null);
+        return;
+      }
+      const laneId = workspace?.id ?? null;
+      const laneName = workspace ? laneDisplayName(workspace) : null;
       update("file", paths.filter((file) => isValidRepoRelativePath(file.path)).map((file) => ({
         kind: "file", docId: `file:${file.path}`, title: file.path, rankTitle: path.basename(file.path),
-        snippet: file.path, matchRanges: [], bm25: 0, laneId: null, laneName: null, sessionId: null,
-        updatedAt: "", deepLink: buildDeeplink({ kind: "file", path: file.path }, { form: "ade" }),
+        snippet: file.path, matchRanges: [], bm25: 0, laneId, laneName, sessionId: null,
+        updatedAt: "", deepLink: buildDeeplink({ kind: "file", path: file.path, laneId: workspace?.id }, { form: "ade" }),
       })));
     }
   };

@@ -204,12 +204,13 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
   });
 
   // At most one navigation involving a window can be in flight. Superseding
-  // a request or losing either renderer also retires any unclaimed ticket.
-  type Route = { current: boolean; finish?: (ok: boolean) => void };
+  // a request or losing either renderer also cancels a claimed delivery.
+  type Route = { current: boolean; retire?: () => void };
+  type Payload = { tabId: string; waitForBinding: boolean } | OpenSearchResultRequest;
   const routes = new Map<number, Route>();
   const tickets = new Map<string, {
     target: BrowserWindow;
-    payload: string | OpenSearchResultRequest;
+    payload: Payload;
     valid: () => boolean;
     claimed: boolean;
     finish: (ok: boolean) => void;
@@ -218,7 +219,7 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
     const route = routes.get(id);
     if (!route) return;
     route.current = false;
-    route.finish?.(false);
+    route.retire?.();
     routes.delete(id);
   };
   const reserve = (route: Route, win: BrowserWindow) => {
@@ -255,20 +256,30 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
     if (entry?.claimed && sender(event) === entry.target) entry.finish(ok === true);
   });
   const deliver = (
-    route: Route, target: BrowserWindow, payload: string | OpenSearchResultRequest, valid: () => boolean,
+    route: Route, target: BrowserWindow, payload: Payload, valid: () => boolean,
   ) => new Promise<boolean>((done) => {
     const ticket = randomUUID();
     const finish = (ok: boolean) => {
       clearTimeout(timer);
       tickets.delete(ticket);
-      route.finish = undefined;
+      route.retire = undefined;
       done(ok);
     };
-    const timer = setTimeout(() => finish(false), 15_000);
-    route.finish = finish;
+    const retire = () => {
+      const claimed = tickets.get(ticket)?.claimed;
+      finish(false);
+      if (!claimed || !windowById(target.id)) return;
+      try {
+        target.webContents.send(IPC.appRetireWindowNavigation, ticket);
+      } catch {
+        if (!target.isDestroyed()) reportSearchFailure("send");
+      }
+    };
+    const timer = setTimeout(retire, 15_000);
+    route.retire = retire;
     tickets.set(ticket, { target, payload, valid, claimed: false, finish });
     try {
-      target.webContents.send(typeof payload === "string" ? IPC.appActivateProjectTab : IPC.appOpenSearchResult, ticket);
+      target.webContents.send("tabId" in payload ? IPC.appActivateProjectTab : IPC.appOpenSearchResult, ticket);
     } catch {
       if (!target.isDestroyed()) reportSearchFailure("send");
       finish(false);
@@ -283,7 +294,7 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
       if (!tab(win.id, id)) return false;
       reserve(route, win);
       deps.focus(win);
-      return deliver(route, win, id, () => !!tab(win.id, id));
+      return deliver(route, win, { tabId: id, waitForBinding: false }, () => !!tab(win.id, id));
     }));
 
   const open = async (pin: OpenProjectBinding, route: Route) => {
@@ -324,7 +335,10 @@ export function registerWindowSearch(deps: WindowSearchDeps) {
       // a new-tab cover. A project-only hit must reveal its actual tab.
       const id = background(target)?.id;
       if (!active(target) || (item.kind === "project" && id)) {
-        if (!id || !await deliver(route, target, id, () => matches(tab(target.id, id)?.copy ?? null, pin))) return false;
+        // A warm tab can appear before main is bound. A result needs the
+        // confirmed binding before its payload can be released.
+        if (!id || !await deliver(route, target, { tabId: id, waitForBinding: true },
+          () => matches(tab(target.id, id)?.copy ?? null, pin))) return false;
       }
       if (!route.current || !active(target)) return false;
       const request: OpenSearchResultRequest = {
