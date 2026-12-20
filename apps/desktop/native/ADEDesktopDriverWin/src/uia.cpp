@@ -128,6 +128,24 @@ int cachedInt(IUIAutomationElement* e, PROPERTYID id) {
   return out;
 }
 
+HWND cachedHwnd(IUIAutomationElement* e) {
+  VARIANT v;
+  VariantInit(&v);
+  HWND out = nullptr;
+  if (SUCCEEDED(e->GetCachedPropertyValue(UIA_NativeWindowHandlePropertyId, &v))) {
+    if (v.vt == VT_I4) out = reinterpret_cast<HWND>(static_cast<intptr_t>(v.lVal));
+    else if (v.vt == VT_I8) out = reinterpret_cast<HWND>(static_cast<intptr_t>(v.llVal));
+  }
+  VariantClear(&v);
+  return out;
+}
+
+bool isOwnedByDisabledWindow(HWND hwnd) {
+  if (!hwnd) return false;
+  HWND owner = GetWindow(hwnd, GW_OWNER);
+  return owner != nullptr && !IsWindowEnabled(owner);
+}
+
 const char* roleName(int controlType) {
   switch (controlType) {
     case UIA_ButtonControlTypeId: return "Button";
@@ -225,6 +243,7 @@ bool Uia::init(std::string* error) {
                               UIA_ValueValuePropertyId,
                               UIA_ValueIsReadOnlyPropertyId,
                               UIA_IsPasswordPropertyId,
+                              UIA_NativeWindowHandlePropertyId,
                               UIA_WindowWindowInteractionStatePropertyId,
                               UIA_WindowIsModalPropertyId};
   for (PROPERTYID p : props) cache_->AddProperty(p);
@@ -237,15 +256,36 @@ bool Uia::init(std::string* error) {
 }
 
 void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObservation& obs, int limit,
-               int64_t deadline, int depth, const std::string& needle, bool modalBlocked) {
+               int64_t deadline, int depth, const std::string& needle, bool modalBlocked,
+               const std::set<HWND>& observedTopHwnds, const std::set<DWORD>& modalPids) {
   if (depth > 60) return;
   if (nowMs() > deadline) {
     obs.truncated = true;
     obs.truncatedReason = "timeout";
     return;
   }
+  const int controlType = cachedInt(e, UIA_ControlTypePropertyId);
+  if (depth > 0 && controlType == UIA_WindowControlTypeId) {
+    HWND childHwnd = cachedHwnd(e);
+    if (childHwnd && childHwnd != window && GetAncestor(childHwnd, GA_ROOT) == childHwnd) {
+      // Top-level/owned popups already in observe()'s window list are walked
+      // directly with their own modal state; skip them inside the owner's tree
+      // so an active modal dialog is never shadowed or duplicated.
+      if (observedTopHwnds.count(childHwnd) > 0) return;
+      const bool childDisabled = !IsWindowEnabled(childHwnd);
+      const bool childIsModal = cachedBool(e, UIA_WindowIsModalPropertyId);
+      const bool childInteractionBlocked =
+        cachedInt(e, UIA_WindowWindowInteractionStatePropertyId) == WindowInteractionState_BlockedByModalWindow;
+      const bool childActiveOwnedModal = !childDisabled && !childInteractionBlocked &&
+        (childIsModal || isOwnedByDisabledWindow(childHwnd));
+      const DWORD childPid = static_cast<DWORD>(cachedInt(e, UIA_ProcessIdPropertyId));
+      modalBlocked = childDisabled || childInteractionBlocked ||
+        (!childActiveOwnedModal && childPid != 0 && modalPids.count(childPid) > 0);
+      window = childHwnd;
+    }
+  }
   UiaElement el;
-  el.role = roleName(cachedInt(e, UIA_ControlTypePropertyId));
+  el.role = roleName(controlType);
   el.subrole = cachedString(e, UIA_LocalizedControlTypePropertyId);
   el.title = cachedString(e, UIA_NamePropertyId);
   el.label = cachedString(e, UIA_HelpTextPropertyId);
@@ -313,11 +353,11 @@ void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObserva
     }
     for (const auto& child : visibleChildren) {
       if (obs.truncatedReason == "timeout") break;
-      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked);
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked, observedTopHwnds, modalPids);
     }
     for (const auto& child : offscreenChildren) {
       if (obs.truncatedReason == "timeout") break;
-      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked);
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked, observedTopHwnds, modalPids);
     }
     return;
   }
@@ -325,7 +365,7 @@ void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObserva
     if (obs.truncatedReason == "timeout") break;
     ComPtr<IUIAutomationElement> child;
     if (SUCCEEDED(children->GetElement(i, &child)) && child) {
-      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked);
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked, observedTopHwnds, modalPids);
     }
   }
 }
@@ -345,6 +385,7 @@ UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int 
     bool interactionBlocked = false;
   };
   std::vector<CachedWindow> ready;
+  std::set<HWND> observedTopHwnds;
   std::set<DWORD> modalPids;
   for (const auto& w : windows) {
     if (w.minimized) continue;
@@ -368,7 +409,8 @@ UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int 
     const bool isModal = cachedBool(cached.Get(), UIA_WindowIsModalPropertyId);
     const int interactionState = cachedInt(cached.Get(), UIA_WindowWindowInteractionStatePropertyId);
     const bool interactionBlocked = interactionState == WindowInteractionState_BlockedByModalWindow;
-    if (isModal && w.pid != 0) modalPids.insert(w.pid);
+    if (isModal && IsWindowEnabled(w.hwnd) && w.pid != 0) modalPids.insert(w.pid);
+    observedTopHwnds.insert(w.hwnd);
     ready.push_back({&w, cached, isModal, interactionBlocked});
   }
   for (const auto& entry : ready) {
@@ -380,12 +422,12 @@ UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int 
     const WinInfo& w = *entry.info;
     // Windows controls under a modal dialog still report UIA IsEnabled=true
     // unless we check Win32 IsWindowEnabled + UIA BlockedByModalWindow (e2e #2818).
-    const bool modalBlocked = !entry.isModal && (
-      entry.interactionBlocked ||
-      !IsWindowEnabled(w.hwnd) ||
-      (w.pid != 0 && modalPids.count(w.pid) > 0)
-    );
-    walk(entry.cached.Get(), -1, w.hwnd, obs, limit, deadline, 0, needle, modalBlocked);
+    const bool winDisabled = !IsWindowEnabled(w.hwnd);
+    const bool activeOwnedModal = !winDisabled && !entry.interactionBlocked &&
+      (entry.isModal || isOwnedByDisabledWindow(w.hwnd));
+    const bool modalBlocked = winDisabled || entry.interactionBlocked ||
+      (!activeOwnedModal && w.pid != 0 && modalPids.count(w.pid) > 0);
+    walk(entry.cached.Get(), -1, w.hwnd, obs, limit, deadline, 0, needle, modalBlocked, observedTopHwnds, modalPids);
   }
   obs.walkMs = static_cast<int>(nowMs() - start);
   return obs;
@@ -540,9 +582,7 @@ bool Uia::setValue(const UiaElement& e, const std::wstring& value) {
   return SUCCEEDED(hr);
 }
 
-bool Uia::appendValue(const UiaElement& e, const std::wstring& text, bool clear) {
-  if (!e.element || !e.hasValue || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return false;
-  ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
+bool Uia::appendValueUnchecked(const UiaElement& e, const std::wstring& text, bool clear) {
   ComPtr<IUIAutomationValuePattern> p;
   if (FAILED(e.element->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&p))) || !p) return false;
   std::wstring next = text;
@@ -560,14 +600,21 @@ bool Uia::appendValue(const UiaElement& e, const std::wstring& text, bool clear)
   return SUCCEEDED(hr);
 }
 
+bool Uia::appendValue(const UiaElement& e, const std::wstring& text, bool clear) {
+  if (!e.element || !e.hasValue || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return false;
+  ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
+  return appendValueUnchecked(e, text, clear);
+}
+
 size_t Uia::appendValuePaced(const UiaElement& e, const std::wstring& text, bool clear, DWORD paceMs) {
+  if (!e.element || !e.hasValue || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return 0;
   // One shield for the whole text: the app stays disabled through the pauses,
   // when it could otherwise activate itself after a character.
   ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
   size_t at = 0;
   while (at < text.size()) {
     const size_t n = (IS_HIGH_SURROGATE(text[at]) && at + 1 < text.size()) ? 2 : 1;
-    if (!appendValue(e, text.substr(at, n), clear && at == 0)) break;
+    if (!appendValueUnchecked(e, text.substr(at, n), clear && at == 0)) break;
     at += n;
     Sleep(paceMs);
   }

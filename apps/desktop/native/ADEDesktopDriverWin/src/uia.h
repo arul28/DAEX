@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -99,7 +100,9 @@ class Uia {
 
  private:
   void walk(IUIAutomationElement* cached, int parentIndex, HWND window, UiaObservation& obs, int limit,
-            int64_t deadline, int depth, const std::string& needle, bool modalBlocked);
+            int64_t deadline, int depth, const std::string& needle, bool modalBlocked,
+            const std::set<HWND>& observedTopHwnds, const std::set<DWORD>& modalPids);
+  bool appendValueUnchecked(const UiaElement& e, const std::wstring& text, bool clear);
   Microsoft::WRL::ComPtr<IUIAutomation> uia_;
   Microsoft::WRL::ComPtr<IUIAutomationCacheRequest> cache_;
   std::mutex subscriptions_;
