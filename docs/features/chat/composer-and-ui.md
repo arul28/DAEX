@@ -321,6 +321,11 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
 
 ### Attachment handling
 
+- If an upload loses its connection, the desktop and web composer wait one
+  second and retry that file once. The draft stays unsent. Removing the image,
+  changing chats or switching the destination cancels the pending retry.
+  A second failure leaves the usual manual retry. The composer never repeats a
+  clipboard read, a conversion or a send.
 - Tray (`ChatAttachmentTray`) for composer and sent messages; preview modal uses
   the Files viewers on the chat's machine.
 - Prompt grammar (`shared/attachmentLabels.ts`): the k-th image is `[Image #k]`,
@@ -467,6 +472,9 @@ by itself.
 
 ### Voice
 
+- **Settings → Voice → Dictation** shows the size of the downloaded model.
+  Remove it here even when voice input is off. Finish recording or setup first.
+  Removal affects only this computer. Download it again to dictate offline.
 - **Dictation** opens the microphone on press. The dune rises immediately,
   then follows the first 16 kHz mono audio samples without restarting the
   animation. The timer starts with those samples. A warm local Parakeet Ultra worker

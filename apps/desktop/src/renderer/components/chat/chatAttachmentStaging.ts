@@ -9,7 +9,14 @@ import {
   type HeicConversionErrorCode,
 } from "../../../shared/types/chat";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import {
+  isRemoteConnectStoppedError,
+  isRemoteOutcomeUnknownError,
+  isRuntimeUpdateInProgressError,
+} from "../../../shared/runtimeErrors";
+import { isProjectHostTransportDrop } from "../../../shared/syncHostRecoveryUi";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { isConnectionTroubleText } from "../../lib/format";
 import { rememberDraftAttachmentSource } from "./draftAttachmentSources";
 import { holdAttachmentBytes } from "./heldChatAttachments";
 import { withChatPin } from "./chatMachinePin";
@@ -136,6 +143,34 @@ export class AttachmentConversionError extends Error {
   }
 }
 
+export function isAttachmentConnectionError(error: unknown): boolean {
+  const reason = error instanceof Error ? error.message : String(error);
+  return isRemoteOutcomeUnknownError(error)
+    || isProjectHostTransportDrop(error)
+    || isConnectionTroubleText(reason)
+    || /socket hang up|failed to fetch|network ?error|network request failed|ETIMEDOUT/i.test(reason);
+}
+
+/** Only retry the save, leaving clipboard reads, conversion, chips and sends alone. */
+export async function uploadChatAttachment(
+  pin: OpenProjectBinding | null | undefined,
+  save: (pin: OpenProjectBinding) => Promise<{ path: string }>,
+  canRetry?: () => boolean,
+): Promise<{ path: string }> {
+  try {
+    return await withChatPin(pin, save);
+  } catch (error) {
+    if (!pin || !canRetry || !isAttachmentConnectionError(error)
+      || isRemoteConnectStoppedError(error) || isRuntimeUpdateInProgressError(error)
+      || /manually disconnected/i.test(String(error))) throw error;
+    // Let a brief disconnect settle. A removed image or a switched draft
+    // must not start another request when the timer fires.
+    await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+    if (!canRetry()) throw error;
+    return await withChatPin(pin, save);
+  }
+}
+
 /**
  * The bytes leg of {@link planAttachmentStaging}: read the file in the
  * renderer, convert it first when the host cannot read the format, and hand the
@@ -158,6 +193,7 @@ export async function stageAttachmentBytesFromFile(args: {
   /** The pane's chat API; the project chat domain when omitted. */
   api?: Pick<Window["ade"]["agentChat"], "saveTempAttachment">;
   holdOnDevice?: boolean;
+  canRetry?: () => boolean;
 }): Promise<StagedAttachment> {
   const buffer = await args.file.arrayBuffer();
   let filename = normalizeImageAttachmentFilename(args.filename, args.file.type);
@@ -192,7 +228,8 @@ export async function stageAttachmentBytesFromFile(args: {
     }
     return { path: heldPath, mimeType, previewDataUrl };
   }
-  const { path } = await withChatPin(args.pin, (chatPin) => (args.api ?? window.ade.agentChat).saveTempAttachment({ data, filename }, chatPin));
+  const { path } = await uploadChatAttachment(args.pin, (chatPin) =>
+    (args.api ?? window.ade.agentChat).saveTempAttachment({ data, filename }, chatPin), args.canRetry);
   // Kept so a draft that moves to another machine can save it there again.
   rememberDraftAttachmentSource(path, { kind: "bytes", data, filename });
   return { path, mimeType, previewDataUrl };

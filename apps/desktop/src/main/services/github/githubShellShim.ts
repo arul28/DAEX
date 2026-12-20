@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -67,6 +67,7 @@ import { isEmbeddedAdeRuntime } from "../shared/processExecution";
 export const GITHUB_SHIM_MARKER_FILE = ".ade-github-shim";
 export const GH_TOKEN_ENDPOINT_ENV = "ADE_GH_TOKEN_ENDPOINT";
 export const GH_SHIM_OWNER_ENV = "ADE_GH_SHIM_OWNER";
+const GH_SHIM_PROJECT_ENV = "ADE_GH_SHIM_PROJECT";
 /**
  * The endpoint's `use` for a file upload. GitHub's upload endpoint
  * (`uploads.github.com/user-attachments/assets`, behind `gh --attach`)
@@ -173,6 +174,8 @@ fi
 if ! command -v curl >/dev/null 2>&1; then
   ${args.nodeExecPath ? `ELECTRON_RUN_AS_NODE=1 exec ${shSingleQuote(args.nodeExecPath)} "$ade_dir/gh-shim.cjs" gh "$@"` : `ade_step_aside "$@"`}
 fi
+ade_project=\${${GH_SHIM_PROJECT_ENV}:-}
+case $ade_project in *[!a-f0-9-]*) ade_project= ;; esac
 ade_owner=\${${GH_SHIM_OWNER_ENV}:-}
 case $ade_owner in *[!A-Za-z0-9-]*) ade_owner= ;; esac
 ade_use=
@@ -180,7 +183,7 @@ for ade_arg in "$@"; do
   case $ade_arg in --attach|--attach=*) ade_use="&use=${GH_TOKEN_USE_UPLOAD}"; break ;; esac
 done
 ade_unreached=
-ade_tok=$(curl -q -sf --noproxy '*' --max-time ${SHIM_CLIENT_TIMEOUT_SEC} --unix-socket "$${GH_TOKEN_ENDPOINT_ENV}" "http://localhost/v1/token?owner=$ade_owner$ade_use" </dev/null 2>/dev/null) || { ade_tok=; ade_unreached=1; }
+ade_tok=$(curl -q -sf --noproxy '*' --max-time ${SHIM_CLIENT_TIMEOUT_SEC} --unix-socket "$${GH_TOKEN_ENDPOINT_ENV}" "http://localhost/v1/token?project=$ade_project&owner=$ade_owner$ade_use" </dev/null 2>/dev/null) || { ade_tok=; ade_unreached=1; }
 # A sandbox that blocks the endpoint (Codex plan mode, for one) would leave
 # only gh's own "run gh auth login" message, which is the wrong fix.
 [ -n "$ade_unreached" ] && printf '%s\\n' "gh: DAEX could not reach its GitHub token from here (this command's sandbox may block it); running gh without it. Do not run gh auth login." >&2
@@ -234,6 +237,8 @@ if [ -f "$ade_cfg/hosts.yml" ]; then
   done < "$ade_cfg/hosts.yml"
 fi
 [ -n "\${${GH_TOKEN_ENDPOINT_ENV}:-}" ] || exit 0
+ade_project=\${${GH_SHIM_PROJECT_ENV}:-}
+case $ade_project in *[!a-f0-9-]*) ade_project= ;; esac
 ade_owner=\${${GH_SHIM_OWNER_ENV}:-}
 if [ -z "$ade_owner" ] && [ -n "$ade_path" ]; then
   ade_p=\${ade_path#/}
@@ -243,7 +248,7 @@ case $ade_owner in *[!A-Za-z0-9-]*) ade_owner= ;; esac
 if ! command -v curl >/dev/null 2>&1; then
   ${args.nodeExecPath ? `ELECTRON_RUN_AS_NODE=1 exec ${shSingleQuote(args.nodeExecPath)} "$ade_dir/gh-shim.cjs" git-credential-answer "$ade_owner"` : "exit 0"}
 fi
-ade_tok=$(curl -q -sf --noproxy '*' --max-time ${SHIM_CLIENT_TIMEOUT_SEC} --unix-socket "$${GH_TOKEN_ENDPOINT_ENV}" "http://localhost/v1/token?owner=$ade_owner&use=${GH_TOKEN_USE_GIT}" </dev/null 2>/dev/null) || exit 0
+ade_tok=$(curl -q -sf --noproxy '*' --max-time ${SHIM_CLIENT_TIMEOUT_SEC} --unix-socket "$${GH_TOKEN_ENDPOINT_ENV}" "http://localhost/v1/token?project=$ade_project&owner=$ade_owner&use=${GH_TOKEN_USE_GIT}" </dev/null 2>/dev/null) || exit 0
 case $ade_tok in ''|*[!A-Za-z0-9_.-]*) exit 0 ;; esac
 printf 'username=x-access-token\\npassword=%s\\n' "$ade_tok"
 `;
@@ -366,7 +371,8 @@ function askToken(use, ownerOverride) {
   if (!endpoint) return Promise.resolve(null);
   const ownerValue = (envValue(OWNER_ENV) || ownerOverride || "").trim();
   const owner = OWNER.test(ownerValue) ? ownerValue : "";
-  const query = "/v1/token?owner=" + owner + (use ? "&use=" + use : "");
+  const project = envValue(${JSON.stringify(GH_SHIM_PROJECT_ENV)}) || "";
+  const query = "/v1/token?project=" + encodeURIComponent(project) + "&owner=" + owner + (use ? "&use=" + use : "");
   return new Promise((resolve) => {
     const request = http.request({ socketPath: endpoint, path: query, method: "GET", agent: false, timeout: ${SHIM_CLIENT_TIMEOUT_SEC * 1000} }, (response) => {
       let body = "";
@@ -633,7 +639,7 @@ function sweepDeadEndpoints(sockDir: string): void {
 
 export function createGithubShellTokenServer(args: {
   endpoint: string;
-  answer: () => GithubShellTokenAnswer | null;
+  answer: (project: string) => GithubShellTokenAnswer | null;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   platform?: NodeJS.Platform;
 }) {
@@ -667,7 +673,7 @@ export function createGithubShellTokenServer(args: {
       : rawUse === GH_TOKEN_USE_GIT
         ? GH_TOKEN_USE_GIT
         : undefined;
-    const answer = args.answer();
+    const answer = args.answer(url.searchParams.get("project") ?? "");
     if (!answer) return finish(204);
     let token: string | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -764,13 +770,19 @@ let shimState: ShimState | null = null;
 let registeredAnswer: GithubShellTokenAnswer | null = null;
 let disabledReason: string | null = "not configured";
 
-/**
- * Each GitHub service registers how to answer (the account App token, if the
- * owner's installation is reachable). The token belongs to the account, not to
- * a project, so any registered answer gives the same result.
- */
-export function setGithubShellTokenAnswer(answer: GithubShellTokenAnswer | null): void {
+// A first chat can start before Git has resolved its owner. Several projects
+// share the endpoint, so that lookup must go back to the service that started
+// this chat. Never substitute the last opened project for a closed one.
+const projectAnswers = new Map<string, WeakRef<GithubShellTokenAnswer>>();
+const closedProjects = new FinalizationRegistry<string>((key) => { projectAnswers.delete(key); });
+
+export function setGithubShellTokenAnswer(answer: GithubShellTokenAnswer | null): string | null {
   registeredAnswer = answer;
+  if (!answer) return null;
+  const key = randomUUID();
+  projectAnswers.set(key, new WeakRef(answer));
+  closedProjects.register(answer, key);
+  return key;
 }
 
 /**
@@ -834,7 +846,12 @@ export function configureGithubShellShim(args: {
     disabledReason = "the socket path is too long";
     return disabledReason;
   }
-  const server = createGithubShellTokenServer({ endpoint, answer: () => registeredAnswer, logger: args.logger, platform });
+  const server = createGithubShellTokenServer({
+    endpoint,
+    answer: (project) => project ? projectAnswers.get(project)?.deref() ?? null : registeredAnswer,
+    logger: args.logger,
+    platform,
+  });
   if (!server.start()) {
     disabledReason = "the token endpoint could not start";
     return disabledReason;
@@ -871,7 +888,12 @@ function splitPath(value: string | undefined, platform: NodeJS.Platform): string
  * ADE shim folder from PATH and reuses an earlier helper slot, so a session
  * started from a session does not stack them.
  */
-export function githubShellShimEnv(env: NodeJS.ProcessEnv, owner: string | null, platform: NodeJS.Platform = process.platform): Record<string, string> | null {
+export function githubShellShimEnv(
+  env: NodeJS.ProcessEnv,
+  owner: string | null,
+  platform: NodeJS.Platform = process.platform,
+  projectKey: string | null = null,
+): Record<string, string> | null {
   const state = shimState;
   // Not listening (yet, or the endpoint failed): a shim would find no answer, so
   // the caller uses the frozen token instead.
@@ -893,6 +915,7 @@ export function githubShellShimEnv(env: NodeJS.ProcessEnv, owner: string | null,
     [pathKey]: [state.install.dir, ...keptEntries].join(delimiter),
     [GH_TOKEN_ENDPOINT_ENV]: state.server.endpoint,
     [GH_SHIM_OWNER_ENV]: cleanOwner,
+    [GH_SHIM_PROJECT_ENV]: projectKey ?? "",
   };
   // git's config environment: each entry reuses the slot an earlier ADE shim
   // took for it, else appends, so a session started from a session does not

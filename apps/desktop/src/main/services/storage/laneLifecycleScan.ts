@@ -499,6 +499,10 @@ export function createLaneLifecycleScan(options: {
               ));
             } catch (error) {
               if (!options.db.get("select 1 as found from lanes where id = ?", [row.id])) continue;
+              if (!deleteDue && error instanceof LaneUnsavedWorkError) {
+                keep(error.message);
+                continue;
+              }
               options.logger.warn("storage.lifecycle_archived_cleanup_failed", {
                 laneId: row.id,
                 action: deleteDue ? "delete" : "free_up",

@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -11,7 +10,7 @@ import { runGit, type GitRunResult } from "../git/git";
 import { countChangedFilesOutsideAdeScaffold } from "../git/worktreeState";
 import { isPathInside, pathKey } from "../shared/pathCompare";
 import { listLaneWorktreeRoots } from "./projectDetailService";
-import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
+import { findIgnoredEnvFiles } from "../git/ignoredWorktreeFiles";
 
 /**
  * Reads what a delete of a project folder would lose, from git itself (never a
@@ -28,30 +27,12 @@ import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 
 const CHECKOUT_CONCURRENCY = 4;
 const GIT_READ_TIMEOUT_MS = 15_000;
-const MAX_ENV_FILES = 20;
-/**
- * The ignored files people keep secrets in: `.env`, `.env.local`, `.envrc`,
- * keys and certificates, and credential or secret files.
- */
-const ENV_FILE = /(^|\/)(\.env(rc|\..+)?|[^/]+\.(pem|key|p12|pfx|jks|keystore)|id_(rsa|dsa|ecdsa|ed25519)|credentials(\.json)?|secrets?\.(json|ya?ml|toml))$/i;
-/** Entries one checkout's walk of its ignored folders reads, at most. */
-const MAX_IGNORED_WALK_ENTRIES = 5_000;
 /**
  * Changed and untracked paths whose size and time one checkout's fingerprint
  * reads, at most. Over it the fingerprint is unknown.
  */
 const MAX_FINGERPRINT_PATHS = 5_000;
 const FINGERPRINT_STAT_CONCURRENCY = 32;
-/**
- * Ignored folders the walk does not open: dependencies, build output and
- * caches, which are large and hold no secrets of the person. `.ade` holds the
- * lanes, which are checkouts of their own.
- */
-const SKIPPED_IGNORED_DIRS = new Set([
-  "node_modules", ".git", ...ADE_DIR_NAMES, "dist", "build", "out", "target", "vendor", "coverage",
-  ".next", ".nuxt", ".turbo", ".cache", ".parcel-cache", ".gradle", ".venv", "venv",
-  "__pycache__", ".pytest_cache", ".mypy_cache", "Pods", "DerivedData", "bower_components",
-]);
 
 async function folderState(rootPath: string): Promise<"present" | "missing"> {
   try {
@@ -217,43 +198,6 @@ async function readCheckout(args: {
     hasSubmodules,
     fingerprint: await checkoutFingerprint({ checkoutPath: cwd, head: headRes, noCommits, status: workStatusRes, ignoredEnvFiles }),
   };
-}
-
-/**
- * The secret-like files among the ignored paths of a checkout. `--directory`
- * lists an ignored folder as one line, so each ignored folder is walked for
- * the files in it (a `.env` in `config/`), except the dependency and build
- * folders. Links are not followed. The walk stops after
- * {@link MAX_IGNORED_WALK_ENTRIES} entries or {@link MAX_ENV_FILES} files.
- */
-async function findIgnoredEnvFiles(checkoutPath: string, ignoredLines: string[]): Promise<string[]> {
-  const found: string[] = [];
-  const folders: string[] = [];
-  for (const line of ignoredLines) {
-    if (line.endsWith("/")) folders.push(line.slice(0, -1));
-    else if (ENV_FILE.test(line)) found.push(line);
-  }
-  let budget = MAX_IGNORED_WALK_ENTRIES;
-  const queue = folders.filter((folder) => !SKIPPED_IGNORED_DIRS.has(path.posix.basename(folder)));
-  while (queue.length > 0 && budget > 0 && found.length < MAX_ENV_FILES) {
-    const folder = queue.shift()!;
-    let entries: Dirent[];
-    try {
-      entries = await fs.readdir(path.join(checkoutPath, ...folder.split("/")), { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (--budget < 0) break;
-      const relative = `${folder}/${entry.name}`;
-      if (entry.isDirectory()) {
-        if (!SKIPPED_IGNORED_DIRS.has(entry.name)) queue.push(relative);
-      } else if ((entry.isFile() || entry.isSymbolicLink()) && ENV_FILE.test(relative)) {
-        found.push(relative);
-      }
-    }
-  }
-  return found.slice(0, MAX_ENV_FILES);
 }
 
 /** A `.env` file people import to ADE secrets: not an example or a template. */

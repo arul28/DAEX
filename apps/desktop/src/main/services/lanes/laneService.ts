@@ -32,6 +32,7 @@ import {
 import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "../git/gitTransportAuth";
 import { isGitObjectId, readHeadSymbolicRefViaFs, readRefShaViaFs, resolveGitDirViaFs } from "../git/gitHeadFs";
 import { markFeatureFound } from "../onboarding/featureFound";
+import { reviewIgnoredLaneFiles } from "../git/ignoredWorktreeFiles";
 import { describeUnsavedWorktreeWork, describeWorkInOtherRepos, readWorktreeDirty, UNCOMMITTED_CHANGES_REASON } from "../git/worktreeState";
 import {
   applySavedLaneFiles,
@@ -9465,9 +9466,10 @@ export function createLaneService({
       const worktreeAvailable = Boolean(registeredWorktree) || finishRemoval;
       const { adeDir: packAdeDir, lanePackDir } = lanePackDirectory(projectRoot, laneId);
       const packSymlinkPath = await hasSymlinkInManagedPath(packAdeDir, lanePackDir);
-      const [worktreeBytes, generatedBytes] = await Promise.all([
+      const [worktreeBytes, generatedBytes, ignored] = await Promise.all([
         worktreeAvailable && !symlinkPath ? managedTreeBytes(normalizedWorktree) : Promise.resolve(0),
         packSymlinkPath ? Promise.resolve(0) : managedTreeBytes(lanePackDir),
+        registeredWorktree && !packSymlinkPath ? reviewIgnoredLaneFiles(normalizedWorktree) : null,
       ]);
       const branchName = row.branch_ref ? branchNameForDelete(row.branch_ref, "origin") : "";
       let unmerged = false;
@@ -9523,6 +9525,14 @@ export function createLaneService({
           disposition: "confirmation_required",
         });
       }
+      if (ignored) {
+        blockedReasons.push({
+          code: "ignored_files",
+          message: ignored.title,
+          detail: ignored.detail,
+          disposition: "confirmation_required",
+        });
+      }
       if (unmerged || deleteRisk.hasUnpushedCommits) {
         blockedReasons.push({
           code: "unmerged_work",
@@ -9543,6 +9553,7 @@ export function createLaneService({
         reclaimableBytes: worktreeBytes + generatedBytes,
         worktreeAvailable,
         ...(finishRemoval ? { finishRemoval: true } : {}),
+        ...(ignored ? { ignoredFilesReview: ignored.review } : {}),
         blockedReasons,
         lastFailure: state?.last_error ?? null,
         retryCount: state?.attempts ?? 0,
@@ -9584,6 +9595,12 @@ export function createLaneService({
       const risk = await laneServiceApi.getReclaimRisk({ laneId: args.laneId });
       const hardBlock = risk.blockedReasons.find((reason) => reason.disposition === "blocked");
       if (hardBlock) throw new AdeExpectedError(hardBlock.message, "user");
+      const checkIgnoredFiles = (review: string | undefined) => {
+        if (review && review !== args.ignoredFilesReview) {
+          throw new LaneUnsavedWorkError("Review ignored files before reclaiming. Reopen the lane’s cleanup preview to see what could be lost.");
+        }
+      };
+      checkIgnoredFiles(risk.ignoredFilesReview);
       if (risk.dirty && args.forceDirty !== true) {
         throw new LaneUnsavedWorkError("This lane has uncommitted files. Confirm that those changes may be lost.");
       }
@@ -9675,6 +9692,9 @@ export function createLaneService({
             // A leftover has no git metadata left to ask, and git run inside it
             // would answer for the main checkout instead.
             if (!risk.finishRemoval) {
+              // Teardown can write files after the preview. Never remove a newly
+              // discovered local database on the strength of an older review.
+              checkIgnoredFiles((await reviewIgnoredLaneFiles(normalizedWorktree))?.review);
               const unsavedWork = await describeUnsavedWorktreeWork(normalizedWorktree);
               const otherRepoWork = unsavedWork ? await describeWorkInOtherRepos(normalizedWorktree) : null;
               if (otherRepoWork) throw new AdeExpectedError(`${otherRepoWork} ${NESTED_REPO_WORK_NOT_KEPT}`, "user");

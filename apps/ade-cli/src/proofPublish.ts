@@ -38,7 +38,7 @@ import {
   GH_TOKEN_SOURCE_ACCOUNT_APP,
   GH_TOKEN_SOURCE_ENV,
 } from "../../desktop/src/main/services/github/githubSessionEnv";
-import { peekGithubRepoOwnerFromGitConfig } from "../../desktop/src/main/services/github/gitConfigOrigin";
+import { createGithubOriginReader } from "../../desktop/src/main/services/github/gitConfigOrigin";
 import { GH_SHIM_OWNER_ENV, GH_TOKEN_ENDPOINT_ENV, GH_TOKEN_USE_UPLOAD } from "../../desktop/src/main/services/github/githubShellShim";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { rewritePrBodyProofForGithub, type PrBodyProofFile } from "../../desktop/src/shared/prBodyProof";
@@ -157,17 +157,17 @@ export type ProofUploadPlan =
   | { mode: "gh-attach"; env: NodeJS.ProcessEnv }
   | { mode: "hosted"; env: NodeJS.ProcessEnv; uploadHostedFile: HostedPrProofUploader };
 
-/** Extracts a GitHub repository owner from a PR URL (`github.com/<owner>/<repo>/pull/<n>`) or cwd `.git/config`. */
-function resolvePrRepoOwner(pr?: string | null, cwd?: string | null): string | null {
+/** Extracts a GitHub repository owner from a PR URL (`github.com/<owner>/<repo>/pull/<n>`) or the checkout's effective origin. */
+async function resolvePrRepoOwner(pr?: string | null, cwd?: string | null): Promise<string | null> {
   const fromUrl = pr ? /github\.com\/([A-Za-z0-9-]+)\/[^/\s]+\/pull\/\d+/i.exec(pr)?.[1] ?? null : null;
   if (fromUrl) return fromUrl;
-  return cwd ? peekGithubRepoOwnerFromGitConfig(cwd) : null;
+  return cwd ? (await createGithubOriginReader(cwd).read()).repo?.owner ?? null : null;
 }
 
 /** Ensures `ADE_GH_SHIM_OWNER` is populated when the `gh` shim is active on an ownerless shell (e.g. a scout workspace). */
-function withShimOwnerIfMissing(env: NodeJS.ProcessEnv, pr?: string | null, cwd?: string | null): NodeJS.ProcessEnv {
+async function withShimOwnerIfMissing(env: NodeJS.ProcessEnv, pr?: string | null, cwd?: string | null): Promise<NodeJS.ProcessEnv> {
   if (!env[GH_TOKEN_ENDPOINT_ENV]?.trim() || env[GH_SHIM_OWNER_ENV]?.trim()) return env;
-  const owner = resolvePrRepoOwner(pr, cwd);
+  const owner = await resolvePrRepoOwner(pr, cwd);
   return owner ? { ...env, [GH_SHIM_OWNER_ENV]: owner } : env;
 }
 
@@ -196,7 +196,7 @@ export async function resolveProofUploadPlan(
     run?: typeof spawnSync;
   } = {},
 ): Promise<ProofUploadPlan> {
-  let effectiveEnv = withShimOwnerIfMissing(env, options.pr, options.cwd);
+  let effectiveEnv = await withShimOwnerIfMissing(env, options.pr, options.cwd);
   // Stripped shells (like Pi) have no `ADE_GH_TOKEN_ENDPOINT` and no local
   // `gh` login: resolve DAEX's GitHub token directly so both hosted proof and
   // `gh pr view`/`edit`/`comment` work there too.
@@ -206,7 +206,7 @@ export async function resolveProofUploadPlan(
     && !effectiveEnv[GH_TOKEN_ENDPOINT_ENV]?.trim()
     && options.resolveReadToken
   ) {
-    const owner = resolvePrRepoOwner(options.pr, options.cwd);
+    const owner = await resolvePrRepoOwner(options.pr, options.cwd);
     const token = (await options.resolveReadToken(owner).catch(() => null))?.trim() || "";
     if (token) {
       if (isGithubAppToken(token)) {

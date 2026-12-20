@@ -345,7 +345,7 @@ import {
   selectUpdateWorkspaceRestore,
   type UpdateWorkspaceWindowState,
 } from "./services/updates/updateWorkspace";
-import { IPC } from "../shared/ipc";
+import { IPC, type DesktopStartupStep } from "../shared/ipc";
 import { readRuntimeActionRequest } from "./services/ipc/ipcTimeouts";
 import { resolveAdeLayout } from "../shared/adeLayout";
 import { mobileProjectRepositoryIdentityFromGitOrigin } from "../shared/syncMobileProjectIdentity";
@@ -1228,7 +1228,7 @@ function buildDesktopPrimaryCredentialStore(
 // shared instance threaded into every project/dormant context. Constructed lazily
 // on first context build.
 let sharedTranscriptionService: ReturnType<typeof createTranscriptionService> | null = null;
-function getSharedTranscriptionService(logger: Logger): ReturnType<typeof createTranscriptionService> {
+function getSharedTranscriptionService(logger: Logger, onModelChanged: () => void): ReturnType<typeof createTranscriptionService> {
   if (!sharedTranscriptionService) {
     sharedTranscriptionService = createTranscriptionService({
       logger,
@@ -1237,6 +1237,7 @@ function getSharedTranscriptionService(logger: Logger): ReturnType<typeof create
       // The ~464 MB model is downloaded at runtime (not bundled) into userData
       // so it never bloats the auto-update zip. See speechModelStore.
       modelDir: path.join(app.getPath("userData"), "whisper"),
+      onModelChanged,
     });
   }
   return sharedTranscriptionService;
@@ -2780,6 +2781,8 @@ app.whenReady().then(async () => {
       }
     }
   };
+
+  const transcriptionModelChanged = () => broadcast(IPC.transcriptionModelChanged, null);
 
   // Window chrome follows renderer zoom. Windows: the caption strip's height
   // and colour. macOS: only the traffic lights' position, since the OS draws
@@ -4664,6 +4667,20 @@ app.whenReady().then(async () => {
   // has to reach a runtime waits on this. Null on every launch that is not
   // landing an install.
   let postUpdateTransactionDone: Promise<void> | null = null;
+
+  // Startup work can begin before the first window exists. Remember the current
+  // step and only publish changes if a slow splash has actually asked for it.
+  let startupStep: DesktopStartupStep | null = null;
+  let watchingStartup = false;
+  const showStartupStep = (step: DesktopStartupStep | null) => {
+    startupStep = step;
+    if (watchingStartup && startupProjectOpen) broadcast(IPC.appStartupStep, step);
+  };
+  createTrustedIpcHandle(getMachineMainLogger())(IPC.appStartupStep, () => {
+    watchingStartup = startupProjectOpen != null;
+    return watchingStartup ? startupStep : null;
+  });
+
   const reinstallRuntimeServiceAfterUpdateAbort = async (reason: string): Promise<void> => {
     // The install is off. Normal recovery owns the service again from here,
     // whether or not this abort has anything to reinstall.
@@ -5635,6 +5652,7 @@ app.whenReady().then(async () => {
       installedVersion: runningAppVersion,
       expectedVersion: expectedRuntimeVersion,
       reinstallService: async () => {
+        showStartupStep({ kind: "service" });
         // Read who is serving this machine BEFORE the service is replaced. A
         // pre-update brain that outlives the reinstall can only be recognised
         // afterwards if it was seen once beforehand, and this probe is what
@@ -5672,13 +5690,17 @@ app.whenReady().then(async () => {
         // Re-arming per attempt keeps opportunistic repair out of a restart
         // that is still progressing, and a brain that never answers still
         // lets the window expire.
-        onAttemptStart: () => localRuntimePool.beginUpdateWindow("post_update_transaction"),
+        onAttemptStart: () => {
+          showStartupStep({ kind: "restart" });
+          localRuntimePool.beginUpdateWindow("post_update_transaction");
+        },
         // A service the reinstall left starting gets time to answer before the
         // first check, so a brain still booting is not restarted mid-boot.
         serviceStarting: localRuntimePool.getStatus().serviceInstall.starting === true,
         log: (event, meta) => updateLogger.info(event, meta),
       }),
       checkHealth: async () => {
+        showStartupStep({ kind: "verify" });
         const { identity, verdict } = await checkRuntimeIdentity({
           expectedVersion: expectedRuntimeVersion,
           probeIdentity: () => localRuntimePool.probeMachineRuntimeIdentity(),
@@ -5690,12 +5712,15 @@ app.whenReady().then(async () => {
           detail: verdict.detail,
         };
       },
-      checkDatabases: () => verifyRegisteredDatabasesHealth({
-        probeDatabase: async (database) => {
-          const probed = probeLocalDatabaseHealth(database.dbPath);
-          return probed.ok ? { ok: true } : { ok: false, error: probed.error ?? "Database health check failed." };
-        },
-      }),
+      checkDatabases: () => {
+        showStartupStep({ kind: "databases" });
+        return verifyRegisteredDatabasesHealth({
+          probeDatabase: async (database) => {
+            const probed = probeLocalDatabaseHealth(database.dbPath);
+            return probed.ok ? { ok: true } : { ok: false, error: probed.error ?? "Database health check failed." };
+          },
+        });
+      },
     })
       .then((result) => {
         autoUpdateService.setUpdateTransaction(result);
@@ -5742,6 +5767,7 @@ app.whenReady().then(async () => {
         });
       })
       .finally(() => {
+        showStartupStep(null);
         localRuntimePool.endUpdateWindow("post_update_transaction");
       });
   }
@@ -8976,7 +9002,7 @@ app.whenReady().then(async () => {
       searchService,
       externalSessionsService,
       jobEngine,
-      transcriptionService: getSharedTranscriptionService(logger),
+      transcriptionService: getSharedTranscriptionService(logger, transcriptionModelChanged),
       automationService,
       automationPlannerService,
       automationIngressService,
@@ -9234,7 +9260,7 @@ app.whenReady().then(async () => {
       prWatchService: null,
       terminalWatchService: null,
       jobEngine: null,
-      transcriptionService: getSharedTranscriptionService(logger),
+      transcriptionService: getSharedTranscriptionService(logger, transcriptionModelChanged),
       automationService: null,
       automationPlannerService: null,
       automationIngressService: null,
@@ -13578,6 +13604,7 @@ app.whenReady().then(async () => {
   // Cross-window voice dictation ownership/status and temporary macOS recording
   // menu bar item (microphone + audio capture stay local to the owning renderer).
   const voiceCapture = registerVoiceCaptureIpc({
+    removeModel: () => getSharedTranscriptionService(getMachineMainLogger(), transcriptionModelChanged).removeModel(),
     logger: getMachineMainLogger(),
     windows: () => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && !isCloudPhoneViewWindow(win)),
     focusWindow: (win) => {
@@ -13943,6 +13970,7 @@ app.whenReady().then(async () => {
 
     if (shouldOpenStartupProject && startupProject.rootPath) {
       try {
+        showStartupStep({ kind: "project" });
         await switchProjectFromDialog(startupProject.rootPath);
       } catch (error) {
         // The window asks for this once it loads and shows the recovery
@@ -13960,7 +13988,8 @@ app.whenReady().then(async () => {
         ...updateWorkspaceRestore.localRoots.filter((root) => !pathsEqual(root, updateWorkspaceRestore.activeLocalRoot)),
         ...(updateWorkspaceRestore.activeLocalRoot ? [updateWorkspaceRestore.activeLocalRoot] : []),
       ];
-      for (const root of warmOrder) {
+      for (const [index, root] of warmOrder.entries()) {
+        showStartupStep({ kind: "restore", current: index + 1, total: warmOrder.length });
         try {
           await switchProjectFromDialog(root);
         } catch {
@@ -14133,6 +14162,8 @@ app.whenReady().then(async () => {
       }
       bindLaunchWindow();
     } finally {
+      showStartupStep(null);
+      watchingStartup = false;
       startupProjectOpen = null;
       releaseStartupWindow();
     }

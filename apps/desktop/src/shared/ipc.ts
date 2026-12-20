@@ -1,3 +1,8 @@
+/** Only the current operation is sent to the splash. No project names or paths. */
+export type DesktopStartupStep =
+  | { kind: "service" | "restart" | "verify" | "databases" | "project" }
+  | { kind: "restore"; current: number; total: number };
+
 export const IPC = {
   appPing: "ade.app.ping",
   appSetDockBadgeCount: "ade.app.setDockBadgeCount",
@@ -43,6 +48,7 @@ export const IPC = {
   appGetLatestRelease: "ade.app.getLatestRelease",
   appGetProject: "ade.app.getProject",
   appGetWindowSession: "ade.app.getWindowSession",
+  appStartupStep: "ade.app.startupStep",
   appGetWelcomeVideoState: "ade.app.getWelcomeVideoState",
   appMarkWelcomeVideoSeen: "ade.app.markWelcomeVideoSeen",
   appDiscoverOnboardingProjects: "ade.app.discoverOnboardingProjects",
@@ -1775,6 +1781,8 @@ export const IPC = {
   transcriptionStatus: "ade.transcription.status",
   transcriptionRequestMicAccess: "ade.transcription.requestMicAccess",
   transcriptionDownloadModel: "ade.transcription.downloadModel",
+  transcriptionRemoveModel: "ade.transcription.removeModel",
+  transcriptionModelChanged: "ade.transcription.modelChanged",
   transcriptionModelDownloadProgress: "ade.transcription.modelDownloadProgress",
   /** Renderer → main (invoke): acquire single-desktop dictation ownership for `id`. */
   transcriptionCaptureClaim: "ade.transcription.capture.claim",

@@ -7,7 +7,7 @@ import { createGithubAccountAppCredential } from "./githubAccountAppCredential";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { GITHUB_AUTH_MISSING_MESSAGE, GITHUB_CLI_SIGN_IN_REQUIRED, GITHUB_NOT_CONNECTED_MESSAGE, githubCliCredentialInventory, githubCliOnlyFromCache } from "./githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "./githubSessionEnv";
-import { peekGithubRepoOwnerFromGitConfig, readOriginUrlFromGitConfig } from "./gitConfigOrigin";
+import { createGithubOriginReader } from "./gitConfigOrigin";
 import type { GitHubIssueLike, GitHubIssuePatch } from "../../../shared/laneGitHubIssue";
 import path from "node:path";
 import { safeStorage } from "electron";
@@ -36,7 +36,6 @@ import type {
 } from "../../../shared/types";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
-import { resolveGithubRepoRef } from "./githubSshAlias";
 import { parseGitHubScopeHeaders } from "../../../shared/githubScopes";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { ghConfigDir } from "../../../../../ade-cli/src/services/credentials/ghConfigDir";
@@ -1333,45 +1332,8 @@ export function createGithubService({
     return accountCopy;
   };
 
-  const detectRepo = async (): Promise<GitHubRepoRef | null> => {
-    const configOriginUrl = readOriginUrlFromGitConfig(projectRoot);
-    if (configOriginUrl) {
-      const repo = parseGitHubRepoFromRemoteUrl(configOriginUrl);
-      if (repo) return repo;
-    }
-    const res = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8000 });
-    if (res.exitCode !== 0) return null;
-    return await resolveGithubRepoRef(res.stdout);
-  };
-
-  // Returns `{ repo, hasOrigin }` in one git invocation. `hasOrigin` is true
-  // for ANY `origin` remote (GitLab/Bitbucket/etc.), while `repo` is populated
-  // only when origin parses as GitHub. Callers use `hasOrigin` to hide the
-  // Publish-to-GitHub CTA on projects with non-GitHub remotes.
-  // `originUnknown` marks a failed read (a timeout, a broken repo) rather than
-  // git's own "No such remote" answer (exit 2), so no caller mistakes it for a
-  // project that is not on GitHub.
-  const detectOrigin = async (): Promise<{ repo: GitHubRepoRef | null; hasOrigin: boolean; originUnknown?: boolean }> => {
-    const configOriginUrl = readOriginUrlFromGitConfig(projectRoot);
-    if (configOriginUrl) {
-      const repo = parseGitHubRepoFromRemoteUrl(configOriginUrl);
-      if (repo) return { repo, hasOrigin: true };
-      // `git remote get-url` applies url.*.insteadOf rewrites that raw config
-      // parsing cannot see, so fall through once before treating it as non-GitHub.
-      const res = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8000 });
-      if (res.exitCode !== 0) return { repo: null, hasOrigin: true };
-      return { repo: await resolveGithubRepoRef(res.stdout), hasOrigin: true };
-    }
-    const res = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8000 });
-    if (res.exitCode !== 0) {
-      return res.exitCode === 2 && !res.timedOut
-        ? { repo: null, hasOrigin: false }
-        : { repo: null, hasOrigin: false, originUnknown: true };
-    }
-    const url = res.stdout.trim();
-    if (!url) return { repo: null, hasOrigin: false };
-    return { repo: await resolveGithubRepoRef(url), hasOrigin: true };
-  };
+  const originReader = createGithubOriginReader(projectRoot, logger);
+  const detectRepo = async (): Promise<GitHubRepoRef | null> => (await originReader.read()).repo;
 
   const validateToken = async (
     token: string,
@@ -2124,9 +2086,9 @@ export function createGithubService({
     }
     const [inventory, origin] = await Promise.all([
       readCredentialInventory(),
-      detectOrigin().catch(() => ({ repo: null, hasOrigin: false })),
+      originReader.read(opts.forceRefresh),
     ]);
-    const { repo, hasOrigin } = origin;
+    const { repo, hasOrigin, originUnknown } = origin;
     await noteAccountAppWriteGrant(inventory.candidates, repo);
     const readCandidates = githubOperationCredentialCandidates(inventory.candidates, "read");
     const primaryCandidate = readCandidates[0] ?? null;
@@ -2151,6 +2113,7 @@ export function createGithubService({
         tokenType: "unknown",
         repo,
         hasOrigin,
+        originUnknown,
         userLogin: null,
         scopes: [],
         ghCliPath: inventory.ghCliPath,
@@ -2208,6 +2171,7 @@ export function createGithubService({
           ...cachedStatus,
           repo,
           hasOrigin,
+          originUnknown,
           patTokenStored: inventory.patTokenStored,
           credentialStoreUnreadable: inventory.credentialStoreUnreadable,
           ghCliPath: inventory.ghCliPath ?? cachedStatus.ghCliPath,
@@ -2310,6 +2274,7 @@ export function createGithubService({
         tokenType: validated.tokenType,
         repo,
         hasOrigin,
+        originUnknown,
         userLogin: validated.userLogin,
         scopes: validated.scopes,
         ghCliPath: inventory.ghCliPath,
@@ -2361,6 +2326,7 @@ export function createGithubService({
       tokenType: detectGitHubTokenType(primaryCandidate.token),
       repo,
       hasOrigin,
+      originUnknown,
       userLogin: null,
       scopes: [],
       ghCliPath: inventory.ghCliPath,
@@ -2438,7 +2404,7 @@ export function createGithubService({
   ): Promise<GitHubCredentialVerification> => {
     const [inventory, origin] = await Promise.all([
       readCredentialInventory(),
-      detectOrigin().catch(() => ({ repo: null, hasOrigin: false })),
+      originReader.read(),
     ]);
     const candidate = inventory.candidates.find((entry) => entry.source === "pat") ?? null;
     return await verifyGithubCredentialSource({
@@ -2600,7 +2566,7 @@ export function createGithubService({
     peekAccountPatToken: () => (cliOnly() ? null : readStoredPatToken()),
     readGrant: readAppIssueGrant,
     readRepoOwner: async () => (await detectRepo().catch(() => null))?.owner ?? null,
-    peekRepoOwner: () => peekGithubRepoOwnerFromGitConfig(projectRoot),
+    peekRepoOwner: originReader.peekOwner,
   });
 
   const getIssue = async (owner: string, name: string, number: number): Promise<GitHubIssue | null> => {
@@ -3039,7 +3005,7 @@ export function createGithubService({
     // Names the project it describes, so a renderer that asked for another
     // project (mid switch) can drop it. See GitHubRemoteStatus.
     getRemoteStatus: async (): Promise<GitHubRemoteStatus> => ({
-      ...(await detectOrigin()),
+      ...(await originReader.read()),
       projectRoot,
     }),
 
@@ -3224,11 +3190,7 @@ export function createGithubService({
       });
     },
 
-    async getRepoOrThrow(): Promise<GitHubRepoRef> {
-      const repo = await detectRepo();
-      if (!repo) throw new Error("Unable to detect GitHub repo from git remote 'origin'.");
-      return repo;
-    },
+    getRepoOrThrow: originReader.getRepoOrThrow,
 
     getTokenOrThrow(): string {
       const token = readAuthTokenSync().token;

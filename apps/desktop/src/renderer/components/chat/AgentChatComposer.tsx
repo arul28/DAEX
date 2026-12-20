@@ -9,7 +9,7 @@ import { ISSUE_CONTEXT_DND_MIME, readIssueContextDrag } from "../../lib/issueDra
 import { openIssueRef } from "../../lib/issueNavigation";
 import { isImeComposing } from "../../lib/imeComposition";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
-import { ipcErrorMessage, isConnectionTroubleText } from "../../lib/format";
+import { ipcErrorMessage } from "../../lib/format";
 import { jiraIssueRef, linearIssueRef } from "../../../shared/issueRefs";
 import { LEGACY_MAX_CHAT_ATTACHMENT_BYTES, maxBase64EncodedLength } from "../../../shared/chatAttachmentLimits";
 import { stripElectronErrorWrapper } from "../../../shared/codedError";
@@ -366,10 +366,12 @@ import {
   AttachmentConversionError,
   attachmentPlanRejection,
   CONSERVATIVE_ATTACHMENT_STAGING_MODE,
+  isAttachmentConnectionError,
   normalizeImageAttachmentFilename,
   planAttachmentStaging,
   readAttachmentStagingMode,
   stageAttachmentBytesFromFile,
+  uploadChatAttachment,
   type StagedAttachment,
 } from "./chatAttachmentStaging";
 import {
@@ -538,7 +540,7 @@ function attachmentErrorMessage(error: unknown, filename: string, updating: Atta
   // "Connection was interrupted before ADE could confirm…" is ambiguous, but a
   // retry stages a fresh copy: the worst a landed first try leaves is an
   // unused file on that machine, never a second attachment.
-  if (isConnectionTroubleText(reason)) {
+  if (isAttachmentConnectionError(error)) {
     if (updating) {
       return { text: `Couldn't attach ${name} — ${describeMachineUpdatingDetail(updating.machineName, updating.verdict)}`, connection: true };
     }
@@ -3682,6 +3684,8 @@ function AgentChatComposerImpl({
   }, [draft, attachments]);
   const pendingDraftEditIntentRef = useRef<ComposerDraftEditIntent | null>(null);
   const fileAddInProgressRef = useRef(false);
+  const [stagingFiles, setStagingFiles] = useState(false);
+  const hasPendingAttachments = stagingFiles || pendingImageAttachments.length > 0;
   const addFileAttachmentsRef = useRef<(
     files: FileList | File[] | null | undefined,
     options?: { chipPlacement?: AttachmentChipPlacement; retryPending?: ChatAttachmentPendingImage },
@@ -3943,6 +3947,20 @@ function AgentChatComposerImpl({
   const canAttach = !attachmentPersistenceUnavailableReason
     && !composerInputLocked
     && (!parallelChatMode || attachmentSlotsUsed < PARALLEL_CHAT_MAX_ATTACHMENTS);
+  // A retry belongs to the original draft and destination, even if the user
+  // switches away and back during the delay. Typing keeps the same draft.
+  const uploadScopeRef = useRef(0);
+  useLayoutEffect(() => {
+    const scope = uploadScopeRef;
+    return () => { scope.current += 1; };
+  }, [sessionId, sessionLaneId, draftStore, agentChatApi, attachmentMachineBinding?.key]);
+  const canRetryUpload = useLatestCallback((scope: number, pendingId?: string) =>
+    scope === uploadScopeRef.current
+    && !holdWritesOnDevice
+    && !composerInputLocked
+    && !attachmentPersistenceUnavailableReason
+    && (!pendingId || !cancelledPendingImageAttachmentsRef.current.has(pendingId))
+    && !attachmentMachineUpdatingNow(attachmentMachineBinding, composerMachineLabelRef.current));
   const attachBlockedReason = attachmentPersistenceUnavailableReason ?? getAttachBlockedReason({
     composerInputLocked,
     composerInputLockMessage,
@@ -4557,6 +4575,7 @@ function AgentChatComposerImpl({
     queuedPendingAttachmentChipsRef.current = [];
     queuedAttachmentChipsRef.current = [];
     fileAddInProgressRef.current = false;
+    setStagingFiles(false);
     setPendingImageAttachments((current) => (current.length ? [] : current));
     setAttachErrorState(null);
     setAttachRetryFiles(null);
@@ -4735,6 +4754,7 @@ function AgentChatComposerImpl({
       chipPlacement?: AttachmentChipPlacement;
       /** Retry of this failed pending image (one file): same tile, same token. */
       retryPending?: ChatAttachmentPendingImage;
+      manualRetry?: boolean;
     } = {},
   ) => {
     // Copy the list before the first await. The upload picker's FileList is
@@ -4743,6 +4763,7 @@ function AgentChatComposerImpl({
     const pickedFiles = files ? Array.from(files) : [];
     const retryPending = options.retryPending ?? null;
     const ownerEpoch = attachmentSessionEpochRef.current;
+    const uploadScope = uploadScopeRef.current;
     const sessionSwitched = () => attachmentSessionEpochRef.current !== ownerEpoch;
     // A retry that cannot start stays failed, with the reason, rather than "Saving" forever.
     const failRetry = (message: string | AttachmentError) => {
@@ -4765,6 +4786,7 @@ function AgentChatComposerImpl({
       if (parallelChatMode && attachmentSlotsUsed >= PARALLEL_CHAT_MAX_ATTACHMENTS) return;
       if (fileAddInProgressRef.current) return;
       fileAddInProgressRef.current = true;
+      setStagingFiles(true);
       setAttachError(null);
       setAttachRetryFiles(null);
     }
@@ -4821,9 +4843,14 @@ function AgentChatComposerImpl({
         const pendingImage = isImageAttachment
           ? retryPending ?? addPendingImageAttachment(sourceAttachmentName, isHeicUpload ? null : createObjectPreviewUrl(file))
           : null;
+        // A single image's tile now blocks Send until it finishes or is removed.
+        if (pendingImage && !retryPending && pickedFiles.length === 1) setStagingFiles(false);
         const fileChipPlacement = pendingImage && !retryPending
           ? placePendingAttachmentChip(pendingImage, chipPlacement)
           : chipPlacement;
+        const canRetry = retryPending || options.manualRetry
+          ? undefined
+          : () => canRetryUpload(uploadScope, pendingImage?.id);
         try {
           // The two transports differ only in HOW the bytes reach the host.
           // Each yields the same three facts, and everything after — the
@@ -4832,13 +4859,13 @@ function AgentChatComposerImpl({
           // is written once below. Duplicating it is how the two branches drift.
           let staged: StagedAttachment;
           if (plan.transport === "path") {
-            const { path: stagedPath } = await withChatPin(attachmentApiPin, (chatPin) => attachmentApi.stageFileAttachment(
+            const { path: stagedPath } = await uploadChatAttachment(attachmentApiPin, (chatPin) => attachmentApi.stageFileAttachment(
               {
                 sourcePath: plan.sourcePath,
                 filename: normalizeImageAttachmentFilename(sourceAttachmentName, file.type),
               },
               chatPin,
-            ));
+            ), canRetry);
             staged = { path: stagedPath, mimeType: file.type || null, previewDataUrl: null };
             rememberDraftAttachmentSource(stagedPath, {
               kind: "local",
@@ -4854,6 +4881,7 @@ function AgentChatComposerImpl({
               filename: sourceAttachmentName,
               requiresHeicConversion: isHeicUpload,
               pin: attachmentApiPin,
+              canRetry,
               // The chat's computer rests: the bytes wait here for the send.
               holdOnDevice: holdWritesOnDevice,
             });
@@ -4938,6 +4966,7 @@ function AgentChatComposerImpl({
       // After a switch the flag and the retry list belong to the new chat.
       if (!retryPending && !sessionSwitched()) {
         fileAddInProgressRef.current = false;
+        setStagingFiles(false);
         setAttachRetryFiles(retryable.length ? retryable : null);
       }
     }
@@ -4977,6 +5006,7 @@ function AgentChatComposerImpl({
     const pendingChipPlacement = placePendingAttachmentChip(pendingImage, chipPlacement);
     let clipboardWasEmpty = false;
     const ownerEpoch = attachmentSessionEpochRef.current;
+    const uploadScope = uploadScopeRef.current;
     try {
       const image = await window.ade.app.readClipboardImage();
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
@@ -4992,7 +5022,8 @@ function AgentChatComposerImpl({
       setPendingImageAttachments((current) => current.map((entry) => (
         entry.id === pendingImage.id ? { ...entry, previewUrl: localPreview } : entry
       )));
-      await uploadClipboardImage(image, localPreview, pendingImage, pendingChipPlacement);
+      await uploadClipboardImage(image, localPreview, pendingImage, pendingChipPlacement,
+        () => canRetryUpload(uploadScope, pendingImage.id));
     } catch (error) {
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
       // Reading this computer's clipboard failed: nothing to retry with.
@@ -5015,6 +5046,7 @@ function AgentChatComposerImpl({
     localPreview: string,
     pendingImage: ChatAttachmentPendingImage,
     pendingChipPlacement: AttachmentChipPlacement,
+    canRetry?: () => boolean,
   ) => {
     const attachmentOwnerBinding = attachmentMachineBinding;
     const attachmentApi = agentChatApiRef.current;
@@ -5053,10 +5085,10 @@ function AgentChatComposerImpl({
       }
       const { path: tempPath } = heldPath
         ? { path: heldPath }
-        : await withChatPin(attachmentApiPin, (chatPin) => attachmentApi.saveTempAttachment({
+        : await uploadChatAttachment(attachmentApiPin, (chatPin) => attachmentApi.saveTempAttachment({
           data: image.data,
           filename,
-        }, chatPin));
+        }, chatPin), canRetry);
       // Not attached after all: bytes held for it may go.
       const notAttached = () => {
         if (heldPath) releaseHeldAttachments([heldPath]);
@@ -8776,7 +8808,7 @@ function AgentChatComposerImpl({
       onSendBlocked?.();
       return;
     }
-    if (pendingImageAttachments.length > 0) {
+    if (hasPendingAttachments) {
       return;
     }
     if (parallelChatMode) {
@@ -8844,7 +8876,7 @@ function AgentChatComposerImpl({
     closeCommandMenu();
     if (attachmentSessionRef.current === null) draftSendOpensSessionRef.current = true;
     onSubmit();
-  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudFileAttachmentsDelivered, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, pendingImageAttachments.length, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
+  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudFileAttachmentsDelivered, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, hasPendingAttachments, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
 
   const submitActiveTurnDraft = useCallback(() => {
     if (effectiveActiveTurnSendMode === "queue") {
@@ -8944,7 +8976,6 @@ function AgentChatComposerImpl({
         : hasComposerContextContent || hasPastedTextPromptAttachment(attachments),
     })
     : null;
-  const hasPendingImageAttachments = pendingImageAttachments.length > 0;
   const failedPendingImageAttachments = pendingImageAttachments.filter((attachment) => attachment.error);
   // Off for a reason the pane can explain: the button takes the press anyway.
   const sendPressableWhileBlocked = sendBlocked && Boolean(onSendBlocked);
@@ -8953,12 +8984,12 @@ function AgentChatComposerImpl({
     && !backgroundLaunchBusy
     && !parallelLaunchBusy
     && !composerInputLocked
-    && !hasPendingImageAttachments
+    && !hasPendingAttachments
     && (parallelReady || (cloudModeActiveForSend
       ? cloudSendBlock === null
       : singleReady));
   const activeSteerEnabled = !composerInputLocked
-    && !hasPendingImageAttachments
+    && !hasPendingAttachments
     && (cloudModeActiveForSend ? cloudSendBlock === null : activeTurnHasContent);
   const backgroundSendEnabled = Boolean(onSubmitInBackground)
     && !busy
@@ -8966,7 +8997,7 @@ function AgentChatComposerImpl({
     && !backgroundLaunchBusy
     && !parallelLaunchBusy
     && !composerInputLocked
-    && !hasPendingImageAttachments
+    && !hasPendingAttachments
     && singleReady;
   const normalizedBackgroundLaunchLabel = backgroundLaunchLabel.trim() || "Background";
   const backgroundLaunchActionLabel = normalizedBackgroundLaunchLabel === "Background"
@@ -8977,7 +9008,7 @@ function AgentChatComposerImpl({
     if (composerInputLocked) return composerInputLockMessage ?? "Resolve the pending request before sending.";
     if (sendBlocked && sendBlockedReason) return sendBlockedReason;
     if (failedPendingImageAttachments.length) return "An image didn't attach. Retry or remove it first.";
-    if (hasPendingImageAttachments) return "Finish attaching images";
+    if (hasPendingAttachments) return "Finish attaching files";
     if (parallelChatMode) {
       if (parallelModelSlots.length < 2) return "Add at least two models";
       if (draft.trim().length === 0 && attachments.length === 0 && contextAttachmentCount === 0) return "Add a message or at least one attachment";
@@ -10364,7 +10395,7 @@ function AgentChatComposerImpl({
                             const files = attachRetryFiles;
                             setAttachRetryFiles(null);
                             setAttachError(null);
-                            void addFileAttachments(files);
+                            void addFileAttachments(files, { manualRetry: true });
                           },
                         }]
                       : []),
@@ -10562,7 +10593,7 @@ function AgentChatComposerImpl({
             active={isActive}
             buttonVisible={draftsButtonEnabled && !parallelChatMode}
             shortcutLabel={`${modifierKeyLabel}+S`}
-            disabled={pendingImageAttachments.length > 0}
+            disabled={hasPendingAttachments}
             onDraftChange={stableOnDraftChange}
             onAddAttachment={stableOnAddAttachment}
             onRemoveAttachment={stableHandleRemoveAttachment}

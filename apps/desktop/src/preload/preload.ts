@@ -181,7 +181,7 @@ import type {
 } from "../shared/types/cloudPhoneView";
 import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer, CloudPhoneStatusView, CloudPhoneView } from "../shared/cloudPhone";
 import type { CloudMacViewLink } from "../shared/adeCloud";
-import { IPC } from "../shared/ipc";
+import { IPC, type DesktopStartupStep } from "../shared/ipc";
 import type {
   DictationPreview,
   VoiceCaptureControlAction,
@@ -6484,6 +6484,21 @@ const adeBridge = {
     // A speculative boot read must not publish a delayed binding over a
     // newer project switch. Only the normal session read owns that update.
     getBootWindowSession: () => ipcRenderer.invoke(IPC.appGetWindowSession),
+    // Subscribe before reading. A newer push or unmount supersedes the reply.
+    onStartupStep: (cb: (step: DesktopStartupStep | null) => void) => {
+      let acceptInitial = true;
+      const off = bindEvent<DesktopStartupStep | null>(IPC.appStartupStep)((step) => {
+        acceptInitial = false;
+        cb(step);
+      });
+      void ipcRenderer.invoke(IPC.appStartupStep).then((step) => {
+        if (acceptInitial) cb(step);
+      }).catch(() => { /* The splash works with older hosts too. */ });
+      return () => {
+        acceptInitial = false;
+        off();
+      };
+    },
     getWindowSession: async (): Promise<{
       windowId: number | null;
       project: ProjectInfo | null;
@@ -7993,20 +8008,24 @@ const adeBridge = {
       installed: boolean;
       binaryInstalled: boolean;
       modelInstalled: boolean;
+      removableModelBytes?: number;
       downloading: boolean;
       binaryPath: string | null;
       modelPath: string | null;
     }>(IPC.transcriptionStatus),
-    // Download the ~141 MB speech model on demand (first dictation). Resolves
+    // Download the ~464 MB speech model on demand (first dictation). Resolves
     // with the post-download status. Subscribe to progress via onModelDownloadProgress.
     downloadModel: bindInvoke<{
       installed: boolean;
       binaryInstalled: boolean;
       modelInstalled: boolean;
+      removableModelBytes?: number;
       downloading: boolean;
       binaryPath: string | null;
       modelPath: string | null;
     }>(IPC.transcriptionDownloadModel),
+    removeModel: bindInvoke<void>(IPC.transcriptionRemoveModel),
+    onModelChanged: bindEvent<void>(IPC.transcriptionModelChanged),
     onModelDownloadProgress: (
       handler: (progress: { receivedBytes: number; totalBytes: number | null; stage?: "warmup" }) => void,
     ): (() => void) => {

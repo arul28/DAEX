@@ -56,6 +56,7 @@ export function useLaneReclaim(
       const result = await window.ade.lanes.archiveAndReclaim({
         laneId: risk.laneId,
         confirmation: "RECLAIM",
+        ignoredFilesReview: risk.ignoredFilesReview,
         ...(risk.dirty && discardDirty ? { forceDirty: true } : {}),
       }, requirePin(riskPin));
       showToast(result.keptForRetry

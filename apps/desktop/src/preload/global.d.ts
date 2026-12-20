@@ -1495,6 +1495,7 @@ declare global {
         getProject: () => Promise<ProjectInfo | null>;
         /** Drops every per-copy read kept in the preload, on a sign-out or another account. */
         dropAccountOwnedReads?: () => void;
+        onStartupStep?: (cb: (step: import("../shared/ipc").DesktopStartupStep | null) => void) => () => void;
         getBootWindowSession?: () => Promise<{
           binding: OpenProjectBinding | null;
           repositoryTabs?: SavedWindowRepositoryTabs | null;
@@ -2311,6 +2312,7 @@ declare global {
           installed: boolean;
           binaryInstalled: boolean;
           modelInstalled: boolean;
+          removableModelBytes?: number;
           downloading: boolean;
           binaryPath: string | null;
           modelPath: string | null;
@@ -2319,10 +2321,13 @@ declare global {
           installed: boolean;
           binaryInstalled: boolean;
           modelInstalled: boolean;
+          removableModelBytes?: number;
           downloading: boolean;
           binaryPath: string | null;
           modelPath: string | null;
         }>;
+        removeModel?: () => Promise<void>;
+        onModelChanged?: (listener: () => void) => () => void;
         onModelDownloadProgress: (
           handler: (progress: { receivedBytes: number; totalBytes: number | null; stage?: "warmup" }) => void,
         ) => () => void;

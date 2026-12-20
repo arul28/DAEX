@@ -44,6 +44,7 @@ GitHub access (`apps/desktop/src/main/services/github/` unless noted):
 | File | Owns |
 |---|---|
 | `githubService.ts`, `apps/ade-cli/src/headlessLinearServices.ts` | Desktop and daemon request paths: credential chain, retries, transport-failure recording, `getStatus`, `getRequestBudget`. Keep both in step. |
+| `gitConfigOrigin.ts` | Both services ask Git for the effective `origin`, including rewrites, includes and worktree settings. They can reuse a verified answer for an unchanged, simple checkout. A write that uses `getRepoOrThrow` checks Git again. If Git cannot answer, the PR list keeps its previous contents and the write is refused until you retry. Explicit PR targets still win. A new chat can start while Git checks the owner. The GitHub CLI helper routes a pending lookup to that chat’s project. |
 | `githubCredentialHealth.ts`, `githubRateLimit.ts` | Per-token health, cooldowns, rate-limit resets, the 500-request reserve, failure classification; which credentials are the same GitHub user (`knownSameGithubUser`, `knownDifferentGithubUsers`). |
 | `githubReadWatch.ts` | What GitHub did during one read: the refusals it met and which credentials it answered or refused, handed to every caller that joins a shared read. |
 | `githubRequestGate.ts`, `githubRequestAccounting.ts` | Six requests in flight per process; background work capped at 30 counted requests a minute; a usage summary log every 10 minutes. |
@@ -177,6 +178,15 @@ merge-box fields (`mergeStateStatus`, `reviewDecision`, approvals,
 
 `unmapped: true` marks a summary built from a `github_pr_projections` row (no
 `pull_requests` row). Its id is the synthetic `gh:owner/repo#num`.
+
+### When your approval is already in
+
+The PR header shows “You approved · More review needed” only when the account
+used to submit reviews has a standing approval and GitHub still requires review.
+The status read uses the same visible reviews and branch decision for this
+message. A later comment leaves the approval in place. A dismissal or change
+request clears it. The note adds no GitHub request and never changes merge
+eligibility.
 
 ## Checks rollup (what counts as a pass)
 

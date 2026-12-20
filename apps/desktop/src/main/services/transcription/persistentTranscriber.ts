@@ -48,6 +48,8 @@ export type PersistentTranscriber = {
   tryRun: (config: PersistentWorkerConfig, samples: Float32Array, timeoutMs: number) => Promise<string>;
   /** Push the idle shutdown out (the user is about to dictate). */
   touch: () => void;
+  /** Release the file before uninstall, without disabling later downloads. */
+  unload: () => Promise<void>;
   dispose: () => void;
 };
 
@@ -429,6 +431,15 @@ export function createPersistentTranscriber({
     run,
     tryRun,
     touch: scheduleIdleUnload,
+    async unload() {
+      const target = worker;
+      if (!target) return;
+      if (target.pending) throw new Error("Finish dictation before removing the speech model.");
+      // In particular, Windows can keep a mapped model locked until child exit.
+      const closed = new Promise<void>((resolve) => target.child.once("close", () => resolve()));
+      stopWorker(target, "model removal");
+      await closed;
+    },
     dispose() {
       if (disposed) return;
       disposed = true;

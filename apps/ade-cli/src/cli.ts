@@ -51416,11 +51416,9 @@ async function main(): Promise<void> {
       const [
         { formatGitCredentialMissingMessage, runGitCredentialHelper },
         { getSignedInAccountAccessToken },
-        { peekGithubRepoOwnerFromGitConfig },
       ] = await Promise.all([
         import("./services/github/gitCredentialHelper"),
         import("./services/account/accountAuthService"),
-        import("../../desktop/src/main/services/github/gitConfigOrigin"),
       ]);
       const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
       if (configureOutboundProxyFromEnv(process.env, quiet)) {
@@ -51441,16 +51439,17 @@ async function main(): Promise<void> {
           }
         },
       });
-      const resolveOwner = (pathOwner: string | null): string | null =>
-        pathOwner ?? peekGithubRepoOwnerFromGitConfig(process.cwd());
+      let resolvedOwner: string | null = null;
       process.exitCode = await runGitCredentialHelper(process.argv[4], {
-        readToken: async ({ owner }) =>
-          await githubService.getGitTransportTokenOrThrowAsync({ owner: resolveOwner(owner) }),
+        readToken: async ({ owner }) => {
+          resolvedOwner = owner ?? (await githubService.detectRepo())?.owner ?? null;
+          return await githubService.getGitTransportTokenOrThrowAsync({ owner: resolvedOwner });
+        },
         describeFailure: ({ owner, error }) => {
           // Only attach cached App state when lookup genuinely found no credential;
           // vault, store, or network errors keep their own failure code.
           if ((error as { code?: unknown } | null)?.code !== "GITHUB_AUTH_MISSING") return null;
-          const reason = githubService.diagnoseGitTransportFailure(resolveOwner(owner));
+          const reason = githubService.diagnoseGitTransportFailure(owner ?? resolvedOwner);
           return reason ? formatGitCredentialMissingMessage(reason) : null;
         },
       });

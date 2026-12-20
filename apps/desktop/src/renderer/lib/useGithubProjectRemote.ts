@@ -73,8 +73,8 @@ export function useGithubProjectRemote(
       .getRemoteStatus({ forceRefresh: refreshKey > 0 }, readPin)
       .then((status) => {
         if (cancelled) return;
-        // An answer for another project is unknown here, not "no origin".
-        if (!describesProject(status, projectRoot)) {
+        // A failed read or another project’s answer cannot safely offer Publish.
+        if (status.originUnknown || !describesProject(status, projectRoot)) {
           setAnswer({ root: projectRoot, hasGitHubRemote: null, hasOrigin: null });
           return;
         }
