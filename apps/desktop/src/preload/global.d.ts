@@ -3625,6 +3625,11 @@ declare global {
           },
           pin: OpenProjectBinding,
         ) => Promise<{ path: string }>;
+        /** Browser only. Never send File or cancellation callbacks over IPC. */
+        stageBrowserAttachment?: (
+          args: { file: File; filename: string; cancelled?: () => boolean },
+          pin: OpenProjectBinding,
+        ) => Promise<{ path: string; mimeType: string; byteLength: number }>;
         getAttachmentStagingMode: (
           pin: OpenProjectBinding,
         ) => Promise<ChatAttachmentStagingMode>;
@@ -3756,7 +3761,7 @@ declare global {
         revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => Promise<void>;
         reportUsage: (args: import("../shared/types/chat").DaexVoiceUsageReportArgs) => Promise<void>;
         sample: (voice: string) => Promise<import("../shared/types/chat").DaexVoiceSampleResult>;
-        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void) => () => void;
+        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void, pin?: OpenProjectBinding | null) => () => void;
       };
       /**
        * Agent-authored scenes. Local-only; see `shared/chatScene.ts`.

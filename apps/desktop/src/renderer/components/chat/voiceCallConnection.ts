@@ -1,3 +1,4 @@
+import { isWebClientMode } from "../../lib/webClientMode";
 // ---------------------------------------------------------------------------
 // Module-scoped voice call connection lifecycle & canonical UI action router.
 //
@@ -96,6 +97,7 @@ export type VoiceConnection = {
   startedAt: number;
   /** True once setup succeeded and the call went live (prevents cancelled setups from recording completed calls). */
   wentLive: boolean;
+  cancelPendingMint?: () => void;
   media: VoiceMedia | null;
   remote?: BroadcastChannel;
   lastMediaAt?: number;
@@ -136,6 +138,7 @@ export type ExistingVoiceCall = {
 };
 
 export function logVoice(message: string, detail?: unknown): void {
+  if (isWebClientMode()) return;
   if (detail === undefined) console.info(`[voice] ${message}`);
   else console.info(`[voice] ${message}`, detail);
 }
@@ -143,7 +146,7 @@ export function logVoice(message: string, detail?: unknown): void {
 let pageUnloading = false;
 
 function reportVoiceIpcFailure(op: string, error: unknown, engine: VoiceEngine): void {
-  if (pageUnloading) return;
+  if (pageUnloading || isWebClientMode()) return;
   if (error instanceof DOMException && error.name === "AbortError") return;
   const message = error instanceof Error ? error.message : String(error);
   if (/\b(?:aborted|cancelled|canceled|destroyed|disposed|window was closed)\b/i.test(message)) return;
@@ -212,7 +215,12 @@ const pendingStartupCancels = new Set<() => void>();
 /** Deferred DAEX usage/revoke settlements waiting on the 400ms completion drain; flushed synchronously on `pagehide`. */
 const pendingDeferredSettlements = new Set<() => void>();
 
-export function registerPendingVoiceAttempt(cancel: () => void): () => void {
+let offSuspend: (() => void) | undefined;
+export function registerPendingVoiceAttempt(cancel: () => void, pin?: OpenProjectBinding | null): () => void {
+  // Refresh even when the federated proxy is unchanged. The previous call
+  // might have belonged to a different computer.
+  offSuspend?.();
+  offSuspend = window.ade?.voice?.onSystemSuspend?.(suspendVoice, pin);
   pendingStartupCancels.add(cancel);
   return () => {
     pendingStartupCancels.delete(cancel);
@@ -340,6 +348,8 @@ export function closeConnection(
 ): void {
   if (connection.closed) return;
   connection.closed = true;
+  connection.cancelPendingMint?.();
+  connection.cancelPendingMint = undefined;
   activeConnections.delete(connection);
   const key = retainedKey(connection.sessionId, connection.machine);
   if (retainedInWindowCalls.get(key) === connection) {
@@ -549,6 +559,10 @@ export function startConnectionLoops(connection: VoiceConnection): void {
         connection.onUiUpdate?.({ working: state.working });
       }
     } catch (error) {
+      if (isWebClientMode()) {
+        closeConnection(connection, true, "error", "Lost connection to the voice session.");
+        return;
+      }
       if (!connection.syncErrorReported) {
         connection.syncErrorReported = true;
         reportVoiceIpcFailure("state_sync", error, connection.engine);
@@ -710,11 +724,16 @@ if (typeof window !== "undefined") {
     }
     retainedInWindowCalls.clear();
   });
-  window.ade?.voice?.onSystemSuspend?.(() => {
-    cancelAllPendingAttempts();
-    for (const conn of [...activeConnections, ...retainedInWindowCalls.values()]) {
-      closeConnection(conn, true, "system_sleep", null, false);
-    }
-    retainedInWindowCalls.clear();
-  });
+  window.addEventListener("pageshow", () => { pageUnloading = false; });
+}
+
+function suspendVoice(): void {
+  cancelAllPendingAttempts();
+  for (const flush of [...pendingDeferredSettlements]) {
+    try { flush(); } catch { /* A failed settlement must not leave another microphone running. */ }
+  }
+  for (const conn of [...activeConnections, ...retainedInWindowCalls.values()]) {
+    closeConnection(conn, true, "system_sleep", null, false, isWebClientMode());
+  }
+  retainedInWindowCalls.clear();
 }

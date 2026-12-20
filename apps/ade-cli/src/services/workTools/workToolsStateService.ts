@@ -298,6 +298,7 @@ export type WorkToolsStateService = ToolHoldActions & {
    */
   show(args: unknown): Promise<WorkToolShowResult>;
   /** A desktop renderer answering {@link show}. User clients only. */
+  subscribeShowRequests?: WorkToolShowRequests["subscribeShowRequests"];
   acknowledgeShow(args: unknown): { ok: boolean };
   /** Dev servers this machine's lanes are running, for the Browser on any machine. */
   listDevServers(args?: DevServersArgs | null): Promise<DevServersResult>;
@@ -1085,6 +1086,7 @@ export function createWorkToolsStateService(
       return await args.showRequests.show(input);
     },
 
+    subscribeShowRequests: args.showRequests?.subscribeShowRequests.bind(args.showRequests),
     acknowledgeShow(input) {
       return args.showRequests?.acknowledgeShow(input) ?? { ok: false };
     },

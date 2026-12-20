@@ -1,3 +1,5 @@
+import { isWorkToolShowSurface } from "../../../shared/types/workToolShow";
+import type { SyncWorkToolShowPayload } from "../../../shared/types/sync";
 import type {
   SyncBrainStatusPayload,
   SyncChatEventPayload,
@@ -391,6 +393,16 @@ export class AdeSyncClient {
   private readonly restorationTimeoutMs: number;
   private readonly terminalInputAckTimeoutMs: number;
   private readonly terminalInputMaxAttempts: number;
+  private readonly showListeners = new Map<string, {
+    projectId: string;
+    receive: (request: SyncWorkToolShowPayload["request"]) => void;
+  }>();
+
+  onShowRequest(projectId: string, id: string, receive: (request: SyncWorkToolShowPayload["request"]) => void): () => void {
+    this.showListeners.set(id, { projectId, receive });
+    return () => { this.showListeners.delete(id); };
+  }
+
   private readonly listeners: ListenerMap = {
     status: new Set(),
     brainStatus: new Set(),
@@ -1481,6 +1493,7 @@ export class AdeSyncClient {
     this.disconnect();
     if (this.ownProjectReassertTimer != null) clearTimeout(this.ownProjectReassertTimer);
     this.ownProjectReassertTimer = null;
+    this.showListeners.clear();
     this.connection.dispose();
     // A disposed client must not keep answering for the recovery store — but
     // only if it is the one bound. Disposing a background session must leave
@@ -1627,6 +1640,22 @@ export class AdeSyncClient {
       case "terminal_input_ack":
         this.handleTerminalInputAck(envelope.payload as SyncTerminalInputAckPayload);
         break;
+      case "work_tool_show_request": {
+        const event = envelope.payload as SyncWorkToolShowPayload;
+        const listener = this.showListeners.get(event?.subscriptionId);
+        const req = event?.request;
+        if (!listener || event.projectId !== listener.projectId
+          || (envelope.projectId != null && envelope.projectId !== listener.projectId) || !req || req.byPerson !== undefined
+          || !isWorkToolShowSurface(req.surface) || typeof req.auto !== "boolean"
+          || typeof req.requestId !== "string" || !req.requestId.trim() || req.requestId.length > 128
+          || typeof req.chatSessionId !== "string" || !req.chatSessionId.trim()
+          || typeof req.requestedAt !== "string" || !Number.isFinite(Date.parse(req.requestedAt))
+          || (req.laneId !== null && typeof req.laneId !== "string")
+          || (req.targetClientId != null && typeof req.targetClientId !== "string")
+          || (req.terminalId !== undefined && typeof req.terminalId !== "string")) break;
+        listener.receive(req);
+        break;
+      }
       case "command_ack":
         this.handleCommandAck(envelope.payload as SyncCommandAckPayload);
         break;
