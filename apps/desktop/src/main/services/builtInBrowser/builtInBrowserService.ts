@@ -5050,17 +5050,30 @@ function createBuiltInBrowserWindowService(args: {
           tab.navGeneration = 1;
         }
         tab.committedNavGeneration = tab.navGeneration;
+        let latestMainFrameSeq = 0;
+        for (const entry of tab.pendingNetworkRequests.values()) {
+          if (entry.resourceType?.toLowerCase() === "mainframe" && entry.seq > latestMainFrameSeq) {
+            latestMainFrameSeq = entry.seq;
+          }
+        }
         for (const [reqId, entry] of tab.pendingNetworkRequests) {
           const isMainFrame = entry.resourceType?.toLowerCase() === "mainframe";
           if (isMainFrame) {
             // Retire main-document requests from superseded navigations while
-            // preserving the current committed navigation's own document
-            // request (including if onBeforeRequest fired just before
-            // did-start-navigation for the first navigation).
+            // preserving the committed navigation's own document request even
+            // if Electron fired `onBeforeRequest` just before `did-start-navigation`.
+            const isCurrentCommittedMainFrame = entry.seq === latestMainFrameSeq && entry.url === url;
             const supersededByGeneration = entry.navGeneration < prevCommittedGen
-              || (prevCommittedGen > 0 && entry.navGeneration < tab.committedNavGeneration && entry.seq <= tab.mainNavStartRequestSeq);
+              || (
+                prevCommittedGen > 0
+                && entry.navGeneration < tab.committedNavGeneration
+                && entry.seq <= tab.mainNavStartRequestSeq
+                && !isCurrentCommittedMainFrame
+              );
             if (supersededByGeneration) {
               tab.pendingNetworkRequests.delete(reqId);
+            } else if (isCurrentCommittedMainFrame && entry.navGeneration < tab.committedNavGeneration) {
+              entry.navGeneration = tab.committedNavGeneration;
             }
           } else if (
             entry.navGeneration < tab.committedNavGeneration

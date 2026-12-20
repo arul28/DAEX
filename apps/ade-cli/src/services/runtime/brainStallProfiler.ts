@@ -347,7 +347,7 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
     && heaviestMaxDeltaUs / heaviestTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE
     && heaviestMaxDeltaUs / blamedTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE;
   const cause: BrainStallCause = singleGapOsPause ? "os-pause" : rawCause;
-  const anchor = frames.slice(0, TRACE_FRAMES_KEPT).find((frame) => isAdeFrame(frame) && !packageOf(frame.url) && stableName(frame.functionName))?.functionName ?? null;
+  const anchor = frames.slice(0, TRACE_FRAMES_KEPT).find((frame) => isAdeFrame(frame) && stableName(frame.functionName))?.functionName ?? null;
   // The cause alone for Node's and SQLite's work: the stack trace says which
   // ADE code asked. ADE's own code, a package's code, and Node module-loader
   // stalls are split by a bounded, privacy-safe attribution key (originating
