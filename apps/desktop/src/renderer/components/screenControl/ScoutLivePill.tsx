@@ -89,6 +89,37 @@ function concatInt16(chunks: readonly Int16Array[], totalLength: number): Int16A
   return out;
 }
 
+function encodePcm16WavBase64(pcm: Int16Array, sampleRate: number): string {
+  const dataBytes = pcm.byteLength;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // Byte rate
+  view.setUint16(32, 2, true); // Block align
+  view.setUint16(34, 16, true); // Bits per sample
+  writeAscii(36, "data");
+  view.setUint32(40, dataBytes, true);
+  new Uint8Array(buf, 44).set(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunkSize = 0x4000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + chunkSize)));
+  }
+  return btoa(binary);
+}
+
 function applyEqualizerLevels(el: HTMLSpanElement | null, level: number): void {
   if (!el) return;
   const clamped = Math.max(0, Math.min(1, level));
@@ -112,10 +143,11 @@ function useLiveMicCapture({
   allowUtterance: boolean;
   onUtterance: (text: string, audioBase64?: string) => void;
   eqRef: RefObject<HTMLSpanElement | null>;
-}): { micReady: boolean; speaking: boolean; interimText: string } {
+}): { micReady: boolean; speaking: boolean; interimText: string; micNotice: string | null } {
   const [micReady, setMicReady] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [interimText, setInterimText] = useState("");
+  const [micNotice, setMicNotice] = useState<string | null>(null);
 
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
@@ -150,6 +182,7 @@ function useLiveMicCapture({
       setMicReady(false);
       setSpeaking(false);
       setInterimText("");
+      setMicNotice(null);
       return undefined;
     }
 
@@ -221,11 +254,12 @@ function useLiveMicCapture({
       transcribing = true;
       const copy = new Int16Array(pcm.length);
       copy.set(pcm);
+      const audioBase64 = encodePcm16WavBase64(copy, TARGET_SAMPLE_RATE);
       void transcribe(copy.buffer, { sampleRate: TARGET_SAMPLE_RATE, format: "int16" })
         .then((result) => {
           if (disposed || mutedRef.current) return;
           const text = (result?.cleaned || result?.raw || "").trim();
-          if (text) onUtteranceRef.current(text);
+          if (text) onUtteranceRef.current(text, audioBase64);
         })
         .catch(() => {
           // Local STT hiccup: user still has click/slash text input.
@@ -286,14 +320,21 @@ function useLiveMicCapture({
       const transcriptionApi = window.ade?.transcription;
       if (transcriptionApi?.requestMicAccess) {
         const permission = await transcriptionApi.requestMicAccess().catch(() => null);
-        if (disposed || permission?.status !== "granted") return;
+        if (disposed) return;
+        if (permission?.status !== "granted") {
+          setMicNotice("Mic blocked — press / to type");
+          return;
+        }
       }
       if (transcriptionApi?.status) {
         const sttStatus = await transcriptionApi.status().catch(() => null);
         if (disposed) return;
         if (sttStatus?.installed && sttStatus?.modelInstalled) {
           useLocalStt = true;
+          setMicNotice(null);
           transcriptionApi.prepare?.();
+        } else {
+          setMicNotice("Voice model missing — press / to type");
         }
       }
       if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) return;
@@ -308,6 +349,7 @@ function useLiveMicCapture({
           },
         });
       } catch {
+        if (!disposed) setMicNotice("Mic unavailable — press / to type");
         return;
       }
       if (disposed) {
@@ -449,7 +491,7 @@ function useLiveMicCapture({
     };
   }, [active, muted, allowUtterance]);
 
-  return { micReady, speaking, interimText };
+  return { micReady, speaking, interimText, micNotice };
 }
 
 export type ScoutLivePillProps = {
@@ -562,7 +604,7 @@ export function ScoutLivePill({
   }, [doneBanner, live.phase, replyHovered]);
 
   const allowUtterance = live.active && live.phase !== "paused" && live.phase !== "off";
-  const { micReady, speaking, interimText } = useLiveMicCapture({
+  const { micReady, speaking, interimText, micNotice } = useLiveMicCapture({
     active: live.active,
     muted: live.muted,
     allowUtterance,
@@ -656,10 +698,12 @@ export function ScoutLivePill({
         ? "acting"
         : "active";
 
-  const showEqualizer = !typing && !live.muted && live.phase === "listening" && (speaking || micReady);
+  const showEqualizer = !typing && !live.muted && !micNotice && live.phase === "listening" && (speaking || micReady);
   const statusDisplay = (!live.muted && live.phase === "listening" && interimText)
     ? interimText
-    : liveScreenStatusLabel(live, name);
+    : (!live.muted && live.phase === "listening" && micNotice)
+      ? micNotice
+      : liveScreenStatusLabel(live, name);
 
   const rootStyle = useMemo(
     () => ({
