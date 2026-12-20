@@ -286,7 +286,8 @@ function AcpAuthActions({ ctx, id }: { ctx: ProvidersViewContext; id: AcpSetting
   // A sign-in for a new account starts at the form, signed in or not.
   const fresh = useFreshSignIn();
   if (status.state === "checking") return null;
-  const connected = status.state === "connected" && !fresh;
+  const signedIn = status.state === "connected";
+  const connected = signedIn && !fresh;
   // No terminal login: ADE runs the agent's own `authenticate` on that
   // machine. Shown when connected too, to switch method or account.
   if (!spec.loginCommand) return connected ? <AntigravitySwitch ctx={ctx} /> : <AntigravitySignIn ctx={ctx} />;
@@ -315,7 +316,8 @@ function AcpAuthActions({ ctx, id }: { ctx: ProvidersViewContext; id: AcpSetting
   // Grok, Kimi and Devin sign in without a terminal, like Claude and Codex;
   // an older host (and Qwen, whose "login" is a key) keeps the terminal.
   if (isAgentCliLoginProvider(id)) {
-    return <SettingsAgentCliSignIn ctx={ctx} provider={id} providerLabel={spec.label} fallback={terminalSignIn} />;
+    // A new account's sign-in on a computer that is signed in is a switch: another account is the point.
+    return <SettingsAgentCliSignIn ctx={ctx} provider={id} providerLabel={spec.label} fallback={terminalSignIn} again={signedIn ? "switch" : null} />;
   }
   return terminalSignIn;
 }

@@ -18,7 +18,8 @@
  *   from replacing an open sign-in sheet with `MachineUnavailableNotice` or
  *   swapping web account panels during a brief reconnect flicker.
  */
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { useSettingsMachineScope } from "../SettingsMachineScope";
 import {
   isMachineNeedsUpdateError,
   isTurnInFlightError,
@@ -176,7 +177,8 @@ export async function retryTransientSignInCall<T>(
 // sheet on a transient `machine.online` or web `ownOn` reconnect flicker).
 // ─────────────────────────────────────────────────────────────────────────────
 
-let activeSignInCount = 0;
+/** Running sign-in sheets per computer: the Settings machine scope each runs under. */
+const activeSignIns = new Map<string, number>();
 const activeSignInListeners = new Set<() => void>();
 
 function notifyActiveSignInListeners(): void {
@@ -190,26 +192,32 @@ function subscribeActiveSignIn(listener: () => void): () => void {
   };
 }
 
-function getHasActiveSignIn(): boolean {
-  return activeSignInCount > 0;
-}
-
-/** Holds the active sign-in mount lock while `active` is true. */
+/** Holds the active sign-in mount lock for this scope's computer while `active` is true. */
 export function useActiveSignInLock(active: boolean): void {
+  const { machineId } = useSettingsMachineScope();
   useEffect(() => {
     if (!active) return undefined;
-    activeSignInCount += 1;
-    if (activeSignInCount === 1) notifyActiveSignInListeners();
+    activeSignIns.set(machineId, (activeSignIns.get(machineId) ?? 0) + 1);
+    notifyActiveSignInListeners();
     return () => {
-      activeSignInCount = Math.max(0, activeSignInCount - 1);
-      if (activeSignInCount === 0) notifyActiveSignInListeners();
+      const left = (activeSignIns.get(machineId) ?? 1) - 1;
+      if (left > 0) activeSignIns.set(machineId, left);
+      else activeSignIns.delete(machineId);
+      notifyActiveSignInListeners();
     };
-  }, [active]);
+  }, [active, machineId]);
 }
 
-/** True while any Settings sign-in sheet is actively running. */
-export function useHasActiveSignIn(): boolean {
-  return useSyncExternalStore(subscribeActiveSignIn, getHasActiveSignIn, () => false);
+/**
+ * True while a Settings sign-in sheet is running: on `machineId` when given
+ * (a provider page shows several computers' parts at once), else on any.
+ */
+export function useHasActiveSignIn(machineId?: string): boolean {
+  const read = useCallback(
+    () => (machineId === undefined ? activeSignIns.size > 0 : (activeSignIns.get(machineId) ?? 0) > 0),
+    [machineId],
+  );
+  return useSyncExternalStore(subscribeActiveSignIn, read, () => false);
 }
 
 /**

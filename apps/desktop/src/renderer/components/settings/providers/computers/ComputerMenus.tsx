@@ -11,42 +11,78 @@
  * holds for the provider there, from the page's one read of every computer
  * (`useComputerSignIns`): nothing here reads on its own.
  */
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { CaretDown, Check, Plus, X } from "@phosphor-icons/react";
-import type { ProviderLoginProvider } from "../../../../../shared/types/providerLogins";
 import { AnchoredMenu } from "../../../ui/AnchoredMenu";
 import { ComputerTile } from "./AccountPlaces";
-import { computerLabel, computerRow, UNKNOWN_ACCOUNT, type ProviderAccounts, type SignInComputer } from "./computerSignInsModel";
-import type { ComputerSignIns } from "./useComputerSignIns";
+import { accountsOn, computerLabel, computerRow, gapOf, UNKNOWN_ACCOUNT, type SignInComputer } from "./computerSignInsModel";
+import { useProviderComputers, type ProviderComputers } from "./providerComputers";
 import "../../machines/machinesPage.css";
+
+/** The enabled items of the menu with this id. */
+function menuItems(id: string): HTMLElement[] {
+  const menu = document.getElementById(id);
+  return menu ? [...menu.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)')] : [];
+}
+
+/**
+ * The keyboard for a computer menu: it opens on the picked item (else the
+ * first), the arrows and Home/End move between items, and closing it puts
+ * focus back on its button when the focus was in the menu.
+ */
+function useMenuKeys(open: boolean, anchorRef: RefObject<HTMLButtonElement | null>) {
+  const id = useId();
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      const focusWasInMenu = document.activeElement == null || document.activeElement === document.body;
+      if (wasOpen.current && focusWasInMenu) anchorRef.current?.focus();
+      wasOpen.current = false;
+      return undefined;
+    }
+    wasOpen.current = true;
+    // The menu is portalled and placed after this render.
+    const frame = window.requestAnimationFrame(() => {
+      const items = menuItems(id);
+      (items.find((item) => item.getAttribute("aria-checked") === "true") ?? items[0])?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [anchorRef, id, open]);
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const items = menuItems(id);
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next = event.key === "ArrowDown" ? (at + 1) % items.length
+      : event.key === "ArrowUp" ? (at <= 0 ? items.length - 1 : at - 1)
+        : event.key === "Home" ? 0
+          : event.key === "End" ? items.length - 1
+            : -1;
+    if (next < 0 || !items.length) return;
+    event.preventDefault();
+    items[next]?.focus();
+  };
+  return { id, onKeyDown };
+}
 
 /** `held`: the one account it is signed in with now. */
 export type ComputerLine = { text: string; tone: "account" | "muted" | "warn"; held?: string };
 
 /** What a computer holds for the provider: the account there, how many, or why there is none. */
-export function computerLine(
-  provider: ProviderLoginProvider | null,
-  computer: SignInComputer,
-  accounts: ProviderAccounts | null,
-  signIns: ComputerSignIns | null,
-  now: number,
-): ComputerLine {
-  if (provider && accounts && signIns) {
-    const named = accounts.accounts.filter((account) => account.kind !== "key"
-      && account.places.some((place) => place.computer.id === computer.id && (computer.online || place.lastKnown)));
-    if (!computer.online) {
-      const row = computerRow(provider, computer, signIns.reads.get(computer.id) ?? { state: "offline" }, signIns.account, signIns.names, now);
-      return { text: [row.gap?.label ?? "Offline", row.gap?.detail].filter(Boolean).join(" · "), tone: "muted" };
-    }
-    // A sign-in that names nobody: signed in, with an account DAEX can't see.
-    if (named.length === 1) return named[0]!.named ? { text: named[0]!.title, tone: "account", held: named[0]!.title } : { text: UNKNOWN_ACCOUNT, tone: "account" };
-    if (named.length > 1) return { text: `${named.length} accounts`, tone: "account" };
-    const gap = accounts.gaps.find((entry) => entry.computers.some((held) => held.computer.id === computer.id));
-    if (gap?.kind === "checking") return { text: "Checking…", tone: "muted" };
-    if (gap?.kind === "ended") return { text: gap.label, tone: "warn" };
-    return { text: gap?.label ?? "Not signed in", tone: "muted" };
+function computerLine(computer: SignInComputer, page: ProviderComputers | null, now: number): ComputerLine {
+  if (!page?.where) return { text: computer.online ? "Online" : "Offline", tone: "muted" };
+  const { where: accounts, signIns } = page;
+  const { provider } = accounts;
+  if (!computer.online) {
+    const row = computerRow(provider, computer, signIns.reads.get(computer.id) ?? { state: "offline" }, signIns.account, signIns.names, now);
+    return { text: [row.gap?.label ?? "Offline", row.gap?.detail].filter(Boolean).join(" · "), tone: "muted" };
   }
-  return { text: computer.online ? "Online" : "Offline", tone: "muted" };
+  const [only, ...more] = accountsOn(accounts, computer.id, { lastKnown: true });
+  if (only && more.length) return { text: `${more.length + 1} accounts`, tone: "account" };
+  // A sign-in that names nobody: signed in, with an account DAEX can't see.
+  if (only) return only.named ? { text: only.title, tone: "account", held: only.title } : { text: UNKNOWN_ACCOUNT, tone: "account" };
+  const gap = gapOf(accounts, computer.id);
+  if (gap?.kind === "checking") return { text: "Checking…", tone: "muted" };
+  if (gap?.kind === "ended") return { text: gap.label, tone: "warn" };
+  return { text: gap?.label ?? "Not signed in", tone: "muted" };
 }
 
 /** A computer's face with its online dot (DAEX Cloud has none). */
@@ -73,7 +109,7 @@ function ComputerMenuItem({ computer, line, picked = false, disabled = false, ro
       role={role}
       aria-checked={role === "menuitemradio" ? picked : undefined}
       disabled={disabled}
-      className="ade-pv-cmenu-item"
+      className="ade-mpick-item ade-pv-cmenu-item"
       onClick={onClick}
     >
       <ComputerFace computer={computer} size={26} />
@@ -99,25 +135,22 @@ function MenuHead({ title, children }: { title: string; children?: ReactNode }) 
  * "Add account": with several computers, a menu of them (offline ones can't
  * start a sign-in); with one, the button signs in on it.
  */
-export function AddAccountMenu({ provider, computers, accounts, signIns, title, note, lineFor, onPick, label = "Add account", className = "kit-btn", busy = false }: {
-  provider: ProviderLoginProvider | null;
+export function AddAccountMenu({ computers, title, note, lineFor, onPick, label = "Add account" }: {
   /** The computers a sign-in can run on; null or one: the button starts it on the page's computer. */
   computers: readonly SignInComputer[] | null;
-  accounts: ProviderAccounts | null;
-  signIns: ComputerSignIns | null;
   /** The menu's heading, e.g. "Sign in a new account on". */
   title: string;
   note?: ReactNode;
-  /** The words under a computer's name; default: what it holds there. */
-  lineFor?: (computer: SignInComputer, line: ComputerLine) => ComputerLine;
+  /** The words under a computer's name, from what it holds there. */
+  lineFor?: (line: ComputerLine) => ComputerLine;
   onPick: (computerId: string | null) => void;
   /** "Sign in" while there is no account at all. */
   label?: string;
-  className?: string;
-  busy?: boolean;
 }) {
+  const page = useProviderComputers();
   const anchorRef = useRef<HTMLButtonElement | null>(null);
   const [open, setOpen] = useState(false);
+  const keys = useMenuKeys(open, anchorRef);
   const menu = computers != null && computers.length > 1;
   const now = Date.now();
   return (
@@ -125,9 +158,8 @@ export function AddAccountMenu({ provider, computers, accounts, signIns, title, 
       <button
         ref={anchorRef}
         type="button"
-        className={className}
+        className="kit-btn"
         data-size="sm"
-        disabled={busy}
         aria-haspopup={menu ? "menu" : undefined}
         aria-expanded={menu ? open : undefined}
         data-open={(menu && open) || undefined}
@@ -136,18 +168,18 @@ export function AddAccountMenu({ provider, computers, accounts, signIns, title, 
         <Plus size={11} weight="bold" /> {label}{menu ? <CaretDown size={10} weight="bold" aria-hidden /> : null}
       </button>
       {menu ? (
-        <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-end" role="menu" aria-label={title} className="ade-mpick-menu ade-pv-cmenu">
+        <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-end" role="menu" aria-label={title} className="ade-mpick-menu ade-pv-cmenu" id={keys.id} onKeyDown={keys.onKeyDown}>
           <MenuHead title={title}>{note}</MenuHead>
           {computers.map((computer) => {
-            const base = computerLine(provider, computer, accounts, signIns, now);
+            const base = computerLine(computer, page, now);
             return (
               <ComputerMenuItem
                 key={computer.id}
                 role="menuitem"
                 computer={computer}
-                line={lineFor ? lineFor(computer, base) : base}
+                line={lineFor ? lineFor(base) : base}
                 // Offline, or nothing in this window reaches it.
-                disabled={!computer.online || (computer.kind !== "this" && signIns != null && !signIns.reach(computer.id))}
+                disabled={!computer.online || (computer.kind !== "this" && page != null && !page.signIns.reach(computer.id))}
                 onClick={() => {
                   setOpen(false);
                   onPick(computer.id);
@@ -162,23 +194,22 @@ export function AddAccountMenu({ provider, computers, accounts, signIns, title, 
 }
 
 /** "Details on [windows ▾]": the computer the details are about. */
-export function DetailsComputerMenu({ provider, computers, accounts, signIns, picked, onPick }: {
-  provider: ProviderLoginProvider | null;
+export function DetailsComputerMenu({ computers, picked, onPick }: {
   computers: readonly SignInComputer[];
-  accounts: ProviderAccounts | null;
-  signIns: ComputerSignIns | null;
   picked: SignInComputer;
   onPick: (computerId: string) => void;
 }) {
+  const page = useProviderComputers();
   const anchorRef = useRef<HTMLButtonElement | null>(null);
   const [open, setOpen] = useState(false);
+  const keys = useMenuKeys(open, anchorRef);
   const now = Date.now();
   return (
     <>
       <button
         ref={anchorRef}
         type="button"
-        className="ade-pv-details-pick"
+        className="ade-mpick-trigger ade-pv-details-pick"
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`Details on ${computerLabel(picked)}: choose a computer`}
@@ -189,13 +220,13 @@ export function DetailsComputerMenu({ provider, computers, accounts, signIns, pi
         <span data-ph-mask="">{computerLabel(picked)}</span>
         <CaretDown size={11} weight="bold" aria-hidden />
       </button>
-      <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-start" role="menu" aria-label="Show details on" className="ade-mpick-menu ade-pv-cmenu">
+      <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-start" role="menu" aria-label="Show details on" className="ade-mpick-menu ade-pv-cmenu" id={keys.id} onKeyDown={keys.onKeyDown}>
         {computers.map((computer) => (
           <ComputerMenuItem
             key={computer.id}
             role="menuitemradio"
             computer={computer}
-            line={computerLine(provider, computer, accounts, signIns, now)}
+            line={computerLine(computer, page, now)}
             picked={computer.id === picked.id}
             onClick={() => {
               setOpen(false);

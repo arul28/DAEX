@@ -5,6 +5,7 @@
  * and as a slim row (a title, and the actions its caller gives it).
  */
 import { useId, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
 import { ArrowsClockwise, CaretDown } from "@phosphor-icons/react";
 import type { ProviderLoginProvider } from "../../../../../shared/types/providerLogins";
 import { MachineAvatar, machineFormFactor } from "../../../remoteTargets/MachineIdentity";
@@ -15,7 +16,7 @@ import { computerLabel, computerWords, isLocalOnlyAccount, NAMES_SHOWN, type Acc
 import type { ComputerSignIns } from "./useComputerSignIns";
 import { useProviderComputers } from "./providerComputers";
 import { useSettingsMachines } from "../../machines/settingsMachinesContext";
-import { ADE_CLOUD_PLACE_ID } from "../../SettingsMachineScope";
+import { ADE_CLOUD_PLACE_ID, type ProvidersPlace } from "../../SettingsMachineScope";
 import { BRAND } from "../../../../../shared/brand";
 import "../../machines/machinesPage.css";
 import "./computerSignIns.css";
@@ -33,6 +34,11 @@ export type AccountsWhere = ProviderAccounts & {
   /** Each computer's answer, and the way to it. */
   signIns: ComputerSignIns;
 };
+
+/** Accounts move between computers here: the page about every computer, when there is more than one. */
+export function choosesComputers(place: ProvidersPlace, where: AccountsWhere | null): where is AccountsWhere {
+  return place === "everywhere" && where != null && where.computers.length > 1;
+}
 
 /** An account whose computers can be picked where it is shown. */
 export type ChooseComputers = { where: AccountsWhere; account: ProviderAccount; onSignIn?: (computers: readonly SignInComputer[]) => void };
@@ -71,8 +77,9 @@ export function ComputerTile({ computer, size }: { computer: SignInComputer; siz
 export function useOpenOnComputer(provider: string | null = null): (computer: SignInComputer) => (() => void) | null {
   const picker = useProviderComputers();
   const { openMachine } = useSettingsMachines();
+  const [params] = useSearchParams();
   return (computer) => {
-    if (computer.kind === "cloud") return picker && provider ? () => openMachine(ADE_CLOUD_PLACE_ID, "agents", { provider, from: "provider" }) : null;
+    if (computer.kind === "cloud") return picker && provider ? () => openMachine(ADE_CLOUD_PLACE_ID, "agents", { provider, from: "provider", back: params.toString() }) : null;
     if (!picker || computer.id === picker.pickedId || !picker.pickable.has(computer.id)) return null;
     return () => picker.pick(computer.id);
   };
@@ -257,10 +264,10 @@ function ComputerGaps({ provider, gaps }: { provider: ProviderLoginProvider; gap
   );
 }
 
-/** The rows of a provider's accounts list: the caller's own (`children`), accounts with no card, the Claude passes, and the computers with none. */
 /** What a caller adds to one account's row: a button beside it, and the words that explain it. */
 export type AccountRowExtra = { actions: ReactNode; subtitle: string };
 
+/** The rows of a provider's accounts list: the caller's own (`children`), accounts with no card, the Claude passes, and the computers with none. */
 export function AccountRows({ provider, accounts, where, choose = null, extra = null, children = null }: {
   provider: ProviderLoginProvider;
   /** Set when an account's computers can be picked here. */

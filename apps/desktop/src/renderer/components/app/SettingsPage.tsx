@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft, HardDrives } from "@phosphor-icons/react";
 import { RemoteSettingsBanner } from "../settings/RemoteContextBadge";
-import { ADE_CLOUD_PLACE_ID, PROVIDER_COMPUTER_PARAM, ProvidersPlaceProvider, SettingsMachineScopeProvider, type ProvidersPlace } from "../settings/SettingsMachineScope";
+import { ADE_CLOUD_PLACE_ID, PROVIDER_COMPUTER_PARAM, ProvidersPlaceProvider, openProviderOn, SettingsMachineScopeProvider, type ProvidersPlace } from "../settings/SettingsMachineScope";
 import { useSettingsMachinePage } from "../settings/SettingsMachinesNav";
 import { SettingsMachinesContext, settingsMachineNames, type ProviderPageLink, type SettingsMachinesValue } from "../settings/machines/settingsMachinesContext";
 import { settingsProviderLabel } from "../settings/providers/providerLabels";
@@ -137,7 +137,7 @@ const FLASH_STYLES = (
 
 
 /** The params of one provider's page (`ProviderPageLink`, and the Custom providers link). */
-const PROVIDER_PAGE_PARAMS = ["provider", "harnesses", "from", "add", "account", PROVIDER_COMPUTER_PARAM] as const;
+const PROVIDER_PAGE_PARAMS = ["provider", "harnesses", "from", "add", "account", "back", PROVIDER_COMPUTER_PARAM] as const;
 
 export function SettingsPage({
   active = true,
@@ -368,6 +368,7 @@ export function SettingsPage({
     for (const name of PROVIDER_PAGE_PARAMS) nextParams.delete(name);
     if (page?.provider) nextParams.set("provider", page.provider);
     if (page?.addAccount) nextParams.set("add", "1");
+    if (page?.back) nextParams.set("back", page.back);
     // So does one integration's page; a setting on one opens it by its hash.
     nextParams.delete("integration");
     nextParams.delete("mcpServer");
@@ -381,10 +382,8 @@ export function SettingsPage({
     // Details show, and Back returns to what opened it. DAEX Cloud's page of
     // a provider keeps its machine.
     if (next === "agents" && page?.provider && machineId !== ADE_CLOUD_PLACE_ID) {
-      const picked = machineId ?? null;
-      if (picked) nextParams.set(PROVIDER_COMPUTER_PARAM, picked);
-      const from = page.from ?? (picked ? "machine" : null);
-      if (from) nextParams.set("from", from);
+      if (machineId) openProviderOn(nextParams, machineId, page.from ?? "machine");
+      else if (page.from) nextParams.set("from", page.from);
       targetMachine = null;
     } else if (page?.from) {
       nextParams.set("from", page.from);
@@ -491,17 +490,19 @@ export function SettingsPage({
   // An older link to one computer's page of a provider (`?machine=Y&provider=X`,
   // from other screens and saved routes) opens the provider's one page with Y
   // picked, and Back goes where that computer's page went back to. DAEX
-  // Cloud's page of a provider stays its own.
+  // Cloud's page of a provider stays its own. A link that names This computer
+  // with no other computer to go back from (the top bar's, the chat's) goes
+  // back to the Providers list.
   useEffect(() => {
     if (!active || section !== "agents" || !openProvider || !machineParam || machineParam === ADE_CLOUD_PLACE_ID) return;
+    // "One computer" before the first list is a guess: Back would lose the computer's page.
+    if (machinesEnabled && oneMachine && !machinesListed) return;
     const next = new URLSearchParams(searchParams);
-    next.delete("machine");
-    if (!next.get(PROVIDER_COMPUTER_PARAM)) next.set(PROVIDER_COMPUTER_PARAM, machineParam);
     const from = next.get("from");
-    if (from === "provider") next.delete("from");
-    else if (from !== "tools") next.set("from", "machine");
+    const backToMachine = from !== "provider" && (!oneMachine || machineParam !== THIS_MACHINE_ID);
+    openProviderOn(next, next.get(PROVIDER_COMPUTER_PARAM) ?? machineParam, from === "tools" ? "tools" : backToMachine ? "machine" : null);
     navigate({ pathname: location.pathname, search: `?${next.toString()}`, hash: location.hash }, { replace: true });
-  }, [active, location.hash, location.pathname, machineParam, navigate, openProvider, searchParams, section]);
+  }, [active, location.hash, location.pathname, machineParam, machinesEnabled, machinesListed, navigate, oneMachine, openProvider, searchParams, section]);
 
   const hasProjectSidebar = useHasProjectSidebar();
 
@@ -541,6 +542,12 @@ export function SettingsPage({
       // DAEX Cloud's page of a provider: back to the provider's own page that
       // opened it, else to DAEX Cloud's list.
       if (from === "provider") {
+        // Exactly the page that opened it: its computer, and where its own Back goes.
+        const back = searchParams.get("back");
+        if (back) {
+          navigate({ pathname: location.pathname, search: `?${back}`, hash: "" }, { replace: true });
+          return;
+        }
         next.set("provider", openProvider);
         next.delete("machine");
       }

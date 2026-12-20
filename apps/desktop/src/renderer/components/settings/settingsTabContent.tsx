@@ -96,7 +96,7 @@ const MacAppDetailPage = React.lazy(() => import("./integrations/MacAppDetailPag
 const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedGitHubPage })));
 const AppStoreConnectSection = React.lazy(() => import("./AppStoreConnectSection").then((m) => ({ default: m.AppStoreConnectSection })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
-import { PROVIDER_COMPUTER_PARAM, useProvidersPlace } from "./SettingsMachineScope";
+import { PROVIDER_COMPUTER_PARAM, openProviderOn, useProvidersPlace } from "./SettingsMachineScope";
 import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "./ProjectCopyScope";
 import {
   SETTINGS_ENTRIES,
@@ -221,9 +221,7 @@ function AgentsTabContent() {
     // that computer picked; Back returns to the list.
     const machine = nextParams.get("machine");
     if (next && place === "computer" && machine) {
-      nextParams.delete("machine");
-      nextParams.set(PROVIDER_COMPUTER_PARAM, machine);
-      nextParams.set("from", "tools");
+      openProviderOn(nextParams, machine, "tools");
     } else {
       nextParams.delete("from");
       if (!next) nextParams.delete(PROVIDER_COMPUTER_PARAM);

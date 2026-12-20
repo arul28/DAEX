@@ -29,6 +29,8 @@ export type ProviderPageLink = {
    * Cloud's page of a provider, the provider's own page (`provider`).
    */
   from?: "tools" | "machine" | "provider";
+  /** With `from: "provider"`: that page's own query, which Back restores (its computer, and where its Back goes). */
+  back?: string;
   /** Opens its sign-in for another account at once. */
   addAccount?: boolean;
 };

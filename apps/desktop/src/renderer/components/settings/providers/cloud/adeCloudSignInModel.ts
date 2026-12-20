@@ -45,44 +45,28 @@ export const ADE_CLOUD_REACH_LINE = "Sign-ins from your computers reach each clo
 export const ADE_CLOUD_OFF_BANNER = `Sign-ins are off for ${BRAND.CLOUD_NAME}. Cloud chats sign in on each cloud computer.`;
 export const COPILOT_REPO_LINE = "This login also gives access to your GitHub repos.";
 
-/**
- * The words for Antigravity's OS keyring Allow on the computer that owns the
- * keyring. `store` comes from that computer's status; an older ADE does not
- * send it, so the words fall back to "the OS keyring".
- */
-export function keyringAllowWords(store: ProviderLoginKeyringStore | null | undefined): {
-  /** "this Mac's Keychain", "this computer's Credential Manager", … */
-  where: string;
-  label: string;
-  aria: string;
-  /** The button while the read waits. */
-  waiting: string;
-} {
-  const where = store === "keychain" ? "this Mac's Keychain"
-    : store === "credential_manager" ? "this computer's Credential Manager"
-      : store === "keyring" ? "this computer's keyring"
-        : "this computer's OS keyring";
-  const label = store === "keychain" ? "Copy from Keychain"
-    : store === "credential_manager" ? "Copy from Credential Manager"
-      : store === "keyring" ? "Copy from keyring"
-        : "Copy sign-in";
-  return {
-    where,
-    label,
-    aria: `${label}: ${BRAND.NAME} copies the Antigravity sign-in from ${where} into your ${BRAND.NAME} account`,
-    waiting: store === "keychain" ? "Waiting for macOS…"
-      : store === "credential_manager" ? "Reading Credential Manager…"
-        : store === "keyring" ? "Waiting for the keyring…"
-          : "Reading…",
-  };
-}
+type KeyringStore = ProviderLoginKeyringStore | null | undefined;
 
-/** The store's own name: "Keychain", "Credential Manager", "keyring". */
-export function keyringName(store: ProviderLoginKeyringStore | null | undefined): string {
-  return store === "keychain" ? "Keychain"
-    : store === "credential_manager" ? "Credential Manager"
-      : store === "keyring" ? "keyring"
-        : "password store";
+/**
+ * Everything said about one OS password store, in one place. `unknown`: an
+ * older DAEX that does not send the store.
+ *  - `name`: the store's own name ("Keychain").
+ *  - `where`: on the computer that owns it ("this Mac's Keychain").
+ *  - `label`, `waiting`: the copy button, and the button while the read waits.
+ *  - `asks`: what the OS may ask before the read; "" when it never asks.
+ */
+const KEYRING_WORDS: Record<ProviderLoginKeyringStore | "unknown", { name: string; where: string; label: string; waiting: string; asks: string; askLine: string }> = {
+  keychain: { name: "Keychain", where: "this Mac's Keychain", label: "Copy from Keychain", waiting: "Waiting for macOS…", asks: "macOS asks you to allow it first.", askLine: "On this Mac, macOS may ask you to allow it first: only continue if you're at this Mac." },
+  credential_manager: { name: "Credential Manager", where: "this computer's Credential Manager", label: "Copy from Credential Manager", waiting: "Reading Credential Manager…", asks: "", askLine: "" },
+  keyring: { name: "keyring", where: "this computer's keyring", label: "Copy from keyring", waiting: "Waiting for the keyring…", asks: "Your keyring may ask you to unlock it.", askLine: "Your keyring may ask you to unlock it first: only continue if you're at this computer." },
+  unknown: { name: "password store", where: "this computer's OS keyring", label: "Copy sign-in", waiting: "Reading…", asks: "", askLine: "" },
+};
+
+/** The words for one store (`KEYRING_WORDS`), and the copy button's accessible name. */
+export function keyringWords(store: KeyringStore) {
+  // A remote computer's status can name a store this DAEX doesn't know (or "constructor"): own keys only.
+  const words = store && Object.hasOwn(KEYRING_WORDS, store) ? KEYRING_WORDS[store] : KEYRING_WORDS.unknown;
+  return { ...words, aria: `${words.label}: ${BRAND.NAME} copies the Antigravity sign-in from ${words.where} into your ${BRAND.NAME} account` };
 }
 
 /** A sign-in that ends within this many days warns on its tile (T12). */
@@ -530,7 +514,7 @@ function carriedTile(input: AdeCloudTileInput, row: ProviderLoginProviderStatus 
   // Only a sign-in known to be there (or an older ADE that cannot say) offers Allow.
   const keyringHasIt = row?.keychain?.present === true || row?.keychain?.present === undefined;
   if (provider === "antigravity" && input.keyringIsThisComputer && row?.keychain?.canAllow && keyringHasIt) {
-    return notSignedIn("T11", `It is in ${keyringAllowWords(row.keychain.store).where}`, { kind: "allow-keychain" });
+    return notSignedIn("T11", `It is in ${keyringWords(row.keychain.store).where}`, { kind: "allow-keychain" });
   }
   // Copilot signs in with the account's GitHub login.
   if (provider === "copilot") {

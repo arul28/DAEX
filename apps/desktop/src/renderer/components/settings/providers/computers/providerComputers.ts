@@ -7,14 +7,14 @@
  * person picks a different one.
  */
 import { createContext, useContext, type MutableRefObject } from "react";
-import type { ProviderAccounts } from "./computerSignInsModel";
+import type { AccountsWhere } from "./AccountPlaces";
 import type { ComputerSignIns } from "./useComputerSignIns";
 
 export type ProviderComputers = {
   /** The page's one read of every computer. */
   signIns: ComputerSignIns;
-  /** Each account once, with the computers it is on; null with one computer, or for a provider with no sign-ins. */
-  accounts: ProviderAccounts | null;
+  /** Each account once, with the computers it is on, seen from the page's computer; null with one computer, or for a provider with no sign-ins. */
+  where: AccountsWhere | null;
   /** The computer the Details are about (a Settings machine id). */
   pickedId: string;
   /** Shows another computer's Details, and brings them into view. */

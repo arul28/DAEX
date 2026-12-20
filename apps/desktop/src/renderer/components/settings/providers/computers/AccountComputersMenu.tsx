@@ -18,10 +18,10 @@ import { computerLabel, computerWords, signsInOnEach, type ProviderAccount, type
 import { useAccountComputers } from "./useAccountComputers";
 
 /** Why a check can't sign a computer in by itself. */
-export const signInOnEachWords = (providerLabel: string) => `${providerLabel} can't be copied, so you sign in once on each computer.`;
+const signInOnEachWords = (providerLabel: string) => `${providerLabel} can't be copied, so you sign in once on each computer.`;
 
 /** "Sign in on 5 computers": their sign-ins open one after another. */
-export function SignInOnPicked({ computers, onClick }: { computers: readonly SignInComputer[]; onClick: () => void }) {
+function SignInOnPicked({ computers, onClick }: { computers: readonly SignInComputer[]; onClick: () => void }) {
   if (!computers.length) return null;
   return (
     <div className="ade-acm-foot">
@@ -163,7 +163,7 @@ export function whereWithout(computers: readonly SignInComputer[], off: Readonly
 /**
  * "Use it on" under a provider's own sign-in: which computers get the account
  * that is about to be signed in. A choice lapses after a while, so the sign-in
- * above it sends it again (`resendRef`) when it is clicked.
+ * above it sends the shown one again (`resendRef`) when it is clicked.
  */
 export function SignInUsedOn({ where, resendRef }: { where: AccountsWhere; resendRef: MutableRefObject<(() => void) | null> }) {
   const anchorRef = useRef<HTMLButtonElement | null>(null);
@@ -188,8 +188,14 @@ export function SignInUsedOn({ where, resendRef }: { where: AccountsWhere; resen
       });
     });
   };
+  // "Every computer" is sent once: a choice an earlier drawer saved and never used must not carry over.
+  const clearedRef = useRef(false);
   useEffect(() => {
-    resendRef.current = off.size ? () => void send(off).catch(() => undefined) : null;
+    resendRef.current = () => {
+      if (!off.size && clearedRef.current) return;
+      clearedRef.current = !off.size;
+      void send(off).catch(() => undefined);
+    };
     return () => { resendRef.current = null; };
   });
   return (

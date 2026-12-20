@@ -131,6 +131,18 @@ export type ProvidersPlace = "only" | "everywhere" | "computer" | "ade-cloud";
  */
 export const PROVIDER_COMPUTER_PARAM = "on";
 
+/**
+ * One provider's page opened with a computer's Details: the page is every
+ * computer's, so `?machine=` goes, `?on=` picks the computer, and `from` says
+ * what Back returns to (`ProviderPageLink.from`; none: the Providers list).
+ */
+export function openProviderOn(params: URLSearchParams, computerId: string, from: "machine" | "tools" | "provider" | null): void {
+  params.delete("machine");
+  params.set(PROVIDER_COMPUTER_PARAM, computerId);
+  if (from) params.set("from", from);
+  else params.delete("from");
+}
+
 const ProvidersPlaceContext = createContext<ProvidersPlace>("only");
 
 export function ProvidersPlaceProvider({ place, children }: { place: ProvidersPlace; children: React.ReactNode }) {

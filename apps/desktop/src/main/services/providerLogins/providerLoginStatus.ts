@@ -6,7 +6,7 @@
  */
 
 import { readAgentCliSavedLogin } from "../ai/authDetector";
-import { peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
+import { antigravityKeyringReadsQuietly } from "../ai/antigravityAuth";
 import { antigravityStatusEmail } from "../ai/antigravityStatusEmail";
 import {
   isProviderLoginProvider,
@@ -20,19 +20,6 @@ import { readProviderLoginStatusParts } from "./providerLoginHooks";
 import { originId } from "./providerLoginPayload";
 import { APPLY_MESSAGES, accountGithubLogin, accountGithubVaultSummary, LOCAL_MESSAGES, LOCAL_STATE_RANK, OFF_MESSAGES, type SyncShared } from "./providerLoginSyncShared";
 import { BRAND } from "../../../shared/brand";
-
-/** How long a status read waits for agy's first answer; a later read has it from the cache. */
-const AGY_EMAIL_WAIT_MS = 3_000;
-
-/** The promise's answer, or null after `ms` (it keeps running, and fills its cache). */
-async function within<T>(promise: Promise<T>, ms: number): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([promise, new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); })]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 export function createStatus(s: SyncShared) {
   const { deps, ctx, localStates, applyStates, ownerOff, jobs } = s;
@@ -56,9 +43,13 @@ export function createStatus(s: SyncShared) {
         return [own as ProviderLoginProvider, { signedIn, account: account ?? null }] as const;
       })));
     // Antigravity's sign-in only the OS store has: agy names it (no secret read
-    // here, no macOS prompt). Cached; a first read waits at most a moment.
-    const agyEmail = (!provider || provider === "antigravity") && !deps.cloudComputer && !deps.staticOff && peekAntigravityKeyringPresent() === true
-      ? await within(antigravityStatusEmail(), AGY_EMAIL_WAIT_MS)
+    // here, and only where the store opens without asking the person: never a
+    // locked Linux keyring). Cached; a first read waits at most 3 s.
+    const agyEmail = (!provider || provider === "antigravity") && !deps.cloudComputer && !deps.staticOff && await antigravityKeyringReadsQuietly().catch((error: unknown) => {
+      deps.logger.warn("provider_login.keyring_probe_failed", { provider: "antigravity", name: error instanceof Error ? error.name : "unknown" });
+      return false;
+    })
+      ? await antigravityStatusEmail()
       : null;
     const providers = PROVIDER_LOGIN_CARRY
       .filter((row) => !provider || row.provider === provider)

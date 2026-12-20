@@ -281,9 +281,9 @@ export type ProviderLoginProviderStatus = {
     message: string;
     /**
      * The Google address of the sign-in only the OS store has (`os_store`), as
-     * agy itself names it (`agy login --status`); null or absent when unknown.
+     * agy itself names it (`agy login --status`); absent when unknown.
      */
-    account?: string | null;
+    account?: string;
   };
   /** Copilot only: the account has a GitHub login (Settings › Integrations › GitHub) that Copilot uses on ADE Cloud. Absent from an older ADE. */
   gitHubLogin?: boolean;

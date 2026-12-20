@@ -10,11 +10,12 @@ import { showToast } from "../../../app/toast/toastStore";
 import { SettingsSelect } from "../../primitives/SettingsControls";
 import { useUsageSnapshot } from "../../../usage/useUsageSnapshot";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
-import { countProviderLogins, providerAccountDisplayName, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
+import { providerAccountDisplayName, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { providerActionMessage } from "../providerErrorMessage";
-import { accountSignedOut, providerOffersAutoStart } from "./accountPresentation";
+import { accountSignedOut } from "./accountPresentation";
+import { Banner } from "../../../ui/notice/Banner";
 import { pinnedProviderInstances, useProviderInstances } from "./useProviderInstances";
-import { AUTO_START_HINT, RoutingSwitch, SMART_BALANCE_HINT } from "./ProviderAccountsPanel";
+import { RoutingSwitches, routingSwitchesShown } from "./routingSwitches";
 
 /** The select's value while Smart balance picks. */
 const BALANCED = "";
@@ -29,11 +30,9 @@ export function ComputerAccountSettings({ provider }: { provider: ProviderInstan
     [instances, provider, snapshot],
   );
   if (bridgeMissing || (loading && !instances.length)) return null;
-  const loginCount = countProviderLogins(instances);
   const showPick = usable.length > 1;
-  const showSmartBalance = loginCount >= 2 || settings.smartBalance === true;
-  const showAutoStart = providerOffersAutoStart(snapshot, provider);
-  if (!showPick && !showSmartBalance && !showAutoStart) return null;
+  const shown = routingSwitchesShown(provider, instances, settings, snapshot);
+  if (!showPick && !shown.smartBalance && !shown.autoStart) return null;
 
   const current = settings.smartBalance ? BALANCED : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;
   const options = [
@@ -46,7 +45,8 @@ export function ComputerAccountSettings({ provider }: { provider: ProviderInstan
     const api = pinnedProviderInstances(pin);
     if (!api || !id || id === current) return;
     try {
-      if (settings.smartBalance) await saveSettings({ smartBalance: false });
+      // Smart balance still on would pick for new chats anyway: no switch without it off.
+      if (settings.smartBalance && !(await saveSettings({ smartBalance: false }))) return;
       await api.setDefault({ id });
       await reload();
       announce();
@@ -69,23 +69,12 @@ export function ComputerAccountSettings({ provider }: { provider: ProviderInstan
           />
         </label>
       ) : null}
-      {showSmartBalance ? (
-        <RoutingSwitch
-          label="Smart balance"
-          hint={SMART_BALANCE_HINT}
-          checked={settings.smartBalance}
-          onChange={(next) => void saveSettings({ smartBalance: next })}
-        />
+      <RoutingSwitches shown={shown} settings={settings} saveSettings={saveSettings} />
+      {error ? (
+        <div className="ade-pv-details-accounts-error">
+          <Banner layout="inline" model={{ id: `computer-account-settings-error-${provider}`, tone: "error", title: error }} />
+        </div>
       ) : null}
-      {showAutoStart ? (
-        <RoutingSwitch
-          label="Auto-start 5-hour windows"
-          hint={AUTO_START_HINT}
-          checked={settings.autoStartWindows}
-          onChange={(next) => void saveSettings({ autoStartWindows: next })}
-        />
-      ) : null}
-      {error ? <span className="ade-pv-details-accounts-error" role="alert">{error}</span> : null}
     </div>
   );
 }

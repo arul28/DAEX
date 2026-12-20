@@ -28,7 +28,7 @@ import {
   readClaudePasses,
   adeCloudTile,
   cloudSignInsOn,
-  keyringAllowWords,
+  keyringWords,
   type AdeCloudTile,
 } from "./adeCloudSignInModel";
 import { useAdeCloudSignIns, type AdeCloudSignInsState } from "./useAdeCloudSignIns";
@@ -176,7 +176,7 @@ export function AdeCloudProvidersView({
 
   const { allowing, allow: allowKeychain } = useAllowAntigravityKeychain(runWrite, accountPin);
   const keyringStore = account.state === "ok" ? account.status.providers.find((row) => row.provider === "antigravity")?.keychain?.store : null;
-  const keyringWords = keyringAllowWords(keyringStore);
+  const storeWords = keyringWords(keyringStore);
 
   // ── The Claude pass approve: one sheet for the tile and Claude's page ──
   const [passRequest, setPassRequest] = useState<ClaudePassRequest | null>(null);
@@ -243,11 +243,11 @@ export function AdeCloudProvidersView({
         return {
           kind: "button",
           label: "Copy",
-          aria: keyringWords.aria,
+          aria: storeWords.aria,
           busy: allowing,
           run: () => allowKeychain(keyringStore),
-          pageLabel: keyringWords.label,
-          busyLabel: keyringWords.waiting,
+          pageLabel: storeWords.label,
+          busyLabel: storeWords.waiting,
         };
       // The page has the sign-in on the cloud computer, through that computer's pin.
       case "sign-in-cloud":

@@ -76,7 +76,8 @@ function ledgerUsageFor(summary: AdeTurnUsageLedgerSummary, labelFor: (id: strin
 const HERO_DAYS = 30;
 
 function useProviderUsage(providerId: string, pin: OpenProjectBinding | null, labelFor: (id: string) => string) {
-  const [read, setRead] = useState<{ stats: AdeUsageStats; ledger: AdeTurnUsageLedgerSummary | null } | null | undefined>(undefined);
+  // `ledgerFailed`: the ledger was asked and could not answer, which is not "no chats".
+  const [read, setRead] = useState<{ stats: AdeUsageStats; ledger: AdeTurnUsageLedgerSummary | null; ledgerFailed: boolean } | null | undefined>(undefined);
   useEffect(() => {
     let cancelled = false;
     setRead(undefined);
@@ -99,10 +100,14 @@ function useProviderUsage(providerId: string, pin: OpenProjectBinding | null, la
       }
       const missing = !stats.providers.some((row) => row.provider === providerId && row.totalTokens > 0);
       const getLedger = window.ade.usage?.getTurnUsageSummary;
-      const ledger = missing && typeof getLedger === "function"
-        ? await getLedger({ provider: providerId, days: HERO_DAYS, groupBy: "provider_model" }, pin).catch(() => null)
+      const asked = missing && typeof getLedger === "function";
+      const ledger = asked
+        ? await getLedger({ provider: providerId, days: HERO_DAYS, groupBy: "provider_model" }, pin).catch((error: unknown) => {
+          console.warn("[providers] reading this computer's turn ledger for the banner failed", error);
+          return null;
+        })
         : null;
-      if (!cancelled) setRead({ stats, ledger });
+      if (!cancelled) setRead({ stats, ledger, ledgerFailed: asked && !ledger?.available });
     })();
     return () => { cancelled = true; };
     // A rebuilt pin with the same key is the same machine.
@@ -114,9 +119,11 @@ function useProviderUsage(providerId: string, pin: OpenProjectBinding | null, la
   return useMemo(() => {
     if (!read) return undefined;
     const fromStats = usageFor(read.stats, providerId, labelFor);
+    if (!fromStats && read.ledgerFailed) return undefined;
     const fromLedger = fromStats ? null : read.ledger ? ledgerUsageFor(read.ledger, labelFor) : null;
     const scope: HeroScope = fromLedger ? "this" : read.stats.scope === "account" ? "all" : "one";
-    return { usage: fromStats ?? fromLedger, scope, allMachines: read.stats.scope === "account" };
+    // This computer's ledger is never every computer's figures.
+    return { usage: fromStats ?? fromLedger, scope, allMachines: !fromLedger && read.stats.scope === "account" };
   }, [read, providerId, labelFor]);
 }
 
@@ -226,6 +233,7 @@ export function ProviderHero({
 }) {
   const brand = providerBrand(descriptor.id);
   const read = useProviderUsage(descriptor.id, pin, modelLabel);
+  // This computer's turn ledger (the fallback) is not every computer's either.
   const hero = accountUsageOnly && read && !read.allMachines ? undefined : read;
   const usage = hero?.usage ?? null;
   const topTokens = usage?.models[0]?.tokens ?? 0;

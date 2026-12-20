@@ -22,7 +22,7 @@ import { catalogRefreshProviderOf, refreshRuntimeCatalogsForMachine } from "../.
 import { showToast } from "../../../app/toast/toastStore";
 import { checkboxConfirmDialog, confirmDialog } from "../../../ui/dialog";
 import { pinnedProviderInstances } from "../accounts/useProviderInstances";
-import { keyringName } from "../cloud/adeCloudSignInModel";
+import { keyringWords } from "../cloud/adeCloudSignInModel";
 import { confirmKeyringPrompt, keyringAskLine, keyringAsks } from "../cloud/keychainPrompt";
 import type { AccountsWhere } from "./AccountPlaces";
 import { accountOfInstance, chosenFor, computerLabel, computerWords, isLocalOnlyAccount, signInsOf, UNKNOWN_ACCOUNT, signsInOnEach, type ProviderAccount, type SignInComputer } from "./computerSignInsModel";
@@ -287,10 +287,23 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   const change = (computer: SignInComputer, title: string, send: Parameters<typeof answerChange>[1], inUseConfirmLabel?: string) =>
     answerChange({ title, providerLabel, where: computerWords(computer), Who, ...(inUseConfirmLabel ? { inUseConfirmLabel } : {}) }, send);
 
+  /**
+   * Antigravity signed in on that computer with a login of its own the account
+   * has no copy of (an OS-store login agy named, so it shares this account's
+   * row): removing a copy doesn't touch it, only signing out there ends it.
+   */
+  const ownUncopied = (computer: SignInComputer): boolean => {
+    if (provider !== "antigravity" || !placeOf.get(computer.id)?.own) return false;
+    const read = signIns.reads.get(computer.id);
+    const local = read?.state === "ok" ? read.status.providers.find((entry) => entry.provider === provider)?.local : undefined;
+    return local != null && (local.key == null || !account.keys.includes(local.key));
+  };
+
   /** `pass`: the Claude pass to start or stop there, in place of a copy of the account. */
   const write = async (computer: SignInComputer, on: boolean, pass: string | null = null): Promise<ProviderLoginChange | null> => {
     const bridge = window.ade?.providerLogins;
-    const best = pass ? { key: pass, slot: null } : bestKey(copies, account);
+    // No key: the computer signs its own login out (`setOnComputer` with no copy named).
+    const best = pass ? { key: pass, slot: null } : !on && ownUncopied(computer) ? null : bestKey(copies, account);
     // A computer that answers changes itself; any other is told through the account, from one that answers.
     const direct = computer.kind !== "cloud" && signIns.reads.get(computer.id)?.state === "ok" ? signIns.reach(computer.id) : null;
     const via = direct ?? (here ? signIns.reach(here.id) : null) ?? computers.map((other) => signIns.reach(other.id)).find(Boolean);
@@ -419,12 +432,15 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     const bridge = window.ade?.providerLogins;
     const best = bestKey(copies, account);
     const via = (here ? signIns.reach(here.id) : null) ?? computers.map((other) => signIns.reach(other.id)).find(Boolean);
+    // Read before the copies go: a computer with a login of its own ends it there, after them.
+    const ownOnly = computers.filter((computer) => ownUncopied(computer) && signIns.reach(computer.id));
     try {
       if (!via || !best || !here || !bridge?.signOutEverywhere) throw new Error(`${BRAND.NAME} couldn't reach a computer to make this change. Try again.`);
       const done = await change(here, "Sign out everywhere?", ({ evenIfInUse }) =>
         bridge.signOutEverywhere({ provider, key: best.key, evenIfInUse }, via.pin));
       if (!done) return;
       if (done.result !== "done" && done.result !== "finishing") throw new Error(done.message);
+      for (const computer of ownOnly) await run(computer, false, () => write(computer, false));
       showToast({ tone: "success", title: `Signed out of ${who}`, message: done.message });
       signIns.refresh();
     } catch (error) {
@@ -447,7 +463,8 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     const read = signIns.reads.get(thisComputer.id);
     const entry = read?.state === "ok" ? read.status.providers.find((candidate) => candidate.provider === "antigravity") : null;
     const fromKeychain = entry?.keychain?.allowedAt != null && entry.local.key != null && account.keys.includes(entry.local.key);
-    return fromKeychain && keyringAsks(entry.keychain?.store) ? entry.keychain!.store! : null;
+    const store = entry?.keychain?.store;
+    return fromKeychain && keyringAsks(store) ? store : null;
   };
 
   const toggle = (row: AccountComputerRow) => {
@@ -482,10 +499,15 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
         await run(computer, on, async () => (await signOutClaude(computer) ? { result: "done", message: "" } : null));
         return;
       }
+      // Signing out here can first read this Mac's Keychain: warn once, in whichever confirm comes first.
+      const store = !on && computer.kind === "this" ? keyringReadOnSignOut() : null;
       if (!on && copied && rows.filter((other) => other.on).length === 1) {
         const { confirmed, checked } = await checkboxConfirmDialog({
           title: `Sign out of ${who}?`,
-          message: `${computerLabel(computer)} is the last computer with this account. ${BRAND.NAME} keeps a saved copy, so you can check a computer again later.`,
+          message: [
+            `${computerLabel(computer)} is the last computer with this account. ${BRAND.NAME} keeps a saved copy, so you can check a computer again later.`,
+            keyringAskLine(store),
+          ].filter(Boolean).join(" "),
           checkboxes: [{ key: "everywhere", label: "Remove the saved copy too", defaultChecked: false }],
           confirmLabel: "Sign out",
         });
@@ -494,9 +516,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
           await endEverywhere();
           return;
         }
-      }
-      const store = !on && computer.kind === "this" ? keyringReadOnSignOut() : null;
-      if (store && !(await confirmKeyringPrompt(store, `Before signing ${who} out here, ${BRAND.NAME} reads Antigravity's sign-in from this computer's ${keyringName(store)} to check it's this account.`))) return;
+      } else if (store && !(await confirmKeyringPrompt(store, `Before signing ${who} out here, ${BRAND.NAME} reads Antigravity's sign-in from this computer's ${keyringWords(store).name} to check it's this account.`))) return;
       await run(computer, on, () => write(computer, on));
     })();
   };

@@ -657,7 +657,9 @@ export function applyBrowserMockProviderLogins(ade: any): void {
       // macOS asks first; the preview waits as long as a person reading the prompt.
       await wait(2500);
       state.antigravityAllowedAt = iso(Date.now());
-      state.signIns.push(signIn("antigravity", MAC_STUDIO, { slot: "personal", key: "antigravity/mac-studio.personal", inUseOnCloud: true }));
+      // `mockAgy=named`: the copy is the account agy named on this computer.
+      const account = param("mockAgy") === "named" ? { account: { email: "ada@example.com", id: null } } : {};
+      state.signIns.push(signIn("antigravity", MAC_STUDIO, { slot: "personal", key: "antigravity/mac-studio.personal", inUseOnCloud: true, ...account }));
       changed();
       return accountStatus(state);
     },

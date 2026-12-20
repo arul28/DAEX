@@ -76,14 +76,17 @@ export type ProviderInstancesState = {
   bridgeMissing: boolean;
   error: string | null;
   reload: () => Promise<void>;
-  /** Optimistic settings write; reverts to the host's answer either way. */
-  saveSettings: (patch: Partial<ProviderInstanceSettings>) => Promise<void>;
+  /** Optimistic settings write; reverts to the host's answer either way. False when the change was not saved. */
+  saveSettings: (patch: Partial<ProviderInstanceSettings>) => Promise<boolean>;
   /** After a write of its own: every other view of these accounts reads them again. */
   announce: () => void;
 };
 
 export function useProviderInstances(provider: ProviderInstanceProvider): ProviderInstancesState {
   const pin = useSettingsReadPin();
+  // Callbacks read the pin through a ref: one rebuilt with the same key changes nothing.
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const [instances, setInstances] = useState<ProviderInstance[]>([]);
   const [settings, setSettings] = useState<ProviderInstanceSettings>(DEFAULT_PROVIDER_INSTANCE_SETTINGS);
   const [loading, setLoading] = useState(true);
@@ -98,8 +101,12 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
     };
   }, []);
 
+  // Reloads can overlap (a change announced from another view): only the latest one's answer lands.
+  const latestRef = useRef(0);
   const reload = useCallback(async () => {
-    const api = pinnedProviderInstances(pin);
+    const request = ++latestRef.current;
+    const current = () => aliveRef.current && latestRef.current === request;
+    const api = pinnedProviderInstances(pinRef.current);
     if (!api) {
       setBridgeMissing(true);
       setLoading(false);
@@ -110,22 +117,24 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
         api.list({ provider }),
         api.getSettings({ provider }),
       ]);
-      if (!aliveRef.current) return;
+      if (!current()) return;
       setInstances(list);
       setSettings(loaded);
       setError(null);
     } catch (err) {
-      if (!aliveRef.current) return;
+      if (!current()) return;
       setError(providerActionMessage(err, "Could not read this provider's accounts."));
     } finally {
-      if (aliveRef.current) setLoading(false);
+      if (current()) setLoading(false);
     }
-  }, [pin, provider]);
+  }, [provider]);
 
+  // Read again when the Settings page's machine changes, not only on mount.
+  const pinKey = pin?.key ?? null;
   useEffect(() => {
     setLoading(true);
     void reload();
-  }, [reload]);
+  }, [reload, pinKey]);
 
   const key = changeKey(pin, provider);
   const listenerRef = useRef<(() => void) | null>(null);
@@ -144,10 +153,11 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
     for (const listener of changeListeners.get(key) ?? []) if (listener !== listenerRef.current) listener();
   }, [key]);
 
+  /** False when the change was not saved (the switch shows its old state and the error). */
   const saveSettings = useCallback(
-    async (patch: Partial<ProviderInstanceSettings>) => {
-      const api = pinnedProviderInstances(pin);
-      if (!api) return;
+    async (patch: Partial<ProviderInstanceSettings>): Promise<boolean> => {
+      const api = pinnedProviderInstances(pinRef.current);
+      if (!api) return false;
       const previous = settings;
       setSettings({ ...previous, ...patch });
       try {
@@ -157,13 +167,16 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
           setError(null);
         }
         announce();
+        return true;
       } catch (err) {
-        if (!aliveRef.current) return;
-        setSettings(previous);
-        setError(providerActionMessage(err, "That switch could not be saved."));
+        if (aliveRef.current) {
+          setSettings(previous);
+          setError(providerActionMessage(err, "That switch could not be saved."));
+        }
+        return false;
       }
     },
-    [announce, pin, provider, settings],
+    [announce, provider, settings],
   );
 
   return { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce };
@@ -178,10 +191,14 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
  */
 export function useProviderAccountCounts(enabled = true): Partial<Record<ProviderInstanceProvider, number>> {
   const pin = useSettingsReadPin();
+  // The effect reads the pin through a ref and restarts only when its key changes.
+  const pinKey = pin?.key ?? null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const [counts, setCounts] = useState<Partial<Record<ProviderInstanceProvider, number>>>({});
 
   useEffect(() => {
-    const api = enabled ? pinnedProviderInstances(pin) : null;
+    const api = enabled ? pinnedProviderInstances(pinRef.current) : null;
     if (!api) return;
     let cancelled = false;
     void (async () => {
@@ -203,7 +220,7 @@ export function useProviderAccountCounts(enabled = true): Partial<Record<Provide
     return () => {
       cancelled = true;
     };
-  }, [enabled, pin]);
+  }, [enabled, pinKey]);
 
   return counts;
 }
@@ -219,6 +236,9 @@ export function useDefaultProviderInstance(provider: ProviderInstanceProvider): 
   reload: () => Promise<void>;
 } {
   const pin = useSettingsReadPin();
+  // Callbacks read the pin through a ref: one rebuilt with the same key changes nothing.
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const [instance, setInstance] = useState<ProviderInstance | null>(null);
   const [bridgeMissing, setBridgeMissing] = useState(false);
   const aliveRef = useRef(true);
@@ -231,7 +251,7 @@ export function useDefaultProviderInstance(provider: ProviderInstanceProvider): 
   }, []);
 
   const reload = useCallback(async () => {
-    const api = pinnedProviderInstances(pin);
+    const api = pinnedProviderInstances(pinRef.current);
     if (!api) {
       setBridgeMissing(true);
       return;
@@ -245,11 +265,12 @@ export function useDefaultProviderInstance(provider: ProviderInstanceProvider): 
     } catch {
       // The card falls back to the login command.
     }
-  }, [pin, provider]);
+  }, [provider]);
 
+  const pinKey = pin?.key ?? null;
   useEffect(() => {
     void reload();
-  }, [reload]);
+  }, [reload, pinKey]);
 
   return { instance, bridgeMissing, reload };
 }

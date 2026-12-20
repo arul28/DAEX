@@ -125,8 +125,6 @@ button.ade-onpc-chip:hover { background: var(--kit-hover); color: var(--color-fg
   cursor: pointer;
 }
 .ade-onpc-gap-link:hover { color: var(--color-fg); text-decoration: underline; }
-.ade-onpc-menu-title { padding: 4px 8px 6px; font-size: 11.5px; color: var(--kit-text-3); }
-.ade-onpc-menu-note { font-size: 11px; color: var(--kit-text-3); }
 .ade-onpc-chip-name {
   overflow: hidden;
   text-overflow: ellipsis;

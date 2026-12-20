@@ -12,21 +12,18 @@
 import { BRAND } from "../../../../../shared/brand";
 import type { ProviderLoginKeyringStore } from "../../../../../shared/types/providerLogins";
 import { confirmDialog } from "../../../ui/dialog";
+import { keyringWords } from "./adeCloudSignInModel";
 
 type Store = ProviderLoginKeyringStore | null | undefined;
 
-/** Whether reading this store can make the OS ask the person. */
-export function keyringAsks(store: Store): boolean {
-  return store === "keychain" || store === "keyring";
+/** Whether reading this store can make the OS ask the person (`KEYRING_WORDS.asks`). */
+export function keyringAsks(store: Store): store is ProviderLoginKeyringStore {
+  return keyringWords(store).asks !== "";
 }
 
-/** One sentence for a confirm that already asks something else; "" when the store never asks. */
+/** One sentence for a confirm that already asks something else (`KEYRING_WORDS.askLine`); "" when the store never asks. */
 export function keyringAskLine(store: Store): string {
-  return store === "keychain"
-    ? "On this Mac, macOS may ask you to allow it first: only continue if you're at this Mac."
-    : store === "keyring"
-      ? "Your keyring may ask you to unlock it first: only continue if you're at this computer."
-      : "";
+  return keyringWords(store).askLine;
 }
 
 /** "Are you at this Mac?" before a read that can prompt; true at once when the store never asks. */

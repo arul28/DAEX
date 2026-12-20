@@ -6,18 +6,15 @@ import { BRAND } from "../../../../../shared/brand";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { ipcErrorMessage } from "../../../../lib/format";
 import { showToast } from "../../../app/toast/toastStore";
-import { outlineButton } from "../../../lanes/laneDesignTokens";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { signInMachineWords } from "../signInSheetParts";
 import { answerChange } from "./useAccountComputers";
 
-export function SignOutHere({ provider, slot = null, label, compact = false, onDone }: {
+export function SignOutHere({ provider, slot = null, label, onDone }: {
   provider: ProviderLoginProvider;
   /** Pi: the model provider. */
   slot?: string | null;
   label: string;
-  /** The small button of a card's header. */
-  compact?: boolean;
   onDone: () => void;
 }) {
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
@@ -49,9 +46,8 @@ export function SignOutHere({ provider, slot = null, label, compact = false, onD
       disabled={busy}
       aria-busy={busy || undefined}
       onClick={() => void signOut()}
-      className={compact ? "kit-btn" : undefined}
-      data-size={compact ? "sm" : undefined}
-      style={compact ? undefined : outlineButton({ height: 28, padding: "0 12px", fontSize: 12 })}
+      className="kit-btn"
+      data-size="sm"
     >
       <SignOut size={13} /> {busy ? "Signing out…" : "Sign out"}
     </button>

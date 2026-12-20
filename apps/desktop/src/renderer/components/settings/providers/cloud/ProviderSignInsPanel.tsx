@@ -5,16 +5,14 @@
  * asks the computer) and, on one computer, its "Sign out". A sign-in started
  * from there opens under the header (`signIn`).
  *
- * - On the page of one of several computers (`useProvidersPlace`), only the
- *   accounts that computer is signed in with.
  * - A row the DAEX account has a copy of has a menu to remove that copy, unless
  *   its list of computers has "Sign out everywhere"; on a
  *   cloud computer's page it can also be picked for DAEX Cloud (the choice is
  *   account-wide). A row with no copy (a GitHub CLI login, a saved key) has no
  *   actions here.
- * - Antigravity on a person's own computer: its OS keyring state (the
- *   Keychain, Credential Manager or the keyring), with "Allow on this
- *   computer" only on this computer's own page.
+ * - Antigravity on a person's own computer: a login only its OS keyring has
+ *   (the Keychain, Credential Manager or the keyring) gets "Show account" or
+ *   "Use on other computers" on This computer's row only.
  * - Copilot signs in with the GitHub login, which Settings › Integrations
  *   manages: here it is only shown.
  *
@@ -29,7 +27,7 @@ import type { ProviderLoginProvider, ProviderLoginStatus } from "../../../../../
 import { COLORS, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
 import { useProvidersPlace, useSettingsMachineScope } from "../../SettingsMachineScope";
 import { signInMachineWords } from "../signInSheetParts";
-import { COPILOT_REPO_LINE, keyringAllowWords } from "./adeCloudSignInModel";
+import { COPILOT_REPO_LINE, keyringWords } from "./adeCloudSignInModel";
 import { inUseCard, previousPick, signInCardGroups, signInCopies, type SignInCardModel } from "./adeCloudPageModel";
 import { confirmRemoveSignIn, confirmUseOnCloud, useSignInWrites } from "./signInWrites";
 import { useAllowAntigravityKeychain } from "./useAllowKeychain";
@@ -40,9 +38,9 @@ import { useThisComputerPin } from "./useAdeCloudSignIns";
 import { useAccountMachineNames, withMachineNames } from "./useAccountMachineNames";
 import { BRAND } from "../../../../../shared/brand";
 import { formatPiProviderLabel } from "../../../../../shared/modelRegistry";
-import { AccountPlaces, AccountRows, AskComputersButton, SAVED_ONLY, type AccountsWhere } from "../computers/AccountPlaces";
+import { AccountPlaces, AccountRows, AskComputersButton, choosesComputers, SAVED_ONLY, type AccountsWhere } from "../computers/AccountPlaces";
 import { picksComputers } from "../computers/AccountComputersMenu";
-import { accountTitle, computerRow, countedAccounts, originNames, type LiveSignIn, type SignInComputer } from "../computers/computerSignInsModel";
+import { countedAccounts, type SignInComputer } from "../computers/computerSignInsModel";
 import { CardOverflowMenu } from "./accountCardParts";
 import { NoticeBadge } from "../../../ui/notice/NoticeParts";
 
@@ -55,7 +53,6 @@ export function ProviderSignInsPanel({
   actions = null,
   onSignInEach = null,
   where = null,
-  live,
 }: {
   provider: ProviderLoginProvider;
   providerLabel: string;
@@ -67,14 +64,11 @@ export function ProviderSignInsPanel({
   onSignInEach?: ((computers: readonly SignInComputer[]) => void) | null;
   /** The computers each account is on. */
   where?: AccountsWhere | null;
-  /** The provider's own answer on the page's computer. */
-  live: LiveSignIn | null;
 }) {
-  const { machineId, pin, isThisMachine, machineName } = useSettingsMachineScope();
+  const { pin, isThisMachine, machineName } = useSettingsMachineScope();
   const place = useProvidersPlace();
-  const oneComputer = place === "computer";
   /** The computers an account can be put on, when there is more than one. */
-  const choose = place === "everywhere" && where && where.computers.length > 1 ? { where, ...(onSignInEach ? { onSignIn: onSignInEach } : {}) } : null;
+  const choose = choosesComputers(place, where) ? { where, ...(onSignInEach ? { onSignIn: onSignInEach } : {}) } : null;
   const pageKey = pin?.key ?? null;
   const { accountPin, keyringIsThisComputer } = useThisComputerPin();
   const { held, hold } = useHeldWrites();
@@ -108,26 +102,17 @@ export function ProviderSignInsPanel({
   );
   const now = Date.now();
   const groups = useMemo(
-    // One computer's own page has that computer's copy, and a cloud one picks which it uses: each is its own there.
-    () => signInCardGroups(provider, account, held, now, { oneUnnamed: !oneComputer && status?.thisComputer.cloudComputer !== true }),
+    // A cloud computer picks which copy it uses: each is its own there.
+    () => signInCardGroups(provider, account, held, now, { oneUnnamed: status?.thisComputer.cloudComputer !== true }),
     // `now` changes every render; the cards only need it when a read lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [account, held, oneComputer, provider, status],
+    [account, held, provider, status],
   );
 
   const row = status?.providers.find((entry) => entry.provider === provider) ?? null;
   // A provider the account doesn't carry (Muse) has no copies to manage: only where it is signed in.
   const carried = status != null && row?.carry === "carried";
-  // One computer's own page: what that computer itself is signed in with, from its own read.
-  const computer: SignInComputer = { id: machineId, name: machineName, kind: isThisMachine ? "this" : "own", online: true, lastSeenAt: null, machineKey: null, platform: "unknown" };
-  const hereNow = oneComputer && status
-    ? computerRow(provider, computer, { state: "ok", status, instances: null }, status, originNames(machineNames), now, live).held
-    : [];
-  const heldAs = (card: SignInCardModel) => hereNow.find((entry) => entry.keys.some((key) => card.keys.includes(key)));
-  const cards = (carried ? groups.flatMap((group) => group.cards) : [])
-    .filter((card) => !oneComputer || heldAs(card) != null);
-  // A sign-in the account has no copy of.
-  const uncopied = hereNow.filter((entry) => !cards.some((card) => heldAs(card) === entry));
+  const cards = carried ? groups.flatMap((group) => group.cards) : [];
   const cloudComputer = status?.thisComputer.cloudComputer === true;
   // Show the Keychain footer when Antigravity holds an uncopied OS-keyring
   // login (`os_store`) OR was previously copied from the keyring (`allowedAt`
@@ -147,12 +132,12 @@ export function ProviderSignInsPanel({
   // Keep active accounts (on at least one computer) above saved-only unused copies.
   const activeCards = where ? cards.filter((card) => (accountOf(card)?.places.length ?? 0) > 0) : cards;
   const unusedCards = where ? cards.filter((card) => (accountOf(card)?.places.length ?? 0) === 0) : [];
-  const accountCount = where ? countedAccounts(where.accounts).length : cards.length + uncopied.length;
+  const accountCount = where ? countedAccounts(where.accounts).length : cards.length;
   // Nothing to show: no sign-in to offer, no account anywhere, no keyring to allow.
-  if (!signIn && !actions && !where && !cards.length && !uncopied.length && !keychain && !unreadableKey) return null;
+  if (!signIn && !actions && !where && !cards.length && !keychain && !unreadableKey) return null;
 
   const machineWords = signInMachineWords(isThisMachine, machineName);
-  const keyringWords = keyringAllowWords(keychain?.store);
+  const allowWords = keyringWords(keychain?.store);
   // A login only this computer's OS store has, with no copy in the account. Its
   // row carries the one click that reads it and saves it to the account:
   // "Show account" while DAEX can't name it, "Use on other computers" once agy
@@ -163,15 +148,11 @@ export function ProviderSignInsPanel({
   const keychainRow = canCopyKeychain && where
     ? where.accounts.find((entry) => keychainHere(entry) && entry.places.some((place) => place.own && place.computer.kind === "this")) ?? null
     : null;
-  // One computer's own list: its login has no account row, so the button goes on the sign-in's own row.
-  const keychainUncopied = canCopyKeychain && !where ? uncopied.find(keychainHere) ?? null : null;
-  const keychainNamed = keychainRow ? keychainRow.named : keychainUncopied?.name != null;
-  const promptWords = keychain?.store === "keychain" ? " macOS asks you to allow it first."
-    : keychain?.store === "keyring" ? " Your keyring may ask you to unlock it."
-      : "";
+  const keychainNamed = keychainRow?.named === true;
+  const promptWords = allowWords.asks ? ` ${allowWords.asks}` : "";
   const keychainWords = keychainNamed
-    ? `Kept in ${keyringWords.where}. To use it on your other computers too, ${BRAND.NAME} saves a copy to your ${BRAND.NAME} account.${promptWords}`
-    : `Kept in ${keyringWords.where}, which ${BRAND.NAME} opens only when you ask. Show account saves it to your ${BRAND.NAME} account, so you see the email and your other computers can use it.${promptWords}`;
+    ? `Kept in ${allowWords.where}. To use it on your other computers too, ${BRAND.NAME} saves a copy to your ${BRAND.NAME} account.${promptWords}`
+    : `Kept in ${allowWords.where}, which ${BRAND.NAME} opens only when you ask. Show account saves it to your ${BRAND.NAME} account, so you see the email and your other computers can use it.${promptWords}`;
   const keychainLabel = keychainNamed ? "Use on other computers" : "Show account";
   const keychainButton = canCopyKeychain ? (
     <button
@@ -180,14 +161,14 @@ export function ProviderSignInsPanel({
       data-size="sm"
       disabled={allowing}
       aria-busy={allowing || undefined}
-      aria-label={keyringWords.aria}
+      aria-label={allowWords.aria}
       onClick={() => allow(keychain?.store)}
     >
-      {allowing ? keyringWords.waiting : keychainLabel}
+      {allowing ? allowWords.waiting : keychainLabel}
     </button>
   ) : null;
-  // The box under the list: a copy is in the account ("Copy again"), or one computer's list with no row for the button.
-  const keychainBox = keychain != null && (keychain.allowedAt != null || (canCopyKeychain && !where && !keychainUncopied));
+  // The box under the list: a copy is in the account ("Copy again"), or a list with no computers for the button's row.
+  const keychainBox = keychain != null && (keychain.allowedAt != null || (canCopyKeychain && !where));
   const inUseHere = (card: SignInCardModel): boolean => {
     if (!cloudComputer) return row?.local.key != null && card.keys.includes(row.local.key);
     const applied = (status?.applied ?? []).find((entry) => entry.place === card.place);
@@ -216,7 +197,6 @@ export function ProviderSignInsPanel({
    * card names.
    */
   const removable = (card: SignInCardModel): SignInCardModel[] => {
-    if (oneComputer) return signInCopies(card, account, now).filter((copy) => heldAs(card)?.keys.includes(copy.key));
     return card.named || card.keys.length === 1 ? [card] : signInCopies(card, account, now);
   };
   /** "This computer" is the one in front of the person; the read is of the page's. */
@@ -229,7 +209,7 @@ export function ProviderSignInsPanel({
     const group = provider === "pi" ? formatPiProviderLabel(card.slot) : null;
     const title = card.named ? [card.title, group].filter(Boolean).join(" · ") : group ?? (card.expiredLine ? "Sign-in" : card.title);
     // Pi holds one sign-in per model provider, and its local state names only one of them.
-    const here = oneComputer || inUseHere(card) || places.some((place) => place.computer.id === where?.computerId);
+    const here = inUseHere(card) || places.some((place) => place.computer.id === where?.computerId);
     const pick = choose && accountHere && picksComputers(provider, accountHere) ? { ...choose, account: accountHere } : null;
     // Its list of computers has "Sign out everywhere", which takes the saved copy too.
     const endsInList = pick != null && provider !== "copilot" && status != null && status.thisComputer.capture !== "off";
@@ -256,10 +236,10 @@ export function ProviderSignInsPanel({
         unused={unused}
         places={places}
         choose={pick}
-        note={heldAs(card)?.how ?? (where && !places.length ? SAVED_ONLY : null)}
+        note={where && !places.length ? SAVED_ONLY : null}
         badge={(
           <>
-            {here && !where && !oneComputer && cards.length > 1 ? <NoticeBadge tone="accent">In use here</NoticeBadge> : null}
+            {here && !where && cards.length > 1 ? <NoticeBadge tone="accent">In use here</NoticeBadge> : null}
             {card.expiredLine ? <NoticeBadge tone="warning">Expired</NoticeBadge> : null}
           </>
         )}
@@ -370,18 +350,7 @@ export function ProviderSignInsPanel({
           choose={choose}
           extra={keychainRow ? (entry) => (entry === keychainRow ? { actions: keychainButton, subtitle: keychainWords } : null) : null}
         >
-          {activeCards.length || uncopied.length ? [...uncopied.map((entry) => (
-            <AccountPlaces
-              key={entry.id}
-              provider={provider}
-              account={accountTitle(entry)}
-              title={accountTitle(entry)}
-              subtitle={entry === keychainUncopied ? keychainWords : entry.note}
-              places={[]}
-              note={entry.how}
-              actions={entry === keychainUncopied ? keychainButton : null}
-            />
-          )), ...activeCards.map((card) => renderCard(card, false))] : null}
+          {activeCards.length ? activeCards.map((card) => renderCard(card, false)) : null}
         </AccountRows>
         {unusedCards.length ? (
           <div className="ade-onpc-saved-group">
@@ -404,12 +373,12 @@ export function ProviderSignInsPanel({
                 type="button"
                 disabled={allowing}
                 aria-busy={allowing || undefined}
-                aria-label={keyringWords.aria}
+                aria-label={allowWords.aria}
                 onClick={() => allow(keychain?.store)}
                 style={outlineButton({ height: 28, padding: "0 11px", fontSize: 12 })}
               >
                 {/* A copy is in the account: copying again is only for a newer sign-in here. */}
-                {allowing ? keyringWords.waiting : keychain.allowedAt ? "Copy again" : keychainLabel}
+                {allowing ? allowWords.waiting : keychain.allowedAt ? "Copy again" : keychainLabel}
               </button>
             ) : null}
           </div>

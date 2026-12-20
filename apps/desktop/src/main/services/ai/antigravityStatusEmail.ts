@@ -8,11 +8,17 @@
  * Only DAEX's pinned agy (never a download), one call at a time, about 0.2 s.
  * The answer is kept for the keyring item it describes (macOS: its creation
  * time) and the auth cache's generation (a sign-in or sign-out here), and for
- * ten minutes at most.
+ * ten minutes at most (a minute where the item has no creation time, and for
+ * a lookup agy did not answer). Past that, the same login's address shows at
+ * once while agy is asked again, so it never blinks out. A status read waits
+ * for a first answer at most 3 s; an answer after that notifies open pages.
  */
 import os from "node:os";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
+import { captureProblem } from "../../../shared/sentry/capture";
+import { notifyProviderLoginsChanged } from "../providerLogins/providerLoginHooks";
 import { runReapedCommand } from "../shared/runReapedCommand";
+import { withTimeout } from "../shared/withTimeout";
 import { resolveAcpExecutable } from "./acpExecutables";
 import {
   antigravityAuthGeneration,
@@ -22,57 +28,105 @@ import {
 } from "./antigravityAuth";
 
 const CACHE_MS = 10 * 60_000;
+/**
+ * A minute: for a lookup agy gave no answer to (none pinned yet, a timeout, a
+ * crash), and where the keyring item has no creation time (Windows, Linux), so
+ * a login changed outside DAEX can't be told apart from the one asked about.
+ */
+const SHORT_MS = 60_000;
 const TIMEOUT_MS = 8_000;
+/** How long a status read waits for agy's first answer about a login. */
+const WAIT_MS = 3_000;
 const SIGNED_IN_AS = /^Signed in as (\S+?@\S+?)(?: \(|\.?\s*$)/m;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** The address in `agy login --status`'s answer, or null when it names none. */
-export function parseAntigravityStatusEmail(stdout: string): string | null {
+function parseAntigravityStatusEmail(stdout: string): string | null {
   const email = SIGNED_IN_AS.exec(stdout)?.[1]?.trim() ?? "";
   return EMAIL.test(email) ? email : null;
 }
 
-type Entry = { at: number; generation: number; itemAt: number | null; email: string | null };
+/** Which login an answer is about: the auth cache's generation and the keyring item's creation time. */
+type Login = { generation: number; itemAt: number | null };
+/** `answered`: whether agy answered at all. */
+type Entry = Login & { at: number; ttlMs: number; email: string | null; answered: boolean };
+/** `announce`: a caller stopped waiting with no address, so an address that comes later is news. */
+type Lookup = Login & { call: Promise<string | null>; announce: boolean };
 let cache: Entry | null = null;
-let inFlight: Promise<string | null> | null = null;
+let inFlight: Lookup | null = null;
 
-function fresh(entry: Entry | null): entry is Entry {
-  return entry != null
-    && Date.now() - entry.at < CACHE_MS
-    && entry.generation === antigravityAuthGeneration()
-    && entry.itemAt === peekAntigravityKeyringCreatedAtMs();
+function currentLogin(): Login {
+  return { generation: antigravityAuthGeneration(), itemAt: peekAntigravityKeyringCreatedAtMs() };
 }
 
-/** The last answer while it still describes this sign-in, without asking agy. */
-export function peekAntigravityStatusEmail(): string | null {
-  return fresh(cache) ? cache.email : null;
+function sameLogin(left: Login, right: Login): boolean {
+  return left.generation === right.generation && left.itemAt === right.itemAt;
 }
 
-/** agy's answer, from the cache while it still holds. Null: a key method, no pinned agy, or no address. */
-export function antigravityStatusEmail(): Promise<string | null> {
-  if (fresh(cache)) return Promise.resolve(cache.email);
-  if (inFlight) return inFlight;
-  const generation = antigravityAuthGeneration();
-  const itemAt = peekAntigravityKeyringCreatedAtMs();
-  const call = (async (): Promise<string | null> => {
-    const method = readAntigravitySettings(process.env).method;
-    // A Gemini API key or Agent Platform login has no Google account.
-    if (method === "gemini-api-key" || method === "agent-platform") return null;
-    const resolved = resolveAcpExecutable("antigravity");
-    if (resolved.source === "fallback-command" || !resolved.path) return null;
-    const result = await runReapedCommand(resolved.path, [...(resolved.args ?? []), "login", "--status"], {
-      cwd: os.tmpdir(),
-      env: { ...antigravityCredentialEnv(process.env, method), ...providerSelfUpdateEnv("antigravity") },
-      timeoutMs: TIMEOUT_MS,
-      maxBuffer: 64 * 1024,
-    });
-    return result.exitCode === 0 ? parseAntigravityStatusEmail(result.stdout) : null;
-  })().catch(() => null);
-  inFlight = call;
-  void call.then((email) => {
-    if (inFlight === call) inFlight = null;
-    // A sign-in or sign-out while agy answered: that answer is about the old one.
-    if (generation === antigravityAuthGeneration()) cache = { at: Date.now(), generation, itemAt, email };
+/** agy's answer: the address, or null, and whether agy answered at all ("not signed in" is an answer). */
+async function askAgy(): Promise<{ email: string | null; answered: boolean }> {
+  const method = readAntigravitySettings(process.env).method;
+  // A Gemini API key or Agent Platform login has no Google account.
+  if (method === "gemini-api-key" || method === "agent-platform") return { email: null, answered: true };
+  const resolved = resolveAcpExecutable("antigravity");
+  if (resolved.source === "fallback-command" || !resolved.path) return { email: null, answered: false };
+  const result = await runReapedCommand(resolved.path, [...(resolved.args ?? []), "login", "--status"], {
+    cwd: os.tmpdir(),
+    env: { ...antigravityCredentialEnv(process.env, method), ...providerSelfUpdateEnv("antigravity") },
+    timeoutMs: TIMEOUT_MS,
+    maxBuffer: 64 * 1024,
   });
-  return call;
+  // A null exit code: agy never started, timed out or overran the buffer.
+  if (result.exitCode === null) return { email: null, answered: false };
+  return { email: result.exitCode === 0 ? parseAntigravityStatusEmail(result.stdout) : null, answered: true };
+}
+
+/**
+ * Asks agy about `login`. A sign-in or sign-out here meanwhile drops the
+ * answer: it is neither kept nor returned. `known`: the address agy last gave
+ * for this login, which callers have while this lookup runs.
+ */
+function lookUp(login: Login, known: string | null): Lookup {
+  const lookup: Lookup = { ...login, call: Promise.resolve(null), announce: false };
+  lookup.call = askAgy()
+    .catch((error: unknown) => {
+      captureProblem("Antigravity account lookup (agy login --status) failed", {
+        tags: { provider: "antigravity" },
+        fingerprint: ["antigravity", "status-email"],
+        level: "warning",
+        extra: { error: error instanceof Error ? error.message : String(error) },
+      });
+      return { email: null, answered: false };
+    })
+    .then((answer) => {
+      if (inFlight === lookup) inFlight = null;
+      if (!sameLogin(currentLogin(), login)) return null;
+      // No answer proves nothing: the address agy last gave for this login stays.
+      const email = answer.answered ? answer.email : known;
+      cache = { ...login, at: Date.now(), ttlMs: answer.answered && login.itemAt !== null ? CACHE_MS : SHORT_MS, email, answered: answer.answered };
+      // Callers had another address meanwhile, or stopped waiting for one: an open page reads again.
+      if (email !== known && (known !== null || lookup.announce)) notifyProviderLoginsChanged();
+      return email;
+    });
+  inFlight = lookup;
+  return lookup;
+}
+
+/**
+ * agy's name for the Antigravity login here. From the cache while it holds;
+ * past its time, the same login's last address at once while agy is asked
+ * again. With no address yet, waits for agy at most `WAIT_MS`, and not at all
+ * when agy didn't answer last time; an address that comes later makes open
+ * pages read again. Null: a key method, no pinned agy, or no address.
+ */
+export async function antigravityStatusEmail(): Promise<string | null> {
+  const login = currentLogin();
+  const last = cache && sameLogin(cache, login) ? cache : null;
+  if (last && Date.now() - last.at < last.ttlMs) return last.email;
+  // A lookup started before a sign-in or sign-out here is about the old login.
+  const lookup = inFlight && sameLogin(inFlight, login) ? inFlight : lookUp(login, last?.email ?? null);
+  if (last?.email != null) return last.email;
+  const email = last && !last.answered ? null : await withTimeout(lookup.call, WAIT_MS);
+  if (email === null) lookup.announce = true;
+  return email;
 }
