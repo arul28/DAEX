@@ -81,9 +81,13 @@ export function getCachedFileContent(
   return entry.content;
 }
 
-/** The payload is the whole file, so comparing it compares the file. */
+/**
+ * The payload is the whole file, byte for byte, so comparing it compares the
+ * file. Text decoded from another encoding is not: a lossy decode can map
+ * different bytes to the same characters.
+ */
 function holdsWholeFile(content: FileContent): boolean {
-  return !content.contentOmitted && !content.isPartial;
+  return !content.contentOmitted && !content.isPartial && !content.textDecoding;
 }
 
 /**
