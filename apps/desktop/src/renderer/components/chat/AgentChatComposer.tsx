@@ -698,6 +698,17 @@ function isMacPasteShortcut(event: PasteShortcutEvent): boolean {
   );
 }
 
+/**
+ * Whether a paste brings text the editor inserts: plain text, or markup with
+ * words in it from an app that offers only HTML. Markup with only an `<img>` is
+ * not text, so a copied picture still gets the clipboard-image fallback.
+ */
+function pasteCarriesText(data: DataTransfer): boolean {
+  if (data.getData("text/plain")) return true;
+  const html = data.getData("text/html");
+  return Boolean(html && new DOMParser().parseFromString(html, "text/html").body.textContent?.trim());
+}
+
 /** Cancel the macOS clipboard-image fallback that Cmd+V armed, if it is pending. */
 function disarmClipboardImagePasteFallback(timerRef: { current: number | null }): void {
   if (timerRef.current == null) return;
@@ -8340,7 +8351,7 @@ function AgentChatComposerImpl({
     // fallback puts an uploading chip at the caret from before the paste, finds
     // no image, and removes it with the caret still there: left of the link or
     // text just pasted.
-    if (clipboardImagePasteFallbackTimerRef.current != null && event.clipboardData.getData("text/plain")) {
+    if (clipboardImagePasteFallbackTimerRef.current != null && pasteCarriesText(event.clipboardData)) {
       disarmClipboardImagePasteFallback(clipboardImagePasteFallbackTimerRef);
     }
     // Runs before the attachment gate: pasting a chip is text, not an upload,
