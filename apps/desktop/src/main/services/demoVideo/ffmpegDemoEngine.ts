@@ -1073,7 +1073,9 @@ async function transcodeH264DemoRawToTimedJpeg(args: {
   signal?: AbortSignal;
   logger: Logger | null;
 }): Promise<void> {
-  const writer = await createDemoRawWriter(args.outputPath);
+  // Ephemeral scratch file deleted in `finally`; do not cap at RECORDING_MAX_RAW_BYTES
+  // because a <2 GB H.264 stream can expand past 2 GB when decoded to JPEG.
+  const writer = await createDemoRawWriter(args.outputPath, { maxBytes: Number.MAX_SAFE_INTEGER });
   let pending: Buffer = Buffer.alloc(0);
   let frameIndex = 0;
   const emitJpeg = (jpeg: Buffer): void => {
