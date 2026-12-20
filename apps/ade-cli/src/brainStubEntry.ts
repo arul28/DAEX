@@ -94,7 +94,7 @@ function isFastPathCandidateArgv(argv: readonly string[]): boolean {
   while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
   if (argv[i] === "--socket" && typeof argv[i + 1] === "string") i += 2;
   while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
-  if (["apple", "android", "screen", "browser", "app-control", "screen-control", "copilot"].includes(argv[i] ?? "")) {
+  if (["apple", "android", "screen", "browser", "app-control", "screen-control"].includes(argv[i] ?? "")) {
     let j = i + 1;
     while (j < argv.length && (argv[j] === "--text" || argv[j] === "--json")) j += 1;
     if ([

@@ -138,7 +138,7 @@ it("broadens localCuaCall across surfaces with flexible --text/--json placement 
     call: { domain: "app_control", action: "agentClick", args: { x: 10, y: 10, toX: 100, toY: 100, dragPath: [{ x: 10, y: 10 }, { x: 100, y: 100 }] } },
   });
   expect(localCuaCall(["screen-control", "click", "--on", "Save", "--text"], "lane-1", "chat-1")).toMatchObject({
-    text: true, call: { domain: "copilot", action: "input", args: { op: "click", onText: "Save" } },
+    text: true, call: { domain: "screen_control", action: "input", args: { op: "click", onText: "Save" } },
   });
 
   // Safety fallbacks: conflicting flags, unknown flags, --local, --device

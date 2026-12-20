@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Chaos Engine v4 NoMac Cloud Mac Orchestrator:
 // - Enforces native binary freshness gate (refuses stale `ade-notch-helper`!)
-// - Packs real `LiveControlSession` + `createCopilotService` + `runHybridCuaGoal` +
+// - Packs real `LiveControlSession` + `createScreenControlService` + `runHybridCuaGoal` +
 //   `CanaryChat.swift` + `os-chaos-monkey` + `receiver-oracle` + `human-chaos-sim` +
 //   16 persistent multi-turn Chaos v4 sessions + procedural 4-axis fuzzer
 // - Runs on EPHEMERAL NoMac Cloud Mac (`access.drive = "none"`), ALWAYS terminates in `finally`!
@@ -120,7 +120,7 @@ async function packV4Tarball(dryRun) {
     const built = await esbuild.build({
       stdin: {
         contents: `
-          export { createCopilotService, invalidateActiveCopilotForChat } from "./apps/desktop/src/main/services/cua/copilot/copilotService";
+          export { createScreenControlService, invalidateActiveScreenControlForChat } from "./apps/desktop/src/main/services/cua/screenControl/screenControlService";
           export { LiveControlSession, classifyUserUtterance } from "./apps/desktop/src/main/services/cua/live/liveControlSession";
           export { runFastCuaGoal, formatWindowsSummary, formatBrowserTabsSummary, verifyBatchPostConditions } from "./apps/desktop/src/main/services/cua/live/fastCuaLoop";
           export { runSoloLiveCuaGoal } from "./apps/desktop/src/main/services/cua/live/soloLiveCuaLoop";

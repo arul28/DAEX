@@ -2,7 +2,7 @@
 // Fast, reusable NoMac Cloud Mac CUA Chaos Bench orchestrator.
 //
 // Packs DAEX's local `ade-notch-helper` + esbuild-bundled CUA stack
-// (`fastCuaLoop`, `voiceFastTools`, `semanticResolver`, `fastVisualGrounder`, `copilotService`)
+// (`fastCuaLoop`, `voiceFastTools`, `semanticResolver`, `fastVisualGrounder`, `screenControlService`)
 // + `chaos-web-server.mjs` + `chaos-scenarios.mjs` + `remote-runner.mjs` + `bench-vision-helper.swift`
 // into one compressed tarball, boots an EPHEMERAL NoMac Cloud Mac (`access.drive = "none"`,
 // no label, zero persistent drive), passes `GEMINI_API_KEY` strictly via runtime job env
@@ -128,7 +128,7 @@ async function packBenchTarball(dryRun) {
     const built = await esbuild.build({
       stdin: {
         contents: `
-          export { createCopilotService, invalidateActiveCopilotForChat } from "./apps/desktop/src/main/services/cua/copilot/copilotService";
+          export { createScreenControlService, invalidateActiveScreenControlForChat } from "./apps/desktop/src/main/services/cua/screenControl/screenControlService";
           export { runFastCuaGoal, formatWindowsSummary, verifyBatchPostConditions, normalizeKeyName } from "./apps/desktop/src/main/services/cua/live/fastCuaLoop";
           export { runSoloLiveCuaGoal } from "./apps/desktop/src/main/services/cua/live/soloLiveCuaLoop";
           export { runHybridCuaGoal } from "./apps/desktop/src/main/services/cua/live/cuaHybridOrchestrator";

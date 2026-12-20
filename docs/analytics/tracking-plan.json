@@ -593,16 +593,16 @@
       ]
     },
     {
-      "name": "copilot_session",
+      "name": "screen_control_session",
       "platforms": [
         "runtime"
       ],
-      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "owner": "apps/desktop/src/main/services/cua/screenControl/screenControlTelemetry.ts",
       "source": "desktop_policy",
       "purpose": "One co-pilot session on the person's own screen: how it ended, how long it ran, its steps, and the countdowns that went on or were refused. Never screen text, labels, app names, goals or positions.",
       "properties": [
-        "copilot_mode",
-        "copilot_end_reason",
+        "screen_control_mode",
+        "screen_control_end_reason",
         "duration_ms",
         "step_count",
         "review_allowed_count",
@@ -610,29 +610,29 @@
       ]
     },
     {
-      "name": "copilot_brake",
+      "name": "screen_control_brake",
       "platforms": [
         "runtime"
       ],
-      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "owner": "apps/desktop/src/main/services/cua/screenControl/screenControlTelemetry.ts",
       "source": "desktop_policy",
       "purpose": "The person's hand stopped the co-pilot. latency_ms is the time from the operating system's input event to the closed latch, which must stay under 16 ms.",
       "properties": [
-        "copilot_mode",
+        "screen_control_mode",
         "brake_cause",
         "latency_ms"
       ]
     },
     {
-      "name": "copilot_annotation",
+      "name": "screen_control_annotation",
       "platforms": [
         "runtime"
       ],
-      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "owner": "apps/desktop/src/main/services/cua/screenControl/screenControlTelemetry.ts",
       "source": "desktop_policy",
       "purpose": "Drawings of one co-pilot session, one event per kind with call_count.",
       "properties": [
-        "copilot_mode",
+        "screen_control_mode",
         "annotation_kind",
         "call_count"
       ]

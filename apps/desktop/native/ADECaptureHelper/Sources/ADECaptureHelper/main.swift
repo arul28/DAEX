@@ -530,9 +530,9 @@ if CommandLine.arguments.dropFirst().first == "--local-perception-v1" {
     PerceptionWorker().run()
     exit(0)
 }
-if CommandLine.arguments.dropFirst().first == "--copilot-brake-v1" {
-    // The co-pilot's brake. Never start the gesture monitor or AppKit.
-    CopilotBrake(simulated: CommandLine.arguments.contains("--simulate")).run()
+if CommandLine.arguments.dropFirst().first == "--screen-control-brake-v1" {
+    // The screen control's brake. Never start the gesture monitor or AppKit.
+    ScreenControlBrake(simulated: CommandLine.arguments.contains("--simulate")).run()
     exit(0)
 }
 

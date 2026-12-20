@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { createCopilotService, invalidateActiveCopilotForChat } from "../../apps/desktop/src/main/services/cua/copilot/copilotService";
+import { createScreenControlService, invalidateActiveScreenControlForChat } from "../../apps/desktop/src/main/services/cua/screenControl/screenControlService";
 import { LocalPerceptionService } from "../../apps/desktop/src/main/services/cua/perception/localPerceptionService";
 import { formatWindowsSummary, type FastCuaTraceEvent } from "../../apps/desktop/src/main/services/cua/live/fastCuaLoop";
 import type { HybridCuaExecutionMode } from "../../apps/desktop/src/main/services/cua/live/cuaHybridOrchestrator";
@@ -24,7 +24,7 @@ import {
 import { createCuaMotorClient, type CuaMotorClient } from "../../apps/desktop/src/main/services/cua/live/cuaMotorClients";
 import type { ImageEncodeOptions } from "../../apps/desktop/src/main/services/cua/live/setOfMarks";
 import { VOICE_FAST_SYSTEM_PROMPT, VOICE_FAST_TOOLS } from "../../apps/desktop/src/main/services/cua/live/voiceFastTools";
-import type { CopilotLook, CopilotLookScope } from "../../apps/desktop/src/shared/types/cuaCopilot";
+import type { ScreenControlLook, ScreenControlLookScope } from "../../apps/desktop/src/shared/types/cuaScreenControl";
 
 const DEFAULT_LAB_DIR = fs.existsSync("/Volumes/Dev")
   ? "/Volumes/Dev/scratch/skydive-lab"
@@ -396,7 +396,7 @@ function encodeSmallJpegFromFile(filePath: string | undefined, maxWidth = 768, q
 /**
  * Perceptual 320x180 RGBA bitmap diff (<4ms): ignores 1-2px blinking cursors while reliably catching
  * even small 20x20px checkboxes/toggles, button fills, tab closes, and window transitions.
- * Accepts pre-read `beforeBytes` so mid-batch PNG rotation in copilotService never causes false positives!
+ * Accepts pre-read `beforeBytes` so mid-batch PNG rotation in screenControlService never causes false positives!
  */
 async function imagesDifferPerceptually(beforePath: string, afterPath: string, beforeBytes?: Buffer): Promise<boolean> {
   try {
@@ -586,7 +586,7 @@ const perception = new LocalPerceptionService({
 const activeHolds = new Map<string, { holdId: string; chatSessionId: string }>();
 let holdCounter = 1;
 
-const copilot = createCopilotService({
+const copilot = createScreenControlService({
   cloud: false,
   skipReview: true, // Lab mode: no amber countdown popups while evaluating raw speed & accuracy
   isScout: (id) => id === LAB_CHAT_ID,
@@ -649,7 +649,7 @@ async function ensureStarted(mode: "drive" | "assist" | "teach" = currentMode, c
   }
 }
 
-let latestObservedLook: CopilotLook | null = null;
+let latestObservedLook: ScreenControlLook | null = null;
 
 function batchMayOverlapPill(args: Parameters<typeof copilot.batch>[1]): boolean {
   if (!pillWin || pillWin.isDestroyed() || !pillWin.isVisible()) return false;
@@ -718,7 +718,7 @@ const liveSession = new LiveControlSession({
     },
     batch: async (args) => {
       // Auto-dodge the floating pill & reply card whenever a click/hover/drag lands under its screen bounds!
-      // Prevents `copilot_target_changed: com.github.Electron holds the target` (Run 12/13 Restream GO LIVE bug)
+      // Prevents `screen_control_target_changed: com.github.Electron holds the target` (Run 12/13 Restream GO LIVE bug)
       // while restoring via `showInactive()` so macOS focus NEVER leaves the target app!
       const shouldDodge = batchMayOverlapPill(args);
       let didHide = false;
@@ -756,7 +756,7 @@ const liveSession = new LiveControlSession({
     },
     ensureStarted: (mode, clearHold) => ensureStarted(mode, clearHold === true),
     invalidateActive: () => {
-      invalidateActiveCopilotForChat(LAB_CHAT_ID);
+      invalidateActiveScreenControlForChat(LAB_CHAT_ID);
     },
   },
   getMode: () => currentMode,
@@ -949,7 +949,7 @@ ipcMain.handle("lab:clearDrawings", async () => {
   return { ok: true };
 });
 
-ipcMain.handle("lab:look", async (_e, scope: CopilotLookScope = "auto") => {
+ipcMain.handle("lab:look", async (_e, scope: ScreenControlLookScope = "auto") => {
   try {
     await ensureStarted(currentMode);
     const t0 = Date.now();

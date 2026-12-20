@@ -139,7 +139,7 @@ import {
   PushRelayRequestError,
 } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import type { ComputerUseOwnerSnapshotArgs } from "../../../shared/types/computerUseArtifacts";
-import { buildCopilotDomainService } from "../cua/copilot/copilotActionDomain";
+import { buildScreenControlDomainService } from "../cua/screenControl/screenControlActionDomain";
 import { buildMacDesktopDomainService } from "../macDesktop/macDesktopActionDomain";
 import { buildAndroidDomainService } from "../android/androidActionDomain";
 import { normalizeExternalSessionDetailArgs } from "../externalSessions/externalSessionDetail";
@@ -7180,7 +7180,7 @@ export function getAdeActionDomainServices(
     // platform gate live beside the service in `macDesktopActionDomain.ts`.
     mac_desktop: () => toService(buildMacDesktopDomainService(runtime)),
     // A Scout on the person's own screen.
-    copilot: () => toService(buildCopilotDomainService(runtime)),
+    screen_control: () => toService(buildScreenControlDomainService(runtime)),
     // One Android emulator per lane. The argument readers live beside the
     // service in `androidActionDomain.ts`; null service = no domain.
     android_emulator: () => toService(buildAndroidDomainService(runtime)),

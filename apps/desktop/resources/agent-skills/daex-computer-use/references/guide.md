@@ -13,6 +13,6 @@ DAEX was called ADE (`ade …` still works; always invoke `"$DAEX_CLI_PATH"`, or
 | Mac Desktop details (`next:`, global/local plane, documents, moving windows, panels/sheets) | `references/mac-screen-details.md` |
 | Windows Desktop (private vs shared seats, user prompts, Notepad/browsers, proof) | `references/windows-desktop.md` |
 | Linux Desktop (private X display, packages, browsers, Electron, stalled apps) | `references/linux-desktop.md` |
-| Live Screen control on the person's computer (Scouts only: `daex screen-control` / `copilot`) | `references/copilot.md` |
+| Live Screen control on the person's computer (Scouts only: `daex screen-control` / `copilot`) | `references/screen-control.md` |
 | Driving devices on other machines (`daex devices`, `--machine`, remote sync & limits) | `references/other-machines.md` |
 | Proof staging per surface, demo videos, `daex proof step`, `--plain` | `references/proof-staging-and-demos.md` |

@@ -57,7 +57,7 @@ import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import type { Logger } from "../logging/logger";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
-import { invalidateActiveCopilotForChat } from "../cua/copilot/copilotService";
+import { invalidateActiveScreenControlForChat } from "../cua/screenControl/screenControlService";
 import { readVoiceCatalog, startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
 import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
 import { codexServerSupportsAccountVoiceSettings, type CodexAppServerVersion } from "./codexAppServerFeatures";
@@ -274,7 +274,7 @@ export function createCodexVoiceSessions<
   const invalidateVoiceActions = (sessionId: string, reason: "speech_start" | "stop" | "correction"): void => {
     try {
       if (deps.onVoiceInvalidation) deps.onVoiceInvalidation(sessionId, reason);
-      else invalidateActiveCopilotForChat(sessionId);
+      else invalidateActiveScreenControlForChat(sessionId);
     } catch (error) {
       logger.warn("agent_chat.codex_voice_invalidation_failed", { sessionId, reason, error: String(error) });
     }

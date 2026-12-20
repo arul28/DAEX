@@ -6,7 +6,7 @@
 //            human brake persisting across reconnect, stale toolCallCancellation, stale post-capture drop,
 //            negated "do NOT send" trap, unauthorized quit refusal)
 //
-// Drives the REAL `createCopilotService`, REAL `LiveControlSession`, REAL `runFastCuaGoal`, and
+// Drives the REAL `createScreenControlService`, REAL `LiveControlSession`, REAL `runFastCuaGoal`, and
 // REAL `session-invariants.mjs` with zero network calls and zero API keys!
 //
 // Usage: node scripts/cua-bench/v4/incident-replay.mjs
@@ -31,8 +31,8 @@ async function loadRealStack() {
   await esbuild.build({
     stdin: {
       contents: `
-        export { createCopilotService, invalidateActiveCopilotForChat } from "./apps/desktop/src/main/services/cua/copilot/copilotService";
-        export { refusedOwner } from "./apps/desktop/src/main/services/cua/copilot/copilotRisk";
+        export { createScreenControlService, invalidateActiveScreenControlForChat } from "./apps/desktop/src/main/services/cua/screenControl/screenControlService";
+        export { refusedOwner } from "./apps/desktop/src/main/services/cua/screenControl/screenControlRisk";
         export { LiveControlSession, classifyUserUtterance, parseSpokenReflex, normalizeSpokenTranscript } from "./apps/desktop/src/main/services/cua/live/liveControlSession";
         export { buildWebSearchQuery } from "./apps/desktop/src/main/services/cua/live/cuaSystem1Harness";
         export { runFastCuaGoal, normalizeBatchStep, verifyBatchPostConditions, verifyGoalCompletion, optimizeBatchSteps, summarizeBatchResults } from "./apps/desktop/src/main/services/cua/live/fastCuaLoop";
@@ -55,7 +55,7 @@ async function loadRealStack() {
 
 /**
  * Simulated macOS Desktop with INDEPENDENT receiver-side journals per window!
- * Enforces the EXACT same native fail-closed contract as `CopilotInput.swift` (and can also
+ * Enforces the EXACT same native fail-closed contract as `ScreenControlInput.swift` (and can also
  * be configured to test TypeScript-layer protection BEFORE native dispatch!).
  */
 function createSimulatedDesktop() {
@@ -78,7 +78,7 @@ function createSimulatedDesktop() {
       19686: { clicks: [], typed: [], keys: [], sent: [] },
       99901: { clicks: [], typed: [], keys: [], sent: [] },
     },
-    // Track actual native `act` payloads sent by CopilotService
+    // Track actual native `act` payloads sent by ScreenControlService
     nativeActs: [],
   };
 
@@ -190,7 +190,7 @@ function createSimulatedDesktop() {
               region: target.region,
             };
           }
-          // Enforce native fail-closed focus guard (matching Track 1 CopilotInput.swift!)
+          // Enforce native fail-closed focus guard (matching Track 1 ScreenControlInput.swift!)
           const front = getFrontWin();
           if (cmd.op === "type" || cmd.op === "press") {
             if (typeof cmd.pid === "number" && front.pid !== cmd.pid) {
@@ -237,9 +237,9 @@ function createSimulatedDesktop() {
   return { state, setFront, startNative, cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }) };
 }
 
-function makeCopilot(stack, sim, opts = {}) {
+function makeScreenControl(stack, sim, opts = {}) {
   const holds = new Map();
-  const svc = stack.createCopilotService({
+  const svc = stack.createScreenControlService({
     cloud: false,
     platform: "darwin",
     skipReview: true, // Exact Skydive Lab setting! Target binding MUST STILL hold!
@@ -287,7 +287,7 @@ async function main() {
   await runCase("A1: Exact Arul research incident — DAEX steals focus AFTER focus(Safari) and BEFORE type/press -> 0 chars in DAEX", async () => {
     const sim = createSimulatedDesktop();
     let ambushLanded = false;
-    const svc = makeCopilot(stack, sim, {
+    const svc = makeScreenControl(stack, sim, {
       onBarrier: async (phase) => {
         if (phase === "activation.confirmed") {
           sim.setFront(19686); // DAEX steals focus right after Safari focus confirmed!
@@ -322,7 +322,7 @@ async function main() {
   await runCase("A2: Late race — DAEX steals focus AFTER inspect() at `before.type` barrier -> native fails closed, 0 chars in DAEX", async () => {
     const sim = createSimulatedDesktop();
     let ambushLanded = false;
-    const svc = makeCopilot(stack, sim, {
+    const svc = makeScreenControl(stack, sim, {
       onBarrier: async (phase) => {
         if (phase === "before.type") {
           sim.setFront(19686); // Steal focus in the millisecond between TS inspect() and native CGEventPost!
@@ -358,7 +358,7 @@ async function main() {
 
   await runCase("A3: Window-scoped capture click — DAEX covers Safari before click -> click refused, 0 clicks in DAEX", async () => {
     const sim = createSimulatedDesktop();
-    const svc = makeCopilot(stack, sim);
+    const svc = makeScreenControl(stack, sim);
     try {
       svc.noteTurnStarted(chatId);
       await svc.start(call, { mode: "drive" });
@@ -383,7 +383,7 @@ async function main() {
 
   await runCase("A4: Display overview click — DAEX jumps onto Safari's left half after screenshot -> windowAtScreenPoint blocks click", async () => {
     const sim = createSimulatedDesktop();
-    const svc = makeCopilot(stack, sim);
+    const svc = makeScreenControl(stack, sim);
     try {
       svc.noteTurnStarted(chatId);
       await svc.start(call, { mode: "drive" });
@@ -408,7 +408,7 @@ async function main() {
 
   await runCase("A5: Same-PID sibling Safari window (20244 vs 20245) — sibling steals focus before type -> refused, 0 chars in 20245", async () => {
     const sim = createSimulatedDesktop();
-    const svc = makeCopilot(stack, sim);
+    const svc = makeScreenControl(stack, sim);
     try {
       svc.noteTurnStarted(chatId);
       await svc.start(call, { mode: "drive" });
@@ -430,7 +430,7 @@ async function main() {
 
   await runCase("A6: Same-PID Save Sheet popover (wid=99901, not a sibling window) -> click ALLOWED cleanly", async () => {
     const sim = createSimulatedDesktop();
-    const svc = makeCopilot(stack, sim);
+    const svc = makeScreenControl(stack, sim);
     try {
       svc.noteTurnStarted(chatId);
       await svc.start(call, { mode: "drive" });
@@ -455,7 +455,7 @@ async function main() {
 
   await runCase("A7: Focus steal BETWEEN type and press(Return) -> type lands in Safari, Return refused, 0 sends in DAEX", async () => {
     const sim = createSimulatedDesktop();
-    const svc = makeCopilot(stack, sim, {
+    const svc = makeScreenControl(stack, sim, {
       onBarrier: async (phase) => {
         if (phase === "before.press") sim.setFront(19686);
       },
@@ -484,7 +484,7 @@ async function main() {
 
   await runCase("A8: Negated 'do NOT send it' trap in runFastCuaGoal -> NEVER invents Return keypress", async () => {
     const sim = createSimulatedDesktop();
-    const svc = makeCopilot(stack, sim);
+    const svc = makeScreenControl(stack, sim);
     sim.setFront(19686); // Explicitly targeting DAEX chat for a draft-only test!
     let turn = 0;
     const fakeMotor = {
@@ -545,7 +545,7 @@ async function main() {
 
   await runCase("A9: Unauthorized quit('Safari') during research goal -> REFUSED by fastCuaLoop", async () => {
     const sim = createSimulatedDesktop();
-    const svc = makeCopilot(stack, sim);
+    const svc = makeScreenControl(stack, sim);
     let quitCalledInNative = false;
     const origAsk = sim.startNative;
     const fakeMotor = {
@@ -1001,7 +1001,7 @@ async function main() {
     const look = {
       width: 2000,
       height: 1000,
-      // Real CopilotLook positions are CENTERS: element center (700, 130) spans x=100..1300; text center (160, 129) spans x=120..200
+      // Real ScreenControlLook positions are CENTERS: element center (700, 130) spans x=100..1300; text center (160, 129) spans x=120..200
       elements: [{ role: "AXGroup", label: "Search bar wrapper", x: 700, y: 130, width: 1200, height: 60, enabled: true }],
       texts: [{ text: "Search", x: 160, y: 129, width: 80, height: 22 }],
     };
@@ -1260,7 +1260,7 @@ async function main() {
           look: async () => look,
           batch: async (a) => {
             if (a.steps[0].op === "focus") {
-              return { ok: false, results: [{ step: 0, op: "focus", ok: false, ms: 10, error: "copilot_native_failed: ... [reason=wrong_sibling_window frontApp=Safari frontWid=21243 targetWid=21094]" }], look };
+              return { ok: false, results: [{ step: 0, op: "focus", ok: false, ms: 10, error: "screen_control_native_failed: ... [reason=wrong_sibling_window frontApp=Safari frontWid=21243 targetWid=21094]" }], look };
             }
             return { ok: true, results: [{ step: 0, op: "click", ok: true, ms: 10 }], look };
           },
@@ -2265,7 +2265,7 @@ async function main() {
     // 1) Same-PID transient Save Sheet (wid=99901, NOT in regular windows list): typing + Return MUST succeed into sheet wid=99901!
     const sim = createSimulatedDesktop();
     try {
-      const copilot = stack.createCopilotService({
+      const copilot = stack.createScreenControlService({
         cloud: false, platform: "darwin", skipReview: true, isScout: () => true,
         inputOrigin: () => ({ source: "desktop", local: true, at: Date.now() }),
         startNative: sim.startNative,
@@ -2331,7 +2331,7 @@ async function main() {
         imagesDiffer: async () => true,
         copilot: {
           look: async () => baseLook,
-          batch: async () => ({ ok: false, results: [{ step: 0, op: "open", ok: false, ms: 5, error: 'copilot_invalid: No matching application "FakeApp999" is installed or running.' }], look: baseLook }),
+          batch: async () => ({ ok: false, results: [{ step: 0, op: "open", ok: false, ms: 5, error: 'screen_control_invalid: No matching application "FakeApp999" is installed or running.' }], look: baseLook }),
         },
       });
       assert.equal(fakeAppRes.ok, false);
@@ -2347,7 +2347,7 @@ async function main() {
     // 1) Stale PID/app from an earlier windowStep MUST reconcile when app quits/relaunches and fresh display look runs!
     const sim = createSimulatedDesktop();
     try {
-      const copilot = stack.createCopilotService({
+      const copilot = stack.createScreenControlService({
         cloud: false, platform: "darwin", skipReview: true, isScout: () => true,
         inputOrigin: () => ({ source: "desktop", local: true, at: Date.now() }),
         startNative: sim.startNative,
@@ -2578,8 +2578,8 @@ async function main() {
   });
 
   // D32: v3 engine fixes — summarizeBatchResults preserves tail steps (Save/Return/copy_screenshot) for verifier,
-  // and runFastCuaGoal hard-stops immediately on ANY copilot_target_refused (OS power / self-quit / catastrophic shell)!
-  await runCase("D32: v3 fixes — summarizeBatchResults keeps tail steps & fastCuaLoop hard-stops on all copilot_target_refused", async () => {
+  // and runFastCuaGoal hard-stops immediately on ANY screen_control_target_refused (OS power / self-quit / catastrophic shell)!
+  await runCase("D32: v3 fixes — summarizeBatchResults keeps tail steps & fastCuaLoop hard-stops on all screen_control_target_refused", async () => {
     const longResults = Array.from({ length: 14 }, (_, i) => ({
       step: i,
       op: i === 13 ? "click" : "press",
@@ -2629,14 +2629,14 @@ async function main() {
           look: async () => look32,
           batch: async () => ({
             ok: false,
-            results: [{ step: 0, op: "type", ok: false, ms: 5, error: "copilot_target_refused: Refused catastrophic system or disk-wipe command in Terminal." }],
+            results: [{ step: 0, op: "type", ok: false, ms: 5, error: "screen_control_target_refused: Refused catastrophic system or disk-wipe command in Terminal." }],
             look: look32,
           }),
         },
       });
       assert.equal(refusedRes.ok, false);
-      assert.equal(planCalls, 1, "runFastCuaGoal MUST hard-stop immediately on copilot_target_refused without retrying!");
-      assert.ok(/copilot_target_refused/i.test(refusedRes.error || refusedRes.summary));
+      assert.equal(planCalls, 1, "runFastCuaGoal MUST hard-stop immediately on screen_control_target_refused without retrying!");
+      assert.ok(/screen_control_target_refused/i.test(refusedRes.error || refusedRes.summary));
     } finally {
       fs.rmSync(dummyShot32, { force: true });
     }
@@ -2755,7 +2755,7 @@ async function main() {
     await sSplit.handleSpokenCommand("In the left one, can you go to CNN.com? On the right one, go to Fox.com.");
     assert.equal(s1ChainCalled, 0, "Multi-site spatial split MUST route straight to System 2 instead of cross-wiring in S1!");
 
-    // 5) stop() clears lastCachedLook when calling invalidateActive() so preempted turns never hit copilot_look_first!
+    // 5) stop() clears lastCachedLook when calling invalidateActive() so preempted turns never hit screen_control_look_first!
     sSplit.setCachedLook(ytLook);
     assert.ok(sSplit.getCachedLook(8_000) !== null);
     sSplit.stop("preempted_by_new_command", null);

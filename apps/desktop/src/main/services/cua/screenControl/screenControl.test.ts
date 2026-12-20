@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionInputOrigin } from "../../../../shared/sessionInputOrigin";
 import type { BotId } from "../../../../shared/types/bots";
 import type { ToolHold } from "../../../../shared/types/toolHolds";
-import type { CopilotNativeHandlers } from "../copilot/copilotNative";
+import type { ScreenControlNativeHandlers } from "./screenControlNative";
 import { createScreenControl, onScreenControlChanged, type ScreenControl } from "./screenControl";
 
 const SCOUT = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa" as BotId;
@@ -23,7 +23,7 @@ let whileArming: (() => void) | null;
 
 let holdsList: ToolHold[];
 let handBackMock: ReturnType<typeof vi.fn>;
-let lastHandlers: CopilotNativeHandlers | null;
+let lastHandlers: ScreenControlNativeHandlers | null;
 let lastControl: Record<string, unknown>;
 
 function build(): ScreenControl {
@@ -54,7 +54,7 @@ function build(): ScreenControl {
     cloud: false,
     platform: "darwin",
     // Two native processes that arm at once and answer every question.
-    startNative: async (handlers: CopilotNativeHandlers) => {
+    startNative: async (handlers: ScreenControlNativeHandlers) => {
       lastHandlers = handlers;
       const folder = mkdtempSync(path.join(os.tmpdir(), "screen-control-test-"));
       folders.push(folder);
@@ -118,19 +118,19 @@ describe("the person's pick of screen control", () => {
   it("refuses the Scout's own start after Off, also in a new brain", async () => {
     control.service.noteTurnStarted(CHAT);
     await set("off");
-    await expect(control.service.start(call, { mode: "teach" })).rejects.toThrow("copilot_cancelled");
+    await expect(control.service.start(call, { mode: "teach" })).rejects.toThrow("screen_control_cancelled");
     control.service.dispose();
     control = build();
     control.service.noteTurnStarted(CHAT);
     expect(control.state(SCOUT, CHAT).choice).toBe("off");
-    await expect(control.service.start(call, { mode: "teach" })).rejects.toThrow("copilot_cancelled");
+    await expect(control.service.start(call, { mode: "teach" })).rejects.toThrow("screen_control_cancelled");
   });
 
   it("is the most that the Scout may take", async () => {
     control.service.noteTurnStarted(CHAT);
     await set("assist");
     await vi.waitFor(() => expect(session()).toBe("assist"));
-    await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("copilot_cancelled");
+    await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("screen_control_cancelled");
   });
 
   it("holds a start of the Scout's own to a pick made while it starts", async () => {
@@ -140,7 +140,7 @@ describe("the person's pick of screen control", () => {
     whileArming = () => {
       if (session() === "drive") acted ??= control.service.input(call, { op: "press", key: "Enter" }).catch(String);
     };
-    await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("copilot_cancelled");
+    await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("screen_control_cancelled");
     expect(session()).not.toBe("drive");
     await vi.waitFor(() => expect(session()).toBe("teach"));
     expect(await acted).toContain("set screen control to teach");
@@ -150,7 +150,7 @@ describe("the person's pick of screen control", () => {
     await set("drive");
     origin = { clientId: "phone", local: false };
     control.service.noteTurnStarted(CHAT);
-    await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("copilot_local_only");
+    await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("screen_control_local_only");
     expect(session()).toBeNull();
   });
 
@@ -165,7 +165,7 @@ describe("the person's pick of screen control", () => {
     await vi.waitFor(() => expect(control.state(SCOUT, CHAT).phase).toBe("review"));
     expect(control.state(SCOUT, CHAT).reviewLabel).toBeTruthy();
     control.reviewDecision({ botId: SCOUT, chatSessionId: CHAT, decision: "cancel" });
-    await expect(step).rejects.toThrow("copilot_cancelled");
+    await expect(step).rejects.toThrow("screen_control_cancelled");
 
     // Takeover keeps `phase: "takeover"` and `heldByPerson: true` even if native helper dies, and Off releases it.
     lastHandlers?.onEvent({ type: "human_takeover", epoch: 99, cause: "mouse_move" });

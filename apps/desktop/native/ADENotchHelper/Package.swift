@@ -4,8 +4,8 @@ import PackageDescription
 
 // The notch helper: DAEX's peeks and the quick prompt's notch frame, drawn
 // natively over the menu bar. Plan: docs/plans/daex-notch.md. With
-// `--copilot-stage-v1` the same binary is the Live Screen Co-Pilot's overlay
-// and guarded input (docs/features/computer-use/copilot.md).
+// `--screen-control-stage-v1` the same binary is the Screen Control's overlay
+// and guarded input (docs/features/computer-use/screen-control.md).
 let package = Package(
     name: "ADENotchHelper",
     platforms: [

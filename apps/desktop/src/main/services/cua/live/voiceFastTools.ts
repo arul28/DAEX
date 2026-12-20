@@ -1,12 +1,12 @@
 import { access, readFile } from "node:fs/promises";
 import type {
-  CopilotBatchStep,
-  CopilotLook,
-  CopilotWindowArgs,
-  CopilotWindowOp,
-} from "../../../../shared/types/cuaCopilot";
+  ScreenControlBatchStep,
+  ScreenControlLook,
+  ScreenControlWindowArgs,
+  ScreenControlWindowOp,
+} from "../../../../shared/types/cuaScreenControl";
 
-type WindowPlacement = NonNullable<CopilotWindowArgs["placement"]>;
+type WindowPlacement = NonNullable<ScreenControlWindowArgs["placement"]>;
 import {
   formatBrowserTabsSummary,
   formatWindowsSummary,
@@ -14,7 +14,7 @@ import {
   normalizeModifiers,
   parseWindowId,
   verifyBatchPostConditions,
-  type FastCuaCopilotAdapter,
+  type FastCuaScreenControlAdapter,
 } from "./fastCuaLoop";
 import { resolveSemanticTarget } from "./semanticResolver";
 
@@ -168,7 +168,7 @@ function normalizeVoicePlacement(raw: unknown): WindowPlacement | undefined {
   return VALID_VOICE_PLACEMENTS.has(cleaned as WindowPlacement) ? (cleaned as WindowPlacement) : undefined;
 }
 
-function formatWindowsAndTabs(look: CopilotLook | null | undefined): string {
+function formatWindowsAndTabs(look: ScreenControlLook | null | undefined): string {
   const tabsSummary = formatBrowserTabsSummary(look);
   return tabsSummary ? `${formatWindowsSummary(look)}\nBROWSER_TABS_NOW:\n${tabsSummary}` : formatWindowsSummary(look);
 }
@@ -251,7 +251,7 @@ export type DirectToolResult =
       tier: "T0-WIN" | "T0-NAV" | "T0-SEM" | "T0-INPUT";
       ms: number;
       summary: string;
-      finalLook: CopilotLook | null;
+      finalLook: ScreenControlLook | null;
       windowsSummary: string;
       postCheckFailures?: string[];
     }
@@ -259,15 +259,15 @@ export type DirectToolResult =
       handled: false;
       escalateGoal: string;
       reason: string;
-      finalLook: CopilotLook | null;
+      finalLook: ScreenControlLook | null;
       ms: number;
     };
 
 async function getWarmOrFreshLook(
-  copilot: FastCuaCopilotAdapter,
-  warmLook: CopilotLook | null | undefined,
+  copilot: FastCuaScreenControlAdapter,
+  warmLook: ScreenControlLook | null | undefined,
   windowId?: number,
-): Promise<CopilotLook> {
+): Promise<ScreenControlLook> {
   if (warmLook && Array.isArray(warmLook.windows) && warmLook.screenshotPath) {
     const widMatch = windowId == null || warmLook.windowId === windowId;
     if (widMatch) {
@@ -286,19 +286,19 @@ async function getWarmOrFreshLook(
 export async function executeDirectVoiceTool(opts: {
   name: "window_action" | "navigate_window" | "quick_act";
   args: Record<string, unknown>;
-  copilot: FastCuaCopilotAdapter;
-  warmLook?: CopilotLook | null;
+  copilot: FastCuaScreenControlAdapter;
+  warmLook?: ScreenControlLook | null;
   imagesDiffer?: (beforePath: string, afterPath: string, beforeBytes?: Buffer) => Promise<boolean>;
 }): Promise<DirectToolResult> {
   const t0 = Date.now();
   const { name, args, copilot } = opts;
 
   if (name === "window_action") {
-    const action = typeof args.action === "string" ? (args.action.trim() as CopilotWindowOp) : ("" as CopilotWindowOp);
+    const action = typeof args.action === "string" ? (args.action.trim() as ScreenControlWindowOp) : ("" as ScreenControlWindowOp);
     const app = typeof args.app === "string" && args.app.trim() ? args.app.trim() : undefined;
     const windowId = parseWindowId(args.windowId);
     const placement = normalizeVoicePlacement(args.placement);
-    const validActions = new Set<CopilotWindowOp>(["open", "focus", "tile", "minimize", "unfullscreen", "new_window", "close", "quit"]);
+    const validActions = new Set<ScreenControlWindowOp>(["open", "focus", "tile", "minimize", "unfullscreen", "new_window", "close", "quit"]);
     if (!validActions.has(action) || (!app && windowId == null) || (action === "tile" && !placement)) {
       return {
         handled: false,
@@ -310,7 +310,7 @@ export async function executeDirectVoiceTool(opts: {
     }
 
     const beforeLook = await getWarmOrFreshLook(copilot, opts.warmLook);
-    const step: CopilotBatchStep = {
+    const step: ScreenControlBatchStep = {
       op: action,
       ...(app ? { app } : {}),
       ...(windowId != null ? { windowId } : {}),
@@ -345,7 +345,7 @@ export async function executeDirectVoiceTool(opts: {
 
     // Hard refusal (password manager / security prompt) -> report honestly, do NOT escalate!
     const errText = batchRes.results[0]?.error ?? "";
-    if (/copilot_target_refused|password|security|reserved/i.test(errText)) {
+    if (/screen_control_target_refused|password|security|reserved/i.test(errText)) {
       return {
         handled: true,
         ok: false,
@@ -407,7 +407,7 @@ export async function executeDirectVoiceTool(opts: {
       }
       if (existingTab) {
         const targetWid = windowId ?? existingTab.windowId;
-        const switchSteps: CopilotBatchStep[] = [];
+        const switchSteps: ScreenControlBatchStep[] = [];
         if (targetWid != null) switchSteps.push({ op: "focus", windowId: targetWid });
         switchSteps.push({
           op: "switch_tab",
@@ -437,7 +437,7 @@ export async function executeDirectVoiceTool(opts: {
       }
     }
 
-    const step: CopilotBatchStep = {
+    const step: ScreenControlBatchStep = {
       op: "navigate",
       url,
       ...(app ? { app } : {}),
@@ -488,7 +488,7 @@ export async function executeDirectVoiceTool(opts: {
     if (index < 1) {
       return { handled: false, escalateGoal: "Switch browser tab", reason: "invalid_tab_index", finalLook: beforeLook, ms: Date.now() - t0 };
     }
-    const steps: CopilotBatchStep[] = [];
+    const steps: ScreenControlBatchStep[] = [];
     if (windowId != null) steps.push({ op: "focus", windowId });
     steps.push({ op: "switch_tab", index, ...(windowId != null ? { windowId } : app ? { app } : {}) });
     const batchRes = await copilot.batch({
@@ -531,7 +531,7 @@ export async function executeDirectVoiceTool(opts: {
     if (!target) {
       return { handled: false, escalateGoal: `Highlight ${label || "target"}`, reason: "missing_ring_target", finalLook: beforeLook, ms: Date.now() - t0 };
     }
-    const step: CopilotBatchStep = {
+    const step: ScreenControlBatchStep = {
       op: "ring",
       target: target as never,
       ...(pw != null ? { width: pw } : {}),
@@ -599,7 +599,7 @@ export async function executeDirectVoiceTool(opts: {
       via = sem.via;
     }
     const beforeBytes = await readFile(beforeLook.screenshotPath).catch(() => null);
-    const step: CopilotBatchStep = {
+    const step: ScreenControlBatchStep = {
       op: "click",
       target: clickTarget as never,
       ...(op === "double_click" ? { count: 2 } : {}),
@@ -668,7 +668,7 @@ export async function executeDirectVoiceTool(opts: {
     if (!text) {
       return { handled: false, escalateGoal: "Type text", reason: "empty_text", finalLook: beforeLook, ms: Date.now() - t0 };
     }
-    const steps: CopilotBatchStep[] = [];
+    const steps: ScreenControlBatchStep[] = [];
     if (targetText) {
       const sem = resolveSemanticTarget(targetText, beforeLook);
       if (!sem.ok) {
@@ -716,7 +716,7 @@ export async function executeDirectVoiceTool(opts: {
       };
     }
     const firstErr = batchRes.results.find((r) => !r.ok)?.error || "";
-    if (!batchRes.ok && /copilot_target_changed|copilot_target_refused|focus_mismatch/i.test(firstErr)) {
+    if (!batchRes.ok && /screen_control_target_changed|screen_control_target_refused|focus_mismatch/i.test(firstErr)) {
       return {
         handled: true,
         ok: false,
@@ -754,7 +754,7 @@ export async function executeDirectVoiceTool(opts: {
     }
     const isGlobalMediaKey = /^(?:volume_up|volume_down|mute|brightness_up|brightness_down|media_play|media_next|media_prev)$/.test(keyName);
     const targetWid = isGlobalMediaKey ? undefined : (windowId ?? beforeLook.windowId);
-    const steps: CopilotBatchStep[] = [];
+    const steps: ScreenControlBatchStep[] = [];
     if (targetWid != null) {
       steps.push({ op: "focus", windowId: targetWid }, { op: "wait", ms: 45 });
     }
@@ -813,14 +813,14 @@ export async function executeDirectVoiceTool(opts: {
         scrollTarget = { x: Math.round(beforeLook.width * 0.58), y: Math.round(beforeLook.height * 0.45) };
       }
     }
-    const step: CopilotBatchStep = {
+    const step: ScreenControlBatchStep = {
       op: "scroll",
       ...(scrollTarget ? { target: scrollTarget } : {}),
       dx,
       dy,
       autoFocus: true,
     };
-    const steps: CopilotBatchStep[] = isExtreme ? [step, { ...step, autoFocus: false }, { ...step, autoFocus: false }] : [step];
+    const steps: ScreenControlBatchStep[] = isExtreme ? [step, { ...step, autoFocus: false }, { ...step, autoFocus: false }] : [step];
     const beforeBytes = !isExtreme && opts.imagesDiffer ? await readFile(beforeLook.screenshotPath).catch(() => null) : null;
     const batchRes = await copilot.batch({
       steps,

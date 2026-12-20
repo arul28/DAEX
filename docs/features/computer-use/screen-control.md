@@ -5,8 +5,8 @@ it in the Scout's header, next to the pop-out button, and in the same header of
 its [popped-out window](../chat/pop-out-window.md). The `⋯` menu of the prompt
 box opens the same list.
 
-The co-pilot service ([copilot.md](copilot.md)) runs the session and keeps its
-rules. Agents invoke it via `daex screen-control` (alias `daex copilot`, blocked
+The screen control service ([screen-control.md](screen-control.md)) runs the session and keeps its
+rules. Agents invoke it via `daex screen-control` (, blocked
 on remote MCP). "Co-pilot" is an internal code/CLI name only; no text in the app
 says it.
 
@@ -44,7 +44,7 @@ mode that this build's co-pilot does not have (`COPILOT_MODES`) is dimmed.
 ## Source file map
 
 - `main/services/cua/screenControl/screenControl.ts`: the pick around the
-  co-pilot service, and the state that the app shows. Runs in the brain.
+  screen control service, and the state that the app shows. Runs in the brain.
 - `shared/types/screenControl.ts`: modes, phases, the state and its reader.
 - `apps/ade-cli/src/services/bots/botHostRouter.ts`: `getScreenControl`,
   `setScreenControl` and the `screen` event. Sync sends that event to no other

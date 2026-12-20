@@ -184,7 +184,7 @@ jobs:
         if: matrix.group == 'desktop-platform'
         run: >-
           cd apps/desktop && node scripts/build-capture-helper-win.mjs
-          && node scripts/copilot-native-fuzz.mjs --brake resources/native/ade-capture-helper.exe --live
+          && node scripts/screen-control-native-fuzz.mjs --brake resources/native/ade-capture-helper.exe --live
 
       # A command a chat on another machine runs here once goes through
       # PowerShell's -EncodedCommand; only a real PowerShell proves its words

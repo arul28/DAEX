@@ -2,14 +2,14 @@
 // Set-of-Marks (SoM) interactive badge extraction for CUA vision models.
 //
 // Selects up to 48 high-priority enabled interactive AX controls from a
-// `CopilotLook` using the EXACT same `#ref` index numbers as `formatLookContext`,
+// `ScreenControlLook` using the EXACT same `#ref` index numbers as `formatLookContext`,
 // so vision models (both Tier 0 `gemini-4-live` and Tier 1 warm sidecars) can
 // read a numbered badge `[14]` directly on top of unlabeled icons, tiny color
 // swatches, dense links, and toolbar controls and emit `click({ ref: 14 })`
 // with 0px coordinate error instead of guessing raw `(x, y)` pixels.
 // ---------------------------------------------------------------------------
 
-import type { CopilotLook } from "../../../../shared/types/cuaCopilot";
+import type { ScreenControlLook } from "../../../../shared/types/cuaScreenControl";
 
 export type SetOfMarkBadge = {
   ref: number;
@@ -37,7 +37,7 @@ function toNorm(px: number, dim: number): number {
  * Skips giant container frames (>45% of screen area) and tiny noise (<4px),
  * prioritizing unlabeled buttons/icons, checkboxes, popups, links, and inputs.
  */
-export function extractSetOfMarks(look: CopilotLook, maxMarks = 44): SetOfMarkBadge[] {
+export function extractSetOfMarks(look: ScreenControlLook, maxMarks = 44): SetOfMarkBadge[] {
   if (!look || !look.elements?.length || look.width <= 0 || look.height <= 0) return [];
   const screenArea = look.width * look.height;
   const candidates: Array<{ badge: SetOfMarkBadge; prio: number; area: number }> = [];

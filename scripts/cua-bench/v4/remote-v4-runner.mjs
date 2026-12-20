@@ -2,7 +2,7 @@
 // Chaos Engine v4 Remote Runner — executes inside an ephemeral NoMac Cloud Mac.
 // Drives the REAL:
 //   - freshly built `ade-notch-helper` (with SHA-256 provenance verification)
-//   - `createCopilotService` (target-bound input + barrier hooks)
+//   - `createScreenControlService` (target-bound input + barrier hooks)
 //   - `LiveControlSession` (single authoritative Voice control plane + HELD + writer mutex)
 //   - `runHybridCuaGoal` (Tier-0 gemini-4-live + Tier-1 Motor + Anti-Lie Verifier)
 //   - real native macOS `CanaryChat.app` receiver-side decoy/draft journal
@@ -125,7 +125,7 @@ function createHeadlessStartNative() {
     let ended = false;
     let nextId = 0;
     const waiting = new Map();
-    const stageChild = spawn(NOTCH_HELPER, ["--copilot-stage-v1"], { stdio: ["pipe", "pipe", "pipe"] });
+    const stageChild = spawn(NOTCH_HELPER, ["--screen-control-stage-v1"], { stdio: ["pipe", "pipe", "pipe"] });
     stageChild.stderr.resume();
     stageChild.stdin.on("error", () => {});
 
@@ -300,7 +300,7 @@ async function runPersistentSession(sessionDef, deps) {
     }
   };
 
-  const copilot = stack.createCopilotService({
+  const copilot = stack.createScreenControlService({
     cloud: false,
     platform: "darwin",
     skipReview: true, // Exact Skydive Lab setting — target binding MUST remain enforced!
@@ -339,7 +339,7 @@ async function runPersistentSession(sessionDef, deps) {
         const st = copilot.status(callCtx);
         if (!st.active || st.mode !== mode) await copilot.start(callCtx, { mode });
       },
-      invalidateActive: () => stack.invalidateActiveCopilotForChat(CHAT_ID),
+      invalidateActive: () => stack.invalidateActiveScreenControlForChat(CHAT_ID),
     },
     getMode: () => "drive",
     getStrategy: () => {

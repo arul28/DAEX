@@ -11,9 +11,9 @@ import AppKit
 //   --demo             play every state with made-up chats; stdin is ignored
 //   --loop             with --demo, play it again and again
 
-if CommandLine.arguments.contains(CopilotStageProcess.flag) {
-    // The co-pilot's overlay and input, in a process of its own. No notch.
-    MainActor.assumeIsolated { CopilotStageProcess.run(Array(CommandLine.arguments.dropFirst())) }
+if CommandLine.arguments.contains(ScreenControlStageProcess.flag) {
+    // The screen control's overlay and input, in a process of its own. No notch.
+    MainActor.assumeIsolated { ScreenControlStageProcess.run(Array(CommandLine.arguments.dropFirst())) }
 }
 
 let arguments = Set(CommandLine.arguments.dropFirst())

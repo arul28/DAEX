@@ -75,8 +75,8 @@ using std::min;
 #include <thread>
 #include <vector>
 
-#include "copilot_brake.h"
-#include "copilot_stage.h"
+#include "screen_control_brake.h"
+#include "screen_control_stage.h"
 #include "helper_io.h"
 
 // Present in the Windows 8+ SDK; defined here so an older SDK still compiles
@@ -399,9 +399,9 @@ int main(int argc, char** argv) {
   // with a stray carriage return attached.
   _setmode(_fileno(stdout), _O_BINARY);
 
-  // The Live Screen Co-Pilot's two processes share this exe, not this loop.
-  if (argc > 1 && std::strcmp(argv[1], "--copilot-brake-v1") == 0) return copilot::RunBrake(argc, argv);
-  if (argc > 1 && std::strcmp(argv[1], "--copilot-stage-v1") == 0) return copilot::RunStage(argc, argv);
+  // The Screen Control's two processes share this exe, not this loop.
+  if (argc > 1 && std::strcmp(argv[1], "--screen-control-brake-v1") == 0) return screen_control::RunBrake(argc, argv);
+  if (argc > 1 && std::strcmp(argv[1], "--screen-control-stage-v1") == 0) return screen_control::RunStage(argc, argv);
 
   g_main_thread_id = GetCurrentThreadId();
   g_output_directory = ResolveOutputDirectory();

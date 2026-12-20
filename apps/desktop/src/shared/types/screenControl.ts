@@ -1,8 +1,8 @@
 import type { BotId } from "./bots";
-import { COPILOT_MODES, type CopilotMode } from "./cuaCopilot";
+import { SCREEN_CONTROL_SESSION_MODES, type ScreenControlSessionMode } from "./cuaScreenControl";
 
 /**
- * "Screen control" on a Scout: the person's side of `cuaCopilot.ts`. The
+ * "Screen control" on a Scout: the person's side of `cuaScreenControl.ts`. The
  * person picks how far the Scout may go on the screen they look at; the
  * session itself is the co-pilot service's.
  */
@@ -48,13 +48,13 @@ export function isScreenControlMode(value: unknown): value is ScreenControlMode 
 
 /** The active modes of this build, in the order of the menu. */
 export function screenControlModesOfBuild(): ScreenControlActiveMode[] {
-  const known = new Set<string>(COPILOT_MODES);
+  const known = new Set<string>(SCREEN_CONTROL_SESSION_MODES);
   return SCREEN_CONTROL_MODES.filter((mode): mode is ScreenControlActiveMode => mode !== "off" && known.has(mode));
 }
 
 /** The co-pilot's own id of a pick. Only call it with a mode of `screenControlModesOfBuild`. */
-export function copilotModeOf(mode: ScreenControlActiveMode): CopilotMode {
-  return mode as CopilotMode;
+export function screenControlSessionModeOf(mode: ScreenControlActiveMode): ScreenControlSessionMode {
+  return mode as ScreenControlSessionMode;
 }
 
 /** What the pill says: the session that runs, else the pick. */

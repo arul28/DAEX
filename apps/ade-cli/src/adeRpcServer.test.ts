@@ -4360,9 +4360,9 @@ describe("adeRpcServer", () => {
     const fixture = createRuntime();
     const answer = vi.fn(async (args: unknown) => args);
     const steps = ["start", "look", "annotate", "clear", "input", "do"] as const;
-    fixture.runtime.copilotService = Object.fromEntries([...steps, "getStatus", "stop"].map((name) => [name, answer])) as any;
+    fixture.runtime.screenControlService = Object.fromEntries([...steps, "getStatus", "stop"].map((name) => [name, answer])) as any;
     const call = (handler: Parameters<typeof callTool>[0], action: string) => callTool(handler, "run_ade_action", {
-      domain: "copilot",
+      domain: "screen_control",
       action,
       args: { mode: "drive", kind: "ring", x: 1, y: 1, op: "click", goal: "Open it", chatSessionId: "chat-b", remoteCaller: false, person: true },
     });

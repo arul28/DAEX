@@ -69,7 +69,7 @@ export const ADE_ACTION_DOMAIN_NAMES = [
   "computer_use_artifacts",
   "ios_simulator",
   "mac_desktop",
-  "copilot",
+  "screen_control",
   "android_emulator",
   "app_control",
   "built_in_browser",

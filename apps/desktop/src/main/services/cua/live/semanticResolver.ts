@@ -1,4 +1,4 @@
-import type { CopilotLook } from "../../../../shared/types/cuaCopilot";
+import type { ScreenControlLook } from "../../../../shared/types/cuaScreenControl";
 
 export type SemanticResolveSuccess = {
   ok: true;
@@ -190,13 +190,13 @@ function sameLocation(a: { x: number; y: number }, b: { x: number; y: number }, 
 }
 
 /**
- * Zero-LLM local semantic resolver over a fresh `CopilotLook` (AX tree + Vision OCR).
+ * Zero-LLM local semantic resolver over a fresh `ScreenControlLook` (AX tree + Vision OCR).
  *
  * Design invariant: **0% false positives**. Whenever a target is spatial/icon-based,
  * ambiguous (2+ distinct matching controls on screen), vague, or multi-step, it returns
  * `ok: false` so the caller transparently escalates to visual `fastCuaLoop`.
  */
-export function resolveSemanticTarget(rawTarget: string, look: CopilotLook): SemanticResolveResult {
+export function resolveSemanticTarget(rawTarget: string, look: ScreenControlLook): SemanticResolveResult {
   const t0 = performance.now();
   const trimmed = String(rawTarget || "").trim();
   if (!trimmed) return { ok: false, reason: "empty", ms: performance.now() - t0 };
@@ -275,7 +275,7 @@ export function resolveSemanticTarget(rawTarget: string, look: CopilotLook): Sem
         label: el.label,
         role,
         score: base,
-        // CopilotLook elements use center coordinates (x, y) already!
+        // ScreenControlLook elements use center coordinates (x, y) already!
         cx: el.x,
         cy: el.y,
         interactive,
@@ -342,7 +342,7 @@ export function resolveSemanticTarget(rawTarget: string, look: CopilotLook): Sem
     const verbScore = parsed.verbCore ? scoreLabel(parsed.verbCore, parsed.verbTokens, t.text || "") * 0.96 : 0;
     const score = Math.max(fullScore, strippedScore, verbScore);
     if (score >= 0.92) {
-      // CopilotLook texts use center coordinates (cx, cy) already!
+      // ScreenControlLook texts use center coordinates (cx, cy) already!
       ocrHits.push({
         text: t.text,
         score,

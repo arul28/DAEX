@@ -10,15 +10,15 @@
 //           Tier-1-only class (tiny unlabeled icons, NSSavePanel, spreadsheets,
 //           dense pro-app workflows, multi-turn Goal Auditor).
 //   Tier 2: `send_to_chat` callback when the resolved policy has no warm
-//           vision sidecar (e.g. Copilot Free / Cursor) or the goal mixes
+//           vision sidecar (e.g. ScreenControl Free / Cursor) or the goal mixes
 //           code/repo/terminal work with screen actions.
 // ---------------------------------------------------------------------------
 
-import type { CopilotLook } from "../../../../shared/types/cuaCopilot";
+import type { ScreenControlLook } from "../../../../shared/types/cuaScreenControl";
 import {
   runFastCuaGoal,
   verifyGoalCompletion,
-  type FastCuaCopilotAdapter,
+  type FastCuaScreenControlAdapter,
   type FastCuaRunResult,
   type FastCuaTraceEvent,
   type GoalVerificationResult,
@@ -69,17 +69,17 @@ export type HybridCuaRunOptions = {
   strategy?: HybridCuaExecutionMode;
   /** Thinking level for Tier 0 (`"MINIMAL"` default; `"LOW"` for deeper Tier 0 reasoning). */
   tier0ThinkingLevel?: "MINIMAL" | "LOW";
-  /** Optional Tier-2 fallback when no motor client is available (e.g. Copilot Free / Cursor). */
+  /** Optional Tier-2 fallback when no motor client is available (e.g. ScreenControl Free / Cursor). */
   sendToChatFallback?: (goal: string, context: string) => Promise<{ ok: boolean; summary: string }>;
   maxTurns?: number;
-  initialLook?: CopilotLook | null;
+  initialLook?: ScreenControlLook | null;
   recentContext?: string;
   drawOnly?: boolean;
   /** Pause before irreversible external sends via `ask_confirm` when true. */
   confirmExternalSends?: boolean;
   drainSteerNotes?: () => string[];
   signal?: AbortSignal;
-  copilot: FastCuaCopilotAdapter;
+  copilot: FastCuaScreenControlAdapter;
   encodeImage?: (filePath: string, maxWidth?: number, options?: ImageEncodeOptions) => Promise<{ mimeType: string; base64: string }>;
   imagesDiffer?: (beforePath: string, afterPath: string, beforeBytes?: Buffer) => Promise<boolean>;
   onProgress?: (detail: string) => void;
@@ -203,7 +203,7 @@ export async function runHybridCuaGoal(opts: HybridCuaRunOptions): Promise<Hybri
   };
 
   const runTier1 = async (
-    initialLook: CopilotLook | null | undefined,
+    initialLook: ScreenControlLook | null | undefined,
     priorHistory: string[],
     priorLayer: "tier0->tier1-motor" | "tier1-motor",
   ): Promise<HybridCuaRunResult> => {
@@ -384,7 +384,7 @@ export async function runHybridCuaGoal(opts: HybridCuaRunOptions): Promise<Hybri
 
     // Capture a FRESH look before escalating so Tier-1 never acts on stale `opts.initialLook`
     // after Tier-0 may have already mutated screen state!
-    let freshLook: CopilotLook | null = null;
+    let freshLook: ScreenControlLook | null = null;
     try {
       freshLook = await opts.copilot.look({ scope: "auto" });
     } catch {

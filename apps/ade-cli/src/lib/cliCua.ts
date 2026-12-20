@@ -17,7 +17,6 @@ const FAST_CUA_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
   apple: new Set(["snapshot", "tap", "tap-element", "fill-element", "swipe", "scroll", "scroll-to", "frame", "settle", "batch", "do"]),
   android: new Set(["snapshot", "tap", "tap-element", "fill-element", "swipe", "scroll", "scroll-to", "frame", "settle", "batch", "do"]),
   "screen-control": new Set(["look", "click", "type", "press", "scroll", "drag", "do", "status"]),
-  copilot: new Set(["look", "click", "type", "press", "scroll", "drag", "do", "status"]),
 };
 
 const DRAG_BATCH_ACTIONS = new Set(["drag", "touchPath", "swipe"]);
@@ -288,12 +287,12 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
 
   // ── `do` across all surfaces ──────────────────────────────────────────
   if (verb === "do") {
-    if (surface === "screen-control" || surface === "copilot") {
+    if (surface === "screen-control") {
       const displayId = parseIntFlag(rest, ["--display"]);
       if (displayId === null) return null;
       const goal = parseCuaGoal(rest);
       if (!goal || goal.noReplay) return null;
-      return action(null, "copilot", "do", {
+      return action(null, "screen_control", "do", {
         goal: goal.goal, maxSteps: goal.maxSteps, ...(displayId != null ? { displayId } : {}),
       }, { failOnOkFalse: true });
     }
@@ -312,13 +311,13 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     }
   }
 
-  // ── `screen-control` / `copilot` ──────────────────────────────────────
-  if (surface === "screen-control" || surface === "copilot") {
-    if (verb === "status" && !rest.length) return action(null, "copilot", "getStatus", {});
+  // ── `screen-control` ──────────────────────────────────────
+  if (surface === "screen-control") {
+    if (verb === "status" && !rest.length) return action(null, "screen_control", "getStatus", {});
     if (verb === "look") {
       const displayId = parseIntFlag(rest, ["--display"]);
       if (displayId === null || rest.length) return null;
-      return action(null, "copilot", "look", displayId != null ? { displayId } : {});
+      return action(null, "screen_control", "look", displayId != null ? { displayId } : {});
     }
     const intent = parseFlagValue(rest, ["--intent"]);
     if (intent === null) return null;
@@ -343,19 +342,19 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       const count = takeBoolFlag(rest, ["--double"]) ? 2 : 1;
       const target = readCopilotTarget();
       if (!target || rest.length) return null;
-      return action(null, "copilot", "input", { op: "click", button, count, ...target, ...common });
+      return action(null, "screen_control", "input", { op: "click", button, count, ...target, ...common });
     }
     if (verb === "type") {
       const value = parseFlagValue(rest, ["--value"], true);
       if (value === null) return null;
       const typed = value ?? (rest.length === 1 && !rest[0]!.startsWith("-") ? rest.shift() : null);
       if (!typed || rest.length) return null;
-      return action(null, "copilot", "input", { op: "type", text: typed, ...common });
+      return action(null, "screen_control", "input", { op: "type", text: typed, ...common });
     }
     if (verb === "press") {
       const key = rest.length === 1 && !rest[0]!.startsWith("-") ? rest.shift() : null;
       if (!key || rest.length) return null;
-      return action(null, "copilot", "input", { op: "press", key, ...common });
+      return action(null, "screen_control", "input", { op: "press", key, ...common });
     }
     if (verb === "scroll") {
       const dy = parseNumFlag(rest, ["--lines"]);
@@ -363,7 +362,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       if (dy === null || dx === null) return null;
       const target = readCopilotTarget();
       if (!target || rest.length) return null;
-      return action(null, "copilot", "input", { op: "scroll", dx: dx ?? 0, dy: dy ?? 5, ...target, ...common });
+      return action(null, "screen_control", "input", { op: "scroll", dx: dx ?? 0, dy: dy ?? 5, ...target, ...common });
     }
     if (verb === "drag") {
       const rawPoints = parseFlagValue(rest, ["--points", "--path"], true);
@@ -383,7 +382,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         }
       }
       if (!points || rest.length) return null;
-      return action(null, "copilot", "input", { op: "drag", points, ...common });
+      return action(null, "screen_control", "input", { op: "drag", points, ...common });
     }
     return null;
   }
@@ -1088,7 +1087,7 @@ function formatAppleFrameText(value: unknown): string {
   ].filter(Boolean).join("\n");
 }
 
-function formatCopilotText(action: string, value: unknown): string {
+function formatScreenControlText(action: string, value: unknown): string {
   if (!isRecord(value)) return String(value ?? "");
   if (action === "look") {
     const filePath = asString(value.filePath) ?? asString(value.screenshotPath);
@@ -1134,7 +1133,7 @@ export function formatLocalCuaText(plan: LocalCuaPlan, value: unknown): string {
   const body = () => {
     const changes = formatCuaChanges(value);
     if (changes != null) return changes;
-    if (domain === "copilot") return formatCopilotText(action, value);
+    if (domain === "screen_control") return formatScreenControlText(action, value);
     switch (plan.kind) {
       case "ios":
         if (action === "getScreenSnapshot") return formatIosSimSnapshot(value);

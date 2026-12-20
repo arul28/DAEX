@@ -42,9 +42,9 @@ export const PRODUCT_ANALYTICS_EVENTS = [
   "cua_jev_route",
   // The co-pilot on the person's own screen (`cua/copilot/copilotTelemetry.ts`).
   // Brain only; never accepted over IPC.
-  "copilot_session",
-  "copilot_brake",
-  "copilot_annotation",
+  "screen_control_session",
+  "screen_control_brake",
+  "screen_control_annotation",
   // PostHog's own survey events, spelled exactly as PostHog's survey results
   // read them. Main-process only (`surveyService.ts`).
   "survey shown",

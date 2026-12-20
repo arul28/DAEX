@@ -6,7 +6,7 @@
 
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import type { CopilotBatchStep, CopilotLook, CopilotLookScope } from "../../../../shared/types/cuaCopilot";
+import type { ScreenControlBatchStep, ScreenControlLook, ScreenControlLookScope } from "../../../../shared/types/cuaScreenControl";
 import {
   formatLookContext,
   normalizeBatchStep,
@@ -14,7 +14,7 @@ import {
   SYSTEM_INSTRUCTION,
   TOOLS,
   verifyBatchPostConditions,
-  type FastCuaCopilotAdapter,
+  type FastCuaScreenControlAdapter,
   type FastCuaRunResult,
   type FastCuaTraceEvent,
 } from "./fastCuaLoop";
@@ -34,11 +34,11 @@ export type SoloLiveCuaOptions = {
   /** Stop early and return `shouldEscalate: true` if Tier 0 stagnates or hits consecutive post-check misses (for hybrid escalation). */
   escalateOnStall?: boolean;
   enableSetOfMarks?: boolean;
-  initialLook?: CopilotLook | null;
+  initialLook?: ScreenControlLook | null;
   recentContext?: string;
   drainSteerNotes?: () => string[];
   signal?: AbortSignal;
-  copilot: FastCuaCopilotAdapter;
+  copilot: FastCuaScreenControlAdapter;
   encodeImage?: (filePath: string, maxWidth: number, options?: ImageEncodeOptions) => Promise<{ mimeType: string; base64: string }>;
   imagesDiffer?: (beforePath: string, afterPath: string, beforeBytes?: Buffer) => Promise<boolean>;
   onProgress?: (detail: string) => void;
@@ -205,12 +205,12 @@ export async function runSoloLiveCuaGoal(opts: SoloLiveCuaOptions): Promise<Solo
       opts.goal,
     );
 
-  let currentLook: CopilotLook =
+  let currentLook: ScreenControlLook =
     opts.initialLook && (!multiPartGoal || opts.initialLook.scope === "display")
       ? opts.initialLook
       : await opts.copilot.look({ scope: multiPartGoal ? "display" : "auto" });
 
-  const encode = async (look: CopilotLook) => {
+  const encode = async (look: ScreenControlLook) => {
     const marks = opts.enableSetOfMarks !== false ? extractSetOfMarks(look, 44) : undefined;
     return opts.encodeImage
       ? await opts.encodeImage(look.screenshotPath, 1280, marks?.length ? { marks } : undefined)
@@ -445,7 +445,7 @@ export async function runSoloLiveCuaGoal(opts: SoloLiveCuaOptions): Promise<Solo
         let steps = rawSteps
           .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
           .map((s) => normalizeBatchStep(s, currentLook))
-          .filter((s): s is CopilotBatchStep => s !== null);
+          .filter((s): s is ScreenControlBatchStep => s !== null);
 
         if (steps.length === 0) {
           conn.drainQueue();
@@ -506,7 +506,7 @@ export async function runSoloLiveCuaGoal(opts: SoloLiveCuaOptions): Promise<Solo
         // Include `look` because an in-batch look changes session.look coordinates before subsequent clicks!
         let truncatedStaleCoordSteps = false;
         let sawFrameChangeOp = false;
-        const safeSteps: CopilotBatchStep[] = [];
+        const safeSteps: ScreenControlBatchStep[] = [];
         for (const s of steps) {
           if (
             sawFrameChangeOp &&
@@ -540,7 +540,7 @@ export async function runSoloLiveCuaGoal(opts: SoloLiveCuaOptions): Promise<Solo
           }
         }
         const execStepsRaw = safeSteps.length > 0 ? safeSteps : steps;
-        const execSteps: CopilotBatchStep[] = [];
+        const execSteps: ScreenControlBatchStep[] = [];
         for (let si = 0; si < execStepsRaw.length; si++) {
           const cur = execStepsRaw[si]!;
           const prev = execStepsRaw[si - 1];
@@ -565,9 +565,9 @@ export async function runSoloLiveCuaGoal(opts: SoloLiveCuaOptions): Promise<Solo
           }
         }
 
-        const rawScope = typeof fc.args.scope === "string" ? (fc.args.scope as CopilotLookScope) : "auto";
+        const rawScope = typeof fc.args.scope === "string" ? (fc.args.scope as ScreenControlLookScope) : "auto";
         const lookWindowId = typeof fc.args.look_window_id === "number" ? fc.args.look_window_id : undefined;
-        const scope: CopilotLookScope =
+        const scope: ScreenControlLookScope =
           rawScope === "auto" && multiPartGoal && lookWindowId == null ? "display" : rawScope;
 
         const beforeLook = currentLook;
@@ -651,7 +651,7 @@ export async function runSoloLiveCuaGoal(opts: SoloLiveCuaOptions): Promise<Solo
         historyLines.push(`Turn ${turn}: ${stepSummary}`);
 
         // Terminal OS/security refusals cannot be fixed by escalating to a heavier vision model: stop honestly.
-        if (!batchRes.ok && /copilot_target_refused|copilot_permission_needed|No matching application/i.test(lastBatchError)) {
+        if (!batchRes.ok && /screen_control_target_refused|screen_control_permission_needed|No matching application/i.test(lastBatchError)) {
           return {
             ok: false,
             verified: false,

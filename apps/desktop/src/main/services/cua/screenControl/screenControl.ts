@@ -1,9 +1,9 @@
 import { BRAND } from "../../../../shared/brand";
 import type { BotId } from "../../../../shared/types/bots";
-import type { CopilotStatus } from "../../../../shared/types/cuaCopilot";
+import type { ScreenControlStatus } from "../../../../shared/types/cuaScreenControl";
 import {
   SCREEN_CONTROL_MODES,
-  copilotModeOf,
+  screenControlSessionModeOf,
   screenControlIsOn,
   screenControlModesOfBuild,
   type ScreenControlActiveMode,
@@ -13,9 +13,9 @@ import {
   type ScreenControlState,
 } from "../../../../shared/types/screenControl";
 import { noteSessionInputOrigin } from "../../chat/sessionInputOrigins";
-import { CopilotError } from "../copilot/copilotErrors";
-import { startCopilotNative, type CopilotNative, type StartCopilotNative } from "../copilot/copilotNative";
-import { createCopilotService, type CopilotCall, type CopilotService, type CopilotServiceDeps } from "../copilot/copilotService";
+import { ScreenControlError } from "./screenControlErrors";
+import { startScreenControlNative, type ScreenControlNative, type StartScreenControlNative } from "./screenControlNative";
+import { createScreenControlService, type ScreenControlCall, type ScreenControlService, type ScreenControlServiceDeps } from "./screenControlService";
 
 /**
  * The person's side of the co-pilot: which mode they chose for a Scout, and
@@ -48,7 +48,7 @@ export function onScreenControlChanged(listener: (event: ScreenControlEvent) => 
   };
 }
 
-export type ScreenControlDeps = Omit<CopilotServiceDeps, "isScout"> & {
+export type ScreenControlDeps = Omit<ScreenControlServiceDeps, "isScout"> & {
   /** The Scout whose own chat this is, or null. */
   scoutOf(chatSessionId: string): BotId | null;
   /** Keeps an `off` over a restart. Every other pick ends with the brain. `setOff` says if it was saved. */
@@ -76,8 +76,8 @@ export function createScreenControl(deps: ScreenControlDeps) {
   let disposed = false;
 
   /** The native processes, and what their border says. The co-pilot service does not know that it is watched. */
-  const startNative: StartCopilotNative = async (handlers) => {
-    const native = await (deps.startNative ?? startCopilotNative)(handlers);
+  const startNative: StartScreenControlNative = async (handlers) => {
+    const native = await (deps.startNative ?? startScreenControlNative)(handlers);
     phase = null;
     reviewLabel = null;
     return {
@@ -102,10 +102,10 @@ export function createScreenControl(deps: ScreenControlDeps) {
         reviewLabel = null;
         noteAll();
       },
-    } satisfies CopilotNative;
+    } satisfies ScreenControlNative;
   };
 
-  const inner = createCopilotService({ ...deps, startNative, isScout: (chat) => deps.scoutOf(chat) != null });
+  const inner = createScreenControlService({ ...deps, startNative, isScout: (chat) => deps.scoutOf(chat) != null });
 
   const pickOf = (botId: BotId): ScreenControlMode | null => {
     const pick = picks.get(botId);
@@ -193,7 +193,7 @@ export function createScreenControl(deps: ScreenControlDeps) {
       }
       if (!deps.inputOrigin(chat, { maxAgeMs: FRESH_MESSAGE_MS })?.local) return;
       try {
-        await inner.start({ chatSessionId: chat }, { mode: copilotModeOf(pick) });
+        await inner.start({ chatSessionId: chat }, { mode: screenControlSessionModeOf(pick) });
         problems.delete(botId);
         if (pickOf(botId) === "off") inner.stop({ chatSessionId: chat });
       } catch (error) {
@@ -207,23 +207,23 @@ export function createScreenControl(deps: ScreenControlDeps) {
     return track(chat, run);
   }
 
-  const refusedOff = () => new CopilotError("copilot_cancelled",
+  const refusedOff = () => new ScreenControlError("screen_control_cancelled",
     "The person turned screen control off. Do not start it again. If you need the screen, ask them to choose a mode in Screen control.");
 
   /**
    * Nothing acts louder than the pick, also in the moment between a session's
    * start and the correction that a pick during that start waits for.
    */
-  function heldToPick(call: CopilotCall): void {
+  function heldToPick(call: ScreenControlCall): void {
     const botId = call.chatSessionId ? deps.scoutOf(call.chatSessionId) : null;
     const pick = botId ? pickOf(botId) : null;
     const now = inner.status(call);
     if (!pick || !now.mine || !now.mode) return;
     if (pick === "off") throw refusedOff();
-    if (rank(now.mode) > rank(pick)) throw new CopilotError("copilot_cancelled", `The person set screen control to ${pick}. Do only what that mode allows.`);
+    if (rank(now.mode) > rank(pick)) throw new ScreenControlError("screen_control_cancelled", `The person set screen control to ${pick}. Do only what that mode allows.`);
   }
 
-  const service: CopilotService = {
+  const service: ScreenControlService = {
     ...inner,
 
     async input(call, args) {
@@ -236,7 +236,7 @@ export function createScreenControl(deps: ScreenControlDeps) {
       return inner.do(call, args, services);
     },
 
-    async start(call: CopilotCall, input): Promise<CopilotStatus> {
+    async start(call: ScreenControlCall, input): Promise<ScreenControlStatus> {
       const chat = call.chatSessionId;
       const botId = chat ? deps.scoutOf(chat) : null;
       if (!chat || !botId) return inner.start(call, input);
@@ -244,7 +244,7 @@ export function createScreenControl(deps: ScreenControlDeps) {
         const pick = pickOf(botId);
         if (pick === "off") throw refusedOff();
         if (pick && rank(input.mode) > rank(pick)) {
-          throw new CopilotError("copilot_cancelled", `The person set screen control to ${pick}. Start with --mode ${pick}, or ask them to change it.`);
+          throw new ScreenControlError("screen_control_cancelled", `The person set screen control to ${pick}. Start with --mode ${pick}, or ask them to change it.`);
         }
       };
       check();
@@ -319,8 +319,8 @@ export function createScreenControl(deps: ScreenControlDeps) {
      */
     async set(input: { botId: BotId; chatSessionId: string | null; mode: ScreenControlMode; inputOrigin: unknown }): Promise<ScreenControlState> {
       const { botId, chatSessionId: chat, mode } = input;
-      if (!supported) throw new CopilotError("copilot_unsupported_platform", `Screen control needs ${BRAND.NAME} on a Mac or on Windows.`);
-      if (mode !== "off" && !modes.includes(mode)) throw new CopilotError("copilot_invalid", "This version cannot do that mode yet.");
+      if (!supported) throw new ScreenControlError("screen_control_unsupported_platform", `Screen control needs ${BRAND.NAME} on a Mac or on Windows.`);
+      if (mode !== "off" && !modes.includes(mode)) throw new ScreenControlError("screen_control_invalid", "This version cannot do that mode yet.");
       const turnedOn = mode !== "off" && !screenControlIsOn(state(botId, chat));
       picks.set(botId, mode);
       problems.delete(botId);
@@ -346,7 +346,7 @@ export function createScreenControl(deps: ScreenControlDeps) {
     /** Explicit Allow or Cancel from the Scout popout or bar during a pending review. */
     reviewDecision(input: { botId: BotId; chatSessionId: string | null; decision: "allow" | "cancel"; id?: string | null }): ScreenControlState {
       const { botId, chatSessionId: chat, decision, id } = input;
-      if (!supported) throw new CopilotError("copilot_unsupported_platform", `Screen control needs ${BRAND.NAME} on a Mac or on Windows.`);
+      if (!supported) throw new ScreenControlError("screen_control_unsupported_platform", `Screen control needs ${BRAND.NAME} on a Mac or on Windows.`);
       if (!chat) return state(botId, null);
       chats.set(chat, botId);
       inner.reviewDecision({ chatSessionId: chat }, { decision, id });
@@ -363,20 +363,20 @@ function rank(mode: string): number {
 
 /** The co-pilot's refusals are written for the Scout. Null: nothing the person must do. */
 function problemForPerson(error: unknown): string | null {
-  const code = error instanceof CopilotError ? error.code : "copilot_native_failed";
+  const code = error instanceof ScreenControlError ? error.code : "screen_control_native_failed";
   const text = error instanceof Error ? error.message : "";
   switch (code) {
-    case "copilot_permission_needed": {
+    case "screen_control_permission_needed": {
       const pane = ["Input Monitoring", "Accessibility", "Screen & System Audio Recording"].find((name) => text.includes(name));
       return `Turn on ${BRAND.NAME} in System Settings › Privacy & Security${pane ? ` › ${pane}` : ""}, then choose the mode again.`;
     }
-    case "copilot_helper_missing":
+    case "screen_control_helper_missing":
       return `Update the ${BRAND.NAME} app on this computer to use screen control.`;
-    case "copilot_unsupported_platform":
+    case "screen_control_unsupported_platform":
       return "This computer is too old for screen control.";
-    case "copilot_busy":
+    case "screen_control_busy":
       return `Another ${BRAND.BOT_NOUN} uses your screen now. Turn its screen control off first.`;
-    case "copilot_native_failed":
+    case "screen_control_native_failed":
       return "Screen control did not start. Choose the mode again.";
     default:
       return null;

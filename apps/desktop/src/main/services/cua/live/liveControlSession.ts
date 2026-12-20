@@ -1,11 +1,11 @@
-import type { CopilotLook } from "../../../../shared/types/cuaCopilot";
+import type { ScreenControlLook } from "../../../../shared/types/cuaScreenControl";
 import { runHybridCuaGoal, type HybridCuaExecutionMode, type HybridCuaRunResult } from "./cuaHybridOrchestrator";
 import type { CuaMotorClient } from "./cuaMotorClients";
 import type { AuthorizedCuaMotorMode } from "./cuaMotorPolicy";
 import {
   formatBrowserTabsSummary,
   formatWindowsSummary,
-  type FastCuaCopilotAdapter,
+  type FastCuaScreenControlAdapter,
   type FastCuaRunOptions,
   type FastCuaTraceEvent,
   type PendingConfirmAction,
@@ -99,7 +99,7 @@ export interface LiveSpokenCommandResult extends HybridCuaRunResult {
 }
 
 export interface LiveControlSessionConfig {
-  copilot: FastCuaCopilotAdapter & {
+  copilot: FastCuaScreenControlAdapter & {
     clearOverlays?: () => void;
     ensureStarted: (mode: "drive" | "assist" | "teach", clearHumanHold?: boolean) => Promise<void>;
     invalidateActive: () => void;
@@ -175,7 +175,7 @@ const ASSISTANT_ASKED_USER_RE =
   /\?\s*$|\b(?:tell\s+me\s+(?:the|which|what)|if\s+you\s+mean|please\s+clarify|which\s+one\s+did\s+you\s+mean|what\s+would\s+you\s+like|did\s+you\s+mean)\b/i;
 
 /** Deterministic structural fingerprint of the current desktop state (text/URL/AX/OCR only — zero image upload). */
-export function computeDesktopStateSig(look: CopilotLook | null | undefined): string {
+export function computeDesktopStateSig(look: ScreenControlLook | null | undefined): string {
   if (!look) return "";
   let activeTabSig = "";
   for (const bw of look.browserTabs ?? []) {
@@ -205,7 +205,7 @@ export function computeDesktopStateSig(look: CopilotLook | null | undefined): st
  */
 export function normalizeSpokenTranscript(
   rawText: string,
-  _look?: CopilotLook | null,
+  _look?: ScreenControlLook | null,
   _recentMemory?: ReadonlyArray<LiveSessionMemoryEntry>,
 ): string {
   let out = String(rawText || "").trim();
@@ -254,7 +254,7 @@ const SPOKEN_PLACEMENT_MAP: Record<string, string> = {
  */
 export function parseSpokenReflex(
   rawText: string,
-  look?: CopilotLook | null,
+  look?: ScreenControlLook | null,
 ): { name: "window_action" | "navigate_window" | "quick_act" | "clear_overlays"; args: Record<string, unknown> } | null {
   const clean = String(rawText || "")
     .trim()
@@ -480,7 +480,7 @@ function isUnintelligibleShortUtterance(text: string, triage: DecisionSpokenTria
 function resolvePass1FastToolCall(
   triage: DecisionSpokenTriage,
   text: string,
-  warmBefore: CopilotLook | null,
+  warmBefore: ScreenControlLook | null,
 ): Pass1FastToolSpec | null {
   // 5c. Fuzzy open/focus window OR launch closed installed macOS app
   if (triage.actionClass === "open_or_focus_app" && triage.actionClassConfidence >= 0.76) {
@@ -696,8 +696,8 @@ export class LiveControlSession {
   private readonly turnUtteranceTexts = new Map<number, string>();
 
   private writerChain: Promise<void> = Promise.resolve();
-  private lastCachedLook: { look: CopilotLook; at: number } | null = null;
-  private prewarmInFlight: Promise<CopilotLook | null> | null = null;
+  private lastCachedLook: { look: ScreenControlLook; at: number } | null = null;
+  private prewarmInFlight: Promise<ScreenControlLook | null> | null = null;
   private hasActiveHighlights = false;
   private lastAssistantAskedUser = false;
   private lastSystem1Click: { label: string; at: number } | null = null;
@@ -714,13 +714,13 @@ export class LiveControlSession {
    * Speculative open-mic screen pre-capture (Benson-style): call the instant VAD hears speech start.
    * Deduplicated & non-blocking so Turn 1 skips the ~700ms blocking `LOOK` after the user stops talking!
    */
-  prewarmLook(minStaleMs = 1_200): Promise<CopilotLook | null> {
+  prewarmLook(minStaleMs = 1_200): Promise<ScreenControlLook | null> {
     if (this.activeAbort || this.state === "EXECUTING") return Promise.resolve(this.lastCachedLook?.look ?? null);
     if (this.lastCachedLook && Date.now() - this.lastCachedLook.at < minStaleMs) {
       return Promise.resolve(this.lastCachedLook.look);
     }
     if (this.prewarmInFlight) return this.prewarmInFlight;
-    let p: Promise<CopilotLook | null> | null = null;
+    let p: Promise<ScreenControlLook | null> | null = null;
     p = (async () => {
       try {
         await this.cfg.copilot.ensureStarted(this.cfg.getMode(), false);
@@ -780,7 +780,7 @@ export class LiveControlSession {
     return this.activeAbort != null;
   }
 
-  getCachedLook(maxAgeMs = 3_500): CopilotLook | null {
+  getCachedLook(maxAgeMs = 3_500): ScreenControlLook | null {
     if (!this.lastCachedLook) return null;
     const ageMs = Date.now() - this.lastCachedLook.at;
     if (ageMs > maxAgeMs) return null;
@@ -792,7 +792,7 @@ export class LiveControlSession {
     return lk;
   }
 
-  setCachedLook(look: CopilotLook | null): void {
+  setCachedLook(look: ScreenControlLook | null): void {
     this.lastCachedLook = look ? { look, at: Date.now() } : null;
   }
 
@@ -882,8 +882,8 @@ export class LiveControlSession {
       this.activeAbort = null;
     }
     this.cfg.copilot.invalidateActive();
-    // `invalidateActive()` clears `copilotService`'s internal `session.look`; drop our cached mirror too
-    // so the next preempted turn never dispatches a ref/point click against a wiped session (`copilot_look_first`).
+    // `invalidateActive()` clears `screenControlService`'s internal `session.look`; drop our cached mirror too
+    // so the next preempted turn never dispatches a ref/point click against a wiped session (`screen_control_look_first`).
     this.lastCachedLook = null;
     this.prewarmInFlight = null;
     if (holdReason) {
@@ -994,7 +994,7 @@ export class LiveControlSession {
       mode?: "drive" | "assist" | "teach";
       strategy?: HybridCuaExecutionMode;
       drawOnly?: boolean;
-      initialLook?: CopilotLook | null;
+      initialLook?: ScreenControlLook | null;
       clearHold?: boolean;
     },
   ): Promise<HybridCuaRunResult> {
@@ -1095,7 +1095,7 @@ export class LiveControlSession {
     if (this.state === "EXECUTING") this.state = "IDLE";
   }
 
-  private async awaitWarmLook(maxAgeMs: number, waitMs: number, allowStaleFallback = false): Promise<CopilotLook | null> {
+  private async awaitWarmLook(maxAgeMs: number, waitMs: number, allowStaleFallback = false): Promise<ScreenControlLook | null> {
     const cached = this.getCachedLook(maxAgeMs);
     if (cached) return cached;
     if (this.prewarmInFlight) {
@@ -1425,7 +1425,7 @@ export class LiveControlSession {
     text: string,
     turnSeq: number,
     t0: number,
-    warmBefore: CopilotLook | null,
+    warmBefore: ScreenControlLook | null,
     awaitingAnswerNow: boolean,
     followupDepth: number,
     opts?: SpokenCommandOpts,
@@ -1683,15 +1683,15 @@ export class LiveControlSession {
     goal: string;
     apiKey: string;
     recentTurns: ReadonlyArray<DecisionRecentTurn>;
-    initialLook: CopilotLook | null;
+    initialLook: ScreenControlLook | null;
     triage: DecisionSpokenTriage;
     t0: number;
     mode: "drive" | "assist" | "teach";
     strategy: HybridCuaExecutionMode;
   }): Promise<
-    | { completed: true; aborted: false; result: LiveSpokenCommandResult; stepsTaken: string[]; finalLook: CopilotLook | null }
-    | { completed: false; aborted: true; result: LiveSpokenCommandResult; stepsTaken: string[]; finalLook: CopilotLook | null }
-    | { completed: false; aborted: false; handoffReason: string; stepsTaken: string[]; finalLook: CopilotLook | null }
+    | { completed: true; aborted: false; result: LiveSpokenCommandResult; stepsTaken: string[]; finalLook: ScreenControlLook | null }
+    | { completed: false; aborted: true; result: LiveSpokenCommandResult; stepsTaken: string[]; finalLook: ScreenControlLook | null }
+    | { completed: false; aborted: false; handoffReason: string; stepsTaken: string[]; finalLook: ScreenControlLook | null }
   > {
     const myGen = this.generation;
     const prevChain = this.writerChain;
@@ -2126,7 +2126,7 @@ export class LiveControlSession {
       if (direct.handled) {
         if (!direct.ok && turnSeq > 0) this.failedTurnSeqs.add(turnSeq);
         // If focus shifted unexpectedly (wrong-target safety stop), enter HELD immediately!
-        if (!direct.ok && /copilot_target_changed|focus_mismatch/i.test(direct.summary || "")) {
+        if (!direct.ok && /screen_control_target_changed|focus_mismatch/i.test(direct.summary || "")) {
           this.state = "HELD";
           this.holdReason = "wrong_target_incident";
           this.heldAtTurnSeq = Math.max(turnSeq, 0);
@@ -2212,7 +2212,7 @@ export class LiveControlSession {
     }
   }
 
-  private recordMemory(goal: string, look: CopilotLook | null | undefined, ok: boolean, summary: string): { app: string; title: string } {
+  private recordMemory(goal: string, look: ScreenControlLook | null | undefined, ok: boolean, summary: string): { app: string; title: string } {
     const focusedWin =
       (look?.windowId != null ? look.windows?.find((w) => w.windowId === look.windowId) : undefined) ??
       look?.windows?.find((w) => w.focused);
@@ -2238,7 +2238,7 @@ export class LiveControlSession {
       mode: "drive" | "assist" | "teach";
       strategy: HybridCuaExecutionMode;
       drawOnly: boolean;
-      initialLook: CopilotLook | null;
+      initialLook: ScreenControlLook | null;
       fromVoice: boolean;
       expectedGen: number;
       turnSeq: number;

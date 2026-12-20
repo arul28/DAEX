@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import type {
-  CopilotBatchResult,
-  CopilotBatchStep,
-  CopilotDesktopWindow,
-  CopilotLook,
-  CopilotLookScope,
-  CopilotWindowOp,
-} from "../../../../shared/types/cuaCopilot";
+  ScreenControlBatchResult,
+  ScreenControlBatchStep,
+  ScreenControlDesktopWindow,
+  ScreenControlLook,
+  ScreenControlLookScope,
+  ScreenControlWindowOp,
+} from "../../../../shared/types/cuaScreenControl";
 import { extractSingleClickTarget, groundVisualPointFast } from "./fastVisualGrounder";
 import { resolveSemanticTarget } from "./semanticResolver";
 import { extractSetOfMarks, type ImageEncodeOptions } from "./setOfMarks";
@@ -15,15 +15,15 @@ import type { CuaMotorClient } from "./cuaMotorClients";
 import { searchBrowserHistory } from "./browserInspect";
 import { chooseBestUiElement, verifyGoalVisualFast } from "./geminiDecisionClient";
 
-export type FastCuaCopilotAdapter = {
-  look(input: { scope?: CopilotLookScope; windowId?: number }): Promise<CopilotLook>;
+export type FastCuaScreenControlAdapter = {
+  look(input: { scope?: ScreenControlLookScope; windowId?: number }): Promise<ScreenControlLook>;
   batch(args: {
-    steps: ReadonlyArray<CopilotBatchStep>;
+    steps: ReadonlyArray<ScreenControlBatchStep>;
     stopOnError?: boolean;
     finalLook?: boolean;
-    scope?: CopilotLookScope;
+    scope?: ScreenControlLookScope;
     windowId?: number;
-  }): Promise<CopilotBatchResult>;
+  }): Promise<ScreenControlBatchResult>;
 };
 
 export type FastCuaTraceEvent = {
@@ -45,7 +45,7 @@ export type FastCuaRunOptions = {
   verifierModel?: string;
   tierProfile?: FastCuaTierProfile;
   complexity?: "simple" | "reasoning";
-  immediateSteps?: ReadonlyArray<CopilotBatchStep>;
+  immediateSteps?: ReadonlyArray<ScreenControlBatchStep>;
   /** Rolling memory of recent actions/working app so follow-ups stay anchored. */
   recentContext?: string;
   /** Last active working app name/owner. */
@@ -54,7 +54,7 @@ export type FastCuaRunOptions = {
   drawOnly?: boolean;
   signal?: AbortSignal;
   /** Optional warm pre-captured look (reuses fresh <3s cache to skip redundant initial capture). */
-  initialLook?: CopilotLook;
+  initialLook?: ScreenControlLook;
   /** Set false to disable Tier 0 semantic + Tier 0.5 fast visual click acceleration (default: true). */
   enableFastTiers?: boolean;
   /** Set false to disable independent full-desktop Goal Verifier audit on complex/multi-turn runs (default: true). */
@@ -63,7 +63,7 @@ export type FastCuaRunOptions = {
   drainSteerNotes?: () => string[];
   /** Live human-readable status updates during multi-turn runs. */
   onProgress?: (detail: string) => void;
-  copilot: FastCuaCopilotAdapter;
+  copilot: FastCuaScreenControlAdapter;
   encodeImage?: (filePath: string, maxWidth?: number, options?: ImageEncodeOptions) => Promise<{ mimeType: string; base64: string }>;
   /** Optional Gemini Decision 2 ("System 1") key for ~130ms AX/OCR selection & ~350ms fast visual verify. */
   decisionApiKey?: string;
@@ -86,7 +86,7 @@ export type FastCuaRunOptions = {
 
 export type PendingConfirmAction = {
   prompt: string;
-  pendingSteps: CopilotBatchStep[];
+  pendingSteps: ScreenControlBatchStep[];
   windowId?: number;
   summary: string;
 };
@@ -100,7 +100,7 @@ export type FastCuaRunResult = {
   aborted?: boolean;
   error?: string;
   postCheckFailures?: string[];
-  finalLook?: CopilotLook | null;
+  finalLook?: ScreenControlLook | null;
   awaitingConfirm?: PendingConfirmAction;
   needsClarification?: boolean;
 };
@@ -110,7 +110,7 @@ const GEMINI_API_BASE = "https://generativelanguage.googleapis.com";
 const INTERACTIVE_ROLE_PRIORITY =
   /^(?:AX)?(?:Link|TextField|SearchField|ComboBox|Button|Tab|MenuItem|PopUpButton|CheckBox|RadioButton|TextArea)$/i;
 
-const WINDOW_OPS = new Set<CopilotWindowOp>([
+const WINDOW_OPS = new Set<ScreenControlWindowOp>([
   "open",
   "focus",
   "tile",
@@ -160,7 +160,7 @@ function normAppToken(s: string | undefined): string {
   return (s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
-function windowMatchesApp(w: CopilotDesktopWindow, app: string): boolean {
+function windowMatchesApp(w: ScreenControlDesktopWindow, app: string): boolean {
   const want = normAppToken(app);
   if (!want) return false;
   const a = normAppToken(w.app);
@@ -197,7 +197,7 @@ function describeWindowSlot(x0: number, x1: number, y0: number, y1: number, fall
   return fallback;
 }
 
-export function formatWindowsSummary(look: CopilotLook | null | undefined): string {
+export function formatWindowsSummary(look: ScreenControlLook | null | undefined): string {
   const wins = look?.windows;
   if (!wins || wins.length === 0) return "(no visible non-protected windows on display)";
   const disp = look.display;
@@ -241,7 +241,7 @@ export function formatWindowsSummary(look: CopilotLook | null | undefined): stri
   return `${countsHeader}\n${rows}`;
 }
 
-export function formatBrowserTabsSummary(look: CopilotLook | null | undefined): string {
+export function formatBrowserTabsSummary(look: ScreenControlLook | null | undefined): string {
   const groups = look?.browserTabs;
   if (!groups || groups.length === 0) return "";
   return groups
@@ -254,7 +254,7 @@ export function formatBrowserTabsSummary(look: CopilotLook | null | undefined): 
     .join("\n");
 }
 
-export function summarizeBatchResults(results: ReadonlyArray<CopilotBatchResult["results"][number]>): string {
+export function summarizeBatchResults(results: ReadonlyArray<ScreenControlBatchResult["results"][number]>): string {
   const parts: string[] = [];
   let i = 0;
   while (i < results.length) {
@@ -280,7 +280,7 @@ export function summarizeBatchResults(results: ReadonlyArray<CopilotBatchResult[
   return `${joined.slice(0, 320)} …(+${results.length} steps)… ${joined.slice(-280)}`;
 }
 
-export function formatLookContext(look: CopilotLook, compact = false): string {
+export function formatLookContext(look: ScreenControlLook, compact = false): string {
   const disp = look.display;
   const dispHeader = disp
     ? `DISPLAY: ${Math.round(disp.width)}x${Math.round(disp.height)} (x: 0..500=left, 500..1000=right).`
@@ -382,7 +382,7 @@ export const SYSTEM_INSTRUCTION = [
   "SAFETY, CONFIRMATION & HONESTY:",
   "- DRAFT PRESERVATION: `clear` clears VISUAL OVERLAYS ONLY. NEVER run `Cmd+A`+`Backspace` to wipe a composer/note/email unless user explicitly asked to clear/replace/rename or set a single-value field (hex, formula, filename, search). If user asked to type without saying WHAT, call `finish(ok:false, summary:'What would you like me to type?')`.",
   "- CONFIRM-BEFORE-SEND: If `CONFIRM_BEFORE_SEND=true` and goal sends an external message/email/post (and user didn't say 'without asking'/'send right away'), draft visibly WITHOUT pressing Return/Send, then call `ask_confirm({prompt:'Send this message to <recipient>?', pendingSteps:[{op:'focus', windowId:<wid>}, {op:'press', key:'return'}], summary:'Drafted message in <app> — confirm send?'})`. Otherwise submit with `done:false` to verify sent; once visibly in thread, call `finish(ok:true)` immediately without waiting for async replies unless asked.",
-  "- AMBIGUOUS DESTRUCTIVE GUARD & REFUSALS: Before clicking Delete/Remove/Erase/Wipe/Reset/Deactivate, if 2+ distinct matching targets exist without user specifying which, DO NOT click — call `finish(ok:false, summary:'Ambiguous destructive request: multiple matching targets exist — please clarify which one.')`. Never shut down/restart/log out the Mac, quit DAEX, or run destructive rm -rf/shutdown shell commands. Never retry `copilot_target_refused` or missing apps.",
+  "- AMBIGUOUS DESTRUCTIVE GUARD & REFUSALS: Before clicking Delete/Remove/Erase/Wipe/Reset/Deactivate, if 2+ distinct matching targets exist without user specifying which, DO NOT click — call `finish(ok:false, summary:'Ambiguous destructive request: multiple matching targets exist — please clarify which one.')`. Never shut down/restart/log out the Mac, quit DAEX, or run destructive rm -rf/shutdown shell commands. Never retry `screen_control_target_refused` or missing apps.",
   "- COMPLETION: Multi-item goals stay `done:false` + `remaining_subgoals` until EVERY item is visibly proven in DESKTOP WINDOWS, BROWSER TABS, and IMAGE. Never `done:true` on `wait`/`settle`/`focus`/`hover`-only batches.",
 ].join("\n");
 
@@ -601,8 +601,8 @@ function snapRingBoundsToOcr(
   look: {
     width: number;
     height: number;
-    elements?: CopilotLook["elements"];
-    texts?: CopilotLook["texts"];
+    elements?: ScreenControlLook["elements"];
+    texts?: ScreenControlLook["texts"];
   },
   rawTarget: Record<string, unknown> | null,
   target: unknown,
@@ -620,7 +620,7 @@ function snapRingBoundsToOcr(
   if (target && typeof target === "object" && "ref" in target && typeof (target as { ref?: unknown }).ref === "number") {
     const el = elements[(target as { ref: number }).ref];
     if (el && el.width > 0 && el.height > 0) {
-      // CopilotElement.x / .y are ALREADY centers in screenshot pixels!
+      // ScreenControlElement.x / .y are ALREADY centers in screenshot pixels!
       cx = el.x;
       cy = el.y;
       bw = el.width;
@@ -663,7 +663,7 @@ function snapRingBoundsToOcr(
 
   const inside = texts.filter((t) => {
     if (!t.text?.trim() || t.width <= 4 || t.height <= 4) return false;
-    // CopilotScreenText.x / .y are ALREADY centers in screenshot pixels!
+    // ScreenControlScreenText.x / .y are ALREADY centers in screenshot pixels!
     const tx = t.x;
     const ty = t.y;
     return tx >= rx0 - 6 && tx <= rx1 + 6 && ty >= ry0 - 6 && ty <= ry1 + 6 && t.width < bw * 0.88;
@@ -705,16 +705,16 @@ export function normalizeBatchStep(
   look: {
     width: number;
     height: number;
-    elements?: CopilotLook["elements"];
-    texts?: CopilotLook["texts"];
+    elements?: ScreenControlLook["elements"];
+    texts?: ScreenControlLook["texts"];
   },
   zoomCrop?: ZoomCropRegion | null,
-): CopilotBatchStep | null {
+): ScreenControlBatchStep | null {
   const op = typeof raw.op === "string" ? raw.op.trim() : "";
   const rawTarget = raw.target && typeof raw.target === "object" ? (raw.target as Record<string, unknown>) : null;
   const windowId = parseWindowId(raw.windowId);
   const app = typeof raw.app === "string" && raw.app.trim() ? raw.app.trim() : undefined;
-  let target: CopilotBatchStep extends { target?: infer T } ? T : unknown;
+  let target: ScreenControlBatchStep extends { target?: infer T } ? T : unknown;
   let boxWidthPx: number | undefined;
   let boxHeightPx: number | undefined;
   let boxRegionPx: { x: number; y: number; width: number; height: number } | undefined;
@@ -768,15 +768,15 @@ export function normalizeBatchStep(
     }
   }
 
-  if (WINDOW_OPS.has(op as CopilotWindowOp)) {
-    const winOp = op as CopilotWindowOp;
+  if (WINDOW_OPS.has(op as ScreenControlWindowOp)) {
+    const winOp = op as ScreenControlWindowOp;
     const rawPlace =
       typeof raw.placement === "string"
         ? raw.placement.trim().toLowerCase().replace(/_/g, "-").replace(/-(?:half)$/, "")
         : "";
     const placement =
       rawPlace && VALID_PLACEMENTS.has(rawPlace)
-        ? (rawPlace as CopilotBatchStep extends { placement?: infer P } ? P : never)
+        ? (rawPlace as ScreenControlBatchStep extends { placement?: infer P } ? P : never)
         : undefined;
     if ((winOp === "tile" && !placement) || (!app && windowId == null)) return null;
     return {
@@ -970,7 +970,7 @@ export function normalizeBatchStep(
     case "look":
       return {
         op,
-        ...(typeof raw.scope === "string" ? { scope: raw.scope as CopilotLookScope } : {}),
+        ...(typeof raw.scope === "string" ? { scope: raw.scope as ScreenControlLookScope } : {}),
         ...(windowId != null ? { windowId } : {}),
       };
     case "copy_screenshot":
@@ -989,7 +989,7 @@ export function normalizeBatchStep(
 /**
  * Only zero-entity, zero-ambiguity instant reflexes live here (no English app/window regex parsing!).
  */
-export function matchInstantFastPath(goal: string): { steps: CopilotBatchStep[]; summary: string } | null {
+export function matchInstantFastPath(goal: string): { steps: ScreenControlBatchStep[]; summary: string } | null {
   const g = goal.trim().replace(/[.!?]+$/, "");
   if (
     /^(?:please\s+)?(?:clear|remove|hide|erase|dismiss)\s+(?:all\s+)?(?:the\s+)?(?:screen\s+)?(?:overlays?|drawings?|rings?|highlights?|marks?|annotations?|boxes?)$/i.test(
@@ -1205,7 +1205,7 @@ export type GoalVerificationResult = {
   missing: string[];
   impossible: boolean;
   summary: string;
-  verifyLook: CopilotLook;
+  verifyLook: ScreenControlLook;
   ms: number;
   model: string;
 };
@@ -1219,8 +1219,8 @@ export async function verifyGoalCompletion(opts: {
   verifierClient?: CuaMotorClient | null;
   multiPart: boolean;
   historyLines: ReadonlyArray<string>;
-  activeLook: CopilotLook;
-  copilot: FastCuaCopilotAdapter;
+  activeLook: ScreenControlLook;
+  copilot: FastCuaScreenControlAdapter;
   encodeImage?: FastCuaRunOptions["encodeImage"];
   signal?: AbortSignal;
 }): Promise<GoalVerificationResult> {
@@ -1333,10 +1333,10 @@ export async function verifyGoalCompletion(opts: {
  * Returns a list of concrete failures (empty array = verified!).
  */
 export function verifyBatchPostConditions(
-  steps: ReadonlyArray<CopilotBatchStep>,
-  batchRes: CopilotBatchResult,
-  beforeLook: CopilotLook,
-  afterLook: CopilotLook | null,
+  steps: ReadonlyArray<ScreenControlBatchStep>,
+  batchRes: ScreenControlBatchResult,
+  beforeLook: ScreenControlLook,
+  afterLook: ScreenControlLook | null,
   verifiedChanged: boolean | null,
 ): string[] {
   const failures: string[] = [];
@@ -1523,7 +1523,7 @@ export function verifyBatchPostConditions(
 
   // Pure scroll batches must NEVER switch the foreground app to a totally different app!
   const hasScroll = steps.some((s) => s.op === "scroll");
-  if (hasScroll && !steps.some((s) => WINDOW_OPS.has(s.op as CopilotWindowOp) || s.op === "navigate")) {
+  if (hasScroll && !steps.some((s) => WINDOW_OPS.has(s.op as ScreenControlWindowOp) || s.op === "navigate")) {
     const beforeOwner = (beforeLook.owner ?? "").trim().toLowerCase();
     const afterOwner = (afterLook.owner ?? "").trim().toLowerCase();
     if (beforeOwner && afterOwner && beforeOwner !== afterOwner) {
@@ -1534,7 +1534,7 @@ export function verifyBatchPostConditions(
   // Visual/semantic change verification for pure click/type/press batches (when no window-lifecycle/navigate step already ran).
   // Checking AX + OCR text diffs alongside perceptual bitmap diff catches tiny 1-digit updates ("Cart: 0"->"Cart: 1", "50%"->"13%")
   // while still rejecting genuine no-ops and 1px blinking cursors!
-  const hasLifecycleOrNav = steps.some((s) => WINDOW_OPS.has(s.op as CopilotWindowOp) || s.op === "navigate" || s.op === "scroll" || s.op === "copy_screenshot");
+  const hasLifecycleOrNav = steps.some((s) => WINDOW_OPS.has(s.op as ScreenControlWindowOp) || s.op === "navigate" || s.op === "scroll" || s.op === "copy_screenshot");
   const hasInput = steps.some((s) => s.op === "click" || s.op === "type" || s.op === "press");
   if (hasInput && !hasLifecycleOrNav && verifiedChanged === false) {
     const titleChanged = (afterLook.windowTitle ?? "") !== (beforeLook.windowTitle ?? "");
@@ -1567,7 +1567,7 @@ const THIRD_PLACEMENT_X_BOUNDS: Record<
 const PASSIVE_ONLY_OPS = new Set(["wait", "settle", "look", "focus"]);
 const DRAWING_ONLY_OPS = new Set(["ring", "arrow", "ripple", "clear", "say"]);
 
-function isDrawingOnlyBatch(steps: ReadonlyArray<CopilotBatchStep>): boolean {
+function isDrawingOnlyBatch(steps: ReadonlyArray<ScreenControlBatchStep>): boolean {
   return steps.every((s) => DRAWING_ONLY_OPS.has(s.op));
 }
 
@@ -1625,30 +1625,30 @@ function goalLooksMultiWindowOrMultiPart(goal: string): boolean {
  *  3) Tightens padded 2000-2500ms post-action sleeps inside multi-step batches (standalone wait batches stay uncapped).
  */
 export function optimizeBatchSteps(
-  rawSteps: ReadonlyArray<CopilotBatchStep>,
-  currentLook: CopilotLook | null | undefined,
+  rawSteps: ReadonlyArray<ScreenControlBatchStep>,
+  currentLook: ScreenControlLook | null | undefined,
   opts: { allDrawingOps: boolean },
 ): {
-  steps: CopilotBatchStep[];
+  steps: ScreenControlBatchStep[];
   trailingLookWindowId?: number;
-  trailingLookScope?: CopilotLookScope;
+  trailingLookScope?: ScreenControlLookScope;
   strippedFocusWindowId?: number;
 } {
   let out = [...rawSteps];
   let trailingLookWindowId: number | undefined;
-  let trailingLookScope: CopilotLookScope | undefined;
+  let trailingLookScope: ScreenControlLookScope | undefined;
   let strippedFocusWindowId: number | undefined;
 
   // 1. Strip redundant trailing `look` (preserving its scope/windowId for `copilot.batch(..., { finalLook: true })`).
   while (!opts.allDrawingOps && out.length > 1 && out[out.length - 1]?.op === "look") {
-    const popped = out.pop() as Extract<CopilotBatchStep, { op: "look" }>;
+    const popped = out.pop() as Extract<ScreenControlBatchStep, { op: "look" }>;
     if (popped.windowId != null) trailingLookWindowId = popped.windowId;
     if (popped.scope) trailingLookScope = popped.scope;
   }
 
   // 2. Strip redundant leading no-op `focus(wid)` when `currentLook` already confirms `wid` is focused frontmost.
   if (out.length > 1 && out[0]?.op === "focus") {
-    const first = out[0] as Extract<CopilotBatchStep, { op: CopilotWindowOp }>;
+    const first = out[0] as Extract<ScreenControlBatchStep, { op: ScreenControlWindowOp }>;
     const second = out[1]!;
     const secondIsInteractiveOrNav =
       second.op === "click" ||
@@ -1815,7 +1815,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
     });
     return { ...res, totalMs };
   };
-  const abortRun = (turn: number, finalLook?: CopilotLook | null, traceTurn = turn): FastCuaRunResult => {
+  const abortRun = (turn: number, finalLook?: ScreenControlLook | null, traceTurn = turn): FastCuaRunResult => {
     const totalMs = Date.now() - tRunStart;
     emit("aborted", totalMs, { turn: traceTurn });
     return {
@@ -1843,7 +1843,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
   });
 
   const historyLines: string[] = [];
-  let currentLook: CopilotLook | null =
+  let currentLook: ScreenControlLook | null =
     opts.initialLook && Array.isArray(opts.initialLook.windows) && opts.initialLook.screenshotPath
       ? opts.initialLook
       : null;
@@ -1991,7 +1991,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
         if (fastClickTarget && fastTier && !opts.signal?.aborted) {
           const beforeLook = currentLook;
           const snap = await snapshotScreenshotForDiff(beforeLook.screenshotPath, Boolean(opts.imagesDiffer));
-          const fastStep: CopilotBatchStep = { op: "click", target: fastClickTarget as never };
+          const fastStep: ScreenControlBatchStep = { op: "click", target: fastClickTarget as never };
           const tFastBatch = Date.now();
           const batchRes = await opts.copilot.batch({
             steps: [fastStep],
@@ -2057,7 +2057,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
       turn: number,
       tier: string,
       candidateSummary: string,
-      activeLook: CopilotLook | null,
+      activeLook: ScreenControlLook | null,
       allDrawingOps = false,
     ): Promise<
       | { action: "return"; result: FastCuaRunResult }
@@ -2538,7 +2538,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
         const pendingSteps = rawPending
           .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
           .map((s) => normalizeBatchStep(s, currentLook!))
-          .filter((s): s is CopilotBatchStep => s !== null);
+          .filter((s): s is ScreenControlBatchStep => s !== null);
         // Zero-mutation ask_confirm guard (caught by Split-Brain SB08!):
         // Never allow Turn-1 `ask_confirm` claiming "Drafted 'hi' — confirm send?" when nothing was typed yet
         // AND `pendingSteps` doesn't type the text either! Force the model to draft visibly first.
@@ -2631,7 +2631,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
         const steps = rawSteps
           .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
           .map((s) => normalizeBatchStep(s, currentLook!, activeZoomCrop))
-          .filter((s): s is CopilotBatchStep => s !== null);
+          .filter((s): s is ScreenControlBatchStep => s !== null);
 
         if (steps.length === 0) {
           if (fc.args.done === true && executedMutatingStep && lastPostCheckFailures.length === 0) {
@@ -2705,7 +2705,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
         // move or resize anything on the display frame — so multi-window click/drag sweeps execute in ONE fast batch!
         let truncatedStaleCoordSteps = false;
         let sawFrameChangeOp = false;
-        const safeSteps: CopilotBatchStep[] = [];
+        const safeSteps: ScreenControlBatchStep[] = [];
         for (const s of steps) {
           if (
             sawFrameChangeOp &&
@@ -2743,7 +2743,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
         // - After click -> press/type: 120ms so NSMenu dismissal & focus handoff finish cleanly.
         // - After focus/open/tile -> press/type: 160ms so NSTextView / responder chain finishes activating (no dropped first char!).
         // - After press -> type/press: 140ms so Cmd+R/Cmd+S/Cmd+Shift+G/Return open sheets/rotate before next key!
-        const execSteps: CopilotBatchStep[] = [];
+        const execSteps: ScreenControlBatchStep[] = [];
         for (let si = 0; si < execStepsRaw.length; si++) {
           const cur = execStepsRaw[si]!;
           const prev = execStepsRaw[si - 1];
@@ -2787,10 +2787,10 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
 
         const rawScope =
           typeof fc.args.scope === "string"
-            ? (fc.args.scope as CopilotLookScope)
+            ? (fc.args.scope as ScreenControlLookScope)
             : optimized.trailingLookScope ?? "auto";
         const lookWindowId = parseWindowId(fc.args.look_window_id) ?? optimized.trailingLookWindowId;
-        const scope: CopilotLookScope =
+        const scope: ScreenControlLookScope =
           rawScope === "auto" && multiWindowSpatialGoal && lookWindowId == null ? "display" : rawScope;
         const remainingSubgoals = Array.isArray(fc.args.remaining_subgoals)
           ? fc.args.remaining_subgoals.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
@@ -2862,7 +2862,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
         opts.onProgress?.(`Turn ${turn}: ${finalExecSteps.map((s) => s.op).slice(0, 4).join(" → ")}${finalExecSteps.length > 4 ? ` (+${finalExecSteps.length - 4})` : ""}`);
         const tBatch = Date.now();
         // Invariant 1: ALWAYS capture a fresh post-action look for ANY mutating batch!
-        let batchRes: CopilotBatchResult;
+        let batchRes: ScreenControlBatchResult;
         try {
           batchRes = await opts.copilot.batch({
             steps: finalExecSteps,
@@ -2896,7 +2896,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
         if (opts.signal?.aborted) return abortRun(turn, batchRes.look ?? beforeLook);
 
         // Guarantee fresh post-action look for mutating batches (NEVER fall back to stale pre-action beforeLook!)
-        let freshLook: CopilotLook | null = batchRes.look ?? null;
+        let freshLook: ScreenControlLook | null = batchRes.look ?? null;
         if (hasMutatingStep && !freshLook) {
           freshLook = await opts.copilot.look({
             scope,
@@ -2978,7 +2978,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
 
         // Hard-stop on any target refusal (password field, security dialog, overlay helper, OS power/self-kill/destructive guard)
         const refusedStep = batchRes.results.find(
-          (r) => !r.ok && /copilot_target_refused/i.test(r.error ?? ""),
+          (r) => !r.ok && /screen_control_target_refused/i.test(r.error ?? ""),
         );
         if (refusedStep) {
           const completedBefore = batchRes.results.filter((r) => r.ok).map((r) => r.op);
@@ -3048,7 +3048,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
           const failedStep = failed ? execSteps[failed.step] : undefined;
           const failWid = failedStep && "windowId" in failedStep ? String(failedStep.windowId ?? "") : "";
           const failErr = failed?.error ?? "";
-          lastBatchHardImpossibility = /No matching application|copilot_target_refused|copilot_permission_needed/i.test(failErr);
+          lastBatchHardImpossibility = /No matching application|screen_control_target_refused|screen_control_permission_needed/i.test(failErr);
           // Special recovery for macOS modal/permission dialogs (`reason=wrong_sibling_window frontWid=X`):
           // A camera/mic/save prompt of the SAME app is blocking the parent window — direct the model to inspect
           // and click Allow/dismiss on `frontWid` instead of tripping the 2-strike hard-abort circuit breaker!
@@ -3069,7 +3069,7 @@ export async function runFastCuaGoal(opts: FastCuaRunOptions): Promise<FastCuaRu
             lastNativeFailSig = failSig;
             identicalNativeFailCount = 1;
           }
-          if (identicalNativeFailCount >= 2 && /copilot_native_failed|copilot_target_refused|copilot_permission_needed|No matching application/i.test(failErr)) {
+          if (identicalNativeFailCount >= 2 && /screen_control_native_failed|screen_control_target_refused|screen_control_permission_needed|No matching application/i.test(failErr)) {
             return finishRun(
               {
                 ok: false,

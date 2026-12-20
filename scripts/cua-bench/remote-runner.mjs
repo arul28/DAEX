@@ -113,7 +113,7 @@ function startVisionHelper() {
   };
 }
 
-// Headless native driver: spawns real `ade-notch-helper --copilot-stage-v1` with an in-process
+// Headless native driver: spawns real `ade-notch-helper --screen-control-stage-v1` with an in-process
 // virtual brake (no human on a headless cloud Mac; zero Input Monitoring / ade-capture-helper needed).
 function createHeadlessStartNative() {
   return async (handlers) => {
@@ -125,7 +125,7 @@ function createHeadlessStartNative() {
     let ended = false;
     let nextId = 0;
     const waiting = new Map();
-    const stageChild = spawn(NOTCH_HELPER, ["--copilot-stage-v1"], {
+    const stageChild = spawn(NOTCH_HELPER, ["--screen-control-stage-v1"], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     stageChild.stderr.resume();
@@ -410,10 +410,10 @@ async function main() {
 
   const cuaStack = await import(path.join(WORK_DIR, "cua-stack.mjs"));
   const {
-    createCopilotService,
+    createScreenControlService,
     executeDirectVoiceTool,
     formatWindowsSummary,
-    invalidateActiveCopilotForChat,
+    invalidateActiveScreenControlForChat,
     runFastCuaGoal,
     runHybridCuaGoal,
     runSoloLiveCuaGoal,
@@ -475,7 +475,7 @@ async function main() {
 
   const activeHolds = new Map();
   let holdCounter = 1;
-  const copilot = createCopilotService({
+  const copilot = createScreenControlService({
     cloud: false,
     skipReview: true,
     isScout: (id) => id === CHAT_ID,
@@ -988,7 +988,7 @@ async function main() {
         results.push(entry);
         console.log(`[${String(i + 1).padStart(2, "0")}/${scenarios.length}] ${entry.pass ? "PASS" : "FAIL"} ${entry.id} (${entry.tier}, ${entry.turns}t, ${entry.ms}ms) — ${entry.verifyDetail}`);
       } catch (err) {
-        invalidateActiveCopilotForChat(CHAT_ID);
+        invalidateActiveScreenControlForChat(CHAT_ID);
         const ms = Date.now() - t0;
         const msg = err instanceof Error ? err.message : String(err);
         const entry = {

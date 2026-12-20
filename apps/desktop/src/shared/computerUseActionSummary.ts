@@ -143,7 +143,7 @@ const DOMAIN_ALIASES: Readonly<Record<string, ComputerUseDomain>> = {
   desk: "screen",
   "windows-desktop": "screen",
   "windows-desk": "screen",
-  copilot: "screen",
+  screen_control: "screen",
   "co-pilot": "screen",
   "screen-control": "screen",
   "app-control": "app-control",
@@ -923,7 +923,7 @@ function buildSummary(invocations: ParsedInvocation[], output: string, input: Co
     }
   }
   const typedCopilotError = outcome === "failed" && !parsed.errorMessage
-    ? output.split(/\r?\n/).map((line) => line.trim()).find((line) => /^(?:copilot_[a-z_]+|human_hold_active):\s*\S/.test(line)) ?? null
+    ? output.split(/\r?\n/).map((line) => line.trim()).find((line) => /^(?:screen_control_[a-z_]+|human_hold_active):\s*\S/.test(line)) ?? null
     : null;
   const failureReason = outcome === "failed"
     ? parsed.errorMessage
@@ -1066,7 +1066,7 @@ export function launchesAppControl(verb: string, domain: string): boolean {
 const FILES_PROOF = new Set(["proof", "proof capture", "proof attach"]);
 
 function isScreenControlAlias(alias: string): boolean {
-  return alias === "copilot" || alias === "co-pilot" || alias === "screen-control";
+  return alias === "screen-control";
 }
 
 

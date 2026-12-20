@@ -1120,7 +1120,7 @@ describe("Codex voice ending on request", () => {
         command: "daex screen-control open https://example.com",
         itemId: "cmd-err",
         cwd: "",
-        output: "copilot_invalid: Use `daex browser open https://example.com` for websites.",
+        output: "screen_control_invalid: Use `daex browser open https://example.com` for websites.",
         status: "failed",
         exitCode: 1,
       });

@@ -8686,18 +8686,18 @@ async function runTool(args: {
         hasScalarArg,
         rawObjectArgs,
       );
-    } else if (domain === "copilot") {
+    } else if (domain === "screen_control") {
       // A Scout's own chat acts as itself, and says nothing about who or where
       // it is: the co-pilot service asks the brain. A person's client reads the
       // status and stops it. Nobody else has the person's screen.
-      const { chatSessionId: _chat, remoteCaller: _remote, person: _person, remoteWork, ...copilotArgs } =
+      const { chatSessionId: _chat, remoteCaller: _remote, person: _person, remoteWork, ...screenControlArgs } =
         requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, rawObjectArgs);
       const ownChat = isUserClient ? null : asOptionalTrimmedString(session.identity.chatSessionId);
       if (!ownChat && action !== "getStatus" && action !== "stop") {
-        scopeAccessDenied("screen control belongs to a Scout's own chat on this computer", `run_ade_action:copilot.${action}`);
+        scopeAccessDenied("screen control belongs to a Scout's own chat on this computer", `run_ade_action:screen_control.${action}`);
       }
       scopedObjectArgs = ownChat
-        ? { ...copilotArgs, chatSessionId: ownChat, remoteCaller: remoteWork != null || isRemoteBrainCallerClientName(session.clientName) }
+        ? { ...screenControlArgs, chatSessionId: ownChat, remoteCaller: remoteWork != null || isRemoteBrainCallerClientName(session.clientName) }
         : { person: isUserClient };
     } else if (domain === "mac_desktop" && !isUserClient) {
       // Every action on the domain, including `getStatus`: the status read is

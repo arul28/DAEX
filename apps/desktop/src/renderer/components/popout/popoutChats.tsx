@@ -39,7 +39,7 @@ export function popoutOffered(): boolean {
 /**
  * The adoption fact (`docs/logging.md`): a person popped out a chat or a Scout.
  * Only which of the two; once a day each. A Scout's window that opens by
- * itself counts as its `copilot_session`.
+ * itself counts as its `screen_control_session`.
  */
 function capturePoppedOut(kind: PopoutTarget["kind"]): void {
   const outcome = kind === "scout" ? "popout_scout" : "popout_chat";

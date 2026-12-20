@@ -324,7 +324,7 @@ function isEntryAvailable(
  * Pure deterministic resolver for the 3-mode CUA Motor Cortex picker:
  *  - `pinned`: honor user's explicit verified model if signed in (else fall back to `same_provider`).
  *  - `same_provider` (DEFAULT): stay strictly inside `chatProvider` (and `chatOpenCodeUpstream` for OpenCode);
- *    if that provider has no verified fast vision sidecar (e.g. Copilot Free / Cursor), return `send_to_chat`!
+ *    if that provider has no verified fast vision sidecar (e.g. ScreenControl Free / Cursor), return `send_to_chat`!
  *  - `fastest_across_accounts` (OPT-IN): pick the #1 globally benchmark-ranked verified vision sidecar
  *    across all providers signed in on the user's machine.
  */

@@ -267,7 +267,7 @@ builds said `tui` for the CLI; `normalizeAdeUsageClientSurface` reads it as
 `ade_renderer_recovered`, `ade_publish_failing`, `ade_relay_suppressed`,
 `ade_account_session_unreadable`, `ade_brain_action_failed`,
 `ade_resource_pressure`, `ade_github_auth_resolved`, `cua_observe`, `cua_action`, `cua_replay`,
-`cua_jev_route`, `copilot_session`, `copilot_brake`, `copilot_annotation`.
+`cua_jev_route`, `screen_control_session`, `screen_control_brake`, `screen_control_annotation`.
 
 **Computer use** (`cuaProductAnalytics.ts`): the brain's `ade/actions/call`
 reports each agent call that reads or drives a screen, by `cua_surface`. A layer
@@ -279,10 +279,10 @@ surface's calls within ten minutes time out, fail in the driver, read an empty
 tree or fall back (at least five), once per six hours. Never screen text,
 labels, URLs or app names.
 
-**Live Screen Co-Pilot** (`cua/copilot/copilotTelemetry.ts`): `copilot_session`
+**Screen Control** (`cua/screenControl/screenControlTelemetry.ts`): `screen_control_session`
 once per session (mode, why it ended, steps, countdowns allowed and refused),
-`copilot_brake` per stop by the person's hand (cause, and the time from the
-event to the latch), `copilot_annotation` once per kind of drawing a session.
+`screen_control_brake` per stop by the person's hand (cause, and the time from the
+event to the latch), `screen_control_annotation` once per kind of drawing a session.
 Never what is on the screen, a label, a goal or an app name.
 
 Most product work is `ade_feature_used` with an allowlisted `feature`, `action`
@@ -385,7 +385,7 @@ window records `ade_feature_used` with `feature: "work"`, `action:
 renderer (`renderer/components/popout/popoutChats.tsx`). Never the chat, the
 Scout or a title. A per-outcome 24-hour dedupe holds it to at most 2 a day per
 installation, under the existing `ade_feature_used` budget. The screen control
-mode is in `copilot_session`, which also counts a Scout's window that opens by
+mode is in `screen_control_session`, which also counts a Scout's window that opens by
 itself.
 
 **Scouts.** The brain records two content-free facts as `ade_feature_used`

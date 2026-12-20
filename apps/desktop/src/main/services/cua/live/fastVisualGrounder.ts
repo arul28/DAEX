@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import type { CopilotLook } from "../../../../shared/types/cuaCopilot";
+import type { ScreenControlLook } from "../../../../shared/types/cuaScreenControl";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com";
 const DEFAULT_GROUNDER_MODEL = "gemini-3.5-flash-lite";
@@ -50,7 +50,7 @@ async function fetchGroundOnce(
  */
 export async function groundVisualPointFast(opts: {
   target: string;
-  look: CopilotLook;
+  look: ScreenControlLook;
   apiKey: string;
   model?: string;
   encodeImage?: (filePath: string, maxWidth?: number) => Promise<{ mimeType: string; base64: string }>;
@@ -160,7 +160,7 @@ function normAppId(s: string | undefined): string {
   return (s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function capturedAppMatches(mentioned: string, look: CopilotLook): boolean {
+function capturedAppMatches(mentioned: string, look: ScreenControlLook): boolean {
   const capturedWin =
     (look.windowId != null ? look.windows?.find((w) => w.windowId === look.windowId) : undefined) ??
     look.windows?.find((w) => w.focused);
@@ -183,7 +183,7 @@ function capturedAppMatches(mentioned: string, look: CopilotLook): boolean {
  * inside the ALREADY-captured window (never window ops, navigation, drags, sliders, typing,
  * multi-step goals, highlights, keyboard presses, or autofill/password popups!).
  */
-export function extractSingleClickTarget(goal: string, look: CopilotLook): string | null {
+export function extractSingleClickTarget(goal: string, look: ScreenControlLook): string | null {
   const g = goal.trim();
   if (!g || g.length > 140) return null;
   // Must be a pure click/tap/press-button request — never multi-step, window/nav, typing, dragging, sliders, or autofill!

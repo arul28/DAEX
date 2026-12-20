@@ -2,7 +2,7 @@
 // Pi-Inspired System-1 CUA Tool Harness (`cuaSystem1Harness.ts`)
 //
 // A small, transparent, gear-shifting computer-use tool loop built on top of
-// DAEX's existing `FastCuaCopilotAdapter` + `Gemini Decision 2`:
+// DAEX's existing `FastCuaScreenControlAdapter` + `Gemini Decision 2`:
 //   - Gear 1 (`s1_text`):   ~180-320ms text + AX + browser tabs + installed apps
 //   - Gear 2 (`s1_vision`): ~400-700ms same Decision 2 call + compact 768px JPEG
 //                           (engaged adaptively on low confidence, cycles,
@@ -31,8 +31,8 @@ import { readdirSync, statSync } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { CopilotBatchStep, CopilotLook, CopilotWindowArgs } from "../../../../shared/types/cuaCopilot";
-import type { FastCuaCopilotAdapter } from "./fastCuaLoop";
+import type { ScreenControlBatchStep, ScreenControlLook, ScreenControlWindowArgs } from "../../../../shared/types/cuaScreenControl";
+import type { FastCuaScreenControlAdapter } from "./fastCuaLoop";
 import type { ImageEncodeOptions, SetOfMarkBadge } from "./setOfMarks";
 import {
   buildSystem1VisualMarks,
@@ -66,7 +66,7 @@ export type System1HarnessOutcome =
       outcome: "completed";
       summary: string;
       stepsTaken: string[];
-      finalLook: CopilotLook;
+      finalLook: ScreenControlLook;
       visionTicks: number;
       textTicks: number;
       errorRecoveries: number;
@@ -74,7 +74,7 @@ export type System1HarnessOutcome =
   | {
       outcome: "aborted";
       stepsTaken: string[];
-      finalLook: CopilotLook | null;
+      finalLook: ScreenControlLook | null;
       visionTicks: number;
       textTicks: number;
       errorRecoveries: number;
@@ -84,7 +84,7 @@ export type System1HarnessOutcome =
       reason: string;
       stepsTaken: string[];
       errorsEncountered: string[];
-      finalLook: CopilotLook | null;
+      finalLook: ScreenControlLook | null;
       visionTicks: number;
       textTicks: number;
       errorRecoveries: number;
@@ -93,8 +93,8 @@ export type System1HarnessOutcome =
 export type System1HarnessOptions = {
   goal: string;
   apiKey: string;
-  copilot: FastCuaCopilotAdapter;
-  initialLook: CopilotLook | null;
+  copilot: FastCuaScreenControlAdapter;
+  initialLook: ScreenControlLook | null;
   recentTurns: ReadonlyArray<DecisionRecentTurn>;
   installedApps?: ReadonlyArray<string>;
   visionMode?: System1VisionMode;
@@ -109,9 +109,9 @@ export type System1HarnessOptions = {
     options?: ImageEncodeOptions,
   ) => Promise<{ base64: string; mimeType: string } | null>;
   imagesDiffer?: (beforePath: string, afterPath: string, beforeBytes?: Buffer) => Promise<boolean>;
-  computeStateSig: (look: CopilotLook | null | undefined) => string;
+  computeStateSig: (look: ScreenControlLook | null | undefined) => string;
   planStepImpl?: typeof planNextSystem1ChainStep;
-  onLookUpdated?: (look: CopilotLook) => void;
+  onLookUpdated?: (look: ScreenControlLook) => void;
   onPhase?: (phase: string) => void;
   onEvent?: (ev: System1HarnessEvent) => void;
 };
@@ -171,7 +171,7 @@ export const SHARED_SYSTEM1_SHORTCUTS: Record<string, ShortcutSpec> = {
   fullscreen: { key: "f", modifiers: ["cmd", "control"], label: "Toggled fullscreen" },
 };
 
-export const WINDOW_OP_PLACEMENTS: Partial<Record<DecisionChainWindowOp, NonNullable<CopilotWindowArgs["placement"]>>> = {
+export const WINDOW_OP_PLACEMENTS: Partial<Record<DecisionChainWindowOp, NonNullable<ScreenControlWindowArgs["placement"]>>> = {
   tile_left: "left",
   tile_right: "right",
   tile_top: "top",
@@ -298,7 +298,7 @@ export function detectDefaultMacBrowser(): string {
  * plus whether its currently active tab is a blank Start Page / New Tab that can be reused directly.
  */
 export function resolveBrowserTarget(
-  lk: CopilotLook | null | undefined,
+  lk: ScreenControlLook | null | undefined,
   preferredWindowId?: number | null,
 ): {
   app: string;
@@ -384,7 +384,7 @@ export function buildWebSearchQuery(goal: string): string {
   return cleaned.slice(0, 180);
 }
 
-function findActiveTab(lk: CopilotLook | null | undefined) {
+function findActiveTab(lk: ScreenControlLook | null | undefined) {
   for (const bw of lk?.browserTabs ?? []) {
     if (lk?.windowId != null && bw.windowId !== lk.windowId) continue;
     const active = (bw.tabs ?? []).find((t) => t.active);
@@ -393,7 +393,7 @@ function findActiveTab(lk: CopilotLook | null | undefined) {
   return null;
 }
 
-function describeActiveScreen(lk: CopilotLook): string {
+function describeActiveScreen(lk: ScreenControlLook): string {
   const active = findActiveTab(lk);
   if (active) return `${lk.owner || "browser"} "${active.title || lk.windowTitle || ""}" (${active.url || ""})`;
   return `${lk.owner || "app"} "${lk.windowTitle || ""}"`;
@@ -410,22 +410,22 @@ function hostMatchesUrl(aRaw: string, bRaw: string): boolean {
   }
 }
 
-function getActiveTabUrl(lk: CopilotLook | null | undefined): string {
+function getActiveTabUrl(lk: ScreenControlLook | null | undefined): string {
   return findActiveTab(lk)?.url || "";
 }
 
-function activeTabSignature(lk: CopilotLook | null | undefined): string {
+function activeTabSignature(lk: ScreenControlLook | null | undefined): string {
   const active = findActiveTab(lk);
   if (active) return `${active.url || ""}|${active.title || ""}`;
   return lk ? `${lk.owner || ""}|${lk.windowTitle || ""}` : "";
 }
 
 function buildFocusPrefix(
-  lk: CopilotLook | null | undefined,
+  lk: ScreenControlLook | null | undefined,
   wid: number | undefined,
   confirmedFocusWid: number | null,
   waitMs = 45,
-): CopilotBatchStep[] {
+): ScreenControlBatchStep[] {
   if (wid == null || confirmedFocusWid === wid || lk?.windows?.find((w) => w.windowId === wid)?.focused) return [];
   return waitMs > 0 ? [{ op: "focus", windowId: wid }, { op: "wait", ms: waitMs }] : [{ op: "focus", windowId: wid }];
 }
@@ -735,7 +735,7 @@ export async function runSystem1CuaHarness(opts: System1HarnessOptions): Promise
   };
 
   const loadCompactScreenshot = async (
-    lk: CopilotLook | null,
+    lk: ScreenControlLook | null,
     marks?: SetOfMarkBadge[],
   ): Promise<{ base64: string; mimeType: string } | null> => {
     if (!lk?.screenshotPath || !opts.encodeImage) return null;
@@ -965,7 +965,7 @@ export async function runSystem1CuaHarness(opts: System1HarnessOptions): Promise
       return handoffOut(`handoff_${plan.status}_${plan.stepKind}_${plan.stepKindConfidence.toFixed(2)}`, stepIdx);
     }
 
-    // Translate tool family + sub-action into concrete `CopilotBatchStep[]` (`beforeToolCall` stage)
+    // Translate tool family + sub-action into concrete `ScreenControlBatchStep[]` (`beforeToolCall` stage)
     let stepKey = "";
     let stepDesc = "";
     let clickedLabelLower: string | null = null;
@@ -975,7 +975,7 @@ export async function runSystem1CuaHarness(opts: System1HarnessOptions): Promise
     let skipProgressCheck = false;
     let targetFocusWid: number | undefined;
     let stepWindowId: number | undefined;
-    let batchSteps: CopilotBatchStep[] = [];
+    let batchSteps: ScreenControlBatchStep[] = [];
     const clearNonNoneActionNow = !destructiveStepNow && (plan.stepKindNonNoneProb ?? 0) >= 0.88 && plan.statusConfidence >= 0.85;
     const minTargetConf =
       !destructiveStepNow &&
@@ -1325,7 +1325,7 @@ export async function runSystem1CuaHarness(opts: System1HarnessOptions): Promise
     // Pi-style In-Loop Error Recovery (`isError: true`)
     if (execErrMsg || !batchRes?.ok || !afterLook) {
       const errText = execErrMsg ?? batchRes?.results.find((r) => !r.ok)?.error ?? "no_post_look";
-      const isStaleWindowErr = !execErrMsg && /not open any more|window_missing|copilot_target_changed/i.test(errText);
+      const isStaleWindowErr = !execErrMsg && /not open any more|window_missing|screen_control_target_changed/i.test(errText);
       if (isStaleWindowErr && stepWindowId != null) deadWindowIds.add(stepWindowId);
       if (!execErrMsg) {
         if (afterLook && !isStaleWindowErr) {

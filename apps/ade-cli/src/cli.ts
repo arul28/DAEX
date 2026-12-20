@@ -711,7 +711,7 @@ import {
   androidEmulatorErrorHint,
   buildAndroidPlan,
 } from "./cliAndroid";
-import { buildCopilotPlan } from "./cliCopilot";
+import { buildScreenControlPlan } from "./cliScreenControl";
 import {
   formatAndroidAction,
   formatAndroidSettings,
@@ -2026,7 +2026,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
     $ daex screen-control start | look | ring | click
-                                                    Screen control on the user's own screen (alias: copilot)
+                                                    Screen control on the user's own screen
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use ${BRAND.NAME}'s built-in browser pane
@@ -2193,13 +2193,13 @@ function commandHelpText(key: string): string | undefined {
     return HELP_BY_COMMAND["screen"];
   }
   if (key === "screen-control" || key === "co-pilot") {
-    return HELP_BY_COMMAND["copilot"];
+    return HELP_BY_COMMAND["screen-control"];
   }
   return withoutHiddenCloudHelp(HELP_BY_COMMAND[key]);
 }
 
 function helpCatalogTopic(key: string): string {
-  if (key === "screen-control" || key === "co-pilot") return "copilot";
+  
   if (key === "windows-desktop" || key === "windows-desk") return "screen";
   if (
     (process.platform === "win32" || process.platform === "linux")
@@ -4605,8 +4605,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   For the full Mac surface, run \`daex mac-desktop --help\`; the verbs match.
 `,
-  "copilot": `${ADE_BANNER}
-  Screen control (alias: daex screen-control, daex copilot)
+  "screen-control": `${ADE_BANNER}
+  Screen control (daex screen-control)
 
   A ${BRAND.BOT_NOUN} draws and acts on the screen the person looks at. It works only
   in a ${BRAND.BOT_NOUN}'s own chat, on the Mac or Windows computer the person sits at.
@@ -4618,34 +4618,34 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   human_hold_active. Run \`daex ui wait\`, then look again.
 
   Session:
-    $ daex copilot start --mode teach              Draw only. Every input is refused (default)
-    $ daex copilot start --mode assist             Act beside the person: each step is shown first
-    $ daex copilot start --mode drive              Act at full speed, with the brake armed
-    $ daex copilot start --mode background         Use supported controls without taking focus
-    $ daex copilot status                          The mode, and who has the screen
-    $ daex copilot stop                            End it. An acting session also ends with the turn
+    $ daex screen-control start --mode teach              Draw only. Every input is refused (default)
+    $ daex screen-control start --mode assist             Act beside the person: each step is shown first
+    $ daex screen-control start --mode drive              Act at full speed, with the brake armed
+    $ daex screen-control start --mode background         Use supported controls without taking focus
+    $ daex screen-control status                          The mode, and who has the screen
+    $ daex screen-control stop                            End it. An acting session also ends with the turn
 
   See and show:
-    $ daex copilot look [--display <id>]           A screenshot without the drawings, and the texts in it
-    $ daex copilot ring --on "Export" --label "Press this"
-    $ daex copilot arrow 412 220 --label "Your layers are here"
-    $ daex copilot ripple 412 220                  One short wave at a point
-    $ daex copilot cursor 412 220                  Move the ghost pointer
-    $ daex copilot say "<short message>"
-    $ daex copilot clear [<id>]                    Remove one drawing, or all
+    $ daex screen-control look [--display <id>]           A screenshot without the drawings, and the texts in it
+    $ daex screen-control ring --on "Export" --label "Press this"
+    $ daex screen-control arrow 412 220 --label "Your layers are here"
+    $ daex screen-control ripple 412 220                  One short wave at a point
+    $ daex screen-control cursor 412 220                  Move the ghost pointer
+    $ daex screen-control say "<short message>"
+    $ daex screen-control clear [<id>]                    Remove one drawing, or all
 
   A place is <x> <y> in the pixels of the newest look, or --on "<text>" for
   text that is on the screen one time. Colors: --tone cyan|emerald|amber|crimson.
 
   Act (assist and drive):
-    $ daex copilot open "<app>"                    Open an installed app by name
-    $ daex copilot focus "<app>"                   Focus a running app
-    $ daex copilot tile "<app>" left|right|full|top-left|top-right|bottom-left|bottom-right
-    $ daex copilot do "open the Export menu" [--max-steps 8]
-    $ daex copilot click --on "Next"               Also --right, --double, --cmd, --shift
-    $ daex copilot type "Q3 report"                Into the control that has the keyboard
-    $ daex copilot press return                    Also press s --cmd
-    $ daex copilot scroll 400 500 --lines 10       Negative lines scroll up
+    $ daex screen-control open "<app>"                    Open an installed app by name
+    $ daex screen-control focus "<app>"                   Focus a running app
+    $ daex screen-control tile "<app>" left|right|full|top-left|top-right|bottom-left|bottom-right
+    $ daex screen-control do "open the Export menu" [--max-steps 8]
+    $ daex screen-control click --on "Next"               Also --right, --double, --cmd, --shift
+    $ daex screen-control type "Q3 report"                Into the control that has the keyboard
+    $ daex screen-control press return                    Also press s --cmd
+    $ daex screen-control scroll 400 500 --lines 10       Negative lines scroll up
 
   A step that can send, buy, delete or allow something waits 3 seconds with a
   Cancel button. When nobody is at the computer, it waits for Allow. Add
@@ -29396,7 +29396,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "windows-desk"
   )
     return buildMacDesktopPlan(args);
-  if (primary === "copilot" || primary === "co-pilot" || primary === "screen-control") return buildCopilotPlan(args);
+  if (primary === "screen-control") return buildScreenControlPlan(args);
   if (primary === "android") return buildAndroidPlan(args, { remote: Boolean(options.machine?.trim()) });
   if (
     primary === "app-control" ||

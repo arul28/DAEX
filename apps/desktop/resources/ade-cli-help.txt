@@ -89,7 +89,7 @@ Agent-focused command-line interface for DAEX.
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
     $ daex screen-control start | look | ring | click
-                                                    Screen control on the user's own screen (alias: copilot)
+                                                    Screen control on the user's own screen 
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -1081,7 +1081,7 @@ Agent-focused command-line interface for DAEX.
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
     $ daex screen-control start | look | ring | click
-                                                    Screen control on the user's own screen (alias: copilot)
+                                                    Screen control on the user's own screen 
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -1413,7 +1413,7 @@ Agent-focused command-line interface for DAEX.
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
     $ daex screen-control start | look | ring | click
-                                                    Screen control on the user's own screen (alias: copilot)
+                                                    Screen control on the user's own screen 
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane

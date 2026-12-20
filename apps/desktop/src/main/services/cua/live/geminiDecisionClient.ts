@@ -21,7 +21,7 @@
 //   4. `screenPromptInjection`: ~110ms untrusted webpage prompt-injection check.
 // ---------------------------------------------------------------------------
 
-import type { CopilotDesktopWindow, CopilotLook } from "../../../../shared/types/cuaCopilot";
+import type { ScreenControlDesktopWindow, ScreenControlLook } from "../../../../shared/types/cuaScreenControl";
 import type { SetOfMarkBadge } from "./setOfMarks";
 
 export const GEMINI_DECISION_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions";
@@ -498,9 +498,9 @@ const INTERACTIVE_AX_ROLE_RE =
  *   1) Newly-appeared elements first (if `previousLabels` is passed — catches freshly opened drawers/menus/popovers anywhere in the DOM!)
  *   2) Interactive AX controls (Link/Button/Tab/MenuItem/Input/etc.)
  *   3) Remaining labeled AX controls + unique OCR text labels
- * IMPORTANT: CopilotElement.x/.y and CopilotScreenText.x/.y are ALREADY centers in screenshot pixels (cuaCopilot.ts).
+ * IMPORTANT: ScreenControlElement.x/.y and ScreenControlScreenText.x/.y are ALREADY centers in screenshot pixels (cuaScreenControl.ts).
  */
-export function extractLookLabelSet(look: CopilotLook | null | undefined): Set<string> {
+export function extractLookLabelSet(look: ScreenControlLook | null | undefined): Set<string> {
   const out = new Set<string>();
   if (!look) return out;
   for (const e of look.elements ?? []) {
@@ -524,7 +524,7 @@ export type System1UiMenuOptions = {
 };
 
 function buildUiElementCandidates(
-  look: CopilotLook | null | undefined,
+  look: ScreenControlLook | null | undefined,
   opts?: System1UiMenuOptions,
 ): {
   criteria: Record<string, string>;
@@ -732,7 +732,7 @@ function buildUiElementCandidates(
  * draws matching cyan `[N]` boxes directly on top of the screenshot in ~15ms!
  */
 export function buildSystem1VisualMarks(
-  look: CopilotLook | null | undefined,
+  look: ScreenControlLook | null | undefined,
   opts?: Omit<System1UiMenuOptions, "includeSomBadges">,
 ): SetOfMarkBadge[] {
   return buildUiElementCandidates(look, { ...opts, includeSomBadges: true }).somMarks;
@@ -740,7 +740,7 @@ export function buildSystem1VisualMarks(
 
 type FlatBrowserTab = { app: string; windowId: number; index: number; title: string; url: string; active: boolean };
 
-function flattenBrowserTabs(browserTabs: CopilotLook["browserTabs"] | undefined, limit = 40): FlatBrowserTab[] {
+function flattenBrowserTabs(browserTabs: ScreenControlLook["browserTabs"] | undefined, limit = 40): FlatBrowserTab[] {
   const out: FlatBrowserTab[] = [];
   for (const bw of browserTabs ?? []) {
     for (const t of bw.tabs ?? []) {
@@ -765,7 +765,7 @@ function buildAppChoices(apps: ReadonlyArray<string>, noneDesc: string): { crite
 }
 
 function buildWindowChoices(
-  wins: ReadonlyArray<CopilotDesktopWindow>,
+  wins: ReadonlyArray<ScreenControlDesktopWindow>,
   noneDesc: string,
   maxTitle: number,
   includeFullScreen: boolean,
@@ -821,10 +821,10 @@ export async function triageSpokenUtterance(opts: {
   awaitingUserReply?: boolean;
   pendingConfirmPrompt?: string | null;
   recentTurns?: ReadonlyArray<DecisionRecentTurn>;
-  windows?: ReadonlyArray<CopilotDesktopWindow>;
+  windows?: ReadonlyArray<ScreenControlDesktopWindow>;
   installedApps?: ReadonlyArray<string>;
-  browserTabs?: CopilotLook["browserTabs"];
-  look?: CopilotLook | null;
+  browserTabs?: ScreenControlLook["browserTabs"];
+  look?: ScreenControlLook | null;
   signal?: AbortSignal;
   fetchImpl?: DecisionFetchLike;
 }): Promise<DecisionSpokenTriage | null> {
@@ -1082,7 +1082,7 @@ export async function planNextSystem1ChainStep(opts: {
   allowWaitLoad?: boolean;
   imageBase64?: string;
   imageMimeType?: string;
-  look: CopilotLook;
+  look: ScreenControlLook;
   stepIndex: number;
   maxSteps: number;
   signal?: AbortSignal;
@@ -1530,7 +1530,7 @@ export async function planNextSystem1ChainStep(opts: {
 export async function chooseBestUiElement(opts: {
   apiKey: string;
   targetDescription: string;
-  look: CopilotLook;
+  look: ScreenControlLook;
   intent?: "click" | "ring";
   imageBase64?: string;
   imageMimeType?: string;

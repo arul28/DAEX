@@ -93,7 +93,7 @@ fi
 
 DAEX_BIN="${DAEX_CLI_PATH:-$(command -v daex || command -v ade || true)}"
 export SKYDIVE_LAB_DIR="$LAB_DIR"
-export DAEX_COPILOT_STAGE_HELPER="$NOTCH_BIN"
+export DAEX_SCREEN_CONTROL_STAGE_HELPER="$NOTCH_BIN"
 
 if [[ -n "$DAEX_BIN" && -z "${GEMINI_API_KEY:-}" ]]; then
   cd "$REPO_ROOT"
