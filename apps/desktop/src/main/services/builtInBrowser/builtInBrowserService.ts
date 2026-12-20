@@ -4576,7 +4576,7 @@ function createBuiltInBrowserWindowService(args: {
     // earlier action's `--dialog-accept` can never leak into a subsequent
     // unrelated action or block a later `--dialog-dismiss` override.
     tab.pendingDialogResponses = [];
-    const promptPolicies: Array<{ accept: boolean; promptText: string }> = [];
+    const promptPolicies: Array<{ accept: boolean; promptText: string; explicitPrompt: boolean }> = [];
     if (spec) {
       const now = Date.now();
       const list = Array.isArray(spec) ? spec : [spec];
@@ -4591,22 +4591,28 @@ function createBuiltInBrowserWindowService(args: {
           expiresAtMs: now + DIALOG_POLICY_TTL_MS,
         });
         if (!type || type === "prompt") {
-          promptPolicies.push({ accept: item.accept, promptText: promptText ?? "" });
+          promptPolicies.push({
+            accept: item.accept,
+            promptText: promptText ?? "",
+            explicitPrompt: promptText !== undefined || type === "prompt",
+          });
         }
       }
     }
     if (tab.webContents.isDestroyed() || typeof tab.webContents.executeJavaScript !== "function") return;
     // Electron throws "Error: prompt() is not supported." in renderers before
     // CDP can emit Page.javascriptDialogOpening for window.prompt(). When the
-    // caller passes prompt-applicable overrides, install a bounded main-world
-    // queue matching the exact policy order (accept:false -> null, accept:true -> text).
+    // caller passes prompt-applicable overrides (including explicit empty
+    // `--dialog-prompt ""`), install a bounded main-world queue matching the
+    // exact policy order (accept:false -> null, accept:true -> text).
     // When a later action starts without prompt overrides, restore window.prompt immediately.
-    const hasPromptOverride = promptPolicies.some((p) => p.accept && p.promptText.length > 0)
+    const hasPromptOverride = promptPolicies.some((p) => p.explicitPrompt)
       || promptPolicies.some((p) => !p.accept && spec && Array.isArray(spec));
     if (hasPromptOverride) {
       promptShimInstalledTabs.add(tab);
+      const serializedQueue = promptPolicies.map(({ accept, promptText }) => ({ accept, promptText }));
       await tab.webContents.executeJavaScript(`(() => {
-        const queue = ${JSON.stringify(promptPolicies)};
+        const queue = ${JSON.stringify(serializedQueue)};
         if (typeof window.__daexOrigPrompt !== "function") window.__daexOrigPrompt = window.prompt;
         const orig = window.__daexOrigPrompt;
         const wrapper = function() {

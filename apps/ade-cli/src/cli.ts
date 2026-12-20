@@ -19578,7 +19578,7 @@ function buildIosSimulatorPlan(
     assertWordNamesFolder(command, word, { projectRoot: root ? resolveCliPathArg(root) : null, createUsageError: (message) => new CliUsageError(message) });
   };
   const numericPositionals = () =>
-    standalonePositionals(args, VALUE_CARRIER_FLAGS).filter((value) => /^\d+(\.\d+)?$/.test(value));
+    standalonePositionals([...args], VALUE_CARRIER_FLAGS).filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
     const value =
       readNumberOption(args, [flag]) ?? Number(numericPositionals()[index]);
@@ -21735,7 +21735,7 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
   const appControlStep = (key: string, method: string, payload: JsonObject = {}) =>
     actionStep(key, "app_control", method, { ...scope, ...payload }, callerRootArgs);
   const numericPositionals = () =>
-    standalonePositionals(args, VALUE_CARRIER_FLAGS).filter((value) => /^\d+(\.\d+)?$/.test(value));
+    standalonePositionals([...args], VALUE_CARRIER_FLAGS).filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
     const value =
       readNumberOption(args, [flag]) ?? Number(numericPositionals()[index]);
