@@ -901,7 +901,12 @@ export type BuiltInBrowserStatus = {
   otherBrowsers?: BuiltInBrowserOtherMachineTabs[];
   /** Set by the agent's runtime on `ade browser status`: where its commands go, and why. */
   route?: BuiltInBrowserRouteSummary;
+  /** Explicit availability of the primary browser bridge when answering `getStatus`. */
+  availability?: BuiltInBrowserAvailability;
 };
+
+/** Availability of a Desktop browser bridge during status/discovery probes. */
+export type BuiltInBrowserAvailability = "ready" | "unavailable" | "checking" | "timed_out";
 
 /** Another computer's browser, as listed by `ade browser status`. */
 export type BuiltInBrowserOtherMachineTabs = {
@@ -923,6 +928,8 @@ export type BuiltInBrowserRouteSummary = {
   tabCommands: string;
   /** Set while the user's computer did not answer and commands run here. */
   fallback: string | null;
+  /** Explicit availability of the primary browser bridge. */
+  availability?: BuiltInBrowserAvailability;
 };
 
 export type BuiltInBrowserPermissionDecision = {

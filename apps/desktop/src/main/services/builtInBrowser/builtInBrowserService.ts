@@ -738,6 +738,10 @@ export type BrowserTabState = {
   evictedPendingRequestIds: Set<string>;
   networkRequestSeq: number;
   mainNavStartRequestSeq: number;
+  /** Monotonic generation incremented on each cross-document main-frame navigation start. */
+  navGeneration: number;
+  /** Generation most recently committed via `did-navigate`. */
+  committedNavGeneration: number;
   lastNetworkActivityAtMs: number;
   waiters: Set<() => void>;
   actionTrace: BoundedRingBuffer<BuiltInBrowserActionTraceEntry>;
@@ -928,6 +932,7 @@ type BrowserPendingNetworkRequest = {
   resourceType: string | null;
   startedAtMs: number;
   seq: number;
+  navGeneration: number;
 };
 
 type BrowserActionTraceDraft = {
@@ -4376,6 +4381,7 @@ function createBuiltInBrowserWindowService(args: {
           resourceType: stringOrNull(details.resourceType),
           startedAtMs,
           seq: ++tab.networkRequestSeq,
+          navGeneration: tab.navGeneration,
         },
         MAX_PENDING_NETWORK_REQUESTS,
       );
@@ -4384,6 +4390,27 @@ function createBuiltInBrowserWindowService(args: {
       }
     }
     noteNetworkActivity(tab, startedAtMs);
+  };
+
+  const reconcileCompletedMainDocumentRequests = (tab: BrowserTabState): void => {
+    // Only reconcile main-frame document requests belonging to the committed
+    // (or earlier) navigation generation. Subresources (fetch/xhr/script/etc.)
+    // and any newer in-flight main-frame navigation (navGeneration >
+    // committedNavGeneration) stay tracked.
+    let removed = false;
+    for (const [reqId, entry] of tab.pendingNetworkRequests) {
+      if (
+        entry.resourceType?.toLowerCase() === "mainframe"
+        && entry.navGeneration <= tab.committedNavGeneration
+      ) {
+        tab.pendingNetworkRequests.delete(reqId);
+        tab.evictedPendingRequestIds.delete(reqId);
+        removed = true;
+      }
+    }
+    if (removed) {
+      noteNetworkActivity(tab, Date.now(), { immediate: true });
+    }
   };
 
   const trackNetworkResponseStarted = (details: Record<string, unknown>): void => {
@@ -4990,8 +5017,17 @@ function createBuiltInBrowserWindowService(args: {
       if (tab) demoTrackRegistry.noteLoad(builtInBrowserRecordingKey(tab.id), "start");
       scheduleStatusEmit();
     });
+    wc.on("did-finish-load", () => {
+      const tab = tabForWebContents(wc);
+      if (tab) {
+        reconcileCompletedMainDocumentRequests(tab);
+      }
+    });
     wc.on("did-stop-loading", () => {
       const tab = tabForWebContents(wc);
+      if (tab && !wc.isDestroyed() && !wc.isLoadingMainFrame()) {
+        reconcileCompletedMainDocumentRequests(tab);
+      }
       noteNetworkActivity(tab, Date.now(), { immediate: true });
       if (tab) {
         lastLoadFinished.set(tab, Date.now());
@@ -5009,14 +5045,44 @@ function createBuiltInBrowserWindowService(args: {
         captureHoldCompositorFlushed.delete(tab.id);
         tab.pendingRestoreUrl = null;
         tab.evictedPendingRequestIds.clear();
-        if (tab.mainNavStartRequestSeq > 0) {
-          for (const [reqId, entry] of tab.pendingNetworkRequests) {
-            if (entry.resourceType?.toLowerCase() !== "mainframe" && entry.seq <= tab.mainNavStartRequestSeq) {
-              tab.pendingNetworkRequests.delete(reqId);
-            }
-          }
-          tab.mainNavStartRequestSeq = 0;
+        const prevCommittedGen = tab.committedNavGeneration;
+        if (tab.navGeneration === 0) {
+          tab.navGeneration = 1;
         }
+        tab.committedNavGeneration = tab.navGeneration;
+        let latestMainFrameSeq = 0;
+        for (const entry of tab.pendingNetworkRequests.values()) {
+          if (entry.resourceType?.toLowerCase() === "mainframe" && entry.seq > latestMainFrameSeq) {
+            latestMainFrameSeq = entry.seq;
+          }
+        }
+        for (const [reqId, entry] of tab.pendingNetworkRequests) {
+          const isMainFrame = entry.resourceType?.toLowerCase() === "mainframe";
+          if (isMainFrame) {
+            // Retire main-document requests from superseded navigations while
+            // preserving the committed navigation's own document request even
+            // if Electron fired `onBeforeRequest` just before `did-start-navigation`.
+            const isCurrentCommittedMainFrame = entry.seq === latestMainFrameSeq && entry.url === url;
+            const supersededByGeneration = entry.navGeneration < prevCommittedGen
+              || (
+                prevCommittedGen > 0
+                && entry.navGeneration < tab.committedNavGeneration
+                && entry.seq <= tab.mainNavStartRequestSeq
+                && !isCurrentCommittedMainFrame
+              );
+            if (supersededByGeneration) {
+              tab.pendingNetworkRequests.delete(reqId);
+            } else if (isCurrentCommittedMainFrame && entry.navGeneration < tab.committedNavGeneration) {
+              entry.navGeneration = tab.committedNavGeneration;
+            }
+          } else if (
+            entry.navGeneration < tab.committedNavGeneration
+            || (tab.mainNavStartRequestSeq > 0 && entry.seq <= tab.mainNavStartRequestSeq)
+          ) {
+            tab.pendingNetworkRequests.delete(reqId);
+          }
+        }
+        tab.mainNavStartRequestSeq = 0;
         resetTabDiagnosticCounts(tab);
         // A URL means this is a real page now, not a launchpad.
         if (tab.isLaunchpad && originOrNull(url) != null) tab.isLaunchpad = false;
@@ -5068,6 +5134,9 @@ function createBuiltInBrowserWindowService(args: {
     // would keep reporting it and the next wake would restore it over this.
     wc.on("dom-ready", () => {
       const tab = tabForWebContents(wc);
+      if (tab && !wc.isDestroyed() && !wc.isLoadingMainFrame()) {
+        reconcileCompletedMainDocumentRequests(tab);
+      }
       const action = tab && actionEffectTrackers.get(tab);
       if (action?.navigation) action.navigation = "ready";
     });
@@ -5075,6 +5144,7 @@ function createBuiltInBrowserWindowService(args: {
       if (!details.isMainFrame || details.isSameDocument) return;
       const tab = tabForWebContents(wc);
       if (tab) {
+        tab.navGeneration += 1;
         tab.mainNavStartRequestSeq = tab.networkRequestSeq;
         clearTabFindInPage(tab);
       }
@@ -5294,6 +5364,8 @@ function createBuiltInBrowserWindowService(args: {
       evictedPendingRequestIds: new Set(),
       networkRequestSeq: 0,
       mainNavStartRequestSeq: 0,
+      navGeneration: 0,
+      committedNavGeneration: 0,
       lastNetworkActivityAtMs: Date.now(),
       waiters: new Set(),
       actionTrace: new BoundedRingBuffer(MAX_BROWSER_TRACE_ENTRIES),
@@ -8401,12 +8473,28 @@ function createBuiltInBrowserWindowService(args: {
     try {
       const pixels = await capturePagePixels(wc);
       if (!emulatedCaptureError) return pixels;
-      // The emulated render failed: this image is the pane's surface, not the
-      // device at its emulated size and scale, so say so instead of passing it off.
-      const scale = tab.emulation?.deviceScaleFactor;
-      const warning = `The emulated device render failed, so this image is the pane at screen size${
-        typeof scale === "number" && scale !== 1 ? `, not ${scale}x` : ""
-      }. Capture again for the emulated size.`;
+      // Compare actual PNG pixel dimensions against requested emulated viewport * scale.
+      const emulation = tab.emulation;
+      const scale = typeof emulation?.deviceScaleFactor === "number"
+        && Number.isFinite(emulation.deviceScaleFactor)
+        && emulation.deviceScaleFactor > 0
+        ? emulation.deviceScaleFactor
+        : 1;
+      const expectedWidth = emulation && Number.isFinite(emulation.width) && emulation.width > 0
+        ? Math.round(emulation.width * scale)
+        : null;
+      const expectedHeight = emulation && Number.isFinite(emulation.height) && emulation.height > 0
+        ? Math.round(emulation.height * scale)
+        : null;
+      const matchesEmulatedDimensions = expectedWidth !== null
+        && expectedHeight !== null
+        && Math.abs(pixels.shot.width - expectedWidth) <= 1
+        && Math.abs(pixels.shot.height - expectedHeight) <= 1;
+      const warning = matchesEmulatedDimensions
+        ? `CDP emulated capture fell back to pane capture, which matched the requested emulated pixel dimensions (${pixels.shot.width}x${pixels.shot.height}).`
+        : `The emulated device render failed, so this image is the pane at screen size (${pixels.shot.width}x${pixels.shot.height}${
+          expectedWidth !== null && expectedHeight !== null ? `, expected ${expectedWidth}x${expectedHeight}` : ""
+        }${scale !== 1 ? `, not ${scale}x` : ""}). Capture again for the emulated size.`;
       return { ...pixels, shot: { ...pixels.shot, warning } };
     } catch (error) {
       logger()?.debug("built_in_browser.capture_page_failed", {

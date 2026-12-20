@@ -888,9 +888,11 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
   const signInNeededSummary = pendingSignInSummaries.length > 0
     ? pendingSignInSummaries.join("; ")
     : null;
+  const availability = asString(status.availability) ?? asString(route?.availability);
   return [
     ...(closedLine ? [closedLine, ""] : []),
     renderKeyValues(`${BRAND.NAME} browser`, [
+      ["availability", availability && availability !== "ready" ? availability : null],
       ["route", route ? `${machineLabel(route.browser) ?? "?"} — ${asString(route.reason) ?? ""}` : null],
       ["isolated tabs", route?.isolatedTabs],
       ["--tab commands", route?.tabCommands],
@@ -912,7 +914,7 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
       ["active tab owner lane", status.ownerLaneId],
       ["active tab owner chat", status.ownerChatSessionId],
       ["active tab owner claimed", status.ownerClaimedAt],
-    ], ["route", "isolated tabs", "--tab commands", "fallback", "tabs", "sign-in needed"]),
+    ], ["availability", "route", "isolated tabs", "--tab commands", "fallback", "tabs", "sign-in needed"]),
     "",
     renderTable(
       ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", ...(showViewport ? ["viewport"] : []), "title", "url"],
