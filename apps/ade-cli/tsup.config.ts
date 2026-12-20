@@ -115,10 +115,13 @@ export default defineConfig([
     // this class.
     // @sentry/*: inlined so the brain loads one file instead of a few hundred
     // small ones, which costs most of a second on Windows (Defender scans each).
-    // Pure-JS runtime dependencies (jose, @linear/sdk, @modelcontextprotocol/sdk,
-    // tldts, node-cron, bonjour-service, @xterm/headless, @xterm/addon-serialize):
-    // inlined so cold dynamic imports/requires never traverse node_modules on
-    // the Brain event loop (ADE-BRAIN-9J: 3.97s freeze inside Node's ESM resolver).
+    // Pure-JS runtime dependencies: `jose`, `@modelcontextprotocol/sdk`,
+    // `bonjour-service`, and `tldts` are actively inlined here so cold dynamic
+    // imports/requires never traverse `node_modules` on the Brain event loop
+    // (ADE-BRAIN-9J: 3.97s freeze inside Node's ESM resolver). `@linear/sdk`,
+    // `node-cron`, `@xterm/headless`, and `@xterm/addon-serialize` are also
+    // listed so any direct bundle-visible import is inlined (existing shared
+    // desktop `createRequire`/`loadPackage` loaders keep their lazy-load path).
     // Native addons and external CLI binaries (koffi, node-pty, chokidar,
     // @anthropic-ai/claude-agent-sdk, @cursor/sdk, @openai/codex, @opencode/cli)
     // stay external.

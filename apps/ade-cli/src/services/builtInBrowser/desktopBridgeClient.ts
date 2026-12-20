@@ -251,19 +251,28 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     };
   };
 
-  async function callBridge(method: string, params?: unknown, retried = false): Promise<unknown> {
+  async function callBridge(
+    method: string,
+    params?: unknown,
+    retried = false,
+    existingDeadlineMs?: number,
+  ): Promise<unknown> {
     const isStatusProbe = isBuiltInBrowserStatusProbeMethod(method);
     const requestParams = withRuntimeScope(params);
     const timeoutMs = isStatusProbe ? statusTimeoutMs : bridgeCallTimeoutMs(method, requestParams);
-    const deadlineMs = Date.now() + timeoutMs;
+    const deadlineMs = existingDeadlineMs ?? (Date.now() + timeoutMs);
     const tabHint = typeof requestParams.tabId === "string" && requestParams.tabId.trim()
       ? ` (tab ${requestParams.tabId.trim()})`
       : "";
     const timeoutMessage = `Desktop browser bridge call ${method}${tabHint} timed out after ${timeoutMs}ms.`;
+    if (isStatusProbe && Date.now() >= deadlineMs) {
+      throw new DesktopBridgeTimeoutError(method, timeoutMs, timeoutMessage);
+    }
     // A headless machine fails here with `DesktopBridgeUnavailableError`, the
     // one class `remoteBrowserForwarder` forwards on. For status/discovery
-    // probes, enforce one absolute deadline across connect + response so a
-    // stalled Desktop never blocks `browser status` past `statusTimeoutMs`.
+    // probes, enforce one absolute deadline across connect + response (and any
+    // closed-socket retry) so a stalled Desktop never blocks `browser status`
+    // past `statusTimeoutMs`.
     const c = isStatusProbe
       ? await raceWithTimeout(
         ensureClient(),
@@ -296,7 +305,10 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
         || (isStatusProbe && error instanceof DesktopBridgeTimeoutError);
       if (!keepSharedSocket) drop(error);
       if (!retried && isClosedSocketError(error)) {
-        return await callBridge(method, params, true);
+        if (isStatusProbe && Date.now() >= deadlineMs) {
+          throw new DesktopBridgeTimeoutError(method, timeoutMs, timeoutMessage);
+        }
+        return await callBridge(method, params, true, isStatusProbe ? deadlineMs : undefined);
       }
       if (OLD_DESKTOP_AUTH_REFUSAL.test(message)) {
         throw new Error(OLD_DESKTOP_MESSAGE);
