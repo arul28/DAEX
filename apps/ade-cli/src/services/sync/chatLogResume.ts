@@ -1,3 +1,4 @@
+import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
 import type { AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
 import {
   isOmittedHistoryRowNotice,
@@ -46,11 +47,6 @@ export type ChatSequenceResumeRead =
 function envelopeSequence(envelope: AgentChatEventEnvelope): number | null {
   const value = envelope.sequence;
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
-}
-
-/** Nested Codex subagent rows never appear in parent history reads. */
-function isParentVisible(envelope: AgentChatEventEnvelope): boolean {
-  return envelope.provenance?.targetKind !== "codex_subagent";
 }
 
 async function readLogicalSizeOrZero(transcriptPath: string): Promise<number> {
@@ -152,7 +148,7 @@ export async function readChatEventsAfterSequence(args: {
         break;
       }
       sequencesAfterSince += 1;
-      if (isParentVisible(envelope)) collectedNewestFirst.push(envelope);
+      if (isParentVisibleTranscriptEnvelope(envelope)) collectedNewestFirst.push(envelope);
     }
     if (anchored) break;
     if (page.startOffset <= 0 || !page.hasMore) {
@@ -236,7 +232,7 @@ export async function readTurnAlignedTranscriptTail(args: {
   const parentEvents: AgentChatEventEnvelope[] = [];
   const parentOffsets: number[] = [];
   for (let index = 0; index < events.length; index += 1) {
-    if (!isParentVisible(events[index]!)) continue;
+    if (!isParentVisibleTranscriptEnvelope(events[index]!)) continue;
     parentEvents.push(events[index]!);
     parentOffsets.push(offsets[index]!);
   }

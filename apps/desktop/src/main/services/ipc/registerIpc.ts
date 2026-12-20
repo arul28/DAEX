@@ -9115,6 +9115,7 @@ export function registerIpc({
     return {
       sessionId: parseAgentChatRecoveryIdentifier(record.sessionId, "sessionId"),
       turnId: parseAgentChatRecoveryIdentifier(record.turnId, "turnId"),
+      ...(typeof record.provider === "string" && record.provider.trim() ? { provider: record.provider.trim() } : {}),
       action: record.action,
     };
   };

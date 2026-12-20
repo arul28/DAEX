@@ -288,6 +288,11 @@ describe("ProjectRegistry", () => {
 
     expect(isDisallowedProjectRoot(homeDir)).toBe(true);
     expect(() => registry.add(homeDir)).toThrow(/Refusing to register/);
+    const file = path.join(homeDir, "archive.zip");
+    fs.writeFileSync(file, "not a directory");
+    for (const invalid of [homeDir, file, path.join(file, "nested"), path.join(homeDir, "missing")]) {
+      expect(() => registry.add(invalid)).toThrowError(expect.objectContaining({ adeExpected: "user" }));
+    }
 
     // A Windows profile seen from WSL looks like a project with a `.ade` folder.
     const otherInstall = path.join(path.dirname(homeDir), `${path.basename(homeDir)}-windows-profile`);

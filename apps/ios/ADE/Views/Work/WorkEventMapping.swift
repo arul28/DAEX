@@ -675,18 +675,19 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
     )
   case .turnResumable(let provider, let turnId, let reason, let supportedActions, let at):
     return workTurnResumableEvent(provider: provider, turnId: turnId, reason: reason, supportedActions: supportedActions, at: at)
-  case .codexTurnRecovery(let turnId, let action, let state, let message, let automatic, let at):
+  case .codexTurnRecovery(let turnId, let action, let state, let message, let automatic, let at, let sourceSessionId):
     return .codexTurnRecovery(
       message: message,
       receipt: WorkCodexRecoveryReceipt(
         action: action,
         state: state,
         automatic: automatic,
-        at: at
+        at: at,
+        sourceSessionId: sourceSessionId
       ),
       turnId: turnId
     )
-  case .turnRecovery(let provider, let turnId, let action, let state, let message, let automatic, let at, let recoveryCount):
+  case .turnRecovery(let provider, let turnId, let action, let state, let message, let automatic, let at, let recoveryCount, let sourceSessionId):
     return .codexTurnRecovery(
       message: message,
       receipt: WorkCodexRecoveryReceipt(
@@ -696,7 +697,8 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
         at: at,
         provider: provider,
         recoveryCount: recoveryCount,
-        providerNeutral: true
+        providerNeutral: true,
+        sourceSessionId: sourceSessionId
       ),
       turnId: turnId
     )

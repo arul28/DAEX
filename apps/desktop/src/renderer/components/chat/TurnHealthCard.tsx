@@ -116,6 +116,8 @@ export function TurnHealthCard({
   const provider = health.provider || "codex";
   const agent = providerDisplayLabel(provider, "The agent");
   const targetSessionId = (health.type === "turn_health" ? health.sourceSessionId?.trim() : "") || sessionId?.trim() || "";
+  const mirrored = Boolean(targetSessionId && targetSessionId !== sessionId?.trim());
+  const label = mirrored ? `Child chat · ${agent}` : modelLabel || agent;
   // A failed Resume is offered again with a new `at`; its error stays until a new card.
   const healthKey = health.type === "turn_health" ? health.detectedAt : `resumable:${card.turnId}`;
   const inputs = useSyncExternalStore(subscribeClosingPendingInputs, peekClosingPendingInputs, peekClosingPendingInputs);
@@ -123,25 +125,25 @@ export function TurnHealthCard({
   const storedClick = turnRecoveryClick(inputs, targetSessionId, cardKey);
   const click = storedClick?.healthKey === healthKey ? storedClick : null;
   const recovery = card.recovery;
-  const busyAction = click && click.settledAtMs == null
+  const busyAction = click?.stale ? null : click && click.settledAtMs == null
     ? click.action
     : recovery?.state === "recovering" ? recovery.action : null;
-  const errorText = click?.errorMessage ?? (recovery?.state === "failed" ? recovery.message : null);
+  const errorText = click?.stale ? null : click?.errorMessage ?? (recovery?.state === "failed" ? recovery.message : null);
   // The host withdraws a Resume offer the moment the resume takes the chat;
   // the action under way keeps its busy button until it settles.
   // A quiet card's turn is over (a failed Restart may have stopped it): its
   // actions no longer apply, though a failure still says why.
-  const ended = health.type === "turn_health" && turnEnded && busyAction == null;
+  const ended = click?.stale || (health.type === "turn_health" && (mirrored || turnEnded));
   const actionsLive = (health.supportedActions.length > 0 || busyAction != null) && !ended;
 
   const recover = useCallback((action: AgentChatTurnRecoveryAction) => {
-    if (!targetSessionId || !onRecover) return;
+    if (!targetSessionId || !onRecover || ended || busyAction) return;
     void runTurnRecoveryClick(
       { sessionId: targetSessionId, cardKey, turnId: card.turnId, action, healthKey },
-      () => onRecover({ sessionId: targetSessionId, turnId: card.turnId, action }),
+      () => onRecover({ sessionId: targetSessionId, provider, turnId: card.turnId, action }),
       (error) => plainErrorText(error, `${BRAND.NAME} couldn't reach ${agent}.`),
     );
-  }, [agent, card.turnId, cardKey, healthKey, onRecover, targetSessionId]);
+  }, [agent, busyAction, card.turnId, cardKey, ended, healthKey, onRecover, provider, targetSessionId]);
 
   if (recovery?.state === "recovered" && !busyAction) {
     return (
@@ -150,7 +152,7 @@ export function TurnHealthCard({
           testId="turn-health-receipt-line"
           logo={<ProviderLogo family={provider} size={12} />}
           state="done"
-          name={receiptLabel(recovery.action, agent)}
+          name={receiptLabel(recovery.action, mirrored ? label : agent)}
           sub={recovery.message}
         />
       </div>
@@ -163,7 +165,7 @@ export function TurnHealthCard({
   const cantAct = !targetSessionId || !onRecover;
   const locked = cantAct || busyAction != null;
   const readable = readableAccentOnAgentCard(providerChatAccent(provider) ?? NEUTRAL_CHAT_ACCENT);
-  const note = ended
+  const note = mirrored ? "Open the child chat to check this turn." : ended
     ? AGENT_CARD_LABELS.healthTurnEnded
     : actionsLive && cantAct ? "This chat can't send recovery actions from here." : null;
 
@@ -190,7 +192,7 @@ export function TurnHealthCard({
     <div
       className="ade-thc"
       role="group"
-      aria-label={`${modelLabel || agent}: ${turnHealthSummary(card)}`}
+      aria-label={`${label}: ${turnHealthSummary(card)}`}
       data-testid="turn-health-card"
       data-kind={health.type === "turn_resumable" ? "resume" : "quiet"}
       data-phase={busyAction ? "busy" : errorText ? "failed" : "open"}
@@ -199,7 +201,7 @@ export function TurnHealthCard({
       <div className="ade-thc-row">
         <span className="ade-thc-logo" aria-hidden><ProviderLogo family={provider} size={16} /></span>
         <span className="ade-thc-text">
-          <span className="ade-thc-model">{modelLabel || agent}</span>
+          <span className="ade-thc-model">{label}</span>
           <span className="ade-thc-what">{turnHealthSummary(card)}</span>
         </span>
         {rowActions.length || moreActions.length ? (

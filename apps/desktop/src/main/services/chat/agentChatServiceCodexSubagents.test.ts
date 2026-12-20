@@ -664,6 +664,22 @@ describe("createAgentChatService", () => {
         && event.event.text === "Live child output."
       )).toBe(false);
       expect(transcript!.map((message) => (message.message as { type: string }).type)).toContain("text");
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId: "agent-thread-live-capture",
+          turnId: "sub-turn-1",
+          item: { type: "agentMessage", id: "sub-message-1", text: "Complete child output." },
+        },
+      });
+      await vi.waitFor(async () => {
+        const child = await service.getSubagentTranscript({ sessionId: session.id, agentId: "agent-thread-live-capture" });
+        expect(child?.filter((message) => message.type === "assistant").map((message) => message.text))
+          .toEqual(["Complete child output."]);
+      });
+      const parent = await service.getChatTranscript({ sessionId: session.id });
+      expect(parent.entries.some((entry) => entry.text.includes("child output."))).toBe(false);
     });
 
     it("falls back to event-history filter when codex app-server fails on thread/turns/list", async () => {

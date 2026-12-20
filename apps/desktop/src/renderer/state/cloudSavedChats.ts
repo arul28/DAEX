@@ -16,7 +16,7 @@ import {
 import { isAccountAnsweredPin } from "../../shared/adeCloud/binding";
 import { captureError } from "../../shared/sentry/capture";
 import { BRAND } from "../../shared/brand";
-import { parseAgentChatTranscript } from "../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../shared/chatTranscript";
 import { codedError, parseCodedErrorMessage } from "../../shared/codedError";
 import type {
   AgentChatEventEnvelope,
@@ -295,6 +295,7 @@ function eventsFromPage(page: CloudSavedChatPage, sessionId: string): AgentChatE
   const text = [...page.parts].reverse().map((part) => part.text).join("");
   // Marked as saved rows, so the live rows they were copied from replace them.
   return parseAgentChatTranscript(text)
+    .filter(isParentVisibleTranscriptEnvelope)
     .filter((event) => event.sessionId === sessionId)
     .map((event): AgentChatEventEnvelope => ({ ...event, savedCopy: true }));
 }

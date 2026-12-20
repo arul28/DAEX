@@ -11848,6 +11848,14 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(cards[0].recoveryContext?.provider, "claude")
     XCTAssertEqual(cards[0].recoveryContext?.recoveryCount, 2)
     XCTAssertTrue(cards[0].recoveryContext?.providerNeutral == true)
+    XCTAssertTrue(cards[0].recoveryTurnEnded)
+
+    // Siblings may both number their first turn the same way.
+    let sibling = raw.replacingOccurrences(of: "chat-child", with: "chat-sibling")
+    let receipt = #"{"sessionId":"chat-parent","timestamp":"2026-07-09T00:02:00.000Z","sequence":5,"event":{"type":"turn_recovery","provider":"claude","sourceSessionId":"chat-child","turnId":"turn-1","action":"wait","state":"recovered","message":"Ended","at":"2026-07-09T00:02:00.000Z"}}"#
+    let settled = buildWorkEventCards(from: parseWorkChatTranscript([raw, sibling, receipt].joined(separator: "\n")))
+    XCTAssertEqual(settled.filter { $0.kind == "codexRecovery" }.map(\.recoverySessionId), ["chat-sibling"])
+    XCTAssertEqual(settled.first { $0.kind == "codexRecoveryReceipt" }?.recoveryReceipt?.sourceSessionId, "chat-child")
   }
 
   func testProviderNeutralRecoveryEventsDefaultOmittedCompatibilityFields() throws {
@@ -11891,9 +11899,10 @@ final class ADETests: XCTestCase {
       "message": "Output resumed.",
       "at": "2026-07-09T00:02:00.000Z",
     ])
-    guard case .turnRecovery(_, _, _, _, _, let automatic, _, let count) = recovery else {
+    guard case .turnRecovery(_, _, _, _, _, let automatic, _, let count, let source) = recovery else {
       return XCTFail("Expected provider-neutral turn recovery.")
     }
+    XCTAssertNil(source)
     XCTAssertFalse(automatic)
     XCTAssertEqual(count, 0)
   }

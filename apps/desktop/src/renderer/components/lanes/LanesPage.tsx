@@ -2603,7 +2603,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
                 >
                   <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{laneDisplayName(detailForeignRow.lane)}</div>
                   <div className="text-[12px]" style={{ color: COLORS.textMuted }}>
-                    {machineBlockedReason(detailForeignRow)}. Its lane is shown as last reported and cannot be acted on.
+                    <span>{machineBlockedReason(detailForeignRow)}</span><span>. Its lane is shown as last reported and cannot be acted on.</span>
                   </div>
                 </div>
               ) : (
@@ -2661,7 +2661,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
               >
                 <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{laneDisplayName(detailLane)}</div>
                 <div className="text-[12px]" style={{ color: COLORS.textMuted }}>
-                  {machineBlockedReason(allMachineLanes.machines[0]) ?? "This lane's computer is not connected"}. Its lane is shown as last reported and cannot be acted on.
+                  <span>{machineBlockedReason(allMachineLanes.machines[0]) ?? "This lane's computer is not connected"}</span><span>. Its lane is shown as last reported and cannot be acted on.</span>
                 </div>
               </div>
             ) : (

@@ -8,7 +8,7 @@ import {
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { ADE_DEEPLINK_SCHEME, buildDeeplink, type DeeplinkEnvelope, type DeeplinkOwnership } from "../../../shared/deeplinks";
-import { parseAgentChatTranscript } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../../shared/chatTranscript";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import type { LaneSummary } from "../../../shared/types/lanes";
 import type { GitBranchSummary, GitCommitSummary } from "../../../shared/types/git";
@@ -1085,7 +1085,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       nextStateObj: SessionSourceState
     ): { cursor: number; docSeq: number } => {
       const current = ctx.getSource();
-      const envelopes = parseAgentChatTranscript(buf.toString("utf8"));
+      const envelopes = parseAgentChatTranscript(buf.toString("utf8")).filter(isParentVisibleTranscriptEnvelope);
       let docSeq = current.docSeq;
       const nextCursor = current.cursor + buf.length;
       const nextState = serializeSessionSourceState(nextStateObj);

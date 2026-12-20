@@ -9,7 +9,7 @@ import {
   type ChatEventsResult,
   type ChatLifecycleEvent,
 } from "../../../shared/types/chat";
-import { canonicalSteerRows } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, canonicalSteerRows } from "../../../shared/chatTranscript";
 import { canCoalesceBufferedAssistantText, type BufferedAssistantText } from "./chatTextBatching";
 import { redactOutgoingChatText } from "../../utils/redaction";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
@@ -222,7 +222,7 @@ export function transcriptEntriesFromEnvelopes(
 
   for (let index = 0; index < envelopes.length; index += 1) {
     const entry = envelopes[index]!;
-    if (entry.sessionId !== sessionId) continue;
+    if (entry.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(entry)) continue;
     if (entry.event.type === "user_message") {
       const steerRow = steerRows.get(index);
       // Another row of this steer carries it. Skipped BEFORE the stream state
@@ -360,7 +360,7 @@ export function transcriptTurnFailuresFromEnvelopes(
   /** The failure already recorded since the last prompt: its turn's `status` and `done` are one failure even when only one names the turn. */
   let failureSincePrompt: AgentChatTranscriptTurnFailure | null = null;
   for (const envelope of envelopes) {
-    if (envelope.sessionId !== sessionId) continue;
+    if (envelope.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(envelope)) continue;
     const event = envelope.event;
     if (event.type === "user_message") {
       unattributedError = null;
@@ -430,6 +430,7 @@ export function chatLifecycleEvents(envelopes: readonly AgentChatEventEnvelope[]
     add(entry, TURN_END_KIND[status], turnId ? { turnId } : {});
   };
   for (const entry of envelopes) {
+    if (!isParentVisibleTranscriptEnvelope(entry)) continue;
     const event = entry.event;
     if (event.type === "status") {
       if (event.turnStatus === "started") add(entry, "turn_started", event.turnId ? { turnId: event.turnId } : {});

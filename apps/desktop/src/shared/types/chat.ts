@@ -3074,6 +3074,8 @@ export type AgentChatEvent =
     }
   | {
       type: "codex_turn_recovery";
+      sourceSessionId?: string;
+      provider?: string;
       turnId: string;
       action: "restart_resume_thread";
       state: "recovering" | "recovered" | "failed";
@@ -3083,6 +3085,7 @@ export type AgentChatEvent =
     }
   | {
       type: "turn_recovery";
+      sourceSessionId?: string;
       provider: string;
       turnId: string;
       action: AgentChatTurnRecoveryAction;
@@ -7991,6 +7994,8 @@ export function isUnsupportedAgentChatRecoveryActionError(error: unknown): boole
 }
 
 export type AgentChatRecoverTurnArgs = {
+  /** Refuse an old card after a provider switch. */
+  provider?: string;
   sessionId: string;
   turnId: string;
   action: AgentChatTurnRecoveryAction;

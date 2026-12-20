@@ -6197,7 +6197,8 @@ enum AgentChatEvent: Decodable, Equatable {
     state: String,
     message: String,
     automatic: Bool,
-    at: String
+    at: String,
+    sourceSessionId: String? = nil
   )
   case turnRecovery(
     provider: String,
@@ -6207,7 +6208,8 @@ enum AgentChatEvent: Decodable, Equatable {
     message: String,
     automatic: Bool,
     at: String,
-    recoveryCount: Int
+    recoveryCount: Int,
+    sourceSessionId: String? = nil
   )
   case codexThreadDeleted(threadId: String, turnId: String?)
   case systemNotice(noticeKind: AgentChatNoticeKind, message: String, detail: RemoteJSONValue?, turnId: String?, steerId: String?)
@@ -7159,7 +7161,8 @@ extension AgentChatEvent {
         state: try container.decode(String.self, forKey: .state),
         message: try container.decode(String.self, forKey: .message),
         automatic: try container.decode(Bool.self, forKey: .automatic),
-        at: try container.decode(String.self, forKey: .at)
+        at: try container.decode(String.self, forKey: .at),
+        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
       )
     case "turn_recovery":
       self = .turnRecovery(
@@ -7170,7 +7173,8 @@ extension AgentChatEvent {
         message: try container.decode(String.self, forKey: .message),
         automatic: try container.decodeIfPresent(Bool.self, forKey: .automatic) ?? false,
         at: try container.decode(String.self, forKey: .at),
-        recoveryCount: try container.decodeIfPresent(Int.self, forKey: .recoveryCount) ?? 0
+        recoveryCount: try container.decodeIfPresent(Int.self, forKey: .recoveryCount) ?? 0,
+        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
       )
     case "codex_thread_deleted":
       self = .codexThreadDeleted(
