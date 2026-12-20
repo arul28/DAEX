@@ -277,6 +277,12 @@ describe("auto-update error classification", () => {
   });
 });
 
+// Each test represents a different computer, including its machine preferences.
+beforeEach(() => {
+  vi.stubEnv("ADE_HOME", path.dirname(makeStatePath()));
+});
+afterEach(() => { vi.unstubAllEnvs(); });
+
 describe("createAutoUpdateService", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -3885,6 +3891,7 @@ describe("update transaction on the snapshot", () => {
     // 3. Active `wentBackFrom` rollback pause (`currentVersion <= wentBackFrom.version`):
     // does NOT flip ON yet, sets `pausedAutomaticInstall: true`, and resumes ON once a newer version lands.
     const rollbackPath = makeStatePath();
+    vi.stubEnv("ADE_HOME", path.dirname(rollbackPath));
     writeGlobalState(rollbackPath, {
       autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true },
       wentBackFrom: {
@@ -3930,6 +3937,7 @@ describe("update transaction on the snapshot", () => {
     // 3b. Explicit opt-out while rolled back clears `pausedAutomaticInstall` so a
     // newer build never turns automatic installs back on over the user's choice.
     const rollbackOptOutPath = makeStatePath();
+    vi.stubEnv("ADE_HOME", path.dirname(rollbackOptOutPath));
     writeGlobalState(rollbackOptOutPath, {
       autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true },
       wentBackFrom: {
@@ -3966,6 +3974,7 @@ describe("update transaction on the snapshot", () => {
 
     // 4. `manualInstallOnly` builds never auto-apply or install-on-quit even when default-ON migrates.
     vi.useFakeTimers();
+    vi.stubEnv("ADE_HOME", path.dirname(makeStatePath()));
     const manualUpdater = new FakeAutoUpdater();
     const manualService = createAutoUpdateService({
       logger: makeLogger(),

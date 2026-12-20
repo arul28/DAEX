@@ -1,3 +1,4 @@
+import { isWebClientMode } from "../../lib/webClientMode";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { machineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import type { IosElementContextItem, OpenProjectBinding } from "../../../shared/types";
@@ -185,7 +186,7 @@ function AndroidDevicePaneOnMachine({
   const [renderWake, setRenderWake] = useState(false);
   const streamHidden = hidden && !renderWake;
 
-  const [status, setStatus] = useState<AndroidEmulatorStatus | null>(null);
+  const [status, setStatus] = useState<(AndroidEmulatorStatus & { canSetupSdkRemotely?: boolean }) | null>(null);
   const [statusError, setStatusError] = useState<AndroidErrorDescription | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [inventory, setInventory] = useState<AndroidDeviceInventory | null>(null);
@@ -695,7 +696,21 @@ function AndroidDevicePaneOnMachine({
     />
   );
 
+  const setupOnDesktop = isWebClientMode() && status?.canSetupSdkRemotely !== true;
   const requestSetup = onRequestSetup ?? (() => setSetupRequested(true));
+
+  const setupCard = setupOnDesktop
+    ? <AndroidPaneMessage title={`Set up Android in the ${BRAND.NAME} desktop app on that computer.`} description={null} />
+    : status && (
+      <AndroidSetupCard
+        sdk={status.sdk}
+        pin={runtimePin}
+        machineName={remoteMachineName}
+        remoteMachine={remoteMachine || isWebClientMode()}
+        refreshing={refreshing}
+        onRefresh={refreshAll}
+      />
+    );
 
   function renderBody() {
     if (setupRequested && status && paneState === "picker") {
@@ -707,14 +722,7 @@ function AndroidDevicePaneOnMachine({
             </Button>
           </div>
           <div className="min-h-0 flex-1">
-            <AndroidSetupCard
-              sdk={status.sdk}
-              pin={runtimePin}
-              machineName={remoteMachineName}
-              remoteMachine={remoteMachine}
-              refreshing={refreshing}
-              onRefresh={refreshAll}
-            />
+            {setupCard}
           </div>
         </div>
       );
@@ -755,16 +763,7 @@ function AndroidDevicePaneOnMachine({
           />
         );
       case "setup":
-        return status ? (
-          <AndroidSetupCard
-            sdk={status.sdk}
-            pin={runtimePin}
-            machineName={remoteMachineName}
-            remoteMachine={remoteMachine}
-            refreshing={refreshing}
-            onRefresh={refreshAll}
-          />
-        ) : null;
+        return setupCard;
       case "picker":
         if (noPicker) return <AndroidPaneMessage title={noPicker} description={null} />;
         return (
@@ -786,7 +785,7 @@ function AndroidDevicePaneOnMachine({
             onDelete={deleteAvd}
             onRefresh={refreshAll}
             playing={!hidden}
-            systemImages={<AndroidSystemImagesSection pin={runtimePin} machineName={remoteMachineName} />}
+            systemImages={setupOnDesktop ? null : <AndroidSystemImagesSection pin={runtimePin} machineName={remoteMachineName} />}
             pendingExtra={extraDevices.pendingName(pending?.kind === "attach" ? pending.avdName : null, lane)}
             extraActions={{ promote: promoteExtra, start: startExtra, stop: stopExtra, remove: removeExtra }}
           />

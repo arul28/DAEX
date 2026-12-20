@@ -26,6 +26,7 @@ import {
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
+import { brainOwnedAppSettings, updateOverrides } from "../settings/brainOwnedAppSettings";
 import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, writeGlobalStateStrict, type GlobalState } from "../state/globalState";
 import { clearPassedWentBack, migrateAutoUpdateDefaultOn } from "./autoUpdateDefaultOn";
 import {
@@ -1284,6 +1285,15 @@ export function createAutoUpdateService({
   let autoUpdatePreferences = normalizeAutoUpdatePreferences(
     initialState.state.autoUpdatePreferences,
   );
+  const machineSettings = brainOwnedAppSettings();
+  try {
+    const saved = updateOverrides(machineSettings.read());
+    if (initialState.state.wentBackFrom?.pausedAutomaticInstall) delete saved.automaticInstall;
+    autoUpdatePreferences = { ...autoUpdatePreferences, ...saved };
+  } catch (error) {
+    logger.warn("autoUpdate.machine_settings_load_failed", { message: scrubFreeTextThenCut(formatErrorMessage(error), 300) });
+    autoUpdatePreferences.automaticInstall = false;
+  }
   let accountManagedTrack = false;
   let currentRing: string | null = null;
   // Updater events in Sentry say which rollout ring this account is in.
@@ -4382,7 +4392,12 @@ export function createAutoUpdateService({
       return { ...autoUpdatePreferences };
     },
     setPreferences(next: unknown): AutoUpdatePreferences {
-      autoUpdatePreferences = normalizeAutoUpdatePreferences(next);
+      const preferences = normalizeAutoUpdatePreferences(next);
+      machineSettings.patch({
+        "updates.automatic": preferences.automaticInstall,
+        "updates.onlyWhenIdle": preferences.onlyWhenIdle,
+      });
+      autoUpdatePreferences = preferences;
       const currentState = readGlobalState(globalStatePath);
       // An explicit opt-out overrides any earlier rollback pause so a later
       // version passing `wentBackFrom.version` never turns auto-updates back on.

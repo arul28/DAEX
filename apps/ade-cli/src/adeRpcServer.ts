@@ -148,7 +148,7 @@ import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
 import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare";
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
-import { cloudMacCliGuidance } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudMacCliGuidance, isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { AUTOMATION_START_ACTIONS, ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
 import { isSceneParseFailure, parseSceneFence } from "../../desktop/src/shared/chatScene";
 import {
@@ -6140,6 +6140,11 @@ const ANDROID_CODE_SYNC = new Set<string>(ANDROID_CODE_SYNC_ACTIONS);
 /** Why an `android_emulator` action is the user's own, after "is limited to user clients"; empty for any other. */
 function androidUserOnlyReason(domain: string, action: string): string {
   if (domain !== "android_emulator") return "";
+  if (isAdeCloudComputer() && ANDROID_SDK_PERSON_ONLY.has(action)) {
+    return action === "setMachinePreferences"
+      ? ": only the user changes this computer's Android preferences in the Android tool"
+      : ": only the user sets up the Android SDK and accepts Google's licences in the Android tool";
+  }
   if (action === "setMachinePreferences") {
     return ": only the user changes this machine's Android preferences, in the DAEX desktop app (Settings › Android devices)";
   }

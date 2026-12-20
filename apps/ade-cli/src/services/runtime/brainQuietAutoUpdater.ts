@@ -56,7 +56,8 @@ import {
   isFastLayerSupportedPlatform,
   type StagedLayerRelease,
 } from "../../../../desktop/src/main/services/shared/layers/layerApplier";
-import { resolveMachineAdeDir } from "../projects/machineLayout";
+import { brainOwnedAppSettings } from "../../../../desktop/src/main/services/settings/brainOwnedAppSettings";
+import { resolveMachineAdeDir, resolveMachineAdeLayout } from "../projects/machineLayout";
 import { readUpdatePolicy } from "./updatePolicyStore";
 
 /**
@@ -123,7 +124,7 @@ export type BrainQuietAutoUpdaterDeps = {
   quietGraceMs?: number;
   remoteInteractionWindowMs?: number;
   scheduledWorkLeadMs?: number;
-  /** True when the machine has `automaticInstall` enabled in desktop `ade-state.json`. */
+  /** True when the machine allows automatic installation. */
   readAutomaticInstallEnabled?: () => Promise<boolean> | boolean;
   /** Checks whether this machine's desktop install is manual-only (e.g. Linux `.deb`). */
   readUpdateInstallMode?: () => { updateInstallMode?: "automatic" | "manual_download" };
@@ -239,10 +240,10 @@ export type BrainQuietAutoUpdater = {
   checkNow: () => Promise<BrainQuietAutoUpdateOutcome>;
 };
 
-const automaticInstallStampCache = new Map<string, { stamp: string; enabled: boolean }>();
+const automaticInstallStampCache = new Map<string, { stamp: string; enabled: boolean; paused: boolean }>();
 
 /**
- * Async, stat-stamped reader for `autoUpdatePreferences.automaticInstall` in
+ * Machine choice first, then the stat-stamped legacy preference in
  * desktop `ade-state.json`. Never blocks the Brain event loop with sync I/O
  * and avoids re-parsing JSON when the file's inode/mtime/size has not changed.
  *
@@ -255,28 +256,36 @@ export async function readDesktopAutomaticInstallEnabled(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
+  let machineChoice: boolean | undefined;
+  try {
+    const machine = brainOwnedAppSettings(resolveMachineAdeLayout(env, platform).adeDir);
+    machineChoice = (await machine.readUpdatesPreferences()).automaticInstall;
+    if (machineChoice === false) return false;
+  } catch {
+    // Do not include the parser's excerpt of a private download path in diagnostics.
+    sendSentryLog("warn", "auto_update.machine_settings_unreadable", { area: "auto_update" });
+    return false;
+  }
   const statePath = resolveDesktopGlobalStatePath(env, platform);
   if (!statePath) {
-    return isMachineHomeWithoutDesktopState(env, platform) && DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
+    return machineChoice ?? (isMachineHomeWithoutDesktopState(env, platform) && DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall);
   }
+  // A rollback pause is a safety gate, independent of the saved preference.
   try {
     const stamp = await fileStampAsync(statePath);
-    if (stamp === "missing") {
-      automaticInstallStampCache.delete(statePath);
-      return DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
-    }
     const cached = automaticInstallStampCache.get(statePath);
-    if (cached && cached.stamp === stamp) return cached.enabled;
-    const raw = await readTextIfExists(statePath);
+    if (cached && cached.stamp === stamp) return !cached.paused && (machineChoice ?? cached.enabled);
+    const raw = stamp === "missing" ? null : await readTextIfExists(statePath);
     if (raw === null) {
       automaticInstallStampCache.delete(statePath);
-      return DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
+      return machineChoice ?? DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
     }
-    const parsed = JSON.parse(raw) as { autoUpdatePreferences?: { automaticInstall?: unknown } };
+    const parsed = JSON.parse(raw) as { autoUpdatePreferences?: { automaticInstall?: unknown }; wentBackFrom?: { pausedAutomaticInstall?: unknown } };
+    const paused = parsed?.wentBackFrom?.pausedAutomaticInstall === true;
     const saved = parsed?.autoUpdatePreferences?.automaticInstall;
     const enabled = typeof saved === "boolean" ? saved : DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
-    automaticInstallStampCache.set(statePath, { stamp, enabled });
-    return enabled;
+    automaticInstallStampCache.set(statePath, { stamp, enabled, paused });
+    return !paused && (machineChoice ?? enabled);
   } catch {
     return false;
   }

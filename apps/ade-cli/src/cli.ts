@@ -787,6 +787,7 @@ import {
   formatAppleShareText,
   tryBuildAppleSharePlan,
 } from "./cliAppleShare";
+import { followCloudMake } from "./cliCloud";
 import { formatCloudStatus, withCloudStatusCredits } from "./cliCloudStatus";
 import {
   formatCloudBackups,
@@ -1508,6 +1509,7 @@ export type CliPlan =
        * and prints the full launch timeline once the action returns.
        */
       progressNotice?: string;
+      cloudMake?: { wait: boolean };
       /**
        * The list this plan returns, so `--all-machines` can merge it across
        * the account's machines (see `cliMachineTargeting.ts`).
@@ -5996,9 +5998,10 @@ ${ASC_HELP}`,
     $ daex cloud invite --text                    Your invite link: friends joined, rewards left, credits earned
                                                     (enter an invite or promo code in Settings › Account)
     $ daex cloud create --kind vm --shape large --name "android vm"
-                                                    A computer with no lane. An agent never makes one alone: it asks
-                                                    you on a card in its chat, and with nobody to ask the answer is no.
+                                                    A computer with no lane. An agent needs your approval first.
                                                     Agents start a lane with the size it needs (--machine cloud --size).
+    $ daex cloud make-status <requestId>          Show progress and the sign-in link for create, copy or move
+                                                    After approval, terminals wait for sign-in. Use --wait for pipes.
     $ daex cloud sleep <machine>                  Sleep now (uses no credits)
     $ daex cloud wake <machine>                   Wake (at 0 credits the server refuses it, except a Small one)
     $ daex cloud wake <machine> --wait [--timeout 5m]
@@ -25410,12 +25413,13 @@ function buildIntegrationsPlan(args: string[]): CliPlan {
 const CLOUD_PERSON_WAIT_NOTICE =
   `Waiting for the person: when this needs their yes, ${BRAND.NAME} asks on a card in this chat (5 minutes at most) and prints what happened here. Keep this command running until it ends.`;
 
-function cloudStep(label: string, action: string, input: JsonObject, formatter: FormatterId = "cloud-result", waitsForPerson = false): CliPlan {
+function cloudStep(label: string, action: string, input: JsonObject, formatter: FormatterId = "cloud-result", waitsForPerson = false, cloudMake?: { wait: boolean }): CliPlan {
   const machineScoped = isMachineScopedAdeAction("cloud", action);
   const inAgentChat = Boolean(process.env.ADE_CHAT_SESSION_ID?.trim());
   return {
     kind: "execute",
     label: `cloud ${label}`,
+    ...(cloudMake ? { cloudMake } : {}),
     formatter,
     steps: [machineScoped
       ? { key: "result", method: "cloud.call", params: { action, args: input } }
@@ -25598,9 +25602,14 @@ function buildCloudPlan(args: string[]): CliPlan {
       if (verb === "redeem" || verb === "enter") throw new CliUsageError(CLOUD_ENTER_INVITE_HINT);
       throw new CliUsageError("daex cloud invite");
     }
+    case "make-status": {
+      const requestId = firstPositional(args);
+      if (!requestId) throw new CliUsageError("daex cloud make-status <requestId>");
+      return cloudStep("make-status", "make_status", { requestId });
+    }
     case "create":
     case "new":
-      return cloudStep("create", "create", { ...(kind ? { kind } : {}), ...(shape ? { shape } : {}), ...(name ? { name } : {}) }, "cloud-result", true);
+      return cloudStep("create", "create", { ...(kind ? { kind } : {}), ...(shape ? { shape } : {}), ...(name ? { name } : {}) }, "cloud-result", true, { wait: args.includes("--wait") });
     case "sleep":
       return cloudStep("sleep", "sleep", { machine: target() });
     case "wake":
@@ -25653,12 +25662,12 @@ function buildCloudPlan(args: string[]): CliPlan {
     }
     case "copy":
     case "fork":
-      return cloudStep("copy", "copy", { machine: target(), ...(name ? { name } : {}), ...(shape ? { shape } : {}) }, "cloud-result", true);
+      return cloudStep("copy", "copy", { machine: target(), ...(name ? { name } : {}), ...(shape ? { shape } : {}) }, "cloud-result", true, { wait: args.includes("--wait") });
     case "move": {
       const machine = target();
       const destination = to ?? firstPositional(args);
       if (destination !== "vm" && destination !== "box") throw new CliUsageError("daex cloud move <machine> --to vm|box");
-      return cloudStep("move", "move", { machine, to: destination, ...(shape ? { shape } : {}) }, "cloud-result", true);
+      return cloudStep("move", "move", { machine, to: destination, ...(shape ? { shape } : {}) }, "cloud-result", true, { wait: args.includes("--wait") });
     }
     case "delete":
     case "rm":
@@ -25969,7 +25978,11 @@ ${change}`;
 }
 
 function formatCloudResult(value: unknown): string {
-  const raw = isRecord(value) && isRecord(value.result) ? value.result : value;
+  const job = unwrapActionEnvelope(value);
+  if (isRecord(job) && typeof job.approvalUrl === "string" && job.stage === "approve_elsewhere") {
+    return `${job.message}\n${job.approvalUrl}`;
+  }
+  const raw = isRecord(job) && isRecord(job.result) ? job.result : job;
   if (isRecord(raw) && typeof raw.message === "string") return raw.message;
   if (isRecord(raw) && typeof raw.name === "string" && typeof raw.instanceId === "string") {
     return `${raw.name} (${raw.instanceId})${raw.joined === false ? " is signed in and still starting." : " is ready."}`;
@@ -49884,6 +49897,10 @@ async function executePlan(
           error: error instanceof Error ? error.message : String(error),
         };
       }
+    }
+    if (plan.cloudMake) {
+      values.result = await followCloudMake(values.result, { ...plan.cloudMake, json: options.json }, (requestId) =>
+        connection.request("ade/actions/call", { name: "run_ade_action", arguments: { domain: "cloud", action: "make_status", args: { requestId } } }));
     }
     if (plan.followShell) {
       // A followed command prints as it runs, so it is text unless --json was asked for.

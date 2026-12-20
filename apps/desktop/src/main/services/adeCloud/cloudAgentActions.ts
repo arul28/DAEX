@@ -11,8 +11,7 @@
  * Account-level like the rest of the integration: each acts on the account's
  * cloud machines, from whichever brain is asked, and takes
  * no pin. Making a machine (create, copy, move) signs the new machine in
- * through a desktop's approval window, so those go to the desktop attached to
- * this brain over the desktop bridge; a brain with none says so.
+ * through the attached desktop or a device sign-in link after owner approval.
  *
  * Spending hours and deletes ask first. A person's own client (the desktop,
  * web or phone) already decided. An agent's or scout's call checks saved
@@ -28,8 +27,8 @@
  * person is never counted against the daily limit.
  *
  * An agent never makes a computer on its own: a make, a copy or a move asks
- * the person on a card in the agent's chat, a full-auto chat too, and with
- * nobody to ask (an automation run, an ADE MCP app, no chat) the answer is no
+ * the person in chat or on an external approval card for verified CLI and
+ * MCP callers. With nobody to ask the answer is no
  * (`CLOUD_AGENT_NO_COMPUTER_MESSAGE`). An agent starts a lane instead
  * (`lane_launch`), which makes the lane's own computer within the agent limits.
  *
@@ -39,6 +38,7 @@
  * answer names it, and the agent asks for a bigger size.
  */
 
+import { setTimeout as delay } from "node:timers/promises";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { pauseAdeToolDeadline } from "../ai/tools/toolDeadline";
 import {
@@ -298,7 +298,6 @@ export const CLOUD_AGENT_NO_COMPUTER_MESSAGE =
   + "or ask the person to make the computer in DAEX (Settings › DAEX Cloud).";
 
 const NO_DESKTOP = `This ${BRAND.NAME} can't make ${BRAND.CLOUD_NAME} machines: it isn't signed in to your ${BRAND.NAME} account.`;
-const OPEN_DESKTOP_TO_MAKE = `Open ${BRAND.NAME} Desktop on the machine handling this request to approve the new ${BRAND.CLOUD_NAME} machine's sign-in (or run from a ${BRAND.NAME} chat or the phone app).`;
 
 /**
  * New machines unattended agents started from this brain today, kept for the
@@ -1067,15 +1066,30 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     externalLaunchStarters.set(key, starter);
   };
 
-  /** Error when nothing here can make a machine for this caller, else null. */
-  const makeUnavailableMessage = (approval?: CloudApproval, background = false): string | null => {
-    if (deps.desktop() && !background) return null;
-    if (!deps.maker) return NO_DESKTOP;
-    if (background) return null;
-    // Without an attached desktop, the join-approval link goes to the caller's chat.
-    // An external CLI/MCP caller has no chat, so require an attached desktop.
-    if (approval?.by === "agent" && !approval.chatSessionId) return OPEN_DESKTOP_TO_MAKE;
-    return null;
+  const requireMaker = (background: boolean) => {
+    if (!deps.maker && (background || !deps.desktop())) throw new Error(NO_DESKTOP);
+  };
+
+  /** The owner's spend/delete card has already been accepted. Joining is a separate approval. */
+  const startExternalMake = async (maker: CloudBrainMaker, input: CloudMakeInput): Promise<unknown> => {
+    const requestId = maker.start({ ...input, selfApprove: false });
+    const poll = `Poll with \`daex cloud make-status ${requestId}\`.`;
+    const deadline = Date.now() + 15_000;
+    while (true) {
+      const job = maker.status(requestId);
+      if (!job) throw new Error(`${BRAND.NAME} lost track of Cloud request ${requestId}.`);
+      if (job.error || job.stage === "failed") throw new Error(job.error ?? job.message);
+      if (job.done) return job.result;
+      const approvalUrl = job.stage === "approve_elsewhere" ? job.approvalUrl : null;
+      const remaining = deadline - Date.now();
+      if (approvalUrl || remaining <= 0) {
+        const message = approvalUrl
+          ? `Approve the new computer joining your account by opening ${approvalUrl} in a browser signed in to ${BRAND.NAME}. ${poll}`
+          : `The new computer is starting. ${poll} The sign-in link will appear there.`;
+        return { status: "needs_approval", requestId, approvalUrl, message };
+      }
+      await delay(Math.min(250, remaining));
+    }
   };
 
   /**
@@ -1093,6 +1107,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     }
     const maker = deps.maker;
     if (!maker) throw new Error(NO_DESKTOP);
+    if (approval.by === "agent" && !approval.chatSessionId && (approval.viaCli || approval.viaAdeMcp)) {
+      return startExternalMake(maker, input);
+    }
     if (background) return { requestId: maker.start(input), background: true };
     const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
     if (!chatSessionId || !deps.approvals) {
@@ -1216,8 +1233,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // The lane size of this shape (the sizes are the server's; a Small one never uses hours).
       const account = await newComputerCheck(cloudTierOfShape({ type: cloudInstanceType(kind), cpu: shape.cpu, memoryGb: shape.memoryGb }, cloudTiers(cloudCatalogOf(null)))?.id ?? null);
       await outsideAgentCheck(approval, account);
-      const makeBlocked = makeUnavailableMessage(approval, args.background === true);
-      if (makeBlocked) throw new Error(makeBlocked);
+      requireMaker(args.background === true);
       // The size's name for this kind ("an X-Large full computer"), else a plain new one.
       const sizeName = cloudSizeName(kind, shape, cloudCatalogOf(account)) ?? "new";
       const yes = await approve(approval, {
@@ -1376,8 +1392,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const shapeId = shapeArg(args);
       const approval = readApproval(args);
       await outsideAgentCheck(approval, await newComputerCheck(cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(null)))?.id ?? null));
-      const makeBlocked = makeUnavailableMessage(approval, args.background === true);
-      if (makeBlocked) throw new Error(makeBlocked);
+      requireMaker(args.background === true);
       const rate = box.hoursRate != null ? formatCloudHoursRate(box.hoursRate, cloudUnitWords(all.account)) : null;
       const yes = await approve(approval, {
         action: "spend",
@@ -1410,8 +1425,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const shapeId = shapeArg(args);
       const approval = readApproval(args);
       await outsideAgentCheck(approval, await hoursCheck({ kind: to, shape: shapeId ?? box.shapeId }));
-      const makeBlocked = makeUnavailableMessage(approval, args.background === true);
-      if (makeBlocked) throw new Error(makeBlocked);
+      requireMaker(args.background === true);
       const name = box.name ?? box.instanceId;
       const yes = await approve(approval, {
         action: "delete",
