@@ -279,6 +279,11 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   **Remove**.
 - Clipboard images are fitted under the paste cap
   (`encodeClipboardImageWithinCap`). HEIC converts to JPEG on macOS only.
+- On macOS desktop, Cmd+V arms an 80 ms native clipboard-image read for a paste
+  event that carries nothing (an untranslated screenshot flavor). A paste
+  carrying text disarms it in `handlePaste`. Left armed, it parks an uploading
+  token at the pre-paste caret and removes it, leaving the caret left of the
+  link or text just pasted.
 - **Staging mode** is asked of the chat's machine once per batch: `copy` (this
   machine), `upload` (streamed HTTP route on the host) or `base64`. Dropped or
   picked files with a path stage by path up to 50 MB; pastes and hosted-web

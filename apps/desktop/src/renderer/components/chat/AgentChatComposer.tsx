@@ -8336,6 +8336,15 @@ function AgentChatComposerImpl({
   };
 
   const handlePaste = (event: React.ClipboardEvent<HTMLElement>) => {
+    // Cmd+V armed the macOS clipboard-image fallback for a paste event that
+    // carries nothing. One carrying text is the paste itself. Left armed, the
+    // fallback puts an uploading chip at the caret from before the paste, finds
+    // no image, and removes it with the caret still there: left of the link or
+    // text just pasted.
+    if (event.clipboardData.getData("text/plain") && clipboardImagePasteFallbackTimerRef.current != null) {
+      window.clearTimeout(clipboardImagePasteFallbackTimerRef.current);
+      clipboardImagePasteFallbackTimerRef.current = null;
+    }
     // Runs before the attachment gate: pasting a chip is text, not an upload,
     // so a composer that cannot accept files can still accept chips.
     if (!composerInputLocked && pasteComposerChipPayload(event)) return;
