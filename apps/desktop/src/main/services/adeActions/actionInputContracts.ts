@@ -1458,7 +1458,10 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   },
   ios_simulator: {
     claim: appleInput({ "ignoreOwnership?": "boolean", "force?": "boolean" }),
-    attachToChatSession: appleInput({ "takeOver?": "boolean" }),
+    attachToChatSession: {
+      description: "Attach or detach the running simulator from a desktop chat.",
+      input: "argsList: [chatSessionId: string | null, callerChatSessionId?: string | null, options?: { takeOver?: boolean, laneId?: string | null }]",
+    },
     deviceList: appleInput({ "installed?": "boolean", "disk?": "boolean", "runtimes?": "boolean" }),
     deviceCreate: appleInput({ "runtime?": "string", "deviceType?": "string", "from?": "string", "name?": "string", "extra?": "boolean" }),
     deviceAttach: appleInput({ simulator: "string" }),
@@ -1496,7 +1499,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     stopStream: appleInput({ "localViewer?": "boolean" }),
     getStreamStatus: appleInput({}),
     frame: appleInput({ "deviceUdid?": "string", "outPath?": "string" }),
-    settle: appleInput({ "deviceUdid?": "string", "quietMs?": "number", "timeoutMs?": "number", "waitForChange?": "boolean" }),
+    settle: appleInput({ "ignoreOscillating?": "boolean", "deviceUdid?": "string", "quietMs?": "number", "timeoutMs?": "number", "waitForChange?": "boolean" }),
     watchFrame: appleInput({ "deviceUdid?": "string", "sinceHash?": "string", "sinceSeq?": "number", "timeoutMs?": "number", "settleMs?": "number" }),
     launch: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "targetId?": "string", "bundleId?": "string", "appBundlePath?": "string", "projectPath?": "string", "scheme?": "string", "build?": "boolean", "mode?": "IosSimulatorLaunchMode", "keepSimulatorInBackground?": "boolean", "force?": "boolean", "environment?": "Record<string, string>", "arguments?": "string[]", "configuration?": "string", "openDrawer?": "boolean", "watchOnPhone?": "boolean", "reuseInstalledBuild?": "boolean", "codeFromDevServer?": "boolean" }, "Launch a simulator app. Supply appBundlePath for a prebuilt .app or projectPath for an Xcode project inside the workspace."),
     installApp: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "targetId?": "string", "bundleId?": "string", "appBundlePath?": "string", "configuration?": "string", "build?": "boolean", "launch?": "boolean", "arguments?": "string[]" },
@@ -1543,7 +1546,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     startEventLog: appleInput({ "deviceUdid?": "string", bundleId: "string", "subsystem?": "string", "process?": "string", "force?": "boolean" }),
     stopEventLog: appleInput({ "force?": "boolean" }),
     getEventLog: appleInput({ "deviceUdid?": "string", "sinceId?": "number", "limit?": "number" }),
-    screenshot: appleInput({ "includeDataUrl?": "boolean", "deviceUdid?": "string", "projectRoot?": "string", "outPath?": "string", "proof?": "boolean", "caption?": "string" }),
+    screenshot: appleInput({ "copyToCallerPath?": "string", "includeDataUrl?": "boolean", "deviceUdid?": "string", "projectRoot?": "string", "outPath?": "string", "proof?": "boolean", "caption?": "string" }),
     captureProofBundle: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "outDir?": "string", "caption?": "string", "includeElements?": "boolean", "logRowLimit?": "number", "proof?": "boolean" }),
     recordStart: appleInput({ "projectRoot?": "string", "overlays?": "boolean", "label?": "string", "keepIdle?": "boolean", "plain?": "boolean", "zoom?": "boolean", "maxSeconds?": "number" }),
     recordStop: appleInput({ "projectRoot?": "string", "keep?": "boolean", "discard?": "boolean", "proof?": "boolean" }),
@@ -1584,9 +1587,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run ios_simulator.getStatus --json",
     },
     plan: {
-      publicKeys: ["intent", "ask", "path", "laneId", "planId", "timeoutMs", "change"],
+      publicKeys: ["intent", "ask", "path", "projectRoot", "cwd", "targetPreference", "laneId", "planId", "timeoutMs", "change"],
       description: "Deterministic Apple / mobile capability resolver (`daex apple plan <preview|my-iphone|share|ship|test> [--ask]`). Inspects host readiness, peer Macs, Cloud iPhone eligibility, app stack/capabilities, App Store Connect, saved preferences, physical iPhone hook, and spend consent; with `ask: true` posts a user-only non-technical question card when a decision or credit spend is needed.",
-      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean }",
+      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, projectRoot?: string, cwd?: string, targetPreference?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean }",
       example: "daex apple plan preview --ask --json",
     },
     getPlanPreferences: {
@@ -1740,7 +1743,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     installSystemImage: {
       description: "Download and install one system image on the guided install's job (one install per machine; progress as android.sdk.install events; cancelSdkInstall stops it). User-only: the DAEX desktop app sends it from the device picker's System images; an agent and a terminal are refused. The image's licence must be named in acceptedLicenseIds.",
-      ...deviceInput({ id: "string", acceptedLicenseIds: "string[]" }),
+      ...deviceInput({ id: "string", acceptedLicenseIds: "string[]", "laneId?": "string" }),
       example: "Desktop app only: the device picker's System images. A terminal is refused.",
     },
     removeSystemImage: {

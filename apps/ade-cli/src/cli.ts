@@ -11487,7 +11487,7 @@ function buildGitPlan(args: string[]): CliPlan {
         const action = isRecord(value) && isRecord(value.action) ? value.action : value;
         if (!isRecord(action)) return String(value);
         const local = asString(action.postHeadSha) ?? asString(action.preHeadSha);
-        const lines = ["Push succeeded"];
+        const lines = [businessExitCode(action) ? "Push failed" : "Push succeeded"];
         const updates = Array.isArray(action.pushed) ? action.pushed.filter(isRecord) : [];
         for (const update of updates) {
           const repo = isRecord(update.repo) ? `${update.repo.owner}/${update.repo.name} ` : "";
@@ -28829,8 +28829,10 @@ type CliPlanOptions = Pick<GlobalOptions, "socketPath" | "projectRoot"> & Partia
 
 /** Only the action's own result determines failure. Nested checks and list rows are data. */
 function businessExitCode(value: unknown): number {
+  if (isRecord(value) && (value.ok === false || value.success === false)) return 1;
   if (isMachineFanOutResult(value)) return value.machineFanOut.some((row) => row.error || businessExitCode(row.result)) ? 1 : 0;
   const result = unwrapActionEnvelope(value);
+  if (isRecord(result) && result.laneId && isRecord(result.action) && businessExitCode(result.action)) return 1;
   if (isRecord(result) && result.session && (businessExitCode(result.kickoff) || businessExitCode(result.attach))) return 1;
   return isRecord(result) && (result.ok === false || result.success === false) ? 1 : 0;
 }
@@ -28864,7 +28866,7 @@ function buildCliPlan(
 function withResultExitCode(plan: CliPlan): CliPlan {
   if (plan.kind !== "execute") return plan;
   const specific = plan.exitCodeFromResult;
-  return { ...plan, exitCodeFromResult: specific ? (value) => specific(value) || businessExitCode(value) : businessExitCode };
+  return { ...plan, exitCodeFromResult: specific ? (value) => specific.call(plan, value) || businessExitCode(value) : businessExitCode };
 }
 
 function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPlan {
@@ -49740,18 +49742,18 @@ async function sessionLinkOn(
 function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, machine: string | null, hostName: string): CliExecutionError {
   const details = isRecord(error) && isRecord(error.details) ? error.details : {};
   const source = isRecord(details.error) ? details.error : details;
-  const code = source.code ?? source.status ?? (isRecord(error) ? error.code : null);
+  const code = source.code ?? source.status ?? details.code ?? (isRecord(error) ? error.code : null);
   const message = error instanceof Error ? error.message : String(error);
-  const cause = sanitizeAgentFailureText([message, asString(source.cause)].filter(Boolean).join(" "))
+  const cause = sanitizeAgentFailureText([...new Set([message, asString(source.message), asString(source.cause)])].filter(Boolean).join(" "))
     .replace(/(api[ _-]?key|token|password|secret)\s*[:=]\s*["\x27]?[^\s"\x27,]+/gi, "$1 [redacted]")
     .replace(/https?:\/\/\S+|\S+@\S+/gi, "[redacted]").slice(0, 600);
-  const reason = (String(code ?? "") + " " + cause).toLowerCase().replace(/[_-]/g, " ").trim();
+  const reason = ([code, source.status, source.type, cause].filter(Boolean).join(" ")).toLowerCase().replace(/[_-]/g, " ").trim();
   const settings = `Settings → AI Providers → ${usageLimitResumeProviderLabel(provider)} on ${hostName}`;
   const advice = /quota|insufficient credits|billing|usage limit/.test(reason) ? `Check the quota and billing in ${settings}`
-    : /429|rate limit|too many requests/.test(reason) ? "Wait for the provider's rate limit to reset"
-    : /unsupported model|invalid model|unknown model|model (?:not found|.*unavailable|.*not supported|.*does not exist)/.test(reason) ? `Select a supported model for this chat on ${hostName}`
+    : /\b429\b|rate limit|too many requests/.test(reason) ? "Wait for the provider's rate limit to reset"
+    : /model unsupported|unsupported model|invalid model|unknown model|model (?:not found|.*unavailable|.*not supported|.*does not exist)/.test(reason) ? `Select a supported model for this chat on ${hostName}`
     : /policy|safety|content filter|refusal/.test(reason) ? "Review the provider policy and revise the request"
-    : /401|unauthori[sz]ed|unauthenticated|auth(?:entication)? (?:error|fail|required|invalid)|api key|credentials?|sign in|log in|invalid token|token expired/.test(reason)
+    : /\b401\b|invalid grant|forbidden.*(?:token|key)|unauthori[sz]ed|unauthenticated|auth(?:entication)? (?:error|fail|required|invalid)|api key|credentials?|sign in|log in|invalid token|token expired/.test(reason)
       ? `Check credentials and sign in again in ${settings}`
     : /(?:^| )32601\b|rpc method not found|method not found.*chat\.messagesession|unsupported (?:chat |rpc )method|(?:incompatible|unsupported) (?:runtime )?protocol|protocol version mismatch/.test(reason)
       ? `Update and restart ${BRAND.NAME} on ${hostName}`
@@ -51357,7 +51359,7 @@ async function runParsedCli(
           },
         };
         const result = await executePlan(shellPlan, remoteOptions);
-        const exitCode = shellPlan.exitCodeFromResult ? shellPlan.exitCodeFromResult(result) : 0;
+        const exitCode = (shellPlan.exitCodeFromResult ?? businessExitCode)(result);
         return { output: "", exitCode };
       }
       const { runAscCli } = await import("./cliAsc");
@@ -51479,6 +51481,7 @@ async function runParsedCli(
       result = await executePlan(plan, parsed.options);
     }
     if (plan.followResult) result = await followPlanResult(plan.followResult, result, parsed.options);
+    const exitCode = (plan.exitCodeFromResult ?? businessExitCode)(result);
     if (plan.writeResultPath) {
       const payload = JSON.stringify(
         result,
@@ -51493,7 +51496,7 @@ async function runParsedCli(
       };
       return {
         output: formatOutput(saved, parsed.options, undefined),
-        exitCode: 0,
+        exitCode,
       };
     }
     if (plan.saveScreenshot && (plan.saveScreenshot.outPath || parsed.options.text)) {
@@ -51508,16 +51511,16 @@ async function runParsedCli(
             ["bytes", saved.bytes],
           ])}\n${saved.warning ? `warning: ${saved.warning}\n` : ""}`
           : formatOutput(saved, parsed.options, undefined),
-        exitCode: 0,
+        exitCode,
       };
     }
-    if (plan.followShell && isRecord(result) && result.detached === true) return { output: "", exitCode: 0 };
+    if (plan.followShell && isRecord(result) && result.detached === true) return { output: "", exitCode };
     if (plan.rawOutput && !isMachineFanOutResult(result)) {
       const streams = plan.rawOutput(result);
       if (streams.stderr) process.stderr.write(streams.stderr);
       return {
         output: streams.stdout,
-        exitCode: (plan.exitCodeFromResult ?? businessExitCode)(result),
+        exitCode,
       };
     }
     const formatter = inferFormatter(plan);
@@ -51536,9 +51539,7 @@ async function runParsedCli(
         output,
         flagEffects.outputSuffix,
       ),
-      exitCode:
-        flagEffects.exitCode ??
-        (plan.exitCodeFromResult ?? businessExitCode)(result),
+      exitCode: flagEffects.exitCode ?? exitCode,
     };
   } finally {
     console.log = originalConsole.log;

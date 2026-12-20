@@ -1934,7 +1934,9 @@ export function createGitOperationsService({
           let repo = null;
           for (const line of output.split(/\r?\n/)) {
             if (line.startsWith("To ")) {
-              repo = githubRepoRefFromRemoteUrl(line.slice(3));
+              const remote = line.slice(3);
+              const alias = await resolveGithubSshAliasUrl(remote).catch(() => null);
+              repo = githubRepoRefFromRemoteUrl(alias ?? remote);
               continue;
             }
             const match = /^[ +*=]\t(HEAD|refs\/heads\/[^:]+):refs\/heads\/([^\t]+)\t(.+)$/.exec(line);

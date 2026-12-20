@@ -250,10 +250,15 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
   const rerun = new Set<string>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let disposed = false;
-  const publishPresence = (records = store.list({ activeOnly: true })) => {
-    if (!disposed && !store.lastReadFailed?.()) {
-      deps.onPresence?.(records.some((record) => !deps.isChatMovedAway?.(record.sessionId)));
-    }
+  let present = false;
+  const publishPresence = (records?: PrChatWatchRecord[]) => {
+    if (disposed || !deps.onPresence) return;
+    const active = records ?? store.list({ activeOnly: true });
+    if (store.lastReadFailed?.()) return;
+    const local = active.some((record) => !deps.isChatMovedAway?.(record.sessionId));
+    if (local === present) return;
+    present = local;
+    deps.onPresence(local);
   };
   /** The last read of each watched `gh:` PR, for the synchronous rest snapshot and deadline reads. */
   const unmappedPrs = new Map<string, PrSummary>();
@@ -726,7 +731,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     /** A watch just armed takes its first look now, not on the next tick. */
     onPrEvent(event: PrEventPayload): void {
       if (disposed || event.type !== "pr-chat-watch-changed") return;
-      if (!event.watch) publishPresence();
+      if (event.watch?.status !== "active") publishPresence();
       if (event.watch?.status === "active") {
         ensureTimerRunning();
         evaluateInBackground({ prIds: [event.prId], force: true });
@@ -812,7 +817,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     },
     dispose(): void {
       disposed = true;
-      deps.onPresence?.(false);
+      if (present) deps.onPresence?.(false);
       pauseTimerWhenIdle();
     },
   };

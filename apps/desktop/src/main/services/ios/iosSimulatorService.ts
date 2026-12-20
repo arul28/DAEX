@@ -9987,6 +9987,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             if (typeof requested !== "string" || isNetworkPath(requested)) {
               throw new AdeExpectedError(`${key} must name a path inside the workspace.`, "user");
             }
+            // XcodeGen can create a missing project beside project.yml. Check
+            // its real parent first. Existing entries, including dangling
+            // symlinks, always go through the full workspace check.
+            if (key === "projectPath" && requested.endsWith(".xcodeproj")) {
+              const folder = appleWorkspacePath(root, path.dirname(requested));
+              const project = path.join(folder, path.basename(requested));
+              if (!fs.lstatSync(project, { throwIfNoEntry: false })) {
+                callArgs[key] = project;
+                continue;
+              }
+            }
             callArgs[key] = appleWorkspacePath(root, requested);
           }
           if (typeof callArgs.targetId === "string") assertTargetIdWithinRoot(callArgs.targetId, root);

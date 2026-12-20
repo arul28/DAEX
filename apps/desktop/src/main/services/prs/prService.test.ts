@@ -5830,7 +5830,9 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
       service.chatWatchStore.recordAdeComment("pr-77", `reply-review:${posted}:daex`);
       const messageSession = vi.fn(async () => {});
       const watchLogger = makeLogger();
+      const onPresence = vi.fn();
       const watcher = createPrWatchService({
+        onPresence,
         logger: watchLogger,
         sessionService: { get: () => ({ toolType: "claude-chat" }) },
         prService: {
@@ -5852,6 +5854,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         const stale = service.chatWatchStore.getForPair("pr-77", "chat-1")!;
         const slow = watcher.evaluate();
         await refreshing.promise;
+        expect(onPresence).toHaveBeenCalledWith(true);
         await watcher.evaluate({ force: true });
         delayed.resolve([{ ...pr, headSha: "stale-head", mergeConflicts: true }]);
         await slow;
@@ -5880,6 +5883,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         expect(messageSession).toHaveBeenCalledTimes(3);
       } finally {
         watcher.dispose();
+        expect(onPresence).toHaveBeenLastCalledWith(false);
       }
 
       // The gh: id the first answer returned still stops it.
@@ -6022,6 +6026,7 @@ describe("prService destructive paths on a PR with no local row", () => {
     await expect(service.refreshAfterPush(fork, "Topic", "new")).resolves.toBeNull();
     await expect(service.refreshAfterPush(fork, "topic", "new")).resolves.toContain("propagation pending");
     expect(githubService.apiRequest).toHaveBeenCalledTimes(2);
+    await expect(service.getDetail(SYNTHETIC)).resolves.toMatchObject({ headSha: "old" });
     githubService.apiRequest.mockResolvedValueOnce({ data: makeGitHubPull({ number: 404, head: { ...head, sha: "new" } }) });
     await expect(service.getDetail(SYNTHETIC)).resolves.toMatchObject({ headSha: "new" });
   });

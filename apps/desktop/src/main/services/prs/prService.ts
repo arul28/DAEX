@@ -5534,8 +5534,15 @@ export function createPrService({
    * nothing: the memo did not send it. Keyed by PR, not by GitHub user, like
    * the 5 s shared reads (`prGithubReadCache.ts` says why that is accepted).
    */
-  type PullMemo = { fetchedAt: number; read: Promise<GithubWatchedRead<any>>; pull?: unknown };
+  type PullMemo = { repo: GitHubRepoRef; number: number; fetchedAt: number; read: Promise<GithubWatchedRead<any>>; pull?: unknown };
   const rawPullMemo = new Map<string, PullMemo>();
+  // A check or show racing a push can receive the old head even after the
+  // first invalidation. Let it answer its caller, but do not cache that head.
+  const pushedHeads = new Map<string, { sha: string | null; expiresAt: number }>();
+  const canCachePull = (key: string, pull: any): boolean => {
+    const pushed = pushedHeads.get(key);
+    return !pushed || pushed.expiresAt <= Date.now() || !pushed.sha || pull?.head?.sha === pushed.sha;
+  };
 
   const rawPullMemoKey = (repo: GitHubRepoRef, prNumber: number): string =>
     `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${prNumber}`;
@@ -5554,8 +5561,11 @@ export function createPrService({
   };
 
   const rememberRawPull = (repo: GitHubRepoRef, prNumber: number, pull: any): void => {
+    const key = rawPullMemoKey(repo, prNumber);
+    if (!canCachePull(key, pull)) return;
     readCache.notePull(repo, prNumber, pull);
-    rawPullMemo.set(rawPullMemoKey(repo, prNumber), {
+    rawPullMemo.set(key, {
+      repo, number: prNumber,
       fetchedAt: Date.now(),
       pull,
       read: Promise.resolve({ value: pull, seen: { refusals: [], answeredBy: [], refusedBy: [] } }),
@@ -5573,6 +5583,10 @@ export function createPrService({
         // whether a saved answer may stand in for a refused read.
         const entry = rawPullMemo.get(key);
         if (entry?.read === read) {
+          if (!canCachePull(key, watched.value)) {
+            rawPullMemo.delete(key);
+            return watched;
+          }
           entry.pull = watched.value;
           readCache.notePull(repo, prNumber, watched.value);
         }
@@ -5582,7 +5596,7 @@ export function createPrService({
       void read.catch(() => {
         if (rawPullMemo.get(key)?.read === read) rawPullMemo.delete(key);
       });
-      rawPullMemo.set(key, { fetchedAt: Date.now(), read });
+      rawPullMemo.set(key, { repo, number: prNumber, fetchedAt: Date.now(), read });
       pruneRawPullMemo();
       return read;
     }, async () => (await githubService.apiRequest<any>({
@@ -12539,35 +12553,51 @@ export function createPrService({
       }
       // A show by URL may be the only record, or fresher than a projection.
       for (const [key, entry] of rawPullMemo) {
-        if (!entry.pull) continue;
+        if (!entry.pull || Date.now() - entry.fetchedAt >= RAW_PULL_MEMO_TTL_MS) continue;
         if (!matches(entry.pull)) {
           targets.delete(key);
           continue;
         }
-        const [slug, number] = key.split("#");
-        const [owner, name] = slug!.split("/");
-        targets.set(key, { repo: { owner: owner!, name: name! }, number: Number(number) });
+        targets.set(key, { repo: entry.repo, number: entry.number });
+      }
+      if (!targets.size) return null;
+      const now = Date.now();
+      const pushed = { sha, expiresAt: now + RAW_PULL_MEMO_TTL_MS };
+      for (const [key, previous] of pushedHeads) {
+        if (previous.expiresAt <= now) pushedHeads.delete(key);
       }
       for (const [key, target] of targets) {
+        pushedHeads.set(key, pushed);
         rawPullMemo.delete(key);
         forgetActivityInputs(target.repo, target.number);
       }
-      if (!targets.size) return null;
       const caller = callerSignal();
       const timeout = AbortSignal.timeout(2500);
       const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
-      const results = await runWithCaller({ signal }, () => Promise.all([...targets.values()].slice(0, 3).map(async ({ repo, number }) => {
-        const { data } = await githubService.apiRequest<any>({
-          method: "GET", path: `/repos/${repo.owner}/${repo.name}/pulls/${number}`,
-        });
-        if (!matches(data)) return null;
-        if (sha && data?.head?.sha !== sha) {
-          return `GitHub propagation pending for ${repo.owner}/${repo.name}#${number}. The push succeeded. Check again shortly.`;
+      signal.throwIfAborted();
+      const unavailable = "Push succeeded. GitHub PR freshness could not be verified.";
+      const check = runWithCaller({ signal }, () => Promise.all([...targets].slice(0, 3).map(async ([key, { repo, number }]) => {
+        try {
+          const { data } = await githubService.apiRequest<any>({
+            method: "GET", path: `/repos/${repo.owner}/${repo.name}/pulls/${number}`,
+          });
+          if (signal.aborted || pushedHeads.get(key) !== pushed || !matches(data)) return null;
+          if (sha && data?.head?.sha !== sha) {
+            return `GitHub propagation pending for ${repo.owner}/${repo.name}#${number}. The push succeeded. Check again shortly.`;
+          }
+          rememberRawPull(repo, number, data);
+          return null;
+        } catch {
+          return unavailable;
         }
-        if (!signal.aborted) rememberRawPull(repo, number, data);
-        return null;
       })));
-      return results.find(Boolean) ?? null;
+      // Credential resolution may not observe the transport signal.
+      const deadline = new Promise<string[]>((resolve) => {
+        if (signal.aborted) resolve([unavailable]);
+        else signal.addEventListener("abort", () => resolve([unavailable]), { once: true });
+      });
+      const results = await Promise.race([check, deadline]);
+      return results.find((note) => note && note !== unavailable) ?? results.find(Boolean) ?? null;
     },
 
     setLinearPrPublishedHandler(handler: LinearPrPublishedHandler | null): void {

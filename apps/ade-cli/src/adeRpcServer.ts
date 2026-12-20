@@ -7937,12 +7937,29 @@ async function runTool(args: {
     // Check public shape before work-copy preparation, approvals, leases or boot.
     // Identity and routing have their own checks below and are never trusted here.
     if (domain === "ios_simulator" || domain === "android_emulator" || domain === "cloud_phone") {
+      const invalid = (message: string): never => {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `${domain}.${action}: ${message}`);
+      };
+      // Desktop uses the positional attachment API. Caller authorization
+      // still runs below, including the object-only rule for scoped agents.
+      if (domain === "ios_simulator" && action === "attachToChatSession") {
+        const positional = argsList ?? (hasScalarArg ? [toolArgs.arg] : []);
+        if (!positional.length || positional.length > 3 ||
+          positional.slice(0, 2).some((id) => id !== null && !asOptionalTrimmedString(id))) {
+          invalid("Use argsList with a chat id or null, optional caller chat id and optional attachment settings.");
+        }
+        const settings = positional[2];
+        if (settings !== undefined && (!isRecord(settings)
+          || Object.keys(settings).some((key) => key !== "laneId" && key !== "takeOver")
+          || ("takeOver" in settings && typeof settings.takeOver !== "boolean")
+          || (settings.laneId != null && !asOptionalTrimmedString(settings.laneId)))) {
+          invalid("Attachment settings accept takeOver (boolean) and laneId (string or null).");
+        }
+      }
       const keys = getAdeActionInputContract(domain, action)?.publicKeys;
       if (keys) {
         const input = argsList ? argsList[0] : hasScalarArg ? toolArgs.arg : toolArgs.args;
-        const invalid = (message: string): never => {
-          throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `${domain}.${action}: ${message}`);
-        };
+        if (argsList && argsList.length > 1) invalid("Expected one object argument.");
         if (input != null && !isRecord(input)) invalid("Expected object arguments.");
         const fields = safeObject(input);
         const routing = domain === "cloud_phone" ? ["chatSessionId", "approval"]
@@ -7953,13 +7970,24 @@ async function runTool(args: {
           const hint = keys.includes(replacement) && /path|bundle/i.test(key) ? ` Use ${replacement}.` : "";
           invalid(`Unknown input field '${key}'.${hint} See daex actions describe ${domain}.${action}.`);
         }
+        if (domain === "ios_simulator" && (action === "installApp" || action === "launch")) {
+          for (const key of ["build", "launch"]) {
+            if (key in fields && typeof fields[key] !== "boolean") invalid(`${key} must be a boolean.`);
+          }
+          if (fields.appBundlePath && (fields.targetId || fields.projectPath || fields.scheme)) {
+            invalid("Use appBundlePath alone for a prebuilt .app, or specify a build target.");
+          }
+        }
+        if (domain === "android_emulator" && fields.gradle != null && typeof fields.gradle !== "boolean" && !isRecord(fields.gradle)) {
+          invalid("gradle must be a boolean or an object with module and variant.");
+        }
         if (domain === "android_emulator" && isRecord(fields.gradle)) {
           for (const key of Object.keys(fields.gradle)) {
             if (key !== "module" && key !== "variant") invalid(`Unknown Gradle field '${key}'. Use module or variant.`);
           }
         }
         for (const key of ["appBundlePath", "apkPath", "appPath", "projectPath"]) {
-          if (fields[key] != null && !asOptionalTrimmedString(fields[key])) invalid(`${key} must be a non-empty path.`);
+          if ((fields[key] != null || (action === "installApp" && key in fields)) && !asOptionalTrimmedString(fields[key])) invalid(`${key} must be a non-empty path.`);
         }
       }
     }

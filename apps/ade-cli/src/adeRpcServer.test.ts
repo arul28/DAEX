@@ -3833,7 +3833,8 @@ describe("adeRpcServer", () => {
   it("refuses misspelled install paths before routing a device or invoking a build", async () => {
     const fixture = createRuntime();
     const installApp = vi.fn();
-    fixture.runtime.iosSimulatorService = { installApp };
+    const attachToChatSession = vi.fn(() => null);
+    fixture.runtime.iosSimulatorService = { installApp, attachToChatSession };
     fixture.runtime.androidEmulatorService = { installApp };
     const agent = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
     await initialize(agent, { callerId: "agent-a", role: "agent", chatSessionId: "chat-a" });
@@ -3845,6 +3846,15 @@ describe("adeRpcServer", () => {
       expect(JSON.stringify(refused)).toContain(field);
     }
     expect(installApp).not.toHaveBeenCalled();
+    const desktop = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(desktop, { callerId: "desktop-1", role: "cto" }, { clientInfo: { name: "ade-desktop-local" } });
+    const attach = (options: object) => callTool(desktop, "run_ade_action", {
+      domain: "ios_simulator", action: "attachToChatSession", argsList: [null, "chat-a", options],
+    });
+    expect((await attach({ takeover: true })).isError).toBe(true);
+    expect(attachToChatSession).not.toHaveBeenCalled();
+    await attach({ takeOver: true });
+    expect(attachToChatSession).toHaveBeenCalledWith(null, "chat-a", { takeOver: true });
   });
 
   it("refuses user-only verbs to a CLI process with no chat, and never lists them to it", async () => {

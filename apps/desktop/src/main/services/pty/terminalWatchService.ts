@@ -164,6 +164,14 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
   const heldRecheckMs = deps.timing?.heldRecheckMs ?? HELD_RECHECK_MS;
 
   const watches = new Map<string, Watch>();
+  let present = false;
+  const publishPresence = () => {
+    if (!deps.onPresence) return;
+    const active = [...watches.values()].some((watch) => !deps.isChatMovedAway?.(watch.chatSessionId));
+    if (active === present) return;
+    present = active;
+    deps.onPresence(active);
+  };
   const byTerminal = new Map<string, Set<Watch>>();
   /** Shells a `command` watch is creating: output that lands before the id is known. */
   const launchBuffers = new Set<Map<string, { chunks: string[]; chars: number }>>();
@@ -237,7 +245,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     watch.pending = [];
     watch.pendingChars = 0;
     watches.delete(watch.id);
-    if (!watches.size) deps.onPresence?.(false);
+    publishPresence();
     const set = byTerminal.get(watch.terminalId);
     set?.delete(watch);
     if (set && set.size === 0) byTerminal.delete(watch.terminalId);
@@ -327,6 +335,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
         endWatch(watch, "chat_gone");
         continue;
       }
+      publishPresence();
       // A chat that moved back (or any change to it) is a chance to deliver held output.
       if (watch.holding && !watch.delivering) void flush(watch);
     }
@@ -340,6 +349,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     // A moved-away chat is driven elsewhere: hold what came in until it is
     // back. A settled chat is still woken: settle stops nothing, and the
     // wake's turn takes the chat out of settled.
+    publishPresence();
     if (deps.isChatMovedAway?.(watch.chatSessionId)) return "hold";
     if (watch.finalReason) return "deliver";
     // Mid-turn, hold and coalesce: one wake when the turn ends, never a queue
@@ -671,7 +681,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       exitCode: null,
     };
     watches.set(watch.id, watch);
-    if (watches.size === 1) deps.onPresence?.(true);
+    publishPresence();
     const set = byTerminal.get(watch.terminalId) ?? new Set<Watch>();
     set.add(watch);
     byTerminal.set(watch.terminalId, set);
@@ -819,8 +829,8 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
         clearTimer(watch, "heldTimer");
         clearTimer(watch, "lifetimeTimer");
       }
-      if (watches.size) deps.onPresence?.(false);
       watches.clear();
+      publishPresence();
       byTerminal.clear();
       launchBuffers.clear();
       syncSubscriptions();

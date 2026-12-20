@@ -47,6 +47,9 @@ async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, h
     if (method === "ade/actions/call" && params.arguments?.action === "land") {
       return { structuredContent: { domain: "pr", action: "land", result: { success: false, error: "Conflict" } } };
     }
+    if (method === "ade/actions/call" && params.arguments?.action === "installApp") {
+      return { structuredContent: { domain: "ios_simulator", action: "installApp", result: { ok: false } } };
+    }
     if (method !== "machines.call") return {};
     const request = params.request?.params ?? {};
     calls.push({ name: String(request.name), wake: params.wake });
@@ -87,22 +90,33 @@ const createChat = (args: Record<string, unknown>) => ({
   arguments: { domain: "chat", action: "createSession", args: { provider: "codex", ...args } },
 });
 
-it("preserves a refused land result and returns failure to scripts", async () => {
+it("preserves refused PR and raw action payloads and returns failure to scripts", async () => {
   const { options } = await startBrain([]);
   const result = await runCli(["--socket", options.socketPath!, "prs", "land", "42", "--method", "squash", "--json"]);
   expect(result.exitCode).toBe(1);
   expect(JSON.parse(result.output)).toEqual({ success: false, error: "Conflict" });
+  const install = await runCli(["--socket", options.socketPath!, "actions", "run", "ios_simulator.installApp", "--json"]);
+  expect(install.exitCode).toBe(1);
+  expect(JSON.parse(install.output)).toEqual({ domain: "ios_simulator", action: "installApp", result: { ok: false } });
 });
 
 describe("a chat created on another machine", () => {
-  it("keeps a provider refusal bound to the created session and remote host", async () => {
-    const { options } = await startBrain([], undefined, { code: "invalid_api_key", message: "Rejected" });
+  it.each([
+    ["invalid_api_key", /AI Providers.*Codex.*Box/],
+    ["rate_limit_exceeded", /rate limit/],
+    ["unsupported_model", /supported model/],
+    ["policy_violation", /provider policy/],
+    ["quota_exceeded", /quota/],
+    ["-32601", /Update and restart DAEX on Box/],
+  ] as const)("keeps %s bound to the created session and remote host", async (code, guidance) => {
+    const { options } = await startBrain([], undefined, { code, message: "Rejected https://example.invalid/private" });
     await expect(runCli(["--socket", options.socketPath!, "chat", "create", "--machine", "other", "--lane", "lane-there",
       "--provider", "codex", "--model", "openai/gpt-5.6-sol", "--prompt", "Start"])).rejects.toMatchObject({
       details: {
         hostName: "Box",
         sessionId: "chat-there",
-        nextAction: expect.stringMatching(/AI Providers.*Codex.*Box.*chat message chat-there.*--machine.*other/),
+        cause: expect.not.stringContaining("private"),
+        nextAction: expect.stringMatching(new RegExp(guidance.source + ".*chat message chat-there.*--machine.*other")),
       },
     });
   });
