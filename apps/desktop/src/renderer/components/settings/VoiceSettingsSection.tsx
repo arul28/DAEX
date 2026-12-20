@@ -1,3 +1,4 @@
+import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useEffect, useState } from "react";
 import { Microphone, Waveform } from "@phosphor-icons/react";
 import { useLocation } from "react-router-dom";
@@ -73,6 +74,13 @@ function ModeCard({
  * `#voice-conversations` and `#voice-input` land on (and pick) their card.
  */
 export function VoiceSettingsSection() {
+  if (isWebClientMode()) {
+    return <SettingsColumn><div className="ade-voice-page" id={CALLS_ANCHOR}><VoiceConversationSection /></div></SettingsColumn>;
+  }
+  return <DesktopVoiceSettings />;
+}
+
+function DesktopVoiceSettings() {
   const location = useLocation();
   const [mode, setMode] = useState<VoiceMode>(() => modeFromHash(location.hash) ?? "calls");
 

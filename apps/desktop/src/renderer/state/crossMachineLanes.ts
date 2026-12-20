@@ -682,6 +682,7 @@ function rebuildGlobalRetainedByBindingKey(): void {
 }
 
 function rebuildRetainedSlotDerived(slot: RetainedCrossMachineSlices): void {
+  const previousByBindingKey = slot.byBindingKey;
   const slices = slot.machinesById.size === 0
     ? EMPTY_RETAINED_SLICES
     : Array.from(slot.machinesById.values());
@@ -698,7 +699,21 @@ function rebuildRetainedSlotDerived(slot: RetainedCrossMachineSlices): void {
   slot.slices = slices;
   slot.byBindingKey = byBindingKey;
   slot.laneIdBySessionId = laneIdBySessionId;
-  rebuildGlobalRetainedByBindingKey();
+  // Incrementally patch `retainedByBindingKey` instead of clearing & rebuilding across every slot.
+  let needsFullRebuild = false;
+  for (const oldKey of previousByBindingKey.keys()) {
+    if (!byBindingKey.has(oldKey)) {
+      needsFullRebuild = true;
+      break;
+    }
+  }
+  if (needsFullRebuild) {
+    rebuildGlobalRetainedByBindingKey();
+  } else {
+    for (const [bindingKey, entry] of byBindingKey) {
+      retainedByBindingKey.set(bindingKey, entry);
+    }
+  }
 }
 
 function findExistingRetainedSlot(
@@ -1448,6 +1463,22 @@ function crossMachineLaneOrderInput(row: CrossMachineLaneRow): WorkLaneOrderInpu
   };
 }
 
+const laneIdSetCache = new WeakMap<readonly LaneSummary[], Set<string>>();
+function getLaneIdSetForMachine(lanes: readonly LaneSummary[]): Set<string> {
+  let cached = laneIdSetCache.get(lanes);
+  if (!cached) {
+    cached = new Set(lanes.map((lane) => lane.id));
+    laneIdSetCache.set(lanes, cached);
+  }
+  return cached;
+}
+
+type CachedMachineLaneRows = {
+  cloudResting: boolean;
+  rows: CrossMachineLaneRow[];
+};
+const uncollidedMachineRowsCache = new WeakMap<CrossMachineMachineLanes, CachedMachineLaneRows>();
+
 /**
  * Builds the union rows: this machine's lanes plus every machine slice held in
  * the store, offline ones included. The builder stays policy-free about
@@ -1524,13 +1555,18 @@ export function buildCrossMachineLaneRows(input: {
   // the session would vanish from the sidebar entirely — worse than the
   // duplicate this dedupe exists to remove. A machine that reports the chat
   // itself owns it over a saved copy (`claimSessionsLiveFirst`).
-  const laneIdsByMachineId = new Map(entries.map((entry) => [entry.machineId, new Set(entry.lanes.map((lane) => lane.id))]));
+  const laneIdsByMachineId = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    laneIdsByMachineId.set(entry.machineId, getLaneIdSetForMachine(entry.lanes));
+  }
   const sessionsByMachineId = new Map<string, Map<string, TerminalSessionSummary[]>>();
+  const claimedCountByMachineId = new Map<string, number>();
   for (const { entry, session } of claimSessionsLiveFirst(entries, {
     claimed: input.localSessionIds ?? [],
     laneFilter: (owner, laneId) => laneIdsByMachineId.get(owner.machineId)?.has(laneId) === true,
   })) {
     const laneId = session.laneId!;
+    claimedCountByMachineId.set(entry.machineId, (claimedCountByMachineId.get(entry.machineId) ?? 0) + 1);
     let sessionsByLaneId = sessionsByMachineId.get(entry.machineId);
     if (!sessionsByLaneId) {
       sessionsByLaneId = new Map();
@@ -1552,22 +1588,46 @@ export function buildCrossMachineLaneRows(input: {
       && !isSavedChatsMachineId(entry.machineId)
       && !isCloudConnectionTarget(entry.machineId)
     ) continue;
+    // Fast path: when every valid session in `entry` survived dedupe uncollided
+    // (the common case for unchanged foreign machines), reuse the cached
+    // `CrossMachineLaneRow[]` for this exact `entry` reference in O(lanes).
+    const laneIdSet = laneIdsByMachineId.get(entry.machineId)!;
+    let eligibleSessionCount = 0;
+    for (let i = 0; i < entry.sessions.length; i += 1) {
+      const s = entry.sessions[i]!;
+      if (s.id && s.laneId && laneIdSet.has(s.laneId)) eligibleSessionCount += 1;
+    }
+    const uncollided = (claimedCountByMachineId.get(entry.machineId) ?? 0) === eligibleSessionCount;
+    if (uncollided) {
+      const cached = uncollidedMachineRowsCache.get(entry);
+      if (cached && cached.cloudResting === cloudResting) {
+        for (let i = 0; i < cached.rows.length; i += 1) rows.push(cached.rows[i]!);
+        continue;
+      }
+    }
     const sessionsByLaneId = sessionsByMachineId.get(entry.machineId);
+    const machineRows: CrossMachineLaneRow[] = [];
+    const isThisMachine = machineIdOfSlot(entry.machineId) === THIS_MACHINE_ID;
     for (const lane of entry.lanes) {
-      rows.push({
+      const row: CrossMachineLaneRow = {
         lane,
         machineId: entry.machineId,
         machineName: entry.machineName,
         online: entry.online,
         ...(cloudResting ? { cloudResting: true } : {}),
         ...(entry.computerGone === true ? { computerGone: true } : {}),
-        isThisMachine: machineIdOfSlot(entry.machineId) === THIS_MACHINE_ID,
+        isThisMachine,
         isActiveBinding: false,
         sessions: sessionsByLaneId?.get(lane.id) ?? [],
         targetId: entry.targetId,
         projectId: entry.projectId,
         binding: entry.binding ?? null,
-      });
+      };
+      machineRows.push(row);
+      rows.push(row);
+    }
+    if (uncollided) {
+      uncollidedMachineRowsCache.set(entry, { cloudResting, rows: machineRows });
     }
   }
   return rows;

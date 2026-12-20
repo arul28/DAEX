@@ -272,7 +272,7 @@ export function useChatLaunchSync(): void {
         if (witnessed.has(witnessKey)) return;
         witnessed.add(witnessKey);
         refreshChatLaunch(launchId);
-      }, feedPin);
+      }, feedPin, { sessionIds: [...launchBySession.keys()] });
     } catch {
       unsubscribe = () => {};
     }

@@ -137,6 +137,31 @@ error, never an empty diff. Clients offer Branch only after the host answers
 renames it over, so a dev server never sees a partial file. Both writers go
 through `resolvePathWithinRoot`: nothing outside the root, nothing into `.git`.
 
+**Interrupted saves.** In Files on desktop and web, Save retries the latest
+draft after a connection loss while its tab stays open. It reads the original
+computer first. If the write already landed, it can acknowledge the save
+without writing again. If the file disappeared, changed elsewhere or can't be
+verified, the editor keeps the draft open for copying or another check.
+Stopping retries keeps that check in place for the next Save. This is an
+in-memory draft. Closing the tab and discarding edits ends recovery.
+
+On retry, the host stops older requests for that save, compares the original
+bytes and asks the operating system to keep the file it replaces. If that
+file contains a competing edit, the host restores it over its own unchanged
+write. If another writer has already replaced that write too, the warning
+names a `daex-save-….txt` file in the host user's private `save-recovery`
+directory under the machine's DAEX home. It contains the path to the
+recovery folder. A host restart with that marker still present also stops
+recovery. Compare the files in the folder with the live file and draft.
+Keep any wanted edits, then move the marker aside before retrying.
+
+Checked replacements leave the displaced file in a private temporary
+folder so an editor with an open handle can still finish writing. The
+host uses its temporary directory or, on a separate project volume, the
+project's ignored `cache/tmp`. Files remain until that storage is cleared.
+Recovery stops if neither location supports safe replacement. Ordinary
+first saves use one replacing rename.
+
 ## File watching
 
 One tree watcher per `workspaceId + senderId`, with a default profile

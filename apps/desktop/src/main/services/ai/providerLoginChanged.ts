@@ -21,6 +21,7 @@ import { resetAcpAuthProbeCache } from "./acpAuthProbe";
 import { resetProviderRuntimeHealth, type ProviderRuntimeHealthProvider } from "./providerRuntimeHealth";
 import { invalidateCachedClaudeCredentials } from "./providerCredentialSources";
 import { clearProviderAccountCache } from "../usage/providerAccountIdentity";
+import { restartProviderRuntimesWhenIdle, type ProviderLoginRestartOptions } from "../providerLogins/providerLoginHooks";
 
 let generation = 0;
 /** Moved only by `noteProviderModelsChanged`: the sum of the per-provider generations below. */
@@ -87,7 +88,10 @@ export function noteProviderModelsChanged(provider: string): void {
  * does not know yet whether anything changed, and a list read starts the
  * agent a second time. It marks them old itself once the answer changed.
  */
-export function noteProviderLoginChanged(provider: string, options?: { refreshModels?: boolean }): void {
+export function noteProviderLoginChanged(
+  provider: string,
+  options?: { refreshModels?: boolean; restart?: false | ProviderLoginRestartOptions },
+): void {
   const id = provider.trim().toLowerCase();
   invalidateCliAuthStatusCache();
   if (isRuntimeHealthProvider(id)) resetProviderRuntimeHealth(id);
@@ -111,6 +115,7 @@ export function noteProviderLoginChanged(provider: string, options?: { refreshMo
       // A listener's failure is its own; the caches above are already reset.
     }
   }
+  if (options?.restart !== false) restartProviderRuntimesWhenIdle(id, options?.restart);
 }
 
 /**

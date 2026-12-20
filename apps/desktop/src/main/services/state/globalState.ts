@@ -174,6 +174,13 @@ export type AdeCliAutoInstall = {
    * every launch; an update tries again.
    */
   daexAliasAttemptVersion?: string;
+  /**
+   * Windows only: the app version whose launch last attempted to install or
+   * refresh the native `daex.exe` / `ade.exe` Terminal launcher beside `.cmd`.
+   * Bounded to at most once per app version when the launcher could not be
+   * written, so a fallback to `.cmd` does not retry on every launch.
+   */
+  windowsLauncherAttemptVersion?: string;
 };
 
 export type GlobalState = {

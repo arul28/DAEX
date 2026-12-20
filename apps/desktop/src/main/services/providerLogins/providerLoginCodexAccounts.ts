@@ -18,9 +18,16 @@ import { accountIdentityOf, type ProviderLoginCodexAccount } from "../../../shar
 import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../shared/whereScope";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { REMOVED_OWN_LOGINS_SETTING, ownLoginCodeOf, removedOwnLoginCodes } from "./removedOwnLogins";
-import { applySignIn, entryOfLocalLogin, readBackLogins, removeWholeLogin } from "./providerLoginApply";
+import {
+  appliedEntryState,
+  applySignIn,
+  entryOfLocalLogin,
+  hasAppliedTargets,
+  readBackLogins,
+  removeWholeLogin,
+} from "./providerLoginApply";
 import { carryRow, type CarryContext, type ParsedLogin } from "./providerLoginCarry";
-import { notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
+import { notifyProviderLoginsChanged } from "./providerLoginHooks";
 import {
   PROVIDER_LOGIN_VAULT_KIND,
   buildProviderLoginPayload,
@@ -316,8 +323,7 @@ export function createCodexAccounts(s: SyncShared) {
     if (JSON.stringify(state) !== before && !signedOut()) s.saveState(state);
     if (!changed.length) return;
     accounts.changed?.();
-    noteProviderLoginChanged("codex");
-    restartProviderRuntimesWhenIdle("codex", { instanceIds: changed });
+    noteProviderLoginChanged("codex", { restart: { instanceIds: changed } });
     notifyProviderLoginsChanged();
   }
 
@@ -366,10 +372,17 @@ export function createCodexAccounts(s: SyncShared) {
   /** The account of the base Codex login here: null when there is none, "unsure" while it can't be told. */
   function baseIdentity(vault: ProviderLoginVault, rows: Map<string, VaultRow>, state: ProviderLoginStateFile, machine: ProviderLoginMachine): string | null | "unsure" {
     const origin12 = originId(machine.machineKey);
-    const source = s.appliedCache?.applied.codex?.source ?? Object.keys(state.pushed).find((key) => {
-      const parsed = parseProviderLoginKey(key);
-      return parsed?.provider === "codex" && isOriginOf(parsed.origin12, origin12);
-    });
+    const appliedCodex = s.appliedCache?.applied.codex;
+    let appliedSource: string | undefined;
+    if (appliedCodex && hasAppliedTargets(appliedCodex)) {
+      const appliedState = appliedEntryState(appliedCodex);
+      if (appliedState === "present" || appliedState === "unreadable") appliedSource = appliedCodex.source;
+    }
+    const source = appliedSource
+      ?? Object.keys(state.pushed).find((key) => {
+        const parsed = parseProviderLoginKey(key);
+        return parsed?.provider === "codex" && isOriginOf(parsed.origin12, origin12);
+      });
     const row = source ? rows.get(source) : undefined;
     const meta = row ? metaFor(vault, row) : null;
     if (meta) return accountIdentityOf("codex", meta.account) ?? "unnamed";
@@ -411,7 +424,6 @@ export function createCodexAccounts(s: SyncShared) {
     }
     if (!removed) return;
     noteProviderLoginChanged("codex");
-    restartProviderRuntimesWhenIdle("codex");
   }
 
   /** Copies here that are about to end, of one account or (a terminal names none) of any. */

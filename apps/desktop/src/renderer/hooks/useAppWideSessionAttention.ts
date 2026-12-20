@@ -1,13 +1,18 @@
 import { useEffect, useRef } from "react";
 import type { TerminalSessionSummary } from "../../shared/types";
+import { captureError } from "../../shared/sentry/capture";
 import { activityBadgeCount } from "../components/activity/activityPriority";
 import { shouldRefreshSessionListForChatEvent } from "../lib/chatSessionEvents";
-import { DESK_SESSION_LIMIT, noteTabSessionsRead, notchWatching } from "../components/notch/notchWatch";
+import { noteTabSessionsRead } from "../components/notch/notchWatch";
 import { isWebClientMode } from "../lib/webClientMode";
 import { isWindowActive, subscribeWindowActive } from "../lib/windowFocus";
 import {
+  getSessionAuthoritativeCoalesced,
   invalidateSessionListCache,
   listSessionsCached,
+  patchSessionListCacheRow,
+  removeSessionListCacheRow,
+  WORK_SESSION_LIST_QUERY,
 } from "../lib/sessionListCache";
 import { summarizeTerminalAttention } from "../lib/terminalAttention";
 import { chimeForBackgroundChatEvent } from "../lib/turnChime";
@@ -79,7 +84,8 @@ export function useAppWideSessionAttention(): void {
       }
       if (dockBadgeScope !== "account") return;
       // Keep following the account feed while no project is open.
-      return activityStore.subscribe(() => {
+      return activityStore.subscribe((state, prev) => {
+        if (state.itemsById === prev.itemsById && state.availability === prev.availability) return;
         const count = accountDockBadgeCount();
         const next = count == null ? 0 : count + (ctoAwaitingInput ? 1 : 0);
         if (lastDockBadgeCountRef.current === next) return;
@@ -92,8 +98,17 @@ export function useAppWideSessionAttention(): void {
     let refreshDueAt = 0;
     let refreshInFlight = false;
     let refreshQueued = false;
+    let sessionMutationRev = 0;
     let cancelled = false;
     let localNeedsAttention = 0;
+    let lastSessionsChangedAt = 0;
+    let sessionsById = new Map<string, TerminalSessionSummary>();
+    let hasFullSnapshot = false;
+    const singlePatchBurstIds = new Set<string>();
+    let singlePatchBurstTimer: number | null = null;
+    const sessionPatchGen = new Map<string, number>();
+    const MAX_SINGLE_ROW_PATCH_BURST = 6;
+    const SINGLE_ROW_BURST_WINDOW_MS = 120;
     // The web client has no dock badge, so a hidden tab has nothing to keep
     // current and each read would be a relay round trip to the host for no one.
     // Desktop keeps reading while hidden for the badge (see below).
@@ -114,8 +129,19 @@ export function useAppWideSessionAttention(): void {
       void window.ade?.app?.setDockBadgeCount?.(badgeCount)?.catch?.(() => {});
     };
 
+    const applySummarizedSessions = (sessions: TerminalSessionSummary[]) => {
+      const attention = summarizeTerminalAttention(sessions);
+      setTerminalAttention(attention);
+      // Dock badge mirrors the loud tier only.
+      localNeedsAttention = attention.needsAttentionCount;
+      pushDockBadge();
+    };
+
     const unsubscribeAttention = dockBadgeScope === "account"
-      ? activityStore.subscribe(pushDockBadge)
+      ? activityStore.subscribe((state, prev) => {
+          if (state.itemsById === prev.itemsById && state.availability === prev.availability) return;
+          pushDockBadge();
+        })
       : () => {};
 
     const refreshTerminalAttention = async () => {
@@ -132,17 +158,22 @@ export function useAppWideSessionAttention(): void {
       // (sessions.onChanged, chat events) invalidates the cache first, so the
       // cached read only skips reads that are already fresh.
       refreshInFlight = true;
+      const startedMutationRev = sessionMutationRev;
       try {
         const sessions: TerminalSessionSummary[] = (
-          await listSessionsCached({ limit: notchWatching() ? DESK_SESSION_LIMIT : 150 }, undefined, hostPin)
+          await listSessionsCached(WORK_SESSION_LIST_QUERY, undefined, hostPin)
         );
         if (cancelled) return;
+        // Discard a pre-mutation full list snapshot if a single-row patch or
+        // delete landed while it was in flight, and queue a clean follow-up read.
+        if (sessionMutationRev !== startedMutationRev) {
+          refreshQueued = true;
+          return;
+        }
+        sessionsById = new Map(sessions.map((session) => [session.id, session]));
+        hasFullSnapshot = true;
         noteTabSessionsRead();
-        const attention = summarizeTerminalAttention(sessions);
-        setTerminalAttention(attention);
-        // Dock badge mirrors the loud tier only.
-        localNeedsAttention = attention.needsAttentionCount;
-        pushDockBadge();
+        applySummarizedSessions(sessions);
       } catch {
         // best effort
       } finally {
@@ -174,24 +205,89 @@ export function useAppWideSessionAttention(): void {
     };
 
     const unsubscribeData = window.ade.pty.onData((event) => {
-      if (isCurrentProjectEvent(event)) scheduleRefresh();
+      if (!isCurrentProjectEvent(event)) return;
+      // Modern brains emit `sessions.onChanged` for every PTY runtime-state
+      // transition via `onSessionRuntimeSignal`. Keep a safe throttled fallback
+      // here for older remote brains (2.5s) while relaxing to 10s when
+      // `sessions.onChanged` has fired recently for this host.
+      const recentlyPushed = lastSessionsChangedAt > 0 && Date.now() - lastSessionsChangedAt < 15_000;
+      scheduleRefresh(recentlyPushed ? 10_000 : 2_500);
     }, hostPin);
     const unsubscribeExit = window.ade.pty.onExit((event) => {
       if (!isCurrentProjectEvent(event)) return;
       // An exit changes the session's status, so rows cached before it are stale.
       invalidateSessionListCache({ projectRoot: useAppStore.getState().project?.rootPath ?? null });
-      scheduleRefresh();
+      scheduleRefresh(200);
     }, hostPin);
     const unsubscribeChat = window.ade.agentChat.onEvent((event) => {
       // The tab copy's chats the person is not looking at chime from here.
       chimeForBackgroundChatEvent(event);
       if (!shouldRefreshSessionListForChatEvent(event)) return;
       invalidateSessionListCache({ projectRoot: useAppStore.getState().project?.rootPath ?? null });
-      scheduleRefresh(0);
-    }, hostPin);
-    const unsubscribeSession = window.ade.sessions.onChanged(() => {
+      scheduleRefresh(200);
+    }, hostPin, { mode: "lifecycle" });
+    const unsubscribeSession = window.ade.sessions.onChanged((event) => {
+      lastSessionsChangedAt = Date.now();
+      const changedId = event?.sessionId?.trim();
+      if (changedId) {
+        singlePatchBurstIds.add(changedId);
+        if (singlePatchBurstTimer == null) {
+          singlePatchBurstTimer = window.setTimeout(() => {
+            singlePatchBurstTimer = null;
+            singlePatchBurstIds.clear();
+          }, SINGLE_ROW_BURST_WINDOW_MS);
+        }
+      }
+      const canPatchSingleRow = Boolean(
+        changedId
+        && hasFullSnapshot
+        && sessionsById.has(changedId)
+        && singlePatchBurstIds.size <= MAX_SINGLE_ROW_PATCH_BURST
+        && (
+          event.reason === "deleted"
+          || (event.reason === "meta-updated" && typeof window.ade?.sessions?.get === "function")
+        ),
+      );
+      if (canPatchSingleRow && changedId) {
+        const nextGen = (sessionPatchGen.get(changedId) ?? 0) + 1;
+        sessionPatchGen.set(changedId, nextGen);
+        if (event.reason === "deleted") {
+          sessionMutationRev += 1;
+          sessionsById.delete(changedId);
+          removeSessionListCacheRow(hostPin, changedId);
+          noteTabSessionsRead();
+          applySummarizedSessions([...sessionsById.values()]);
+          return;
+        }
+        void getSessionAuthoritativeCoalesced(changedId, hostPin)
+          .then((fresh) => {
+            if (cancelled || sessionPatchGen.get(changedId) !== nextGen) return;
+            sessionMutationRev += 1;
+            if (!fresh || fresh.archivedAt) {
+              sessionsById.delete(changedId);
+              removeSessionListCacheRow(hostPin, changedId);
+            } else {
+              sessionsById.set(fresh.id, fresh);
+              patchSessionListCacheRow(hostPin, fresh);
+            }
+            noteTabSessionsRead();
+            applySummarizedSessions([...sessionsById.values()]);
+          })
+          .catch((error) => {
+            if (cancelled) return;
+            captureError(error, {
+              level: "warning",
+              handled: true,
+              fingerprint: ["attention", "patch-single-session"],
+              extra: { sessionId: changedId },
+            });
+            invalidateSessionListCache({ projectRoot: useAppStore.getState().project?.rootPath ?? null });
+            scheduleRefresh(200);
+          });
+        return;
+      }
       invalidateSessionListCache({ projectRoot: useAppStore.getState().project?.rootPath ?? null });
-      scheduleRefresh(0);
+      scheduleRefresh(200);
     }, hostPin);
     // Safety net for state that changes without an event. Events drive the
     // refreshes, so this is a slow backstop, not the primary cadence. Pause
@@ -218,6 +314,7 @@ export function useAppWideSessionAttention(): void {
         // ignore
       }
       if (refreshTimer != null) window.clearTimeout(refreshTimer);
+      if (singlePatchBurstTimer != null) window.clearTimeout(singlePatchBurstTimer);
       window.clearInterval(interval);
     };
   }, [trackedProjectRoot, setTerminalAttention, ctoAwaitingInput, dockBadgeScope, tabCopyPinKey]);

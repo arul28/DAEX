@@ -105,31 +105,111 @@ function buildXcodebuildTestArgs(spec: AppleTestRunSpec): string[] {
   return argv;
 }
 
+function formatXctestCaseName(objc: string): string {
+  // `-[LibTests.OldTests testBad]` -> `LibTests/OldTests/testBad`.
+  const match = /^-\[([^\s\]]+) ([^\s\]]+)\]$/u.exec(objc.trim());
+  return match ? `${match[1]!.replace(/\./gu, "/")}/${match[2]}` : objc.trim();
+}
+
+function unquoteSwiftTestName(name: string): string {
+  return name.trim().replace(/^"(.*)"$/u, "$1");
+}
+
+/**
+ * Returns the last started XCTest or Swift Testing test case that did not print
+ * a matching completion line (`passed`, `failed`, or `skipped`), or `null` when
+ * every started test completed.
+ */
+export function parseLastActiveTest(output: string): string | null {
+  const active: string[] = [];
+  const markStarted = (name: string) => {
+    const idx = active.indexOf(name);
+    if (idx >= 0) active.splice(idx, 1);
+    active.push(name);
+  };
+  const markFinished = (name: string) => {
+    const idx = active.indexOf(name);
+    if (idx >= 0) {
+      active.splice(idx, 1);
+      return;
+    }
+    const bare = name.replace(/\(\)$/u, "").replace(/\./gu, "/");
+    const fuzzy = active.findIndex((entry) => entry === bare || entry.endsWith(`/${bare}`) || entry.endsWith(bare));
+    if (fuzzy >= 0) active.splice(fuzzy, 1);
+  };
+
+  for (const raw of output.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    let match = /Test Case '([^']+)' started\.$/u.exec(line);
+    if (match) {
+      markStarted(formatXctestCaseName(match[1]!));
+      continue;
+    }
+    match = /Test Case '([^']+)' (?:passed|failed|skipped) \(/u.exec(line);
+    if (match) {
+      markFinished(formatXctestCaseName(match[1]!));
+      continue;
+    }
+    match = /Test case '([^']+)' started on /u.exec(line);
+    if (match) {
+      markStarted(match[1]!.trim());
+      continue;
+    }
+    match = /Test case '([^']+)' (?:passed|failed|skipped) on /u.exec(line);
+    if (match) {
+      markFinished(match[1]!.trim());
+      continue;
+    }
+    match = /Test (?!run\s+started\.$)(?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) started\.$/u.exec(line);
+    if (match) {
+      markStarted(unquoteSwiftTestName(match[1]!));
+      continue;
+    }
+    match = /Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) (?:passed|failed) after [\d.]+ seconds?/u.exec(line);
+    if (match) {
+      markFinished(unquoteSwiftTestName(match[1]!));
+      continue;
+    }
+    match = /Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) skipped(?:[:.]|$)/u.exec(line);
+    if (match) {
+      markFinished(unquoteSwiftTestName(match[1]!));
+    }
+  }
+  return active.length > 0 ? active[active.length - 1]! : null;
+}
+
 /** Counts, failing tests and the lines that matter, from the whole `xcodebuild` output. */
-function summarizeXcodebuildTestLog(
+export function summarizeXcodebuildTestLog(
   output: string,
   run: { timedOut: boolean; timeoutMs: number },
 ): {
   testsExecuted: number | null;
   testsFailed: number | null;
   testsSkipped: number | null;
+  lastActiveTest: string | null;
   summary: string;
   failures: AppleTestFailure[];
 } {
   const xctest = xcodebuildTestTotal(output);
   const swiftTesting = swiftTestingTotal(output);
+  const fallback = !xctest && !swiftTesting ? countLowercaseXcodebuildTestCases(output) : null;
   const total = xctest || swiftTesting
     ? {
       executed: (xctest?.executed ?? 0) + (swiftTesting?.executed ?? 0),
       failed: (xctest?.failed ?? 0) + (swiftTesting?.failed ?? 0),
       skipped: (xctest?.skipped ?? 0) + (swiftTesting?.skipped ?? 0),
     }
-    : null;
+    : fallback && fallback.executed > 0
+      ? fallback
+      : null;
+  const lastActiveTest = parseLastActiveTest(output);
   const failingLines = output.split(/\r?\n/).filter((line) => (
     /Test Case .* failed|Test case '.*' failed|: error:|\*\* TEST (FAILED|BUILD FAILED)|\*\* BUILD FAILED|Test .* recorded an issue|Test (?!run with).* failed after|resource fork,\s*Finder information,\s*or similar detritus/i.test(line)
   ));
   const summary = [
     run.timedOut ? `Timed out after ${Math.round(run.timeoutMs / 60_000)} min.` : null,
+    lastActiveTest ? `Last active test (did not finish): ${lastActiveTest}` : null,
     ...failingLines.slice(0, 30),
     failingLines.length ? null : output.trimEnd().split(/\r?\n/).slice(-15).join("\n"),
   ].filter(Boolean).join("\n");
@@ -137,6 +217,7 @@ function summarizeXcodebuildTestLog(
     testsExecuted: total?.executed ?? null,
     testsFailed: total?.failed ?? null,
     testsSkipped: total?.skipped ?? null,
+    lastActiveTest,
     summary,
     failures: xcodebuildTestFailures(output),
   };
@@ -151,20 +232,50 @@ function summarizeXcodebuildTestLog(
  * "with 1 test skipped and 0 failures", which the old pattern did not match,
  * so a 1273-test run reported the last per-suite 48.
  */
+function countCompletedXctestCases(segment: string): { executed: number; failed: number; skipped: number } {
+  let passed = 0;
+  let failed = 0;
+  let skipped = 0;
+  for (const match of segment.matchAll(/Test Case '([^']+)' (passed|failed|skipped) \(/g)) {
+    if (match[2] === "passed") passed += 1;
+    else if (match[2] === "failed") failed += 1;
+    else skipped += 1;
+  }
+  return { executed: passed + failed + skipped, failed, skipped };
+}
+
+/**
+ * Fallback for xcodebuild logs that emit only lowercase `Test case '...' ... on '...'`
+ * lines (shared by XCTest and Swift Testing), used only when neither framework-specific
+ * counter matched so Swift Testing results are never double-counted.
+ */
+function countLowercaseXcodebuildTestCases(output: string): { executed: number; failed: number; skipped: number } {
+  let passed = 0;
+  let failed = 0;
+  let skipped = 0;
+  for (const match of output.matchAll(/Test case '([^']+)' (passed|failed|skipped) on /g)) {
+    if (match[2] === "passed") passed += 1;
+    else if (match[2] === "failed") failed += 1;
+    else skipped += 1;
+  }
+  return { executed: passed + failed + skipped, failed, skipped };
+}
+
 function xcodebuildTestTotal(output: string): { executed: number; failed: number; skipped: number } | null {
   const lines = [...output.matchAll(
     /Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures?/g,
   )].map((match) => ({
     index: match.index ?? 0,
+    endIndex: (match.index ?? 0) + match[0].length,
     executed: Number(match[1]),
     skipped: Number(match[2] ?? 0),
     failed: Number(match[3]),
   }));
-  if (!lines.length) return null;
   // The line printed after each run-wide suite's own "passed/failed at" line,
-  // added up over the run's test bundles (each prints its own), else the
-  // largest. The last one alone read a passing run whose last bundle was
-  // empty as "no test ran".
+  // added up over the run's test bundles (each prints its own). Any completed
+  // `Test Case` lines after the last finished bundle (including when no bundle
+  // finished at all) are counted individually so interrupted single- or
+  // multi-bundle runs never drop completed tests or double-count finished ones.
   const runIndexes = [...output.matchAll(/Test Suite '(?:All tests|Selected tests)' (?:passed|failed) at/g)].map((match) => match.index ?? 0);
   const runLines = runIndexes
     .map((runIndex, at) => lines.find((entry) => entry.index > runIndex && (at + 1 >= runIndexes.length || entry.index < runIndexes[at + 1]!)))
@@ -185,6 +296,9 @@ function xcodebuildTestTotal(output: string): { executed: number; failed: number
     return Math.max(failedCases.size, reported - repeatedAssertions);
   };
   if (!runLines.length) {
+    const tail = countCompletedXctestCases(output);
+    if (tail.executed > 0) return tail;
+    if (!lines.length) return null;
     const largest = lines.reduce((best, entry) => (entry.executed > best.executed ? entry : best));
     return { executed: largest.executed, failed: failedIn(output, largest.failed), skipped: largest.skipped };
   }
@@ -194,7 +308,15 @@ function xcodebuildTestTotal(output: string): { executed: number; failed: number
     total.executed += entry.executed;
     total.skipped += entry.skipped;
     total.failed += failedIn(output.slice(from, entry.index), entry.failed);
-    from = entry.index + 1;
+    from = entry.endIndex;
+  }
+  // Include any tests that completed in a subsequent bundle that stalled before
+  // printing its own `'All tests'`/`'Selected tests'` summary line.
+  const trailing = countCompletedXctestCases(output.slice(from));
+  if (trailing.executed > 0) {
+    total.executed += trailing.executed;
+    total.failed += trailing.failed;
+    total.skipped += trailing.skipped;
   }
   return total;
 }
@@ -232,12 +354,8 @@ function xcodebuildTestFailures(output: string): AppleTestFailure[] {
       existing.message = existing.message === "failed" ? entry.message : `${existing.message}\n${entry.message}`;
     }
   };
-  const xctestName = (objc: string) => {
-    // `-[LibTests.OldTests testBad]` -> `LibTests/OldTests/testBad`.
-    const match = /^-\[([^\s\]]+) ([^\s\]]+)\]$/u.exec(objc.trim());
-    return match ? `${match[1]!.replace(/\./gu, "/")}/${match[2]}` : objc.trim();
-  };
-  const unquote = (name: string) => name.trim().replace(/^"(.*)"$/u, "$1");
+  const xctestName = formatXctestCaseName;
+  const unquote = unquoteSwiftTestName;
   for (const raw of output.split(/\r?\n/)) {
     const line = raw.trim();
     let match = /^(.+?):(\d+): error: (-\[[^\]]+\]) : (.*)$/u.exec(line);
@@ -278,17 +396,32 @@ function xcodebuildTestFailures(output: string): AppleTestFailure[] {
  * test bundles prints several; they add up. The count includes skipped tests,
  * as XCTest's does; failures are the tests that printed `failed after`.
  */
+function countCompletedSwiftTests(segment: string): { executed: number; failed: number; skipped: number } {
+  let passedCount = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+  for (const _match of segment.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) passed after [\d.]+ seconds?/gu)) passedCount += 1;
+  for (const _match of segment.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) failed after [\d.]+ seconds?/gu)) failedCount += 1;
+  for (const _match of segment.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) skipped(?:[:.]|$)/gmu)) skippedCount += 1;
+  return { executed: passedCount + failedCount + skippedCount, failed: failedCount, skipped: skippedCount };
+}
+
 function swiftTestingTotal(output: string): { executed: number; failed: number; skipped: number } | null {
   const runs = [...output.matchAll(/Test run with (\d+) tests?(?: in \d+ suites?)? (?:passed|failed) after/gu)];
-  if (!runs.length) return null;
-  const failed = new Set<string>();
-  const skipped = new Set<string>();
-  for (const match of output.matchAll(/Test (?!run with)(?!Case )(?!case ')(.+?) failed after [\d.]+ seconds?/gu)) failed.add(match[1]!);
-  for (const match of output.matchAll(/Test (?!run with)(?!Case )(?!case ')(.+?) skipped(?:[:.]|$)/gmu)) skipped.add(match[1]!);
+  if (!runs.length) {
+    const tail = countCompletedSwiftTests(output);
+    return tail.executed > 0 ? tail : null;
+  }
+  const lastRun = runs[runs.length - 1]!;
+  const finishedEnd = (lastRun.index ?? 0) + lastRun[0].length;
+  const finishedSlice = output.slice(0, finishedEnd);
+  const failed = new Set([...finishedSlice.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) failed after [\d.]+ seconds?/gu)].map((match) => match[1]!));
+  const skipped = new Set([...finishedSlice.matchAll(/Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) skipped(?:[:.]|$)/gmu)].map((match) => match[1]!));
+  const trailing = countCompletedSwiftTests(output.slice(finishedEnd));
   return {
-    executed: runs.reduce((sum, match) => sum + Number(match[1]), 0),
-    failed: failed.size,
-    skipped: skipped.size,
+    executed: runs.reduce((sum, match) => sum + Number(match[1]), 0) + trailing.executed,
+    failed: failed.size + trailing.failed,
+    skipped: skipped.size + trailing.skipped,
   };
 }
 
@@ -305,10 +438,16 @@ export function testRunFailureReason(output: string, run: {
   timeoutMs: number;
   testsExecuted: number | null;
   testsFailed: number | null;
+  lastActiveTest?: string | null;
   buildOnly: boolean;
   onlyTesting: readonly string[];
 }): string | null {
-  if (run.timedOut) return `xcodebuild timed out after ${Math.round(run.timeoutMs / 60_000)} min.`;
+  if (run.timedOut) {
+    const min = Math.round(run.timeoutMs / 60_000);
+    return run.lastActiveTest
+      ? `xcodebuild timed out after ${min} min while running ${run.lastActiveTest}.`
+      : `xcodebuild timed out after ${min} min.`;
+  }
   const only = run.onlyTesting.map((id) => id.trim()).filter(Boolean);
   const onlyHint = only.length
     ? ` --only ${only.join(",")} matched no test in the scheme; it takes Target/Class/test (for example MyAppTests/LoginTests/testValid).`
@@ -464,6 +603,7 @@ export async function runXcodebuildTests(input: {
     timeoutMs,
     testsExecuted: summary.testsExecuted,
     testsFailed: summary.testsFailed,
+    lastActiveTest: summary.lastActiveTest,
     buildOnly: input.testArgs.buildOnly === true,
     onlyTesting: input.testArgs.onlyTesting ?? [],
   });

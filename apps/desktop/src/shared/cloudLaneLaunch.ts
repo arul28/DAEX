@@ -26,7 +26,13 @@ import type { ChatLaunchArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot } from ".
 import type { AgentChatFileRef } from "./types/chat";
 import { DEFAULT_LANE_START } from "./laneStart";
 import { isChatLaunchSucceeded } from "./chatLaunch";
-import { CLOUD_LANE_METADATA, CLOUD_LAUNCH_MAX_ARGS_BYTES, cloudLaneColorOf } from "../../../account-directory/src/cloud/contract";
+import {
+  CLOUD_LANE_METADATA,
+  CLOUD_LAUNCH_MAX_ARGS_BYTES,
+  cloudLaneColorOf,
+  type CloudLaunchAttachment,
+} from "../../../account-directory/src/cloud/contract";
+import { basenameCrossPlatform } from "./pathDisplay";
 import { allocateLaneColor } from "./laneColorPalette";
 import { BRAND } from "./brand";
 
@@ -95,6 +101,60 @@ export function withCloudLaneColor(
 /** Only links: files from the sending computer travel as the server's files, never as its paths. */
 const linksOnly = (list: AgentChatFileRef[] | undefined): AgentChatFileRef[] | undefined =>
   list ? list.filter((file) => file.type === "image-url") : list;
+
+/**
+ * Per-uploaded-file intent metadata carried in `appArgs` when a launch carries
+ * folded pasted prompts (`intent: "user_prompt"`), so older account servers
+ * that predate `CloudLaunchAttachment.intent` still preserve prompt expansion
+ * without ever leaking local file paths into `appArgs`.
+ */
+function cloudFileIntentsOf(list: readonly AgentChatFileRef[] | undefined): Array<"user_prompt" | null> | null {
+  if (!list?.length) return null;
+  const intents = list
+    .filter((file) => file.type !== "image-url")
+    .map((file) => (file.type === "file" && file.intent === "user_prompt" ? ("user_prompt" as const) : null));
+  return intents.some((intent) => intent === "user_prompt") ? intents : null;
+}
+
+/** Reads per-file intents persisted by {@link cloudLaunchAppArgs} in `request.launch`. */
+export function readCloudLaunchFileIntents(appArgs: unknown): Array<"user_prompt" | null> {
+  if (!appArgs || typeof appArgs !== "object") return [];
+  const raw = (appArgs as Record<string, unknown>).cloudFileIntents;
+  if (!Array.isArray(raw)) return [];
+  return raw.map((entry) => (entry === "user_prompt" ? "user_prompt" : null));
+}
+
+/**
+ * Reads uploaded file descriptors carried in `request.launch` for CLI-mode
+ * cloud lane launches (which travel with `kind: "lane"` and no `request.chat`).
+ * Normalizes `name` to a cross-platform basename for Windows/POSIX safety.
+ */
+export function readCloudLaunchUploadedFiles(appArgs: unknown): CloudLaunchAttachment[] {
+  if (!appArgs || typeof appArgs !== "object") return [];
+  const raw = (appArgs as Record<string, unknown>).cloudUploadedFiles;
+  if (!Array.isArray(raw)) return [];
+  const out: CloudLaunchAttachment[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const fileId = typeof record.fileId === "string" ? record.fileId.trim() : "";
+    const rawName = typeof record.name === "string" ? record.name.trim() : "";
+    const contentType = typeof record.contentType === "string" ? record.contentType.trim() : "";
+    const sizeBytes = typeof record.sizeBytes === "number" && Number.isFinite(record.sizeBytes) && record.sizeBytes >= 0
+      ? record.sizeBytes
+      : null;
+    if (!fileId || !rawName || !contentType || sizeBytes === null) continue;
+    const name = basenameCrossPlatform(rawName) || "file";
+    out.push({
+      fileId,
+      name,
+      contentType,
+      sizeBytes,
+      ...(record.intent === "user_prompt" ? { intent: "user_prompt" as const } : {}),
+    });
+  }
+  return out;
+}
 
 /** Bytes as the server counts them (UTF-8), not UTF-16 string length. */
 const jsonBytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).length;
@@ -170,15 +230,27 @@ function cutIssueTexts(appArgs: Record<string, unknown>, issues: unknown[]): voi
  * dropped. Null when even that is over: the caller refuses the send, as a
  * chat started from the facts alone would run looser or lose its issue.
  */
-export function cloudLaunchAppArgs(launch: Omit<ChatLaunchArgs, "cloud" | "priorStages">): Record<string, unknown> | null {
+export function cloudLaunchAppArgs(
+  launch: Omit<ChatLaunchArgs, "cloud" | "priorStages">,
+  uploadedFiles?: readonly CloudLaunchAttachment[],
+): Record<string, unknown> | null {
   const chatFacts = launch.kind === "chat" && Boolean(launch.chat?.create);
   const { prompt: _prompt, ...rest } = launch;
+  const cloudFileIntents = cloudFileIntentsOf(launch.chat?.message.attachments ?? launch.attachments);
+  const cloudUploadedFiles = launch.kind === "cli" && uploadedFiles?.length
+    ? uploadedFiles.map((file) => ({
+      ...file,
+      name: basenameCrossPlatform(file.name) || "file",
+    }))
+    : null;
   let appArgs: Record<string, unknown> = {
     ...(chatFacts ? rest : launch),
     ...(launch.attachments ? { attachments: linksOnly(launch.attachments) } : {}),
     ...(launch.chat
       ? { chat: { ...launch.chat, message: { ...launch.chat.message, ...(chatFacts ? { text: "" } : {}), attachments: linksOnly(launch.chat.message.attachments) } } }
       : {}),
+    ...(cloudFileIntents ? { cloudFileIntents } : {}),
+    ...(cloudUploadedFiles ? { cloudUploadedFiles } : {}),
     laneConfig: cloudLaneConfig(launch.laneConfig),
   };
   if (jsonBytes(appArgs) <= CLOUD_LAUNCH_MAX_ARGS_BYTES) return appArgs;
@@ -216,7 +288,9 @@ export function cloudLaunchAppArgs(launch: Omit<ChatLaunchArgs, "cloud" | "prior
   }
   if (jsonBytes(appArgs) <= CLOUD_LAUNCH_MAX_ARGS_BYTES) return appArgs;
 
-  // d. Without the attachments (issues and links). The create fields stay.
+  // d. Without the attachments (issues and links). The create fields and
+  // `cloudFileIntents` stay so uploaded pasted prompts still expand on older
+  // account servers that strip `attachment.intent`.
   {
     const { attachments: _attachments, ...lighter } = appArgs;
     const chat = lighter.chat as { message?: Record<string, unknown> } | undefined;

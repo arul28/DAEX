@@ -12,6 +12,7 @@ import type {
   AgentChatPermissionMode,
   AgentChatSpawnKind,
 } from "./chat";
+import type { FilesReadFileArgs, FilesWriteTextArgs } from "./files";
 import type { MachineTailnetHttpsRoute } from "./account";
 import type { PersonalChatRemoteCommandAction } from "./personalChats";
 import type { ChatLaunchEvent } from "./chatLaunch";
@@ -2384,6 +2385,8 @@ export type SyncFileBlob = {
    */
   isPartial?: boolean;
   totalSize?: number;
+  /** First unread byte of a text preview, aligned to a UTF-8 boundary. */
+  nextOffset?: number | null;
 };
 
 export type SyncFileRequest =
@@ -2391,11 +2394,11 @@ export type SyncFileRequest =
   | { action: "listTree"; args: { workspaceId: string; parentPath?: string; depth?: number; includeIgnored?: boolean } }
   | { action: "listTreeChildren"; args: { workspaceId: string; parentPath: string; offset?: number; limit?: number; includeIgnored?: boolean } }
   | { action: "refreshGitDecorations"; args: { workspaceId: string; forceFresh?: boolean } }
-  | { action: "readFile"; args: { workspaceId: string; path: string } }
+  | { action: "readFile"; args: Pick<FilesReadFileArgs, "workspaceId" | "path" | "editorSave"> }
   | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number; raw?: boolean } }
   | { action: "readHarnessArtifact"; args: import("../harnessArtifactPaths").FilesReadHarnessArtifactArgs }
   | { action: "gitBlame"; args: { workspaceId: string; path: string; startLine?: number; endLine?: number } }
-  | { action: "writeText"; args: { workspaceId: string; path: string; text: string; encoding?: "utf8" | "base64"; offset?: number } }
+  | { action: "writeText"; args: FilesWriteTextArgs }
   | { action: "createFile"; args: { workspaceId: string; path: string; content?: string } }
   | { action: "createDirectory"; args: { workspaceId: string; path: string } }
   | { action: "rename"; args: { workspaceId: string; oldPath: string; newPath: string } }
@@ -3589,6 +3592,10 @@ export type SyncRemoteCommandAction =
   | "chat.getClaudeUsage"
   | "chat.rewindFiles"
   | "chat.getTurnFileDiff"
+  | "chat.startGeminiVoice"
+  | "chat.executeGeminiVoiceTool"
+  | "chat.syncGeminiVoiceState"
+  | "chat.stopGeminiVoice"
   | "chat.saveTempAttachment"
   | "chat.createAttachmentUpload"
   | "chat.beginTempFileAttachment"
@@ -3930,6 +3937,7 @@ export type SyncRemoteCommandAction =
   | "cloudPhone.stop"
   | "cloudPhone.keepAlive"
   | "cloudPhone.screenshot"
+  | "cloudPhone.record"
   | "ai.getCursorCloudFleet"
   | "ai.cursorCloudResolveLane"
   | "ai.cursorCloudPullIntoLane"
@@ -4030,6 +4038,9 @@ export type SyncRemoteCommandAction =
   // Read-only mirror of the desktop's Work tools pane. There is no setter here
   // on purpose: iOS and the hosted web client observe the browser / App Control
   // panes, they never drive them.
+  | "workTools.subscribeShow"
+  | "workTools.unsubscribeShow"
+  | "workTools.acknowledgeShow"
   | "workTools.getLaneState"
   | "workTools.readObservationPreview"
   | "workTools.closeBrowserTab"
@@ -4377,6 +4388,12 @@ export type SyncChatLaunchEventPayload = ChatLaunchEvent & {
 export type SyncChatLaunchEventEnvelope = SyncEnvelopeWithPayload<"chat_launch_event", SyncChatLaunchEventPayload>;
 export type SyncCommandEnvelope = SyncEnvelopeWithPayload<"command", SyncCommandPayload>;
 export type SyncCommandAckEnvelope = SyncEnvelopeWithPayload<"command_ack", SyncCommandAckPayload>;
+export type SyncWorkToolShowPayload = {
+  projectId: string;
+  subscriptionId: string;
+  request: import("./workToolShow").WorkToolShowRequest;
+};
+export type SyncWorkToolShowEnvelope = SyncEnvelopeWithPayload<"work_tool_show_request", SyncWorkToolShowPayload>;
 export type SyncCommandResultEnvelope = SyncEnvelopeWithPayload<"command_result", SyncCommandResultPayload>;
 /**
  * One slice of an oversized encoded envelope. `part` is a base64 slice of the
@@ -4469,6 +4486,7 @@ export type SyncEnvelope =
   | SyncChatLaunchEventEnvelope
   | SyncCommandEnvelope
   | SyncCommandAckEnvelope
+  | SyncWorkToolShowEnvelope
   | SyncCommandResultEnvelope
   | SyncEnvelopeChunkEnvelope
   | PairedRuntimeSyncEnvelope;

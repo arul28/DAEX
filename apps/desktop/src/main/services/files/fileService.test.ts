@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import * as git from "../git/git";
+import * as exchange from "../shared/replaceKeepingOriginal";
 import { createFileService } from "./fileService";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
@@ -287,6 +288,9 @@ describe("fileService", () => {
 
   it("writes workspace text atomically for any resolved workspace and reports real failures", async () => {
     const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-write-"));
+    vi.spyOn(os, "tmpdir").mockReturnValue(rootPath);
+    const home = path.join(rootPath, "host");
+    vi.stubEnv("ADE_HOME", home);
     const laneService = createLaneServiceStub(rootPath);
     const service = createFileService({ laneService });
 
@@ -297,6 +301,83 @@ describe("fileService", () => {
       // Immediate save path: no trust step, no read-only gate, atomic replace.
       service.writeWorkspaceText({ workspaceId: "workspace-1", path: "docs/notes.md", text: "# new\n" });
       expect(fs.readFileSync(path.join(rootPath, "docs", "notes.md"), "utf8")).toBe("# new\n");
+
+      // The computer may have changed the file since the reconnecting editor
+      // read it. Same-length changes and deletions must survive a stale retry.
+      const retry = (expectedText: string, text: string) => service.writeWorkspaceText({
+        workspaceId: "workspace-1", path: "docs/notes.md", retry: { expectedText, text },
+      });
+      // A timed-out request can reach the host after its recovery read.
+      const file = { workspaceId: "workspace-1", path: "docs/notes.md" };
+      const editorSave = { id: "one-editor-save", sequence: 2 };
+      await service.readFile({ ...file, editorSave });
+      expect((await service.readFile({ ...file, editorSave })).content).toBe("# new\n");
+      // Even a conflict that never reaches a retry write must block a late request.
+      expect(() => service.writeWorkspaceText({
+        ...file, editorSave: { ...editorSave, sequence: 1 }, text: "late",
+      })).toThrow(/newer save/);
+      const notes = path.join(rootPath, "docs", "notes.md");
+      // The fence belongs to this file, even when two requests share an id.
+      const sibling = { ...file, path: "other.md" };
+      service.writeWorkspaceText({ ...sibling, text: "unrelated", editorSave: { ...editorSave, sequence: 1 } });
+      expect(fs.readFileSync(path.join(rootPath, sibling.path), "utf8")).toBe("unrelated");
+
+      // Another editor can still have the old file open after the swap.
+      const writer = fs.openSync(notes, "r+");
+      try {
+        retry("# new\n", "é\r\n");
+        fs.writeSync(writer, "late edit");
+        expect(fs.fstatSync(writer).nlink).toBeGreaterThan(0);
+      } finally {
+        fs.closeSync(writer);
+      }
+      expect(fs.readFileSync(notes, "utf8")).toBe("é\r\n");
+      // Write to the actual file immediately before the OS exchange. A final
+      // check followed by a blind rename would silently lose this writer.
+      const replace = exchange.replaceKeepingOriginal;
+      const competingWrite = vi.spyOn(exchange, "replaceKeepingOriginal").mockImplementationOnce((target, staged) => {
+        fs.writeFileSync(target, "è\r\n");
+        return replace(target, staged);
+      });
+      try {
+        expect(() => retry("é\r\n", "stale")).toThrow(/changed on disk/);
+      } finally {
+        competingWrite.mockRestore();
+      }
+      expect(() => retry("é\r\n", "stale")).toThrow(/changed on disk/);
+      expect(fs.readFileSync(notes, "utf8")).toBe("è\r\n");
+      fs.unlinkSync(notes);
+      expect(() => retry("", "stale")).toThrow();
+      expect(fs.readdirSync(path.dirname(notes))).toEqual([]);
+      fs.writeFileSync(notes, "è\r\n");
+
+      // Simulate a host dying with the new bytes visible and the competing
+      // edit still awaiting verification. Even a fresh service must stop.
+      const interrupted = vi.spyOn(exchange, "replaceKeepingOriginal").mockImplementationOnce((target, staged) => {
+        fs.writeFileSync(target, "competing");
+        replace(target, staged);
+        throw new Error("host stopped");
+      });
+      const restarted = createFileService({ laneService: createLaneServiceStub(rootPath) });
+      try {
+        expect(() => retry("è\r\n", "new")).toThrow(/interrupted/);
+        expect(fs.readFileSync(notes, "utf8")).toBe("new");
+        const markers = path.join(home, "save-recovery");
+        const [marker] = fs.readdirSync(markers);
+        const retained = fs.readFileSync(path.join(markers, marker!), "utf8");
+        if (process.platform !== "win32") expect(fs.statSync(markers).mode & 0o077).toBe(0);
+        expect(fs.readdirSync(retained).some((name) =>
+          fs.readFileSync(path.join(retained, name), "utf8") === "competing",
+        )).toBe(true);
+        expect(() => restarted.writeWorkspaceText({
+          ...file, editorSave: { ...editorSave, sequence: 1 }, text: "late",
+        })).toThrow(/interrupted/);
+        await expect(restarted.readFile({ ...file, editorSave })).rejects.toThrow(/interrupted/);
+      } finally {
+        interrupted.mockRestore();
+        restarted.dispose();
+      }
+      fs.unlinkSync(notes);
 
       // A replace is a new inode: an edited script keeps its executable bit
       // and a .env keeps its owner-only bits. A new file keeps the default.
@@ -352,6 +433,7 @@ describe("fileService", () => {
         }
       }
     } finally {
+      vi.unstubAllEnvs();
       removeTestTree(rootPath);
     }
   });

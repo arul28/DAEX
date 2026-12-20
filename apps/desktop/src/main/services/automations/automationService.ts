@@ -6744,13 +6744,13 @@ export function createAutomationService({
      */
     setRunOn(args: { id: string; deviceId?: string | null; name?: string | null; cloud?: boolean }): AutomationRuleSummary[] {
       const id = args.id?.trim();
-      if (!id) throw new Error("Automation id is required");
+      if (!id) throw new AdeExpectedError("Automation id is required", "user");
       const stored = (projectConfigService.get().local.automations ?? []).find((rule) => rule?.id === id);
-      if (!stored) throw new Error(`Automation not found: ${id}`);
+      if (!stored) throw new AdeExpectedError(`Automation not found: ${id}`, "user");
       const deviceId = args.deviceId?.trim() || null;
       const name = args.name?.trim() || null;
-      if (args.cloud && deviceId) throw new Error(`Pick ${BRAND.CLOUD_NAME} or a computer, not both.`);
-      if (deviceId && !name) throw new Error("Name the computer too (--name), so other computers can show it.");
+      if (args.cloud && deviceId) throw new AdeExpectedError(`Pick ${BRAND.CLOUD_NAME} or a computer, not both.`, "user");
+      if (deviceId && !name) throw new AdeExpectedError("Name the computer too (--name), so other computers can show it.", "user");
       const current = findRule(id);
       // ADE Cloud as the home: ADE's server watches the trigger (C9); the brain's
       // registrar sends it the rule after the sync this write starts.
@@ -6759,8 +6759,9 @@ export function createAutomationService({
       });
       const saved = findRule(id);
       if (!saved?.home) {
-        throw new Error(
+        throw new AdeExpectedError(
           `'${saved?.name ?? id}' stays on this computer: it belongs to one chat, the project has no remote, or ${BRAND.NAME} is signed out, so no other computer can run it.`,
+          "user",
         );
       }
       syncFromConfig();

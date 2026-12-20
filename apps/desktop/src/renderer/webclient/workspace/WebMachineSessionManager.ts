@@ -78,6 +78,7 @@ type SessionRecord = {
   environment: WebClientEnvironmentRecord;
   client: AdeSyncClient | null;
   lastStatus: AdeSyncClientStatus;
+  lastProjectedSignature: string;
   projects: SyncMobileProjectSummary[];
   lastUsedAt: number;
   parked: boolean;
@@ -242,6 +243,7 @@ export class WebMachineSessionManager {
   private protectedTargetId: string | null = null;
   private relayAccess: WebRelayAccess = { kind: "signed_out" };
   private updatedAt = Date.now();
+  private emitPending = false;
   private readonly allClients = new Set<AdeSyncClient>();
   private readonly availableClients: AdeSyncClient[] = [];
   private readonly authCleanupInFlight = new Set<string>();
@@ -368,6 +370,7 @@ export class WebMachineSessionManager {
 
   setProtectedTargetId(targetId: string | null): void {
     this.protectedTargetId = targetId;
+    this.syncBackgroundReconnectFlags();
   }
 
   subscribe(listener: (snapshot: WebMachineWorkspaceSnapshot) => void): () => void {
@@ -823,6 +826,7 @@ export class WebMachineSessionManager {
       environment,
       client,
       lastStatus: client.getStatus(),
+      lastProjectedSignature: "",
       projects: [],
       lastUsedAt: Date.now(),
       parked: false,
@@ -837,12 +841,18 @@ export class WebMachineSessionManager {
   private attachClient(session: SessionRecord, client: AdeSyncClient): void {
     session.client = client;
     session.lastStatus = client.getStatus();
+    session.lastProjectedSignature = this.sessionProjectedSignature(session);
+    this.syncBackgroundReconnectFlags();
     session.disposers.push(
       client.subscribe(() => {
         if (session.client !== client) return;
         this.recordStatus(session, client.getStatus());
         this.touch(session, false);
-        this.emit();
+        const nextSignature = this.sessionProjectedSignature(session);
+        if (nextSignature !== session.lastProjectedSignature) {
+          session.lastProjectedSignature = nextSignature;
+          this.emit();
+        }
         if (
           session.lastStatus.state === "auth_failed"
           && !this.authCleanupInFlight.has(session.targetId)
@@ -979,6 +989,54 @@ export class WebMachineSessionManager {
       ? this.sessions.get(this.activeTargetId)?.client ?? null
       : null;
     bindProjectHostRecoveryClient(client);
+    this.syncBackgroundReconnectFlags();
+  }
+
+  /**
+   * Active/displayed machines reconnect at 0 ms on `visibilitychange`, while
+   * background machines stagger (0-250 ms) to avoid thundering-herd Relay dials.
+   */
+  private syncBackgroundReconnectFlags(): void {
+    for (const session of this.sessions.values()) {
+      const client = session.client;
+      if (!client || typeof client.setBackgroundReconnect !== "function") continue;
+      const isForeground = session.targetId === this.activeTargetId || session.targetId === this.protectedTargetId;
+      client.setBackgroundReconnect(!isForeground);
+    }
+  }
+
+  /**
+   * Projected key of every field exposed by `snapshotSession` and
+   * `getConnectionSnapshot`, ignoring high-frequency heartbeat fields such as
+   * `lastSeenAt` so unchanged status pings never trigger full React cascades.
+   */
+  private sessionProjectedSignature(session: SessionRecord): string {
+    const status = session.lastStatus;
+    const client = session.client;
+    const hostUpdating = client?.getHostUpdating?.() ?? null;
+    const hostUpdateBlock = client?.getHostUpdateBlock?.() ?? null;
+    const hostGoingAway = client?.getHostGoingAway?.() ?? null;
+    const descriptors = client?.getCommandDescriptors?.() ?? [];
+    const hasRemoteUpdate = descriptors.some((descriptor) => descriptor.action === "machine.updateAndRestart");
+    return [
+      connectionState(session),
+      status.state,
+      status.readiness,
+      status.activeProjectId ?? "",
+      status.endpoint ?? "",
+      status.error ?? "",
+      status.hostName ?? "",
+      status.hostDeviceId ?? "",
+      status.selectedEnvId ?? "",
+      status.connectedAt ?? "",
+      session.disconnectedAt ?? "",
+      client?.getBrainAppVersion?.() ?? "",
+      descriptors.length,
+      hasRemoteUpdate ? "1" : "0",
+      hostUpdating ? JSON.stringify(hostUpdating) : "",
+      hostUpdateBlock ? JSON.stringify(hostUpdateBlock) : "",
+      hostGoingAway ? JSON.stringify(hostGoingAway) : "",
+    ].join("\u0000");
   }
 
   /** Takes a new status, and notes when a connection ends ("Last seen"). */
@@ -996,6 +1054,7 @@ export class WebMachineSessionManager {
     if (session.disconnectedAt == null && session.lastStatus.state === "connected") session.disconnectedAt = Date.now();
     for (const dispose of session.disposers.splice(0)) dispose();
     session.client = null;
+    session.lastProjectedSignature = this.sessionProjectedSignature(session);
     this.releaseUnusedClient(client);
   }
 
@@ -1006,7 +1065,13 @@ export class WebMachineSessionManager {
 
   private emit(): void {
     this.updatedAt = Date.now();
-    const snapshot = this.getSnapshot();
-    for (const listener of this.listeners) listener(snapshot);
+    if (this.emitPending) return;
+    this.emitPending = true;
+    queueMicrotask(() => {
+      this.emitPending = false;
+      if (this.listeners.size === 0) return;
+      const snapshot = this.getSnapshot();
+      for (const listener of this.listeners) listener(snapshot);
+    });
   }
 }

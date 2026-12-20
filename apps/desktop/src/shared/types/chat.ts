@@ -1154,6 +1154,7 @@ export type AgentChatCopyTempAttachmentArgs = {
  * - `copy` — same machine. Send the path, the brain copies the file.
  * - `upload` — paired host advertising the streamed HTTP route. Send the path,
  *   the main process streams the bytes.
+ * - `chunked` — a browser File sliced over the command channel.
  * - `base64` — everything else: a host predating the upload route, a
  *   relay-routed socket, or a client with no real path for the file (clipboard
  *   paste, hosted web). Read the bytes and use `saveTempAttachment`, which
@@ -1164,7 +1165,7 @@ export type AgentChatCopyTempAttachmentArgs = {
  * would let a user stage a file the chosen transport then rejects halfway.
  */
 export type ChatAttachmentStagingMode = {
-  mode: "copy" | "upload" | "base64";
+  mode: "copy" | "upload" | "chunked" | "base64";
   maxBytes: number;
 };
 

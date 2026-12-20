@@ -858,6 +858,30 @@ describe("iosSimulatorService target provenance", () => {
 describe("iosSimulatorService stale binary honesty", () => {
   const installedApps = `"com.example.app" = {\n  CFBundleDisplayName = "Example";\n};\n`;
 
+  it("launches the installed bundle over a matching project only for an unqualified no-build launch", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-installed-"));
+    writeMinimalXcodeProject(path.join(projectRoot, "apps", "ios"), "ADE");
+    const bundleId = "com.ade.ios";
+    const { run, builds } = simulatorRunMock({ installedApps: installedApps.replace("com.example.app", bundleId) });
+    const restoreHooks = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
+    const service = createIosSimulatorService({ projectRoot, logger: noopLogger });
+    try {
+      const input = { projectRoot, bundleId, build: false };
+      await expect(service.launch({ ...input, configuration: "Release" })).rejects.toThrow(/Release has not been built/);
+      await service.launch(input);
+      const commands = run.mock.calls.map(([, argv]) => argv);
+      expect(commands.some((argv) => argv[1] === "launch" && argv.includes(bundleId))).toBe(true);
+      expect(commands.some((argv) => argv[1] === "install")).toBe(false);
+      expect(builds).toHaveLength(0);
+    } finally {
+      service.dispose();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+      restoreHooks();
+      platformSpy.mockRestore();
+    }
+  });
+
   it("refuses to silently launch a preinstalled app when nothing buildable was found", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const projectRoot = fs.mkdtempSync(`${os.tmpdir()}/ade-ios-no-buildable-`);

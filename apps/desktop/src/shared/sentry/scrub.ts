@@ -39,14 +39,14 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 ];
 
 /** Query parameters whose value is a credential. */
-const SECRET_QUERY_PARAM = /([?&](?:token|access_token|refresh_token|id_token|code|state|key|api_key|apikey|secret|client_secret|signature|sig|password|auth)=)[^&#\s]*/gi;
+const SECRET_QUERY_PARAM = /([?&](?:token|access_token|refresh_token|id_token|code|state|key|api_key|apikey|secret|client_secret|signature|sig|password|auth|(?:__clerk_)?ticket)=)[^&#\s]*/gi;
 
 /**
  * Object keys whose string value is dropped wholesale, at any depth. Counts
  * stay: `inputTokens`, `tokenCount` and `tokenId` are not secrets, while
  * `accessToken`, `pushToken` and `token` are.
  */
-const SECRET_KEY = /(?:api[_-]?key|apikey|secret|passw(?:or)?d|authorization|cookie|private[_-]?key|machine[_-]?key|pairing[_-]?(?:code|pin)|credential(?!s?[_-]?id)|dsn|token(?!s|[_-]?(?:count|usage|limit|budget|id|ttl|type)))|^pin(?:[_-]?code)?$/i;
+const SECRET_KEY = /(?:api[_-]?key|apikey|secret|passw(?:or)?d|authorization|cookie|private[_-]?key|machine[_-]?key|pairing[_-]?(?:code|pin)|credential(?!s?[_-]?id)|dsn|token(?!s|[_-]?(?:count|usage|limit|budget|id|ttl|type)))|^pin(?:[_-]?code)?$|^(?:__clerk_)?ticket$/i;
 
 /**
  * ADE's relays carry a secret in the URL path, not the query string: the

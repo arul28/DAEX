@@ -427,6 +427,8 @@ private struct CloudSignInCodeStatus: Decodable {
 
 /// What came of a code sent for a sign-in on the computer.
 enum CloudSignInCodeOutcome: Equatable {
+  static let refusalFallback = "The code didn't work. Open the page again for a new one."
+
   /// The provider refused it: the sentence to show.
   case refused(String)
   /// The provider took it and DAEX finishes the sign-in, or it is done.
@@ -540,7 +542,7 @@ extension CloudServerClient {
       from: try await send("POST", "cloud/instances/\(segment(instanceId))/sign-ins/\(segment(jobId))/code", body: data, timeout: 100)
     )
     if status.state == "failed" || status.verdict == "refused" {
-      return .refused(status.reason.flatMap { nonEmptyTrimmed($0) } ?? "The code didn't work. Open the page again for a new one.")
+      return .refused(status.reason.flatMap { nonEmptyTrimmed($0) } ?? CloudSignInCodeOutcome.refusalFallback)
     }
     return status.state == "done" || status.verdict == "accepted" ? .accepted : .sent
   }

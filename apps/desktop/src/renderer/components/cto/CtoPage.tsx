@@ -41,7 +41,7 @@ import { scoutRoute, useMainScout } from "../bots/useMainScout";
 import { ProjectScoutSetup } from "../bots/ProjectScoutSetup";
 import { useBotsLoad } from "../../state/botsStore";
 import type { BotSummary } from "../../../shared/types/bots";
-import { DEFAULT_CTO_AVATAR_LOOK } from "../../../shared/types/cto";
+import { DEFAULT_CTO_AVATAR_LOOK, foldCtoPreferenceProvider } from "../../../shared/types/cto";
 import { CtoHeader } from "./CtoHeader";
 import { CtoSidePanel, type CtoPanelTab } from "./CtoSidePanel";
 import { CtoWelcome } from "./CtoWelcome";
@@ -498,8 +498,46 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
    */
   const handleModelChange = useCallback(async (modelId: string, reasoningEffort: string | null) => {
     if (!window.ade?.cto || switchingModel || !ctoPin) return false;
-    const selection = resolveModelSelection(modelId, reasoningEffort);
+    const current = ctoIdentity?.modelPreferences ?? null;
+    const currentPresetId = current?.presetId?.trim() || null;
+    const currentCredentialId = !currentPresetId ? (current?.credentialId?.trim() || null) : null;
+    const sameStoredModel = Boolean(
+      current
+      && (
+        (current.modelId && current.modelId === modelId)
+        || (!current.modelId && current.model === modelId)
+      ),
+    );
+    const resolvedSelection = resolveModelSelection(modelId, reasoningEffort);
+    // Custom provider presets and API-key credentials may run custom model
+    // slugs not in the static catalog; a reasoning-only edit keeps the active
+    // route intact.
+    const selection = resolvedSelection ?? (
+      sameStoredModel && current && (currentPresetId || currentCredentialId)
+        ? {
+            provider: current.provider,
+            model: current.model,
+            modelId: current.modelId ?? modelId,
+            reasoningEffort: reasoningEffort ?? null,
+            supportsFastMode: false,
+          }
+        : null
+    );
     if (!selection) return false;
+    const sameResolvedModel = Boolean(
+      current
+      && (
+        sameStoredModel
+        || (current.modelId && current.modelId === selection.modelId)
+      ),
+    );
+    const preservePresetId = sameResolvedModel && currentPresetId ? currentPresetId : null;
+    const preserveCredentialId = !preservePresetId
+      && sameResolvedModel
+      && currentCredentialId
+      && foldCtoPreferenceProvider(current?.provider) === foldCtoPreferenceProvider(selection.provider)
+      ? currentCredentialId
+      : null;
     // Fast mode is a property of the model, not of the picker: carrying a true
     // onto a model that has no fast tier asks the chat service for a mode that
     // does not exist there.
@@ -515,10 +553,12 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       const saved = await window.ade.cto.updateIdentity({
         patch: {
           modelPreferences: {
-            provider: selection.provider,
-            model: selection.model,
+            provider: preservePresetId && current ? current.provider : selection.provider,
+            model: preservePresetId && current ? current.model : selection.model,
             modelId: selection.modelId,
             reasoningEffort: selection.reasoningEffort,
+            ...(preservePresetId ? { presetId: preservePresetId } : {}),
+            ...(preserveCredentialId ? { credentialId: preserveCredentialId } : {}),
           },
         },
       }, ctoPin);
@@ -536,16 +576,24 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           .catch(() => true)
         : session?.fallbackChainState?.origin);
       if (session && !keepsChainStep) {
-        const modelUpdate = selection.modelId === session.modelId
+        const sameSessionModel = selection.modelId === session.modelId
+          || Boolean(preservePresetId && session.presetId === preservePresetId && selection.model === session.model)
+          || Boolean(preserveCredentialId && session.credentialId === preserveCredentialId && selection.model === session.model);
+        const modelUpdate = sameSessionModel
           ? { reasoningEffort: selection.reasoningEffort }
           : {};
         // The saved Copilot window and Fusion profile ride along, so "Switch
         // back" from a backup lands on the main pick's, not the backup's.
         const contextTier = saved.identity.modelPreferences?.copilotContextTier;
         const autoTier = saved.identity.modelPreferences?.copilotAutoTier;
+        const routeTarget = preservePresetId
+          ? { presetId: preservePresetId }
+          : sameSessionModel && preserveCredentialId
+            ? {}
+            : { modelId: selection.modelId };
         const updated = await window.ade.agentChat.updateSession({
           sessionId: session.id,
-          modelId: selection.modelId,
+          ...routeTarget,
           ...modelUpdate,
           fastMode: nextFastMode,
           ...(contextTier ? { copilotContextTier: contextTier } : {}),

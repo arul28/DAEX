@@ -111,6 +111,7 @@
     "chokidar": "^4.0.3",
     "electron-updater": "^6.8.11",
     "graceful-fs": "^4.2.12",
+    "koffi": "3.3.8",
     "mp4-muxer": "^5.2.2",
     "node-cron": "^3.0.3",
     "node-pty": "^1.1.0",
@@ -478,6 +479,10 @@
       "icon": "build/icon.ico",
       "artifactName": "DAEX-${version}-win-${arch}.${ext}",
       "extraResources": [
+        {
+          "from": "scripts/windows-cli-launcher-install.ps1",
+          "to": "ade-cli/windows-cli-launcher-install.ps1"
+        },
         {
           "from": "scripts/windows-install-setup.ps1",
           "to": "ade-cli/windows-install-setup.ps1"

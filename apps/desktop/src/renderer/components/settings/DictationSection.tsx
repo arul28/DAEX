@@ -36,13 +36,13 @@ export function DictationSection({ install }: { install: UseVoiceModelInstall })
   const size = install.removableModelBytes ? formatMb(install.removableModelBytes) : null;
   const showModel = voiceInputEnabled || isDownloading || Boolean(size);
   const installedHint = voiceInputEnabled ? "Ready for offline dictation" : "Saved on this computer";
-  const modelHint = alreadyInstalled
+  const modelHint = removing ? size : alreadyInstalled
     ? capturing && size
       ? "Finish dictation before removing the model."
       : [size, installedHint].filter(Boolean).join(" · ")
     : isDownloading
       ? "Keeps going if you leave Settings."
-      : "One ~" + VOICE_MODEL_SIZE_LABEL + " download, then fully offline.";
+      : "About " + VOICE_MODEL_SIZE_LABEL + " · Works offline";
 
   const remove = async () => {
     if (!size || removing || capturing) return;

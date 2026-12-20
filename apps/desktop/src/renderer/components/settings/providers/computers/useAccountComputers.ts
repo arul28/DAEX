@@ -105,26 +105,40 @@ export async function answerChange(
   send: (more: { replace?: boolean; evenIfInUse?: boolean }) => Promise<{ change?: ProviderLoginChange }>,
 ): Promise<ProviderLoginChange | null> {
   const more: { replace?: boolean; evenIfInUse?: boolean } = {};
+  const targetAccount = Who === "This account" ? "this account" : Who;
   for (;;) {
     const answer = (await send(more)).change;
     if (!answer) throw new Error(`Update ${BRAND.NAME} on ${where} to change this.`);
     if (answer.result === "in_use" && !more.evenIfInUse) {
-      const ok = await confirmDialog({
-        title,
-        message: `${chatsWords(answer.chats ?? 1)} using ${providerLabel} there now. They stop working until it is signed in again.`,
-        confirmLabel: inUseConfirmLabel,
-        destructive: true,
-      });
+      const switching = more.replace === true;
+      const ok = await confirmDialog(
+        switching
+          ? {
+              title: `Switch ${providerLabel} on ${where}?`,
+              message: `${chatsWords(answer.chats ?? 1)} using ${providerLabel} there now. Running turns finish on the current account, then continue with ${targetAccount}.`,
+              confirmLabel: "Switch anyway",
+              destructive: false,
+            }
+          : {
+              title,
+              message: `${chatsWords(answer.chats ?? 1)} using ${providerLabel} there now. They stop working until it is signed in again.`,
+              confirmLabel: inUseConfirmLabel,
+              destructive: true,
+            },
+      );
       if (!ok) return null;
       more.evenIfInUse = true;
     } else if (answer.result === "other_account" && !more.replace) {
       const hasNamed = Boolean(answer.otherAccount?.trim());
+      const untrackedLocal = answer.otherAccountUntracked ?? (!hasNamed && /isn't in your account/i.test(answer.message));
+      const current = hasNamed ? answer.otherAccount : "another account";
+      const message = untrackedLocal
+        ? `It has a local login that isn't synced to your account, and ${providerLabel} holds one account at a time. ${Who} replaces it.`
+        : `It uses ${current} now, and ${providerLabel} holds one account at a time. ${Who} takes its place.`;
       const ok = await confirmDialog({
         title: `Switch ${providerLabel} on ${where}?`,
-        message: hasNamed
-          ? `It uses ${answer.otherAccount} now, and ${providerLabel} holds one account at a time. ${Who} takes its place.`
-          : `It has a local login that isn't synced to your account, and ${providerLabel} holds one account at a time. ${Who} replaces it.`,
-        confirmLabel: hasNamed ? "Switch account" : "Replace login",
+        message,
+        confirmLabel: untrackedLocal ? "Replace login" : "Switch account",
       });
       if (!ok) return null;
       more.replace = true;

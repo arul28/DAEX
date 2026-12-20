@@ -260,6 +260,11 @@ keptByPerson?: boolean;
    * process that predates it, which reads as null.
    */
   agentViewport?: { width: number; height: number } | null;
+  /**
+   * Additive rendering/surface state for this tab so agents can distinguish an
+   * on-screen tab from a parked or detached background tab. Absent on older desktops.
+   */
+  viewportState?: BuiltInBrowserTabViewportState;
   networkLogging: boolean;
   recording: BuiltInBrowserRecordingStatus | null;
   /**
@@ -301,6 +306,15 @@ keptByPerson?: boolean;
   ownerChatTitle?: string | null;
   ownerLaneName?: string | null;
   openedByChatTitle?: string | null;
+};
+
+/** Additive rendering/surface snapshot for a browser tab. */
+export type BuiltInBrowserTabViewportState = {
+  /** Whether the tab's WebContentsView is on screen, composited offscreen, or detached. */
+  surface: "attended" | "parked" | "detached";
+  throttled: boolean;
+  keepRendering: boolean;
+  viewport: { width: number; height: number } | null;
 };
 
 /** Which computer's ADE browser holds a tab, as an agent's runtime saw it. */
@@ -1067,6 +1081,7 @@ export type BuiltInBrowserObservation = {
    */
   narrowPageHint?: string;
   dataUrl?: string;
+  viewportState?: BuiltInBrowserTabViewportState;
   dom?: BuiltInBrowserDomSnapshot | null;
   elementMap?: BuiltInBrowserObservationElementMap | null;
   diagnostics?: BuiltInBrowserDiagnostics | null;
@@ -1136,6 +1151,8 @@ export type BuiltInBrowserClearArgs = BuiltInBrowserAgentActionArgs & BuiltInBro
 export type BuiltInBrowserWaitArgs = BuiltInBrowserAgentActionArgs & BuiltInBrowserElementTargetArgs & {
   url?: string | null;
   loadState?: "domcontentloaded" | "load" | "network-idle";
+  /** Wait for visual visibility only (allows `pointer-events: none` and disabled targets). */
+  visible?: boolean | null;
   timeoutMs?: number | null;
   networkIdleMs?: number | null;
 };
@@ -1214,7 +1231,10 @@ export type BuiltInBrowserObservationElementMap = {
   dataUrl?: string;
 };
 
-export type BuiltInBrowserDomSnapshot = AgentDomSnapshot;
+export type BuiltInBrowserDomSnapshot = AgentDomSnapshot & {
+  visibilityState?: string | null;
+  readyState?: string | null;
+};
 
 export type BuiltInBrowserConsoleDiagnostic = {
   level: "debug" | "info" | "warning" | "error";

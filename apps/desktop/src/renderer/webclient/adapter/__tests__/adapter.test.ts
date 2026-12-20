@@ -18,6 +18,7 @@ import {
 import type { AdeSyncClient, ChatHandlers, TerminalHandlers } from "../../sync";
 import type { BrowserAccountClient, BrowserAccountSnapshot } from "../../account/client";
 import { createProjectState } from "../infra/projectState";
+import { chatEventDedupKey } from "../infra/chatEventDedup";
 
 /** The bound project on the paired machine: the one place this adapter can route a call. */
 const TEST_PIN = {
@@ -69,6 +70,89 @@ describe("createAdeWebAdapter", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("settles a pinned call with its issuing bearer when a different adapter observes sign-out first", async () => {
+    const clear = new Set<() => void>();
+    let signedIn = true;
+    const account = {
+      getDirectoryBaseUrl: () => "https://directory.example",
+      getAccessToken: async () => signedIn ? "original" : null,
+      captureSessionLease: () => signedIn ? { userId: "first", generation: 1 } : null,
+      isSessionLeaseCurrent: () => signedIn,
+      onSessionCleared(listener: () => void) {
+        clear.add(listener);
+        return () => clear.delete(listener);
+      },
+    } as unknown as BrowserAccountClient;
+    const requests: Request[] = [];
+    vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+      requests.push(new Request(url, options));
+      return Response.json({ interactionId: "call", authToken: "ephemeral" });
+    });
+    const displayed = createAdeWebAdapter(fake.asClient(), undefined, account);
+    const pinned = createAdeWebAdapter(new FakeAdeSyncClient().asClient(), undefined, account);
+    const voice = pinned.ade.voice!;
+    expect((await voice.mintSession({ voice: "Aoede", tools: [], systemInstruction: "test" })).ok).toBe(true);
+    voice.onSystemSuspend(() => {
+      void voice.revokeToken({ interactionId: "call", source: "daex", authToken: "ephemeral" });
+      void voice.reportUsage({
+        interactionId: "call", source: "daex", engine: "daex", durationSeconds: 4,
+        lookupCount: 0, handoffCount: 0, inputAudioTokens: 0, inputVideoTokens: 0, inputTextTokens: 0,
+        cachedInputTokens: 0, outputAudioTokens: 0, outputTextTokens: 0,
+      });
+    });
+    signedIn = false;
+    for (const listener of clear) listener();
+    expect(requests.map((request) => new URL(request.url).pathname)).toEqual(["/voice/session", "/voice/revoke", "/voice/usage"]);
+    for (const request of requests.slice(1)) {
+      expect(request.headers.get("authorization")).toBe("Bearer original");
+      expect(request.credentials).toBe("omit");
+      expect(request.keepalive).toBe(true);
+    }
+    pinned.dispose();
+    displayed.dispose();
+  });
+
+  it("aborts a lost append acknowledgement without replay and starts a fresh upload on retry", async () => {
+    const begin = "chat.beginTempFileAttachment";
+    const append = "chat.appendTempFileAttachmentChunk";
+    const finish = "chat.finishTempFileAttachment";
+    const abort = "chat.abortTempFileAttachment";
+    fake.descriptors = descriptors([begin, append, finish]);
+    const adapter = createAdeWebAdapter(fake.asClient());
+    adapter.bindProject(project, "project-1");
+    const chat = adapter.ade.agentChat;
+    expect((await chat.getAttachmentStagingMode(TEST_PIN)).mode).toBe("base64");
+    fake.descriptors = descriptors([begin, append, finish, abort]);
+    expect(await chat.getAttachmentStagingMode(TEST_PIN)).toEqual({ mode: "chunked", maxBytes: 52_428_800 });
+    const file = new File([new Uint8Array(524_289)], "clip.mov");
+    const stage = () => chat.stageBrowserAttachment!({ file, filename: file.name }, TEST_PIN);
+    const chunks: number[] = [];
+    let attempts = 0;
+    let receivedBytes = 0;
+    let aborted = "";
+    vi.spyOn(fake, "sendCommand").mockImplementation(async (action, args) => {
+      if (action === begin) {
+        receivedBytes = 0;
+        return { uploadId: String(++attempts), chunkBytes: 524_288, maxBytes: 52_428_800 };
+      }
+      if (action === abort) aborted = String(args.uploadId);
+      if (action === append) {
+        const size = atob(String(args.base64)).length;
+        chunks.push(size);
+        receivedBytes += size;
+        if (attempts === 1) throw new Error("timeout");
+        return { uploadId: args.uploadId, receivedBytes };
+      }
+      if (action === finish) return { path: "/clip.mov", byteLength: receivedBytes, mimeType: "video/quicktime" };
+      return null;
+    });
+    await expect(stage()).rejects.toThrow("timeout");
+    expect(aborted).toBe("1");
+    await expect(stage()).resolves.toMatchObject({ byteLength: file.size });
+    expect(chunks).toEqual([524_288, 524_288, 1]);
+    adapter.dispose();
   });
 
   it("does not fall back to a stale active project while a bound project is unresolved", () => {
@@ -810,17 +894,28 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("accepts a restarted personal-chat seq without duplicating a non-resumed snapshot replay", async () => {
-    fake.descriptors = [{
-      action: "personalChats.list",
-      scope: "runtime",
-      policy: { viewerAllowed: true },
-    }];
+    fake.descriptors = [
+      { action: "personalChats.list", scope: "runtime", policy: { viewerAllowed: true } },
+      { action: "personalChats.getSummary", scope: "runtime", policy: { viewerAllowed: true } },
+      { action: "personalChats.approve", scope: "runtime", policy: { viewerAllowed: true } },
+    ];
     fake.commandResults.set("personalChats.list", [
-      { sessionId: "personal-restarted" },
-      { sessionId: "personal-unrelated" },
+      { sessionId: "personal-restarted", status: "idle" },
+      { sessionId: "personal-unrelated", status: "ended" },
     ]);
     const adapter = createAdeWebAdapter(fake.asClient());
     await adapter.ade.personalChats.call({ action: "list", args: {} });
+    // Even on legacy hosts without personalChats.streamEvents, list() must not subscribe to idle/ended chats.
+    expect(fake.chatSubscribeCalls).toHaveLength(0);
+
+    fake.commandResults.set("personalChats.getSummary", { sessionId: "personal-restarted" });
+    await adapter.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-restarted" } });
+    fake.commandResults.set("personalChats.approve", { ok: true });
+    await adapter.ade.personalChats.call({ action: "approve", args: { sessionId: "personal-unrelated", requestId: "req-1", decision: "allow" } as never });
+    expect(fake.chatSubscribeCalls).toEqual([
+      { sessionId: "personal-restarted", opts: { chatScope: "personal", maxBytes: 4 * 1024 * 1024 } },
+      { sessionId: "personal-unrelated", opts: { chatScope: "personal", maxBytes: 4 * 1024 * 1024 } },
+    ]);
 
     const initialSnapshotEvent = transcriptChatEvent("personal-restarted", 1, "snapshot-source");
     fake.emitChatSnapshot("personal-restarted", {
@@ -872,7 +967,102 @@ describe("createAdeWebAdapter", () => {
         },
       ],
     });
+    // On legacy hosts, list() subscribes ONLY to live/running chats (bounded to 8) without evicting open chats.
+    fake.chatSubscribeCalls = [];
+    fake.commandResults.set("personalChats.list", [
+      { sessionId: "personal-idle-1", status: "idle" },
+      { sessionId: "personal-active-1", status: "active" },
+      { sessionId: "personal-waiting-1", status: "idle", awaitingInput: true },
+      { sessionId: "personal-archived-active", status: "active", archivedAt: "2026-07-20T00:00:00.000Z" },
+    ]);
+    await adapter.ade.personalChats.call({ action: "list", args: {} });
+    expect(fake.chatSubscribeCalls.map((call) => call.sessionId)).toEqual([
+      "personal-active-1",
+      "personal-waiting-1",
+    ]);
     adapter.dispose();
+
+    // Pre-hello_ok calls (empty descriptors) defer legacy subscription until hello_ok arrives and streamEvents drains.
+    fake.chatSubscribeCalls = [];
+    fake.descriptors = [];
+    const preHello = createAdeWebAdapter(fake.asClient());
+    await preHello.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-restarted" } });
+    expect(fake.chatSubscribeCalls).toHaveLength(0);
+    fake.descriptors = [
+      { action: "personalChats.list", scope: "runtime", policy: { viewerAllowed: true } },
+      { action: "personalChats.getSummary", scope: "runtime", policy: { viewerAllowed: true } },
+    ];
+    await preHello.ade.personalChats.streamEvents({ cursor: 0 });
+    expect(fake.chatSubscribeCalls.map((call) => call.sessionId)).toEqual(["personal-restarted"]);
+    preHello.dispose();
+
+    // Modern hosts advertising personalChats.streamEvents never open client-side chat_subscribe streams (even for active chats).
+    fake.chatSubscribeCalls = [];
+    fake.descriptors = [
+      { action: "personalChats.list", scope: "runtime", policy: { viewerAllowed: true } },
+      { action: "personalChats.getSummary", scope: "runtime", policy: { viewerAllowed: true } },
+      { action: "personalChats.streamEvents", scope: "runtime", policy: { viewerAllowed: true } },
+    ];
+    const modern = createAdeWebAdapter(fake.asClient());
+    await modern.ade.personalChats.call({ action: "list", args: {} });
+    await modern.ade.personalChats.call({ action: "getSummary", args: { sessionId: "personal-restarted" } });
+    expect(fake.chatSubscribeCalls).toHaveLength(0);
+    modern.dispose();
+  });
+
+  it("fingerprints chat events key-order-independently and gates background prs/github invalidation RPCs", async () => {
+    const a = chatEventDedupKey({
+      sessionId: "s-1",
+      seq: 1,
+      timestamp: "2026-07-20T00:00:00.000Z",
+      event: { b: 2, a: "1", nested: { y: true, x: [1, null, { d: 4, c: 3 }] } } as never,
+      provenance: { messageId: "m-1", providerOrigin: "codex" },
+    });
+    const b = chatEventDedupKey({
+      sessionId: "s-1",
+      seq: 1,
+      timestamp: "2026-07-20T00:00:00.000Z",
+      event: { nested: { x: [1, null, { c: 3, d: 4 }], y: true }, a: "1", b: 2 } as never,
+      provenance: { providerOrigin: "codex", messageId: "m-1" },
+    });
+    const distinct = chatEventDedupKey({
+      sessionId: "s-1",
+      seq: 1,
+      timestamp: "2026-07-20T00:00:00.000Z",
+      event: { b: 2, a: 1, nested: { y: true, x: [1, null, { d: 4, c: 3 }] } } as never,
+      provenance: { messageId: "m-1", providerOrigin: "codex" },
+    });
+    expect(a).toBe(b);
+    expect(a).not.toBe(distinct);
+
+    vi.useFakeTimers();
+    try {
+      fake.descriptors = descriptors(["prs.list", "github.getStatus"]);
+      fake.commandResults.set("prs.list", []);
+      fake.commandResults.set("github.getStatus", { connected: true });
+      const active = createAdeWebAdapter(fake.asClient());
+      const background = createAdeWebAdapter(fake.asClient());
+      active.bindProject(project, "project-1");
+      background.bindProject(project, "project-1");
+      const activePrEvents: unknown[] = [];
+      active.ade.prs.onEvent((event) => activePrEvents.push(event), TEST_PIN);
+
+      fake.readiness = "disconnected";
+      fake.emitStatus();
+      fake.readiness = "ready";
+      fake.emitStatus();
+      fake.emitTables(["lanes", "sessions", "agent_chats", "pull_requests", "files", "github", "rebase"]);
+      await vi.advanceTimersByTimeAsync(300);
+
+      // Reconnect emits one PR refresh for the active listener, zero for the background adapter, and zero github.getStatus RPCs with no listener.
+      expect(fake.commandCalls.filter((call) => call.action === "prs.list")).toHaveLength(1);
+      expect(fake.commandCalls.filter((call) => call.action === "github.getStatus")).toHaveLength(0);
+      expect(activePrEvents).toHaveLength(1);
+      active.dispose();
+      background.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   describe("Report issue", () => {
@@ -1482,6 +1672,7 @@ class FakeAdeSyncClient {
   projectSwitchCalls: { projectId: string; rootPath: string | null }[] = [];
   /** Transport state, so tests can exercise "the socket is down" paths. */
   connectionState: "connected" | "reconnecting" | "disconnected" = "connected";
+  readiness: "ready" | "restoring" | "disconnected" = "ready";
 
   private readonly tableListeners = new Set<(tables: Set<string>) => void>();
   private readonly chatListeners = new Set<(payload: SyncChatEventPayload) => void>();
@@ -1498,6 +1689,7 @@ class FakeAdeSyncClient {
   getStatus() {
     return {
       state: this.connectionState,
+      readiness: this.readiness,
       endpoint: "ws://localhost:8787",
       envId: "env-1",
       hostDeviceId: this.hostDeviceId,

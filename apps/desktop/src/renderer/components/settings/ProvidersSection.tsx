@@ -417,7 +417,7 @@ function MachineProvidersSection({
         pendingRefreshTimerRef.current = null;
         void refreshStatus({ silent: true });
       }, 120);
-    }, chatPin);
+    }, chatPin, { mode: "lifecycle" });
     return () => {
       unsubscribe();
       if (pendingRefreshTimerRef.current != null) {

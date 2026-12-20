@@ -23,6 +23,11 @@ const CHUNK_LOAD_FAILURE =
 
 let reloading = false;
 
+/** True once `reloadForStaleChunk` has started reloading the page for a stale chunk. */
+export function isStaleChunkReloading(): boolean {
+  return reloading;
+}
+
 /** A lazy screen's file failed to load: only a page reload fetches it again. */
 export function isChunkLoadFailure(error: unknown): boolean {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";

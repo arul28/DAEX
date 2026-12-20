@@ -22,6 +22,7 @@ import type {
 } from "../../../shared/types/config";
 import { isAllowedOpenCodeOAuthUrl } from "../../../shared/opencodeOAuth";
 import { deleteApiKey as deleteStoredApiKey, storeApiKey as storeStoredApiKey } from "../ai/apiKeyStore";
+import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import {
   mapOpenCodeIntegrationAuthMethods,
   openCodeAuthMethodsFromIntegrations,
@@ -39,6 +40,22 @@ import {
 } from "./openCodeInventory";
 import { acquireOpenCodeServer, peekOpenCodeServerUrl, waitForOpenCodeCatalog, type OpenCodeServerLease } from "./openCodeServer";
 import { BRAND } from "../../../shared/brand";
+
+/** Which OpenCode credential is in use changed: drop every cached "who pays" and every route's copied token. */
+export function credentialsChanged(providerId: string): void {
+  bumpOpenCodeCredentialsGeneration();
+  clearOpenCodeInventoryCache();
+  // Routes into other harnesses copied the in-use login's token; the next
+  // launch must read the login that is in use now.
+  for (const sourceKey of providerId === "opencode" ? ["opencode", "opencode-go"] : [providerId]) {
+    forgetRouteSecretsForSource(sourceKey);
+  }
+}
+
+/** Notify login sync and restart idle OpenCode chats after a user-initiated opencode.ai credential change. */
+export function notifyOpenCodeLoginChanged(providerId: string): void {
+  if (providerId === "opencode") noteProviderLoginChanged("opencode");
+}
 
 /** OAuth completion poll cadence. */
 const POLL_INTERVAL_MS = 2_000;
@@ -209,7 +226,8 @@ async function pollStatus(
     const state = status.data;
     if (state.status === "complete") {
       // The new login is now the provider's login in use.
-      bumpOpenCodeCredentialsGeneration();
+      credentialsChanged(providerId);
+      notifyOpenCodeLoginChanged(providerId);
       finishFlow(providerId, "connected");
       void probeOpenCodeProviderInventory({
         projectRoot: deps.projectRoot,
@@ -395,12 +413,7 @@ export async function clearProviderKey(
         : `${BRAND.NAME} could not delete its stored key (${error}), and the ${providerId} cloud logins could not be put back in your ${BRAND.NAME} account. Disconnect again to finish.`,
     };
   }
-  clearOpenCodeInventoryCache();
-  // Routes into other harnesses copied this sign-in's token into ADE's proxy
-  // config; they go with it. The opencode.ai sign-in also carries OpenCode Go.
-  for (const sourceKey of providerId === "opencode" ? ["opencode", "opencode-go"] : [providerId]) {
-    forgetRouteSecretsForSource(sourceKey);
-  }
+  credentialsChanged(providerId);
   const credentialIds = readOpenCodeCredentials()
     .filter((credential) => credential.integrationId === providerId)
     .map((credential) => credential.id);
@@ -419,5 +432,7 @@ export async function clearProviderKey(
     return { ok: true };
   } catch (err) {
     return { ok: false, error: `OpenCode could not remove the ${providerId} sign-in: ${errorMessage(err)}` };
+  } finally {
+    notifyOpenCodeLoginChanged(providerId);
   }
 }

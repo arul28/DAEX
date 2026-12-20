@@ -82,12 +82,17 @@ import { LaneFocusStatusDot } from "./LaneFocusStatusDot";
 import {
   EMPTY_WORK_SEEN_AT,
   floatReturnedLanes,
-  summarizeLaneFocus,
   workFocusQueueBuckets,
   type WorkFocusQueueBuckets,
   type WorkLaneFocus,
   type WorkLaneFocusStatus,
 } from "./workLaneFocus";
+import {
+  lastActivityMsForSessions,
+  parseIsoTimestampCached,
+  summarizeLaneFocusCached,
+} from "./sessionListPerfHelpers";
+import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 import { useWorkLaneReturnState } from "./useWorkLaneReturnState";
 import {
   EMPTY_WORK_SESSION_FILTERS,
@@ -731,39 +736,7 @@ function isQuietShelfCollapsed(collapsedSectionIds: string[], sectionId: string)
   return !collapsedSectionIds.includes(quietShelfOpenMarker(sectionId));
 }
 
-function StickyGroupHeader({
-  sectionId,
-  icon,
-  label,
-  namingLaneId,
-  count,
-  countSuffix = "",
-  collapsed,
-  onToggleCollapsed,
-  onContextMenu,
-  accentColor,
-  children,
-  subLabel,
-  prBadge = null,
-  machineMarker = null,
-  headerAction = null,
-  variant = "default",
-  tone = "default",
-  busyLabel = null,
-  onStopBusy = null,
-  heading = false,
-  dimmed = false,
-  quietCounts = null,
-  pinned = false,
-  headerless = false,
-  dragProps = null,
-  dropIndicatorEdge = null,
-  groupDropActive = false,
-  layoutDependency,
-  laneStatus = null,
-  laneFailed = false,
-  laneNote = null,
-}: {
+type StickyGroupHeaderProps = {
   sectionId: string;
   icon: React.ReactNode;
   label: string;
@@ -848,7 +821,41 @@ function StickyGroupHeader({
    * same weight as the quiet counts.
    */
   laneNote?: { label: string; title: string } | null;
-}) {
+};
+
+const StickyGroupHeader = memoWithLatestHandlers<StickyGroupHeaderProps>(function StickyGroupHeader({
+  sectionId,
+  icon,
+  label,
+  namingLaneId,
+  count,
+  countSuffix = "",
+  collapsed,
+  onToggleCollapsed,
+  onContextMenu,
+  accentColor,
+  children,
+  subLabel,
+  prBadge = null,
+  machineMarker = null,
+  headerAction = null,
+  variant = "default",
+  tone = "default",
+  busyLabel = null,
+  onStopBusy = null,
+  heading = false,
+  dimmed = false,
+  quietCounts = null,
+  pinned = false,
+  headerless = false,
+  dragProps = null,
+  dropIndicatorEdge = null,
+  groupDropActive = false,
+  layoutDependency,
+  laneStatus = null,
+  laneFailed = false,
+  laneNote = null,
+}: StickyGroupHeaderProps) {
   const namingLane = useLaneNamePending(namingLaneId);
   if (count === 0) return null;
   const isLane = variant === "lane";
@@ -1182,7 +1189,7 @@ function StickyGroupHeader({
       </AnimatePresence>
     </motion.div>
   );
-}
+});
 
 /*
  * The lane divider's PR badge is `LanePrBadge` (./LanePrBadge) — shared with
@@ -1251,6 +1258,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   snoozedFiltered = EMPTY_SESSIONS,
   effectiveFilingBuckets: effectiveFilingBucketsProp,
   allSessionsUnfiltered,
+  withSendStarts,
   loading,
   filterLaneId,
   setFilterLaneId,
@@ -1329,6 +1337,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   /** All sessions before the search/lane filter — the live-children badge counts
    * from this so a filtered-out running child doesn't undercount its parent. */
   allSessionsUnfiltered: TerminalSessionSummary[];
+  withSendStarts: (rows: TerminalSessionSummary[]) => TerminalSessionSummary[];
   loading: boolean;
   filterLaneId: string;
   setFilterLaneId: (v: string) => void;
@@ -1444,7 +1453,7 @@ export const SessionListPane = React.memo(function SessionListPane({
    * unfolded (`workFocusQueueBuckets`). Reported up so the Focus grid shows
    * the same set as the Focus count and unfolded sidebar, with urgent rows first.
    */
-  onFocusQueueChange?: (items: readonly WorkFocusQueueItem[]) => void;
+  onFocusQueueChange?: (items: readonly WorkFocusQueueItem[], workingCount: number) => void;
   /** Focus grid with the sidebar open: each waiting chat's page mark. */
   focusMarks?: ReadonlyMap<string, WorkFocusCardMark> | null;
   /** Focus grid with the sidebar open and several pages: the toolbar's pager. */
@@ -1531,6 +1540,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   // roster on purpose: ownership is a shape question, not a visibility one, and
   // passing the visible rows would make a chip-filtered session reappear as a
   // foreign row.
+  const isByLane = sessionListOrganization === "by-lane";
+  const foldBusyLanesActive = workFoldBusyLanes && isByLane;
   const { foreignRows: unionForeignRows, markersByLaneId } = useCrossMachineLaneUnion(
     crossMachineSyncActive,
     allSessionsUnfiltered,
@@ -1557,33 +1568,41 @@ export const SessionListPane = React.memo(function SessionListPane({
     () => unionForeignRows.filter((row) =>
       rowShowsConnected(row)
       || reconnectingMachineIds.includes(row.machineId)
-      || updatingMachines.has(machineIdOfSlot(row.machineId))),
-    [reconnectingMachineIds, unionForeignRows, updatingMachines],
+      || updatingMachines.has(machineIdOfSlot(row.machineId))).map((row) => {
+        const sessions = withSendStarts(row.sessions);
+        return sessions === row.sessions ? row : { ...row, sessions };
+      }),
+    [reconnectingMachineIds, unionForeignRows, updatingMachines, withSendStarts],
   );
   // The one visible line of a machine being redialled, on its first lane:
   // when its list was last read, worked out now (nothing ticks; the next
   // snapshot or read renders it again). Keyed `machineId:laneId`.
-  // Narrow primitive signature over `crossMachineLanesByMachineId` so routine
-  // lane/status refreshes on remote machines never re-render the 6.7k-line
-  // SessionListPane unless a reconnecting timestamp or machine filter option
-  // actually changed.
-  const crossMachineSummaryKey = useRootAppStore((state) => {
+  // Subscribe only to the referentially-stable metadata slice (never volatile
+  // foreign `sessions`/`lastSyncedAtMs`) so routine remote agent updates never
+  // wake up the 6.7k-line SessionListPane selector or re-render it.
+  const crossMachineMetaByMachineId = useRootAppStore((state) => state.crossMachineMetaByMachineId);
+  const reconnectUpdatedKey = useRootAppStore((state) => {
+    if (reconnectingMachineIds.length === 0) return "";
     const slices = state.crossMachineLanesByMachineId;
     const parts: string[] = [];
     for (const id of reconnectingMachineIds) {
       parts.push(`r:${id}:${sliceUpdatedAtMs(slices?.[id]) ?? ""}`);
     }
-    for (const entry of Object.values(slices)) {
+    return parts.join("|");
+  });
+  const crossMachineSummaryKey = useMemo(() => {
+    const parts: string[] = reconnectUpdatedKey ? [reconnectUpdatedKey] : [];
+    for (const entry of Object.values(crossMachineMetaByMachineId)) {
       const readFailed = entry.online
         && Boolean(entry.error)
-        && entry.sessions.length === 0
+        && !entry.hasSessions
         && (entry.failedReads ?? 0) >= MACHINE_READ_FAILURE_NOTICE_THRESHOLD;
       parts.push(
         `m:${entry.machineId}:${entry.computerGone ? 1 : 0}:${machineShowsConnected(entry) ? 1 : 0}:${entry.online ? 1 : 0}:${entry.binding?.key ?? ""}:${entry.machineName ?? ""}:${readFailed ? entry.error ?? "1" : ""}`,
       );
     }
     return parts.join("|");
-  });
+  }, [crossMachineMetaByMachineId, reconnectUpdatedKey]);
   const reconnectNoteByLaneKey = useMemo(() => {
     const notes = new Map<string, CloudLaneRowNote>();
     if (reconnectingMachineIds.length === 0 && updatingMachines.size === 0) return notes;
@@ -1746,7 +1765,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     workPinnedLaneIds,
   });
 
-  const isByLane = sessionListOrganization === "by-lane";
   const isByTime = sessionListOrganization === "by-time";
   // The board is only reachable when the caller actually supplied its columns:
   // a persisted `workViewMode: "board"` on a pane wired without board data must
@@ -2001,13 +2019,29 @@ export const SessionListPane = React.memo(function SessionListPane({
     return { snoozed, settled, all };
   }, [allSessionsUnfiltered, effectiveFilingBucketsProp]);
   const unfilteredQuietIdSet = unfilteredQuietBuckets.all;
+  const prevUnfilteredSessionsByLaneRef = useRef<Map<string, TerminalSessionSummary[]>>(new Map());
   const unfilteredSessionsByLane = useMemo(() => {
     const map = new Map<string, TerminalSessionSummary[]>();
     for (const session of allSessionsUnfiltered) {
-      const list = map.get(session.laneId) ?? [];
-      list.push(session);
-      map.set(session.laneId, list);
+      const list = map.get(session.laneId);
+      if (list) list.push(session);
+      else map.set(session.laneId, [session]);
     }
+    // Preserve array identity for lanes whose session list did not change so
+    // per-lane WeakMap caches (`summarizeLaneFocusCached`, `lastActivityMsForSessions`)
+    // hit in O(1) across the 29 untouched lanes on every session tick.
+    const prev = prevUnfilteredSessionsByLaneRef.current;
+    for (const [laneId, nextList] of map) {
+      const prevList = prev.get(laneId);
+      if (
+        prevList
+        && prevList.length === nextList.length
+        && prevList.every((item, idx) => item === nextList[idx])
+      ) {
+        map.set(laneId, prevList);
+      }
+    }
+    prevUnfilteredSessionsByLaneRef.current = map;
     return map;
   }, [allSessionsUnfiltered]);
   const visibleSessionIdSet = useMemo(
@@ -2354,7 +2388,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     const map = new Map<string, WorkLaneFocus>();
     const filingBuckets = effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered);
     for (const [laneId, roster] of unfilteredSessionsByLane) {
-      map.set(laneId, summarizeLaneFocus({
+      map.set(laneId, summarizeLaneFocusCached({
         sessions: roster,
         filingBuckets,
         laneWaiting: lanePrWaitingReason(boundMachineLanePrs(prsByLaneId, laneId)) !== null,
@@ -2377,7 +2411,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     unfilteredSessionsByLane,
     workSeenAtBySessionId,
   ]);
-  const foldBusyLanesActive = workFoldBusyLanes && isByLane;
   const focusPagerShown = Boolean(focusPager && foldBusyLanesActive && workFocusGrid);
   /**
    * Local lanes in the Working shelf. Pins never fold: a pin is the user's
@@ -2412,12 +2445,12 @@ export const SessionListPane = React.memo(function SessionListPane({
     const isSeenFailure = (session: TerminalSessionSummary): boolean => {
       const seenAt = workSeenAtBySessionId[session.id];
       if (!seenAt) return false;
-      const seenMs = Date.parse(seenAt);
+      const seenMs = parseIsoTimestampCached(seenAt);
       if (!Number.isFinite(seenMs)) return false;
-      let latestMs = Date.parse(session.startedAt);
+      let latestMs = parseIsoTimestampCached(session.startedAt);
       for (const value of [session.lastActivityAt, session.endedAt, session.activityStatusChangedAt]) {
         if (!value) continue;
-        const parsed = Date.parse(value);
+        const parsed = parseIsoTimestampCached(value);
         if (Number.isFinite(parsed) && (!Number.isFinite(latestMs) || parsed > latestMs)) latestMs = parsed;
       }
       return seenMs >= (Number.isFinite(latestMs) ? latestMs : 0);
@@ -2844,7 +2877,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     const excluded = fullNesting.excludedTopLevelIds;
     // A foreign lane has no local PR snapshot, so its running rows read
     // Working rather than Waiting; both fold alike.
-    const focus = summarizeLaneFocus({
+    const focus = summarizeLaneFocusCached({
       sessions: fullRow.sessions,
       filingBuckets: effectiveFilingBuckets,
       laneWaiting: false,
@@ -2925,22 +2958,16 @@ export const SessionListPane = React.memo(function SessionListPane({
    * selection follows what is actually on screen.
    */
   const orderedLanes = useMemo(() => {
-    const lastActivityMsForLane = (laneId: string): number | null => {
-      let latest: number | null = null;
-      for (const session of unfilteredSessionsByLane.get(laneId) ?? []) {
-        const stamp = Date.parse(session.lastActivityAt ?? session.startedAt);
-        if (Number.isNaN(stamp)) continue;
-        if (latest === null || stamp > latest) latest = stamp;
-      }
-      return latest;
-    };
+    const needActivityMs = workLaneSortMode === "activity";
     const ordered = orderWorkLanes(
       lanes.map((lane) => ({
         id: lane.id,
         name: lane.name,
         laneType: lane.laneType,
         createdAt: lane.createdAt,
-        lastActivityMs: lastActivityMsForLane(lane.id),
+        lastActivityMs: needActivityMs
+          ? lastActivityMsForSessions(unfilteredSessionsByLane.get(lane.id))
+          : null,
         quiet: isLaneQuiet(lane.id),
         pinned: workPinnedLaneIdSet.has(lane.id),
         lane,
@@ -4886,7 +4913,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       if (member.nesting.excludedTopLevelIds.has(member.session.id)) return;
       if (groupedSessionIds.has(member.session.id)) return;
       groupedSessionIds.add(member.session.id);
-      const ts = Date.parse(member.session.lastActivityAt ?? member.session.startedAt) || 0;
+      const ts = parseIsoTimestampCached(member.session.lastActivityAt ?? member.session.startedAt) || 0;
       const key = workGroupKey(g);
       let bucket = groupsByKey.get(key);
       if (!bucket) {
@@ -5078,6 +5105,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     active: foldBusyLanesActive,
     localSessions: allSessions,
     localBuckets: focusQueueBuckets,
+    localWorkingCount: runningFiltered.length,
     foreignRows: visibleForeignRows,
     foldedForeignLaneIds,
     filingBucketsFor: filingBucketsForForeignSessions,

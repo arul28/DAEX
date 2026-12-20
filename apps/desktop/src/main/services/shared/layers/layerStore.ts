@@ -438,6 +438,33 @@ export function layerDirectoryName(seq: number, manifestSha256: string): string 
   return `${Math.trunc(seq)}-${manifestSha256.slice(0, 12).toLowerCase()}`;
 }
 
+/**
+ * The `seq` a signed layer of release `version` carries: `layerSeqForVersion`
+ * in scripts/release-tools/layers/layer-lib.mjs (a stable is `...999`, a
+ * `-beta.N` is `...N`). Null for a version with no layer seq.
+ */
+function layerSeqForShellVersion(version: string): number | null {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+)(?:\.preview\.\d+)?)?$/.exec(version.trim().replace(/^v/, ""));
+  if (!match) return null;
+  const [major, minor, patch] = [match[1], match[2], match[3]].map(Number) as [number, number, number];
+  // A stable is `...999`; a beta stays below it (`-beta.999` has no seq).
+  const n = match[4] === undefined ? 999 : Number(match[4]);
+  if (minor > 999 || patch > 999 || (match[4] !== undefined && n >= 999)) return null;
+  const seq = ((major * 1000 + minor) * 1000 + patch) * 1000 + n;
+  return Number.isSafeInteger(seq) && seq > 0 ? seq : null;
+}
+
+/**
+ * Whether a selected layer whose files are gone was for this shell or an
+ * older one (its `<seq>-<hash>` id is at or below the shell's own seq): the
+ * shell supersedes it, so it retires quietly instead of reporting a fallback.
+ */
+function missingLayerSupersededByShell(layerId: string, shellVersion: string): boolean {
+  const idSeq = /^(\d{1,15})-/.exec(layerId);
+  const shellSeq = layerSeqForShellVersion(shellVersion);
+  return Boolean(idSeq && shellSeq !== null && Number(idSeq[1]) <= shellSeq);
+}
+
 export type StageLayerInput = {
   manifestBytes: Buffer;
   signatureBytes: Buffer;
@@ -1364,17 +1391,35 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
           fallbackFrom: firstFailedId ?? firstSupersededId,
         };
       }
-      if (verified.reason === "layer_not_newer_than_shell") {
+      // A full upgrade can leave state.json naming a layer whose directory is
+      // gone (manifest_missing, so its version is unreadable):
+      // - If the id's seq is at or below the shell's own seq, the newer shell
+      //   already supersedes it, so retire quietly.
+      // - If `current` was already superseded (`layer_not_newer_than_shell`)
+      //   and an older `previous_good` entry is `manifest_missing` (e.g. pruned
+      //   by an older `gc()`), also retire quietly without emitting a fallback.
+      if (
+        verified.reason === "layer_not_newer_than_shell"
+        || (
+          verified.reason === "manifest_missing"
+          && (
+            missingLayerSupersededByShell(candidate.id, opts.runtimeEnv.shellVersion)
+            || (candidate.source === "previous_good" && firstSupersededId !== null && firstFailedId === null)
+          )
+        )
+      ) {
         supersededIds.push(candidate.id);
         if (!firstSupersededId) {
           firstSupersededId = candidate.id;
         }
         continue;
       }
-      if (verified.reason === "seq_below_floor") {
-        // The anti-downgrade floor is monotonic, so a persisted selection below
-        // it can never pass verification again. Retire it after this fallback
-        // so it cannot keep tripping `layer_boot_fallback` on every boot.
+      if (verified.reason === "seq_below_floor" || verified.reason === "manifest_missing") {
+        // The anti-downgrade floor is monotonic, and a missing manifest / GC-deleted
+        // layer directory can never pass verification again. Retire the dead
+        // selection (never touching `floor`, `newestAcceptedMinSeq`, or
+        // `quarantined`) so it cannot be promoted into `current` or keep
+        // tripping `layer_boot_fallback` on every boot.
         supersededIds.push(candidate.id);
       }
       if (!firstFailedId) {
@@ -1503,6 +1548,17 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     for (const id of state.previousGood) {
       if (keptSet.size >= (state.current ? 1 : 0) + keepCount) break;
       if (!state.quarantined[id]) keptSet.add(id);
+    }
+
+    // Prune `previousGood` in `state.json` to match `keptSet` before removing
+    // directories so GC never leaves dangling IDs that a later shell upgrade
+    // could promote into `state.current` as phantom `manifest_missing` loops.
+    const nextPreviousGood = state.previousGood.filter((id) => keptSet.has(id));
+    if (nextPreviousGood.length !== state.previousGood.length) {
+      writeState({
+        ...state,
+        previousGood: nextPreviousGood,
+      });
     }
 
     const removedLayerDirs: string[] = [];

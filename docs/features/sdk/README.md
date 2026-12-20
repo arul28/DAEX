@@ -237,7 +237,7 @@ profile's `chat.mcp` row in `shared/providerCapabilities.ts`) has a row for all
 summary's `mcpCapability` is `{ level, mechanism, residual, delivered,
 strictRequested }`: read `strictRequested`, then `level`; only `"enforced"` means
 "nothing but my servers"; `residual` names what leaks. Codex, Pi, Muse and
-Antigravity refuse `sse` servers. Reserved names: `computer_use`, `daex-cto` and its old name `ade-cto`.
+Antigravity refuse `sse` servers. Reserved names: `computer_use`, `daex-cto`, `daex-apps`, its old name `ade-cto`, and underscore/case variants.
 At most 32 servers. Do not market strict mode as uniform.
 
 ## Instructions, cwd, settingSources

@@ -12,6 +12,7 @@
  * mounting a sidebar.
  */
 import { compareTextNatural } from "../../../shared/formatting";
+import { parseIsoTimestampCached } from "../../lib/isoTimestampCache";
 
 /** MIME type for a lane-header drag. Distinguishes it from a session-card drag. */
 export const ADE_WORK_LANE_DND_MIME = "application/x-ade-work-lane";
@@ -61,7 +62,7 @@ const TIER_RANK: Record<WorkLaneTier, number> = { pinned: 0, active: 1, quiet: 2
 
 /** Parse with the NaN guard the lane list has always used for `createdAt`. */
 function createdAtMs(value: string): number | null {
-  const parsed = Date.parse(value);
+  const parsed = parseIsoTimestampCached(value);
   return Number.isNaN(parsed) ? null : parsed;
 }
 

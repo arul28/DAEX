@@ -317,6 +317,7 @@ import {
 import {
   createSyncPairedChannelService,
   isPairedRuntimeEnvelopeType,
+  type SyncPairedChannelService,
 } from "./syncPairedChannelService";
 import type { SyncPinStore } from "./syncPinStore";
 import type { SyncRuntimeNameStore } from "./syncRuntimeNameStore";
@@ -379,6 +380,8 @@ import {
   createSyncRemoteCommandService,
   evaluateRemoteCommandPolicy,
   isInteractiveControllerPeer,
+  isLiveSessionCommand,
+  ShowConnection,
   remoteCommandArgsFingerprint,
   stableJsonKey,
   type SyncBrowserTabControl,
@@ -1081,6 +1084,7 @@ type PeerState = {
    * not per device: a reconnect is a new connection and must not inherit the
    * previous socket's viewers.
    */
+  showConnection: ShowConnection;
   macDesktopConnectionId: string;
   /** O(1) per-peer routing for opt-in `macDesktop.streamAck` frames across all projects. */
   macDesktopStreamAckHandlers: Map<string, (ackId: number) => boolean>;
@@ -1145,6 +1149,15 @@ type PeerState = {
   subagentProgressCoalescers: Map<string, SubagentProgressCoalescer>;
   chatSubscriptionBindings: Map<string, ChatSubscriptionBinding>;
   chatTranscriptOffsets: Map<string, number>;
+  /**
+   * Project-scope sessions that need a disk catch-up read before the live
+   * flushed-offset fast path can skip `readChatTranscriptEventsSince` (set on
+   * subscribe, backpressure skip, or hydration overlap). Each entry records
+   * the `queuedSeq` barrier that must have flushed before disk catch-up can
+   * clear it, plus a monotonic `dirtyGen` to detect concurrent re-dirtying
+   * across async file reads.
+   */
+  chatLiveStreamDirty: Map<string, { untilFlushSeq: number; dirtyGen: number }>;
   // Progress while scanning one JSONL record that exceeded a normal bounded
   // transcript-delta read. The durable offset above still advances only after
   // a complete newline boundary is found and a deliverable record is parsed.
@@ -2486,8 +2499,12 @@ export type ChatEventReplayBufferEntry = {
 export type ChatEventReplayBuffer = {
   /** Highest seq assigned for this session (0 when no events recorded yet). */
   latestSeq: number;
-  /** Oldest-first ring buffer of recently broadcast events. */
+  /** Oldest-first view of recently broadcast events (backed by an O(1) ring). */
   entries: ChatEventReplayBufferEntry[];
+  /** Circular ring backing store (O(1) push/evict, O(log N) resume slice). */
+  _ring: Array<ChatEventReplayBufferEntry | undefined>;
+  _head: number;
+  _count: number;
   totalBytes: number;
   /** Delivery-key → assigned seq, so live + transcript-pump duplicates share one seq. */
   seqByKey: Map<string, number>;
@@ -2496,6 +2513,84 @@ export type ChatEventReplayBuffer = {
 };
 
 const MOBILE_PROGRESS_REPAIR_MAX_AGENTS = 256;
+
+function jsonEscapedStringLength(str: string): number {
+  let len = str.length + 2;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (
+      code === 0x22 // "
+      || code === 0x5c // \
+      || code === 0x08 // \b
+      || code === 0x0c // \f
+      || code === 0x0a // \n
+      || code === 0x0d // \r
+      || code === 0x09 // \t
+    ) {
+      len += 1;
+    } else if (code < 0x20) {
+      len += 5; // \u00XX
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      if (code <= 0xdbff && i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
+      len += 5; // lone surrogate -> \uXXXX
+    }
+  }
+  return len;
+}
+
+/**
+ * Allocation-free upper-bound estimator for `JSON.stringify(value).length`.
+ * Guaranteed never to undercount strings (exact JSON escape length), numbers
+ * (24-char IEEE-754 ceiling), or keys; returns `null` for deep nesting
+ * (`depth >= 6`) or custom `toJSON()` objects so callers fall back to exact
+ * `JSON.stringify(value).length`.
+ */
+function estimateJsonValueBytes(value: unknown, depth = 0): number | null {
+  if (value === null || value === undefined) return 4;
+  if (typeof value === "string") return jsonEscapedStringLength(value);
+  if (typeof value === "number") return Number.isFinite(value) ? 24 : 4;
+  if (typeof value === "boolean") return value ? 4 : 5;
+  if (depth >= 6) return null;
+  if (typeof value === "object") {
+    if (typeof (value as { toJSON?: unknown }).toJSON === "function") return null;
+    if (Array.isArray(value)) {
+      let total = 2;
+      for (let i = 0; i < value.length; i += 1) {
+        const child = estimateJsonValueBytes(value[i], depth + 1);
+        if (child === null) return null;
+        total += child + 1;
+      }
+      return total;
+    }
+    let total = 2;
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (entry === undefined) continue;
+      const child = estimateJsonValueBytes(entry, depth + 1);
+      if (child === null) return null;
+      total += jsonEscapedStringLength(key) + 2 + child;
+    }
+    return total;
+  }
+  return null;
+}
+
+function replayBufferRingAt(buffer: ChatEventReplayBuffer, logicalIndex: number): ChatEventReplayBufferEntry {
+  return buffer._ring[(buffer._head + logicalIndex) % buffer._ring.length]!;
+}
+
+function replayBufferSnapshotEntries(buffer: ChatEventReplayBuffer): ChatEventReplayBufferEntry[] {
+  const out = new Array<ChatEventReplayBufferEntry>(buffer._count);
+  for (let i = 0; i < buffer._count; i += 1) {
+    out[i] = replayBufferRingAt(buffer, i);
+  }
+  return out;
+}
 
 function rememberMobileProgressRepair(
   buffer: ChatEventReplayBuffer,
@@ -2518,13 +2613,22 @@ export function createChatEventReplayBuffer(initialSequence = 0): ChatEventRepla
     && initialSequence > 0
     ? Math.floor(initialSequence)
     : 0;
-  return {
+  const buffer: ChatEventReplayBuffer = {
     latestSeq,
     entries: [],
+    _ring: [],
+    _head: 0,
+    _count: 0,
     totalBytes: 0,
     seqByKey: new Map(),
     mobileProgressRepairByAgent: new Map(),
   };
+  Object.defineProperty(buffer, "entries", {
+    enumerable: true,
+    configurable: true,
+    get: () => replayBufferSnapshotEntries(buffer),
+  });
+  return buffer;
 }
 
 function lifecycleAgentKey(event: AgentChatEventEnvelope["event"]): string | null {
@@ -2586,19 +2690,51 @@ export function recordChatEventInReplayBuffer(
     const agentKey = lifecycleAgentKey(event.event);
     if (agentKey) buffer.mobileProgressRepairByAgent.delete(agentKey);
   }
-  let bytes = 512;
-  try {
-    bytes = JSON.stringify(syncEvent).length;
-  } catch {
-    // keep the conservative default
-  }
-  buffer.entries.push({ seq, bytes, event: syncEvent });
-  buffer.totalBytes += bytes;
-  while (
-    buffer.entries.length > 0
-    && (buffer.entries.length > CHAT_EVENT_REPLAY_MAX_EVENTS || buffer.totalBytes > CHAT_EVENT_REPLAY_MAX_BYTES)
+  // Fast allocation-free byte estimate; verify exact JSON length when deep
+  // (depth >= 6) or near the byte cap so steady-state streaming never allocates
+  // JSON strings while deep MCP payloads never exceed CHAT_EVENT_REPLAY_MAX_BYTES.
+  const estimatedBytes = estimateJsonValueBytes(syncEvent);
+  let bytes = estimatedBytes ?? CHAT_EVENT_REPLAY_MAX_BYTES;
+  if (
+    estimatedBytes === null
+    || bytes > CHAT_EVENT_REPLAY_MAX_BYTES / 4
+    || buffer.totalBytes + bytes > CHAT_EVENT_REPLAY_MAX_BYTES
   ) {
-    const removed = buffer.entries.shift()!;
+    try {
+      bytes = JSON.stringify(syncEvent).length;
+    } catch {
+      // keep the conservative fallback
+    }
+  }
+  const entry: ChatEventReplayBufferEntry = { seq, bytes, event: syncEvent };
+  if (buffer._count === buffer._ring.length) {
+    const nextCap = buffer._ring.length === 0
+      ? Math.min(CHAT_EVENT_REPLAY_MAX_EVENTS, 64)
+      : Math.min(CHAT_EVENT_REPLAY_MAX_EVENTS, buffer._ring.length * 2);
+    if (nextCap > buffer._ring.length) {
+      const grown = new Array<ChatEventReplayBufferEntry | undefined>(nextCap);
+      for (let i = 0; i < buffer._count; i += 1) {
+        grown[i] = replayBufferRingAt(buffer, i);
+      }
+      buffer._ring = grown;
+      buffer._head = 0;
+    }
+  }
+  if (buffer._count >= CHAT_EVENT_REPLAY_MAX_EVENTS && buffer._count > 0) {
+    const evicted = buffer._ring[buffer._head]!;
+    buffer._ring[buffer._head] = undefined;
+    buffer._head = (buffer._head + 1) % buffer._ring.length;
+    buffer._count -= 1;
+    buffer.totalBytes -= evicted.bytes;
+  }
+  buffer._ring[(buffer._head + buffer._count) % buffer._ring.length] = entry;
+  buffer._count += 1;
+  buffer.totalBytes += bytes;
+  while (buffer._count > 0 && buffer.totalBytes > CHAT_EVENT_REPLAY_MAX_BYTES) {
+    const removed = buffer._ring[buffer._head]!;
+    buffer._ring[buffer._head] = undefined;
+    buffer._head = (buffer._head + 1) % buffer._ring.length;
+    buffer._count -= 1;
     buffer.totalBytes -= removed.bytes;
   }
   return seq;
@@ -2631,12 +2767,24 @@ export function planChatEventResume(
     // Client is already current; nothing to replay and no snapshot needed.
     return { mode: "replay", entries: [] };
   }
-  const oldestBuffered = buffer.entries[0]?.seq;
+  const oldestBuffered = buffer._count > 0 ? replayBufferRingAt(buffer, 0).seq : undefined;
   if (oldestBuffered == null || oldestBuffered > sinceSeq + 1) {
     // Gap not coverable: events between sinceSeq and the buffer were evicted.
     return { mode: "snapshot" };
   }
-  return { mode: "replay", entries: buffer.entries.filter((entry) => entry.seq > sinceSeq) };
+  // Binary search for the first entry with seq > sinceSeq.
+  let lo = 0;
+  let hi = buffer._count;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (replayBufferRingAt(buffer, mid).seq > sinceSeq) hi = mid;
+    else lo = mid + 1;
+  }
+  const replayed: ChatEventReplayBufferEntry[] = [];
+  for (let i = lo; i < buffer._count; i += 1) {
+    replayed.push(replayBufferRingAt(buffer, i));
+  }
+  return { mode: "replay", entries: replayed };
 }
 
 export function createSyncHostService(args: SyncHostServiceArgs) {
@@ -3564,6 +3712,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   let disposed = false;
   /** The scouts host's event subscription (`ensureBotsEvents`); declared early: a handoff adopts peers during construction. */
   let stopBotsEvents: (() => void) | null = null;
+  /** Declared early for the same reason: a handoff sends envelopes during construction before `pairedChannelService` is initialized. */
+  let pairedChannelServiceRef: SyncPairedChannelService<WebSocket> | null = null;
   let startupError: Error | null = null;
   // Timer ticks that touch the project database (the local device row is a
   // CRR write) must never throw out of the timer: an uncaught error there
@@ -4126,6 +4276,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   }
 
   function releaseScreenStreams(peer: PeerState): void {
+    peer.showConnection.dispose();
     // Every Mac Desktop viewer this socket owned is gone. The release stops
     // the encoder when the set empties, same as a closing chat.
     peer.macDesktopStreamAckHandlers.clear();
@@ -4163,6 +4314,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const peer: PeerState = {
       ws,
       pendingHandoffFrames: pending?.messages,
+      showConnection: new ShowConnection(),
       macDesktopConnectionId: desktopStreams?.connectionId ?? randomUUID(),
       macDesktopStreamAckHandlers: desktopStreams?.ackHandlers ?? new Map(),
       appControlStreamAckHandlers: desktopStreams?.appControlAckHandlers ?? new Map(),
@@ -4207,6 +4359,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       subagentProgressCoalescers: new Map(),
       chatSubscriptionBindings: new Map(),
       chatTranscriptOffsets: new Map(),
+      chatLiveStreamDirty: new Map(),
       chatTranscriptScanOffsets: new Map(),
       chatEventIdsSent: new Map(),
       resolvedChatTranscriptPaths: new Map(),
@@ -5495,6 +5648,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   function send<TPayload>(target: WebSocket | PeerState, type: SyncEnvelope["type"], payload: TPayload, requestId?: string | null): boolean {
     const ws = target instanceof WebSocket ? target : target.ws;
     if (ws.readyState !== WebSocket.OPEN) return false;
+    // Preserve strict wire ordering: flush any same-tick coalesced `rpc_data`
+    // bytes on this peer before sending a non-`rpc_data` envelope.
+    if (type !== "rpc_data") {
+      pairedChannelServiceRef?.flushPendingPeerWrites(ws);
+      if (ws.readyState !== WebSocket.OPEN) return false;
+    }
     const guestPayload = laneShareGuestOutboundPayload(ws, type, payload);
     if (!guestPayload) return false;
     payload = guestPayload.payload;
@@ -5522,6 +5681,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   ): boolean {
     const ws = peer.ws;
     if (ws.readyState !== WebSocket.OPEN) return false;
+    if (type !== "rpc_data") {
+      pairedChannelServiceRef?.flushPendingPeerWrites(ws);
+      if (ws.readyState !== WebSocket.OPEN) return false;
+    }
     const guestPayload = laneShareGuestOutboundPayload(ws, type, payload);
     if (!guestPayload) return false;
     payload = guestPayload.payload;
@@ -5621,6 +5784,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       return peer ? sendRequired(peer, type, payload) : false;
     },
   });
+  pairedChannelServiceRef = pairedChannelService;
 
   function shouldDeferBackgroundChangesForChat(peer: PeerState): boolean {
     return shouldDeferSyncHostBackgroundChangesForChat({
@@ -5635,8 +5799,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     payload: TPayload,
     requestId?: string | null,
   ): Promise<void> {
-    if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+    const isClosingOrClosed = (): boolean =>
+      ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED;
+    if (isClosingOrClosed()) {
       return Promise.reject(new Error("Cannot send on closed WebSocket."));
+    }
+    if (type !== "rpc_data") {
+      pairedChannelServiceRef?.flushPendingPeerWrites(ws);
+      if (isClosingOrClosed()) {
+        return Promise.reject(new Error("Cannot send on closed WebSocket."));
+      }
     }
     const guestPayload = laneShareGuestOutboundPayload(ws, type, payload);
     if (!guestPayload) {
@@ -6920,12 +7092,71 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
 
       const startOffset = peer.chatTranscriptOffsets.get(sessionId) ?? 0;
       const scanOffset = peer.chatTranscriptScanOffsets.get(sessionId) ?? null;
+      const isLiveProjectSubscription = peer.chatSubscriptionBindings.get(sessionId)?.scope === "project";
+      const liveSubscriptionUnchanged = (): boolean =>
+        peer.subscribedChatSessionIds.has(sessionId)
+        && !peer.hydratingChatSessionIds.has(sessionId)
+        && peer.chatSubscriptionBindings.get(sessionId)?.scope === "project"
+        && (peer.chatTranscriptOffsets.get(sessionId) ?? 0) === startOffset;
+      // For self-owned live `"project"` chats where every live event since
+      // subscribe was delivered via `broadcastChatEvent` and all prior pending
+      // writes have flushed & been caught up to EOF, skip opening/parsing the
+      // JSONL file when `stat.size` lies within the contiguous byte range
+      // exclusively appended by this process's `agentChatService`.
+      if (isLiveProjectSubscription && scanOffset == null && !peer.chatLiveStreamDirty.has(sessionId)) {
+        const knownLiveState = args.agentChatService?.getKnownLiveTranscriptFlushState?.(transcriptPath) ?? null;
+        if (knownLiveState?.range) {
+          const stat = await fs.promises.stat(transcriptPath).catch(() => null);
+          // Re-verify subscription, hydration, dirty, scan, and offset state
+          // after awaiting `stat` so concurrent unsubscribes/re-subscribes or
+          // live backpressure drops can never be clobbered.
+          if (
+            !liveSubscriptionUnchanged()
+            || peer.chatLiveStreamDirty.has(sessionId)
+            || (peer.chatTranscriptScanOffsets.get(sessionId) ?? null) !== null
+          ) {
+            continue;
+          }
+          const freshRange = args.agentChatService?.getKnownLiveTranscriptFlushState?.(transcriptPath)?.range ?? null;
+          if (stat) {
+            if (stat.size < startOffset) {
+              peer.chatTranscriptOffsets.set(sessionId, stat.size);
+              continue;
+            }
+            if (stat.size === startOffset) continue;
+            if (freshRange && startOffset >= freshRange.startOffset && stat.size <= freshRange.endOffset) {
+              peer.chatTranscriptOffsets.set(sessionId, stat.size);
+              continue;
+            }
+          }
+        }
+      }
+      const dirtyBeforeRead = isLiveProjectSubscription
+        ? peer.chatLiveStreamDirty.get(sessionId) ?? null
+        : null;
+      // Snapshot `flushedSeq` BEFORE opening the file so clearing dirty proves
+      // that every write up through `untilFlushSeq` was already durable on disk
+      // prior to `fh.stat()` inside `readChatTranscriptEventsSince`.
+      const flushedSeqBeforeRead = isLiveProjectSubscription
+        ? (args.agentChatService?.getKnownLiveTranscriptFlushState?.(transcriptPath)?.flushedSeq ?? 0)
+        : 0;
       const {
         events,
         nextOffset,
         nextScanOffset,
         droppedOversizedRecordBytes,
+        reachedEof,
+        readFailed,
       } = await readChatTranscriptEventsSince(transcriptPath, startOffset, scanOffset);
+      // Guard against concurrent unsubscribe, re-subscribe, or hydration reset
+      // while the transcript read was in flight.
+      if (
+        !peer.subscribedChatSessionIds.has(sessionId)
+        || peer.hydratingChatSessionIds.has(sessionId)
+        || (peer.chatTranscriptOffsets.get(sessionId) ?? 0) !== startOffset
+      ) {
+        continue;
+      }
       if (droppedOversizedRecordBytes != null) {
         args.logger.warn("sync_host.chat_transcript_record_too_large", {
           peerDeviceId: peer.metadata?.deviceId ?? null,
@@ -6948,10 +7179,39 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       }
       if (nextScanOffset == null) {
         peer.chatTranscriptScanOffsets.delete(sessionId);
+        if (
+          isLiveProjectSubscription
+          && dirtyBeforeRead !== null
+          && !readFailed
+          && reachedEof
+          && flushedSeqBeforeRead >= dirtyBeforeRead.untilFlushSeq
+          && peer.chatSubscriptionBindings.get(sessionId)?.scope === "project"
+          && peer.chatLiveStreamDirty.get(sessionId)?.dirtyGen === dirtyBeforeRead.dirtyGen
+        ) {
+          peer.chatLiveStreamDirty.delete(sessionId);
+        }
       } else {
         peer.chatTranscriptScanOffsets.set(sessionId, nextScanOffset);
       }
     }
+  }
+
+  let nextChatLiveStreamDirtyGen = 0;
+
+  function markChatLiveStreamDirty(
+    peer: PeerState,
+    sessionId: string,
+    transcriptPathHint?: string | null,
+  ): void {
+    const transcriptPath = transcriptPathHint ?? projectChatTranscriptPathFor(peer, sessionId);
+    const queuedSeq = transcriptPath
+      ? (args.agentChatService?.getKnownLiveTranscriptFlushState?.(transcriptPath)?.queuedSeq ?? 0)
+      : 0;
+    const prev = peer.chatLiveStreamDirty.get(sessionId);
+    peer.chatLiveStreamDirty.set(sessionId, {
+      untilFlushSeq: Math.max(prev?.untilFlushSeq ?? 0, queuedSeq),
+      dirtyGen: ++nextChatLiveStreamDirtyGen,
+    });
   }
 
   function broadcastChatEvent(event: AgentChatEventEnvelope): void {
@@ -6967,20 +7227,53 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const seq = recordChatEventSeq(event);
     for (const peer of peers) {
       if (!peer.authenticated || peer.ws.readyState !== WebSocket.OPEN) continue;
-      if (isPeerBackpressured(peer)) continue;
       if (!peer.subscribedChatSessionIds.has(event.sessionId)) continue;
-      if (peer.hydratingChatSessionIds.has(event.sessionId)) continue;
       // Personal and foreign-project subscriptions get events from their
       // resolved transcript paths — never the active project's live broadcast,
       // even when a local session shares the session id.
       if (peer.chatSubscriptionBindings.get(event.sessionId)?.scope !== "project") continue;
-      sendChatEvent(peer, event, seq);
+      if (isPeerBackpressured(peer) || peer.hydratingChatSessionIds.has(event.sessionId)) {
+        markChatLiveStreamDirty(peer, event.sessionId);
+        continue;
+      }
+      if (sendChatEvent(peer, event, seq) === "failed") {
+        markChatLiveStreamDirty(peer, event.sessionId);
+      }
     }
     // A chat lifecycle event for the host project updates its roster status
     // live (other booted scopes are covered by the safety poll + live overlay).
     // Per-token streaming deltas and comment-list updates change nothing on the
     // roster.
     if (shouldMarkRosterDirtyForChatEvent(event.event)) markRosterDirty();
+  }
+
+  // Deduplicate concurrent in-flight off-thread CRR exports across multiple
+  // replica peers polling the exact same `(currentDbVersion, fromDbVersion,
+  // throughDbVersion, maxRows)` window. Deleting each entry on `.finally()`
+  // ensures out-of-order generations never thrash, ack-pumped exports at a
+  // newer `currentDbVersion` never read stale snapshots, and no rows stay
+  // pinned in memory at idle.
+  const inFlightExportCache = new Map<string, Promise<CrsqlChangeRow[]>>();
+
+  function exportChangesDeduplicated(
+    currentDbVersion: number,
+    fromDbVersion: number,
+    throughDbVersion: number,
+    maxRows: number,
+  ): Promise<CrsqlChangeRow[]> {
+    const cacheKey = `${currentDbVersion}:${fromDbVersion}:${throughDbVersion}:${maxRows}`;
+    const existing = inFlightExportCache.get(cacheKey);
+    if (existing) return existing;
+    const exportFn = args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince;
+    const promise = Promise.resolve()
+      .then(() => exportFn(fromDbVersion, { maxRows, throughDbVersion }))
+      .finally(() => {
+        if (inFlightExportCache.get(cacheKey) === promise) {
+          inFlightExportCache.delete(cacheKey);
+        }
+      });
+    inFlightExportCache.set(cacheKey, promise);
+    return promise;
   }
 
   async function pumpChanges(peer: PeerState, pollGeneration: number): Promise<void> {
@@ -7168,10 +7461,13 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       );
       // Read off the event loop: a recovery batch is up to 4x maxRows rows, and
       // reading one on this thread held it for 75-150 ms on a real project.
+      // Deduplicate identical windows across replica peers in the same poll generation.
       const exportFromDbVersion = peer.lastKnownServerDbVersion;
-      const exported = await (args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince)(
+      const exported = await exportChangesDeduplicated(
+        currentDbVersion,
         exportFromDbVersion,
-        { maxRows: batchLimits.maxRows * 4, throughDbVersion: scanThroughDbVersion },
+        scanThroughDbVersion,
+        batchLimits.maxRows * 4,
       );
       // The peer may have moved on while the read ran (a batch admitted, its
       // cursor reset by a reconnect, the socket gone). The next poll exports
@@ -7221,7 +7517,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         if (peerSupportsChangesetAck(peer) && !isCompactInvalidationBrowserPeer(peer.metadata)) {
           peer.pendingChangesetBatch = pending;
           peer.changesetBatchesInFlight = [];
-          await fillChangesetAckWindow(peer, currentDbVersion, nowMs);
+          await fillChangesetAckWindow(peer, currentDbVersion, nowMs, pollGeneration);
         } else {
           peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, pending.toDbVersion);
           notePeerDeliveredWatermark(peer);
@@ -7243,7 +7539,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
    * version window with nothing to send stops the fill; the normal path
    * crosses it once the window has drained.
    */
-  async function fillChangesetAckWindow(peer: PeerState, currentDbVersion: number, nowMs: number): Promise<void> {
+  async function fillChangesetAckWindow(
+    peer: PeerState,
+    currentDbVersion: number,
+    nowMs: number,
+    pollGeneration = pollPumpGeneration,
+  ): Promise<void> {
     if (!peerAcceptsChangesetAckWindow(peer)) return;
     const mobilePeer = isMobileChangesetPeer(peer);
     // One export reads up to four batches' rows; what a batch leaves over is
@@ -7274,10 +7575,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         exportedThroughDbVersion = leftover.throughDbVersion;
       } else {
         const scanThroughDbVersion = Math.min(sendFrom + SYNC_EXPORT_VERSION_WINDOW, currentDbVersion);
-        // Off the event loop, like the pump's own export.
-        const exported = await (args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince)(
+        // Off the event loop, like the pump's own export; deduplicated within this poll generation.
+        const exported = await exportChangesDeduplicated(
+          currentDbVersion,
           sendFrom,
-          { maxRows: limits.maxRows * 4, throughDbVersion: scanThroughDbVersion },
+          scanThroughDbVersion,
+          limits.maxRows * 4,
         );
         // The window may have moved while the read ran (an ack, a resend, a
         // reconnect, the socket gone): stop, and the next pump fills again.
@@ -7670,7 +7973,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const commandScopeKey = matchesHostProject
       ? hostProjectId ?? args.projectRoot
       : requestedProjectId ?? hostProjectId ?? args.projectRoot;
-    const commandCacheKey = mobileCommandCacheKey(commandScopeKey, peer, commandId);
+    const commandCacheKey = isLiveSessionCommand(payload.action) ? null : mobileCommandCacheKey(commandScopeKey, peer, commandId);
     const commandArgsFingerprint = remoteCommandArgsFingerprint(payload.args ?? {});
     pruneMobileCommandResultCache();
 
@@ -7944,12 +8247,21 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         // Noted before it runs: a DAEX Cloud computer's idle sleep looks for
         // work once more after its freeze (`cloudKeepAwake.ts`), and a command
         // that came before the freeze must be in what it reads.
-        args.onRemoteUse?.({ action: payload.action, args: payload.args });
+        args.onRemoteUse?.({ action: payload.action, args: isLiveSessionCommand(payload.action) ? {} : payload.args });
         try {
           created = preparedAnalytics.captureDisabled
             ? { accepted: false, reason: "disabled" }
             : await executor.execute(routedPayload, {
                 signal,
+                attachmentOwner: JSON.stringify([commandScopeKey, peer.pairedDeviceId ?? peer.metadata?.deviceId, peer.pairingRecord?.accountOwnerUserId]),
+                ...(canonicalProjectId && peer.authenticated && isInteractiveControllerPeer(peer) && payload.action.startsWith("workTools.")
+                  ? { showSink: {
+                      projectId: canonicalProjectId,
+                      connection: peer.showConnection,
+                      send: (event) => !disposed && peers.has(peer) && peer.authenticated && isInteractiveControllerPeer(peer)
+                        && send(peer, "work_tool_show_request", event),
+                    } }
+                  : {}),
                 ...(macDesktopConnectionId ? { connectionId: macDesktopConnectionId } : {}),
                 ...(macDesktopStreamSink ? { macDesktopStream: macDesktopStreamSink } : {}),
                 ...(appControlStreamSink ? { appControlStream: appControlStreamSink } : {}),
@@ -9775,6 +10087,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           projectTranscriptPath: peer.projectChatTranscriptPaths.get(sessionId),
           offset: peer.chatTranscriptOffsets.get(sessionId),
           scanOffset: peer.chatTranscriptScanOffsets.get(sessionId),
+          liveStreamDirty: peer.chatLiveStreamDirty.get(sessionId),
           sentIds: peer.chatEventIdsSent.get(sessionId),
         };
         let hydrationSucceeded = false;
@@ -9936,6 +10249,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             // captured before the read, and delivery keys dedupe the overlap.
             peer.chatTranscriptOffsets.set(sessionId, hydrationStartOffset);
             peer.chatTranscriptScanOffsets.delete(sessionId);
+            markChatLiveStreamDirty(peer, sessionId, transcriptPath);
             // Anything the live coalescer holds for this session is on disk
             // and inside this resume, which supersedes it.
             discardChatEventCoalescer(peer, sessionId);
@@ -9992,6 +10306,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           // ordinary chat_event envelopes (in order, after the ack).
           peer.chatTranscriptOffsets.set(sessionId, hydrationStartOffset);
           peer.chatTranscriptScanOffsets.delete(sessionId);
+          markChatLiveStreamDirty(peer, sessionId, transcriptPath);
           const resumeSinceSeq = typeof payload?.sinceSeq === "number" ? payload.sinceSeq : null;
           const resumeAck: SyncChatSubscribeSnapshotPayload = {
             sessionId,
@@ -10096,6 +10411,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         }
         peer.chatTranscriptOffsets.set(sessionId, hydrationStartOffset);
         peer.chatTranscriptScanOffsets.delete(sessionId);
+        markChatLiveStreamDirty(peer, sessionId, transcriptPath);
         const snapshot: SyncChatSubscribeSnapshotPayload = {
           sessionId,
           capturedAt: nowIso(),
@@ -10166,6 +10482,18 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             } else {
               peer.chatTranscriptScanOffsets.delete(sessionId);
             }
+            if (priorSubscription.subscribed && priorSubscription.binding?.scope === "project") {
+              markChatLiveStreamDirty(peer, sessionId, priorSubscription.projectTranscriptPath);
+              const currentDirty = peer.chatLiveStreamDirty.get(sessionId);
+              if (currentDirty && priorSubscription.liveStreamDirty) {
+                currentDirty.untilFlushSeq = Math.max(
+                  currentDirty.untilFlushSeq,
+                  priorSubscription.liveStreamDirty.untilFlushSeq,
+                );
+              }
+            } else {
+              peer.chatLiveStreamDirty.delete(sessionId);
+            }
             if (priorSubscription.sentIds !== undefined) {
               peer.chatEventIdsSent.set(sessionId, priorSubscription.sentIds);
             } else {
@@ -10195,6 +10523,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           peer.chatSubscriptionBindings.delete(sessionId);
           peer.chatTranscriptOffsets.delete(sessionId);
           peer.chatTranscriptScanOffsets.delete(sessionId);
+          peer.chatLiveStreamDirty.delete(sessionId);
           peer.chatEventIdsSent.delete(sessionId);
           peer.resolvedChatTranscriptPaths.delete(sessionId);
           peer.projectChatTranscriptPaths.delete(sessionId);
@@ -10635,6 +10964,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       if (ownsMacDesktopSyncStream) macDesktopSyncStream?.dispose();
       localActiveLaneIds = new Set<string>();
       lanePresenceByLaneId.clear();
+      inFlightExportCache.clear();
       dropInFlightCommandRecordsForProject();
       chatEventSubscription?.();
       sessionChangeSubscription?.();
@@ -10689,6 +11019,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           peer.relayAuthorization?.dispose();
           peer.relayAuthorization = null;
           peer.envelopeChunks.reset();
+          peer.showConnection.dispose();
           detachSocketForHandoff(peer.ws);
           // For a parked socket the next host has no close handler yet.
           // Adoption removes this temporary listener before registering its own.

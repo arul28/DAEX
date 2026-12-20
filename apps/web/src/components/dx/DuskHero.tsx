@@ -10,7 +10,8 @@ import { afterScrollRead, clamp01, onScrollFrame, useReducedMotion } from "../..
 import { HeroAtmosphere } from "./HeroAtmosphere";
 import { DEMO_W, DEMO_H, LiveDemo } from "../home/LiveDemo";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { CloudSignupButton, DesktopLinkActions, DownloadButton, OpenWebButton, PhoneActions } from "./ctas";
+import { useAdVisitor } from "../../lib/adVisitor";
+import { AdVisitorCtas, CloudSignupButton, DesktopLinkActions, DownloadButton, OpenWebButton, PhoneActions } from "./ctas";
 
 /**
  * Layer one: the dusk sky, and a rise through it. On wide screens the stage
@@ -22,10 +23,24 @@ import { CloudSignupButton, DesktopLinkActions, DownloadButton, OpenWebButton, P
 /** Where the app sits once it has risen, below the header. */
 const APP_TOP = 92;
 
+function HeroCtas({ phone, adVisitor }: { phone: "ios" | "android" | null; adVisitor: boolean }) {
+  const position = MARKETING_CTA_POSITIONS.HERO;
+  if (phone) return <PhoneActions phone={phone} position={position} adVisitor={adVisitor} />;
+  if (adVisitor) return <AdVisitorCtas position={position} className="max-sm:w-full" />;
+  return (
+    <>
+      <DownloadButton position={position} className="max-sm:w-full" />
+      <CloudSignupButton position={position} tone="glass" label="Free cloud computer" className="dx-glass-strong max-sm:w-full" />
+      <OpenWebButton position={position} tone="glass" className="max-sm:w-full" />
+    </>
+  );
+}
+
 export function DuskHero() {
   const ref = useRef<HTMLElement>(null);
   const { variant, lines } = useHeroHeadline();
   const phone = usePhone();
+  const adVisitor = useAdVisitor();
   const still = useReducedMotion();
   const position = MARKETING_CTA_POSITIONS.HERO;
 
@@ -115,15 +130,7 @@ export function DuskHero() {
           </a>
 
           <div className="mt-6 flex w-full max-w-[380px] flex-col items-center justify-center gap-3 sm:max-w-none sm:flex-row sm:flex-wrap sm:max-md:gap-2 sm:max-md:[&_.dx-btn]:!px-3 sm:max-md:[&_.dx-btn]:!text-[14px]">
-            {phone ? (
-              <PhoneActions phone={phone} position={position} />
-            ) : (
-              <>
-                <DownloadButton position={position} className="max-sm:w-full" />
-                <CloudSignupButton position={position} tone="glass" label="Free cloud computer" className="dx-glass-strong max-sm:w-full" />
-                <OpenWebButton position={position} tone="glass" className="max-sm:w-full" />
-              </>
-            )}
+            <HeroCtas phone={phone} adVisitor={adVisitor} />
           </div>
         </div>
 

@@ -168,7 +168,12 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   `in_audience`, once per fingerprint an hour per isolate; never an account
   or machine), and
   feature-specific warnings
-  with a stable `fingerprint`. A refused Resend send (new-device, welcome and
+  with a stable `fingerprint` (for example
+  `ade_cli.terminal_windows_launcher_fallback`, fingerprinted
+  `["ade_cli", "terminal_windows_launcher_fallback", reason_code]` with tags
+  `area: ade_cli`, `platform: win32`, `reason_code`, when the Windows Terminal
+  install falls back to `.cmd` wrappers because `ade-cli-launcher.exe` is
+  missing or failed to copy). A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
   (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
   address in the message replaced by `<address>`.
@@ -665,7 +670,9 @@ account (so retries dedupe):
   ring-only signed JS layer offers (`POST /updates/admin/set-layer-offer`,
   `clear-layer-offer`, `sync-auto-ring`, or `pin-release` with `layerOffer`),
   one per changed ring pin; `sync-auto-ring` also sends `release_pinned` when
-  it moved a pin. `auto_brake_triggered` (with `track`, `platform`, `reason:
+  it moved a pin. `layer_rollout_percent_set` (with `track`, `ring: default`,
+  `reason: percent_<0..100>`) when the owner changes a track's
+  `layerRolloutPercent` (`POST /updates/admin/policy`). `auto_brake_triggered` (with `track`, `platform`, `reason:
   auto_brake`) when the Traffic Cop auto-brake revokes a version on one
   platform, and `auto_promoted` (with `track`, `ring` = the target ring) when
   staged auto-promotion moves a ring (`src/updates/rolloutGuard.ts`). One event

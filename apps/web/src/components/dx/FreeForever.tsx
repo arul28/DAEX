@@ -68,7 +68,7 @@ export function FreeForever({ view }: { view: PricingView }) {
             ))}
           </div>
           <h3>Free Models</h3>
-          <p>No key, fresh every day. US and Canada.</p>
+          <p>No key, fresh every day. US, Canada, UK &amp; Australia.</p>
         </li>
         <li className="dx-glide">
           <div className="free-forever-art free-forever-sleep">

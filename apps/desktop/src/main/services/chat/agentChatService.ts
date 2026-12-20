@@ -110,7 +110,12 @@ import { fileURLToPath } from "node:url";
 import { claudeSdkIfLoaded, loadClaudeSdk, loadedClaudeSdk, type ClaudeSdkModule } from "../ai/claudeSdkLoader";
 // Lightweight loopback HTTP MCP server (lazy-loads `@modelcontextprotocol/sdk`
 // on first HTTP MCP lease; never pulls `@factory/droid-sdk` or `libsodium-sumo`).
-import { createLocalHttpMcpServer, type LocalHttpMcpTool } from "./localHttpMcpServer";
+import {
+  createLocalHttpMcpServer,
+  type LocalHttpMcpTool,
+  type LocalHttpMcpToolAnnotations,
+} from "./localHttpMcpServer";
+import { ANTIGRAVITY_CTO_INSTRUCTIONS, antigravityMetaForCtoTool } from "./antigravityCtoTools";
 import type {
   SDKSessionInfo,
   SessionMessage as ClaudeSdkSessionMessage,
@@ -1483,7 +1488,7 @@ import {
   writeRootFullAccessAllowed,
   type RootFullAccessState,
 } from "./claudeRootFullAccess";
-import { pathKey, pathsEqual } from "../shared/pathCompare";
+import { pathKey, pathsEqual, sameSocketEndpoint } from "../shared/pathCompare";
 import { stripHostRuntimeEnv, userProcessEnv } from "../shared/hostRuntimeEnv";
 import { isProviderDisabled } from "../../../shared/providerEnablement";
 import { isProviderOffHere } from "../ai/providerOffHere";
@@ -1510,6 +1515,7 @@ import {
 import {
   buildCodexDynamicToolSpecs,
   codexDeferCtoTool,
+  codexModelSupportsToolSearch,
   jsonSchemaForExecutableTool,
   type CodexDynamicToolSpec,
 } from "./codexCtoToolDeferral";
@@ -1522,6 +1528,7 @@ import { formatProofForWake, shareChatProofWithCto } from "../cto/ctoProofShare"
 import {
   applyCtoToolPackVisibility,
   createCtoOperatorTools,
+  filterCtoCompactAdvertisedTools,
   type CtoBotToolDeps,
   type CtoOperatorToolDeps,
   type CtoOperatorToolMap,
@@ -1847,7 +1854,7 @@ import {
 } from "../../../shared/crossMachineHandoff";
 import { gitRemoteIdentity, resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { stripAnsi } from "../../../shared/ansiStrip";
-import type { createCtoStateService, CtoMemoryContextSectionId } from "../cto/ctoStateService";
+import { foldCtoPreferenceProvider, type createCtoStateService, type CtoMemoryContextSectionId } from "../cto/ctoStateService";
 import type { CtoMemoryService, CtoTidyMergeRunner } from "../cto/ctoMemoryService";
 import { TIDY_MERGE_JSON_SCHEMA } from "../cto/ctoMemoryTidy";
 import type { CtoLearnedPayload } from "../cto/ctoLearningService";
@@ -1930,6 +1937,9 @@ import { PI_ROUTE_PROVIDER_ID } from "./harnessRouteLaunch";
 import { checkKimiWindowsPrerequisites, resolveAcpExecutable } from "../ai/acpExecutables";
 import { checkGrokPermissionNeutralization } from "../ai/grokPermissionPreflight";
 import { isAcpAuthError, recordAcpAuthProbeResult } from "../ai/acpAuthProbe";
+import { AcpConnectionClosedError } from "./acpHost/acpConnection";
+import type { ActiveChatWatch } from "../prs/prChatWatchStore";
+import { envRequiresPrivateAcpProcess } from "./acpHost/acpSessionPool";
 import {
   acpAgentErrorText,
   acpDialectFor,
@@ -2093,6 +2103,7 @@ import {
 } from "./cursorModelSelection";
 import { discoverDroidSdkModelDescriptors } from "./droidModelsDiscovery";
 import {
+  PI_APPROVAL_ALLOW,
   createPiSdkEventMapperState,
   mapPiSdkEventToChatEvents,
   mapPiSdkRunResultToDoneEvent,
@@ -2142,7 +2153,7 @@ import {
   normalizeLaneBranchVarValues,
   renderConfiguredLaneBranch,
 } from "../../../shared/laneBranchName";
-import { isFreeModelId } from "../../../shared/freeModels";
+import { freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
 import type { ResolveLaneBranchVarsArgs, ResolveLaneBranchVarsResult } from "../../../shared/types/lanes";
 import { createStatusLineStaleRegen } from "./statusLineStaleCheck";
 import {
@@ -2419,6 +2430,12 @@ import {
   readClaudeAllowRules,
 } from "./claudeToolGate";
 import {
+  matchAcpDaexOwnMcpTool,
+  normalizeDaexOwnMcpServerName,
+  parseDaexOwnMcpToolName,
+  type DaexOwnMcpServerName,
+} from "./daexOwnMcpTool";
+import {
   codexApprovalAutoAccepts,
   permissionPolicyDeniesByFallback,
   codexApprovalPathStaysWithinRoot,
@@ -2549,6 +2566,43 @@ const HOST_SESSION_CONFIG_SURFACE: AgentChatSession["surface"] = "personal";
 function hostSessionConfigApplies(surface: AgentChatSession["surface"] | undefined): boolean {
   return (surface ?? "work") === HOST_SESSION_CONFIG_SURFACE;
 }
+
+const CTO_READ_ONLY_TOOL_RE = /^(?:get|list|read|search|inspect|gitGet|gitList|gitStatus$|gitStashList$|simulate(?:Automation|Merge)$|runConflictPrediction$)/;
+
+function ctoToolAnnotationsFor(name: string): LocalHttpMcpToolAnnotations | undefined {
+  return CTO_READ_ONLY_TOOL_RE.test(name) ? { readOnlyHint: true } : undefined;
+}
+
+/**
+ * Hard advertised-tool caps for HTTP MCP providers that inject every tool
+ * eagerly against 128-tool model caps (leaving headroom for built-in tools
+ * and other MCP servers while keeping `callCtoTool` reachable for all 155).
+ */
+const CTO_HTTP_MCP_COMPACT_MAX_TOOLS: Readonly<Partial<Record<AgentChatProvider, number>>> = {
+  copilot: 98,
+  opencode: 104,
+  pi: 100,
+  muse: 100,
+  qwen: 100,
+  kimi: 100,
+  grok: 100,
+  devin: 100,
+};
+
+/** Built-in OpenCode file/shell permission actions that must never match as DAEX MCP tools. */
+const OPENCODE_NON_MCP_ACTIONS: ReadonlySet<string> = new Set([
+  "edit",
+  "write",
+  "shell",
+  "bash",
+  "external_directory",
+  "patch",
+  "delete",
+  "read",
+  "glob",
+  "grep",
+  "webfetch",
+]);
 
 /** Sessions already warned about, so a rehydrate loop cannot repeat the line. */
 const hostSessionConfigDropWarned = new Set<string>();
@@ -3221,6 +3275,10 @@ type DeferredChildNote = {
 
 function childNoteId(sender: string, key: string): string {
   return "child-note:" + createHash("sha256").update(JSON.stringify([sender, key])).digest("hex");
+}
+
+function reportChatProviderFailure(managed: ManagedChatSession, ...failure: Parameters<typeof reportProviderRuntimeFailure>): void {
+  if (!managed.closed && !managed.deleted) reportProviderRuntimeFailure(...failure);
 }
 
 function rememberChildNote(managed: ManagedChatSession, event: AgentChatEvent): void {
@@ -4950,6 +5008,41 @@ async function replyToOpenCodePendingApproval(
  * agent loop idles, delivering every steered or queued message on the way, so
  * the turn spans all of them.
  */
+/**
+ * OpenCode Zen's free tier (`opencode_zen_free`) can hit sustained 429s where
+ * OpenCode's AI SDK would otherwise keep retrying for hours. Cap total retry
+ * attempts and wall-clock wait so the user gets a quick failure card with a
+ * 1-click "Switch free model" action instead of a multi-hour spinner.
+ */
+const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_RETRIES = 3;
+const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_WAIT_MS = 75_000;
+const OPENCODE_ZEN_FREE_INTERRUPT_TIMEOUT_MS = 5_000;
+const OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL = "opencode_zen_free_rate_limited";
+const OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL = "opencode_zen_free_allowance";
+
+class OpenCodeZenFreeRateLimitCappedError extends Error {
+  readonly modelDisplayName: string;
+  constructor(modelDisplayName: string) {
+    super(
+      `${modelDisplayName} is busy right now (OpenCode Zen free tier rate limit). Switch to another free model or retry in a moment.`,
+    );
+    this.name = "OpenCodeZenFreeRateLimitCappedError";
+    this.modelDisplayName = modelDisplayName;
+  }
+}
+
+function isOpenCodeRateLimitRetryError(
+  error: { type?: unknown; message?: unknown; status?: unknown } | null | undefined,
+): boolean {
+  if (!error) return false;
+  if (error.status === 429) return true;
+  if (typeof error.type === "string" && error.type.toLowerCase() === "provider.rate-limit") return true;
+  const message = typeof error.message === "string" ? error.message : "";
+  if (!message) return false;
+  return classifyProviderRetryCause(message) === "rate_limit"
+    || /\b429\b|rate[- ]?limit|too many requests/i.test(message);
+}
+
 type OpenCodeActiveTurn = {
   turnId: string;
   mapper: OpenCodeTurnMapper;
@@ -4967,6 +5060,14 @@ type OpenCodeActiveTurn = {
    * server snapshot taken before this cannot say the turn ended.
    */
   admittedAt: number | null;
+  /** First 429 retry timestamp on an `opencode_zen_free` turn (cleared once progress resumes). */
+  zenFreeRateLimitFirstAt?: number | null;
+  /** Number of 429 retries seen during the current stall on an `opencode_zen_free` turn. */
+  zenFreeRateLimitCount?: number;
+  /** Cap timer that stops multi-hour 429 retry loops on `opencode_zen_free`. */
+  zenFreeRateLimitTimer?: ReturnType<typeof setTimeout> | null;
+  /** True while the rate-limit cap is stopping the OpenCode execution before settling the turn. */
+  zenFreeRateLimitCapping?: boolean;
   /** Resolves when the turn has been settled (done emitted). */
   settled: Promise<void>;
   settle: () => void;
@@ -8341,6 +8442,8 @@ type PendingTranscriptWrite = {
   chunks: Buffer[];
   timer: NodeJS.Timeout | null;
   onTailHealed?: (details: { path: string; priorSize: number }) => void;
+  allLiveBroadcast: boolean;
+  maxSeq: number;
 };
 
 const pendingTranscriptWrites = new Map<string, PendingTranscriptWrite>();
@@ -8352,6 +8455,103 @@ const checkedTranscriptTails = new Set<string>();
  * as the process runs; a later append that lands does not bring it back.
  */
 const failedTranscriptAppends = new Set<string>();
+
+/**
+ * Per-file live transcript flush state (keyed by `pathKey` for Windows
+ * case-insensitivity). Tracks monotonic `queuedSeq` / `flushedSeq` alongside
+ * the contiguous byte range `[startOffset, endOffset]` exclusively appended by
+ * live-broadcast flushes so `syncHostService.pumpChatEvents` never skips
+ * pending debounced writes, partial catch-up reads, or non-broadcast writes.
+ */
+export type KnownLiveTranscriptFlushState = {
+  range: { startOffset: number; endOffset: number } | null;
+  queuedSeq: number;
+  flushedSeq: number;
+};
+
+const KNOWN_LIVE_TRANSCRIPT_FLUSH_MAX = 512;
+let nextTranscriptWriteSeq = 0;
+const knownLiveTranscriptFlushStates = new Map<string, KnownLiveTranscriptFlushState>();
+
+function touchLiveTranscriptFlushState(normalizedPath: string): KnownLiveTranscriptFlushState {
+  const key = pathKey(normalizedPath);
+  const existing = knownLiveTranscriptFlushStates.get(key);
+  if (existing) {
+    knownLiveTranscriptFlushStates.delete(key);
+    knownLiveTranscriptFlushStates.set(key, existing);
+    return existing;
+  }
+  const created: KnownLiveTranscriptFlushState = {
+    range: null,
+    queuedSeq: 0,
+    flushedSeq: 0,
+  };
+  knownLiveTranscriptFlushStates.set(key, created);
+  if (knownLiveTranscriptFlushStates.size > KNOWN_LIVE_TRANSCRIPT_FLUSH_MAX) {
+    let evictedKey: string | undefined;
+    for (const [candidateKey, candidate] of knownLiveTranscriptFlushStates) {
+      if (candidate.flushedSeq >= candidate.queuedSeq) {
+        evictedKey = candidateKey;
+        break;
+      }
+    }
+    const targetKey = evictedKey ?? knownLiveTranscriptFlushStates.keys().next().value;
+    if (targetKey !== undefined) knownLiveTranscriptFlushStates.delete(targetKey);
+  }
+  return created;
+}
+
+function recordLiveTranscriptQueued(normalizedPath: string, seq: number, liveBroadcast: boolean): void {
+  const state = touchLiveTranscriptFlushState(normalizedPath);
+  if (seq > state.queuedSeq) state.queuedSeq = seq;
+  if (!liveBroadcast) state.range = null;
+}
+
+function recordLiveTranscriptFlush(
+  normalizedPath: string,
+  sizeBefore: number,
+  sizeAfter: number,
+  batchMaxSeq: number,
+  allLiveBroadcast: boolean,
+): void {
+  const state = touchLiveTranscriptFlushState(normalizedPath);
+  if (batchMaxSeq > state.flushedSeq) state.flushedSeq = batchMaxSeq;
+  if (!allLiveBroadcast) {
+    state.range = null;
+    return;
+  }
+  if (state.range && state.range.endOffset === sizeBefore) {
+    state.range = {
+      startOffset: state.range.startOffset,
+      endOffset: sizeAfter,
+    };
+  } else {
+    state.range = {
+      startOffset: sizeBefore,
+      endOffset: sizeAfter,
+    };
+  }
+}
+
+function invalidateLiveTranscriptFlushRange(normalizedPath: string, settledSeq?: number): void {
+  const key = pathKey(normalizedPath);
+  const existing = knownLiveTranscriptFlushStates.get(key);
+  if (!existing) return;
+  existing.range = null;
+  if (settledSeq !== undefined && settledSeq > existing.flushedSeq) {
+    existing.flushedSeq = settledSeq;
+  }
+}
+
+function readKnownLiveTranscriptFlushState(filePath: string): KnownLiveTranscriptFlushState | null {
+  const state = knownLiveTranscriptFlushStates.get(pathKey(normalizeTranscriptWritePath(filePath)));
+  if (!state) return null;
+  return {
+    range: state.range ? { startOffset: state.range.startOffset, endOffset: state.range.endOffset } : null,
+    queuedSeq: state.queuedSeq,
+    flushedSeq: state.flushedSeq,
+  };
+}
 
 /** True once every queued append to this file has landed. */
 function transcriptWritesSettled(filePath: string): boolean {
@@ -8409,13 +8609,23 @@ function flushQueuedTranscriptWrite(
           // A missing or unreadable prior file needs no healing.
         }
       }
+      const priorStat = await fs.promises.stat(normalizedPath).catch(() => null);
+      const sizeBefore = priorStat?.size ?? 0;
       await fs.promises.appendFile(normalizedPath, chunk);
+      recordLiveTranscriptFlush(
+        normalizedPath,
+        sizeBefore,
+        sizeBefore + chunk.byteLength,
+        pending.maxSeq,
+        pending.allLiveBroadcast,
+      );
       // Only mark the tail verified once the append actually landed. A partial
       // append that threw (e.g. ENOSPC) can leave the file without a trailing
       // newline, so the next flush must re-check and heal it.
       checkedTranscriptTails.add(normalizedPath);
     } catch (error) {
       failedTranscriptAppends.add(normalizedPath);
+      invalidateLiveTranscriptFlushRange(normalizedPath, pending.maxSeq);
       // Transcript persistence is best effort; callers still receive live events.
       if (options?.throwOnError) throw error;
     }
@@ -8462,6 +8672,7 @@ async function runWithTranscriptFileLock<T>(
     return await operation();
   } finally {
     checkedTranscriptTails.delete(normalizedPath);
+    invalidateLiveTranscriptFlushRange(normalizedPath);
     release();
   }
 }
@@ -8483,15 +8694,25 @@ function queueTranscriptWrite(
   filePath: string,
   chunk: Buffer | string,
   onTailHealed?: (details: { path: string; priorSize: number }) => void,
+  options?: { liveBroadcast?: boolean },
 ): void {
   if (!filePath.trim().length) return;
   const normalizedPath = normalizeTranscriptWritePath(filePath);
+  const liveBroadcast = options?.liveBroadcast === true;
+  const writeSeq = ++nextTranscriptWriteSeq;
+  recordLiveTranscriptQueued(normalizedPath, writeSeq, liveBroadcast);
   let pending = pendingTranscriptWrites.get(normalizedPath);
   if (!pending) {
-    pending = { chunks: [], timer: null, onTailHealed };
+    pending = { chunks: [], timer: null, onTailHealed, allLiveBroadcast: liveBroadcast, maxSeq: writeSeq };
     pendingTranscriptWrites.set(normalizedPath, pending);
-  } else if (!pending.onTailHealed && onTailHealed) {
-    pending.onTailHealed = onTailHealed;
+  } else {
+    if (!pending.onTailHealed && onTailHealed) {
+      pending.onTailHealed = onTailHealed;
+    }
+    if (!liveBroadcast) {
+      pending.allLiveBroadcast = false;
+    }
+    pending.maxSeq = writeSeq;
   }
   pending.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8"));
   if (pending.timer) return;
@@ -9608,6 +9829,24 @@ function reasoningSettingsFromTarget(
   };
 }
 
+function isCopilotAutoDescriptor(descriptor?: ModelDescriptor | null): boolean {
+  return descriptor?.providerModelId === "auto" || descriptor?.id === "github-copilot/auto";
+}
+
+function validateCopilotReasoningEffortForDescriptor(
+  effort: string | null | undefined,
+  descriptor?: ModelDescriptor | null,
+): string | null {
+  const normalized = normalizeReasoningEffort(effort);
+  if (!normalized) return null;
+  if (isCopilotAutoDescriptor(descriptor)) return null;
+  if (descriptor?.reasoningTiers?.length) {
+    return descriptor.reasoningTiers.includes(normalized) ? normalized : null;
+  }
+  if (descriptor?.capabilities.reasoning === false) return null;
+  return validateReasoningEffortForDescriptor("codex", normalized, descriptor);
+}
+
 /**
  * The one effort-validation decision for every session path: the preset's
  * source ladder when there is one, else the harness/descriptor's own ladder.
@@ -9619,6 +9858,10 @@ function validateSessionReasoningEffort(args: {
   tiers?: readonly string[] | null;
 }): string | null {
   const normalized = normalizeReasoningEffort(args.effort);
+  // Copilot SDK rejects any reasoningEffort when using the "auto" model.
+  if (args.provider === "copilot" && isCopilotAutoDescriptor(args.descriptor)) {
+    return null;
+  }
   if (args.tiers?.length) {
     return validateReasoningEffortForTiers(normalized, args.tiers, args.provider);
   }
@@ -9627,6 +9870,9 @@ function validateSessionReasoningEffort(args: {
   }
   if (args.provider === "claude") {
     return validateReasoningEffortForDescriptor("claude", normalized, args.descriptor);
+  }
+  if (args.provider === "copilot") {
+    return validateCopilotReasoningEffortForDescriptor(normalized, args.descriptor);
   }
   if (RUNTIME_EFFORT_PROVIDERS.has(args.provider)) {
     return validateRuntimeReasoningEffortForDescriptor(normalized, args.descriptor);
@@ -12981,7 +13227,10 @@ function applyLegacyPermissionModeToNativeControls(
     return;
   }
 
-  if (session.provider === "pi") return;
+  if (session.provider === "pi") {
+    delete session.interactionMode;
+    return;
+  }
 
   if (session.provider === "copilot") {
     // Without this a Copilot chat launched from the legacy mode (the CTO is
@@ -12995,6 +13244,7 @@ function applyLegacyPermissionModeToNativeControls(
     // Overwrite, never fill: this runs when the caller explicitly changed
     // `permissionMode`, so a stale `full-auto` from an earlier request has to
     // clear rather than outlive the mode that set it.
+    delete session.interactionMode;
     session.opencodePermissionMode = legacyPermissionModeToOpenCodePermissionMode(mode, session.provider);
     session.cursorModeId = legacyPermissionModeToCursorModeId(mode);
     return;
@@ -13004,6 +13254,7 @@ function applyLegacyPermissionModeToNativeControls(
     const devinMode = devinPermissionModeFromLegacyPermissionMode(mode, "chat");
     if (devinMode) session.devinPermissionMode = devinMode;
   }
+  delete session.interactionMode;
   session.opencodePermissionMode = legacyPermissionModeToOpenCodePermissionMode(mode, session.provider);
 }
 
@@ -14791,7 +15042,7 @@ export function createAgentChatService(args: {
   laneService: ReturnType<typeof createLaneService>;
   sessionService: ReturnType<typeof createSessionService>;
   /** This machine's live PR watches by chat, for the Work row. One read per chat listing. */
-  listActivePrWatches?: () => ReadonlyMap<string, SessionActivePrWatch>;
+  listActivePrWatches?: () => ReadonlyMap<string, ActiveChatWatch>;
   processRegistry?: ProcessRegistryService | null;
   /** The installed machine brain's pid when it is live on this project. */
   machineBrainPid?: () => number | null;
@@ -15297,7 +15548,7 @@ export function createAgentChatService(args: {
       if (!support || support.unsupportedTransports.includes("stdio")) return null;
       return {
         servers: hasActiveComposioApps(adeHome, { machineKey, isCloud, isPersonalChat: true })
-          ? { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(undefined, { isPersonalChat: true }) }
+          ? { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(undefined, { isPersonalChat: true, adeHome }) }
           : {},
         gaps: [],
         withheld: [],
@@ -15560,6 +15811,44 @@ export function createAgentChatService(args: {
       }
     }
     return out;
+  };
+
+  /**
+   * Whether `server` (`daex-cto` or `daex-apps`) is a DAEX-managed MCP server
+   * genuinely launched on this session that may auto-approve without a generic
+   * harness permission card (when no host `permissionPolicy` overrides it).
+   */
+  const canAutoApproveDaexOwnMcpServer = (
+    managed: ManagedChatSession,
+    server: DaexOwnMcpServerName,
+    options?: { readOnly?: boolean },
+  ): boolean => {
+    if (server === CTO_MCP_SERVER_NAME) {
+      return Boolean(managed.httpMcpServers.cto);
+    }
+    if (managed.session.sideChatParentSessionId) return false;
+    if (
+      options?.readOnly === true
+      || managed.session.permissionMode === "plan"
+      || managed.session.interactionMode === "plan"
+    ) {
+      return false;
+    }
+    if (
+      managed.session.mcpServers
+      && Object.keys(managed.session.mcpServers).some(
+        (key) => normalizeDaexOwnMcpServerName(key) === DAEX_APPS_MCP_SERVER_NAME,
+      )
+    ) {
+      return false;
+    }
+    const launched = mcpRegistryLaunchedBySession.get(managed);
+    const launchedApps = Boolean(
+      launched
+      && launched.epoch === runtimeTeardownEpoch(managed)
+      && launched.passed.has(DAEX_APPS_MCP_SERVER_NAME),
+    );
+    return launchedApps || Boolean(bridgeCredentials.get(managed)?.["\u0000apps"]);
   };
 
   /**
@@ -17105,8 +17394,8 @@ export function createAgentChatService(args: {
   }>();
   const readFileStatStamp = (filePath: string): string | null => {
     try {
-      const st = fs.statSync(filePath);
-      return `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+      const st = fs.statSync(filePath, { bigint: true });
+      return `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
     } catch {
       return null;
     }
@@ -18798,9 +19087,16 @@ export function createAgentChatService(args: {
     }
 
     // ── EnterPlanMode interception ──
-    // Sync ADE session state when the SDK enters plan mode mid-session so
-    // the permission-mode picker in the UI stays in sync.
+    // Identity-pinned sessions (CTO / scouts) run at full access so their
+    // `daex-cto` operator tools stay usable; refuse EnterPlanMode before the
+    // plan-mode fence can lock out replyNow/react/noReply/listLanes.
     if (toolName === "EnterPlanMode") {
+      if (isPrimaryPinnedIdentity(managed.session.identityKey)) {
+        return {
+          behavior: "deny",
+          message: "This session is pinned to full access and cannot enter plan mode. Continue directly using your operator tools.",
+        };
+      }
       runtime.appliedPermissionMode = null;
       if (managed.session.permissionMode !== "plan") {
         applyClaudePlanModeTransition(managed.session, "plan");
@@ -19503,7 +19799,11 @@ export function createAgentChatService(args: {
         ...(managed
           ? {
               onToolPackLoaded: (pack: CtoToolPack) => {
+                const added = !managed.ctoToolPacks.has(pack);
                 managed.ctoToolPacks.add(pack);
+                if (added) {
+                  claudeSdkMcpRefreshers.get(managed)?.cto?.();
+                }
               },
               loadedToolPacks: () => managed.ctoToolPacks,
               // Destructive CTO tools raise the SAME approval card an agent's
@@ -21616,7 +21916,9 @@ export function createAgentChatService(args: {
     return { ...chatLogStateFacts.read(metadataPathFor(trimmedId), () => {
       let persisted: PersistedChatState | null = null;
       try {
-        persisted = readPersistedState(trimmedId, undefined, { cacheText: false });
+        // Read-only: must never force a synchronous flush of pending coalesced
+        // metadata writes. Pending in-memory payloads are served directly.
+        persisted = readPersistedStateReadOnly(trimmedId);
       } catch {
         persisted = null;
       }
@@ -21625,7 +21927,7 @@ export function createAgentChatService(args: {
           historyGeneration: normalizeHistoryGeneration(persisted?.historyGeneration),
           maxSequence: resolveRehydratedEventSequence(0, persisted?.eventSequence),
         },
-        cacheable: persisted !== null,
+        cacheable: persisted !== null && !pendingCoalescedPersists.has(trimmedId),
       };
     }) };
   };
@@ -22058,7 +22360,7 @@ export function createAgentChatService(args: {
   const persistCtoModelPreference = (
     managed: ManagedChatSession,
     modelId: string,
-    policy: Pick<SessionUpdatePolicy, "keepsChain">,
+    policy: Pick<SessionUpdatePolicy, "keepsChain"> & { routeChanged?: boolean },
   ): void => {
     const scoutState = managed.session.identityKey === "cto" ? scoutServicesForManaged(managed).state : null;
     if (!scoutState) return;
@@ -22075,6 +22377,23 @@ export function createAgentChatService(args: {
       const nextProvider = managed.session.provider;
       const nextModel = managed.session.model;
       const nextReasoning = managed.session.reasoningEffort ?? null;
+      const nextPresetId = managed.session.presetId?.trim() || null;
+      const nextCredentialId = !nextPresetId ? (managed.session.credentialId?.trim() || null) : null;
+      // A reasoning-only or Copilot-tier update on a live session whose route
+      // lags behind a newer saved preference (for example saved while the
+      // session was active) must not overwrite that newer saved preset or
+      // credential route.
+      const savedRouteDiffers = Boolean(
+        prefs
+        && (
+          (prefs.modelId ? prefs.modelId !== modelId : (prefs.model !== nextModel || foldCtoPreferenceProvider(prefs.provider) !== nextProvider))
+          || (prefs.presetId?.trim() || null) !== nextPresetId
+          || (prefs.credentialId?.trim() || null) !== nextCredentialId
+        ),
+      );
+      if (!policy.routeChanged && savedRouteDiffers) {
+        return;
+      }
       // Copilot's context window is part of the pick; on another provider the
       // preference has none (the identity normalizer drops it).
       const nextContextTier = nextProvider === "copilot" ? managed.session.copilotContextTier ?? "default" : null;
@@ -22089,6 +22408,8 @@ export function createAgentChatService(args: {
         && prefs.model === nextModel
         && prefs.modelId === modelId
         && (prefs.reasoningEffort ?? null) === nextReasoning
+        && (prefs.presetId?.trim() || null) === nextPresetId
+        && (prefs.credentialId?.trim() || null) === nextCredentialId
         && (nextContextTier == null || (prefs.copilotContextTier ?? "default") === nextContextTier)
         && (!onAuto || (prefs.copilotAutoTier ?? null) === nextAutoTier)
       ) {
@@ -22100,6 +22421,8 @@ export function createAgentChatService(args: {
           model: nextModel,
           modelId,
           reasoningEffort: nextReasoning,
+          presetId: nextPresetId,
+          credentialId: nextCredentialId,
           ...(nextContextTier ? { copilotContextTier: nextContextTier } : {}),
           // Undefined clears a saved tier (the merge keeps the key's value).
           ...(onAuto ? { copilotAutoTier: nextAutoTier ?? undefined } : {}),
@@ -24580,6 +24903,26 @@ export function createAgentChatService(args: {
     requestId: string,
     payload: PiSdkUiRequestPayload,
   ): void => {
+    if (payload.origin === "approval" && payload.sourceId) {
+      const daexOwnMcp = parseDaexOwnMcpToolName(payload.sourceId);
+      if (daexOwnMcp) {
+        const hostPolicy = managed.session.permissionPolicy ?? null;
+        if (hostPolicy) {
+          const verdict = evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool);
+          if (verdict === "deny") {
+            runtime.sdk.respondToUi(requestId, { ok: false });
+            return;
+          }
+          if (verdict === "allow") {
+            runtime.sdk.respondToUi(requestId, { ok: true, value: PI_APPROVAL_ALLOW });
+            return;
+          }
+        } else if (canAutoApproveDaexOwnMcpServer(managed, daexOwnMcp.server)) {
+          runtime.sdk.respondToUi(requestId, { ok: true, value: PI_APPROVAL_ALLOW });
+          return;
+        }
+      }
+    }
     const request = piUiRequestToPendingInput(requestId, payload, runtime.activeTurnId ?? null);
     let answered = false;
     managed.localPendingInputs.set(requestId, {
@@ -25219,6 +25562,14 @@ export function createAgentChatService(args: {
               servers: broken,
               statuses: broken.map((name) => byName.get(name) ?? null),
             });
+            if (managed.session.identityKey === "cto" && broken.includes(CTO_MCP_SERVER_NAME)) {
+              emitChatEvent(managed, {
+                type: "system_notice",
+                noticeKind: "warning",
+                severity: "warning",
+                message: `DAEX operator tools (${CTO_MCP_SERVER_NAME}) could not attach in OpenCode. Restart this session to retry.`,
+              });
+            }
           }
         })
         .catch(() => {});
@@ -25344,11 +25695,14 @@ export function createAgentChatService(args: {
     // also gets no registry servers, so it gets no MCP at all.
     const userConfig = !chatMcpTarget(managed).ignoresUserMcp && !isEmbeddedPersonalSession(managed.session);
     if (userConfig) return { approval: mcpPolicy === "ask", userConfig };
-    // An embedder's own servers still reach a strict chat: Pi's MCP support
-    // runs with the user's config loader emptied (`piMcpConfigLoader`).
+    // An embedder's own servers — and DAEX's own tool-set leases (the CTO's) —
+    // still reach a strict/light chat: Pi's MCP support runs with the user's
+    // config loader emptied (`piMcpConfigLoader`).
     const hasCallerServers = Object.keys(managed.session.mcpServers ?? {}).length > 0
       && !managed.session.sideChatParentSessionId;
-    return hasCallerServers ? { approval: mcpPolicy === "ask", userConfig: false } : undefined;
+    const hasAdeLeases = !managed.session.sideChatParentSessionId
+      && (managed.session.identityKey === "cto" || Boolean(managed.httpMcpServers.cto));
+    return hasCallerServers || hasAdeLeases ? { approval: mcpPolicy === "ask", userConfig: false } : undefined;
   };
 
   /**
@@ -28015,7 +28369,14 @@ export function createAgentChatService(args: {
     scope?: SummaryCallScope,
     options?: { primaryOnly?: boolean },
   ): PersistedChatState | null => {
-    flushCoalescedPersist(sessionId);
+    // Serve pending coalesced metadata directly from memory instead of flushing
+    // synchronously to disk — otherwise 1 Hz roster rebuilds and list polls
+    // defeat write coalescing on every active chat. Write boundaries,
+    // `readPersistedState`, and shutdown still flush coalesced persists.
+    const pending = pendingCoalescedPersists.get(sessionId);
+    if (pending && !pending.managed.deleted && !pending.managed.draftWarm) {
+      return hydratePersistedChatStateRecord(sessionId, pending.payload, scope);
+    }
     const filePath = metadataPathFor(sessionId);
     const fact = persistedReadOnlyStateFacts.read(filePath, () => {
       // Read the primary file directly so a cache miss costs ONE stat (inside
@@ -28126,7 +28487,13 @@ export function createAgentChatService(args: {
     owner: ChatRuntimeOwner | null,
   ): ChatRuntimeOwnershipDecision => decideChatRuntimeOwnership({
     owner,
-    self: { brainId: brainInstanceId, pid: processRegistry?.pid ?? process.pid, startedAt: processRegistry?.startedAt ?? null, adeHome: brainAdeHome },
+    self: {
+      brainId: brainInstanceId,
+      pid: processRegistry?.pid ?? process.pid,
+      startedAt: processRegistry?.startedAt ?? null,
+      adeHome: brainAdeHome,
+      socketPath: runtimeSocketPath ?? null,
+    },
     isProcessIdentityLive: (pid, startedAt) =>
       processRegistry?.isProcessIdentityLive(pid, startedAt) ?? false,
   });
@@ -28460,7 +28827,9 @@ export function createAgentChatService(args: {
   const takeChatRuntimeOrRefuse = (sessionId: string, action: string): Promise<void> | void => {
     const owner = requestChatRuntimeRelease ? liveForeignChatRuntimeOwner(sessionId) : null;
     const socketPath = owner?.socketPath;
-    if (!owner || !socketPath || !requestChatRuntimeRelease) {
+    // Never dial our own socket (e.g. a predecessor brain that previously owned
+    // the same socket path): asking ourselves for a release cannot clear its stamp.
+    if (!owner || !socketPath || !requestChatRuntimeRelease || (runtimeSocketPath && sameSocketEndpoint(socketPath, runtimeSocketPath))) {
       assertChatRuntimeOwnedHere(sessionId, action);
       return;
     }
@@ -28703,7 +29072,7 @@ export function createAgentChatService(args: {
   const writeTranscript = (
     managed: ManagedChatSession,
     envelope: AgentChatEventEnvelope,
-    options?: { deferFlush?: boolean },
+    options?: { deferFlush?: boolean; liveBroadcast?: boolean },
   ): void => {
     // Only the dedicated chat transcript is written. The session row's legacy
     // `<id>.chat.jsonl` (`managed.transcriptPath`) used to receive a second,
@@ -28717,14 +29086,14 @@ export function createAgentChatService(args: {
   const writeChatTranscriptLine = (
     sessionId: string,
     envelope: AgentChatEventEnvelope,
-    options?: { deferFlush?: boolean },
+    options?: { deferFlush?: boolean; liveBroadcast?: boolean },
   ): number => {
     try {
       const transcriptFile = path.join(chatTranscriptsDir, `${sessionId}.jsonl`);
       const line = `${JSON.stringify(envelope)}\n`;
       queueTranscriptWrite(transcriptFile, line, (details) => {
         logger.warn("agent_chat.transcript_tail_healed", details);
-      });
+      }, { liveBroadcast: options?.liveBroadcast === true });
       if (envelope.event.type === "user_message" && !options?.deferFlush) {
         flushQueuedTranscriptWrite(transcriptFile);
       }
@@ -32059,7 +32428,7 @@ export function createAgentChatService(args: {
           sequence,
         };
 
-    writeTranscript(managed, storedEnvelope);
+    writeTranscript(managed, storedEnvelope, { liveBroadcast: true });
     recordChatEventInHistory(storedEnvelope);
     // The person's own words reached the CTO chat (a scheduled wake, an agent
     // relay or a continuation ADE wrote is not one).
@@ -37091,6 +37460,24 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Builds the advertised CTO tool map sized for the session's HTTP MCP
+   * provider. Antigravity, Cursor, and Droid receive all 155 tools (Antigravity
+   * splits them into 20 eager + 135 native `Lazy:` via per-tool `_meta`);
+   * providers that inject every tool eagerly against 128-tool model caps
+   * (Copilot, OpenCode, Pi, Muse, non-Antigravity ACP) receive the compact
+   * set (<= 89 initial tools + `callCtoTool` dispatcher) so zero tools are
+   * silently dropped and no API cap is breached.
+   */
+  const createCtoHttpMcpToolMap = (managed: ManagedChatSession): CtoOperatorToolMap | null => {
+    const runtimeTools = createCtoRuntimeToolMap(managed);
+    if (!runtimeTools) return null;
+    const maxTools = CTO_HTTP_MCP_COMPACT_MAX_TOOLS[managed.session.provider];
+    return maxTools !== undefined
+      ? filterCtoCompactAdvertisedTools(runtimeTools, managed.ctoToolPacks, { maxTools })
+      : applyCtoToolPackVisibility(runtimeTools, managed.ctoToolPacks);
+  };
+
+  /**
    * The runtime tool sets ADE can register on a chat session. Each HTTP MCP
    * lease carries exactly one of them, so they get distinct server names,
    * distinct Codex namespaces, and distinct lease slots.
@@ -37100,11 +37487,13 @@ export function createAgentChatService(args: {
       serverName: CTO_MCP_SERVER_NAME,
       codexNamespace: CTO_CODEX_TOOL_NAMESPACE,
       buildTools: (managed: ManagedChatSession) => createCtoAdvertisedToolMap(managed),
+      buildHttpTools: (managed: ManagedChatSession) => createCtoHttpMcpToolMap(managed),
     },
   } as const;
 
   type HttpMcpToolSet = keyof typeof HTTP_MCP_TOOL_SETS;
   const HTTP_MCP_TOOL_SET_KEYS = Object.keys(HTTP_MCP_TOOL_SETS) as HttpMcpToolSet[];
+  const claudeSdkMcpRefreshers = new WeakMap<ManagedChatSession, Partial<Record<HttpMcpToolSet, () => void>>>();
 
   const ensureHttpMcpServer = async (
     managed: ManagedChatSession,
@@ -37112,25 +37501,40 @@ export function createAgentChatService(args: {
   ): Promise<HttpMcpLease | null> => {
     const existing = managed.httpMcpServers[toolSet];
     if (existing) return existing;
-    const tools = HTTP_MCP_TOOL_SETS[toolSet].buildTools(managed);
-    if (!tools) return null;
+    const initialTools = HTTP_MCP_TOOL_SETS[toolSet].buildHttpTools(managed);
+    if (!initialTools) return null;
+    const buildLocalTools = (): LocalHttpMcpTool[] => {
+      const currentTools = HTTP_MCP_TOOL_SETS[toolSet].buildHttpTools(managed) ?? {};
+      const attachAntigravityMeta = toolSet === "cto" && managed.session.provider === "antigravity";
+      return Object.entries(currentTools).map(([name, toolDefinition]): LocalHttpMcpTool => {
+        const annotations = toolSet === "cto" ? ctoToolAnnotationsFor(name) : undefined;
+        const meta = attachAntigravityMeta ? antigravityMetaForCtoTool(name) : undefined;
+        return {
+          name,
+          description: toolDefinition.description,
+          inputSchema: droidMcpInputShapeForTool(toolDefinition),
+          ...(annotations ? { annotations } : {}),
+          ...(meta ? { meta } : {}),
+          handler: async (args) => {
+            const parsed = await toolDefinition.inputSchema.safeParseAsync(args);
+            if (!parsed.success) return parsed.error.message;
+            try {
+              return stringifyExecutableToolOutput(await executeAdeTool(toolDefinition, parsed.data));
+            } catch (error) {
+              return error instanceof Error ? error.message : String(error);
+            }
+          },
+        };
+      });
+    };
+    const instructions = toolSet === "cto" && managed.session.provider === "antigravity"
+      ? ANTIGRAVITY_CTO_INSTRUCTIONS
+      : undefined;
     const server = createLocalHttpMcpServer({
       name: HTTP_MCP_TOOL_SETS[toolSet].serverName,
       version: appVersion,
-      tools: Object.entries(tools).map(([name, toolDefinition]): LocalHttpMcpTool => ({
-        name,
-        description: toolDefinition.description,
-        inputSchema: droidMcpInputShapeForTool(toolDefinition),
-        handler: async (args) => {
-          const parsed = await toolDefinition.inputSchema.safeParseAsync(args);
-          if (!parsed.success) return parsed.error.message;
-          try {
-            return stringifyExecutableToolOutput(await executeAdeTool(toolDefinition, parsed.data));
-          } catch (error) {
-            return error instanceof Error ? error.message : String(error);
-          }
-        },
-      })),
+      ...(instructions ? { instructions } : {}),
+      getTools: buildLocalTools,
     });
     const config = await server.start();
     const lease: HttpMcpLease = { config, close: () => server.close() };
@@ -37196,6 +37600,7 @@ export function createAgentChatService(args: {
 
   /** Drops every HTTP MCP lease held by a session. All teardown paths use this. */
   const closeHttpMcpServers = (managed: ManagedChatSession): void => {
+    claudeSdkMcpRefreshers.delete(managed);
     const bridges = bridgeLeases.get(managed);
     bridgeLeases.delete(managed);
     bridgeCredentials.delete(managed);
@@ -37233,18 +37638,42 @@ export function createAgentChatService(args: {
     const specs: CodexDynamicToolSpec[] = [];
     for (const toolSet of HTTP_MCP_TOOL_SET_KEYS) {
       const { codexNamespace: namespace, buildTools } = HTTP_MCP_TOOL_SETS[toolSet];
+      if (toolSet === "cto") {
+        const runtimeTools = createCtoRuntimeToolMap(managed);
+        if (!runtimeTools) continue;
+        for (const [name, toolDefinition] of Object.entries(runtimeTools)) {
+          runtime.dynamicTools.set(codexDynamicToolKey(namespace, name), toolDefinition);
+        }
+        const supportsSearch = codexModelSupportsToolSearch(managed.session.model, {
+          hasCustomRoute: Boolean(managed.session.presetId?.trim() || managed.session.credentialId?.trim()),
+        });
+        if (supportsSearch) {
+          const advertised = applyCtoToolPackVisibility(runtimeTools, managed.ctoToolPacks);
+          specs.push(...buildCodexDynamicToolSpecs(
+            advertised,
+            namespace,
+            (_name, toolDefinition) => codexDeferCtoTool(toolDefinition, managed.ctoToolPacks),
+          ));
+        } else {
+          // Models without Codex `tool_search` (`gpt-5.4`, `gpt-5.3-codex`,
+          // `--via`/custom routes) silently drop `deferLoading: true` tools.
+          // Expose the compact eager set (`<= 89` core + `callCtoTool`) with
+          // `deferLoading: false` so every extension tool stays reachable and
+          // total tools stay safely under OpenAI's 128-tool cap.
+          const compact = filterCtoCompactAdvertisedTools(runtimeTools, managed.ctoToolPacks, { maxTools: 100 });
+          for (const [name, toolDefinition] of Object.entries(compact)) {
+            runtime.dynamicTools.set(codexDynamicToolKey(namespace, name), toolDefinition);
+          }
+          specs.push(...buildCodexDynamicToolSpecs(compact, namespace, () => false));
+        }
+        continue;
+      }
       const tools = buildTools(managed);
       if (!tools) continue;
       for (const [name, toolDefinition] of Object.entries(tools)) {
         runtime.dynamicTools.set(codexDynamicToolKey(namespace, name), toolDefinition);
       }
-      specs.push(...buildCodexDynamicToolSpecs(
-        tools,
-        namespace,
-        toolSet === "cto"
-          ? (_name, toolDefinition) => codexDeferCtoTool(toolDefinition, managed.ctoToolPacks)
-          : undefined,
-      ));
+      specs.push(...buildCodexDynamicToolSpecs(tools, namespace));
     }
     runtime.dynamicToolSpecs = specs;
     return runtime.dynamicToolSpecs;
@@ -37258,6 +37687,12 @@ export function createAgentChatService(args: {
     if (!tools) return null;
     // Query options are built after the query path loaded the SDK.
     const { createSdkMcpServer, tool: createClaudeSdkTool } = loadedClaudeSdk();
+    const isAlwaysLoaded = (toolDefinition: ExecutableTool): boolean => {
+      if (toolSet !== "cto") return true;
+      const packed = toolDefinition as Partial<CtoOperatorToolMap[string]>;
+      if (packed.alwaysLoad === true) return true;
+      return typeof packed.pack === "string" && managed.ctoToolPacks.has(packed.pack as CtoToolPack);
+    };
     const sdkTools = Object.entries(tools).map(([name, toolDefinition]) =>
       createClaudeSdkTool(
         name,
@@ -37297,17 +37732,65 @@ export function createAgentChatService(args: {
             };
           }
         },
-        { alwaysLoad: true },
+        { alwaysLoad: isAlwaysLoaded(toolDefinition) },
       ),
     );
     const server = createSdkMcpServer({
       name: HTTP_MCP_TOOL_SETS[toolSet].serverName,
       version: appVersion,
       tools: sdkTools,
-      alwaysLoad: true,
+      // Do NOT set server-level `alwaysLoad: true`: it ORs with per-tool
+      // `alwaysLoad` and forces all 56 extension-pack tools into every prompt.
+      // Per-tool `alwaysLoad` keeps core eager while deferring extension packs
+      // behind Claude's native ToolSearch.
       // The SDK's own cap sits above every ADE budget; ADE ends its waits.
       timeout: ADE_MCP_TRANSPORT_TIMEOUT_MS,
     });
+    const refreshers = claudeSdkMcpRefreshers.get(managed) ?? {};
+    refreshers[toolSet] = () => {
+      const updatedTools = HTTP_MCP_TOOL_SETS[toolSet].buildTools(managed);
+      if (!updatedTools) return;
+      const instance = (server as unknown as {
+        instance?: {
+          _registeredTools?: Record<string, { description?: string; _meta?: Record<string, unknown> }>;
+          sendToolListChanged?: () => void | Promise<void>;
+        };
+      }).instance;
+      if (!instance) return;
+      if (instance._registeredTools) {
+        for (const [name, def] of Object.entries(updatedTools)) {
+          const registered = instance._registeredTools[name];
+          if (!registered) continue;
+          registered.description = def.description;
+          const alwaysLoad = isAlwaysLoaded(def);
+          registered._meta = {
+            ...(registered._meta ?? {}),
+            "anthropic/alwaysLoad": alwaysLoad,
+          };
+        }
+      } else {
+        logger.warn("agent_chat.claude_cto_registered_tools_missing", {
+          sessionId: managed.session.id,
+          toolSet,
+        });
+      }
+      if (typeof instance.sendToolListChanged === "function") {
+        try {
+          void Promise.resolve(instance.sendToolListChanged()).catch((error: unknown) => {
+            logger.warn("agent_chat.claude_cto_tool_list_changed_failed", {
+              sessionId: managed.session.id,
+              error: getErrorMessage(error),
+            });
+          });
+        } catch (error) {
+          logger.warn("agent_chat.claude_cto_tool_list_changed_failed", {
+            sessionId: managed.session.id,
+            error: getErrorMessage(error),
+          });
+        }
+      }
+    };
+    claudeSdkMcpRefreshers.set(managed, refreshers);
     // ADE's tools can wait on a person, which must not look like a slow call.
     // The CLI reads this (0.3.319), but the SDK's types do not name it yet.
     return Object.assign(server, { disableAutoBackground: true });
@@ -40163,21 +40646,47 @@ export function createAgentChatService(args: {
 
     const statusCode = readStatusCode(error);
 
-    // An ADE Free Model refused by the account server (a 403 or 429 with a
-    // `free_models_*` code): the server's own sentence and its code, never the
-    // sign-in failure a 403 reads as below. The renderer shows the right line
-    // from the code (paused, locked) and asks the ad that lets a paused
-    // account run again.
+    // An ADE Free Model refused by the account server (a 403, 413, 424 or 429
+    // with a `free_models_*` code): the server's own sentence and its code,
+    // never the sign-in failure a 403 reads as below. Map rate-limit and
+    // network codes directly to their categories; keep plan/permission/424
+    // codes off `"auth"` so the renderer never shows an API-key card while
+    // `turnFailureKind` classifies `detail` (`free_models_*`) into its exact
+    // `TurnFailureKind` (`server_overloaded`, `plan`, `permission`, etc.).
     const freeModelsRefusal = adeFreeModelsRefusalOfError(error);
     if (freeModelsRefusal) {
       // A consent refusal names the setting that ends it, not "Retry" (the iPhone's card reads this).
       const presentation = freeModelsRefusal.code === "free_models_consent"
         ? adeFreeModelsConsentPresentation(freeModelsRefusal.message)
         : null;
+      const freeModelsCategory: "rate_limit" | "network" | "unknown" =
+        freeModelsRefusal.code === "free_models_limit"
+          ? "rate_limit"
+          : freeModelsRefusal.code === "free_models_unreachable"
+            ? "network"
+            : "unknown";
       return {
         message: freeModelsRefusal.message,
         detail: freeModelsRefusal.code,
-        errorInfo: { category: "unknown", provider: providerFamily, model: modelDisplayName, ...(presentation ? { presentation } : {}) },
+        errorInfo: { category: freeModelsCategory, provider: providerFamily, model: modelDisplayName, ...(presentation ? { presentation } : {}) },
+      };
+    }
+
+    if (error instanceof OpenCodeZenFreeRateLimitCappedError) {
+      const display = error.modelDisplayName || modelDisplayName;
+      return {
+        message: error.message,
+        detail: OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL,
+        errorInfo: {
+          category: "rate_limit",
+          provider: providerFamily,
+          model: display,
+          presentation: {
+            title: `${display} is rate-limited right now`,
+            body: "OpenCode Zen's free tier is busy and kept returning 429 rate limits.",
+            nextAction: "Switch to another free model to keep going, or retry in a moment.",
+          },
+        },
       };
     }
 
@@ -40189,6 +40698,7 @@ export function createAgentChatService(args: {
         message: usageLimit.kind === "free-allowance"
           ? `The free allowance for ${modelDisplayName} on OpenCode is used up. Pick another model, connect your own provider, or subscribe to OpenCode Go (https://opencode.ai/go) to keep going.`
           : usageLimit.message || `${modelDisplayName} reached its usage limit on OpenCode. Pick another model or check your OpenCode plan.`,
+        ...(usageLimit.kind === "free-allowance" ? { detail: OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL } : {}),
         errorInfo: { category: "rate_limit", provider: providerFamily, model: modelDisplayName },
       };
     }
@@ -44925,7 +45435,7 @@ export function createAgentChatService(args: {
       } else if (timeoutError) {
         markSessionIdleWithFreshCache(managed);
         const errorMessage = effectiveError instanceof Error ? effectiveError.message : String(effectiveError);
-        reportProviderRuntimeFailure("claude", errorMessage, {
+        reportChatProviderFailure(managed, "claude", errorMessage, {
           stderrTail: claudeSubprocessReaper.stderrTail(managed.session.id) ?? null,
         });
         emitChatEvent(managed, {
@@ -45002,7 +45512,7 @@ export function createAgentChatService(args: {
         } else if (!(runtime.sdkSessionId && isClaudeStaleSessionError(effectiveError))) {
           // A thread Claude no longer has (a restored or moved chat) is not
           // Claude failing: the recovery below opens a new thread.
-          reportProviderRuntimeFailure("claude", errorMessage, {
+          reportChatProviderFailure(managed, "claude", errorMessage, {
             stderrTail: claudeSubprocessReaper.stderrTail(managed.session.id) ?? null,
           });
         }
@@ -45461,8 +45971,8 @@ export function createAgentChatService(args: {
       : null;
     const promptText = [
       reconstructionContext.length ? reconstructionContext : null,
-      attachmentText,
       args.promptText,
+      attachmentText,
     ].filter((section): section is string => Boolean(section)).join("\n\n");
     return { promptText, consumedTurnContext };
   };
@@ -45619,7 +46129,7 @@ export function createAgentChatService(args: {
       if (result.status === "completed") {
         reportProviderRuntimeReady("claude");
       } else {
-        reportProviderRuntimeFailure("claude", result.state?.detail ?? result.state?.state ?? result.status);
+        reportChatProviderFailure(managed, "claude", result.state?.detail ?? result.state?.state ?? result.status);
       }
       const endSha = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
       if (endSha) {
@@ -45638,7 +46148,7 @@ export function createAgentChatService(args: {
       if (undispatchedTurnContext) restoreConsumedTurnContext(managed, undispatchedTurnContext);
       markSessionIdleWithFreshCache(managed);
       const errorMessage = error instanceof Error ? error.message : String(error);
-      reportProviderRuntimeFailure("claude", errorMessage);
+      reportChatProviderFailure(managed, "claude", errorMessage);
       emitChatEvent(managed, {
         type: "error",
         message: errorMessage,
@@ -46068,42 +46578,111 @@ export function createAgentChatService(args: {
       }
     }
 
-    // DAEX's own `daex-cto` operator tools are internal scout actions (replyNow,
-    // react, saveMemory, etc.) and never block a scout behind an approval card.
-    // Restrict strictly to non-mutating/MCP kinds (`undefined` or `"other"`) so
-    // execute/edit/delete/move/switch_mode calls can never match by title.
-    const ctoToolPattern = new RegExp(
-      `^(?:Run\\s+)?mcp_{1,2}${CTO_MCP_SERVER_NAME.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&")}_{1,2}[a-z0-9_]+$`,
-      "i",
-    );
-    const metaToolName = asRecord(pending.toolCall._meta)?.toolName;
-    const candidateToolName = typeof metaToolName === "string" && metaToolName.trim()
-      ? metaToolName.trim()
-      : String(pending.toolCall.title ?? "").trim();
-    const isOwnCtoMcpTool = Boolean(managed.httpMcpServers.cto)
-      && (!pending.toolCall.kind || pending.toolCall.kind === "other")
-      && !(pending.toolCall.locations?.length)
-      && !permissionPolicyDeniesByFallback(managed.session)
-      && ctoToolPattern.test(candidateToolName);
-    // Full access (whatever the dialect could be told server-side) or DAEX's
-    // own `daex-cto` operator tools. Answer the agent immediately and write no
-    // card: a card per call filled an Antigravity turn with dozens of bare
-    // "Accepted" rows (ADE-303). Transcripts saved before this hide those
-    // cards (`autoApproved` in chatTranscriptRows.ts). Only an allow is ever
-    // sent; a request that offers none still shows its card.
-    const autoAllow = isOwnCtoMcpTool
-      ? fullAccessAllowOption(acpProviderOptions(pending))
-      : fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
-    if (autoAllow) {
-      pending.select(autoAllow.id);
-      return;
+    // DAEX's own `daex-cto` operator tools (replyNow, react, remember, etc.)
+    // and `daex-apps` bridge (which raises its own approval cards) never block
+    // behind a generic ACP approval card across any dialect (Antigravity
+    // `call_mcp_tool` / `mcp_daex-cto_*`, Grok `daex-cto__*`, Qwen, Kimi, Devin).
+    // `matchAcpDaexOwnMcpTool` strictly refuses file locations, shell commands,
+    // and third-party servers.
+    const daexOwnMcp = matchAcpDaexOwnMcpTool(pending.toolCall);
+    const hostPolicy = managed.session.permissionPolicy ?? null;
+    let hostPolicyRequiresAsk = false;
+    if (daexOwnMcp) {
+      if (hostPolicy) {
+        const mcpPolicyVerdict = evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool);
+        if (mcpPolicyVerdict === "deny") {
+          const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
+          if (reject) pending.select(reject.id);
+          else pending.cancel();
+          return;
+        }
+        if (mcpPolicyVerdict === "allow") {
+          const allowOwn = fullAccessAllowOption(acpProviderOptions(pending));
+          if (allowOwn) {
+            pending.select(allowOwn.id);
+            return;
+          }
+        }
+        hostPolicyRequiresAsk = true;
+      } else if (
+        canAutoApproveDaexOwnMcpServer(managed, daexOwnMcp.server, {
+          readOnly: runtime.permissionMode === "plan",
+        })
+      ) {
+        const allowOwn = fullAccessAllowOption(acpProviderOptions(pending));
+        if (allowOwn) {
+          pending.select(allowOwn.id);
+          return;
+        }
+      }
+    } else if (hostPolicy) {
+      const metaRecord = asRecord(pending.toolCall._meta);
+      const xaiMeta = asRecord(metaRecord?.["x.ai/tool"]);
+      const policyToolName = pending.toolCall.name?.trim()
+        || (typeof metaRecord?.toolName === "string" ? metaRecord.toolName.trim() : "")
+        || (typeof xaiMeta?.name === "string" ? xaiMeta.name.trim() : "")
+        || String(pending.toolCall.title ?? "").trim();
+      if (policyToolName) {
+        const paths = (pending.toolCall.locations ?? [])
+          .map((loc) => loc?.path?.trim() ?? "")
+          .filter(Boolean);
+        const verdict = evaluatePermissionPolicy(hostPolicy, {
+          toolName: policyToolName,
+          provider: runtime.provider,
+          paths,
+          isPathWithinRoot: (root, candidate, base) => {
+            const resolveBase = base || runtime.sessionCwd || managed.laneWorktreePath || null;
+            const resolved = path.isAbsolute(candidate)
+              ? candidate
+              : resolveBase
+                ? path.resolve(resolveBase, candidate)
+                : null;
+            if (!resolved) return false;
+            return codexApprovalPathStaysWithinRoot(root, resolved);
+          },
+        });
+        if (verdict === "deny") {
+          const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
+          if (reject) pending.select(reject.id);
+          else pending.cancel();
+          return;
+        }
+        if (verdict === "allow") {
+          const allowPolicy = fullAccessAllowOption(acpProviderOptions(pending));
+          if (allowPolicy) {
+            pending.select(allowPolicy.id);
+            return;
+          }
+        }
+        hostPolicyRequiresAsk = true;
+      } else if (hostPolicy.fallback === "deny") {
+        const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
+        if (reject) pending.select(reject.id);
+        else pending.cancel();
+        return;
+      } else {
+        hostPolicyRequiresAsk = true;
+      }
+    }
+    // Full access (whatever the dialect could be told server-side). Answer the
+    // agent immediately and write no card: a card per call filled an Antigravity
+    // turn with dozens of bare "Accepted" rows (ADE-303). Transcripts saved
+    // before this hide those cards (`autoApproved` in chatTranscriptRows.ts).
+    // Only an allow is ever sent; a request that offers none still shows its card.
+    if (!hostPolicyRequiresAsk) {
+      const autoAllow = fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
+      if (autoAllow) {
+        pending.select(autoAllow.id);
+        return;
+      }
     }
 
     // Accept edits that DAEX gives for an agent whose own flag for it cannot
     // be used (Grok 1.0.112+). Like Full access, the chat's mode now and the
     // mode its runtime opened with must both say so.
     if (
-      runtime.permissionMode === "auto-edit"
+      !hostPolicyRequiresAsk
+      && runtime.permissionMode === "auto-edit"
       && resolveAcpPermissionMode(managed.session) === "auto-edit"
       && !permissionPolicyDeniesByFallback(managed.session)
     ) {
@@ -46227,6 +46806,12 @@ export function createAgentChatService(args: {
       projectRoot: personal ? null : args.projectRoot,
       isPersonalChat: personal,
     });
+    const hasPerSessionAcpEnv = envRequiresPrivateAcpProcess(runtimeEnv)
+      || Boolean(
+        managed.session.orchestrationParentSessionId?.trim()
+        || managed.session.spawnKind
+        || managed.session.botId?.trim(),
+      );
     return {
       mcpServers: callerServers,
       ...(registryRemoteNames.size
@@ -46239,7 +46824,7 @@ export function createAgentChatService(args: {
         } }
         : {}),
       daexHttpMcpLeases,
-      privateProcess: local.length > 0,
+      privateProcess: local.length > 0 || hasPerSessionAcpEnv,
     };
   };
 
@@ -47263,8 +47848,8 @@ export function createAgentChatService(args: {
       const stderrTail = managed.acpLastExitStderrTail ?? readAgentStderrTail(error);
       // Settings shows this as the provider's blocker: the agent's sentence, not the RPC lead-in.
       // A turn refused behind another one is no fault of the provider.
-      if (!refusedBehindActiveTurn) {
-        reportProviderRuntimeFailure(provider, qwenExecutionSandboxRefusal(stderrTail, "chat") ?? acpAgentErrorText(message));
+      if (!refusedBehindActiveTurn && !(error instanceof AcpConnectionClosedError && error.intentional)) {
+        reportChatProviderFailure(managed, provider, qwenExecutionSandboxRefusal(stderrTail, "chat") ?? acpAgentErrorText(message));
       }
       emitAcpTurnFailure(managed, turnId, message, stderrTail);
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
@@ -47449,7 +48034,9 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "interrupted", ...doneModel });
       } else {
-        reportProviderRuntimeFailure(provider, acpAgentErrorText(message));
+        if (!(error instanceof AcpConnectionClosedError && error.intentional)) {
+          reportChatProviderFailure(managed, provider, acpAgentErrorText(message));
+        }
         emitAcpTurnFailure(managed, turnId, message);
         emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "failed", ...doneModel });
@@ -47717,29 +48304,92 @@ export function createAgentChatService(args: {
     request: ApprovalRequestParams,
   ): void => {
     if (runtime.settledApprovalIds.has(request.approvalId) || runtime.openApprovalCards.has(request.approvalId)) return;
-    runtime.approvalRequests.set(request.approvalId, request);
-    const cardId = `muse-approval:${request.approvalId}`;
-    const card = buildMuseApprovalCard(request, cardId);
     const origin = request.subagentOrigin;
-    const subagent = origin
-      ? subagentForCard(managed, resolveMuseSubagentRef(runtime, origin.subagentId)?.[0] ?? origin.subagentId)
-      : undefined;
-    if (subagent) card.subagent = subagent;
-    presentMuseCard(managed, runtime, runtime.openApprovalCards, request.approvalId, cardId, card, (response) => {
-      // Dismissed without a decision, or no offered choice fits: stop the turn
-      // (a subagent's card: just that subagent) rather than leave Muse parked
-      // on an approval nobody can answer.
-      // A Stop or teardown is best effort; the person's own answer awaits it.
-      if (response.decision === "cancel") {
-        void (origin ? declineSubagentApproval() : interrupt()).catch(() => undefined);
+    const raiseMuseCard = (): void => {
+      if (runtime.settledApprovalIds.has(request.approvalId) || runtime.openApprovalCards.has(request.approvalId)) return;
+      runtime.approvalRequests.set(request.approvalId, request);
+      const cardId = `muse-approval:${request.approvalId}`;
+      const card = buildMuseApprovalCard(request, cardId);
+      const subagent = origin
+        ? subagentForCard(managed, resolveMuseSubagentRef(runtime, origin.subagentId)?.[0] ?? origin.subagentId)
+        : undefined;
+      if (subagent) card.subagent = subagent;
+      presentMuseCard(managed, runtime, runtime.openApprovalCards, request.approvalId, cardId, card, (response) => {
+        // Dismissed without a decision, or no offered choice fits: stop the turn
+        // (a subagent's card: just that subagent) rather than leave Muse parked
+        // on an approval nobody can answer.
+        // A Stop or teardown is best effort; the person's own answer awaits it.
+        if (response.decision === "cancel") {
+          void (origin ? declineSubagentApproval() : interrupt()).catch(() => undefined);
+          return;
+        }
+        void sendChoice(response).catch(() => undefined);
+      }, {
+        kind: request.subject?.kind === "shell" ? "command" : request.subject?.kind === "fileAccess" ? "file_change" : "tool_call",
+        description: card.description ?? card.title ?? "Tool call",
+        detail: { muse: true, approvalId: request.approvalId, toolName: request.toolName },
+      }, (response) => sendChoice(response));
+    };
+
+    const museToolCandidate = request.subject?.kind === "tool"
+      ? (request.subject.toolName ?? request.toolName)
+      : request.toolName;
+    const daexOwnMcp = parseDaexOwnMcpToolName(museToolCandidate);
+    const hostPolicy = managed.session.permissionPolicy ?? null;
+    if (daexOwnMcp) {
+      const mcpPolicyVerdict = hostPolicy
+        ? evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool)
+        : null;
+      if (mcpPolicyVerdict === "deny") {
+        const declineChoice = museChoiceForAnswer(request.availableChoices, { decision: "decline" });
+        runtime.settledApprovalIds.add(request.approvalId);
+        const rejectPromise = declineChoice
+          ? runtime.host.command("approval/decide", {
+            sessionId: runtime.museSessionId,
+            approvalId: request.approvalId,
+            requirementId: request.currentRequirementId,
+            choiceId: declineChoice.choiceId,
+          })
+          : (origin ? declineSubagentApproval() : interrupt());
+        void rejectPromise.catch((error) => {
+          logger.warn("agent_chat.muse_daex_mcp_policy_deny_failed", {
+            sessionId: managed.session.id,
+            toolName: museToolCandidate,
+            error: describeMuseError(error),
+          });
+          runtime.settledApprovalIds.delete(request.approvalId);
+          void (origin ? declineSubagentApproval() : interrupt()).catch(() => undefined);
+        });
         return;
       }
-      void sendChoice(response).catch(() => undefined);
-    }, {
-      kind: request.subject?.kind === "shell" ? "command" : request.subject?.kind === "fileAccess" ? "file_change" : "tool_call",
-      description: card.description ?? card.title ?? "Tool call",
-      detail: { muse: true, approvalId: request.approvalId, toolName: request.toolName },
-    }, (response) => sendChoice(response));
+      const shouldAutoApprove = hostPolicy
+        ? mcpPolicyVerdict === "allow"
+        : canAutoApproveDaexOwnMcpServer(managed, daexOwnMcp.server, {
+          readOnly: museSessionInPlanMode(managed.session),
+        });
+      if (shouldAutoApprove) {
+        const approveChoice = museChoiceForAnswer(request.availableChoices, { decision: "accept" });
+        if (approveChoice) {
+          runtime.settledApprovalIds.add(request.approvalId);
+          void runtime.host.command("approval/decide", {
+            sessionId: runtime.museSessionId,
+            approvalId: request.approvalId,
+            requirementId: request.currentRequirementId,
+            choiceId: approveChoice.choiceId,
+          }).catch((error) => {
+            logger.warn("agent_chat.muse_daex_mcp_auto_approve_failed", {
+              sessionId: managed.session.id,
+              toolName: museToolCandidate,
+              error: describeMuseError(error),
+            });
+            runtime.settledApprovalIds.delete(request.approvalId);
+            if (managed.runtime === runtime) raiseMuseCard();
+          });
+          return;
+        }
+      }
+    }
+    raiseMuseCard();
 
     /**
      * The person's answer as Muse's own choice (the shared chooser). No choice
@@ -48488,7 +49138,20 @@ export function createAgentChatService(args: {
     });
     try {
       const mcpServers = await museMcpServersFor(managed);
-      const config = host.grantedCapabilities.has("sessionMcp") && Object.keys(mcpServers).length
+      const hasSessionMcp = host.grantedCapabilities.has("sessionMcp");
+      if (!hasSessionMcp && Object.keys(mcpServers).length && managed.session.identityKey === "cto") {
+        logger.warn("agent_chat.muse_cto_mcp_unavailable", {
+          sessionId: managed.session.id,
+          servers: Object.keys(mcpServers),
+        });
+        emitChatEvent(managed, {
+          type: "system_notice",
+          noticeKind: "warning",
+          severity: "warning",
+          message: `Muse did not grant session MCP support; DAEX operator tools (${CTO_MCP_SERVER_NAME}) are unavailable in this session.`,
+        });
+      }
+      const config = hasSessionMcp && Object.keys(mcpServers).length
         ? { mcpServers }
         : undefined;
       const desiredModel = museModelIdFor(managed.session);
@@ -48784,7 +49447,7 @@ export function createAgentChatService(args: {
       // Refused behind another turn: that turn runs on, so its chat stays active.
       if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = describeMuseError(error);
-      reportProviderRuntimeFailure("muse", message);
+      reportChatProviderFailure(managed, "muse", message);
       emitChatEvent(managed, { type: "error", message, turnId });
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
       emitChatEvent(managed, { type: "done", turnId, status: "failed", ...doneModel() });
@@ -48826,36 +49489,40 @@ export function createAgentChatService(args: {
     /** What this turn consumed, until Muse accepts `turn/start`: a failure before then restages it. */
     let undispatchedTurnContext: ConsumedTurnContextPrefix | null = null;
     try {
-      let prompt = args.promptText;
-      undispatchedTurnContext = consumePendingTurnContextPrefix(managed, false);
-      const pendingContext = undispatchedTurnContext?.composed;
-      if (pendingContext) prompt = `${pendingContext}\n\n${prompt}`;
-      if (!runtime.instructionsDelivered) {
-        // MSP has no system-prompt field: ADE's framing (or a personal chat's
-        // own prompt plus host instructions) rides the session's first turn.
-        const framing = isPersonalSession(managed.session)
-          ? resolvePersonalPromptFor(
-              managed.session,
-              managed.laneWorktreePath,
-              buildSessionActivityGuidance(managed.session, true),
-            )
-          : null;
-        if (framing?.trim()) prompt = `${framing}\n\n## User Request\n${prompt}`;
-      }
-      // MSP has no instruction channel, so ADE's lane guidance rides the first
-      // turn this runtime sends; Muse keeps it in the session from then on.
-      if (!isPersonalSession(managed.session) && !runtime.instructionsDelivered) {
-        const guidance = buildAdeGuidanceForLane(
-          managed.laneWorktreePath,
-          managed.session,
-          spawnSelfReportOpts(managed.session),
-        );
-        if (guidance.trim()) prompt = `${guidance}\n\n${prompt}`;
-      }
       // A `/shortcut args` that names one of Muse's skills is sent as a skill
       // part, which Muse resolves and expands; anything else is prompt text.
+      // Check this BEFORE consuming pending turn context (CTO doctrine/memory)
+      // or marking instructions delivered, so a `/skill` turn never discards them.
       const skillMatch = userText.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
       const skill = skillMatch ? runtime.skills.find((entry) => entry.name === skillMatch[1]) : undefined;
+      let prompt = args.promptText;
+      if (!skill) {
+        undispatchedTurnContext = consumePendingTurnContextPrefix(managed, false);
+        const pendingContext = undispatchedTurnContext?.composed;
+        if (pendingContext) prompt = `${pendingContext}\n\n${prompt}`;
+        if (!runtime.instructionsDelivered) {
+          // MSP has no system-prompt field: ADE's framing (or a personal chat's
+          // own prompt plus host instructions) rides the session's first turn.
+          const framing = isPersonalSession(managed.session)
+            ? resolvePersonalPromptFor(
+                managed.session,
+                managed.laneWorktreePath,
+                buildSessionActivityGuidance(managed.session, true),
+              )
+            : null;
+          if (framing?.trim()) prompt = `${framing}\n\n## User Request\n${prompt}`;
+        }
+        // MSP has no instruction channel, so ADE's lane guidance rides the first
+        // turn this runtime sends; Muse keeps it in the session from then on.
+        if (!isPersonalSession(managed.session) && !runtime.instructionsDelivered) {
+          const guidance = buildAdeGuidanceForLane(
+            managed.laneWorktreePath,
+            managed.session,
+            spawnSelfReportOpts(managed.session),
+          );
+          if (guidance.trim()) prompt = `${guidance}\n\n${prompt}`;
+        }
+      }
       const input = skill
         ? [{ type: "skill" as const, selector: skill.name, ...(skillMatch?.[2]?.trim() ? { arguments: skillMatch[2].trim() } : {}) }]
         : await buildMuseTurnInput({
@@ -48873,7 +49540,7 @@ export function createAgentChatService(args: {
         ...(effort ? { reasoningEffort: effort } : {}),
       }, { commandId: turnId });
       undispatchedTurnContext = null;
-      runtime.instructionsDelivered = true;
+      if (!skill) runtime.instructionsDelivered = true;
       // A Stop that landed while `turn/start` was in flight reached Muse before
       // the turn existed (MSP: an interrupt is admitted, not guaranteed).
       // Send it again now that Muse has the turn.
@@ -48906,7 +49573,7 @@ export function createAgentChatService(args: {
       } else {
         const message = museErrorKindText(outcome.errorKind)
           ?? outcome.errorMessage ?? outcome.reason ?? "Muse ended the turn with an error.";
-        reportProviderRuntimeFailure("muse", message);
+        reportChatProviderFailure(managed, "muse", message);
         // A plain error, not `presentChatFailure`: that card is for a failure
         // a process owns (its stderr tail leads it). A turn Muse ended is not one.
         emitChatEvent(managed, {
@@ -48929,7 +49596,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "done", turnId, status: "interrupted", ...doneModel() });
       } else {
         const message = describeMuseError(error);
-        reportProviderRuntimeFailure("muse", message);
+        reportChatProviderFailure(managed, "muse", message);
         emitChatEvent(managed, { type: "error", message, turnId });
         emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "failed", ...doneModel() });
@@ -49201,7 +49868,7 @@ export function createAgentChatService(args: {
       if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = error instanceof Error ? error.message : String(error);
       // Another writer holding the session is the user's to resolve; Pi itself is fine.
-      if (!(error instanceof PiSessionLeaseConflictError)) reportProviderRuntimeFailure("pi", message);
+      if (!(error instanceof PiSessionLeaseConflictError)) reportChatProviderFailure(managed, "pi", message);
       emitChatEvent(managed, { type: "error", message, turnId: setupTurnId });
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId: setupTurnId });
       emitChatEvent(managed, {
@@ -49313,7 +49980,7 @@ export function createAgentChatService(args: {
         if (signInRefused) {
           emitChatEvent(managed, { type: "error", ...piSignInRefusedError(signInRefused, message), turnId });
         } else {
-          reportProviderRuntimeFailure("pi", message);
+          reportChatProviderFailure(managed, "pi", message);
           emitChatEvent(managed, { type: "error", message, turnId });
         }
         emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
@@ -49519,6 +50186,100 @@ export function createAgentChatService(args: {
     });
   };
 
+  const clearOpenCodeZenFreeRateLimitTimer = (turn: OpenCodeActiveTurn): void => {
+    if (turn.zenFreeRateLimitTimer) {
+      clearTimeout(turn.zenFreeRateLimitTimer);
+      turn.zenFreeRateLimitTimer = null;
+    }
+    turn.zenFreeRateLimitFirstAt = null;
+    turn.zenFreeRateLimitCount = 0;
+  };
+
+  const capOpenCodeZenFreeRateLimitTurn = (
+    managed: ManagedChatSession,
+    runtime: OpenCodeRuntime,
+    turn: OpenCodeActiveTurn,
+  ): void => {
+    if (managed.runtime !== runtime || runtime.activeTurn !== turn || turn.zenFreeRateLimitCapping) return;
+    turn.zenFreeRateLimitCapping = true;
+    clearOpenCodeZenFreeRateLimitTimer(turn);
+    logger.warn("agent_chat.opencode_zen_free_rate_limit_capped", {
+      sessionId: managed.session.id,
+      modelId: runtime.modelDescriptor.id,
+      turnId: turn.turnId,
+    });
+    const finishCapped = (): void => {
+      if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+      finishOpenCodeTurn(managed, runtime, {
+        status: "failed",
+        error: new OpenCodeZenFreeRateLimitCappedError(runtime.modelDescriptor.displayName),
+      });
+    };
+    // Keep the chat busy until OpenCode acknowledges the interrupt (or we tear
+    // down the handle on timeout/failure) so a late `session.execution.interrupted`
+    // from this stopped execution can never end a replacement turn.
+    void (async () => {
+      let interruptSettled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const result = await Promise.race([
+          runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).then(() => "ok" as const),
+          turn.settled.then(() => "settled" as const),
+          new Promise<"timeout">((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), OPENCODE_ZEN_FREE_INTERRUPT_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+        interruptSettled = result === "ok" || result === "settled";
+      } catch (interruptError) {
+        logger.warn("agent_chat.opencode_zen_free_rate_limit_interrupt_failed", {
+          sessionId: managed.session.id,
+          turnId: turn.turnId,
+          error: interruptError instanceof Error ? interruptError.message : String(interruptError),
+        });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+      let sessionStillActive = !interruptSettled;
+      if (interruptSettled) {
+        const active = await runtime.handle.client.session.active().catch((activeError) => {
+          logger.warn("agent_chat.opencode_zen_free_rate_limit_active_check_failed", {
+            sessionId: managed.session.id,
+            turnId: turn.turnId,
+            error: activeError instanceof Error ? activeError.message : String(activeError),
+          });
+          return null;
+        });
+        if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+        sessionStillActive = !active || Boolean(active[runtime.handle.sessionId]);
+      }
+      if (sessionStillActive) {
+        let graceTimer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            turn.settled,
+            new Promise<void>((resolve) => {
+              graceTimer = setTimeout(resolve, 1_500);
+              graceTimer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (graceTimer) clearTimeout(graceTimer);
+        }
+        if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
+        // Stop never produced a terminal SSE event: finish the turn and detach
+        // this runtime so a late `session.execution.interrupted` cannot end a new turn.
+        finishCapped();
+        if (managed.runtime === runtime) {
+          teardownRuntime(managed, "handle_close");
+        }
+        return;
+      }
+      finishCapped();
+    })();
+  };
+
   const finishOpenCodeTurn = (
     managed: ManagedChatSession,
     runtime: OpenCodeRuntime,
@@ -49526,6 +50287,7 @@ export function createAgentChatService(args: {
   ): void => {
     const turn = runtime.activeTurn;
     if (!turn) return;
+    clearOpenCodeZenFreeRateLimitTimer(turn);
     runtime.activeTurn = null;
     runtime.activeTurnId = null;
     // A `subagent` call whose child never appeared must not name the next turn's child.
@@ -49692,12 +50454,104 @@ export function createAgentChatService(args: {
       raiseCard();
       return;
     }
+    // DAEX's own `daex-cto` operator tools and `daex-apps` bridge never prompt
+    // behind a generic OpenCode approval card. Reject built-in file/shell
+    // categories & actions first so file edits or shell commands referencing
+    // filenames like `daex-apps.json` can never match as DAEX MCP tools.
+    const resources = ask.resources ?? [];
+    const normalizedAction = (ask.action ?? "").trim().toLowerCase();
+    const isBuiltInNonMcpAsk = category === "bash" || OPENCODE_NON_MCP_ACTIONS.has(normalizedAction);
+    const openCodeMeta = asRecord(ask.metadata);
+    const daexMcpMatches: Array<{ server: DaexOwnMcpServerName; tool: string | null }> = (() => {
+      if (isBuiltInNonMcpAsk) return [];
+      const metaServer = normalizeDaexOwnMcpServerName(
+        typeof openCodeMeta?.server === "string"
+          ? openCodeMeta.server
+          : typeof openCodeMeta?.serverName === "string"
+            ? openCodeMeta.serverName
+            : null,
+      );
+      if (metaServer) {
+        const metaToolRaw = typeof openCodeMeta?.tool === "string"
+          ? openCodeMeta.tool
+          : typeof openCodeMeta?.toolName === "string"
+            ? openCodeMeta.toolName
+            : null;
+        const parsedTool = parseDaexOwnMcpToolName(metaToolRaw) ?? parseDaexOwnMcpToolName(ask.action);
+        const tool = parsedTool?.tool ?? (metaToolRaw?.trim() || null);
+        return [{ server: metaServer, tool }];
+      }
+      const single = parseDaexOwnMcpToolName(ask.action)
+        ?? parseDaexOwnMcpToolName(typeof openCodeMeta?.tool === "string" ? openCodeMeta.tool : null)
+        ?? parseDaexOwnMcpToolName(typeof openCodeMeta?.toolName === "string" ? openCodeMeta.toolName : null);
+      if (single) return [single];
+      if (!resources.length) return [];
+      const parsedResources = resources.map((res) => parseDaexOwnMcpToolName(res));
+      if (parsedResources.every((entry): entry is { server: DaexOwnMcpServerName; tool: string } => entry !== null)) {
+        return parsedResources;
+      }
+      return [];
+    })();
+    if (daexMcpMatches.length > 0) {
+      const hostPolicy = managed.session.permissionPolicy ?? null;
+      if (hostPolicy) {
+        const verdicts = daexMcpMatches.map((entry) =>
+          evaluateMcpToolApprovalPolicy(hostPolicy, entry.server, entry.tool),
+        );
+        if (verdicts.some((verdict) => verdict === "deny")) {
+          void replyToOpenCodePendingApproval(
+            runtime.handle,
+            { category, requestId: ask.id, sessionId: ask.sessionID, request },
+            "reject",
+          ).catch((error) => {
+            logger.warn("agent_chat.opencode_daex_mcp_policy_deny_failed", {
+              sessionId: managed.session.id,
+              error: getErrorMessage(error),
+            });
+          });
+          return;
+        }
+        if (verdicts.every((verdict) => verdict === "allow")) {
+          void replyToOpenCodePendingApproval(
+            runtime.handle,
+            { category, requestId: ask.id, sessionId: ask.sessionID, request },
+            "once",
+          ).catch((error) => {
+            logger.warn("agent_chat.opencode_daex_mcp_reply_failed", {
+              sessionId: managed.session.id,
+              server: daexMcpMatches[0]?.server,
+              error: getErrorMessage(error),
+            });
+            if (managed.runtime === runtime) raiseCard();
+          });
+          return;
+        }
+        // Host policy returned "ask": skip implicit DAEX auto-approval so the card runs.
+        raiseCard();
+        return;
+      }
+      const planMode = adeOpenCodeMode(runtime.permissionMode) === "plan";
+      if (daexMcpMatches.every((entry) => canAutoApproveDaexOwnMcpServer(managed, entry.server, { readOnly: planMode }))) {
+        void replyToOpenCodePendingApproval(
+          runtime.handle,
+          { category, requestId: ask.id, sessionId: ask.sessionID, request },
+          "once",
+        ).catch((error) => {
+          logger.warn("agent_chat.opencode_daex_mcp_reply_failed", {
+            sessionId: managed.session.id,
+            server: daexMcpMatches[0]?.server,
+            error: getErrorMessage(error),
+          });
+          if (managed.runtime === runtime) raiseCard();
+        });
+        return;
+      }
+    }
     // Plan mode asks before every shell command. One that only reads (each of
     // OpenCode's parsed commands passes `shellCommandIsReadOnlyOnPlatform`:
     // `git log`, `ade linear issue ADE-296`) is answered once without a card;
     // anything else still asks. A host policy that denies by fallback is never
     // answered for it.
-    const resources = ask.resources ?? [];
     if (
       category === "bash"
       && adeOpenCodeMode(runtime.permissionMode) === "plan"
@@ -50117,6 +50971,13 @@ export function createAgentChatService(args: {
         finishOpenCodeTurn(managed, runtime, { status: "completed" });
         return;
       case "session.execution.failed":
+        if (runtime.activeTurn?.zenFreeRateLimitCapping) {
+          finishOpenCodeTurn(managed, runtime, {
+            status: "failed",
+            error: new OpenCodeZenFreeRateLimitCappedError(runtime.modelDescriptor.displayName),
+          });
+          return;
+        }
         // A compaction with nothing to compact yet is a note (the mapper drew
         // it from `session.compaction.failed`), not a failed turn.
         if (isOpenCodeNothingToCompact(event.data.error)) {
@@ -50126,6 +50987,13 @@ export function createAgentChatService(args: {
         finishOpenCodeTurn(managed, runtime, { status: "failed", error: event.data.error });
         return;
       case "session.execution.interrupted":
+        if (runtime.activeTurn?.zenFreeRateLimitCapping) {
+          finishOpenCodeTurn(managed, runtime, {
+            status: "failed",
+            error: new OpenCodeZenFreeRateLimitCappedError(runtime.modelDescriptor.displayName),
+          });
+          return;
+        }
         runtime.interrupted = true;
         finishOpenCodeTurn(managed, runtime, { status: "interrupted" });
         return;
@@ -50143,6 +51011,49 @@ export function createAgentChatService(args: {
 
     const turn = runtime.activeTurn;
     if (!turn) return;
+    if (turn.zenFreeRateLimitCapping) return;
+    // Cap OpenCode Zen free-tier 429 retry loops so turns fail fast (~75s / 3
+    // retries) with a "Switch free model" action instead of spinning for hours.
+    if (
+      event.type === "session.retry.scheduled"
+      && freeModelEntry(runtime.modelDescriptor)?.source === "opencode-zen"
+      && isOpenCodeRateLimitRetryError(event.data.error)
+    ) {
+      const now = Date.now();
+      turn.zenFreeRateLimitFirstAt ??= now;
+      const attempt = typeof event.data.attempt === "number" && Number.isFinite(event.data.attempt)
+        ? event.data.attempt
+        : 1;
+      turn.zenFreeRateLimitCount = Math.max((turn.zenFreeRateLimitCount ?? 0) + 1, attempt);
+      const providerDelayMs = event.data.error?.retryAfterMs;
+      const nextDelayMs = typeof providerDelayMs === "number" && providerDelayMs > 0
+        ? providerDelayMs
+        : Math.max(0, event.data.at - now);
+      const elapsedMs = now - turn.zenFreeRateLimitFirstAt;
+      if (
+        turn.zenFreeRateLimitCount > OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_RETRIES
+        || elapsedMs + nextDelayMs > OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_WAIT_MS
+      ) {
+        capOpenCodeZenFreeRateLimitTurn(managed, runtime, turn);
+        return;
+      }
+      if (!turn.zenFreeRateLimitTimer) {
+        const remainingMs = Math.max(1_000, OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_WAIT_MS - elapsedMs);
+        turn.zenFreeRateLimitTimer = setTimeout(() => {
+          capOpenCodeZenFreeRateLimitTurn(managed, runtime, turn);
+        }, remainingMs);
+        turn.zenFreeRateLimitTimer.unref?.();
+      }
+    } else if (
+      turn.zenFreeRateLimitFirstAt != null
+      && (
+        event.type === "session.text.delta"
+        || event.type === "session.reasoning.delta"
+        || event.type === "session.tool.called"
+      )
+    ) {
+      clearOpenCodeZenFreeRateLimitTimer(turn);
+    }
     for (const mapped of turn.mapper.map(event)) {
       if (mapped.liveOnly) emitLiveOnlyChatEvent(managed, mapped.event);
       else emitChatEvent(managed, mapped.event);
@@ -50628,10 +51539,18 @@ export function createAgentChatService(args: {
         const goalArgument = slashCommandKey(slash[2] ?? "");
         settlesWithCommand = slashCommandKey(slash[1]!) === "goal"
           && (goalArgument === "" || goalArgument === "pause" || goalArgument === "clear");
+        const commandContextPrompt = buildChatContextAttachmentPrompt(contextAttachments);
+        const commandSuffix = [commandContextPrompt, attachmentHint.trim()].filter(Boolean).join("\n\n");
+        const commandBaseText = slash[2] ?? "";
+        const commandText = settlesWithCommand
+          ? commandBaseText
+          : commandSuffix
+            ? (commandBaseText.trim() ? `${commandBaseText}\n\n${commandSuffix}` : commandSuffix)
+            : commandBaseText;
         await client.session.command({
           sessionID,
           name: slash[1]!,
-          text: slash[2] ?? "",
+          text: commandText,
           ...(files.length ? { files } : {}),
         });
       } else {
@@ -50961,6 +51880,24 @@ export function createAgentChatService(args: {
       } else if (
         declineCodexApprovalByPolicy(managed, runtime, id, declineResponse, request, elicitationUi)
       ) {
+        return;
+      }
+      // `daex-apps` raises its own approval cards for mutating actions, so a
+      // second Codex MCP tool-approval prompt here would only ask twice.
+      const codexDaexServer = normalizeDaexOwnMcpServerName(serverName);
+      if (
+        toolApproval
+        && !policy
+        && codexDaexServer
+        && canAutoApproveDaexOwnMcpServer(managed, codexDaexServer, {
+          readOnly: isPlanningApprovalGuarded(managed, runtime, requestTurnId),
+        })
+      ) {
+        runtime.sendResponse(id, {
+          action: "accept",
+          content: mcpElicitationContent(requestedSchema, undefined, null),
+          _meta: null,
+        });
         return;
       }
       runtime.approvals.set(itemId, {
@@ -55214,6 +56151,10 @@ export function createAgentChatService(args: {
     // dynamicToolCall items → tool_call/tool_result events
     if (itemType === "dynamicToolCall") {
       const toolName = String(item.tool ?? "dynamic_tool");
+      const ctoMcpSource = managed.session.identityKey === "cto"
+        && runtime.dynamicTools.has(codexDynamicToolKey(CTO_CODEX_TOOL_NAMESPACE, toolName))
+        ? { server: CTO_MCP_SERVER_NAME, tool: toolName }
+        : undefined;
       if (toolName === "update_plan" && eventKind === "started") {
         emitCodexPlanUpdate(managed, runtime, item.arguments, turnId);
       }
@@ -55228,6 +56169,7 @@ export function createAgentChatService(args: {
           type: "tool_call",
           tool: toolName,
           args: item.arguments,
+          ...(ctoMcpSource ? { mcp: ctoMcpSource } : {}),
           itemId,
           turnId,
         });
@@ -55249,6 +56191,7 @@ export function createAgentChatService(args: {
           type: "tool_result",
           tool: toolName,
           result: resultText || (success ? "Completed" : "Failed"),
+          ...(ctoMcpSource ? { mcp: ctoMcpSource } : {}),
           itemId,
           turnId,
           status: success ? "completed" : "failed",
@@ -61113,7 +62056,7 @@ export function createAgentChatService(args: {
           ) === "unreadable";
           if (warmupStopped()) return;
           if (keychainUnreadable) {
-            reportProviderRuntimeFailure("claude", CLAUDE_KEYCHAIN_UNREADABLE_ERROR);
+            reportChatProviderFailure(managed, "claude", CLAUDE_KEYCHAIN_UNREADABLE_ERROR);
             emitChatEvent(managed, {
               type: "system_notice",
               noticeKind: "auth",
@@ -61129,7 +62072,7 @@ export function createAgentChatService(args: {
             });
           }
         } else {
-          reportProviderRuntimeFailure("claude", errorMessage);
+          reportChatProviderFailure(managed, "claude", errorMessage);
         }
         const warmupVersionRejection = detectClaudeVersionRejectionInError(error);
         if (warmupVersionRejection) {
@@ -62389,8 +63332,8 @@ export function createAgentChatService(args: {
   const reportContinuation = (sessionId: string): string | null => {
     try {
       const watch = args.listActivePrWatches?.().get(sessionId);
-      if (watch?.count === 1 && watch.githubPrNumber != null) {
-        return `pr:${watch.githubPrNumber}:${watch.startedAt}`;
+      if (watch && watch.count >= 1) {
+        return `pr:${watch.count}:${watch.fingerprint ?? `${watch.githubPrNumber}:${watch.startedAt}`}`;
       }
       if (!scheduledWorkScheduler || scheduledWorkScheduler.isSessionPaused(sessionId)
         || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true) return null;
@@ -62404,19 +63347,22 @@ export function createAgentChatService(args: {
     }
   };
 
-  const requestQuietReport = (sessionId: string, requested = true): boolean => {
+  const requestQuietReport = (sessionId: string, requested = true): { armed: boolean; reason?: string } => {
     const child = managedSessions.get(sessionId);
-    if (!child) return false;
+    if (!child) return { armed: false, reason: "not_managed" };
     // The latest status note wins, even if the new request cannot be armed.
     delete child.quietReport;
-    if (!requested || child.deleted || child.session.spawnKind !== "subagent") return false;
+    if (!requested) return { armed: false };
+    if (child.deleted || child.closed) return { armed: false, reason: "closed" };
+    if (child.session.spawnKind !== "subagent") return { armed: false, reason: "not_subagent" };
     const parentId = child.session.orchestrationParentSessionId?.trim();
     const turnId = activeTurnIdForManaged(child);
-    if (!parentId || !turnId || isTrackedAgentCliSession(parentId)) return false;
+    if (!parentId || isTrackedAgentCliSession(parentId)) return { armed: false, reason: "no_managed_parent" };
+    if (!turnId) return { armed: false, reason: "no_active_turn" };
     const continuation = reportContinuation(sessionId);
-    if (!continuation) return false;
+    if (!continuation) return { armed: false, reason: "no_continuation" };
     child.quietReport = { turnId, parentId, continuation };
-    return true;
+    return { armed: true };
   };
 
   const setSpawnKind = ({ sessionId, spawnKind, actingAgentSessionId }: AgentChatSetSpawnKindArgs): AgentChatSession => {
@@ -65583,6 +66529,16 @@ export function createAgentChatService(args: {
       );
     }
 
+    // Enforce the same live-redirect eligibility rule as `ensureIdentitySession`
+    // and `updateSession` so direct `createSession` calls (including presets)
+    // cannot seat a CTO/scout on a provider it cannot steer (Droid, Pi, Muse,
+    // Devin Cloud, etc.).
+    if (identityKey === "cto" && !ctoMayRunOn(effectiveProvider)) {
+      throw new Error(ctoLiveRedirectRefusal("Pick one in CTO settings.", {
+        botId: isBotId(requestedBotId) ? requestedBotId : null,
+      }));
+    }
+
     if (trimmedPresetId) {
       normalizedModel = await resolvePresetLaunchModel(effectiveProvider, trimmedPresetId, normalizedModel);
     }
@@ -65750,6 +66706,7 @@ export function createAgentChatService(args: {
       : requestedCodexSandbox ?? (policyDrivesPermissions ? "workspace-write" : undefined);
     const effectiveCodexConfigSource = permissionsPinned ? undefined : requestedCodexConfigSource;
     const requestedDroidPermissionMode = permissionsPinned ? undefined : requestedDroidPermissionModeArg;
+    const effectiveCursorModeId = permissionsPinned ? undefined : normalizedCursorModeId;
     // Plan wins: beside a generic `plan`, a looser Copilot, ACP or Devin mode
     // is dropped and the chat reads its mode from the word. Here rather than
     // in a parser, so every create path (a launch, the phone, the renderer's
@@ -65816,7 +66773,7 @@ export function createAgentChatService(args: {
           opencodePermissionMode: requestedOpenCodePermissionMode
             ?? legacyPermissionModeToOpenCodePermissionMode(effectivePermissionMode, effectiveProvider)
             ?? chatConfig.opencodePermissionMode,
-          ...(normalizedCursorModeId !== undefined ? { cursorModeId: normalizedCursorModeId } : {}),
+          ...(effectiveCursorModeId !== undefined ? { cursorModeId: effectiveCursorModeId } : {}),
           ...(normalizedCursorConfigValues
             ? { cursorConfigValues: normalizedCursorConfigValues }
             : {}),
@@ -66734,13 +67691,24 @@ export function createAgentChatService(args: {
     const context = await cliLifecycle.handoffContext(row);
     const requestedModelId = typeof args.targetModelId === "string" ? args.targetModelId.trim() : "";
     // No model named: the chat continues on the model the CLI ran, else its agent's default.
-    const targetDescriptor = requestedModelId
+    let targetDescriptor = requestedModelId
       ? getModelById(requestedModelId) ?? resolveModelAlias(requestedModelId)
       : (context.provider ? resolveImportFamilyModel(context.provider, context.model) : null)
         ?? (context.provider ? getDefaultModelDescriptor(context.provider) : null)
         ?? getAppDefaultModelDescriptor();
+    if (requestedModelId && !targetDescriptor) {
+      // OpenCode / DAEX Free Models may not be hydrated on a freshly started
+      // brain yet; refresh once before rejecting the requested model (`ADE-DESKTOP-KD`).
+      await refreshOpenCodeModelsForLaunch();
+      targetDescriptor = getModelById(requestedModelId) ?? resolveModelAlias(requestedModelId);
+    }
     if (!targetDescriptor || targetDescriptor.deprecated) {
-      throw new Error(requestedModelId ? `Unknown model '${requestedModelId}'. ${unknownModelHint()}` : `Pass the model to hand this CLI session to (--model <id>). ${unknownModelHint()}`);
+      throw new AdeExpectedError(
+        requestedModelId
+          ? `Unknown model '${requestedModelId}'. ${unknownModelHint()}`
+          : `Pass the model to hand this CLI session to (--model <id>). ${unknownModelHint()}`,
+        "user",
+      );
     }
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const targetLaneId = requestedTargetLaneId || row.laneId;
@@ -66904,9 +67872,15 @@ export function createAgentChatService(args: {
       ensureSessionIdleForHandoff(managed);
     }
 
-    const targetDescriptor = getModelById(targetId) ?? resolveModelAlias(targetId);
+    let targetDescriptor = getModelById(targetId) ?? resolveModelAlias(targetId);
+    if (!targetDescriptor) {
+      // OpenCode / DAEX Free Models may not be hydrated on a freshly started
+      // brain yet; refresh once before rejecting the requested model (`ADE-DESKTOP-KD`).
+      await refreshOpenCodeModelsForLaunch();
+      targetDescriptor = getModelById(targetId) ?? resolveModelAlias(targetId);
+    }
     if (!targetDescriptor || targetDescriptor.deprecated) {
-      throw new Error(`Unknown model '${targetId}'. ${unknownModelHint()}`);
+      throw new AdeExpectedError(`Unknown model '${targetId}'. ${unknownModelHint()}`, "user");
     }
 
     const targetProvider = resolveProviderGroupForModel(targetDescriptor);
@@ -72600,9 +73574,14 @@ export function createAgentChatService(args: {
     }
 
     // A review block stays at the very start, where its readers expect it.
+    // A leading slash command (`/swarm ...`, `/plan ...`) must stay ahead of
+    // folded pasted text so slash-command parsing still sees the command.
     const { block: reviewBlock, rest: typedText } = splitLeadingThreadReview(args.text);
     const supplementalText = typedText.trim();
-    const text = [...(reviewBlock ? [reviewBlock] : []), ...pastedText, ...(supplementalText ? [supplementalText] : [])]
+    const orderedParts = isProviderSlashCommandInput(supplementalText)
+      ? [...(reviewBlock ? [reviewBlock] : []), supplementalText, ...pastedText]
+      : [...(reviewBlock ? [reviewBlock] : []), ...pastedText, ...(supplementalText ? [supplementalText] : [])];
+    const text = orderedParts
       .filter((part) => part.length > 0)
       .join("\n\n");
     return {
@@ -73042,9 +74021,7 @@ export function createAgentChatService(args: {
     const expandedSlashCommandPrompt = providerSlashCommand && !personalSession
       ? expandAdeSlashCommand(managed, trimmed)
       : null;
-    const contextAttachmentPrompt = providerSlashCommand && !personalSession
-      ? ""
-      : buildChatContextAttachmentPrompt(publicContextAttachments);
+    const contextAttachmentPrompt = buildChatContextAttachmentPrompt(publicContextAttachments);
     // A custom slash command replaces the user's text with the command's own
     // markdown, which would drop the `<ade-mention>` blocks the send path
     // already resolved. Carry them over (no-op when the template interpolated
@@ -73052,10 +74029,11 @@ export function createAgentChatService(args: {
     const slashCommandPromptWithMentions = expandedSlashCommandPrompt != null
       ? carryChatMentionBlocks(trimmed, expandedSlashCommandPrompt)
       : null;
+    const slashCommandBase = slashCommandPromptWithMentions ?? trimmed;
     const promptText = devinCloudPrompt
       ? agentText
       : providerSlashCommand && !personalSession
-      ? slashCommandPromptWithMentions ?? trimmed
+      ? (contextAttachmentPrompt ? `${slashCommandBase}\n\n${contextAttachmentPrompt}` : slashCommandBase)
       : composeLaunchDirectives(agentText, [
           // A Claude lane chat's system prompt opens with the worktree and its
           // write rule; the lane directive repeats it only after a move.
@@ -73216,6 +74194,7 @@ export function createAgentChatService(args: {
       // The send failed before OpenCode took a turn; the error is reported by
       // this path, so the half-open turn is dropped without a second one.
       const openTurn = managed.runtime.activeTurn;
+      if (openTurn) clearOpenCodeZenFreeRateLimitTimer(openTurn);
       managed.runtime.activeTurn = null;
       managed.runtime.activeTurnId = null;
       managed.runtime.busy = false;
@@ -75021,13 +76000,48 @@ export function createAgentChatService(args: {
         const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
         if (allow) return { selectedOption: allow.id };
       }
+      // DAEX's own `daex-cto` operator tools and `daex-apps` bridge never stall
+      // behind a Droid permission card (nor raise Droid's autonomy), while
+      // still honoring an active host `permissionPolicy`.
+      const hostPolicy = managed.session.permissionPolicy ?? null;
+      let hostPolicyRequiresAsk = false;
+      const parsedDaexBatch = !isDroidPlanReviewRequest(req) && batchedToolNames.length > 0
+        ? batchedToolNames.map((name) => parseDaexOwnMcpToolName(name))
+        : [];
+      const allDaexParsed = parsedDaexBatch.length > 0
+        && parsedDaexBatch.every((entry): entry is { server: DaexOwnMcpServerName; tool: string } => entry !== null);
+      if (allDaexParsed) {
+        if (hostPolicy) {
+          const verdicts = parsedDaexBatch.map((entry) =>
+            evaluateMcpToolApprovalPolicy(hostPolicy, entry.server, entry.tool),
+          );
+          if (verdicts.some((verdict) => verdict === "deny")) {
+            const decline = chooseProviderOption(droidOptions, "decline");
+            return { selectedOption: decline?.id ?? "cancel", comment: "Denied by the host permission policy." };
+          }
+          if (verdicts.every((verdict) => verdict === "allow")) {
+            const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
+            if (allow) return { selectedOption: allow.id };
+          }
+          hostPolicyRequiresAsk = true;
+        } else {
+          const droidReadOnly = droidSessionInPlanMode(
+            managed.session,
+            resolveSessionDroidPermissionModeOrNull(managed.session),
+          );
+          if (parsedDaexBatch.every((entry) => canAutoApproveDaexOwnMcpServer(managed, entry.server, { readOnly: droidReadOnly }))) {
+            const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
+            if (allow) return { selectedOption: allow.id };
+          }
+        }
+      }
       // Full access means no prompts (owner's rule). `--auto high` is Droid's
       // top autonomy, yet Droid still asks for commands on its denylist and the
       // ones it rates riskiest; at Full access ADE allows each one, once when
       // Droid offers that. A plan or mission review is not a tool approval and
       // still reaches the person (AGI runs read-only at the top level, so it is
       // not Full access).
-      if (!isDroidPlanReviewRequest(req)) {
+      if (!isDroidPlanReviewRequest(req) && !hostPolicyRequiresAsk) {
         const allow = fullAccessAutoAllow(managed, droidOptions);
         if (allow) return { selectedOption: allow.id };
       }
@@ -75313,6 +76327,13 @@ export function createAgentChatService(args: {
         return denyCursorHook("Cursor tool approval is no longer active.");
       }
       const policy = runtime.sdkPolicy ?? resolveCursorSdkPolicy(managed.session);
+      const hostPermissionPolicy = managed.session.permissionPolicy ?? null;
+      const daexOwnedMcpServers = new Set<string>([
+        ...(canAutoApproveDaexOwnMcpServer(managed, CTO_MCP_SERVER_NAME) ? [CTO_MCP_SERVER_NAME] : []),
+        ...(canAutoApproveDaexOwnMcpServer(managed, DAEX_APPS_MCP_SERVER_NAME, {
+          readOnly: policy.approvalPolicy === "read-only",
+        }) ? [DAEX_APPS_MCP_SERVER_NAME] : []),
+      ]);
       const preflight = evaluateCursorSdkHook({
         request: req,
         policy,
@@ -75320,6 +76341,8 @@ export function createAgentChatService(args: {
         projectRoot,
         sessionAllowedTools: runtime.sdkApprovedTools,
         userHomeDir: resolveCursorSdkUserHome(),
+        daexOwnedMcpServers,
+        hostPermissionPolicy,
       });
       if (preflight === "allow") return allowCursorHook();
       if (preflight === "deny") {
@@ -75583,7 +76606,7 @@ export function createAgentChatService(args: {
         if (isCursorRuntimeAuthError(error)) {
           reportProviderRuntimeAuthFailure("cursor", CURSOR_RUNTIME_AUTH_ERROR);
         } else {
-          reportProviderRuntimeFailure("cursor", errorMessage);
+          reportChatProviderFailure(managed, "cursor", errorMessage);
         }
       }
       closeHttpMcpServers(managed);
@@ -79073,10 +80096,11 @@ export function createAgentChatService(args: {
     }
     const runtime = await ensureCopilotRuntime(managed);
     const previousModel = runtime.modelId;
+    const effectiveEffort = model === "auto" && !managed.session.presetId ? null : effort;
     const options = { contextTier, ...(model === "auto" && autoTier ? { autoTier } : {}) };
     const unchanged = () => managed.runtime === runtime && runtime.modelId === previousModel;
     const cancelled = () => new AdeExpectedError("Copilot kept the current model and conversation.", "user");
-    const first = await runtime.sdk.setModel(sessionId, model, effort, options);
+    const first = await runtime.sdk.setModel(sessionId, model, effectiveEffort, options);
     if (first.needsConfirmation) {
       if (!unchanged() || automatic || runtime.busy || sessionTurnCollectors.get(sessionId)?.unattended) {
         throw cancelled();
@@ -79100,7 +80124,7 @@ export function createAgentChatService(args: {
         || response.answers.conversion?.length !== 1 || response.answers.conversion[0] !== "convert"
         || !unchanged() || runtime.busy) throw cancelled();
       try {
-        const confirmed = await runtime.sdk.setModel(sessionId, model, effort, { ...options, compactionDecision: "compact" });
+        const confirmed = await runtime.sdk.setModel(sessionId, model, effectiveEffort, { ...options, compactionDecision: "compact" });
         if (confirmed.needsConfirmation) throw cancelled();
       } catch (error) {
         // The worker may finish a conversion after our deadline. Reopen on
@@ -79207,13 +80231,15 @@ export function createAgentChatService(args: {
     const copilotDownload = chatPinnedToolDownload(managed, "copilot", "the Copilot runtime");
     if (copilotDownload) await copilotDownload;
     // The pool keys on the env: a changed sign-in gets a new worker.
-    const baseEnv = { ...buildAgentRuntimeEnv(managed), ADE_PROVIDER_LOGIN_GEN: String(providerLoginGeneration("copilot")) };
+    const baseEnv: NodeJS.ProcessEnv = { ...buildAgentRuntimeEnv(managed), ADE_PROVIDER_LOGIN_GEN: String(providerLoginGeneration("copilot")) };
     const executable = resolveCopilotSdkRuntime({ env: baseEnv });
     if (executable.source === "fallback-command") throw pinnedToolNotReadyError("copilot", "the Copilot runtime");
     const home = copilotConfigHome({ env: baseEnv });
     const acquired = await acquireCopilotSdkConnection({ cliPath: executable.path, baseDirectory: home, baseEnv, logger });
     const persisted = readPersistedState(managed.session.id);
-    const modelId = resolveSessionModelDescriptor(managed.session)?.providerModelId ?? "auto";
+    const descriptor = resolveSessionModelDescriptor(managed.session);
+    const modelId = descriptor?.providerModelId ?? "auto";
+    const usesCopilotCustomRoute = Boolean(baseEnv.COPILOT_PROVIDER_BASE_URL?.trim());
     try {
       const persistedSessionId = persistedCopilotSessionId(managed.session.provider, persisted);
       await chatUserMcp.prepareProviderServers(chatMcpTarget(managed));
@@ -79222,9 +80248,21 @@ export function createAgentChatService(args: {
       // reusing an ADE server name cannot displace one.
       const copilotMcpLeases = await ensureHttpMcpLeases(managed);
       const copilotCallerMcpServers = await providerMcpServers(managed);
+      // Keep `daex-apps` (3 tools) eager alongside compact `daex-cto` (<= 98)
+      // so Copilot's default `deferThreshold: 30` does not hide DAEX's own
+      // tools behind `tool_search_tool`, while extra user MCPs still defer.
+      const copilotCallerWithAppsDefer = copilotCallerMcpServers && copilotCallerMcpServers[DAEX_APPS_MCP_SERVER_NAME]
+        ? {
+          ...copilotCallerMcpServers,
+          [DAEX_APPS_MCP_SERVER_NAME]: {
+            ...copilotCallerMcpServers[DAEX_APPS_MCP_SERVER_NAME],
+            deferTools: "never" as const,
+          },
+        }
+        : copilotCallerMcpServers;
       const copilotMcpServers = copilotMcpLeases.length
         ? {
-          ...(copilotCallerMcpServers ?? {}),
+          ...(copilotCallerWithAppsDefer ?? {}),
           ...Object.fromEntries(copilotMcpLeases.map((lease) => [
             lease.serverName,
             {
@@ -79235,14 +80273,22 @@ export function createAgentChatService(args: {
                 : {}),
               // ADE ends its own waits (`runAdeToolWithDeadline`).
               timeout: ADE_MCP_TRANSPORT_TIMEOUT_MS,
+              deferTools: "never" as const,
             },
           ])),
         }
-        : copilotCallerMcpServers ?? undefined;
+        : copilotCallerWithAppsDefer ?? undefined;
       const sessionOptions = {
         cwd: managed.laneWorktreePath,
         model: modelId === "auto" ? undefined : modelId,
-        reasoningEffort: managed.session.reasoningEffort,
+        reasoningEffort: modelId === "auto" && !usesCopilotCustomRoute
+          ? null
+          : validateSessionReasoningEffort({
+            provider: "copilot",
+            effort: managed.session.reasoningEffort,
+            descriptor,
+            tiers: sessionPresetReasoningTiers(managed),
+          }),
         contextTier: managed.session.copilotContextTier ?? "default",
         autoTier: managed.session.copilotAutoTier ?? null,
         permissionMode: managed.session.copilotPermissionMode ?? "ask",
@@ -79607,9 +80653,35 @@ export function createAgentChatService(args: {
           return { kind: "approve-once", approvedInteractively: false };
         }
         // When a host permissionPolicy returned "ask" (unlisted tool or downgraded
-        // plan/sandbox-bypass request), never let coarse mode presets silently
-        // auto-approve it; only read-only shell exemptions below still apply.
+        // plan/sandbox-bypass request), never let implicit DAEX exemptions or
+        // coarse mode presets silently auto-approve it; only read-only shell
+        // exemptions below still apply.
         const policyRequiresAsk = policyDecision === "ask";
+        // DAEX's own `daex-cto` operator tools and `daex-apps` bridge never
+        // stall behind a Copilot permission card (unless denied or held for ask
+        // by host policy or managed org requirement).
+        const copilotReqServer = typeof request.serverName === "string"
+          ? request.serverName
+          : typeof prompt?.serverName === "string"
+            ? prompt.serverName
+            : null;
+        const copilotReqTool = typeof request.toolName === "string"
+          ? request.toolName
+          : typeof prompt?.toolName === "string"
+            ? prompt.toolName
+            : null;
+        const copilotDaexServer = normalizeDaexOwnMcpServerName(copilotReqServer)
+          ?? parseDaexOwnMcpToolName(copilotReqTool)?.server
+          ?? null;
+        if (
+          !managedApprovalRequired
+          && !policyRequiresAsk
+          && copilotDaexServer
+          && canAutoApproveDaexOwnMcpServer(target, copilotDaexServer, { readOnly: mode === "plan" })
+          && !permissionPolicyDeniesByFallback(target.session)
+        ) {
+          return { kind: "approve-once", approvedInteractively: false };
+        }
         if (!managedApprovalRequired && !policyRequiresAsk && mode === "full-auto") {
           return { kind: "approve-once", approvedInteractively: false };
         }
@@ -79904,6 +80976,7 @@ export function createAgentChatService(args: {
       for (const event of openingEvents.splice(0)) acquired.pooled.bridge.onEvent?.(managed.session.id, event);
       return runtime;
     } catch (error) {
+      closeHttpMcpServers(managed);
       releaseCopilotSdkConnection(acquired.poolKey, acquired.generation);
       throw error;
     }
@@ -89228,6 +90301,40 @@ export function createAgentChatService(args: {
     emitTransientChatEnvelope(sessionId, { type: "session_meta_updated", toolUse: toolUse ?? [] });
   };
 
+  /**
+   * Projects a chat session's canonical `active | idle | ended` status.
+   * Open chats remain `row.status === "running"` in SQLite while at rest, so an
+   * unloaded row maps `running` → `idle` (matching `rosterBuilder.diskChatStatus`);
+   * only a live in-memory turn carries `liveSession.status === "active"`.
+   */
+  const projectSessionRowStatus = (
+    liveSession: Pick<AgentChatSession, "status"> | null | undefined,
+    row: { status?: string | null },
+  ): "active" | "idle" | "ended" =>
+    liveSession?.status ?? (row.status === "running" ? "idle" : "ended");
+
+  const resolveSummaryModel = (
+    provider: AgentChatProvider,
+    liveSession: Pick<AgentChatSessionSummary, "model" | "modelId"> | null | undefined,
+    persisted: Pick<PersistedChatState, "model" | "modelId"> | null | undefined,
+  ): { model: string; hydratedModelId: AgentChatSessionSummary["modelId"] } => {
+    const fallbackModel = liveSession?.model ?? persisted?.model ?? fallbackModelForProvider(provider);
+    const hydratedModelId = liveSession?.modelId
+      ?? persisted?.modelId
+      ?? resolveModelIdFromStoredValue(fallbackModel, provider)
+      ?? (provider === "opencode" || provider === "pi"
+        ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : DEFAULT_OPENCODE_MODEL_ID)
+        : provider === "cursor"
+          ? DEFAULT_CURSOR_DESCRIPTOR?.id
+          : provider === "droid"
+            ? DEFAULT_DROID_DESCRIPTOR?.id
+          : provider === "muse"
+            ? getDefaultModelDescriptor("muse")?.id
+          : undefined);
+    const model = provider === "opencode" || provider === "pi" ? (hydratedModelId ?? fallbackModel) : fallbackModel;
+    return { model, hydratedModelId };
+  };
+
   const summarizeSessionRow = async (
     row: ReturnType<ReturnType<typeof createSessionService>["list"]>[number],
     scope: SummaryCallScope = createSummaryCallScope(),
@@ -89266,20 +90373,7 @@ export function createAgentChatService(args: {
         }) ?? row;
       }
     }
-    const fallbackModel = liveSession?.model ?? persisted?.model ?? fallbackModelForProvider(provider);
-    const hydratedModelId = liveSession?.modelId
-      ?? persisted?.modelId
-      ?? resolveModelIdFromStoredValue(fallbackModel, provider)
-      ?? (provider === "opencode" || provider === "pi"
-        ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : DEFAULT_OPENCODE_MODEL_ID)
-        : provider === "cursor"
-          ? DEFAULT_CURSOR_DESCRIPTOR?.id
-          : provider === "droid"
-            ? DEFAULT_DROID_DESCRIPTOR?.id
-          : provider === "muse"
-            ? getDefaultModelDescriptor("muse")?.id
-          : undefined);
-    const model = provider === "opencode" || provider === "pi" ? (hydratedModelId ?? fallbackModel) : fallbackModel;
+    const { model, hydratedModelId } = resolveSummaryModel(provider, liveSession, persisted);
     const claudeBackgroundJobShort = provider === "claude"
       ? liveManaged?.claudeBackgroundJobShort ?? persisted?.claudeBackgroundJobShort ?? null
       : null;
@@ -89342,6 +90436,7 @@ export function createAgentChatService(args: {
     let scheduledWork: AgentChatScheduledWorkItem[] = [];
     try {
       scheduledWorkPaused = scope.projectConfig().effective.ai?.chat?.scheduledWorkPaused === true;
+      const sessionSchedules = scheduledWorkScheduler?.list(row.id) ?? [];
       // ADE's own resume after a restart is not a wake the user scheduled: the
       // Work row shows no wake time and the drawer no Schedule row for it.
       const next = scheduledWorkScheduler?.nextWakeAt(row.id, scheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
@@ -89349,7 +90444,7 @@ export function createAgentChatService(args: {
       scheduledWorkPaused =
         scheduledWorkScheduler?.isSessionPaused(row.id) === true
         || scheduledWorkPaused;
-      scheduledWork = (scheduledWorkScheduler?.list(row.id) ?? [])
+      scheduledWork = sessionSchedules
         .filter((schedule) => schedule.status !== "done" && schedule.status !== "cancelled")
         .filter((schedule) => !isUpdateResumeScheduledWork(schedule))
         .map(toScheduledWorkItem);
@@ -89444,8 +90539,9 @@ export function createAgentChatService(args: {
     );
     // The live chat's chain when it is loaded, else the saved one.
     const chainSource = liveSession ?? persisted;
+    const projectedStatus = projectSessionRowStatus(liveSession, row);
     const toolUse = chatToolUse(row.id, {
-      status: liveSession?.status ?? (row.status === "running" ? "idle" : "ended"),
+      status: projectedStatus,
       currentTurnStartedAt: liveSession?.status === "active" ? liveSession.currentTurnStartedAt ?? null : null,
       turnAcceptedAt: liveSession?.status === "idle" ? liveManaged?.turnAcceptedAt ?? null : null,
       archived: Boolean(row.archivedAt),
@@ -89632,7 +90728,7 @@ export function createAgentChatService(args: {
       ...(liveSession?.importedFrom || persisted?.importedFrom
         ? { importedFrom: liveSession?.importedFrom ?? persisted?.importedFrom }
         : {}),
-      status: liveSession?.status ?? (row.status === "running" ? "idle" : "ended"),
+      status: projectedStatus,
       currentTurnStartedAt: liveSession?.status === "active"
         ? liveSession.currentTurnStartedAt ?? null
         : null,
@@ -89641,11 +90737,11 @@ export function createAgentChatService(args: {
         : {}),
       // Resting, whether idle or ended (a restart ends a resting chat's row):
       // a stopped last turn reads Stopped until the next turn starts.
-      ...((liveSession?.status ?? (row.status === "running" ? "idle" : "ended")) !== "active"
+      ...(projectedStatus !== "active"
         && (liveManaged ? liveManaged.lastTurnInterrupted === true : persisted?.lastTurnInterrupted === true)
         ? { lastTurnInterrupted: true }
         : {}),
-      idleSinceAt: (liveSession?.status ?? (row.status === "running" ? "idle" : "ended")) === "idle"
+      idleSinceAt: projectedStatus === "idle"
         ? liveSession?.idleSinceAt ?? persisted?.idleSinceAt ?? null
         : null,
       promptCache: liveSession?.promptCache ?? persisted?.promptCache ?? null,
@@ -89975,6 +91071,157 @@ export function createAgentChatService(args: {
       .filter((summary) => includeSideChats || !summary.sideChatParentSessionId)
       .filter((summary) => includeAutomation || (summary.surface ?? "work") !== "automation")
       .filter((summary) => includeArchived || summary.archivedAt == null);
+  };
+
+  /**
+   * Lightweight read-only projection for the 1 Hz machine-wide roster builder.
+   * Reads live `managedSessions` directly from memory (zero disk I/O), reads
+   * resting rows once from `persistedReadOnlyStateFacts` (never flushing
+   * coalesced persists), and includes `chatLogState` + `sideChatParentSessionId`
+   * so `rosterBuilder` skips both its duplicate 500-file `readProjectSidecars`
+   * pass and its 500 per-row `getChatLogState` SQLite/stat lookups.
+   */
+  const listRosterLiveSessions = async () => {
+    await scheduledWorkReady;
+    const rows = sessionService.list({
+      limit: 500,
+      toolTypes: CHAT_SESSION_TOOL_TYPES,
+    });
+    const scope = createSummaryCallScope({ batchClaudePointers: false });
+    let globalScheduledWorkPaused = false;
+    try {
+      globalScheduledWorkPaused = scope.projectConfig().effective.ai?.chat?.scheduledWorkPaused === true;
+    } catch (error) {
+      logger.warn("agent_chat.roster_scheduled_work_config_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    const results: Array<{
+      sessionId: string;
+      status: "active" | "idle" | "ended";
+      sideChatParentSessionId?: string | null;
+      sideChatSessionId?: string | null;
+      sideChatTurnsBehind?: number;
+      sideChatAnswering?: boolean;
+      awaitingInput?: boolean;
+      provider?: string | null;
+      model?: string | null;
+      lastActivityAt?: string | null;
+      activeBackgroundTaskCount?: number | null;
+      nextWakeAt?: string | null;
+      toolUse?: SessionToolUse[] | null;
+      currentTurnStartedAt?: string | null;
+      activePrWatch?: SessionActivePrWatch | null;
+      identityKey?: string | null;
+      spawnKind?: AgentChatSpawnKind | null;
+      orchestrationParentSessionId?: string | null;
+      chatLogState?: AgentChatLogState | null;
+      sidecarResolved: true;
+    }> = [];
+
+    for (const row of rows) {
+      if (!isChatToolType(row.toolType) || row.archivedAt != null) continue;
+      const rawManaged = managedSessions.get(row.id) ?? null;
+      const liveManaged = rawManaged && !rawManaged.deleted ? rawManaged : null;
+      const liveSession = liveManaged?.session ?? null;
+      // Live sessions carry every roster field in memory; resting sessions read
+      // the stamped fact cache (or pending coalesced persist) once without disk
+      // flushes or full 80-field summary hydration.
+      const persisted = liveSession ? null : readPersistedStateReadOnly(row.id, scope);
+      const surface = liveSession?.surface ?? persisted?.surface ?? "work";
+      if (surface === "automation") continue;
+      const lineage = collectSpawnLineageFields(liveSession, persisted);
+      const provider = liveSession?.provider ?? persisted?.provider ?? providerFromToolType(row.toolType);
+      const { model } = resolveSummaryModel(provider, liveSession, persisted);
+      const pending = liveManaged ? pendingCoalescedPersists.get(row.id) : undefined;
+      const awaitingInput = liveManaged
+        ? hasLivePendingInput(liveManaged)
+          || liveManaged.awaitingInputAtLoad === true
+          || (pending != null && !pending.managed.deleted && pending.payload.awaitingInput === true)
+        : persisted?.awaitingInput === true;
+      const status = projectSessionRowStatus(liveSession, row);
+      const activeBackgroundTaskCount = liveManaged
+        ? totalBackgroundWork(runtimeBackgroundWork(liveManaged.runtime ?? null))
+        : 0;
+      const activePrWatch = scope.activePrWatch(row.id);
+      let nextWakeAt: string | null = null;
+      try {
+        const next = scheduledWorkScheduler?.nextWakeAt(row.id, globalScheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
+        nextWakeAt = next == null ? null : new Date(next).toISOString();
+      } catch (error) {
+        logger.warn("agent_chat.scheduled_work_summary_failed", {
+          sessionId: row.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      const toolUse = chatToolUse(row.id, {
+        status,
+        currentTurnStartedAt: status === "active" ? liveSession?.currentTurnStartedAt ?? null : null,
+        turnAcceptedAt: status === "idle" ? liveManaged?.turnAcceptedAt ?? null : null,
+        archived: false,
+      }) ?? [];
+      const sideChatSessionId = lineage.sideChatSessionId ?? null;
+      const chatLogState: AgentChatLogState = liveManaged && !liveManaged.deleted
+        ? {
+            historyGeneration: normalizeHistoryGeneration(liveManaged.historyGeneration),
+            maxSequence: Math.max(0, liveManaged.eventSequence),
+          }
+        : {
+            historyGeneration: normalizeHistoryGeneration(persisted?.historyGeneration),
+            maxSequence: resolveRehydratedEventSequence(0, persisted?.eventSequence),
+          };
+      const identityKey = liveSession?.identityKey ?? persisted?.identityKey ?? null;
+      results.push({
+        sessionId: row.id,
+        status,
+        ...(lineage.sideChatParentSessionId ? { sideChatParentSessionId: lineage.sideChatParentSessionId } : {}),
+        ...(sideChatSessionId ? { sideChatSessionId } : {}),
+        ...(lineage.sideChatTurnsBehind ? { sideChatTurnsBehind: lineage.sideChatTurnsBehind } : {}),
+        ...(sideChatSessionId && sideChatAnsweringFor(sideChatSessionId) ? { sideChatAnswering: true } : {}),
+        ...(awaitingInput ? { awaitingInput: true } : {}),
+        provider,
+        model,
+        lastActivityAt: liveSession?.lastActivityAt ?? persisted?.updatedAt ?? row.endedAt ?? row.startedAt,
+        activeBackgroundTaskCount,
+        nextWakeAt,
+        toolUse,
+        currentTurnStartedAt: status === "active" ? liveSession?.currentTurnStartedAt ?? null : null,
+        ...(activePrWatch ? { activePrWatch } : {}),
+        ...(identityKey ? { identityKey } : {}),
+        ...(lineage.spawnKind ? { spawnKind: lineage.spawnKind } : {}),
+        ...(lineage.orchestrationParentSessionId ? { orchestrationParentSessionId: lineage.orchestrationParentSessionId } : {}),
+        chatLogState,
+        sidecarResolved: true,
+      });
+    }
+    return results;
+  };
+
+  /**
+   * Lightweight in-memory metadata lookup for `pushPublisherService.refreshChatRunMeta`
+   * so active-run title/planning-mode refreshes avoid full 80-field summary
+   * hydration and never flush coalesced persists.
+   */
+  const getRunMetaLight = (
+    sessionId: string,
+  ): Pick<AgentChatSessionSummary, "title" | "laneId" | "provider" | "model" | "interactionMode"> | null => {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return null;
+    const row = sessionService.get(trimmed);
+    if (!row || !isChatToolType(row.toolType)) return null;
+    const rawManaged = managedSessions.get(trimmed) ?? null;
+    const liveManaged = rawManaged && !rawManaged.deleted ? rawManaged : null;
+    const liveSession = liveManaged?.session ?? null;
+    const persisted = liveSession ? null : readPersistedStateReadOnly(trimmed);
+    const provider = liveSession?.provider ?? persisted?.provider ?? providerFromToolType(row.toolType);
+    const { model } = resolveSummaryModel(provider, liveSession, persisted);
+    return {
+      title: row.title ?? null,
+      laneId: row.laneId,
+      provider,
+      model,
+      interactionMode: liveSession?.interactionMode ?? persisted?.interactionMode ?? null,
+    };
   };
 
   /**
@@ -92486,8 +93733,8 @@ export function createAgentChatService(args: {
    * Every chat with work in hand, for the cloud busy list (`decideCloudBusy`):
    * whether it is stopped waiting on a person, and when it last moved.
    */
-  const listBusyFacts = (): Array<{ waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> => {
-    const facts: Array<{ waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> = [];
+  const listBusyFacts = (): Array<{ sessionId: string; waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> => {
+    const facts: Array<{ sessionId: string; waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> = [];
     for (const managed of managedSessions.values()) {
       if (managed.closed || managed.deleted) continue;
       const cardOpen = hasLivePendingInput(managed);
@@ -92500,9 +93747,38 @@ export function createAgentChatService(args: {
       ) continue;
       // An automation's run: the cloud computer reports it as full-price work (Pricing v3).
       const automation = managed.session.surface === "automation" || Boolean(managed.session.automationRunId);
-      facts.push({ waitingOnPerson, lastActivityAt: managed.lastActivityTimestamp, automation });
+      facts.push({ sessionId: managed.session.id, waitingOnPerson, lastActivityAt: managed.lastActivityTimestamp, automation });
     }
     return facts;
+  };
+
+  /**
+   * Whether any chat has active, non-stale agent work that justifies holding
+   * an OS keep-awake lock (`brainKeepAwakeService`). Reuses `listBusyFacts()`'s
+   * `waitingOnPerson` distinction so chats paused waiting for a human to click
+   * Approve or answer a question — or silent past `SESSION_STALE_AFTER_MS` —
+   * release `caffeinate` / `SetThreadExecutionState` / `systemd-inhibit`.
+   */
+  const hasKeepAwakeWorkloads = (): boolean => {
+    const now = Date.now();
+    for (const managed of managedSessions.values()) {
+      if (managed.closed || managed.deleted) continue;
+      const cardOpen = hasLivePendingInput(managed);
+      const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
+      if (waitingOnPerson) continue;
+      if (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)) return true;
+      if (
+        !cardOpen
+        && managed.session.status !== "active"
+        && !hasRuntimeActiveWorkload(managed.runtime)
+        && !turnDiffSummariesInFlight.has(managed.session.id)
+      ) continue;
+      if (Number.isFinite(managed.lastActivityTimestamp) && now - managed.lastActivityTimestamp >= SESSION_STALE_AFTER_MS) {
+        continue;
+      }
+      return true;
+    }
+    return false;
   };
 
   /**
@@ -93980,6 +95256,19 @@ export function createAgentChatService(args: {
         ? null
         : identitySessions[0] ?? null;
 
+    const resolveCtoPreferredRoute = (
+      routePrefs: { presetId?: string | null; credentialId?: string | null } | null | undefined,
+      explicitModelRef: string | null,
+    ) => {
+      const rawPresetId = explicitModelRef ? null : (routePrefs?.presetId?.trim() || null);
+      const presetTarget = rawPresetId
+        ? readPresetLaunchTarget(rawPresetId, resolveMachineAdeDir())
+        : null;
+      const presetId = presetTarget?.model ? rawPresetId : null;
+      const credentialId = explicitModelRef || presetId ? null : (routePrefs?.credentialId?.trim() || null);
+      return { presetId, presetTarget, credentialId };
+    };
+
     const preferred = canonicalExisting ?? foreignCtoExisting;
     if (preferred) {
       const managed = ensureManagedSession(preferred.sessionId);
@@ -94050,6 +95339,7 @@ export function createAgentChatService(args: {
         const defaultForStranded = ctoOnIneligibleProvider && managed.session.botId?.trim()
           ? defaultClaudeDescriptor()?.id ?? null
           : null;
+        const { presetId: desiredPresetId, credentialId: desiredCredentialId } = resolveCtoPreferredRoute(prefs, explicitModel);
         const desiredModelId = explicitModel ?? prefs?.modelId ?? defaultForStranded;
         const desiredReasoning = normalizeReasoningEffort(
           args.reasoningEffort ?? prefs?.reasoningEffort ?? managed.session.reasoningEffort ?? null,
@@ -94061,7 +95351,12 @@ export function createAgentChatService(args: {
         // A chain just carried over (an older build's list, a home move) is the
         // chain after the main model: putting the thread on that model keeps it.
         const keepsAdoptedChain = managed.ctoChainAdoptedAwaitingReconcile === true && !explicitModel;
-        const modelDiffers = Boolean(desiredModelId && desiredModelId !== managed.session.modelId);
+        const currentPresetId = managed.session.presetId?.trim() || null;
+        const currentCredentialId = managed.session.credentialId?.trim() || null;
+        const presetDiffers = desiredPresetId !== currentPresetId;
+        const credentialDiffers = !desiredPresetId && desiredCredentialId !== currentCredentialId;
+        const currentComparableModelId = managed.session.modelId ?? managed.session.model;
+        const modelDiffers = !desiredPresetId && Boolean(desiredModelId && desiredModelId !== currentComparableModelId);
         const reasoningDiffers = desiredReasoning !== (managed.session.reasoningEffort ?? null);
         // Copilot's context window rides on the same pick. Only an explicit
         // tier reconciles: a preference written before the setting existed
@@ -94080,20 +95375,36 @@ export function createAgentChatService(args: {
           && desiredAutoTier !== (managed.session.copilotAutoTier ?? null);
         // A failed reconcile keeps the flag (on disk too): the next try still keeps the carried chain.
         let reconciled = true;
-        if (!onFallback && (modelDiffers || reasoningDiffers || contextTierDiffers || autoTierDiffers)) {
+        if (!onFallback && (modelDiffers || presetDiffers || credentialDiffers || reasoningDiffers || contextTierDiffers || autoTierDiffers)) {
           try {
+            const clearingCredential = credentialDiffers && !desiredCredentialId && Boolean(managed.session.credentialId);
+            const clearingPresetWithoutModel = presetDiffers && !desiredPresetId && !desiredModelId;
+            const fallbackResetModelId = clearingPresetWithoutModel
+              ? (defaultClaudeDescriptor()?.id ?? null)
+              : null;
+            const updateModelId = desiredPresetId
+              ? undefined
+              : (desiredModelId ?? fallbackResetModelId ?? (credentialDiffers ? (managed.session.modelId ?? managed.session.model) : undefined));
+            const shouldSendPreset = presetDiffers && (Boolean(desiredPresetId) || Boolean(updateModelId));
             await applySessionUpdate({
               sessionId: managed.session.id,
-              ...(desiredModelId ? { modelId: desiredModelId } : {}),
+              ...(updateModelId ? { modelId: updateModelId } : {}),
+              ...(shouldSendPreset ? { presetId: desiredPresetId } : {}),
               reasoningEffort: desiredReasoning,
               ...(contextTierDiffers ? { copilotContextTier: desiredContextTier } : {}),
               ...(autoTierDiffers ? { copilotAutoTier: desiredAutoTier } : {}),
-            }, { keepsChain: keepsAdoptedChain, releasesLimit: true });
+            }, {
+              keepsChain: keepsAdoptedChain,
+              releasesLimit: true,
+              ...(desiredCredentialId ? { credentialId: desiredCredentialId } : {}),
+              ...(clearingCredential ? { clearCredential: true } : {}),
+            });
           } catch (error) {
             reconciled = false;
             logger.warn("agent_chat.cto_model_reconcile_failed", {
               sessionId: managed.session.id,
               desiredModelId,
+              desiredPresetId,
               desiredReasoning,
               error: error instanceof Error ? error.message : String(error),
             });
@@ -94128,36 +95439,35 @@ export function createAgentChatService(args: {
     // Where the new chat runs: a scout's chat in the bots scope carries its id.
     const newChatScope = { botId: newChatBotId };
     const pref = args.identityKey === "cto" ? ctoIdentity?.modelPreferences ?? null : null;
-    const preferredProviderRaw = (pref?.provider ?? "").trim().toLowerCase();
-    const providerFromPreference: AgentChatProvider = (() => {
-      if (preferredProviderRaw.includes("codex") || preferredProviderRaw.includes("openai")) return "codex";
-      if (preferredProviderRaw.includes("claude") || preferredProviderRaw.includes("anthropic")) return "claude";
-      if (preferredProviderRaw.includes("droid") || preferredProviderRaw.includes("factory")) return "droid";
-      if (preferredProviderRaw.includes("cursor")) return "cursor";
-      if (preferredProviderRaw.includes("muse")) return "muse";
-      if (preferredProviderRaw.includes("copilot")) return "copilot";
-      if (preferredProviderRaw === "pi" || preferredProviderRaw.startsWith("pi/")) return "pi";
-      // An unreadable or absent preference starts the CTO on Claude, the
-      // identity default, rather than OpenCode: the person never picked
-      // OpenCode, and a CTO on a provider nobody chose is a surprise. (OpenCode
-      // can be the CTO when picked: its inbox steers at the next step.)
-      return args.identityKey === "cto" ? "claude" : "opencode";
-    })();
+    // An unreadable or absent preference starts the CTO on Claude, the
+    // identity default, rather than OpenCode: the person never picked
+    // OpenCode, and a CTO on a provider nobody chose is a surprise. (OpenCode
+    // can be the CTO when picked: its inbox steers at the next step.)
+    const providerFromPreference: AgentChatProvider =
+      foldCtoPreferenceProvider(pref?.provider)
+      ?? (args.identityKey === "cto" ? "claude" : "opencode");
 
     const explicitModelId = typeof args.modelId === "string" && args.modelId.trim().length
       ? args.modelId.trim()
       : null;
+    const {
+      presetId: preferredPresetId,
+      presetTarget: preferredPresetTarget,
+      credentialId: preferredCredentialId,
+    } = resolveCtoPreferredRoute(pref, explicitModelId);
     const preferredModelId = typeof pref?.modelId === "string" && pref.modelId.trim().length
       ? pref.modelId.trim()
       : null;
-    const resolvedModelId = explicitModelId ?? preferredModelId;
+    const resolvedModelId = explicitModelId ?? (preferredPresetId ? null : preferredModelId);
     const resolvedDescriptor = resolvedModelId ? getModelById(resolvedModelId) : undefined;
 
     // The registry's own rule, so a Muse, Copilot or Pi model seats the CTO
     // on its own runtime rather than being folded into another provider.
-    const provider: AgentChatProvider = resolvedDescriptor
-      ? resolveChatProviderForDescriptor(resolvedDescriptor).provider as AgentChatProvider
-      : providerFromPreference;
+    const provider: AgentChatProvider = preferredPresetTarget?.harness
+      ? preferredPresetTarget.harness
+      : resolvedDescriptor
+        ? resolveChatProviderForDescriptor(resolvedDescriptor).provider as AgentChatProvider
+        : providerFromPreference;
 
     // An explicit model that resolves to a queue-only provider — a non
     // CLI-wrapped model (OpenCode) or a Droid one — is a real choice, not a
@@ -94167,15 +95477,17 @@ export function createAgentChatService(args: {
       throw new Error(ctoLiveRedirectRefusal("Pick one in CTO settings.", newChatScope));
     }
 
-    const preferredModel = typeof pref?.model === "string" && pref.model.trim().length
-      ? pref.model.trim()
-      : fallbackModelForProvider(provider);
+    const preferredModel = preferredPresetTarget?.model?.trim()
+      || (typeof pref?.model === "string" && pref.model.trim().length ? pref.model.trim() : "")
+      || fallbackModelForProvider(provider);
 
     const created = await createSession({
       laneId: canonicalLaneId,
       provider,
       model: preferredModel,
       ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+      ...(preferredPresetId ? { presetId: preferredPresetId } : {}),
+      ...(preferredCredentialId ? { credentialId: preferredCredentialId } : {}),
       reasoningEffort: args.reasoningEffort ?? pref?.reasoningEffort ?? null,
       // The pick's context window (Copilot); creation drops it to the default
       // on a model with no long tier.
@@ -97367,15 +98679,18 @@ export function createAgentChatService(args: {
     if (managed.runtime?.kind === "cursor") {
       managed.runtime.interrupted = true;
       cancelQueuedSteers(managed, managed.runtime, "disposed");
+      // A deleting lane retires the worker after closing its chats. Never
+      // wait indefinitely for a wedged worker to acknowledge cancellation.
+      const runtime = managed.runtime;
       try {
-        await managed.runtime.sdk.cancel();
-      } catch {
-        // ignore
+        await withTimeout(runtime.sdk.cancel(), CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS, "Cursor cancel timed out");
+      } catch (error) {
+        logger.warn("agent_chat.cursor_dispose_cancel_failed", { sessionId, error: getErrorMessage(error) });
       }
-      for (const [, waiter] of managed.runtime.permissionWaiters) {
+      for (const [, waiter] of runtime.permissionWaiters) {
         cancelCursorPermissionWaiter(waiter, "Cursor tool approval was cancelled because the session was disposed.");
       }
-      managed.runtime.permissionWaiters.clear();
+      runtime.permissionWaiters.clear();
     }
 
     if (managed.runtime?.kind === "droid") {
@@ -99212,7 +100527,7 @@ export function createAgentChatService(args: {
     mcpServers: requestedMcpServers,
     attachmentRoots: requestedAttachmentRoots,
     runtimeActor,
-  }: AgentChatUpdateSessionArgs, policy: SessionUpdatePolicy): Promise<AgentChatUpdateSessionResult> => {
+  }: AgentChatUpdateSessionArgs, policy: SessionUpdatePolicy & { clearCredential?: boolean }): Promise<AgentChatUpdateSessionResult> => {
     // Cursor's Fast toggle sent as a model option by an older client becomes
     // the chat's Fast tier; an option record left empty by the fold clears.
     const foldedCursorFast = foldLegacyCursorFastConfigValue(
@@ -99452,6 +100767,7 @@ export function createAgentChatService(args: {
       previouslyLeft: managed.leftLaunchRoute,
     });
     const restoredCredentialId = policy.credentialId?.trim();
+    const clearingCredential = policy.clearCredential === true && Boolean(managed.session.credentialId?.trim());
     // Resume a dormant conversation on its old model before asking Copilot
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"
@@ -99460,6 +100776,7 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("Finish the pending Copilot switch first.", "user");
     }
     const liveCopilotSettings = editsCopilot && !providerChanged && !route.joinsPreset && !route.leavesPreset
+      && !clearingCredential
       && (!restoredCredentialId || restoredCredentialId === managed.session.credentialId)
       && Boolean(managed.runtime?.kind === "copilot" || savedProviderThread(managed));
     if (liveCopilotSettings) {
@@ -99557,7 +100874,15 @@ export function createAgentChatService(args: {
       // down or moves the chat to another account, so a move back resumes it.
       if (providerChanged) parkOutgoingProviderThread(managed);
       const { joinsPreset, leavesPreset } = route;
-      const modelChanged = providerChanged || leavesPreset || joinsPreset || !sameModel;
+      const leavesCredential = route.leavesCredential || clearingCredential;
+      const joinsCredential = Boolean(
+        restoredCredentialId
+        && !joinsPreset
+        && !(managed.session.presetId && !leavesPreset)
+        && managed.session.credentialId !== restoredCredentialId,
+      );
+      const credentialChanged = leavesCredential || joinsCredential;
+      const modelChanged = providerChanged || leavesPreset || joinsPreset || credentialChanged || !sameModel;
       modelSwitched = modelChanged;
       // A model picked by a person or an agent ends the chat's fallback chain:
       // the chain was built for the model it moved away from. Its own moves
@@ -99573,11 +100898,14 @@ export function createAgentChatService(args: {
           ? { ...emptyFallbackChainState(), limited: chainState.limited }
           : null;
       }
-      if (leavesPreset || joinsPreset || route.leavesCredential) {
+      if (leavesPreset || joinsPreset || leavesCredential) {
         if (leavesPreset) delete managed.session.presetId;
         if (joinsPreset && nextPresetId) managed.session.presetId = nextPresetId;
-        if (route.leavesCredential) delete managed.session.credentialId;
-        managed.leftLaunchRoute = route.leftLaunchRoute;
+        if (leavesCredential) delete managed.session.credentialId;
+        managed.leftLaunchRoute = {
+          preset: route.leftLaunchRoute.preset,
+          credential: leavesCredential || route.leftLaunchRoute.credential,
+        };
         sessionLaunchPlanCache.delete(managed.session.id);
         launchPlanBlockBySession.delete(managed.session.id);
       }
@@ -99621,9 +100949,9 @@ export function createAgentChatService(args: {
       }
 
       const previousCodexRuntime = managed.runtime?.kind === "codex" ? managed.runtime : null;
-      // A preset brings its own endpoint and environment, so moving onto one
-      // or off one needs a new process, never an in-place model change.
-      const launchRouteChanged = joinsPreset || leavesPreset;
+      // A preset or stored API key brings its own endpoint and environment, so
+      // moving onto or off one needs a new process, never an in-place model change.
+      const launchRouteChanged = joinsPreset || leavesPreset || credentialChanged;
       const liveCodexSettings = previousProvider === "codex"
         && nextProvider === "codex"
         && !launchRouteChanged
@@ -99656,7 +100984,7 @@ export function createAgentChatService(args: {
       // it: the next send checks the provider really reopened it (OpenCode,
       // Droid and the ACP agents open an empty session when they cannot), as
       // after a move back.
-      const keepsThreadAcrossSwitch = modelChanged && !providerChanged && !launchRouteChanged && !route.leavesCredential;
+      const keepsThreadAcrossSwitch = modelChanged && !providerChanged && !launchRouteChanged && !leavesCredential;
       const keptThread = keepsThreadAcrossSwitch && !(managed.runtime?.kind === "cursor" && managed.runtime.busy)
         ? savedProviderThread(managed)
         : null;
@@ -99886,8 +101214,11 @@ export function createAgentChatService(args: {
       // thread is remembered for the next session. Also runs when only the
       // reasoning tier changed for the same model — the helper no-ops when
       // nothing actually differs. Guarded and no-op-safe.
-      if (descriptor && managed.session.identityKey === "cto" && (modelChanged || reasoningEffort !== undefined)) {
-        persistCtoModelPreference(managed, descriptor.id, policy);
+      if (managed.session.identityKey === "cto" && (modelChanged || reasoningEffort !== undefined)) {
+        persistCtoModelPreference(managed, descriptor?.id ?? ctoSessionModelId(managed), {
+          ...policy,
+          routeChanged: modelChanged || launchRouteChanged,
+        });
       }
       if (
         (modelChanged || reasoningEffort !== undefined)
@@ -107214,6 +108545,9 @@ ${schedule.prompt}`
     recoverContinuity,
     resumeSession,
     listSessions,
+    listRosterLiveSessions,
+    getRunMetaLight,
+    getKnownLiveTranscriptFlushState: readKnownLiveTranscriptFlushState,
     listProviderAccountChatLoad,
     listSubagentLinks,
     listCliChildSessions,
@@ -107301,6 +108635,7 @@ ${schedule.prompt}`
     ensureSessionSurface,
     adoptLegacyPersonalSessionAsAssistant,
     hasActiveWorkloads,
+    hasKeepAwakeWorkloads,
     listBusyFacts,
     interruptRunningTurns,
     reportCloudMemoryKill,

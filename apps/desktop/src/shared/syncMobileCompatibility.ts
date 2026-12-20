@@ -317,6 +317,7 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "cloudPhone.stop",
   "cloudPhone.keepAlive",
   "cloudPhone.screenshot",
+  "cloudPhone.record",
   "ai.cursorCloudResolveLane",
   "ai.cursorCloudPullIntoLane",
   "ai.cursorCloudStopRun",

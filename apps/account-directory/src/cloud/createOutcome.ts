@@ -53,6 +53,7 @@ export type CreateComputerExtras = {
     snapshotName: string;
     baseTemplateVersion: string;
     diskGb: number;
+    sizeBytes?: number | null;
     region: string | null;
   };
   /** Whether this launch is eligible to build/use a per-repo warm snapshot (for `cloud_snapshot` analytics). */

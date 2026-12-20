@@ -59,7 +59,10 @@ export function claimSessionsLiveFirst<E extends { sessions: readonly TerminalSe
  * so its memo runs again when the index fills after the entries.
  */
 export function machineIsCloudResting(
-  entry: Pick<CrossMachineMachineLanes, "machineId" | "online" | "sessions" | "computerGone" | "binding">,
+  entry: Pick<CrossMachineMachineLanes, "machineId" | "online" | "computerGone" | "binding"> & {
+    sessions?: CrossMachineMachineLanes["sessions"];
+    hasCloudSavedCopySession?: boolean;
+  },
   cloudLaneComputers?: readonly AdeCloudLaneComputer[],
 ): boolean {
   if (entry.online || entry.computerGone === true) return false;
@@ -67,7 +70,8 @@ export function machineIsCloudResting(
   // A cloud computer's connection whose rows just dimmed: listed at once, its
   // saved copies replace the rows when the saved chats read lands.
   if (isCloudConnectionTarget(entry.machineId)) return true;
-  if (entry.sessions.some((session) => session.cloudSavedCopy === true)) return true;
+  if (entry.hasCloudSavedCopySession === true) return true;
+  if (entry.sessions?.some((session) => session.cloudSavedCopy === true)) return true;
   const hostname = entry.binding?.kind === "remote" ? entry.binding.hostname ?? null : null;
   return adeCloudLaneComputerForMachine({ hostname, targetId: entry.machineId }, cloudLaneComputers) != null;
 }
@@ -122,7 +126,10 @@ export function listedLanesOfMachine(
  * asleep. Any other machine that is offline is not listed at all.
  */
 export function machineShowsConnected(
-  entry: Pick<CrossMachineMachineLanes, "machineId" | "online" | "sessions" | "computerGone" | "binding">,
+  entry: Pick<CrossMachineMachineLanes, "machineId" | "online" | "computerGone" | "binding"> & {
+    sessions?: CrossMachineMachineLanes["sessions"];
+    hasCloudSavedCopySession?: boolean;
+  },
   cloudLaneComputers?: readonly AdeCloudLaneComputer[],
 ): boolean {
   return entry.online || machineIsCloudResting(entry, cloudLaneComputers);

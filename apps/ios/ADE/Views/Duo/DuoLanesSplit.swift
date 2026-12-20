@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Lanes
 
@@ -272,6 +273,59 @@ extension LanesTabView {
   }
 }
 
+/// Listen for a real paste without inferring one from typing, dictation
+/// or deleting part of a filter. All other edits use the native field.
+private struct PasteAwareSearchField: UIViewRepresentable {
+  @Binding var text: String
+  let prompt: String
+  let onPaste: (String) -> Bool
+
+  final class Field: UITextField {
+    var onChange: ((String) -> Void)?
+    var onPaste: ((String) -> Bool)?
+
+    override func paste(_ sender: Any?) {
+      if let range = selectedTextRange,
+         compare(range.start, to: beginningOfDocument) == .orderedSame,
+         compare(range.end, to: endOfDocument) == .orderedSame,
+         UIPasteboard.general.numberOfItems == 1,
+         let link = UIPasteboard.general.string ?? UIPasteboard.general.url?.absoluteString,
+         onPaste?(link) == true {
+        resignFirstResponder()
+        return
+      }
+      super.paste(sender)
+    }
+
+    @objc func edited() { onChange?(text ?? "") }
+    @objc func submitted() { resignFirstResponder() }
+  }
+
+  func makeUIView(context: Context) -> Field {
+    let field = Field()
+    field.autocapitalizationType = .none
+    field.autocorrectionType = .no
+    field.returnKeyType = .search
+    field.font = .preferredFont(forTextStyle: .subheadline)
+    field.adjustsFontForContentSizeCategory = true
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    field.addTarget(field, action: #selector(Field.edited), for: .editingChanged)
+    field.addTarget(field, action: #selector(Field.submitted), for: .editingDidEndOnExit)
+    return field
+  }
+
+  func updateUIView(_ field: Field, context: Context) {
+    field.onChange = { text = $0 }
+    field.onPaste = onPaste
+    field.textColor = UIColor(ADEColor.textPrimary)
+    field.attributedPlaceholder = NSAttributedString(
+      string: prompt, attributes: [.foregroundColor: UIColor(ADEColor.textSecondary)]
+    )
+    if field.text != text { field.text = text }
+  }
+}
+
 /// Lanes' search field, Work's shape: the field takes the row's width and the
 /// filter is a chip inside its trailing edge (a menu), accent while a filter
 /// other than the default is on.
@@ -280,6 +334,7 @@ struct LaneHeaderSearchField<MenuContent: View>: View {
   /// The field's placeholder and the filter chip's name (the PRs tab reuses it).
   var prompt = "Search lanes"
   var filterLabel = "Lane filters"
+  var onPaste: ((String) -> Bool)?
   @ViewBuilder var menuContent: () -> MenuContent
   var filterActive: () -> Bool
 
@@ -290,11 +345,16 @@ struct LaneHeaderSearchField<MenuContent: View>: View {
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(ADEColor.textMuted)
         .accessibilityHidden(true)
-      TextField(prompt, text: $searchText, prompt: Text(prompt).foregroundStyle(ADEColor.textSecondary))
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .font(.subheadline)
-        .submitLabel(.search)
+      if let onPaste {
+        PasteAwareSearchField(text: $searchText, prompt: prompt, onPaste: onPaste)
+          .frame(maxWidth: .infinity)
+      } else {
+        TextField(prompt, text: $searchText, prompt: Text(prompt).foregroundStyle(ADEColor.textSecondary))
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+          .font(.subheadline)
+          .submitLabel(.search)
+      }
       if !searchText.isEmpty {
         Button {
           searchText = ""

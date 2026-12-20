@@ -11,7 +11,7 @@ import type { TabWorkspaceContext } from "./EditorGroups";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import type { FilesTabScope } from "./filesTabScope";
 import { filterTabsForScope, isLaneGroupBoundary, orderTabsByLane } from "./tabDisplayOrder";
-import { updateCachedFileContentText } from "./useFileContent";
+import { useEditorSave } from "./EditorSaveProvider";
 import { viewerIsEditable } from "./viewerRegistry";
 import { ViewerHost } from "./ViewerHost";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
@@ -74,7 +74,8 @@ function isTextInputTarget(target: EventTarget | null): boolean {
 }
 
 export function EditorGroup(props: EditorGroupProps) {
-  const { group, dirtyTabIds, onDirtyChange, onError, registry, resolveTabContext } = props;
+  const { group, dirtyTabIds, onError, registry, resolveTabContext } = props;
+  const saveEditor = useEditorSave();
   const groupRef = useRef<HTMLDivElement | null>(null);
   const editorApis = useRef<Map<string, EditorApi>>(new Map());
   const [dropZone, setDropZone] = useState<DropZone | null>(null);
@@ -185,22 +186,8 @@ export function EditorGroup(props: EditorGroupProps) {
     // content, not the parked model), so only unsaved edits are written —
     // saving a clean tab must never revert an external change.
     if (!registry.isDirty(activeTab.id)) return;
-    const text = registry.getValue(activeTab.id);
-    if (text == null) return;
-    void props.files
-      .writeText({ workspaceId: activeContext.workspaceId, path: activeTab.path, text })
-      .then(() => {
-        registry.markSaved(activeTab.id);
-        // Keep the cached payload in step with the write so clean-model
-        // consumers (markdown preview, CSV table) render the saved text
-        // immediately instead of waiting for the watcher echo.
-        updateCachedFileContentText(props.files, activeContext.workspaceId, activeTab.path, text);
-        onDirtyChange(activeTab.id, false);
-      })
-      .catch((err) => {
-        onError(plainErrorText(err, `${BRAND.NAME} couldn't save the file.`));
-      });
-  }, [activeContext, activeTab, onDirtyChange, onError, props.files, registry]);
+    void saveEditor({ tabId: activeTab.id, workspaceId: activeContext.workspaceId, path: activeTab.path });
+  }, [activeContext, activeTab, onError, registry, saveEditor]);
 
   useEffect(() => {
     if (!props.isActiveGroup || !activeTab || !viewerIsEditable(activeTab.viewerKind)) return;

@@ -205,14 +205,15 @@ export function createCloudLaneComputerStages(
    * (`record.serverFiles`): a resumed or retried start names the same ones.
    */
   const uploadFiles = async (record: CloudLaneLaunchRecord, api: ReturnType<typeof launcher>): Promise<CloudLaunchAttachment[]> => {
-    const local = (record.launch.chat?.message.attachments ?? []).filter((file) => file.type !== "image-url");
+    const local = (record.launch.chat?.message.attachments ?? record.launch.attachments ?? []).filter((file) => file.type !== "image-url");
     if (!local.length) return [];
     const sent = (record.serverFiles ??= {});
     const out: CloudLaunchAttachment[] = [];
     for (const [index, file] of local.entries()) {
+      const intent = file.type === "file" && file.intent === "user_prompt" ? ("user_prompt" as const) : undefined;
       const known = sent[file.path];
       if (known) {
-        out.push(known);
+        out.push(intent && !known.intent ? { ...known, intent } : known);
         continue;
       }
       const readPath = record.localCopies?.[file.path] ?? file.path;
@@ -222,7 +223,13 @@ export function createCloudLaneComputerStages(
         const fileId = `f${index}-${record.snapshot.launchId.slice(0, 8)}`;
         const contentType = contentTypeOf(file, readPath);
         const uploaded = await api.uploadLaunchFile(record.snapshot.launchId, fileId, new Uint8Array(bytes), contentType);
-        const attachment: CloudLaunchAttachment = { fileId, name, contentType, sizeBytes: uploaded.sizeBytes };
+        const attachment: CloudLaunchAttachment = {
+          fileId,
+          name,
+          contentType,
+          sizeBytes: uploaded.sizeBytes,
+          ...(intent ? { intent } : {}),
+        };
         sent[file.path] = attachment;
         persist(record);
         out.push(attachment);
@@ -241,7 +248,7 @@ export function createCloudLaneComputerStages(
     const kind = snapshot.kind;
     const madeByChat = record.madeByChat ?? null;
     const madeByAgent = record.madeByAgent ?? (madeByChat ? "chat" : null);
-    const appArgs = cloudLaunchAppArgs(launch);
+    const appArgs = cloudLaunchAppArgs(launch, kind === "cli" ? files : undefined);
     // Started from the facts alone, the chat would lose its issue or run looser than the pick.
     if (!appArgs) {
       logger.warn("cloud_lane_launch.app_args_too_big", { launchId: snapshot.launchId });
@@ -391,6 +398,7 @@ export function createCloudLaneComputerStages(
     const waiting = state === "waiting_for_sign_in" ? server.signIn ?? null : null;
     const signIn = waiting
       ? {
+        kind: waiting.kind,
         label: waiting.label,
         url: waiting.url,
         userCode: waiting.userCode,

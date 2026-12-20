@@ -15,7 +15,7 @@
  * choice is kept in this browser (`dismissAdeCloudFailedMessage`).
  *
  * Reads ride existing triggers (a send, the chat opening, the window getting
- * focus), and while a message in an open chat waits for its computer, a few
+ * focus), and while an open chat or Focus waits for a computer, a few
  * more with a growing gap for at most 5 minutes (`QUEUE_REREAD_MS`): the
  * server moves it on (sent, or waiting for a sign-in) with no event this
  * window hears. The account's computer list is read with them until it shows
@@ -24,7 +24,7 @@
  *
  * A message that waits for a new computer (it carries a `launchId`: the
  * chat's computer was deleted) is read the same way while its chat is on
- * screen in a visible window, up to the launch's own limit. No event tells a
+ * screen or followed by Focus in a visible window, up to the launch's own limit. No event tells a
  * window that the launch ended (ADE Web hears only its own connection), and
  * the read follows the chat to the new computer's key. When the message
  * leaves the queue delivered, the account's computers and saved chats are
@@ -32,7 +32,7 @@
  * moves there with the same chat selected. Nothing else polls.
  */
 
-import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { CLOUD_CHAT_MESSAGE_MAX_CHARS, CLOUD_LAUNCH_JOIN_TTL_MS, type CloudChatQueuedMessage, type CloudWakeOutcome } from "../../../../account-directory/src/cloud/contract";
 import { newClientSendId, queuedMessageOpen } from "../../shared/adeCloud/chatQueue";
 import type { CloudChatSendAnswer } from "../../shared/adeCloudMachine";
@@ -113,6 +113,7 @@ function rememberDismissed(messageId: string): void {
 }
 
 const states = new Map<string, AdeCloudChatQueueState>();
+const wakeFollowers = new Map<string, { users: number; stop: () => void }>();
 const listeners = new Set<() => void>();
 /** Send ids the live chat already shows: their queued rows go away for good. */
 const delivered = new Set<string>();
@@ -146,13 +147,24 @@ export function rememberAdeCloudChatAddress(chatId: string, machineKey: string):
 }
 
 function publish(key: string, next: AdeCloudChatQueueState): void {
+  // A replacement computer can finish launching after Focus closes the
+  // pane. Refresh the saved-chat address once, at the queue transition.
+  const launch = states.get(key)?.messages.find((message) => message.launchId && queuedMessageOpen(message))?.launchId;
   states.delete(key);
   states.set(key, next);
+  if (launch && !next.messages.some((message) => message.launchId === launch && queuedMessageOpen(message))
+    && !next.failed.some((message) => message.launchId === launch)) {
+    refreshCloudMachines();
+    // Lazy: the lanes module reaches this one through the saved chats' sync.
+    void import("./crossMachineLanes").then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead());
+  }
   pruneMapCap(states, MAX_TRACKED_CHATS);
   for (const listener of listeners) listener();
 }
 
 registerAccountOwnedCache("cloud: chat queue state", () => {
+  for (const follower of wakeFollowers.values()) follower.stop();
+  wakeFollowers.clear();
   states.clear();
   delivered.clear();
   queuedAddresses.clear();
@@ -317,7 +329,7 @@ export function peekNewComputerSize(machineKey: string): CloudTierId | null {
 
 /** `peekNewComputerSize`, re-rendering on a pick. */
 export function useNewComputerSize(machineKey: string | null | undefined): CloudTierId | null {
-  return useSyncExternalStore(subscribe, () => (machineKey ? peekNewComputerSize(machineKey) : null), () => null);
+  return useSyncExternalStore(subscribeAdeCloudChatQueue, () => (machineKey ? peekNewComputerSize(machineKey) : null), () => null);
 }
 
 /** What `withSavedChatReads` does with a send to a chat whose cloud computer is asleep. */
@@ -372,9 +384,65 @@ export const sendThroughAdeCloudQueue: SavedChatQueueSend = async (location, arg
   return "sent";
 };
 
-function subscribe(listener: () => void): () => void {
+export function subscribeAdeCloudChatQueue(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+/** A send still in the queue and able to proceed without the person. */
+export function pendingCloudSend(chatId: string, messageId: string): CloudChatQueuedMessage | null {
+  const machineKey = queuedAddresses.get(chatId);
+  const state = machineKey ? states.get(keyOf(machineKey, chatId)) : null;
+  if (!state || state.messages.some((message) => message.state === "waiting_for_sign_in")) return null;
+  return state.messages.find((message) => message.messageId === messageId) ?? null;
+}
+
+/** A Focus tile can close as soon as its send starts. Keep the same bounded
+ * wake checks while Focus is waiting for that send, including failures and
+ * sign-in requests that would otherwise only show when the chat reopens. */
+export function followCloudQueueWake(
+  machineKey: string,
+  chatId: string,
+  messageId: string,
+  launchSince: number | null,
+): () => void {
+  // A pane and several warm project surfaces can follow the same send.
+  // A new attempt gets a fresh deadline even if an older one timed out.
+  const key = `${keyOf(machineKey, chatId)}\0${messageId}\0${launchSince ?? ""}`;
+  const follower = wakeFollowers.get(key) ?? { users: 0, stop: startWakeChecks(machineKey, chatId, launchSince) };
+  wakeFollowers.set(key, follower);
+  follower.users += 1;
+  return () => {
+    if (--follower.users) return;
+    // Preserve the backoff and deadline across an effect re-subscribing
+    // in this commit (for example, when another chat starts a send).
+    queueMicrotask(() => {
+      if (follower.users || wakeFollowers.get(key) !== follower) return;
+      follower.stop();
+      wakeFollowers.delete(key);
+    });
+  };
+}
+
+function startWakeChecks(machineKey: string, chatId: string, launchSince: number | null): () => void {
+  const deadline = launchSince == null ? Date.now() + QUEUE_REREAD_LIMIT_MS : launchSince + LAUNCH_REREAD_LIMIT_MS;
+  let step = 0;
+  let timer: number | null = null;
+  const next = () => {
+    const delay = QUEUE_REREAD_MS[Math.min(step, QUEUE_REREAD_MS.length - 1)]!;
+    const first = step === 0;
+    step += 1;
+    if (Date.now() + delay > deadline) return;
+    timer = window.setTimeout(() => {
+      void refreshAdeCloudChatQueue(machineKey, chatId);
+      if (launchSince == null && (first || !cloudMachineWakeSettled(machineKey))) refreshCloudMachines();
+      next();
+    }, delay);
+  };
+  next();
+  return () => {
+    if (timer != null) window.clearTimeout(timer);
+  };
 }
 
 /**
@@ -402,7 +470,7 @@ export function useAdeCloudChatQueue(args: {
   const machineKey = location?.machineKey ?? (sessionId ? queuedAddresses.get(sessionId) : undefined) ?? null;
   const chatId = location?.chatId ?? (machineKey ? sessionId ?? null : null);
   const key = machineKey && chatId ? keyOf(machineKey, chatId) : null;
-  const state = useSyncExternalStore(subscribe, () => (key ? states.get(key) ?? EMPTY : EMPTY), () => EMPTY);
+  const state = useSyncExternalStore(subscribeAdeCloudChatQueue, () => (key ? states.get(key) ?? EMPTY : EMPTY), () => EMPTY);
   const refresh = useCallback(() => {
     if (machineKey && chatId) void refreshAdeCloudChatQueue(machineKey, chatId);
   }, [chatId, machineKey]);
@@ -431,88 +499,15 @@ export function useAdeCloudChatQueue(args: {
   // The computer list is read with them: the send's own read came before the wake moved the computer, and
   // nothing settles in that list for its re-reads to follow. The first gap always reads it (the list may be
   // older than the wake); after that, not once it shows the computer on or done trying.
-  // Keyed on the address and `waking` only (the newest `refresh` through a ref): a re-render never restarts the gaps or the limit.
-  const refreshRef = useRef(refresh);
-  refreshRef.current = refresh;
-  useEffect(() => {
-    if (!waking || !machineKey || !chatId) return;
-    const started = Date.now();
-    let step = 0;
-    let timer: number | null = null;
-    const next = () => {
-      const delay = QUEUE_REREAD_MS[Math.min(step, QUEUE_REREAD_MS.length - 1)]!;
-      const first = step === 0;
-      step += 1;
-      if (Date.now() - started + delay > QUEUE_REREAD_LIMIT_MS) return;
-      timer = window.setTimeout(() => {
-        refreshRef.current();
-        if (first || !cloudMachineWakeSettled(machineKey)) refreshCloudMachines();
-        next();
-      }, delay);
-    };
-    next();
-    return () => {
-      if (timer != null) window.clearTimeout(timer);
-    };
-  }, [chatId, machineKey, waking]);
-  useLaunchFollow({ machineKey, chatId, state, onScreen, refreshRef });
-  return { ...state, address: machineKey && chatId ? { machineKey, chatId } : null, waking, refresh, cancel, dismiss };
-}
-
-/**
- * The reads of a message that waits for a new computer, for one chat on
- * screen. One timer at a time, with the wake's growing gaps; it stops when
- * the message leaves the queue (delivered, failed or cancelled), at the
- * launch's limit, or when the chat leaves the screen or the window hides.
- * Keyed on ids and numbers only, so a re-render never restarts it. A
- * delivered message reads the account's lists again, once.
- */
-function useLaunchFollow({ machineKey, chatId, state, onScreen, refreshRef }: {
-  machineKey: string | null;
-  chatId: string | null;
-  state: AdeCloudChatQueueState;
-  onScreen: boolean;
-  refreshRef: { readonly current: () => void };
-}): void {
   const visible = useDocumentVisible();
-  // Open rows only: a row the server delivered can stay on screen a while
-  // (held until the chat shows it); its launch is done, so the follow ends.
-  const launching = state.messages.find((message) => message.launchId && queuedMessageOpen(message)) ?? null;
-  const launchId = launching?.launchId ?? null;
-  const since = launching?.createdAt ?? null;
-  const following = Boolean(launchId) && onScreen && visible && Boolean(machineKey && chatId);
+  const launch = state.messages.find((message) => message.launchId && queuedMessageOpen(message));
+  const launchSince = launch?.createdAt ?? null;
+  const followId = launch
+    ? (onScreen && visible ? launch.messageId : null)
+    : (waking ? state.messages.find((message) => message.state === "queued")?.messageId : null);
   useEffect(() => {
-    if (!following || since == null) return;
-    let step = 0;
-    let timer: number | null = null;
-    const next = () => {
-      const delay = QUEUE_REREAD_MS[Math.min(step, QUEUE_REREAD_MS.length - 1)]!;
-      step += 1;
-      if (Date.now() + delay - since > LAUNCH_REREAD_LIMIT_MS) return;
-      timer = window.setTimeout(() => {
-        refreshRef.current();
-        next();
-      }, delay);
-    };
-    next();
-    return () => {
-      if (timer != null) window.clearTimeout(timer);
-    };
-  }, [chatId, following, launchId, machineKey, refreshRef, since]);
-  // The launch this chat's queue last held a message for, by address: when that message
-  // leaves the queue and did not fail, the chat lives on the new computer now.
-  const address = machineKey && chatId ? keyOf(machineKey, chatId) : null;
-  const heldRef = useRef<{ address: string | null; launchId: string | null }>({ address, launchId });
-  const failedRef = useRef(state.failed);
-  failedRef.current = state.failed;
-  useEffect(() => {
-    const held = heldRef.current;
-    heldRef.current = { address, launchId };
-    if (held.address !== address || !held.launchId || held.launchId === launchId) return;
-    const ended = held.launchId;
-    if (failedRef.current.some((message) => message.launchId === ended)) return;
-    refreshCloudMachines();
-    // Lazy: the lanes module reaches this one through the saved chats' sync.
-    void import("./crossMachineLanes").then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead());
-  }, [address, launchId]);
+    if (!followId || !machineKey || !chatId) return;
+    return followCloudQueueWake(machineKey, chatId, followId, launchSince);
+  }, [chatId, followId, launchSince, machineKey]);
+  return { ...state, address: machineKey && chatId ? { machineKey, chatId } : null, waking, refresh, cancel, dismiss };
 }

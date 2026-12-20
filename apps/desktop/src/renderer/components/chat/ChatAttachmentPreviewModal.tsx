@@ -2,6 +2,7 @@ import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState, type K
 import { CircleNotch, CopySimple, DownloadSimple, PencilSimple, X } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { createMonacoModelRegistry } from "../files/monacoModelRegistry";
+import { EditorSaveProvider } from "../files/v2/EditorSaveProvider";
 import { resolveLanguageId } from "../files/filePresentation";
 import { createPinnedFilesApi } from "../files/v2/pinnedFilesApi";
 import { noChatMachineError } from "./chatMachinePin";
@@ -524,15 +525,17 @@ export function ChatAttachmentPreviewModal({
             }
             if (tab && files) {
               return (
-                <ViewerHost
-                  key={viewerEpoch}
-                  workspaceId={state.target.workspaceId}
-                  files={files}
-                  rootPath={state.target.rootPath}
-                  tab={tab}
-                  theme={theme}
-                  registry={registry}
-                />
+                <EditorSaveProvider files={files} registry={registry}>
+                  <ViewerHost
+                    key={viewerEpoch}
+                    workspaceId={state.target.workspaceId}
+                    files={files}
+                    rootPath={state.target.rootPath}
+                    tab={tab}
+                    theme={theme}
+                    registry={registry}
+                  />
+                </EditorSaveProvider>
               );
             }
             return null;

@@ -66,7 +66,7 @@ export function useWorkMachineRouter(
   const lanes = useAppStore((s) => s.lanes);
   const openRemoteProjectTabs = useAppStore((s) => s.openRemoteProjectTabs);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
-  const liveCrossMachineSlices = useRootAppStore((s) => s.crossMachineLanesByMachineId);
+  const liveCrossMachineSlices = useRootAppStore((s) => s.crossMachineMetaByMachineId);
 
   return useMemo(() => {
     const machines = crossMachineSlices;

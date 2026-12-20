@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { isRestingAdeCloudMachine } from "../../state/adeCloudLaneIndex";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -246,7 +247,7 @@ export function ProjectWelcomePage() {
     };
   }, [clearTypingQuiet, editingHome, homeMode]);
   const { status: accountStatus } = useAccountStatus();
-  const firstName = accountStatus.signedIn ? accountStatus.name?.trim().split(/\s+/)[0] || null : null;
+  const firstName = !useStreamerMode() && accountStatus.signedIn ? accountStatus.name?.trim().split(/\s+/)[0] || null : null;
   useEffect(() => {
     if (!editingHome) return undefined;
     const onKey = (event: KeyboardEvent) => {

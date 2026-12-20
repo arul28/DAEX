@@ -60,6 +60,7 @@ import { resolveViewerKind } from "./viewerRegistry";
 import { getCachedFileContent, invalidateFileContent, primeFileContent, sameFileContent } from "./useFileContent";
 import { forgetRecentFilesUnder, getRecentFiles, isNestedFilePath, pruneMissingRootRecentFiles, recordRecentFile } from "./recentFiles";
 import { EditorGroups } from "./EditorGroups";
+import { EditorSaveProvider } from "./EditorSaveProvider";
 import { StatusBar } from "./StatusBar";
 import { WarmEmptyState } from "./WarmEmptyState";
 import { WorkspacePicker, type WorkspacePickerMachineGroup } from "./WorkspacePicker";
@@ -455,6 +456,11 @@ function FilesWorkbenchOnCopy({
   rootPathRef.current = rootPath;
   const dirtyTabIdsRef = useRef(dirtyTabIds);
   dirtyTabIdsRef.current = dirtyTabIds;
+  // Save, close and filesystem events can all arrive before the next render.
+  const isTabDirty = useCallback((tabId: string) => {
+    const registry = registryRef.current;
+    return registry.has(tabId) ? registry.isDirty(tabId) : dirtyTabIdsRef.current.has(tabId);
+  }, []);
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
 
@@ -646,11 +652,10 @@ function FilesWorkbenchOnCopy({
 
   const dirtyTabsUnder = useCallback(
     (wsId: string, target: string): string[] =>
-      [...dirtyTabIds].filter((tabId) => {
-        const candidate = allOpenTabs.find((entry) => entry.id === tabId);
-        return candidate?.workspaceId === wsId && pathIsAtOrUnder(candidate.path, target);
-      }),
-    [allOpenTabs, dirtyTabIds],
+      [...new Set(allOpenTabs
+        .filter((tab) => tab.workspaceId === wsId && pathIsAtOrUnder(tab.path, target) && isTabDirty(tab.id))
+        .map((tab) => tab.id))],
+    [allOpenTabs, isTabDirty],
   );
 
   const confirmDiscardDirtyTabIds = useCallback(async (tabIds: readonly string[], action: string): Promise<boolean> => {
@@ -856,7 +861,7 @@ function FilesWorkbenchOnCopy({
   // same rule as every other tab. It never compares with the tab's copy.
   const pinnedMachineOnline = useRootAppStore((state) => {
     if (projectBinding.kind !== "remote") return true;
-    return state.crossMachineLanesByMachineId[projectBinding.targetId]?.online ?? true;
+    return state.crossMachineMetaByMachineId[projectBinding.targetId]?.online ?? true;
   });
   const pinnedMachineMarker = useMemo<CrossMachineLaneMarker | null>(() => {
     if (projectBinding.kind !== "remote") return null;
@@ -1225,7 +1230,7 @@ function FilesWorkbenchOnCopy({
             for (const tab of matchingTabs) {
               invalidateFileContent(files, tab.workspaceId, tab.path);
             }
-            const cleanTabs = matchingTabs.filter((tab) => !dirtyTabIdsRef.current.has(tab.id));
+            const cleanTabs = matchingTabs.filter((tab) => !isTabDirty(tab.id));
             if (cleanTabs.length > 0) {
               setReloadTokensByTabId((prev) => {
                 const next = { ...prev };
@@ -1249,10 +1254,10 @@ function FilesWorkbenchOnCopy({
           : undefined;
         invalidateFileContent(files, ev.workspaceId, ev.path);
         if (ev.oldPath) invalidateFileContent(files, ev.workspaceId, ev.oldPath);
-        if (openTab && !dirtyTabIdsRef.current.has(openTab.id)) {
+        if (openTab && !isTabDirty(openTab.id)) {
           setReloadTokensByTabId((prev) => ({ ...prev, [openTab.id]: (prev[openTab.id] ?? 0) + 1 }));
         }
-        if (openTabOld && !dirtyTabIdsRef.current.has(openTabOld.id)) {
+        if (openTabOld && !isTabDirty(openTabOld.id)) {
           setReloadTokensByTabId((prev) => ({ ...prev, [openTabOld.id]: (prev[openTabOld.id] ?? 0) + 1 }));
         }
       }
@@ -1279,7 +1284,7 @@ function FilesWorkbenchOnCopy({
         void files.stopWatching({ workspaceId: watchedId, includeIgnored: true }).catch(() => {});
       }
     };
-  }, [active, files, refreshLoadedDirectory, refreshRoot, refreshTreeGitDecorations, treeRef, watchedWorkspaceIdsKey]);
+  }, [active, files, isTabDirty, refreshLoadedDirectory, refreshRoot, refreshTreeGitDecorations, treeRef, watchedWorkspaceIdsKey]);
 
   /* ---- Open file ---- */
   const revalidateOpenedFile = useCallback(
@@ -1287,7 +1292,7 @@ function FilesWorkbenchOnCopy({
       // Never discard unsaved edits, and never overwrite the cached payload
       // behind them — this runs before the read so a dirty tab costs nothing.
       const tabId = editorTabId(revalidateWorkspaceId, path);
-      if (dirtyTabIdsRef.current.has(tabId)) return;
+      if (isTabDirty(tabId)) return;
       const readStamp = accountReadStamp();
       const copyKey = files.pin?.key ?? null;
       let fresh: FileContent;
@@ -1300,11 +1305,11 @@ function FilesWorkbenchOnCopy({
       }
       if (!isReadStillOwned(copyKey, readStamp)) return;
       if (sameFileContent(painted, fresh)) return;
+      if (isTabDirty(tabId)) return; // Dirtied while we waited.
       primeFileContent(files, revalidateWorkspaceId, path, fresh);
-      if (dirtyTabIdsRef.current.has(tabId)) return; // Dirtied while we waited.
       setReloadTokensByTabId((prev) => ({ ...prev, [tabId]: (prev[tabId] ?? 0) + 1 }));
     },
-    [files],
+    [files, isTabDirty],
   );
 
   const openFile = useCallback(
@@ -1647,7 +1652,7 @@ function FilesWorkbenchOnCopy({
     async (groupId: string, tabId: string) => {
       const tab = allOpenTabs.find((candidate) => candidate.id === tabId);
       let baseState = groupsState;
-      if (dirtyTabIds.has(tabId)) {
+      if (isTabDirty(tabId)) {
         const label = tab?.path ?? tabId;
         const ok = await confirmDialog({
           title: `"${label}" has unsaved changes.`,
@@ -1665,7 +1670,7 @@ function FilesWorkbenchOnCopy({
       }
       applyGroups(() => nextState);
     },
-    [allOpenTabs, applyGroups, dirtyTabIds, groupsState, pruneClosedTabState, readLatestGroupsState],
+    [allOpenTabs, applyGroups, groupsState, isTabDirty, pruneClosedTabState, readLatestGroupsState],
   );
 
   const handleDirtyChange = useCallback((tabId: string, dirty: boolean) => {
@@ -1754,7 +1759,7 @@ function FilesWorkbenchOnCopy({
       const closing = group.tabs
         .filter((tab) => tab.id !== keepTabId && !tab.pinned)
         .map((tab) => tab.id);
-      const dirtyClosing = closing.filter((tabId) => dirtyTabIds.has(tabId));
+      const dirtyClosing = closing.filter((tabId) => isTabDirty(tabId));
       let baseState = groupsState;
       if (dirtyClosing.length > 0) {
         if (!(await confirmDiscardDirtyTabIds(dirtyClosing, "Close them"))) return;
@@ -1772,7 +1777,7 @@ function FilesWorkbenchOnCopy({
       }
       applyGroups(() => nextState);
     },
-    [applyGroups, confirmDiscardDirtyTabIds, dirtyTabIds, groupsState, pruneClosedTabState, readLatestGroupsState],
+    [applyGroups, confirmDiscardDirtyTabIds, groupsState, isTabDirty, pruneClosedTabState, readLatestGroupsState],
   );
 
   const renamePath = useCallback(
@@ -2269,39 +2274,41 @@ function FilesWorkbenchOnCopy({
               onSearch={() => setOverlay({ kind: "search" })}
             />
           ) : (
-          <EditorGroups
-            files={files}
-            sessionKey={sessionKey}
-            state={groupsState}
-            explorerWorkspaceId={workspaceId}
-            explorerLaneId={workspace?.laneId ?? null}
-            lanes={lanes}
-            tabScope={tabScope}
-            onTabScopeChange={() => {
-              const next = toggleFilesTabScope(projectRootPath);
-              setTabScope(next);
-            }}
-            resolveTabContext={resolveTabContext}
-            theme={theme}
-            registry={registryRef.current}
-            dirtyTabIds={dirtyTabIds}
-            reloadTokensByTabId={reloadTokensByTabId}
-            onActivateTab={handleActivateTab}
-            onCloseTab={handleCloseTab}
-            onCloseOthers={handleCloseOthers}
-            onPinTab={(groupId, tabId) => applyGroups((s) => pinTab(s, groupId, tabId))}
-            onSplitTab={(groupId, tabId) => applyGroups((s) => splitTabToNewGroup(s, groupId, tabId, groupId, "right"))}
-            onPromoteTab={(groupId, tabId) => applyGroups((s) => promoteFromPreview(s, groupId, tabId))}
-            onFocusGroup={(groupId) => applyGroups((s) => ({ ...s, activeGroupId: groupId }))}
-            onSplit={(groupId) => applyGroups((s) => splitGroup(s, groupId))}
-            onDirtyChange={handleDirtyChange}
-            onError={setError}
-            onTabDragStart={handleTabDragStart}
-            onTabDragEnd={handleTabDragEnd}
-            onTabDrop={handleTabDrop}
-            isTabDragging={draggingTab}
-            onBodyDrop={handleBodyDrop}
-          />
+            <EditorSaveProvider files={files} workspaces={workspaces} registry={registryRef.current} onDirtyChange={handleDirtyChange} online={pinnedMachineOnline}>
+              <EditorGroups
+                files={files}
+                sessionKey={sessionKey}
+                state={groupsState}
+                explorerWorkspaceId={workspaceId}
+                explorerLaneId={workspace?.laneId ?? null}
+                lanes={lanes}
+                tabScope={tabScope}
+                onTabScopeChange={() => {
+                  const next = toggleFilesTabScope(projectRootPath);
+                  setTabScope(next);
+                }}
+                resolveTabContext={resolveTabContext}
+                theme={theme}
+                registry={registryRef.current}
+                dirtyTabIds={dirtyTabIds}
+                reloadTokensByTabId={reloadTokensByTabId}
+                onActivateTab={handleActivateTab}
+                onCloseTab={handleCloseTab}
+                onCloseOthers={handleCloseOthers}
+                onPinTab={(groupId, tabId) => applyGroups((s) => pinTab(s, groupId, tabId))}
+                onSplitTab={(groupId, tabId) => applyGroups((s) => splitTabToNewGroup(s, groupId, tabId, groupId, "right"))}
+                onPromoteTab={(groupId, tabId) => applyGroups((s) => promoteFromPreview(s, groupId, tabId))}
+                onFocusGroup={(groupId) => applyGroups((s) => ({ ...s, activeGroupId: groupId }))}
+                onSplit={(groupId) => applyGroups((s) => splitGroup(s, groupId))}
+                onDirtyChange={handleDirtyChange}
+                onError={setError}
+                onTabDragStart={handleTabDragStart}
+                onTabDragEnd={handleTabDragEnd}
+                onTabDrop={handleTabDrop}
+                isTabDragging={draggingTab}
+                onBodyDrop={handleBodyDrop}
+              />
+            </EditorSaveProvider>
           )}
         </div>
       </div>

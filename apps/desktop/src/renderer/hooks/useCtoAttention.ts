@@ -138,7 +138,7 @@ export function useCtoAttention(): void {
       if (!shouldRefreshSessionListForChatEvent(event)) return;
       unchangedReads = 0;
       schedule();
-    }, probePin);
+    }, probePin, { mode: "lifecycle" });
     const onFocus = () => {
       unchangedReads = 0;
       schedule(0);

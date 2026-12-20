@@ -67,7 +67,10 @@ private func duoAgentCounts(from presentations: [HubProjectPresentation]) -> [Hu
 /// agent raised its hand, newest first with failures ahead of the rest. Pure: it
 /// reads the Hub's presentations, so the overview can never claim something the
 /// project cards below/left do not show, and it adds no request of its own.
-func duoNeedsYouItems(from presentations: [HubProjectPresentation]) -> [DuoNeedsYouItem] {
+func duoNeedsYouItems(
+  from presentations: [HubProjectPresentation],
+  liveActivityAtBySessionId: [String: String] = [:]
+) -> [DuoNeedsYouItem] {
   var items: [DuoNeedsYouItem] = []
   for presentation in presentations {
     for lane in presentation.lanes {
@@ -92,8 +95,8 @@ func duoNeedsYouItems(from presentations: [HubProjectPresentation]) -> [DuoNeeds
     if lhs.handRaised != rhs.handRaised {
       return !lhs.handRaised
     }
-    let left = lhs.row.chat.lastActivityAt ?? ""
-    let right = rhs.row.chat.lastActivityAt ?? ""
+    let left = liveActivityAtBySessionId[lhs.row.chat.id] ?? lhs.row.chat.lastActivityAt ?? ""
+    let right = liveActivityAtBySessionId[rhs.row.chat.id] ?? rhs.row.chat.lastActivityAt ?? ""
     if left != right { return left > right }
     return lhs.row.title.localizedCaseInsensitiveCompare(rhs.row.title) == .orderedAscending
   }
@@ -103,8 +106,17 @@ func duoNeedsYouItems(from presentations: [HubProjectPresentation]) -> [DuoNeeds
 /// project: Needs you is `duoNeedsYouItems` (hand-raises included); every
 /// other status is the rows the board files there (All is every row), most
 /// recent first. Pure, over the presentations the Hub already built.
-func duoAgentItems(from presentations: [HubProjectPresentation], filter: HubRosterFilter) -> [DuoNeedsYouItem] {
-  if filter == .needsYou { return duoNeedsYouItems(from: presentations) }
+func duoAgentItems(
+  from presentations: [HubProjectPresentation],
+  filter: HubRosterFilter,
+  liveActivityAtBySessionId: [String: String] = [:]
+) -> [DuoNeedsYouItem] {
+  if filter == .needsYou {
+    return duoNeedsYouItems(
+      from: presentations,
+      liveActivityAtBySessionId: liveActivityAtBySessionId
+    )
+  }
   var items: [DuoNeedsYouItem] = []
   for presentation in presentations {
     for lane in presentation.lanes {
@@ -114,8 +126,8 @@ func duoAgentItems(from presentations: [HubProjectPresentation], filter: HubRost
     }
   }
   return items.sorted { lhs, rhs in
-    let left = lhs.row.chat.lastActivityAt ?? ""
-    let right = rhs.row.chat.lastActivityAt ?? ""
+    let left = liveActivityAtBySessionId[lhs.row.chat.id] ?? lhs.row.chat.lastActivityAt ?? ""
+    let right = liveActivityAtBySessionId[rhs.row.chat.id] ?? rhs.row.chat.lastActivityAt ?? ""
     if left != right { return left > right }
     return lhs.row.title.localizedCaseInsensitiveCompare(rhs.row.title) == .orderedAscending
   }
@@ -510,7 +522,11 @@ struct DuoHomeWide<Title: View, Projects: View, Composer: View, ChatsDestination
         } else if showsOverview {
           DuoAgentList(
             filter: filter,
-            items: duoAgentItems(from: presentations, filter: filter),
+            items: duoAgentItems(
+              from: presentations,
+              filter: filter,
+              liveActivityAtBySessionId: currentLiveActivityAtBySessionId()
+            ),
             onOpen: onOpenAgent
           )
           .padding(.horizontal, 16)
@@ -530,6 +546,21 @@ struct DuoHomeWide<Title: View, Projects: View, Composer: View, ChatsDestination
       guard filter == .all || filter == .done else { return }
       await syncService.loadAllOlderRosterChats()
     }
+  }
+
+  private func currentLiveActivityAtBySessionId() -> [String: String] {
+    let store = RosterChatLiveMetaStore.shared
+    var map: [String: String] = [:]
+    for presentation in presentations {
+      for lane in presentation.lanes {
+        for row in lane.rows {
+          if let at = store.meta(for: row.chat.id)?.lastActivityAt {
+            map[row.chat.id] = at
+          }
+        }
+      }
+    }
+    return map
   }
 }
 

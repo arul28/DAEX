@@ -220,6 +220,7 @@ struct ADEUsagePaceTone: Equatable {
 /// Usage page: logo + name + source + link, a hairline, then each account's
 /// email with its windows stacked as headroom meters.
 struct ADEUsageLimitsProviderSection: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   @Environment(\.adeUsageTextScale) private var usageScale
   enum Density { case compact, regular }
 
@@ -285,7 +286,7 @@ struct ADEUsageLimitsProviderSection: View {
           }
           ForEach(accountsWithoutWindows) { account in
             VStack(alignment: .leading, spacing: 3) {
-              Text(adeUsageAccountTitle(account))
+              Text(streamerMode ? StreamerMode.hidden : adeUsageAccountTitle(account))
                 .font(ADEUsageType.detailFont(.medium, scale: usageScale))
                 .foregroundStyle(account.notSignedInHere || account.login == "signed_out" ? ADEColor.textSecondary : ADEColor.textPrimary)
               ADEUsageAccountCues(account: account)
@@ -384,6 +385,7 @@ struct ADEUsageLimitsProviderSection: View {
 
 /// One account: its email, then its windows as stacked full-width meters.
 private struct ADEUsageAccountLimitRowView: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   @Environment(\.adeUsageTextScale) private var usageScale
   let provider: String
   let row: ADEUsageAccountLimitRow
@@ -392,6 +394,7 @@ private struct ADEUsageAccountLimitRowView: View {
   let onSelect: (ADEUsageLimitSegment) -> Void
 
   private var identity: String {
+    if streamerMode { return StreamerMode.hidden }
     let email = row.account?.email ?? fallbackEmail
     if let email, !email.isEmpty { return email }
     if let label = row.account?.label, !label.isEmpty { return label }

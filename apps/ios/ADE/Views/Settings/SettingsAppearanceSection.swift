@@ -1,9 +1,80 @@
 import SwiftUI
 
+/// Local to this installation. Only affects presentation, never the underlying account or saved data.
+enum StreamerMode {
+  static let key = "ade.streamerMode"
+  static let hidden = "••••••"
+
+  // Notices and confirmations can be assembled outside a SwiftUI view.
+  // Keep names and GitHub @handles distinct from email addresses.
+  static func hidesAddress(_ label: String) -> Bool {
+    guard label.contains("@"), UserDefaults.standard.bool(forKey: key) else { return false }
+    // Keep a standalone @ in a display name visible, as well as @handles.
+    return label.range(of: #"[^\s@]@[^\s@]"#, options: .regularExpression) != nil
+  }
+
+  static func participant(_ label: String) -> String {
+    hidesAddress(label) ? hidden : label
+  }
+
+  /// A transfer can already be running when masking starts. Cover addresses
+  /// in its stored messages at display time, including a previous owner.
+  static func notice(_ text: String) -> String {
+    guard text.contains("@"), UserDefaults.standard.bool(forKey: key) else { return text }
+    return text.replacingOccurrences(
+      of: #"[^\s@<>(),;:“”"]+@[\p{L}\p{N}._-]*[\p{L}\p{N}]"#,
+      with: hidden,
+      options: .regularExpression
+    )
+  }
+
+  static func homePath(_ path: String) -> String {
+    path.replacingOccurrences(
+      of: #"^(?:[a-z]:[\\/]Users[\\/]|/(?:Users|home)/)[^\\/]+"#,
+      with: "~",
+      options: [.regularExpression, .caseInsensitive]
+    )
+  }
+}
+
+extension View {
+  /// A long press must copy the original value, never a row of dots or a shortened path.
+  @ViewBuilder
+  func streamerSelection(_ masked: Bool, value: String, label: String) -> some View {
+    if masked {
+      self.textSelection(.disabled)
+        .adeContextMenu {
+          Button {
+            UIPasteboard.general.string = value
+            ADEHaptics.light()
+          } label: {
+            Label(label, systemImage: "doc.on.doc")
+          }
+        }
+    } else {
+      self.textSelection(.enabled)
+    }
+  }
+
+  /// Keep editing and paste available while covering the field on screen.
+  func streamerFieldMask(_ hide: Bool) -> some View {
+    overlay {
+      if hide {
+        Text(StreamerMode.hidden)
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+          .background(ADEColor.pageBackground)
+          .allowsHitTesting(false)
+          .accessibilityHidden(true)
+      }
+    }
+  }
+}
+
 /// Settings > Appearance: the three modes side by side, each a small phone
 /// showing ADE in that mode, with a check under the one in use, as iOS's own
 /// Display settings lay it out. Appearance is per device and never syncs.
 struct SettingsAppearanceSection: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -43,6 +114,25 @@ struct SettingsAppearanceSection: View {
       .padding(.horizontal, 16)
       .padding(.vertical, 18)
       .adeKitCard(padding: nil)
+    }
+
+    ADESettingsSection(
+      "Screen sharing",
+      hint: "Check chats, files and other apps before sharing.",
+      symbol: "eye.slash",
+      tint: SettingsRoute.appearance.tint
+    ) {
+      ADESettingsRows {
+        ADESettingsToggleRow(
+          title: "Streamer mode",
+          hint: "Hide account details, home folders and pairing codes on this device.",
+          isOn: $streamerMode
+        )
+        ADESettingsValueRow(
+          title: "Example",
+          value: streamerMode ? StreamerMode.hidden : "demo@example.com"
+        )
+      }
     }
   }
 }

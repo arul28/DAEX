@@ -354,6 +354,22 @@ function laneNameFromPrompt(chat: unknown): string {
   return (line.length > 60 ? `${line.slice(0, 59).trimEnd()}…` : line) || "New lane";
 }
 
+/**
+ * All uploaded file attachments named by a launch request: `chat.attachments`
+ * for chat launches, or `launch.cloudUploadedFiles` for CLI-mode launches
+ * (which travel with `kind: "lane"` and no `chat`).
+ */
+export function launchAttachmentsOf(request: Pick<CloudServerLaunchRequest, "chat" | "launch"> | null | undefined): CloudLaunchAttachment[] {
+  if (!request) return [];
+  if (request.chat?.attachments?.length) return request.chat.attachments;
+  const raw = request.launch && typeof request.launch === "object"
+    ? (request.launch as Record<string, unknown>).cloudUploadedFiles
+    : undefined;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const parsed = parseAttachments(raw);
+  return typeof parsed === "string" ? [] : parsed;
+}
+
 export function parseAttachments(value: unknown): CloudLaunchAttachment[] | string {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value) || value.length > CLOUD_LAUNCH_MAX_FILES) return `A launch takes at most ${CLOUD_LAUNCH_MAX_FILES} files.`;
@@ -366,7 +382,8 @@ export function parseAttachments(value: unknown): CloudLaunchAttachment[] | stri
     const sizeBytes = typeof record?.sizeBytes === "number" && Number.isInteger(record.sizeBytes) ? record.sizeBytes : -1;
     if (!fileId || !name || sizeBytes < 0 || sizeBytes > CLOUD_LAUNCH_MAX_FILE_BYTES) return "A file on this launch can't be read.";
     if (out.some((file) => file.fileId === fileId)) return "A file is named twice on this launch.";
-    out.push({ fileId, name, contentType, sizeBytes });
+    const intent = record?.intent === "user_prompt" ? ("user_prompt" as const) : undefined;
+    out.push({ fileId, name, contentType, sizeBytes, ...(intent ? { intent } : {}) });
   }
   return out;
 }
@@ -833,25 +850,43 @@ async function rememberedSetupDiskGb(env: CloudEnv, userId: string, parsed: Clou
   }
 }
 
+/** Post-launch auto-grows within this window after create are remembered (capped) so undersized repos start roomy next time. */
+const POST_LAUNCH_DISK_MEMORY_WINDOW_MS = 2 * 60 * 60_000;
+const POST_LAUNCH_DISK_MEMORY_CAP_GB = 16;
+
 /**
- * Remembers `diskGb` for the repository of the launch still setting up on
- * `computer` (its agent not started), after the provider grew that disk.
- * A grow outside a launch's setup (later work, a person's) records nothing.
+ * Remembers `diskGb` for the repository of the launch on `computer` after the
+ * provider grew that disk via an automatic system grow:
+ * - During setup (before the agent starts): remembers the full `diskGb`.
+ * - After the agent starts, within `POST_LAUNCH_DISK_MEMORY_WINDOW_MS` of
+ *   computer creation: remembers up to `POST_LAUNCH_DISK_MEMORY_CAP_GB` so a
+ *   repo that squeezed through setup with almost no headroom doesn't restart
+ *   mid-chat on every future launch. Later grows (hours/days into a lane's life)
+ *   record nothing so ad-hoc scratch data never inflates fresh lanes.
  * Best effort: a failure is reported, never thrown, so the grow stands.
  */
 export async function rememberLaunchSetupDisk(env: CloudEnv, computer: ComputerRow, diskGb: number, now: number): Promise<void> {
   try {
     const row = await env.DB.prepare(`
-      select launch_id, project_origin, request_json from cloud_launches
+      select launch_id, project_origin, request_json, state, stages_json from cloud_launches
       where instance_id = ? and user_id = ? and project_origin is not null
-        and state not in ('draft', 'done', 'failed', 'cancelled', 'retrying')
-        and not exists (
-          select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
-          where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') <> 'pending'
-        )
+        and state not in ('draft', 'failed', 'cancelled', 'retrying')
       order by created_at desc limit 1
-    `).bind(computer.instance_id, computer.user_id, AGENT_STAGE).first<{ launch_id: string; project_origin: string; request_json: string | null }>();
+    `).bind(computer.instance_id, computer.user_id).first<{
+      launch_id: string;
+      project_origin: string;
+      request_json: string | null;
+      state: string;
+      stages_json: string | null;
+    }>();
     if (!row) return;
+    const stages = parseJsonColumn<Array<{ id?: unknown; status?: unknown }>>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
+    const agentStarted = row.state === "done" || stages.some((stage) => stage?.id === AGENT_STAGE && (stage.status ?? "pending") !== "pending");
+    let recordedDiskGb = diskGb;
+    if (agentStarted) {
+      if (!Number.isFinite(computer.created_at) || now - computer.created_at > POST_LAUNCH_DISK_MEMORY_WINDOW_MS) return;
+      recordedDiskGb = Math.min(diskGb, POST_LAUNCH_DISK_MEMORY_CAP_GB);
+    }
     const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
     // The most this repository's setup needed: a launch that started smaller (the plan's
     // leftover, the 4 GB fallback) and grew only partway never lowers it, and leaves the
@@ -866,8 +901,8 @@ export async function rememberLaunchSetupDisk(env: CloudEnv, computer: ComputerR
         disk_gb = case when ${keepsPeak} then cloud_repo_disks.disk_gb else excluded.disk_gb end,
         launch_id = case when ${keepsPeak} then cloud_repo_disks.launch_id else excluded.launch_id end,
         recorded_at = case when ${keepsPeak} then cloud_repo_disks.recorded_at else excluded.recorded_at end
-    `).bind(computer.user_id, row.project_origin, setupKeyOf(request), diskGb, row.launch_id, now, windowStart, windowStart, windowStart).run();
-    logCloud("cloud.launch_repo_disk_recorded", { launchId: row.launch_id, diskGb });
+    `).bind(computer.user_id, row.project_origin, setupKeyOf(request), recordedDiskGb, row.launch_id, now, windowStart, windowStart, windowStart).run();
+    logCloud("cloud.launch_repo_disk_recorded", { launchId: row.launch_id, diskGb: recordedDiskGb, postLaunch: agentStarted });
   } catch (error) {
     reportCloudFailure("cloud.launch_repo_disk_write_failed", { message: error instanceof Error ? error.message : "unknown" });
   }
@@ -1186,7 +1221,7 @@ export async function startServerLaunch(
   }
 
   // Files first: each one named must already be here, at the size it says (checked in parallel).
-  const attachments = parsed.chat?.attachments ?? [];
+  const attachments = launchAttachmentsOf(parsed);
   if (attachments.length) {
     const bucket = env.CLOUD_CHATS;
     const heads = bucket
@@ -1351,6 +1386,7 @@ export async function startServerLaunch(
           snapshotName: resolvedSnapshot.snapshotName,
           baseTemplateVersion: resolvedSnapshot.baseTemplateVersion,
           diskGb: resolvedSnapshot.diskGb,
+          sizeBytes: resolvedSnapshot.sizeBytes,
           region: resolvedSnapshot.region,
         },
       }

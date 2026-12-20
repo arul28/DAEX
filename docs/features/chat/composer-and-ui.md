@@ -279,6 +279,11 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   **Remove**.
 - Clipboard images are fitted under the paste cap
   (`encodeClipboardImageWithinCap`). HEIC converts to JPEG on macOS only.
+- On macOS desktop, Cmd+V arms an 80 ms native clipboard-image read for a paste
+  event that carries nothing (an untranslated screenshot flavor). A paste
+  carrying text (plain, or HTML with words) disarms it in `handlePaste`. Left
+  armed, it parks an uploading token at the pre-paste caret and removes it,
+  leaving the caret left of the link or text just pasted.
 - **Staging mode** is asked of the chat's machine once per batch: `copy` (this
   machine), `upload` (streamed HTTP route on the host) or `base64`. Dropped or
   picked files with a path stage by path up to 50 MB; pastes and hosted-web
@@ -325,7 +330,8 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   second and retry that file once. The draft stays unsent. Removing the image,
   changing chats or switching the destination cancels the pending retry.
   A second failure leaves the usual manual retry. The composer never repeats a
-  clipboard read, a conversion or a send.
+  clipboard read, a conversion or a send. A chunked browser upload restarts
+  with a fresh upload ID so the host never appends a chunk twice.
 - Tray (`ChatAttachmentTray`) for composer and sent messages; preview modal uses
   the Files viewers on the chat's machine.
 - Prompt grammar (`shared/attachmentLabels.ts`): the k-th image is `[Image #k]`,
@@ -669,7 +675,7 @@ it.
   The Work chat composer and a chat without a project (Chats page, once the
   answer is `granted`) offer them; never in CLI mode, a subagent's
   composer, a parallel set, Cursor Cloud or the CTO. They run in OpenCode on
-  the chat's machine. Outside the US and Canada they are not listed.
+  the chat's machine. Outside the US, Canada, the UK and Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
     isn't private). The answer is per account (`PUT /cloud/free-models/consent`).

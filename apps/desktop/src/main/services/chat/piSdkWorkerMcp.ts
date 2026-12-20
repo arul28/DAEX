@@ -1,5 +1,6 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import type { PiSdkMcpServer, PiSdkWorkerInit } from "./piSdkProtocol";
 import type { PiApprovalGate } from "./piSdkUiBridge";
 import { errorMessage, nonEmpty, record, type Callable, type PiModule, type PiSdkWorkerMethod } from "./piSdkWorkerValues";
@@ -50,7 +51,11 @@ function piLiteralConfigValues(values: Record<string, string> | undefined): Reco
 }
 
 /** A server ADE hands the session, as a Pi `mcp.json` entry. */
-function piMcpServerConfig(server: PiSdkMcpServer): Record<string, unknown> {
+function piMcpServerConfig(name: string, server: PiSdkMcpServer): Record<string, unknown> {
+  // DAEX's own `daex-cto` operator tools must be directly callable rather than
+  // hidden behind Pi's default `codemode`/`deferred` exposure; normal user MCP
+  // servers keep Pi's default exposure untouched.
+  const exposure = name.trim().toLowerCase() === CTO_MCP_SERVER_NAME ? { exposure: "direct" } : {};
   if ("command" in server) {
     const env = piLiteralConfigValues(server.env);
     return {
@@ -58,10 +63,11 @@ function piMcpServerConfig(server: PiSdkMcpServer): Record<string, unknown> {
       ...(server.args?.length ? { args: server.args } : {}),
       ...(env ? { env } : {}),
       ...(server.cwd ? { cwd: server.cwd } : {}),
+      ...exposure,
     };
   }
   const headers = piLiteralConfigValues(server.headers);
-  return { url: server.url, ...(headers ? { headers } : {}) };
+  return { url: server.url, ...(headers ? { headers } : {}), ...exposure };
 }
 
 /**
@@ -108,6 +114,11 @@ async function piMcpConfigLoader(
 /**
  * The inline extension that puts each MCP call, codemode's nested calls
  * included, behind the worker's shared approval gate (Pi's `tool_call` hook).
+ *
+ * Every MCP tool call — including `daex-cto` and `daex-apps` — routes through
+ * `approvalGate()` to the host (`presentPiUiRequest`), which owns session
+ * provenance and `permissionPolicy` evaluation so explicit host denies/asks can
+ * never be bypassed inside the worker.
  */
 function mcpApprovalExtension(context: PiSdkWorkerMcpContext): Record<string, unknown> {
   const { method, approvalGate } = context;
@@ -175,7 +186,7 @@ export async function buildMcpExtensions(
           // One bad registration (Pi treats names that differ only in `-` and
           // `_` as one server) must not take the others down with it.
           try {
-            method(api, "registerMcpServer").call(api, name, piMcpServerConfig(server));
+            method(api, "registerMcpServer").call(api, name, piMcpServerConfig(name, server));
           } catch (error) {
             registrationErrors.push(`MCP server "${name}" could not be added: ${errorMessage(error)}`);
           }

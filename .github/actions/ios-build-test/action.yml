@@ -216,6 +216,9 @@ runs:
         # thunks and shrinks the cached build folder with zero extra RAM cost.
         ci_xcconfig="$RUNNER_TEMP/ios-ci.xcconfig"
         printf 'OTHER_SWIFT_FLAGS = $(inherited) -gnone\n' > "$ci_xcconfig"
+        # Only this build may supply a test run. The restored products can
+        # include a previous simulator or SDK's description.
+        rm -f "$dd"/Build/Products/*.xctestrun
         # shellcheck disable=SC2086 # the package flags are separate words
         (cd apps/ios && xcodebuild \
           -project ADE.xcodeproj \
@@ -249,23 +252,35 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        cd apps/ios
+        # Run the test plan produced by build-for-testing. Reopening the
+        # project and its Swift packages competes with the booted simulator
+        # for the remaining memory on the 7 GB hosted runner.
+        dd="$RUNNER_TEMP/ios-dd"
+        shopt -s nullglob
+        plans=("$dd"/Build/Products/*.xctestrun)
+        if (( ${#plans[@]} != 1 )); then
+          echo "::error::Expected one fresh ADE test run, found ${#plans[@]}."
+          exit 1
+        fi
+        results="$dd/Logs/Test/ADETests.xcresult"
+        mkdir -p "$dd/Logs/Test"
         echo "Booting simulator at $(date +%T)"
-        xcrun simctl boot "$IOS_SIM_ID" || true
+        # Reclaim simulator memory before recording the pass and saving caches on
+        # this 7 GB VM. Only shut down a device this step booted itself.
+        if xcrun simctl boot "$IOS_SIM_ID"; then
+          trap 'xcrun simctl shutdown "$IOS_SIM_ID" || true' EXIT
+        fi
         xcrun simctl bootstatus "$IOS_SIM_ID" -b > /dev/null
         echo "Simulator ready at $(date +%T)"
-        xcodebuild \
-          -project ADE.xcodeproj \
-          -scheme ADE \
+        xcodebuild test-without-building \
+          -xctestrun "${plans[0]}" \
           -destination "platform=iOS Simulator,id=$IOS_SIM_ID" \
-          -derivedDataPath "$RUNNER_TEMP/ios-dd" \
-          -clonedSourcePackagesDirPath ~/spm-packages \
-          $ADE_IOS_PACKAGE_FLAGS \
-          -skipMacroValidation \
-          -skipPackagePluginValidation \
+          -resultBundlePath "$results" \
           -parallel-testing-enabled NO \
-          -quiet \
-          test-without-building
+          -quiet
+        xcrun xcresulttool get test-results summary --path "$results" \
+          | jq -se 'select(length == 1) | .[0] | {result, passedTests, failedTests, skippedTests}
+            | select(.result == "Passed" and (.passedTests | numbers) > 0 and .failedTests == 0)'
 
     # Saved only after the tests pass, so a failed run stores nothing.
     - name: Save Swift packages

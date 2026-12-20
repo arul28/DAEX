@@ -925,7 +925,293 @@ func workChatTranscriptRowRevision(
   return hasher.finalize()
 }
 
-struct WorkChatSessionView: View {
+/// Reference-type action container for `WorkChatSessionView`.
+///
+/// Holding the ~70 chat/composer/card action closures in one stable class
+/// instance (mutated in place by `WorkSessionDestinationContent` on re-render)
+/// lets `WorkChatSessionView` conform to `Equatable` and skip `body` evaluation
+/// on unrelated background publishes while still refreshing closure captures
+/// whenever the destination genuinely re-renders.
+///
+/// Optional closures are tracked via `availabilityMask` (snapshotted as a value
+/// property on `WorkChatSessionView`), so any host-capability or action flip
+/// between `nil` and non-`nil` always invalidates `Equatable`.
+final class WorkChatSessionActions {
+  var onOpenLane: (() -> Void)?
+  var onSend: @MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool
+  var onSendWithCompaction: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode, Bool) async -> Bool)?
+  var onSteerPlainText: (@MainActor (String) async -> Bool)?
+  var onInterrupt: @MainActor (AgentChatStopMode) async -> Void
+  var onRestoreCancelledQueue: (@MainActor (String) async -> Void)?
+  var onSetUsageLimitAutoContinue: (@MainActor (Bool) async -> Void)?
+  var onResumeUsageLimitNow: (@MainActor () async -> Void)?
+  var onContinueUsageLimitOnAlternate: (@MainActor () async -> Void)?
+  var onStopSubagentTask: (@MainActor (String) async -> Void)?
+  var onBackgroundCommand: (@MainActor (String) async -> Void)?
+  var onSelectSubagent: (@MainActor (WorkSubagentSnapshot) async -> Void)?
+  var onOpenRemoteSpawnedChat: (@MainActor (CtoRemoteSpawn) -> Void)?
+  var onOpenSubagentDetail: (@MainActor (WorkSubagentSnapshot) async -> Void)?
+  var childChatTitle: (@MainActor (String) -> String?)?
+  var onApproveRequest: @MainActor (String, AgentChatApprovalDecision, String?) async -> Void
+  var onImplementPlanInNewChat: (@MainActor (String) async -> Void)?
+  var onRespondToQuestion: @MainActor (String, String, AgentChatInputAnswerValue?, String?) async -> Void
+  var onSubmitQuestionAnswers: @MainActor (String, [String: AgentChatInputAnswerValue], String?) async -> Void
+  var onDeclineQuestion: @MainActor (String) async -> Void
+  var onDismissQuestion: (@MainActor (String) async -> Void)?
+  var onRespondToPermission: @MainActor (String, AgentChatApprovalDecision) async -> Void
+  var onAnswerAgentCard: (@MainActor (String, AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)?
+  var onRetryLoad: @MainActor () async -> Void
+  var onOpenFile: @MainActor (String) async -> Void
+  var onOpenPr: @MainActor (Int) async -> Void
+  var onLoadArtifact: WorkArtifactLoader
+  var onRefreshArtifacts: @MainActor () async -> Void
+  var onResolveMissingProof: (@MainActor (String) async -> Void)?
+  var onCancelSteer: @MainActor (String) async -> Void
+  var onEditSteer: @MainActor (String, String) async -> Void
+  var onDispatchSteerInline: (@MainActor (String) async -> Void)?
+  var onDispatchSteerInterrupt: (@MainActor (String) async -> Void)?
+  var onMoveSteer: (@MainActor (String, Int) async -> Void)?
+  var onSelectModel: @MainActor (String, String?) async -> Bool
+  var onSelectRuntimeMode: @MainActor (String) async -> Bool
+  var onSelectEffort: @MainActor (String) async -> Void
+  var onSelectCodexFastMode: @MainActor (Bool) async -> Bool
+  var onSelectCopilotTiers: @MainActor (String, String?) async -> Bool
+  var onOpenParentSession: (() -> Void)?
+  var loadModelUpgradeCandidates: (@MainActor () async -> [String]?)?
+  var onLoadOlderTranscript: (@MainActor () async -> WorkChatOlderHistoryLoadResult)?
+  var onOpenChatInfo: (() -> Void)?
+  var onForkChatInLane: (@MainActor () async -> Void)?
+  var onOpenPrDetails: (() -> Void)?
+  var onSetPrWatch: ((String?) -> Void)?
+  var onSetCodexGoal: ((String) -> Void)?
+  var onSetCodexGoalPaused: ((Bool) -> Void)?
+  var onMarkCodexGoalOutcome: ((String) -> Void)?
+  var onClearCodexGoal: (() -> Void)?
+  var onEditChatGoal: ((String) -> Void)?
+  var onSetChatGoalPaused: ((Bool) -> Void)?
+  var onClearChatGoal: (() -> Void)?
+  var onRecoverCodexTurn: (@MainActor (String, String, String) async throws -> String)?
+  var onRunUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)?
+  var onEditUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)?
+  var onDismissUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)?
+  var onRetryTranscript: (() -> Void)?
+  var onTakeOverSubagent: (@MainActor () async -> Void)?
+  var onKeepReportingSubagent: (@MainActor () async -> Void)?
+  var onUpdateThreadComment: (@MainActor (String, String?, Bool?) async throws -> Void)?
+  var onDeleteThreadComment: (@MainActor (String) async throws -> Void)?
+  var onCreateThreadComment: (@MainActor (WorkThreadCommentDraft) async throws -> Void)?
+  var crossMachineHandoffActions: WorkCrossMachineHandoffActions?
+  var crossMachineBatchMoveApprovalActions: WorkCrossMachineBatchMoveApprovalActions?
+  var onAttachIssue: (() -> Void)?
+  var onAttachGitHubIssue: (() -> Void)?
+  var onOpenSideChat: (() -> Void)?
+  var onReactToAssistantMessage: (@MainActor (_ targetKey: String, _ emoji: String?, _ part: WorkChatReactionPart?) async throws -> Void)?
+  var onWakeCloudComputer: (() -> Void)?
+
+  init(
+    onOpenLane: (() -> Void)? = nil,
+    onSend: @escaping @MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool = { _, _, _ in false },
+    onSendWithCompaction: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode, Bool) async -> Bool)? = nil,
+    onSteerPlainText: (@MainActor (String) async -> Bool)? = nil,
+    onInterrupt: @escaping @MainActor (AgentChatStopMode) async -> Void = { _ in },
+    onRestoreCancelledQueue: (@MainActor (String) async -> Void)? = nil,
+    onSetUsageLimitAutoContinue: (@MainActor (Bool) async -> Void)? = nil,
+    onResumeUsageLimitNow: (@MainActor () async -> Void)? = nil,
+    onContinueUsageLimitOnAlternate: (@MainActor () async -> Void)? = nil,
+    onStopSubagentTask: (@MainActor (String) async -> Void)? = nil,
+    onBackgroundCommand: (@MainActor (String) async -> Void)? = nil,
+    onSelectSubagent: (@MainActor (WorkSubagentSnapshot) async -> Void)? = nil,
+    onOpenRemoteSpawnedChat: (@MainActor (CtoRemoteSpawn) -> Void)? = nil,
+    onOpenSubagentDetail: (@MainActor (WorkSubagentSnapshot) async -> Void)? = nil,
+    childChatTitle: (@MainActor (String) -> String?)? = nil,
+    onApproveRequest: @escaping @MainActor (String, AgentChatApprovalDecision, String?) async -> Void = { _, _, _ in },
+    onImplementPlanInNewChat: (@MainActor (String) async -> Void)? = nil,
+    onRespondToQuestion: @escaping @MainActor (String, String, AgentChatInputAnswerValue?, String?) async -> Void = { _, _, _, _ in },
+    onSubmitQuestionAnswers: @escaping @MainActor (String, [String: AgentChatInputAnswerValue], String?) async -> Void = { _, _, _ in },
+    onDeclineQuestion: @escaping @MainActor (String) async -> Void = { _ in },
+    onDismissQuestion: (@MainActor (String) async -> Void)? = nil,
+    onRespondToPermission: @escaping @MainActor (String, AgentChatApprovalDecision) async -> Void = { _, _ in },
+    onAnswerAgentCard: (@MainActor (String, AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? = nil,
+    onRetryLoad: @escaping @MainActor () async -> Void = {},
+    onOpenFile: @escaping @MainActor (String) async -> Void = { _ in },
+    onOpenPr: @escaping @MainActor (Int) async -> Void = { _ in },
+    onLoadArtifact: @escaping WorkArtifactLoader = { _, _ in },
+    onRefreshArtifacts: @escaping @MainActor () async -> Void = {},
+    onResolveMissingProof: (@MainActor (String) async -> Void)? = nil,
+    onCancelSteer: @escaping @MainActor (String) async -> Void = { _ in },
+    onEditSteer: @escaping @MainActor (String, String) async -> Void = { _, _ in },
+    onDispatchSteerInline: (@MainActor (String) async -> Void)? = nil,
+    onDispatchSteerInterrupt: (@MainActor (String) async -> Void)? = nil,
+    onMoveSteer: (@MainActor (String, Int) async -> Void)? = nil,
+    onSelectModel: @escaping @MainActor (String, String?) async -> Bool = { _, _ in false },
+    onSelectRuntimeMode: @escaping @MainActor (String) async -> Bool = { _ in false },
+    onSelectEffort: @escaping @MainActor (String) async -> Void = { _ in },
+    onSelectCodexFastMode: @escaping @MainActor (Bool) async -> Bool = { _ in false },
+    onSelectCopilotTiers: @escaping @MainActor (String, String?) async -> Bool = { _, _ in false },
+    onOpenParentSession: (() -> Void)? = nil,
+    loadModelUpgradeCandidates: (@MainActor () async -> [String]?)? = nil,
+    onLoadOlderTranscript: (@MainActor () async -> WorkChatOlderHistoryLoadResult)? = nil,
+    onOpenChatInfo: (() -> Void)? = nil,
+    onForkChatInLane: (@MainActor () async -> Void)? = nil,
+    onOpenPrDetails: (() -> Void)? = nil,
+    onSetPrWatch: ((String?) -> Void)? = nil,
+    onSetCodexGoal: ((String) -> Void)? = nil,
+    onSetCodexGoalPaused: ((Bool) -> Void)? = nil,
+    onMarkCodexGoalOutcome: ((String) -> Void)? = nil,
+    onClearCodexGoal: (() -> Void)? = nil,
+    onEditChatGoal: ((String) -> Void)? = nil,
+    onSetChatGoalPaused: ((Bool) -> Void)? = nil,
+    onClearChatGoal: (() -> Void)? = nil,
+    onRecoverCodexTurn: (@MainActor (String, String, String) async throws -> String)? = nil,
+    onRunUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)? = nil,
+    onEditUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)? = nil,
+    onDismissUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)? = nil,
+    onRetryTranscript: (() -> Void)? = nil,
+    onTakeOverSubagent: (@MainActor () async -> Void)? = nil,
+    onKeepReportingSubagent: (@MainActor () async -> Void)? = nil,
+    onUpdateThreadComment: (@MainActor (String, String?, Bool?) async throws -> Void)? = nil,
+    onDeleteThreadComment: (@MainActor (String) async throws -> Void)? = nil,
+    onCreateThreadComment: (@MainActor (WorkThreadCommentDraft) async throws -> Void)? = nil,
+    crossMachineHandoffActions: WorkCrossMachineHandoffActions? = nil,
+    crossMachineBatchMoveApprovalActions: WorkCrossMachineBatchMoveApprovalActions? = nil,
+    onAttachIssue: (() -> Void)? = nil,
+    onAttachGitHubIssue: (() -> Void)? = nil,
+    onOpenSideChat: (() -> Void)? = nil,
+    onReactToAssistantMessage: (@MainActor (_ targetKey: String, _ emoji: String?, _ part: WorkChatReactionPart?) async throws -> Void)? = nil,
+    onWakeCloudComputer: (() -> Void)? = nil
+  ) {
+    self.onOpenLane = onOpenLane
+    self.onSend = onSend
+    self.onSendWithCompaction = onSendWithCompaction
+    self.onSteerPlainText = onSteerPlainText
+    self.onInterrupt = onInterrupt
+    self.onRestoreCancelledQueue = onRestoreCancelledQueue
+    self.onSetUsageLimitAutoContinue = onSetUsageLimitAutoContinue
+    self.onResumeUsageLimitNow = onResumeUsageLimitNow
+    self.onContinueUsageLimitOnAlternate = onContinueUsageLimitOnAlternate
+    self.onStopSubagentTask = onStopSubagentTask
+    self.onBackgroundCommand = onBackgroundCommand
+    self.onSelectSubagent = onSelectSubagent
+    self.onOpenRemoteSpawnedChat = onOpenRemoteSpawnedChat
+    self.onOpenSubagentDetail = onOpenSubagentDetail
+    self.childChatTitle = childChatTitle
+    self.onApproveRequest = onApproveRequest
+    self.onImplementPlanInNewChat = onImplementPlanInNewChat
+    self.onRespondToQuestion = onRespondToQuestion
+    self.onSubmitQuestionAnswers = onSubmitQuestionAnswers
+    self.onDeclineQuestion = onDeclineQuestion
+    self.onDismissQuestion = onDismissQuestion
+    self.onRespondToPermission = onRespondToPermission
+    self.onAnswerAgentCard = onAnswerAgentCard
+    self.onRetryLoad = onRetryLoad
+    self.onOpenFile = onOpenFile
+    self.onOpenPr = onOpenPr
+    self.onLoadArtifact = onLoadArtifact
+    self.onRefreshArtifacts = onRefreshArtifacts
+    self.onResolveMissingProof = onResolveMissingProof
+    self.onCancelSteer = onCancelSteer
+    self.onEditSteer = onEditSteer
+    self.onDispatchSteerInline = onDispatchSteerInline
+    self.onDispatchSteerInterrupt = onDispatchSteerInterrupt
+    self.onMoveSteer = onMoveSteer
+    self.onSelectModel = onSelectModel
+    self.onSelectRuntimeMode = onSelectRuntimeMode
+    self.onSelectEffort = onSelectEffort
+    self.onSelectCodexFastMode = onSelectCodexFastMode
+    self.onSelectCopilotTiers = onSelectCopilotTiers
+    self.onOpenParentSession = onOpenParentSession
+    self.loadModelUpgradeCandidates = loadModelUpgradeCandidates
+    self.onLoadOlderTranscript = onLoadOlderTranscript
+    self.onOpenChatInfo = onOpenChatInfo
+    self.onForkChatInLane = onForkChatInLane
+    self.onOpenPrDetails = onOpenPrDetails
+    self.onSetPrWatch = onSetPrWatch
+    self.onSetCodexGoal = onSetCodexGoal
+    self.onSetCodexGoalPaused = onSetCodexGoalPaused
+    self.onMarkCodexGoalOutcome = onMarkCodexGoalOutcome
+    self.onClearCodexGoal = onClearCodexGoal
+    self.onEditChatGoal = onEditChatGoal
+    self.onSetChatGoalPaused = onSetChatGoalPaused
+    self.onClearChatGoal = onClearChatGoal
+    self.onRecoverCodexTurn = onRecoverCodexTurn
+    self.onRunUnprocessedMessage = onRunUnprocessedMessage
+    self.onEditUnprocessedMessage = onEditUnprocessedMessage
+    self.onDismissUnprocessedMessage = onDismissUnprocessedMessage
+    self.onRetryTranscript = onRetryTranscript
+    self.onTakeOverSubagent = onTakeOverSubagent
+    self.onKeepReportingSubagent = onKeepReportingSubagent
+    self.onUpdateThreadComment = onUpdateThreadComment
+    self.onDeleteThreadComment = onDeleteThreadComment
+    self.onCreateThreadComment = onCreateThreadComment
+    self.crossMachineHandoffActions = crossMachineHandoffActions
+    self.crossMachineBatchMoveApprovalActions = crossMachineBatchMoveApprovalActions
+    self.onAttachIssue = onAttachIssue
+    self.onAttachGitHubIssue = onAttachGitHubIssue
+    self.onOpenSideChat = onOpenSideChat
+    self.onReactToAssistantMessage = onReactToAssistantMessage
+    self.onWakeCloudComputer = onWakeCloudComputer
+  }
+
+  /// Bitmask of all 51 optional action closures so `WorkChatSessionView: Equatable`
+  /// catches every nil <-> non-nil capability transition without comparing closures.
+  var availabilityMask: UInt64 {
+    var mask: UInt64 = 0
+    if onOpenLane != nil { mask |= 1 << 0 }
+    if onSendWithCompaction != nil { mask |= 1 << 1 }
+    if onSteerPlainText != nil { mask |= 1 << 2 }
+    if onRestoreCancelledQueue != nil { mask |= 1 << 3 }
+    if onSetUsageLimitAutoContinue != nil { mask |= 1 << 4 }
+    if onResumeUsageLimitNow != nil { mask |= 1 << 5 }
+    if onContinueUsageLimitOnAlternate != nil { mask |= 1 << 6 }
+    if onStopSubagentTask != nil { mask |= 1 << 7 }
+    if onBackgroundCommand != nil { mask |= 1 << 8 }
+    if onSelectSubagent != nil { mask |= 1 << 9 }
+    if onOpenRemoteSpawnedChat != nil { mask |= 1 << 10 }
+    if onOpenSubagentDetail != nil { mask |= 1 << 11 }
+    if childChatTitle != nil { mask |= 1 << 12 }
+    if onImplementPlanInNewChat != nil { mask |= 1 << 13 }
+    if onDismissQuestion != nil { mask |= 1 << 14 }
+    if onAnswerAgentCard != nil { mask |= 1 << 15 }
+    if onResolveMissingProof != nil { mask |= 1 << 16 }
+    if onDispatchSteerInline != nil { mask |= 1 << 17 }
+    if onDispatchSteerInterrupt != nil { mask |= 1 << 18 }
+    if onMoveSteer != nil { mask |= 1 << 19 }
+    if onOpenParentSession != nil { mask |= 1 << 20 }
+    if loadModelUpgradeCandidates != nil { mask |= 1 << 21 }
+    if onLoadOlderTranscript != nil { mask |= 1 << 22 }
+    if onOpenChatInfo != nil { mask |= 1 << 23 }
+    if onForkChatInLane != nil { mask |= 1 << 24 }
+    if onOpenPrDetails != nil { mask |= 1 << 25 }
+    if onSetPrWatch != nil { mask |= 1 << 26 }
+    if onSetCodexGoal != nil { mask |= 1 << 27 }
+    if onSetCodexGoalPaused != nil { mask |= 1 << 28 }
+    if onMarkCodexGoalOutcome != nil { mask |= 1 << 29 }
+    if onClearCodexGoal != nil { mask |= 1 << 30 }
+    if onEditChatGoal != nil { mask |= 1 << 31 }
+    if onSetChatGoalPaused != nil { mask |= 1 << 32 }
+    if onClearChatGoal != nil { mask |= 1 << 33 }
+    if onRecoverCodexTurn != nil { mask |= 1 << 34 }
+    if onRunUnprocessedMessage != nil { mask |= 1 << 35 }
+    if onEditUnprocessedMessage != nil { mask |= 1 << 36 }
+    if onDismissUnprocessedMessage != nil { mask |= 1 << 37 }
+    if onRetryTranscript != nil { mask |= 1 << 38 }
+    if onTakeOverSubagent != nil { mask |= 1 << 39 }
+    if onKeepReportingSubagent != nil { mask |= 1 << 40 }
+    if onUpdateThreadComment != nil { mask |= 1 << 41 }
+    if onDeleteThreadComment != nil { mask |= 1 << 42 }
+    if onCreateThreadComment != nil { mask |= 1 << 43 }
+    if crossMachineHandoffActions != nil { mask |= 1 << 44 }
+    if crossMachineBatchMoveApprovalActions != nil { mask |= 1 << 45 }
+    if onAttachIssue != nil { mask |= 1 << 46 }
+    if onAttachGitHubIssue != nil { mask |= 1 << 47 }
+    if onOpenSideChat != nil { mask |= 1 << 48 }
+    if onReactToAssistantMessage != nil { mask |= 1 << 49 }
+    if onWakeCloudComputer != nil { mask |= 1 << 50 }
+    return mask
+  }
+}
+
+struct WorkChatSessionView: View, Equatable {
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   /// A non-observing handle, NOT `@EnvironmentObject`: SyncService publishes
   /// ~15 times a second on a connected phone, and observing it here re-ran
@@ -1050,114 +1336,33 @@ struct WorkChatSessionView: View {
   /// send and says this; the same sentence is the line above the chat.
   var sendBlockedReason: String? = nil
   let transitionNamespace: Namespace.ID?
-  let onOpenLane: (() -> Void)?
-  let onSend: @MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool
-  var onSendWithCompaction: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode, Bool) async -> Bool)? = nil
-  /// Steers one plain line into the chat (the plan card's Refresh options):
-  /// no pending comments, no held model pick. Nil when this screen cannot.
-  var onSteerPlainText: (@MainActor (String) async -> Bool)? = nil
-  let onInterrupt: @MainActor (AgentChatStopMode) async -> Void
-  let onRestoreCancelledQueue: (@MainActor (String) async -> Void)?
-  /// `chat.updateSession { autoContinueAtUsageLimit: }` — false for Don't
-  /// continue, true for Try again / Turn on.
-  var onSetUsageLimitAutoContinue: (@MainActor (Bool) async -> Void)? = nil
-  /// `chat.resumeUsageLimitNow` — sends the continue prompt immediately.
-  var onResumeUsageLimitNow: (@MainActor () async -> Void)? = nil
-  /// `chat.continueUsageLimitOnAlternate` — starts the task on another account.
-  var onContinueUsageLimitOnAlternate: (@MainActor () async -> Void)? = nil
-  var onStopSubagentTask: (@MainActor (String) async -> Void)? = nil
-  /// `chat.backgroundCommand` for a running Claude command row, by its item id.
-  var onBackgroundCommand: (@MainActor (String) async -> Void)? = nil
-  /// Opens a spawned child chat on its machine; the CTO thread's spawn rows use it.
-  var onSelectSubagent: (@MainActor (WorkSubagentSnapshot) async -> Void)? = nil
-  /// Opens a chat the CTO started on another machine or ADE Cloud.
-  var onOpenRemoteSpawnedChat: (@MainActor (CtoRemoteSpawn) -> Void)? = nil
-  /// Opens Chat Info on a native subagent's detail (its result); the CTO's background-tasks row uses it.
-  var onOpenSubagentDetail: (@MainActor (WorkSubagentSnapshot) async -> Void)? = nil
-  /// A spawned child chat's current title (renamed or auto-titled), when a list knows it.
-  var childChatTitle: (@MainActor (String) -> String?)? = nil
-  let onApproveRequest: @MainActor (String, AgentChatApprovalDecision, String?) async -> Void
-  /// Approve a Codex plan and implement it in a chat of its own. Nil when this
-  /// screen's host cannot offer it; the plan card then shows Approve alone.
-  var onImplementPlanInNewChat: (@MainActor (String) async -> Void)? = nil
-  let onRespondToQuestion: @MainActor (String, String, AgentChatInputAnswerValue?, String?) async -> Void
-  let onSubmitQuestionAnswers: @MainActor (String, [String: AgentChatInputAnswerValue], String?) async -> Void
-  let onDeclineQuestion: @MainActor (String) async -> Void
-  /// Dismiss a question the host marked dismissible. Absent on hosts/screens
-  /// that cannot dismiss, which is why the card hides the button when it is nil.
-  var onDismissQuestion: (@MainActor (String) async -> Void)? = nil
-  let onRespondToPermission: @MainActor (String, AgentChatApprovalDecision) async -> Void
-  /// An agent card's answer with a picked choice and/or a Deny's typed reason.
-  var onAnswerAgentCard: (@MainActor (String, AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? = nil
-  let onRetryLoad: @MainActor () async -> Void
-  let onOpenFile: @MainActor (String) async -> Void
-  let onOpenPr: @MainActor (Int) async -> Void
-  let onLoadArtifact: WorkArtifactLoader
-  let onRefreshArtifacts: @MainActor () async -> Void
+  /// Stable reference box for action closures so `WorkChatSessionView: Equatable`
+  /// skips `body` when parent re-evaluates with identical data and capabilities.
+  let actions: WorkChatSessionActions
+  /// Value-type snapshot of `actions.availabilityMask` at construction time so
+  /// in-place closure box updates still trip `Equatable` when an optional
+  /// capability flips between `nil` and non-`nil`.
+  var actionsAvailabilityMask: UInt64
   /// Cited proof the chat's list does not hold, found on the chat's host by id.
   var citedProofArtifacts: [String: ComputerUseArtifactSummary] = [:]
-  /// Asks the chat's host once about a cited id its list does not hold.
-  var onResolveMissingProof: (@MainActor (String) async -> Void)? = nil
-  let onCancelSteer: @MainActor (String) async -> Void
-  let onEditSteer: @MainActor (String, String) async -> Void
-  let onDispatchSteerInline: (@MainActor (String) async -> Void)?
-  let onDispatchSteerInterrupt: (@MainActor (String) async -> Void)?
-  /// Moves a staged message to a new position; nil when the provider keeps
-  /// its own queue or the host predates `chat.moveSteer`.
-  let onMoveSteer: (@MainActor (String, Int) async -> Void)?
-  /// True when the chat now runs on the model.
-  /// The model id, and its provider when the picker named it.
-  let onSelectModel: @MainActor (String, String?) async -> Bool
-  let onSelectRuntimeMode: @MainActor (String) async -> Bool
-  let onSelectEffort: @MainActor (String) async -> Void
-  let onSelectCodexFastMode: @MainActor (Bool) async -> Bool
-  let onSelectCopilotTiers: @MainActor (String, String?) async -> Bool
-
-  /// Opens the parent chat for a standalone spawned child session. The nested
-  /// transcript viewer uses its own back control and leaves this unset.
-  var onOpenParentSession: (() -> Void)? = nil
 
   var resolvedSessionStatus: String? = nil
   /// Set while the chat's ADE Cloud computer is not awake: the picker lists
   /// ADE Cloud's models instead of asking a machine the chat is not on.
   var modelPickerCloudCatalog: CloudModelCatalog? = nil
-  /// The models this chat's own machine runs, for the newer-version offer
-  /// (ADE-300). Nil when the phone holds no list for that machine: no offer.
-  var loadModelUpgradeCandidates: (@MainActor () async -> [String]?)? = nil
   var lanes: [LaneSummary] = []
   var lanesRenderSignature: Int = 0
-  // Host-side scroll-back: the engine reports whether older history exists
-  // (disk or host); the callback pulls the next page.
-  var onLoadOlderTranscript: (@MainActor () async -> WorkChatOlderHistoryLoadResult)? = nil
   var subagentSnapshots: [WorkSubagentSnapshot] = []
   var subagentSnapshotsRenderSignature: Int = 0
   var scheduledWorkSnapshots: [WorkScheduledWorkSnapshot] = []
   var scheduledWorkSnapshotsRenderSignature: Int = 0
-  var onOpenChatInfo: (() -> Void)? = nil
   /// What the Chat info pill says, or nil when it should not show: only while
   /// a subagent or background work is running, or proof was filed.
   var chatInfoPill: WorkChatInfoPillModel? = nil
-  /// Fork the current Claude thread in this lane (session-quota card).
-  var onForkChatInLane: (@MainActor () async -> Void)? = nil
   var prBadge: WorkChatPrBadgeModel? = nil
-  var onOpenPrDetails: (() -> Void)? = nil
   /// PR Watch / Ship for the chat's open PR. Nil hides the chip (no open PR,
   /// or a host without `prs.setChatWatch`).
   var prWatch: WorkChatPrWatchModel? = nil
-  var onSetPrWatch: ((String?) -> Void)? = nil
-  /// Codex goal controls. Nil when the host lacks the command; Claude goals go
-  /// through `/goal` as a message and need none of these.
-  var onSetCodexGoal: ((String) -> Void)? = nil
-  var onSetCodexGoalPaused: ((Bool) -> Void)? = nil
-  /// Codex only: mark the goal `complete` (reached) or `blocked` by hand.
-  var onMarkCodexGoalOutcome: ((String) -> Void)? = nil
-  var onClearCodexGoal: (() -> Void)? = nil
-  /// Goal controls for every other provider with goals (`chat.editGoal`,
-  /// `pauseGoal` / `resumeGoal`, `clearGoal`), sent to the chat's machine. Nil
-  /// when that brain lacks the command.
-  var onEditChatGoal: ((String) -> Void)? = nil
-  var onSetChatGoalPaused: ((Bool) -> Void)? = nil
-  var onClearChatGoal: (() -> Void)? = nil
   var compactComposer = false
   /// The CTO identity session, which may never queue: the host rewrites a
   /// queued delivery on that session into the provider's first live-redirect
@@ -1174,14 +1379,6 @@ struct WorkChatSessionView: View {
   var personalSessionUpdatesAvailable: Bool = true
   /// The machine that owns a personal chat; nil for the focused machine.
   var personalMachineKey: String? = nil
-  /// Present only when the paired host advertises provider-neutral
-  /// `chat.recoverTurn` or the legacy Codex-specific recovery action.
-  /// Keeping this optional prevents a new phone build from offering controls
-  /// that an older ADE brain cannot execute.
-  var onRecoverCodexTurn: (@MainActor (String, String, String) async throws -> String)? = nil
-  var onRunUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)? = nil
-  var onEditUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)? = nil
-  var onDismissUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)? = nil
   /// Whether the transcript this chat is showing has actually arrived. An empty
   /// timeline is the same shape for a brand-new chat, a transcript request still
   /// in flight, and a `chat_subscribe` that was dropped and will never be
@@ -1189,9 +1386,6 @@ struct WorkChatSessionView: View {
   /// Defaults to `.idle` so callers that have not wired a real load state keep
   /// today's behaviour instead of silently claiming a chat is loading.
   var transcriptLoadState: WorkChatTranscriptLoadState = .idle
-  /// Re-requests the transcript after a failed load. When nil the failure state
-  /// renders without a Retry button rather than offering a dead control.
-  var onRetryTranscript: (() -> Void)? = nil
   /// False for a read-only quick look: no sign-in card there.
   var providerSignInAllowed: Bool = true
   /// The connection to the chat's machine, where a signed-out agent signs in
@@ -1208,23 +1402,8 @@ struct WorkChatSessionView: View {
   /// live connection, then the machine the phone drives. The answer is
   /// account-wide, so either says the same; neither read wakes a computer.
   var adeCloudSignInReadHosts: [ProviderAccountsHost] = []
-  var onTakeOverSubagent: (@MainActor () async -> Void)? = nil
-  var onKeepReportingSubagent: (@MainActor () async -> Void)? = nil
   /// The chat's pending thread comments. Empty on a host that predates them.
   var threadComments: [ChatThreadComment] = []
-  /// `chat.updateThreadComment` (comment id, new body, new send flag). Nil
-  /// hides the comments chip, which is how an older host shows nothing new.
-  var onUpdateThreadComment: (@MainActor (String, String?, Bool?) async throws -> Void)? = nil
-  var onDeleteThreadComment: (@MainActor (String) async throws -> Void)? = nil
-  /// `chat.createThreadComment` for a text quote. Nil on a host that cannot
-  /// take one from the phone; the selection sheet then offers copy only.
-  var onCreateThreadComment: (@MainActor (WorkThreadCommentDraft) async throws -> Void)? = nil
-  /// Cross-machine handoff card actions and the send gate (where new messages
-  /// go). Nil hides the card's buttons and sends without asking (an older host
-  /// has no record).
-  var crossMachineHandoffActions: WorkCrossMachineHandoffActions? = nil
-  /// Approve or deny a pending batch move projected onto this caller chat.
-  var crossMachineBatchMoveApprovalActions: WorkCrossMachineBatchMoveApprovalActions? = nil
   /// The wide display's tools column. When set, a lane tool chip opens the
   /// chip's tool as a pane tab instead of a full-screen cover, and the chip's
   /// own poll is the pane's only state source. Nil on every pushed chat.
@@ -1249,23 +1428,10 @@ struct WorkChatSessionView: View {
   /// False for read-only cross-project chats, personal chats, and side chats
   /// where Work Tools must not poll or mutate device sources.
   var workToolsEnabled: Bool = true
-  /// Attach a Linear issue to this chat, from the composer's ⋯ (as on
-  /// desktop). Nil when the host cannot.
-  var onAttachIssue: (() -> Void)? = nil
-  /// Attaches a GitHub issue to this chat, when the host can take one. The
-  /// Linear twin above; both draw under the composer's Issue context section.
-  var onAttachGitHubIssue: (() -> Void)? = nil
-  /// Opens this chat's side chat. Set only while the chat has one; the badge
-  /// row then shows a Side chat chip (never otherwise).
-  var onOpenSideChat: (() -> Void)? = nil
   /// Set on the CTO thread only. Its turns draw calm: quiet chips for state
   /// changes instead of the turn-end line, one working line while it runs.
   /// Every other chat leaves it nil and renders exactly as before.
   var ctoLive: CtoLiveModel? = nil
-  /// Set on the CTO thread only, while its chat takes reactions (not
-  /// archived, and its machine knows `chat.reactToMessage`): sends the
-  /// person's emoji for one answer, by its reaction key. Nil elsewhere.
-  var onReactToAssistantMessage: (@MainActor (_ targetKey: String, _ emoji: String?, _ part: WorkChatReactionPart?) async throws -> Void)? = nil
   /// The person's reactions shown before their machine's event arrives, by
   /// reaction key. Pruned once the transcript shows the same state.
   @State var assistantReactionOverrides: [String: WorkAssistantReactionOverride] = [:]
@@ -1316,8 +1482,6 @@ struct WorkChatSessionView: View {
   var headerConnectionState: WorkChatHeaderConnectionState = .connected
   /// False in Duo `.embedded` mode where `WorkChatGlassHeader` is not drawn.
   var showsHeaderReconnectPill = true
-  /// Wakes this chat's DAEX Cloud computer from an empty or failed state.
-  var onWakeCloudComputer: (() -> Void)? = nil
   /// Where the place under the last reply sits on screen. `@State`, not
   /// observed: only the slot redraws when it moves.
   @State var sponsoredSlot = WorkSponsoredSlotModel()
@@ -1334,6 +1498,9 @@ struct WorkChatSessionView: View {
   /// Compact first for the next send: nil follows the offer's own default.
   /// Lives here, not in the composer, so its pill can ride the one pill row.
   @State private var compactFirstChoice: Bool? = nil
+  /// Bumped when an idle chat's prompt-cache expiry timer fires so the pill row
+  /// surfaces `WorkCompactFirstPill` even when `.equatable()` skips parent renders.
+  @State private var compactFirstExpiryTick: UInt64 = 0
   /// A thread link ("3 proof filed") opens the proof drawer narrowed to the
   /// records it counted. Dismissing the drawer clears it, so every other way
   /// in opens on everything.
@@ -1387,6 +1554,376 @@ struct WorkChatSessionView: View {
   /// Fixture seam: installs these chips instead of polling the sync socket.
   var previewLaneTools: WorkLaneToolsPreview? = nil
   #endif
+
+  // MARK: - Action Closure Forwarding
+
+  var onOpenLane: (() -> Void)? {
+    get { actions.onOpenLane }
+    set { actions.onOpenLane = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onSend: @MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool {
+    get { actions.onSend }
+    set { actions.onSend = newValue }
+  }
+  var onSendWithCompaction: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode, Bool) async -> Bool)? {
+    get { actions.onSendWithCompaction }
+    set { actions.onSendWithCompaction = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onSteerPlainText: (@MainActor (String) async -> Bool)? {
+    get { actions.onSteerPlainText }
+    set { actions.onSteerPlainText = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onInterrupt: @MainActor (AgentChatStopMode) async -> Void {
+    get { actions.onInterrupt }
+    set { actions.onInterrupt = newValue }
+  }
+  var onRestoreCancelledQueue: (@MainActor (String) async -> Void)? {
+    get { actions.onRestoreCancelledQueue }
+    set { actions.onRestoreCancelledQueue = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onSetUsageLimitAutoContinue: (@MainActor (Bool) async -> Void)? {
+    get { actions.onSetUsageLimitAutoContinue }
+    set { actions.onSetUsageLimitAutoContinue = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onResumeUsageLimitNow: (@MainActor () async -> Void)? {
+    get { actions.onResumeUsageLimitNow }
+    set { actions.onResumeUsageLimitNow = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onContinueUsageLimitOnAlternate: (@MainActor () async -> Void)? {
+    get { actions.onContinueUsageLimitOnAlternate }
+    set { actions.onContinueUsageLimitOnAlternate = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onStopSubagentTask: (@MainActor (String) async -> Void)? {
+    get { actions.onStopSubagentTask }
+    set { actions.onStopSubagentTask = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onBackgroundCommand: (@MainActor (String) async -> Void)? {
+    get { actions.onBackgroundCommand }
+    set { actions.onBackgroundCommand = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onSelectSubagent: (@MainActor (WorkSubagentSnapshot) async -> Void)? {
+    get { actions.onSelectSubagent }
+    set { actions.onSelectSubagent = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onOpenRemoteSpawnedChat: (@MainActor (CtoRemoteSpawn) -> Void)? {
+    get { actions.onOpenRemoteSpawnedChat }
+    set { actions.onOpenRemoteSpawnedChat = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onOpenSubagentDetail: (@MainActor (WorkSubagentSnapshot) async -> Void)? {
+    get { actions.onOpenSubagentDetail }
+    set { actions.onOpenSubagentDetail = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var childChatTitle: (@MainActor (String) -> String?)? {
+    get { actions.childChatTitle }
+    set { actions.childChatTitle = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onApproveRequest: @MainActor (String, AgentChatApprovalDecision, String?) async -> Void {
+    get { actions.onApproveRequest }
+    set { actions.onApproveRequest = newValue }
+  }
+  var onImplementPlanInNewChat: (@MainActor (String) async -> Void)? {
+    get { actions.onImplementPlanInNewChat }
+    set { actions.onImplementPlanInNewChat = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onRespondToQuestion: @MainActor (String, String, AgentChatInputAnswerValue?, String?) async -> Void {
+    get { actions.onRespondToQuestion }
+    set { actions.onRespondToQuestion = newValue }
+  }
+  var onSubmitQuestionAnswers: @MainActor (String, [String: AgentChatInputAnswerValue], String?) async -> Void {
+    get { actions.onSubmitQuestionAnswers }
+    set { actions.onSubmitQuestionAnswers = newValue }
+  }
+  var onDeclineQuestion: @MainActor (String) async -> Void {
+    get { actions.onDeclineQuestion }
+    set { actions.onDeclineQuestion = newValue }
+  }
+  var onDismissQuestion: (@MainActor (String) async -> Void)? {
+    get { actions.onDismissQuestion }
+    set { actions.onDismissQuestion = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onRespondToPermission: @MainActor (String, AgentChatApprovalDecision) async -> Void {
+    get { actions.onRespondToPermission }
+    set { actions.onRespondToPermission = newValue }
+  }
+  var onAnswerAgentCard: (@MainActor (String, AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? {
+    get { actions.onAnswerAgentCard }
+    set { actions.onAnswerAgentCard = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onRetryLoad: @MainActor () async -> Void {
+    get { actions.onRetryLoad }
+    set { actions.onRetryLoad = newValue }
+  }
+  var onOpenFile: @MainActor (String) async -> Void {
+    get { actions.onOpenFile }
+    set { actions.onOpenFile = newValue }
+  }
+  var onOpenPr: @MainActor (Int) async -> Void {
+    get { actions.onOpenPr }
+    set { actions.onOpenPr = newValue }
+  }
+  var onLoadArtifact: WorkArtifactLoader {
+    get { actions.onLoadArtifact }
+    set { actions.onLoadArtifact = newValue }
+  }
+  var onRefreshArtifacts: @MainActor () async -> Void {
+    get { actions.onRefreshArtifacts }
+    set { actions.onRefreshArtifacts = newValue }
+  }
+  var onResolveMissingProof: (@MainActor (String) async -> Void)? {
+    get { actions.onResolveMissingProof }
+    set { actions.onResolveMissingProof = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onCancelSteer: @MainActor (String) async -> Void {
+    get { actions.onCancelSteer }
+    set { actions.onCancelSteer = newValue }
+  }
+  var onEditSteer: @MainActor (String, String) async -> Void {
+    get { actions.onEditSteer }
+    set { actions.onEditSteer = newValue }
+  }
+  var onDispatchSteerInline: (@MainActor (String) async -> Void)? {
+    get { actions.onDispatchSteerInline }
+    set { actions.onDispatchSteerInline = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onDispatchSteerInterrupt: (@MainActor (String) async -> Void)? {
+    get { actions.onDispatchSteerInterrupt }
+    set { actions.onDispatchSteerInterrupt = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onMoveSteer: (@MainActor (String, Int) async -> Void)? {
+    get { actions.onMoveSteer }
+    set { actions.onMoveSteer = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onSelectModel: @MainActor (String, String?) async -> Bool {
+    get { actions.onSelectModel }
+    set { actions.onSelectModel = newValue }
+  }
+  var onSelectRuntimeMode: @MainActor (String) async -> Bool {
+    get { actions.onSelectRuntimeMode }
+    set { actions.onSelectRuntimeMode = newValue }
+  }
+  var onSelectEffort: @MainActor (String) async -> Void {
+    get { actions.onSelectEffort }
+    set { actions.onSelectEffort = newValue }
+  }
+  var onSelectCodexFastMode: @MainActor (Bool) async -> Bool {
+    get { actions.onSelectCodexFastMode }
+    set { actions.onSelectCodexFastMode = newValue }
+  }
+  var onSelectCopilotTiers: @MainActor (String, String?) async -> Bool {
+    get { actions.onSelectCopilotTiers }
+    set { actions.onSelectCopilotTiers = newValue }
+  }
+  var onOpenParentSession: (() -> Void)? {
+    get { actions.onOpenParentSession }
+    set { actions.onOpenParentSession = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var loadModelUpgradeCandidates: (@MainActor () async -> [String]?)? {
+    get { actions.loadModelUpgradeCandidates }
+    set { actions.loadModelUpgradeCandidates = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onLoadOlderTranscript: (@MainActor () async -> WorkChatOlderHistoryLoadResult)? {
+    get { actions.onLoadOlderTranscript }
+    set { actions.onLoadOlderTranscript = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onOpenChatInfo: (() -> Void)? {
+    get { actions.onOpenChatInfo }
+    set { actions.onOpenChatInfo = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onForkChatInLane: (@MainActor () async -> Void)? {
+    get { actions.onForkChatInLane }
+    set { actions.onForkChatInLane = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onOpenPrDetails: (() -> Void)? {
+    get { actions.onOpenPrDetails }
+    set { actions.onOpenPrDetails = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onSetPrWatch: ((String?) -> Void)? {
+    get { actions.onSetPrWatch }
+    set { actions.onSetPrWatch = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onSetCodexGoal: ((String) -> Void)? {
+    get { actions.onSetCodexGoal }
+    set { actions.onSetCodexGoal = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onSetCodexGoalPaused: ((Bool) -> Void)? {
+    get { actions.onSetCodexGoalPaused }
+    set { actions.onSetCodexGoalPaused = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onMarkCodexGoalOutcome: ((String) -> Void)? {
+    get { actions.onMarkCodexGoalOutcome }
+    set { actions.onMarkCodexGoalOutcome = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onClearCodexGoal: (() -> Void)? {
+    get { actions.onClearCodexGoal }
+    set { actions.onClearCodexGoal = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onEditChatGoal: ((String) -> Void)? {
+    get { actions.onEditChatGoal }
+    set { actions.onEditChatGoal = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onSetChatGoalPaused: ((Bool) -> Void)? {
+    get { actions.onSetChatGoalPaused }
+    set { actions.onSetChatGoalPaused = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onClearChatGoal: (() -> Void)? {
+    get { actions.onClearChatGoal }
+    set { actions.onClearChatGoal = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onRecoverCodexTurn: (@MainActor (String, String, String) async throws -> String)? {
+    get { actions.onRecoverCodexTurn }
+    set { actions.onRecoverCodexTurn = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onRunUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)? {
+    get { actions.onRunUnprocessedMessage }
+    set { actions.onRunUnprocessedMessage = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onEditUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)? {
+    get { actions.onEditUnprocessedMessage }
+    set { actions.onEditUnprocessedMessage = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onDismissUnprocessedMessage: (@MainActor (WorkChatMessage) async throws -> Void)? {
+    get { actions.onDismissUnprocessedMessage }
+    set { actions.onDismissUnprocessedMessage = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onRetryTranscript: (() -> Void)? {
+    get { actions.onRetryTranscript }
+    set { actions.onRetryTranscript = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onTakeOverSubagent: (@MainActor () async -> Void)? {
+    get { actions.onTakeOverSubagent }
+    set { actions.onTakeOverSubagent = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onKeepReportingSubagent: (@MainActor () async -> Void)? {
+    get { actions.onKeepReportingSubagent }
+    set { actions.onKeepReportingSubagent = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onUpdateThreadComment: (@MainActor (String, String?, Bool?) async throws -> Void)? {
+    get { actions.onUpdateThreadComment }
+    set { actions.onUpdateThreadComment = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onDeleteThreadComment: (@MainActor (String) async throws -> Void)? {
+    get { actions.onDeleteThreadComment }
+    set { actions.onDeleteThreadComment = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onCreateThreadComment: (@MainActor (WorkThreadCommentDraft) async throws -> Void)? {
+    get { actions.onCreateThreadComment }
+    set { actions.onCreateThreadComment = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var crossMachineHandoffActions: WorkCrossMachineHandoffActions? {
+    get { actions.crossMachineHandoffActions }
+    set { actions.crossMachineHandoffActions = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var crossMachineBatchMoveApprovalActions: WorkCrossMachineBatchMoveApprovalActions? {
+    get { actions.crossMachineBatchMoveApprovalActions }
+    set { actions.crossMachineBatchMoveApprovalActions = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onAttachIssue: (() -> Void)? {
+    get { actions.onAttachIssue }
+    set { actions.onAttachIssue = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onAttachGitHubIssue: (() -> Void)? {
+    get { actions.onAttachGitHubIssue }
+    set { actions.onAttachGitHubIssue = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onOpenSideChat: (() -> Void)? {
+    get { actions.onOpenSideChat }
+    set { actions.onOpenSideChat = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onReactToAssistantMessage: (@MainActor (_ targetKey: String, _ emoji: String?, _ part: WorkChatReactionPart?) async throws -> Void)? {
+    get { actions.onReactToAssistantMessage }
+    set { actions.onReactToAssistantMessage = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+  var onWakeCloudComputer: (() -> Void)? {
+    get { actions.onWakeCloudComputer }
+    set { actions.onWakeCloudComputer = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
+
+  static func == (lhs: WorkChatSessionView, rhs: WorkChatSessionView) -> Bool {
+    guard lhs.session == rhs.session,
+          lhs.chatSummaryContext == rhs.chatSummaryContext,
+          lhs.thread === rhs.thread,
+          lhs.actions === rhs.actions,
+          lhs.actionsAvailabilityMask == rhs.actionsAvailabilityMask,
+          lhs.cardExpansionRenderSignature == rhs.cardExpansionRenderSignature,
+          lhs.artifactContentRenderSignature == rhs.artifactContentRenderSignature,
+          lhs.artifactDrawerPresentedSnapshot == rhs.artifactDrawerPresentedSnapshot,
+          lhs.sendingSnapshot == rhs.sendingSnapshot,
+          lhs.errorMessageSnapshot == rhs.errorMessageSnapshot,
+          lhs.artifactRefreshInFlight == rhs.artifactRefreshInFlight,
+          lhs.artifactRefreshError == rhs.artifactRefreshError,
+          lhs.isLive == rhs.isLive,
+          lhs.answersWakeCloudComputer == rhs.answersWakeCloudComputer,
+          lhs.hostUnreachable == rhs.hostUnreachable,
+          lhs.suppressDomainHydrationNotices == rhs.suppressDomainHydrationNotices,
+          lhs.errorNoticeTitle == rhs.errorNoticeTitle,
+          lhs.canComposeMessages == rhs.canComposeMessages,
+          lhs.canSendMessages == rhs.canSendMessages,
+          lhs.sendWillQueue == rhs.sendWillQueue,
+          lhs.sendWillQueueIsReconnect == rhs.sendWillQueueIsReconnect,
+          lhs.activeSendModesAvailable == rhs.activeSendModesAvailable,
+          lhs.queueAwareStopAvailable == rhs.queueAwareStopAvailable,
+          lhs.transportHealth == rhs.transportHealth,
+          lhs.composerDraftRestore == rhs.composerDraftRestore,
+          lhs.inputLockMessage == rhs.inputLockMessage,
+          lhs.sendBlockedReason == rhs.sendBlockedReason,
+          (lhs.transitionNamespace == nil) == (rhs.transitionNamespace == nil),
+          lhs.resolvedSessionStatus == rhs.resolvedSessionStatus,
+          lhs.modelPickerCloudCatalog == rhs.modelPickerCloudCatalog,
+          lhs.lanesRenderSignature == rhs.lanesRenderSignature,
+          lhs.lanes.count == rhs.lanes.count,
+          lhs.subagentSnapshotsRenderSignature == rhs.subagentSnapshotsRenderSignature,
+          lhs.subagentSnapshots.count == rhs.subagentSnapshots.count,
+          lhs.scheduledWorkSnapshotsRenderSignature == rhs.scheduledWorkSnapshotsRenderSignature,
+          lhs.scheduledWorkSnapshots.count == rhs.scheduledWorkSnapshots.count,
+          lhs.chatInfoPill == rhs.chatInfoPill,
+          lhs.prBadge == rhs.prBadge,
+          lhs.prWatch == rhs.prWatch,
+          lhs.compactComposer == rhs.compactComposer,
+          lhs.liveRedirectOnlySends == rhs.liveRedirectOnlySends,
+          lhs.hostHasProviderProfiles == rhs.hostHasProviderProfiles,
+          lhs.isPersonalChat == rhs.isPersonalChat,
+          lhs.attachmentsAvailable == rhs.attachmentsAvailable,
+          lhs.personalModelCatalogAvailable == rhs.personalModelCatalogAvailable,
+          lhs.personalSessionUpdatesAvailable == rhs.personalSessionUpdatesAvailable,
+          lhs.personalMachineKey == rhs.personalMachineKey,
+          lhs.transcriptLoadState == rhs.transcriptLoadState,
+          lhs.providerSignInAllowed == rhs.providerSignInAllowed,
+          lhs.providerSignInHost === rhs.providerSignInHost,
+          lhs.providerSignInMachineName == rhs.providerSignInMachineName,
+          lhs.providerSignInInstanceId == rhs.providerSignInInstanceId,
+          lhs.providerSignInIsAdeCloud == rhs.providerSignInIsAdeCloud,
+          lhs.adeCloudSignInReadHosts.elementsEqual(rhs.adeCloudSignInReadHosts) { $0 === $1 },
+          lhs.duoPane === rhs.duoPane,
+          lhs.duoPaneOpen == rhs.duoPaneOpen,
+          lhs.toolsRelay === rhs.toolsRelay,
+          lhs.livePillStore === rhs.livePillStore,
+          lhs.workToolsEnabled == rhs.workToolsEnabled,
+          lhs.ctoLive === rhs.ctoLive,
+          lhs.sponsoredInstanceId == rhs.sponsoredInstanceId,
+          lhs.sponsoredFreeModels == rhs.sponsoredFreeModels,
+          lhs.sponsoredHoldsPhone == rhs.sponsoredHoldsPhone,
+          lhs.sponsoredChatTitle == rhs.sponsoredChatTitle,
+          lhs.cloudLaneState == rhs.cloudLaneState,
+          lhs.cloudComputerWords == rhs.cloudComputerWords,
+          lhs.isStartingReplacementCloudComputer == rhs.isStartingReplacementCloudComputer,
+          lhs.cloudServerOffline == rhs.cloudServerOffline,
+          lhs.headerConnectionState == rhs.headerConnectionState,
+          lhs.showsHeaderReconnectPill == rhs.showsHeaderReconnectPill,
+          (lhs.cloudHeld == nil) == (rhs.cloudHeld == nil),
+          lhs.cloudHeld?.messages == rhs.cloudHeld?.messages,
+          (lhs.cloudHeld?.onPutBack == nil) == (rhs.cloudHeld?.onPutBack == nil),
+          lhs.cardExpansionSnapshot == rhs.cardExpansionSnapshot,
+          lhs.artifacts == rhs.artifacts,
+          lhs.citedProofArtifacts == rhs.citedProofArtifacts,
+          lhs.threadComments == rhs.threadComments
+    else { return false }
+    #if DEBUG
+    if (lhs.previewLaneTools == nil) != (rhs.previewLaneTools == nil) {
+      return false
+    }
+    #endif
+    return true
+  }
 
   var sessionStatus: String {
     resolvedSessionStatus ?? session.normalizedStatus
@@ -2102,9 +2639,15 @@ struct WorkChatSessionView: View {
 
   /// Compact first, once the prompt cache has expired (desktop's chip).
   var showsComposerCompactFirstPill: Bool {
+    _ = compactFirstExpiryTick
     guard inputLockMessage == nil, onSendWithCompaction != nil,
           let offer = composerCompactFirstOffer else { return false }
     return offer.isEligible(at: Date())
+  }
+
+  private var compactFirstOfferExpiryKey: WorkCompactFirstOffer? {
+    guard inputLockMessage == nil, onSendWithCompaction != nil else { return nil }
+    return composerCompactFirstOffer
   }
 
   /// The floating pills (desktop's floating previews), one row directly above
@@ -3391,6 +3934,18 @@ struct WorkChatSessionView: View {
     // Claude on ADE Cloud: whether the account's Claude pass works.
     .task(id: adeCloudClaudeReadTaskKey) {
       await watchAdeCloudClaudeRead()
+    }
+    .task(id: compactFirstOfferExpiryKey) {
+      guard let offer = compactFirstOfferExpiryKey else { return }
+      let expiresAt = offer.endedAt.addingTimeInterval(offer.idleSeconds)
+      while !Task.isCancelled {
+        let remaining = expiresAt.timeIntervalSinceNow
+        if remaining <= 0 {
+          compactFirstExpiryTick &+= 1
+          return
+        }
+        try? await Task.sleep(for: .seconds(min(remaining, 60)))
+      }
     }
     .sheet(isPresented: $adeCloudClaudePassPageShown, onDismiss: { adeCloudClaudeRecheck += 1 }) {
       adeCloudClaudePassPage

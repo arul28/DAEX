@@ -1954,15 +1954,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const contextMenuParentTitle = contextMenuParent ? primarySessionLabel(contextMenuParent) : null;
   const localSessionIds = useMemo(() => new Set(work.sessions.map((session) => session.id)), [work.sessions]);
 
-  // A selected row on another machine, as the Lanes tab will see it. The row's
-  // own machine (its runtime pin) answers first; a row without a pin takes the
-  // first machine that reports the session.
-  const liveCrossMachineLanes = useRootAppStore((s) => s.crossMachineLanesByMachineId);
-  const foreignSessionLanes = useMemo(
-    () => buildForeignSessionLanes(liveCrossMachineLanes ?? {}, machineIdForBinding(projectBinding)),
-    [liveCrossMachineLanes, projectBinding],
-  );
+  // A selected row on another machine, as the Lanes tab will see it. Resolved
+  // lazily on user action rather than subscribing TerminalsPage to every
+  // cross-machine session tick.
   const foreignLaneForSession = useCallback((session: TerminalSessionSummary) => {
+    const liveMachines = rootAppStoreApi.getState().crossMachineLanesByMachineId ?? {};
+    const foreignSessionLanes = buildForeignSessionLanes(liveMachines, machineIdForBinding(projectBinding));
     const pin = resolveSessionRuntimePin(session);
     const own = pin ? foreignSessionLanes.get(unionSlotIdOf(pin))?.get(session.id) : undefined;
     if (own) return own;
@@ -1971,7 +1968,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       if (lane) return lane;
     }
     return null;
-  }, [foreignSessionLanes, resolveSessionRuntimePin, unionSlotIdOf]);
+  }, [projectBinding, resolveSessionRuntimePin, unionSlotIdOf]);
 
   // Bulk menu → Lanes tab, through the same `action=batch` deep link the Work
   // lane menu's "Manage N Open Lanes" already uses. `open` only selects them.
@@ -2398,38 +2395,46 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     work.setWorkFocusGrid(false);
   });
   const renderFocusSurface = useLatestCallback((session: TerminalSessionSummary) => (
-    <SessionSurface
-      session={session}
-      lanes={sortedLanes}
-      isActive={session.id === focus.activeId}
-      shouldAutofocus={session.id === focus.focusedId}
-      runtimePin={focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session)}
-      pageActive={active}
-      terminalVisible
-      onContextMenu={handleContextMenu}
-      onInfoClick={handleInfoClick}
-      onOpenChatSession={handleOpenChatSession}
-      onContinueCliSession={handleContinueCliSession}
-      onResumeCliSession={handleResumeCliSession}
-      onToggleTerminalPane={toggleTerminalPane}
-      onOpenTerminalPane={openTerminalPane}
-      terminalPaneOpen={terminalPaneOpen}
-      onOpenFullView={() => openFocusChatInWork(session.id)}
-    />
+    <div
+      key={session.id}
+      className="contents"
+      onFocusCapture={() => focus.setFocusedId(session.id)}
+      onPointerDownCapture={() => focus.setFocusedId(session.id)}
+    >
+      <SessionSurface
+        session={session}
+        lanes={sortedLanes}
+        isActive={session.id === focus.activeId}
+        shouldAutofocus={session.id === focus.focusedId}
+        runtimePin={focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session)}
+        pageActive={active}
+        terminalVisible
+        onContextMenu={handleContextMenu}
+        onInfoClick={handleInfoClick}
+        onOpenChatSession={handleOpenChatSession}
+        onContinueCliSession={handleContinueCliSession}
+        onResumeCliSession={handleResumeCliSession}
+        onToggleTerminalPane={toggleTerminalPane}
+        onOpenTerminalPane={openTerminalPane}
+        terminalPaneOpen={terminalPaneOpen}
+        onOpenFullView={() => openFocusChatInWork(session.id)}
+      />
+    </div>
   ));
   const focusGrid = focusGridMode ? (
     <div className="flex h-full min-h-0 w-full flex-col" data-testid="work-focus-grid">
-      <div key={focus.pageKey} {...focus.pageProps}>
+      <div {...focus.pageProps}>
         {focus.members.length === 0 ? (
           <WorkFocusGridEmpty
-            workingCount={work.runningFiltered.length}
+            workingCount={focus.workingCount}
             playing={active}
           />
-        ) : focus.members.length === 1 ? (
+        ) : focus.gridSet.sessionIds.length === 1 ? (
           renderFocusSurface(focus.members[0]!)
         ) : (
           <WorkGridView
             gridSet={focus.gridSet}
+            focusSlots={focus.slots}
             sessions={focus.members}
             lanes={sortedLanes}
             activeItemId={focus.activeId}
@@ -2519,12 +2524,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
    * mode, and the pane's cross-machine subscription must not run twice.
    */
   const allContextMenuWorkGroups = useMemo<SessionWorkGroup[]>(() => {
+    if (!contextMenu) return [];
     const combined: TerminalSessionSummary[] = [...work.sessions];
-    for (const slice of Object.values(liveCrossMachineLanes ?? {})) {
+    const slices = rootAppStoreApi.getState().crossMachineLanesByMachineId;
+    for (const slice of Object.values(slices ?? {})) {
       if (slice.sessions?.length) combined.push(...slice.sessions);
     }
     return collectWorkGroups(combined);
-  }, [liveCrossMachineLanes, work.sessions]);
+  }, [contextMenu, work.sessions]);
 
   // A lane shared with this account, opened from the "Shared with me" group.
   // It takes the view area until a session of this project is picked.
@@ -2551,7 +2558,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             onLoadMoreSettled={work.loadMoreSettled}
             snoozedFiltered={work.snoozedFiltered}
             effectiveFilingBuckets={work.effectiveFilingBuckets}
-            allSessionsUnfiltered={work.sessions}
+            allSessionsUnfiltered={work.listSessions}
+            withSendStarts={work.withSendStarts}
             loading={work.loading}
             filterLaneId={work.filterLaneId}
             setFilterLaneId={work.setFilterLaneId}

@@ -1,6 +1,22 @@
 import { useState } from "react";
+import { isCloudSignInRestart } from "../../../../shared/cloudSignInStep";
+import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
+import { useStreamerMode } from "../../../lib/streamerMode";
 import { extractError } from "../../../lib/format";
 import { Banner } from "../../ui/notice";
+
+const notReady = "The computer isn't ready for the code yet. Try again in a moment.";
+const refused = "The code didn't work. Open the sign-in page again for a new one.";
+
+/** Give a hidden device code a copy target without putting its value into a notice. */
+export function CopyHiddenCloudCode({ code }: { code: string }) {
+  const { copy, isCopied } = useCopyToClipboard();
+  return (
+    <button type="button" className="kit-btn" data-size="sm" onClick={() => void copy(code, code)}>
+      {isCopied(code) ? "Copied" : "Copy code"}
+    </button>
+  );
+}
 
 /**
  * The code from a provider's sign-in page (Claude's `url_paste`: the page
@@ -27,6 +43,7 @@ export function CloudSignInCodeField({
   /** The computer took the code (the caller reads the launch again). */
   onSent?: () => void;
 }) {
+  const streamerMode = useStreamerMode();
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -40,10 +57,10 @@ export function CloudSignInCodeField({
     setError(null);
     try {
       const sendCode = window.ade?.cloud?.sendLaunchSignInCode;
-      if (!sendCode || !instanceId) throw new Error("The computer isn't ready for the code yet. Try again in a moment.");
+      if (!sendCode || !instanceId) throw new Error(notReady);
       const answer = await sendCode({ instanceId, jobId, code });
       if (answer.state === "failed" || answer.verdict === "refused") {
-        setError(answer.reason ?? "The code didn't work. Open the sign-in page again for a new one.");
+        setError(answer.reason ?? refused);
         return;
       }
       setValue("");
@@ -68,6 +85,7 @@ export function CloudSignInCodeField({
           spellCheck={false}
           placeholder="Code from the sign-in page"
           aria-label="Code from the sign-in page"
+          data-streamer-private=""
           value={value}
           disabled={busy}
           onChange={(event) => {
@@ -94,7 +112,15 @@ export function CloudSignInCodeField({
         <Banner
           layout="inline"
           style={{ marginTop: 6 }}
-          model={{ id: `cloud-sign-in-code-${jobId}`, tone: "error", title: "The sign-in didn't go through", detail: error }}
+          model={{
+            id: `cloud-sign-in-code-${jobId}`,
+            tone: "error",
+            title: "The sign-in didn't go through",
+            // A provider can echo the submitted code in a rejection.
+            detail: streamerMode && error !== notReady && error !== refused && !isCloudSignInRestart(error)
+              ? "Check the code and try again."
+              : error,
+          }}
         />
       ) : null}
     </div>

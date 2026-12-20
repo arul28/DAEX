@@ -40,7 +40,14 @@ import {
   type WorkSessionListOrganization,
   type WorkViewMode,
 } from "../../state/appStore";
-import { listSessionsCached, invalidateSessionListCache } from "../../lib/sessionListCache";
+import {
+  getSessionAuthoritativeCoalesced,
+  invalidateSessionListCache,
+  listSessionsCached,
+  patchSessionListCacheRow,
+  removeSessionListCacheRow,
+  WORK_SESSION_LIST_QUERY,
+} from "../../lib/sessionListCache";
 import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
 import { runFirstLoadWithRetry, type FirstLoadFailureStatus } from "../../lib/firstLoadRetry";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
@@ -94,6 +101,7 @@ import {
 } from "./cliLaunch";
 import { sortLanesForTabs } from "../lanes/laneUtils";
 import { setPendingSessionAnchor } from "./pendingSessionAnchors";
+import { useWorkSendStarts } from "./useWorkSendStarts";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
 import {
   loadMoreForeignSettledSessions,
@@ -197,6 +205,12 @@ function upsertSessionByStartedAt(
   sessions: readonly TerminalSessionSummary[],
   session: TerminalSessionSummary,
 ): TerminalSessionSummary[] {
+  const existingIndex = sessions.findIndex((entry) => entry.id === session.id);
+  if (existingIndex >= 0 && sessions[existingIndex]?.startedAt === session.startedAt) {
+    const next = sessions.slice();
+    next[existingIndex] = session;
+    return next;
+  }
   return [session, ...sessions.filter((entry) => entry.id !== session.id)].sort(compareSessionsByStartedAtDesc);
 }
 
@@ -1085,6 +1099,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const hasRunningSessionsRef = useRef(false);
   /** The last list read timed out (`SESSION_LIST_READ_TIMEOUT_MS`): the next one skips the cache. */
   const listReadTimedOutRef = useRef(false);
+  /** Bumped on single-row patches/deletes so an older in-flight `sessions.list` cannot overwrite newer row state. */
+  const hostSessionMutationRevRef = useRef(0);
   const backgroundRefreshTimerRef = useRef<number | null>(null);
   const pendingHiddenSessionRefreshRef = useRef(false);
   const appliedQuerySessionIdRef = useRef<string | null>(null);
@@ -1339,6 +1355,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const workSessionFilters = projectViewState.workSessionFilters ?? EMPTY_WORK_SESSION_FILTERS;
   const workFoldBusyLanes = projectViewState.workFoldBusyLanes;
   const workFocusGrid = projectViewState.workFocusGrid === true;
+  // Derive filing and filtered lists from the same optimistic view. The
+  // indexes used for host reads and mutations keep the actual machine rows.
+  const withSendStarts = useWorkSendStarts(
+    workFoldBusyLanes && sessionListOrganization === "by-lane",
+    workFocusGrid && !scoutOpen && isWorkRoute,
+  );
+  const listSessions = useMemo(() => withSendStarts(sessions), [sessions, withSendStarts]);
   const workSeenAtBySessionId = projectViewState.workSeenAtBySessionId ?? EMPTY_WORK_SEEN_AT;
   // This index is intentionally active-binding-only: local lane selection,
   // refresh cadence, and optimistic writes must never target a foreign slice.
@@ -1367,8 +1390,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // kept open in this tab. An attached shell must follow its settled chat even
   // when either row belongs to a different machine.
   const allKnownSessions = useMemo(
-    () => [...sessionsById.values()],
-    [sessionsById],
+    () => withSendStarts([...sessionsById.values()]),
+    [sessionsById, withSendStarts],
   );
   const filingNowMs = useMemo(() => {
     // The epoch is a deadline tick; reading it makes this clock refresh when a
@@ -2118,6 +2141,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       return promise;
     }
     refreshInFlightRef.current = true;
+    const startedMutationRev = hostSessionMutationRevRef.current;
+    let supersededBySingleRowMutation = false;
     if (showLoading) setLoading(true);
     try {
       // A started chat's bridge ends on reads that began after its start
@@ -2135,12 +2160,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       let readTimer: ReturnType<typeof setTimeout> | null = null;
       const listed = await Promise.race([
         listSessionsCached(
-          {
-            limit: LOCAL_SESSION_LIST_LIMIT,
-            settledLimit: LOCAL_SETTLED_PAGE_SIZE,
-            includeArchived: false,
-            excludeSettledSubagents: true,
-          },
+          WORK_SESSION_LIST_QUERY,
           forceRead ? { force: true } : undefined,
           hostPin,
         ),
@@ -2166,6 +2186,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       // first load never takes the dropped read for an empty list.
       if (!isReadStillOwned(requestedPinKey, requestedAccount)) {
         return refresh(options);
+      }
+      // If a single-row patch or delete landed while this full list read was
+      // in flight, discard this pre-mutation snapshot instead of overwriting
+      // newer row state or resurrecting a deleted session, and follow up with
+      // a fresh read once this one clears.
+      if (hostSessionMutationRevRef.current !== startedMutationRev) {
+        supersededBySingleRowMutation = true;
+        return;
       }
       const rows = listed.filter((session) => !session.archivedAt);
       const firstPageSettledCount = rows.reduce((count, session) => count + (session.settledAt ? 1 : 0), 0);
@@ -2374,8 +2402,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const queued = refreshQueuedRef.current;
       refreshQueuedRef.current = null;
       if (queued) {
-        void refresh({ showLoading: queued.showLoading, force: queued.force })
+        void refresh({ showLoading: queued.showLoading, force: queued.force || supersededBySingleRowMutation })
           .then(queued.deferred.resolve, queued.deferred.reject);
+      } else if (supersededBySingleRowMutation) {
+        void refresh({ showLoading: false, force: true }).catch(() => {});
       }
     }
   }, [appStore, bumpSessionHydrationGen]);
@@ -2934,13 +2964,48 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const unsubscribe = window.ade.agentChat.onEvent((payload) => {
       if (!shouldRefreshSessionListForChatEvent(payload)) return;
       markSessionListDirtyOrRefresh(220);
-    }, hostPin);
+    }, hostPin, { mode: "lifecycle" });
     return unsubscribe;
   }, [bumpSessionHydrationGen, listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
 
   useEffect(() => {
     const hostPin = tabCopyPinRef.current;
     if (!listShown || !hostPin) return;
+    const MAX_SINGLE_ROW_PATCH_BURST = 6;
+    const SINGLE_ROW_BURST_WINDOW_MS = 120;
+    const burstIds = new Set<string>();
+    let burstResetTimer: number | null = null;
+    const decorateSingleRow = (row: TerminalSessionSummary): TerminalSessionSummary => {
+      let decorated = row;
+      const now = Date.now();
+      const pendingPin = pendingPinsRef.current.get(decorated.id);
+      if (pendingPin) {
+        if (pendingPin.expiresAtMs <= now && !pinWritesRef.current.has(decorated.id)) {
+          pendingPinsRef.current.delete(decorated.id);
+        } else if (Boolean(decorated.pinned) !== pendingPin.pinned) {
+          decorated = { ...decorated, pinned: pendingPin.pinned };
+        } else if (!pinWritesRef.current.has(decorated.id)) {
+          pendingPinsRef.current.delete(decorated.id);
+        }
+      }
+      const stopped = stoppedRuntimeSessionsRef.current.get(decorated.id);
+      if (stopped) {
+        if (stopped.expiresAtMs <= now || decorated.status !== "running" || (decorated.ptyId && decorated.ptyId !== stopped.ptyId)) {
+          stoppedRuntimeSessionsRef.current.delete(decorated.id);
+        } else {
+          decorated = {
+            ...decorated,
+            ptyId: null,
+            status: "disposed",
+            runtimeState: "killed",
+            endedAt: decorated.endedAt ?? stopped.endedAt,
+            exitCode: null,
+          };
+        }
+      }
+      return decorated;
+    };
+
     const unsubscribe = window.ade.sessions.onChanged((event) => {
       const changedId = event?.sessionId?.trim();
       if (changedId && event.reason === "deleted") {
@@ -2948,8 +3013,90 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       const inHydrated = Boolean(changedId && hydratedLocalSessionsRef.current.has(changedId));
       const inOlderSettled = Boolean(changedId && olderLocalSettledRef.current.has(changedId));
+      const knownInHost = Boolean(
+        changedId
+        && (inHydrated || inOlderSettled || sessionsRef.current.some((session) => session.id === changedId)),
+      );
+      if (changedId) {
+        burstIds.add(changedId);
+        if (burstResetTimer == null) {
+          burstResetTimer = window.setTimeout(() => {
+            burstResetTimer = null;
+            burstIds.clear();
+          }, SINGLE_ROW_BURST_WINDOW_MS);
+        }
+      }
+      const canPatchSingleRow = Boolean(
+        changedId
+        && knownInHost
+        && burstIds.size <= MAX_SINGLE_ROW_PATCH_BURST
+        && (
+          event.reason === "deleted"
+          || (event.reason === "meta-updated" && typeof window.ade?.sessions?.get === "function")
+        ),
+      );
+      if (canPatchSingleRow && changedId) {
+        if (event.reason === "deleted") {
+          hostSessionMutationRevRef.current += 1;
+          hydratedLocalSessionsRef.current.delete(changedId);
+          olderLocalSettledRef.current.delete(changedId);
+          removeSessionListCacheRow(hostPin, changedId);
+          setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+          return;
+        }
+        const requestedStateKey = projectStateKeyRef.current;
+        const requestedAccount = accountReadStamp();
+        const requestedGen = bumpSessionHydrationGen(changedId);
+        void getSessionAuthoritativeCoalesced(changedId, hostPin)
+          .then((fresh) => {
+            if (
+              projectStateKeyRef.current !== requestedStateKey
+              || !isReadStillOwned(hostPin.key, requestedAccount)
+              || (sessionHydrationGenRef.current.get(changedId) ?? 0) !== requestedGen
+            ) {
+              return;
+            }
+            hostSessionMutationRevRef.current += 1;
+            if (!fresh || fresh.archivedAt) {
+              hydratedLocalSessionsRef.current.delete(changedId);
+              olderLocalSettledRef.current.delete(changedId);
+              removeSessionListCacheRow(hostPin, changedId);
+              setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+              return;
+            }
+            const previous = sessionsRef.current.find((session) => session.id === changedId);
+            const settledTransitionOnSubagent = Boolean(
+              (fresh.spawnKind === "subagent" || previous?.spawnKind === "subagent")
+              && Boolean(fresh.settledAt) !== Boolean(previous?.settledAt),
+            );
+            const decorated = decorateSingleRow(fresh);
+            if (inHydrated && hydratedLocalSessionsRef.current.has(changedId)) {
+              touchLruMapEntry(hydratedLocalSessionsRef.current, decorated.id, decorated, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+            }
+            if (inOlderSettled && olderLocalSettledRef.current.has(changedId)) {
+              if (decorated.settledAt) olderLocalSettledRef.current.set(decorated.id, decorated);
+              else olderLocalSettledRef.current.delete(decorated.id);
+            }
+            patchSessionListCacheRow(hostPin, fresh);
+            setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
+            if (settledTransitionOnSubagent) {
+              markSessionListDirtyOrRefresh(80);
+            }
+          })
+          .catch((error) => {
+            captureError(error, {
+              level: "warning",
+              handled: true,
+              fingerprint: ["work", "revalidate-hydrated-local-session"],
+              extra: { sessionId: changedId },
+            });
+            markSessionListDirtyOrRefresh(80);
+          });
+        return;
+      }
       if (changedId && (inHydrated || inOlderSettled)) {
         if (event.reason === "deleted") {
+          hostSessionMutationRevRef.current += 1;
           hydratedLocalSessionsRef.current.delete(changedId);
           olderLocalSettledRef.current.delete(changedId);
           setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
@@ -2957,7 +3104,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           const requestedStateKey = projectStateKeyRef.current;
           const requestedAccount = accountReadStamp();
           const requestedGen = bumpSessionHydrationGen(changedId);
-          void Promise.resolve(window.ade.sessions.get(changedId, hostPin, { authoritative: true }))
+          void getSessionAuthoritativeCoalesced(changedId, hostPin)
             .then((fresh) => {
               if (
                 projectStateKeyRef.current !== requestedStateKey
@@ -2966,20 +3113,22 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               ) {
                 return;
               }
+              hostSessionMutationRevRef.current += 1;
               if (!fresh || fresh.archivedAt) {
                 hydratedLocalSessionsRef.current.delete(changedId);
                 olderLocalSettledRef.current.delete(changedId);
                 setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
                 return;
               }
+              const decorated = decorateSingleRow(fresh);
               if (inHydrated && hydratedLocalSessionsRef.current.has(changedId)) {
-                touchLruMapEntry(hydratedLocalSessionsRef.current, fresh.id, fresh, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+                touchLruMapEntry(hydratedLocalSessionsRef.current, decorated.id, decorated, MAX_HYDRATED_SESSIONS_PER_SCOPE);
               }
               if (inOlderSettled && olderLocalSettledRef.current.has(changedId)) {
-                if (fresh.settledAt) olderLocalSettledRef.current.set(fresh.id, fresh);
-                else olderLocalSettledRef.current.delete(fresh.id);
+                if (decorated.settledAt) olderLocalSettledRef.current.set(decorated.id, decorated);
+                else olderLocalSettledRef.current.delete(decorated.id);
               }
-              setHostSessions((prev) => upsertSessionByStartedAt(prev, fresh));
+              setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
             })
             .catch((error) => {
               captureError(error, {
@@ -2993,7 +3142,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       markSessionListDirtyOrRefresh(80);
     }, hostPin);
-    return unsubscribe;
+    return () => {
+      if (burstResetTimer != null) window.clearTimeout(burstResetTimer);
+      unsubscribe();
+    };
   }, [bumpSessionHydrationGen, listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
 
   useEffect(() => {
@@ -3066,7 +3218,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // controls to its separately rendered cross-machine rows.
     const parsedQuery = parseWorkSearchQuery(q);
     const nowMs = Date.now();
-    return sessions.filter((session) => {
+    return listSessions.filter((session) => {
       if (filterLaneId !== "all" && session.laneId !== filterLaneId) return false;
       if (parsedQuery.tracked === "yes" || parsedQuery.tracked === "true") {
         if (!session.tracked) return false;
@@ -3098,7 +3250,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ],
       });
     });
-  }, [effectiveFilingBuckets, sessions, filterLaneId, q]);
+  }, [effectiveFilingBuckets, listSessions, filterLaneId, q]);
 
   const prsByLaneId = useLanePrsByLaneId();
   const laneStatusById = useMemo(() => {
@@ -3861,6 +4013,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // Raw active-binding inventory; SessionListPane layers foreign rows from
     // the cross-machine store rather than treating them as local refresh data.
     sessions,
+    listSessions,
+    withSendStarts,
     sessionsById,
     canPruneSessionIndex,
     lanes,

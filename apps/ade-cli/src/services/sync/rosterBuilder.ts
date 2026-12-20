@@ -1,8 +1,8 @@
 import fs from "node:fs";
+import { promises as fsp } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
-import { fileIdentity } from "../projects/fileIdentity";
 import { publicAccountProjectFields } from "../projects/publicProjectRecord";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
@@ -36,6 +36,8 @@ import {
   hasTable,
   openReadOnlyDatabase,
 } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
+import { assertStorageAnswering } from "../../../../desktop/src/main/services/state/unansweringRoots";
+import { readRosterDbOffThread } from "./rosterDiskReaderWorker";
 import type { SyncForeignChatTranscriptResolver } from "./syncHostService";
 
 // The roster opens each project's `.ade/ade.db` read-only with `node:sqlite`
@@ -80,6 +82,8 @@ export type RosterProjectRegistry = {
 export type RosterLiveSession = {
   sessionId: string;
   status: "active" | "idle" | "ended";
+  /** Set on a side chat so the roster skips it without a redundant sidecar read. */
+  sideChatParentSessionId?: string | null;
   /** The main chat's side chat (`shared/sideChat.ts`); the side chat itself is never a roster row. */
   sideChatSessionId?: string | null;
   /** How far that side chat is behind the main chat. */
@@ -112,6 +116,10 @@ export type RosterLiveSession = {
   /** Spawn lineage, so a client can file a child chat under its parent. */
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
+  /** Inline chatLogV2 freshness so the roster skips per-row `getChatLogState` calls. */
+  chatLogState?: AgentChatLogState | null;
+  /** True when the live service already resolved every sidecar field for this row. */
+  sidecarResolved?: true;
 };
 
 /** A roster chat with the optional identity marker retained for compatibility. */
@@ -122,6 +130,8 @@ export type RosterAgentChatService = {
     laneId?: string,
     options?: { includeArchived?: boolean; includeIdentity?: boolean },
   ): Promise<RosterLiveSession[]>;
+  /** Lightweight roster-specific live projection; skips full summary hydration & sidecar re-reads. */
+  listRosterLiveSessions?(): Promise<RosterLiveSession[]>;
   /** chatLogV2 freshness for a chat; live counter for loaded sessions. */
   getChatLogState?(sessionId: string): AgentChatLogState | null;
 };
@@ -392,19 +402,107 @@ const emptyDiskProject = (): DiskProjectData => ({ lanes: [], chats: [], prWaiti
 
 /**
  * Last successful disk read per project database, keyed by the database and
- * WAL file identities. Every SQLite write changes one of them (WAL append,
- * checkpoint, or a rollback-journal write to the main file), so an unchanged
- * signature means the rows are unchanged. The roster is rebuilt every few
- * seconds while agents work; without this every recent project paid a fresh
- * connection and a full schema parse (~450 tables) each time, blocking the
- * brain's event loop, even when nothing in it had moved.
+ * WAL file identities plus SQLite's header change-counter/schema-cookie and
+ * WAL salt/tail bytes. Every SQLite write changes one of them (WAL append,
+ * WAL reset from offset 0, checkpoint, or a rollback-journal write to the main
+ * file), so an unchanged signature means the rows are unchanged. The roster is
+ * rebuilt every few seconds while agents work; without this every recent
+ * project paid a fresh connection and a full schema parse (~450 tables) each
+ * time, blocking the brain's event loop, even when nothing in it had moved.
  */
-const diskProjectCache = new Map<string, { signature: string; at: number; data: DiskProjectData }>();
+const diskProjectCache = new Map<string, { signature: string; at: number; expiresAt: number; data: DiskProjectData }>();
 /**
- * Bounds how long a signature alone is trusted. A WAL rewritten from offset 0
- * at the same size inside one mtime tick (coarse timestamps) looks unchanged.
+ * Upper bound on trusting a freshness signature alone (5 minutes), plus up to
+ * 60 s of deterministic per-project jitter so N unbooted projects never expire
+ * simultaneously in a thundering herd (ADE-BRAIN-A0).
  */
-const DISK_PROJECT_CACHE_MAX_AGE_MS = 30_000;
+const DISK_PROJECT_CACHE_MAX_AGE_MS = 5 * 60_000;
+const DISK_PROJECT_CACHE_JITTER_MS = 60_000;
+
+function diskProjectCacheTtlMs(dbPath: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < dbPath.length; i += 1) {
+    hash ^= dbPath.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return DISK_PROJECT_CACHE_MAX_AGE_MS + ((hash >>> 0) % DISK_PROJECT_CACHE_JITTER_MS);
+}
+
+/**
+ * Cheap async SQLite DB + WAL freshness signature without opening `DatabaseSync`:
+ * combines `ino:size:mtimeMs` with SQLite's 4-byte file-change counter (offset
+ * 24) & schema cookie (offset 40) from the DB header, plus WAL header (salt-1,
+ * salt-2, checksum) & tail bytes so even a same-size WAL rewrite inside one
+ * coarse mtime tick invalidates immediately. File handles close in `finally`
+ * so Windows file delete/move is never blocked.
+ */
+async function readSqliteFreshnessSignature(dbPath: string): Promise<{ dbInode: string; signature: string } | null> {
+  let dbStat: fs.Stats;
+  try {
+    dbStat = await fsp.stat(dbPath);
+  } catch {
+    return null;
+  }
+  const dbInode = String(dbStat.ino);
+  const dbIdentity = `${dbStat.ino}:${dbStat.size}:${dbStat.mtimeMs}`;
+  let dbHeaderSig = "0:0";
+  if (dbStat.size >= 44) {
+    let fh: fsp.FileHandle | null = null;
+    try {
+      fh = await fsp.open(dbPath, "r");
+      const header = Buffer.allocUnsafe(44);
+      const { bytesRead } = await fh.read(header, 0, 44, 0);
+      if (bytesRead >= 44) {
+        dbHeaderSig = `${header.readUInt32BE(24)}:${header.readUInt32BE(40)}`;
+      }
+    } catch {
+      // Unreadable header: fall back to stat identity alone.
+    } finally {
+      await fh?.close().catch(() => undefined);
+    }
+  }
+
+  const walPath = `${dbPath}-wal`;
+  let walSig = "-";
+  try {
+    const walStat = await fsp.stat(walPath);
+    // A 0-byte WAL carries no frames and can be created by a read-only open of
+    // a cleanly-checkpointed WAL database; treat it identically to absent WAL
+    // so the very next scan hits the freshness cache.
+    if (walStat.size > 0) {
+      const walIdentity = `${walStat.ino}:${walStat.size}:${walStat.mtimeMs}`;
+      let walBytesSig = "";
+      if (walStat.size >= 32) {
+        let walFh: fsp.FileHandle | null = null;
+        try {
+          walFh = await fsp.open(walPath, "r");
+          const walHeader = Buffer.allocUnsafe(32);
+          const { bytesRead } = await walFh.read(walHeader, 0, 32, 0);
+          if (bytesRead >= 32) {
+            // Bytes 16..31 contain salt-1, salt-2, and header checksum.
+            walBytesSig = walHeader.subarray(16, 32).toString("hex");
+          }
+          if (walStat.size > 32) {
+            const tail = Buffer.allocUnsafe(8);
+            const tailRead = await walFh.read(tail, 0, 8, walStat.size - 8);
+            if (tailRead.bytesRead > 0) {
+              walBytesSig += `:${tail.subarray(0, tailRead.bytesRead).toString("hex")}`;
+            }
+          }
+        } catch {
+          // Best-effort WAL header/tail read.
+        } finally {
+          await walFh?.close().catch(() => undefined);
+        }
+      }
+      walSig = walBytesSig ? `${walIdentity}:${walBytesSig}` : walIdentity;
+    }
+  } catch {
+    // No WAL file present.
+  }
+
+  return { dbInode, signature: `${dbIdentity}:${dbHeaderSig}|${walSig}` };
+}
 
 function isTransientSqliteBusyError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -428,27 +526,45 @@ type DiskProjectReadResult =
  * throws: a missing, locked, or schema-shifted DB yields empty lanes/chats so
  * the project still appears in the roster (just without rows).
  */
-function readProjectFromDisk(projectRoot: string, logger?: Pick<Logger, "warn"> | null): DiskProjectData {
+async function readProjectFromDisk(projectRoot: string, logger?: Pick<Logger, "warn"> | null): Promise<DiskProjectData> {
   const dbPath = resolveAdeLayout(projectRoot).dbPath;
-  const dbIdentity = fileIdentity(dbPath);
-  if (dbIdentity === null) {
+  // Check unanswering storage roots BEFORE any async `fsp.stat`/`fsp.open`
+  // (which bypass the Brain's `statSync` wrapper) so a hung drive never stalls
+  // the roster.
+  try {
+    assertStorageAnswering(dbPath);
+  } catch (error) {
+    diskProjectCache.delete(dbPath);
+    diskDbSchemaCache.delete(dbPath);
+    logger?.warn?.("sync_host.roster_project_read_failed", {
+      projectRoot,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return emptyDiskProject();
+  }
+  const freshness = await readSqliteFreshnessSignature(dbPath);
+  if (freshness === null) {
     diskProjectCache.delete(dbPath);
     diskDbSchemaCache.delete(dbPath);
     return emptyDiskProject();
   }
-  const dbInode = dbIdentity.split(":")[0] ?? "";
-  const signature = `${dbIdentity}|${fileIdentity(`${dbPath}-wal`) ?? "-"}`;
+  const { dbInode, signature } = freshness;
   const now = Date.now();
   const cached = diskProjectCache.get(dbPath);
-  if (cached && cached.signature === signature && now - cached.at < DISK_PROJECT_CACHE_MAX_AGE_MS) return cached.data;
-  const readResult = readProjectFromDiskUncached(dbPath, dbInode, projectRoot, logger);
+  if (cached && cached.signature === signature && now < cached.expiresAt) return cached.data;
+  const readResult = await readProjectFromDiskUncached(dbPath, dbInode, projectRoot, logger);
   if (readResult.kind === "ok") {
-    diskProjectCache.set(dbPath, { signature, at: now, data: readResult.data });
+    diskProjectCache.set(dbPath, {
+      signature,
+      at: now,
+      expiresAt: now + diskProjectCacheTtlMs(dbPath),
+      data: readResult.data,
+    });
     return readResult.data;
   }
   // Only preserve a non-expired cached snapshot on transient SQLITE_BUSY /
   // SQLITE_LOCKED contention; corrupt or unreadable DBs must evict stale rows.
-  if (readResult.kind === "busy" && cached && now - cached.at < DISK_PROJECT_CACHE_MAX_AGE_MS) {
+  if (readResult.kind === "busy" && cached && now < cached.expiresAt) {
     return cached.data;
   }
   diskProjectCache.delete(dbPath);
@@ -611,8 +727,79 @@ function readProjectFromLiveDb(db: RosterLiveDb, logger?: Pick<Logger, "warn"> |
   }
 }
 
-/** Reads project rows off disk; distinguishes transient lock contention from permanent errors. */
-function readProjectFromDiskUncached(
+function buildPrWaitingReasonMap(rows: readonly PullRequestRow[]): Map<string, "ci" | "review"> {
+  const prWaitingReasonByLaneId = new Map<string, "ci" | "review">();
+  const prsByLaneId = new Map<string, Array<{
+    state: string;
+    checksStatus: string | null;
+    reviewStatus: string | null;
+  }>>();
+  for (const row of rows) {
+    const list = prsByLaneId.get(row.lane_id) ?? [];
+    list.push({
+      state: row.state,
+      checksStatus: row.checks_status,
+      reviewStatus: row.review_status,
+    });
+    prsByLaneId.set(row.lane_id, list);
+  }
+  for (const [laneId, prs] of prsByLaneId) {
+    const reason = lanePrWaitingReason(prs);
+    if (reason) prWaitingReasonByLaneId.set(laneId, reason);
+  }
+  return prWaitingReasonByLaneId;
+}
+
+/** Reads project rows off disk; offloads SQLite open + ~450-table schema parse to a worker thread when available. */
+async function readProjectFromDiskUncached(
+  dbPath: string,
+  dbInode: string,
+  projectRoot: string,
+  logger?: Pick<Logger, "warn"> | null,
+): Promise<DiskProjectReadResult> {
+  try {
+    assertStorageAnswering(dbPath);
+  } catch (error) {
+    diskDbSchemaCache.delete(dbPath);
+    logger?.warn?.("sync_host.roster_project_read_failed", {
+      projectRoot,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { kind: isTransientSqliteBusyError(error) ? "busy" : "error" };
+  }
+
+  const cachedEntry = diskDbSchemaCache.get(dbPath);
+  const workerSchemaHint = cachedEntry && cachedEntry.inode === dbInode
+    ? { schemaVersion: cachedEntry.schemaVersion, schema: cachedEntry.schema }
+    : null;
+  const workerResult = await readRosterDbOffThread({
+    dbPath,
+    busyTimeoutMs: ROSTER_DISK_READ_BUSY_TIMEOUT_MS,
+    cachedSchema: workerSchemaHint,
+  });
+  if (workerResult) {
+    if (workerResult.ok) {
+      if (workerResult.schemaVersion !== null) {
+        rememberDiskDbSchema(dbPath, dbInode, workerResult.schemaVersion, workerResult.schema);
+      }
+      const lanes = workerResult.lanes as LaneRow[];
+      const chats = workerResult.chats as TerminalSessionRow[];
+      const prWaitingReasonByLaneId = buildPrWaitingReasonMap(workerResult.pullRequests as PullRequestRow[]);
+      return { kind: "ok", data: { lanes, chats, prWaitingReasonByLaneId } };
+    }
+    diskDbSchemaCache.delete(dbPath);
+    logger?.warn?.("sync_host.roster_project_read_failed", {
+      projectRoot,
+      error: workerResult.error.message,
+    });
+    return { kind: isTransientSqliteBusyError(workerResult.error) ? "busy" : "error" };
+  }
+
+  return readProjectFromDiskUncachedSync(dbPath, dbInode, projectRoot, logger);
+}
+
+/** Synchronous fallback when worker threads are unavailable. */
+function readProjectFromDiskUncachedSync(
   dbPath: string,
   dbInode: string,
   projectRoot: string,
@@ -758,11 +945,34 @@ type SidecarFolderStat = {
   settled: boolean;
 };
 
+function statHasInode(ino: number | bigint): boolean {
+  return typeof ino === "bigint" ? ino !== 0n : ino !== 0;
+}
+
+function statTimingParts(stat: fs.Stats | fs.BigIntStats): {
+  mtimeKey: string;
+  ctimeKey: string;
+  mtimeMs: number;
+  ctimeMs: number;
+} {
+  const mtimeKey = "mtimeNs" in stat && stat.mtimeNs !== undefined ? String(stat.mtimeNs) : String(stat.mtimeMs);
+  const ctimeKey = "ctimeNs" in stat && stat.ctimeNs !== undefined ? String(stat.ctimeNs) : String(stat.ctimeMs);
+  return {
+    mtimeKey,
+    ctimeKey,
+    mtimeMs: Number(stat.mtimeMs),
+    ctimeMs: Number(stat.ctimeMs),
+  };
+}
+
 function readSidecarFolderStat(chatSessionsDir: string, wallNow: number): SidecarFolderStat | null {
   try {
-    const stat = fs.statSync(chatSessionsDir);
-    const identity = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-    const settled = stat.ino !== 0 && Math.max(stat.mtimeMs, stat.ctimeMs) <= wallNow - SIDECAR_DIR_SETTLE_MS;
+    // `{ bigint: true }` preserves full 64-bit NTFS file index values on Windows
+    // instead of losing precision above MAX_SAFE_INTEGER or returning 0.
+    const stat = fs.statSync(chatSessionsDir, { bigint: true });
+    const { mtimeKey, ctimeKey, mtimeMs, ctimeMs } = statTimingParts(stat);
+    const identity = `${stat.ino}:${stat.size}:${mtimeKey}:${ctimeKey}`;
+    const settled = statHasInode(stat.ino) && Math.max(mtimeMs, ctimeMs) <= wallNow - SIDECAR_DIR_SETTLE_MS;
     return { identity, settled };
   } catch {
     return null;
@@ -773,19 +983,20 @@ function readSidecarFolderStat(chatSessionsDir: string, wallNow: number): Sideca
 // A missing or unparsable sidecar leaves those fields null — never throws.
 function readChatSidecar(chatSessionsDir: string, sessionId: string, wallNow: number): Sidecar | null {
   const filePath = path.join(chatSessionsDir, `${sessionId}.json`);
-  let stat: fs.Stats | null = null;
+  let stat: fs.BigIntStats | fs.Stats | null = null;
   try {
-    stat = fs.statSync(filePath);
+    stat = fs.statSync(filePath, { bigint: true });
   } catch {
     sidecarCache.delete(filePath);
     return null;
   }
-  const stamp = stat.ino ? `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` : null;
+  const { mtimeKey, ctimeKey, mtimeMs, ctimeMs } = statTimingParts(stat);
+  const stamp = statHasInode(stat.ino) ? `${stat.ino}:${stat.size}:${mtimeKey}:${ctimeKey}` : null;
   const cached = sidecarCache.get(filePath);
   if (stamp !== null && cached?.stamp === stamp) return { ...cached.sidecar };
   sidecarCache.delete(filePath);
   const sidecar = parseChatSidecar(filePath);
-  if (sidecar && stamp !== null && Math.max(stat.mtimeMs, stat.ctimeMs) <= wallNow - SIDECAR_SETTLE_MS) {
+  if (sidecar && stamp !== null && Math.max(mtimeMs, ctimeMs) <= wallNow - SIDECAR_SETTLE_MS) {
     sidecarCache.set(filePath, { stamp, sidecar: { ...sidecar } });
     if (sidecarCache.size > SIDECAR_CACHE_MAX) {
       const oldest = sidecarCache.keys().next().value;
@@ -999,6 +1210,86 @@ function compareLanes(left: LaneRow, right: LaneRow): number {
  * both as nil), while a 1,000-chat project carried ~11k nulls: about 40% of
  * its JSON, sent again with every change to the project.
  */
+function rosterValuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!rosterValuesEqual(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  const leftKeys = Object.keys(left as Record<string, unknown>);
+  const rightKeys = Object.keys(right as Record<string, unknown>);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
+    if (!rosterValuesEqual((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Previous booted project snapshots, keyed by projectId, used strictly for
+ * reference-reuse when newly computed `SyncRosterChat` / `SyncRosterProject`
+ * objects are 100% value-identical. Reusing unchanged references lets
+ * `syncRosterFanout`'s WeakMap skip `JSON.stringify` + SHA-1 on unchanged rows.
+ */
+const BOOTED_PROJECT_REUSE_CACHE_MAX = 64;
+const bootedProjectReuseCache = new Map<string, {
+  project: SyncRosterProject;
+  chatsById: Map<string, SyncRosterChat>;
+}>();
+
+function reuseUnchangedBootedProject(
+  projectId: string,
+  candidate: SyncRosterProject,
+): SyncRosterProject {
+  const prev = bootedProjectReuseCache.get(projectId);
+  let allChatsReused = prev != null && prev.project.chats.length === candidate.chats.length;
+  const chatsById = new Map<string, SyncRosterChat>();
+  const finalChats: SyncRosterChat[] = new Array(candidate.chats.length);
+  for (let i = 0; i < candidate.chats.length; i += 1) {
+    const nextChat = candidate.chats[i]!;
+    const prevChat = prev?.chatsById.get(nextChat.id);
+    const chosen = prevChat && rosterValuesEqual(prevChat, nextChat) ? prevChat : nextChat;
+    finalChats[i] = chosen;
+    chatsById.set(chosen.id, chosen);
+    if (allChatsReused && prev!.project.chats[i] !== chosen) {
+      allChatsReused = false;
+    }
+  }
+  let chosenProject: SyncRosterProject;
+  if (
+    allChatsReused
+    && prev
+    && prev.project.displayName === candidate.displayName
+    && prev.project.rootPath === candidate.rootPath
+    && prev.project.repoOriginUrl === candidate.repoOriginUrl
+    && prev.project.accountProjectId === candidate.accountProjectId
+    && prev.project.githubRepoId === candidate.githubRepoId
+    && prev.project.lastOpenedAt === candidate.lastOpenedAt
+    && prev.project.booted === candidate.booted
+    && prev.project.runningCount === candidate.runningCount
+    && prev.project.attentionCount === candidate.attentionCount
+    && rosterValuesEqual(prev.project.lanes, candidate.lanes)
+  ) {
+    chosenProject = prev.project;
+  } else {
+    chosenProject = { ...candidate, chats: finalChats };
+  }
+  bootedProjectReuseCache.delete(projectId);
+  bootedProjectReuseCache.set(projectId, { project: chosenProject, chatsById });
+  if (bootedProjectReuseCache.size > BOOTED_PROJECT_REUSE_CACHE_MAX) {
+    const oldest = bootedProjectReuseCache.keys().next().value;
+    if (oldest !== undefined) bootedProjectReuseCache.delete(oldest);
+  }
+  return chosenProject;
+}
+
 function withoutNullFields<T extends object>(row: T): T {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
@@ -1038,7 +1329,7 @@ async function buildRosterProject(
   const liveDb = refused ? null : scope?.runtime.db ?? null;
   const disk = refused
     ? emptyDiskProject()
-    : (liveDb ? readProjectFromLiveDb(liveDb, logger) : null) ?? readProjectFromDisk(record.rootPath, logger);
+    : (liveDb ? readProjectFromLiveDb(liveDb, logger) : null) ?? await readProjectFromDisk(record.rootPath, logger);
   const chatSessionsDir = resolveAdeLayout(record.rootPath).chatSessionsDir;
   // The link is part of the key: a sign-out must drop it from a memoized row.
   const recordKey = rosterRecordKey(record, account);
@@ -1069,9 +1360,11 @@ async function buildRosterProject(
       if (typeof agentChatService.getChatLogState === "function") {
         liveChatLogState = (sessionId) => agentChatService.getChatLogState?.(sessionId) ?? null;
       }
-      const liveSessions = await agentChatService
-        .listSessions(undefined, { includeArchived: false, includeIdentity: true })
-        .catch(() => [] as RosterLiveSession[]);
+      const liveSessions = await (
+        typeof agentChatService.listRosterLiveSessions === "function"
+          ? agentChatService.listRosterLiveSessions()
+          : agentChatService.listSessions(undefined, { includeArchived: false, includeIdentity: true })
+      ).catch(() => [] as RosterLiveSession[]);
       for (const live of liveSessions) {
         if (live?.sessionId) liveBySessionId.set(live.sessionId, live);
       }
@@ -1086,9 +1379,14 @@ async function buildRosterProject(
   const visibleLaneIds = new Set(visibleLanes.map((lane) => lane.id));
 
   const visibleRows = desktopVisibleRosterRows(disk.chats, visibleLaneIds);
-  // Each sidecar is read once (or reused from the folder-stat-keyed cache) and
-  // shared by the identity pass and the row pass below.
-  const sidecarBySessionId = readProjectSidecars(chatSessionsDir, sidecarFolderStat, visibleRows, nowMs);
+  // Skip the duplicate disk sidecar scan for sessions whose booted live overlay
+  // already resolved every sidecar field (all chats served by
+  // `listRosterLiveSessions`). Unbooted projects, CLI rows, and legacy test
+  // stubs without `sidecarResolved` still read their sidecars identically.
+  const rowsNeedingSidecars = visibleRows.filter((row) => liveBySessionId.get(row.id)?.sidecarResolved !== true);
+  const sidecarBySessionId = rowsNeedingSidecars.length > 0
+    ? readProjectSidecars(chatSessionsDir, sidecarFolderStat, rowsNeedingSidecars, nowMs)
+    : new Map<string, Sidecar | null>();
   const identitySessionIds = new Set<string>();
   for (const row of visibleRows) {
     const liveIdentityKey = liveBySessionId.get(row.id)?.identityKey?.trim() || null;
@@ -1122,7 +1420,7 @@ async function buildRosterProject(
     // counts, even when their sidecar is the only identity signal available.
     if (identitySessionIds.has(row.id)) continue;
     // A side chat lives inside its main chat; clients reach it from there.
-    if (sidecar?.sideChatParentSessionId) continue;
+    if (live?.sideChatParentSessionId || sidecar?.sideChatParentSessionId) continue;
     // CLI (terminal) sessions never appear in agentChatService; on a booted
     // scope their liveness comes from the PTY table instead.
     const hasLivePty = livePtyService?.hasLivePty(row.id) === true;
@@ -1199,13 +1497,15 @@ async function buildRosterProject(
       row.started_at,
     );
     const lastActivityAt = latestActivityTimestamp(lifecycleUpdatedAt, activityStatusChangedAt);
-    // chatLogV2 freshness: live counter when the project is booted, else the
-    // persisted sidecar. Agent chats only — CLI rows have neither.
-    let chatLog: AgentChatLogState | null = null;
-    try {
-      chatLog = liveChatLogState?.(row.id) ?? null;
-    } catch {
-      chatLog = null;
+    // chatLogV2 freshness: inline live counter when provided by the booted
+    // overlay, else `getChatLogState`, else the persisted sidecar.
+    let chatLog: AgentChatLogState | null = live?.chatLogState ?? null;
+    if (!chatLog && live?.sidecarResolved !== true) {
+      try {
+        chatLog = liveChatLogState?.(row.id) ?? null;
+      } catch {
+        chatLog = null;
+      }
     }
     if (!chatLog && sidecar) {
       chatLog = {
@@ -1293,15 +1593,16 @@ async function buildRosterProject(
   };
   if (booted) {
     unbootedProjectMemo.delete(record.projectId);
-  } else {
-    unbootedProjectMemo.set(record.projectId, {
-      disk,
-      sidecarFolderIdentity,
-      recordKey,
-      validUntilMs: memoValidUntilMs(disk, Date.now()),
-      project,
-    });
+    return reuseUnchangedBootedProject(record.projectId, project);
   }
+  bootedProjectReuseCache.delete(record.projectId);
+  unbootedProjectMemo.set(record.projectId, {
+    disk,
+    sidecarFolderIdentity,
+    recordKey,
+    validUntilMs: memoValidUntilMs(disk, Date.now()),
+    project,
+  });
   return project;
 }
 
@@ -1408,38 +1709,42 @@ export async function buildRosterSnapshot(args: BuildRosterSnapshotArgs): Promis
     if (accountUserId === undefined) accountUserId = args.accountUserId?.() ?? null;
     return accountUserId;
   };
-  const projects = await Promise.all(
-    records.map((record) => {
-      const account = publicAccountProjectFields(record, readAccountUserId);
-      return buildRosterProject(record, args.scopeRegistry, args.logger, account).catch((error) => {
-        args.logger?.warn?.("sync_host.roster_project_build_failed", {
-          projectId: record.projectId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        const fallback: SyncRosterProject = {
-          projectId: record.projectId,
-          rootPath: record.rootPath,
-          displayName: record.displayName,
-          repoOriginUrl: rosterRepoOriginUrl(record),
-          ...account,
-          lastOpenedAt: record.lastOpenedAt > 0 ? new Date(record.lastOpenedAt).toISOString() : null,
-          booted: false,
-          runningCount: 0,
-          attentionCount: 0,
-          lanes: [],
-          chats: [],
-        };
-        return fallback;
+  // Yield between projects so even a cold scan over many unbooted projects
+  // never starves Brain RPCs or heartbeat timers in one event-loop turn.
+  const projects: SyncRosterProject[] = [];
+  for (let index = 0; index < records.length; index += 1) {
+    if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const record = records[index]!;
+    const account = publicAccountProjectFields(record, readAccountUserId);
+    const project = await buildRosterProject(record, args.scopeRegistry, args.logger, account).catch((error) => {
+      args.logger?.warn?.("sync_host.roster_project_build_failed", {
+        projectId: record.projectId,
+        error: error instanceof Error ? error.message : String(error),
       });
-    }),
-  );
+      const fallback: SyncRosterProject = {
+        projectId: record.projectId,
+        rootPath: record.rootPath,
+        displayName: record.displayName,
+        repoOriginUrl: rosterRepoOriginUrl(record),
+        ...account,
+        lastOpenedAt: record.lastOpenedAt > 0 ? new Date(record.lastOpenedAt).toISOString() : null,
+        booted: false,
+        runningCount: 0,
+        attentionCount: 0,
+        lanes: [],
+        chats: [],
+      };
+      return fallback;
+    });
+    projects.push(project);
+  }
   // Prune cache entries for projects no longer in the roster (or expired)
   // without evicting entries that belong to the current roster scan.
   if (diskProjectCache.size > records.length || diskDbSchemaCache.size > records.length) {
     const activeDbPaths = new Set(records.map((record) => resolveAdeLayout(record.rootPath).dbPath));
     const pruneNow = Date.now();
     for (const [dbPath, entry] of diskProjectCache) {
-      if (!activeDbPaths.has(dbPath) || pruneNow - entry.at >= DISK_PROJECT_CACHE_MAX_AGE_MS) {
+      if (!activeDbPaths.has(dbPath) || pruneNow >= entry.expiresAt) {
         diskProjectCache.delete(dbPath);
       }
     }

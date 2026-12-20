@@ -285,6 +285,19 @@ and the words change ("Waking <machine>…"). `MachineWakeCard`
 the machine (Wake & open), waits for the live catalog, then opens the item. Only
 external links infer an owner, never a cold-launch restore.
 
+## Sharing your screen
+
+**Settings → Appearance → Screen sharing → Streamer mode** hides account details,
+provider emails, pairing and sign-in codes, and the identifying part of common
+home folder paths on this phone. The switch is local and defaults to off.
+Stop sharing your screen and turn off Streamer mode before approving a
+sign-in, granting access or moving a chat when you need to verify a
+hidden address or code.
+A long press on a masked folder or code offers to copy the original value.
+Check message content, files and other apps separately. See
+[Streamer mode](../onboarding-and-settings/README.md#streamer-mode) for
+the desktop and web coverage.
+
 ## Account projects on the phone
 
 - `AccountProjectStore` reads `GET /account/projects?since=` (at most once in
@@ -888,8 +901,7 @@ opens the account copy.
   state only from the PR snapshot.
 - **The phone never decides CI**: every surface reads the host's `checksStatus`
   (`passing | failing | pending | none | not_run`).
-- A PR with no row opens as `gh:owner/repo#number` via
-  `prs.getMobileGithubDetail`.
+- Pasting a complete GitHub PR link over the whole PR search opens it by owner, repository and number. A PR with no row opens as `gh:owner/repo#number` via `prs.getMobileGithubDetail`. Wait for a matching result before enabling actions. On a coordinate-only route, writes and lane links require a confirmed project repository. Direct GitHub mode can open links for the active repository.
 - Derived models are built in `recomputeDerivedModels()`, never in `body`.
 - Merge, close, reopen, comment and edit go through
   `SyncService.runDurablePrAction`. Sidecars reload behind a 25 s freshness

@@ -3056,6 +3056,12 @@ final class WorkKeyedLastValueMemo<Key: Equatable, Value>: @unchecked Sendable {
     lock.unlock()
     return value
   }
+
+  func removeAll() {
+    lock.lock()
+    entries.removeAll()
+    lock.unlock()
+  }
 }
 
 private let normalizedWorkToolIdentityMemo = WorkPureStringMemo<String>(computeNormalizedWorkToolIdentity)

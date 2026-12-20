@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import React from "react";
 import { useNavigate } from "react-router-dom";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
@@ -56,6 +57,7 @@ import {
   laneSharePresenceText,
   laneSharePresetOf,
   laneShareRequester,
+  requireVisibleRecipient,
   laneShareRoleLabel,
   laneShareRoleOf,
   type LaneSharePerson,
@@ -329,6 +331,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     }
     const rights = forHost(withLaneSharePreset(defaults.rights, laneSharePresetOf(role), defaultModels));
     const who = "email" in target ? target.email : `@${target.github.login}`;
+    if (!requireVisibleRecipient(who)) return;
     const high = laneShareRiskLevel(rights).level === "high";
     setBusy("invite");
     setLine(null);
@@ -388,7 +391,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   };
 
   const changeRole = async (share: LaneShareGivenEntry, next: LaneShareRole) => {
-    if (!share.local) return;
+    if (!share.local || !requireVisibleRecipient(laneSharePerson(share).name)) return;
     const preset = laneSharePresetOf(next);
     const rights = forHost(withLaneSharePreset(share.rights ?? defaults.rights, preset, defaultModels));
     const high = laneShareRiskLevel(rights).level === "high";
@@ -406,6 +409,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   };
 
   const resend = async (share: LaneShareGivenEntry) => {
+    if (!requireVisibleRecipient(laneSharePerson(share).name)) return;
     setBusy(`resend:${share.grantId}`);
     try {
       const result = await window.ade.laneShare.resendInvite({ grantId: share.grantId }, requirePin(pin, NO_PIN));
@@ -428,6 +432,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   };
 
   const decide = async (request: LaneShareGiverRequestView, approve: boolean, chosen?: LaneShareRole) => {
+    if (approve && !requireVisibleRecipient(laneShareRequester(request).name)) return;
     setBusy(`request:${request.id}`);
     setLine(null);
     try {
@@ -716,6 +721,7 @@ function PersonRow({
   onMove: (() => void) | null;
   onRemove: (() => void) | null;
 }) {
+  const streamerMode = useStreamerMode();
   const person = laneSharePerson(share);
   const here = share.state === "active" && share.connectedDevices > 0;
   const status = revokePending ? "Removing access…"
@@ -771,7 +777,7 @@ function PersonRow({
                 <DropdownMenu.Item
                   className={MENU_ITEM_CLASS}
                   onSelect={onMove}
-                  title={`${laneShareGuestShortName(share.receiverEmail)} picks one of their computers and accepts within 15 minutes.`}
+                  title={`${laneShareGuestShortName(streamerMode ? null : share.receiverEmail)} picks one of their computers and accepts within 15 minutes.`}
                 >
                   <ArrowSquareOut size={13} aria-hidden />Move chat to them…
                 </DropdownMenu.Item>

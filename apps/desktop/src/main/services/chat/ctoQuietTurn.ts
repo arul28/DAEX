@@ -64,6 +64,8 @@ export type CtoQuietTurnState = {
   personRespondedInTurn: boolean;
   /** True when the turn spawned or messaged a child/helper so silent fallback can choose 👀 vs 👍. */
   delegatedInTurn: boolean;
+  /** Target CTO tool name dispatched via `callCtoTool` keyed by tool `itemId` / `logicalItemId` for matching `tool_result` checks. */
+  dispatchedCtoTools: Map<string, string>;
 };
 
 export function newCtoQuietTurnState(): CtoQuietTurnState {
@@ -81,6 +83,7 @@ export function newCtoQuietTurnState(): CtoQuietTurnState {
     personWroteInTurn: false,
     personRespondedInTurn: false,
     delegatedInTurn: false,
+    dispatchedCtoTools: new Map(),
   };
 }
 
@@ -213,13 +216,77 @@ export function noteCtoSteerStarted(
   }
 }
 
-const NO_REPLY_TOOL_RE = /(?:^|__|[./:])noReply$/;
+const DAEX_CTO_SERVER_RE = /^(?:daex|ade)[-_]cto$/i;
+const ACP_TOOL_TITLE_SUFFIX_RE = /\s+\((?:(?:daex|ade)[-_]cto(?:\s+MCP(?:\s+Server)?)?|MCP(?:\s+Server)?)\)$/i;
+const MCP_TOOL_TITLE_PREFIX_RE = /^MCP\s+Tool\s+/i;
+const DAEX_CTO_TOOL_PREFIX_RE = /^(?:mcp__|mcp:|mcp_)?(?:daex|ade)[-_]cto(?:__|[:./_])/i;
+const NAMESPACE_TOOL_PREFIX_RE = /^(?:[\w.-]+(?:__|[:./]))+/;
 
-function isNoReplyToolName(tool: string | null | undefined): boolean {
-  return typeof tool === "string" && NO_REPLY_TOOL_RE.test(tool.trim());
+const DELEGATION_BARE_TOOL_RE = /^(?:spawnChat|messageChat|sendToChat|respondToChat|Agent|subagent)$/i;
+
+type CtoQuietToolMcpSource = { server?: string | null; tool?: string | null } | null | undefined;
+
+function ctoQuietBareToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): string | null {
+  const mcpTool = mcp?.tool?.trim();
+  if (mcpTool) {
+    const mcpServer = mcp?.server?.trim();
+    if (mcpServer && !DAEX_CTO_SERVER_RE.test(mcpServer)) return null;
+    return mcpTool;
+  }
+  if (typeof tool !== "string") return null;
+  const normalized = tool
+    .trim()
+    .replace(ACP_TOOL_TITLE_SUFFIX_RE, "")
+    .replace(MCP_TOOL_TITLE_PREFIX_RE, "")
+    .trim();
+  if (!normalized) return null;
+  if (DAEX_CTO_TOOL_PREFIX_RE.test(normalized)) {
+    return normalized.replace(DAEX_CTO_TOOL_PREFIX_RE, "");
+  }
+  return normalized.replace(NAMESPACE_TOOL_PREFIX_RE, "");
 }
 
-const DELEGATION_TOOL_RE = /(?:^|__|:)(?:spawnChat|messageChat|sendToChat|respondToChat|Agent|subagent)$/i;
+function extractCallCtoToolTargetName(args: unknown): string | null {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const raw = (args as Record<string, unknown>).name;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function resolveQuietTurnEffectiveTool(
+  state: CtoQuietTurnState,
+  event: Extract<AgentChatEvent, { type: "tool_call" | "tool_result" }>,
+): { tool: string | null | undefined; mcp: CtoQuietToolMcpSource } {
+  const bare = ctoQuietBareToolName(event.tool, event.mcp);
+  if (bare !== "callCtoTool") return { tool: event.tool, mcp: event.mcp };
+  const keys = [event.itemId, event.logicalItemId].filter((id): id is string => typeof id === "string" && id.length > 0);
+  if (event.type === "tool_call") {
+    const dispatched = extractCallCtoToolTargetName(event.args);
+    if (dispatched) {
+      for (const key of keys) state.dispatchedCtoTools.set(key, dispatched);
+      return { tool: dispatched, mcp: null };
+    }
+  } else {
+    for (const key of keys) {
+      const dispatched = state.dispatchedCtoTools.get(key);
+      if (dispatched) {
+        if (event.status !== "running") {
+          for (const k of keys) state.dispatchedCtoTools.delete(k);
+        }
+        return { tool: dispatched, mcp: null };
+      }
+    }
+  }
+  return { tool: event.tool, mcp: event.mcp };
+}
+
+export function isNoReplyToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): boolean {
+  return ctoQuietBareToolName(tool, mcp) === "noReply";
+}
+
+export function isDelegationToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): boolean {
+  const bare = ctoQuietBareToolName(tool, mcp);
+  return bare !== null && DELEGATION_BARE_TOOL_RE.test(bare);
+}
 
 /**
  * Refusal note when the scout tries to call `noReply` on a turn the person
@@ -299,6 +366,7 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     state.personWroteInTurn = false;
     state.personRespondedInTurn = false;
     state.delegatedInTurn = false;
+    state.dispatchedCtoTools.clear();
     // A turn the person stopped starts no hidden review.
     if (event.status === "interrupted") state.correction = null;
     if (state.quiet && (!state.quiet.turnId || event.turnId === state.quiet.turnId)) state.quiet = null;
@@ -373,12 +441,13 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     return false;
   }
   if (event.type === "tool_call" || event.type === "tool_result") {
+    const effective = resolveQuietTurnEffectiveTool(state, event);
     if (state.silentWake) {
-      if (isNoReplyToolName(event.tool)) return true;
+      if (isNoReplyToolName(effective.tool, effective.mcp)) return true;
       state.silentWake = false;
       state.silentWakePending = false;
     }
-    if (event.type === "tool_call" && DELEGATION_TOOL_RE.test(event.tool)) {
+    if (event.type === "tool_call" && isDelegationToolName(effective.tool, effective.mcp)) {
       state.delegatedInTurn = true;
     }
     return false;

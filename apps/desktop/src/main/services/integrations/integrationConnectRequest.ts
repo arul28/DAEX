@@ -249,7 +249,9 @@ function connectedResult(
 ): IntegrationConnectRequestResult {
   const next = provider === "github" && method === "app"
     ? `GitHub reads work through the ${BRAND.NAME} app. It cannot push or open PRs; ask again and pick Token when you need that.`
-    : CONNECT_NEXT_STEP[provider];
+    : provider === "appstore" && method === "local_asc"
+      ? "Local `asc` login is now enabled on this computer. Use `daex asc …` (including `daex asc web …`) — see the daex-asc skill."
+      : CONNECT_NEXT_STEP[provider];
   return { provider, connected: true, method, account, next };
 }
 

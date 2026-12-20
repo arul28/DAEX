@@ -22,6 +22,7 @@ import { holdAttachmentBytes } from "./heldChatAttachments";
 import { withChatPin } from "./chatMachinePin";
 
 export type AttachmentStagingPlan =
+  | { transport: "chunked"; maxBytes: number }
   /** Send only the path; the bytes never enter the renderer. */
   | { transport: "path"; sourcePath: string; maxBytes: number }
   /** Read the file and send base64 — the legacy image-only command. */
@@ -30,13 +31,10 @@ export type AttachmentStagingPlan =
 /**
  * How ONE file is staged, given what the destination machine supports.
  *
- * The machine-level answer (`mode`) is necessary but not sufficient: a host may
- * accept a 50 MB streamed upload while this particular file has no path to
- * stream. Three things force the bytes path even on a capable machine:
+ * A native copy or stream needs a disk path. A web host that accepts
+ * chunks can stage a File directly. Other cases use the bytes path:
  *
- * - **No source path.** A clipboard paste is bytes in memory and nothing else.
- *   So is every file in the hosted web client, where `webUtils` does not exist
- *   and `getDroppedPath` returns "". There is no file on disk to point at.
+ * - **No source path or chunk support.** Clipboard bytes or a legacy browser upload.
  * - **Conversion.** A HEIC photo is decoded to JPEG in the renderer first, so
  *   what gets staged is a buffer this process produced, not the file the user
  *   picked.
@@ -54,6 +52,9 @@ export function planAttachmentStaging(args: {
   /** Custom byte cap when bytes are held locally for a destination with its own limit (e.g. DAEX Cloud's 25 MB upload cap). */
   holdMaxBytes?: number;
 }): AttachmentStagingPlan {
+  if (args.mode.mode === "chunked" && !args.requiresByteConversion) {
+    return { transport: "chunked", maxBytes: args.mode.maxBytes };
+  }
   const sourcePath = args.sourcePath?.trim() ?? "";
   if (
     args.mode.mode === "base64"
@@ -148,15 +149,15 @@ export function isAttachmentConnectionError(error: unknown): boolean {
   return isRemoteOutcomeUnknownError(error)
     || isProjectHostTransportDrop(error)
     || isConnectionTroubleText(reason)
-    || /socket hang up|failed to fetch|network ?error|network request failed|ETIMEDOUT/i.test(reason);
+    || /socket hang up|failed to fetch|network ?error|network request failed|ETIMEDOUT|^timeout$/i.test(reason);
 }
 
 /** Only retry the save, leaving clipboard reads, conversion, chips and sends alone. */
-export async function uploadChatAttachment(
+export async function uploadChatAttachment<T extends { path: string }>(
   pin: OpenProjectBinding | null | undefined,
-  save: (pin: OpenProjectBinding) => Promise<{ path: string }>,
+  save: (pin: OpenProjectBinding) => Promise<T>,
   canRetry?: () => boolean,
-): Promise<{ path: string }> {
+): Promise<T> {
   try {
     return await withChatPin(pin, save);
   } catch (error) {

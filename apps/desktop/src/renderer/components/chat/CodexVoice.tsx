@@ -1,3 +1,4 @@
+import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentChatCodexRealtimeCaption,
@@ -99,11 +100,11 @@ export function useCodexVoice({
   const aiStatus = sessionId && authPin ? peekAiStatusCached(authPin.rootPath, authPin) : null;
   const codexAccount = aiStatus?.providerConnections?.codex;
   const codexReady = Boolean(
-    aiStatus?.availableProviders.codex === true
+    !isWebClientMode() && aiStatus?.availableProviders.codex === true
     && (!codexAccount || (codexAccount.authAvailable && (!codexAccount.signInState || codexAccount.signInState === "signed-in")))
     && codexPlanIncludesVoice(codexAccount?.accountPlan),
   );
-  const daexStatus = useDaexVoiceStatus(preferences.enabled);
+  const daexStatus = useDaexVoiceStatus(preferences.enabled && Boolean(sessionId));
   const daexReady = isDaexVoiceReady(daexStatus) && Boolean(api.codex.geminiStart && window.ade?.voice?.mintSession);
   const canStart = preferences.enabled && (daexReady || codexReady);
 
@@ -113,7 +114,7 @@ export function useCodexVoice({
   const existingCall = React.useContext(CodexVoiceTransfer);
 
   const [phase, setPhase] = useState<Phase>("idle");
-  const [activeEngine, setActiveEngine] = useState<VoiceEngine>(preferences.engine);
+  const [activeEngine, setActiveEngine] = useState<VoiceEngine>(isWebClientMode() ? "daex" : preferences.engine);
   const [fallbackFrom, setFallbackFrom] = useState<VoiceEngine | null>(null);
   const [muted, setMuted] = useState(false);
   const [startedAt, setStartedAt] = useState<number | null>(null);
@@ -521,7 +522,8 @@ export function useCodexVoice({
     if (!geminiStart || !geminiTool || !voiceBridge?.mintSession) {
       return { ok: false, reason: "DAEX Voice isn't available in this host.", allowFallback: true };
     }
-    const brainSession = await withChatPin(runtimePinRef.current, (chatPin) => geminiStart({
+    const startPin = runtimePinRef.current;
+    const brainSession = await withChatPin(startPin, (chatPin) => geminiStart({
       sessionId: activeSessionId,
       preferences: preferencesRef.current,
       fallbackFrom: fallbackSource,
@@ -530,7 +532,7 @@ export function useCodexVoice({
 
     const stopBrainSession = () => {
       if (!geminiStop) return;
-      void withChatPin(runtimePinRef.current, (chatPin) => geminiStop({
+      void withChatPin(startPin, (chatPin) => geminiStop({
         sessionId: activeSessionId,
         token: brainSession.token,
       }, chatPin)).catch(() => {});
@@ -559,7 +561,10 @@ export function useCodexVoice({
       };
     }
 
+    let revoked = false;
     const revokeMinted = (endReason: AgentChatVoiceEndReason = "user") => {
+      if (revoked) return;
+      revoked = true;
       void voiceBridge.revokeToken({
         interactionId: minted.interactionId,
         authToken: minted.authToken,
@@ -604,7 +609,7 @@ export function useCodexVoice({
       machine,
       laneId: laneIdRef.current,
       provider: providerRef.current,
-      pin: runtimePinRef.current,
+      pin: startPin,
       engine: "daex",
       fallbackFrom: fallbackSource,
       token: brainSession.token,
@@ -631,6 +636,7 @@ export function useCodexVoice({
     connectionRef.current = connection;
     attachConnectionUi(connection);
 
+    if (isWebClientMode()) connection.cancelPendingMint = revokeMinted;
     let handle: Awaited<ReturnType<typeof connectGeminiVoiceWebRTC>>;
     try {
       handle = await connectGeminiVoiceWebRTC({
@@ -748,6 +754,8 @@ export function useCodexVoice({
       stopBrainSession();
       if (connectionRef.current === connection) connectionRef.current = null;
       return { ok: false, reason: cleanError(error), allowFallback: true };
+    } finally {
+      connection.cancelPendingMint = undefined;
     }
 
     if (attemptRef.current !== attempt || connectionRef.current !== connection) {
@@ -802,9 +810,9 @@ export function useCodexVoice({
       if (attemptRef.current === attempt) {
         teardownRef.current(true, "system_sleep", null, false);
       }
-    });
+    }, runtimePinRef.current);
 
-    const ensureAccess = window.ade?.transcription?.requestMicAccess;
+    const ensureAccess = isWebClientMode() ? undefined : window.ade?.transcription?.requestMicAccess;
     if (ensureAccess) {
       const access = await ensureAccess().catch(() => null);
       if (attemptRef.current !== attempt) return;
@@ -837,7 +845,7 @@ export function useCodexVoice({
     }
     pendingStreamRef.current = stream;
 
-    const preferred = preferencesRef.current.engine;
+    const preferred = isWebClientMode() ? "daex" : preferencesRef.current.engine;
     try {
       if (preferred === "daex") {
         if (daexReady) {

@@ -41,6 +41,7 @@ import {
   whenSystemCertificateReadSettles,
 } from "./services/shared/outboundNetwork";
 import { SENTRY_ENABLED_ARGV } from "../shared/sentry/config";
+import type { AgentChatEventEnvelope } from "../shared/types/chat";
 import { BRAND } from "../shared/brand";
 import { coerceSavedWindowRepositoryTabs, type SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import { captureError, captureProblem, flushSentry } from "../shared/sentry/capture";
@@ -231,6 +232,12 @@ import {
   shouldSendPtyDataToWebContents,
   pushRemotePtyDataFilters,
 } from "./services/pty/ptyDataSubscriptions";
+import {
+  normalizeChatEventSubscriptions,
+  setChatEventSubscriptionsForSender,
+  shouldSendChatEventToWebContents,
+} from "./services/ipc/chatEventSubscriptions";
+import { shouldFlushChatEventImmediately } from "../shared/chatEventFilter";
 import {
   heldAppControlFrameLanes,
   normalizeAppControlFrameLaneIds,
@@ -2833,6 +2840,17 @@ app.whenReady().then(async () => {
     );
   });
 
+  ipcMain.handle(IPC.chatEventSubscriptions, (
+    event,
+    arg: { wildcard?: unknown; sessionIds?: unknown } | undefined,
+  ) => {
+    if (!isTrustedAdeRendererSender(event)) throw new Error("Chat event subscriptions are only available to the ADE window.");
+    setChatEventSubscriptionsForSender(
+      event.sender,
+      normalizeChatEventSubscriptions(arg),
+    );
+  });
+
   ipcMain.handle(IPC.appControlFrameSubscriptions, (event, arg: { laneIds?: unknown; remoteLanes?: unknown } | undefined) => {
     if (!isTrustedAdeRendererSender(event)) throw new Error("App Control frames are only available to the ADE window.");
     setAppControlFrameLanesForSender(
@@ -4355,6 +4373,91 @@ app.whenReady().then(async () => {
       activeProjectRoot = null;
     }
     return dormantContext;
+  };
+
+  const LOCAL_CHAT_EVENT_BATCH_WINDOW_MS = 6;
+  const LOCAL_CHAT_EVENT_BATCH_MAX_SIZE = 64;
+  type PendingLocalChatBatch = {
+    webContents: WebContents;
+    items: AgentChatEventEnvelope[];
+    timer: ReturnType<typeof setTimeout> | null;
+  };
+  const pendingLocalChatBatches = new Map<number, PendingLocalChatBatch>();
+  const localChatBatchCleanupRegistered = new Set<number>();
+
+  const clearPendingLocalChatBatch = (webContentsId: number): void => {
+    const entry = pendingLocalChatBatches.get(webContentsId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    pendingLocalChatBatches.delete(webContentsId);
+  };
+
+  const flushPendingLocalChatBatch = (webContentsId: number): void => {
+    const entry = pendingLocalChatBatches.get(webContentsId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    pendingLocalChatBatches.delete(webContentsId);
+    if (entry.items.length === 0 || entry.webContents.isDestroyed()) return;
+    try {
+      if (entry.items.length === 1) {
+        entry.webContents.send(IPC.agentChatEvent, entry.items[0]);
+      } else {
+        entry.webContents.send(IPC.agentChatEventBatch, entry.items);
+      }
+    } catch {
+      // Renderer may have closed between the destroyed check and send.
+    }
+  };
+
+  const emitProjectChatEvent = (
+    projectRoot: string,
+    event: AgentChatEventEnvelope,
+  ): void => {
+    const normalizedRoot = normalizeProjectRoot(projectRoot);
+    const immediate = shouldFlushChatEventImmediately(event);
+    for (const win of BrowserWindow.getAllWindows()) {
+      const isActiveInWindow = windowProjectRoots.get(win.id) === normalizedRoot;
+      const isOpenTabInWindow = windowProjectTabRoots.get(win.id)?.has(normalizedRoot) === true;
+      if (!isActiveInWindow && !isOpenTabInWindow) continue;
+      if (!shouldSendChatEventToWebContents(win.webContents, event)) continue;
+      const wc = win.webContents;
+      const wcId = wc.id;
+      if (immediate) {
+        flushPendingLocalChatBatch(wcId);
+        try {
+          wc.send(IPC.agentChatEvent, event);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      let entry = pendingLocalChatBatches.get(wcId);
+      if (!entry) {
+        entry = { webContents: wc, items: [], timer: null };
+        pendingLocalChatBatches.set(wcId, entry);
+        if (!localChatBatchCleanupRegistered.has(wcId) && typeof wc.once === "function") {
+          localChatBatchCleanupRegistered.add(wcId);
+          wc.once("destroyed", () => {
+            localChatBatchCleanupRegistered.delete(wcId);
+            clearPendingLocalChatBatch(wcId);
+          });
+        }
+      }
+      entry.items.push(event);
+      if (entry.items.length >= LOCAL_CHAT_EVENT_BATCH_MAX_SIZE) {
+        flushPendingLocalChatBatch(wcId);
+      } else if (!entry.timer) {
+        entry.timer = setTimeout(() => {
+          flushPendingLocalChatBatch(wcId);
+        }, LOCAL_CHAT_EVENT_BATCH_WINDOW_MS);
+      }
+    }
   };
 
   const emitProjectEvent = (
@@ -7141,7 +7244,7 @@ app.whenReady().then(async () => {
       onLinearIssueChatLinked: publishLinearChatLink,
       onEvent: (event) => {
         feedDemoTrackFromChatEvent(event);
-        emitProjectEvent(projectRoot, IPC.agentChatEvent, event);
+        emitProjectChatEvent(projectRoot, event);
       },
       onTurnSettled: (event) => {
         noteChatStarted();

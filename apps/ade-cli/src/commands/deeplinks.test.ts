@@ -186,6 +186,55 @@ describe("ade link", () => {
       CliDeeplinkUsageError,
     );
   });
+
+  it("skips system clipboard by default inside an agent session and supports --copy / --clipboard opt-in", () => {
+    const prevAde = process.env.ADE_CHAT_SESSION_ID;
+    const prevDaex = process.env.DAEX_CHAT_SESSION_ID;
+    try {
+      delete process.env.ADE_CHAT_SESSION_ID;
+      delete process.env.DAEX_CHAT_SESSION_ID;
+      vi.mocked(spawnSync).mockClear();
+
+      // Outside agent sessions: copies by default.
+      const interactive = runLinkCommand(["lane", UUID]);
+      expect(interactive.output).toContain("(copied to clipboard)");
+      expect(spawnSync).toHaveBeenCalled();
+
+      // Inside an agent session (ADE_CHAT_SESSION_ID): skips clipboard by default.
+      vi.mocked(spawnSync).mockClear();
+      process.env.ADE_CHAT_SESSION_ID = "chat-agent-1";
+      const agentDefault = runLinkCommand(["lane", UUID]);
+      expect(agentDefault.output).not.toContain("(copied to clipboard)");
+      expect(spawnSync).not.toHaveBeenCalled();
+
+      // Inside an agent session (DAEX_CHAT_SESSION_ID): skips clipboard by default.
+      delete process.env.ADE_CHAT_SESSION_ID;
+      process.env.DAEX_CHAT_SESSION_ID = "chat-agent-2";
+      const agentDaex = runLinkCommand(["lane", UUID]);
+      expect(agentDaex.output).not.toContain("(copied to clipboard)");
+      expect(spawnSync).not.toHaveBeenCalled();
+
+      // Explicit --copy and --clipboard opt in inside an agent session.
+      const optedCopy = runLinkCommand(["lane", UUID, "--copy"]);
+      expect(optedCopy.output).toContain("(copied to clipboard)");
+      expect(spawnSync).toHaveBeenCalled();
+
+      vi.mocked(spawnSync).mockClear();
+      const optedClipboard = runLinkCommand(["lane", UUID, "--clipboard"]);
+      expect(optedClipboard.output).toContain("(copied to clipboard)");
+      expect(spawnSync).toHaveBeenCalled();
+
+      // Rejects conflicting clipboard flags.
+      expect(() => runLinkCommand(["lane", UUID, "--copy", "--no-clipboard"])).toThrow(
+        CliDeeplinkUsageError,
+      );
+    } finally {
+      if (prevAde === undefined) delete process.env.ADE_CHAT_SESSION_ID;
+      else process.env.ADE_CHAT_SESSION_ID = prevAde;
+      if (prevDaex === undefined) delete process.env.DAEX_CHAT_SESSION_ID;
+      else process.env.DAEX_CHAT_SESSION_ID = prevDaex;
+    }
+  });
 });
 
 describe("ade linear install", () => {

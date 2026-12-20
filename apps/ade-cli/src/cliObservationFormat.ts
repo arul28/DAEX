@@ -271,9 +271,11 @@ export function formatIosSimSnapshot(value: unknown): string {
       && elements.some((element) => isRecord(element.metadata) && element.metadata.ADEUnplaced === true)
       ? "note: a window could not be placed on the screen this time, so rows marked (unplaced) have frames relative to their window; snapshot again (on iPadOS, daex apple window --fill also fixes it)."
       : "",
-    !elements.length && providers.some((provider) => provider.source === "accessibility" && provider.available === false)
-      ? "note: accessibility was unavailable for this snapshot (this can happen briefly right after Simulator boot or app launch). Wait 2-3 seconds and snapshot again, or use tap-element / wait-for-element which retry automatically."
-      : "",
+    !elements.length && isRecord(snapshot.appHealth) && asString(snapshot.appHealth.hint)
+      ? `note: ${asString(snapshot.appHealth.hint)}`
+      : !elements.length && providers.some((provider) => provider.source === "accessibility" && provider.available === false)
+        ? "note: accessibility was unavailable for this snapshot (this can happen briefly right after Simulator boot or app launch). Wait 2-3 seconds and snapshot again, or use tap-element / wait-for-element which retry automatically."
+        : "",
     elements.some(isInferred)
       ? `note: (inferred) rows are tabs ${BRAND.NAME} placed from the source, as slices of the Tab Bar; the bar showed no tab items. Their frames are guesses and tap-element refuses them.`
       : "",
@@ -540,6 +542,34 @@ export function formatAppleAction(value: unknown, action: string): string {
   ].join("\n");
 }
 
+function formatTabViewportSummary(
+  viewportState: JsonObject | null,
+  dom?: JsonObject | null,
+  sleeping?: unknown,
+): string | null {
+  const parts: string[] = [];
+  const domVp = dom ? firstRecord(dom, ["viewport"]) : null;
+  const stateVp = viewportState ? firstRecord(viewportState, ["viewport"]) : null;
+  const vp = domVp ?? stateVp;
+  if (vp && typeof vp.width === "number" && typeof vp.height === "number") {
+    parts.push(`${Math.round(vp.width)}x${Math.round(vp.height)}`);
+  }
+  const scroll = dom ? firstRecord(dom, ["scroll"]) : null;
+  if (scroll && typeof scroll.x === "number" && typeof scroll.y === "number") {
+    parts.push(`scroll ${Math.round(scroll.x)},${Math.round(scroll.y)}`);
+  }
+  const surface = viewportState ? asString(viewportState.surface) : null;
+  if (surface) parts.push(surface);
+  if (viewportState?.throttled === true) parts.push("throttled");
+  if (viewportState?.keepRendering === true) parts.push("keep-rendering");
+  if (sleeping === true) parts.push("sleeping");
+  const visibilityState = dom ? asString(dom.visibilityState) : null;
+  if (visibilityState) parts.push(visibilityState);
+  const readyState = dom ? asString(dom.readyState) : null;
+  if (readyState) parts.push(readyState);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function formatBrowserObservation(value: unknown, action = false): string {
   const result = isRecord(value) ? value : {};
   const observation = firstRecord(result, ["observation"]) ?? result;
@@ -547,6 +577,8 @@ export function formatBrowserObservation(value: unknown, action = false): string
   const trace = firstRecord(result, ["trace"]);
   const session = firstRecord(result, ["session"]);
   const dom = firstRecord(observation, ["dom"]);
+  const viewportState = firstRecord(observation, ["viewportState"]);
+  const viewportSummary = formatTabViewportSummary(viewportState, dom);
   const elementMap = firstRecord(observation, ["elementMap"]);
   const diagnostics = firstRecord(observation, ["diagnostics"]);
   const consoleDiagnostics = firstArray(diagnostics ?? {}, ["console"]);
@@ -572,6 +604,7 @@ export function formatBrowserObservation(value: unknown, action = false): string
         ? `${observation.width}x${observation.height}`
         : null,
     ],
+    ["viewport", action ? null : viewportSummary],
     ["captured", action ? null : observation.capturedAt],
     ["tab owner lane", action ? null : observation.ownerLaneId ?? status?.ownerLaneId],
     ["tab owner chat", action ? null : observation.ownerChatSessionId ?? status?.ownerChatSessionId],
@@ -754,7 +787,12 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
       lane ? `lane ${laneName ?? lane}` : null,
     ].filter(Boolean).join(" · ");
     const idle = idleForTab(tab);
-    const text = [holder || (isRecord(tab.handoff) ? "the user (signing in)" : "free"), idle].filter(Boolean).join(" · ");
+    const handoff = isRecord(tab.handoff) ? tab.handoff : null;
+    const handoffExpiresAt = handoff ? asString(handoff.expiresAt) : null;
+    const handoffText = handoff
+      ? (handoffExpiresAt ? `the user (signing in, until ${handoffExpiresAt})` : "the user (signing in)")
+      : null;
+    const text = [holder || handoffText || "free", idle].filter(Boolean).join(" · ");
     return tab.heldByOtherChat === true ? `${text} (held)` : text;
   };
   const openedForTab = (tab: Record<string, unknown>): string => {
@@ -827,15 +865,18 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
         ["sign-in needed", httpSignInForTab(targetTab)],
         ["owner", targetTab ? ownerForTab(targetTab) : null],
         ["sign-in", targetTab ? signInForTab(targetTab) : null],
+        ["viewport", targetTab ? formatTabViewportSummary(firstRecord(targetTab, ["viewportState"]), null, targetTab.sleeping) : null],
         ["other tabs", otherTabs > 0 ? `${otherTabs} (daex browser status lists them)` : null],
       ], ["sign-in needed"]),
     ].join("\n");
   }
   const route = isRecord(status.route) ? status.route : null;
-  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth ||
+  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth || isRecord(tab.handoff) ||
     (callerChatSessionId && tab.ownerChatSessionId === callerChatSessionId));
   const listed = tabs.length <= 3 ? tabs : relevant.length ? relevant : tabs.slice(0, 3);
   const showMachines = listed.some((tab) => isRecord(tab.machine));
+  const showViewport = listed.some((tab) => isRecord(tab.viewportState));
+  const activeTabRecord = ownTabs.find((tab) => asString(tab.id) === activeTabId) ?? null;
   const pendingSignInSummaries = ownTabs
     .map((tab) => {
       const note = httpSignInForTab(tab);
@@ -861,7 +902,8 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
       ["url", status.url],
       ["title", status.title],
       ["loading", status.isLoading ?? status.loading],
-      ["load failed", loadFailureForTab(ownTabs.find((tab) => asString(tab.id) === activeTabId))],
+      ["load failed", loadFailureForTab(activeTabRecord)],
+      ["viewport", activeTabRecord ? formatTabViewportSummary(firstRecord(activeTabRecord, ["viewportState"]), null, activeTabRecord.sleeping) : null],
       ["sign-in needed", signInNeededSummary],
       ["back", status.canGoBack],
       ["forward", status.canGoForward],
@@ -873,7 +915,7 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
     ], ["route", "isolated tabs", "--tab commands", "fallback", "tabs", "sign-in needed"]),
     "",
     renderTable(
-      ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", "title", "url"],
+      ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", ...(showViewport ? ["viewport"] : []), "title", "url"],
       listed.map((tab) => [
         asString(tab.id) === activeTabId && ownTabs.includes(tab) ? "*" : "",
         tab.id,
@@ -881,6 +923,7 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
         ownerForTab(tab),
         openedForTab(tab),
         signInForTab(tab),
+        ...(showViewport ? [formatTabViewportSummary(firstRecord(tab, ["viewportState"]), null, tab.sleeping) ?? ""] : []),
         tab.title,
         tab.url,
       ]),

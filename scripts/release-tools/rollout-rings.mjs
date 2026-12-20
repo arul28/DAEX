@@ -24,6 +24,7 @@
 //   node scripts/release-tools/rollout-rings.mjs clear-layer-offer beta default --no-auto   # Beta fast-layer kill switch
 //   node scripts/release-tools/rollout-rings.mjs health --track beta
 //   node scripts/release-tools/rollout-rings.mjs policy --track beta --auto-brake on --auto-promote off
+//   node scripts/release-tools/rollout-rings.mjs policy --track stable --layer-percent 10   # 0 = Stable fast-layer kill switch
 //   node scripts/release-tools/rollout-rings.mjs evaluate --track beta          (dry run)
 //   node scripts/release-tools/rollout-rings.mjs evaluate --track beta --apply
 
@@ -35,14 +36,6 @@ import { publicKeyForKeyId, readBakedSigningKeys, verifySignature } from "./laye
 const DEFAULT_ORIGIN = "https://account.ade-app.dev";
 const DEFAULT_APP_ID = "daex";
 const DEFAULT_REPO = "arul28/DAEX";
-// Mirrors Traffic Cop's rule (apps/account-directory/src/updates/types.ts):
-// beta's default ring takes fast layers; stable's waits until Stable graduates.
-const STABLE_DEFAULT_LAYER_OFFER_REFUSAL =
-  "Fast layers (layer offers and automatic ring sync) are not enabled for the stable default ring yet; only beta's default ring and named rings take them.";
-const ringTakesLayerOffers = (track, ringName) => {
-  const ring = String(ringName).trim().toLowerCase();
-  return ring !== "default" || String(track).trim().toLowerCase() === "beta";
-};
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 const GITHUB_FEED_FILES = [
@@ -67,9 +60,12 @@ Commands:
   policy [--track beta|stable] [--auto-brake on|off] [--auto-promote on|off]
          [--min-failures N] [--failure-rate 0.1] [--founder-single-failure on|off]
          [--founder-min-healthy N] [--founder-soak-hours H]
-         [--friends-min-healthy N] [--friends-soak-hours H]
+         [--friends-min-healthy N] [--friends-soak-hours H] [--layer-percent 0..100]
       Show (no setting flags) or change the auto-brake / auto-promotion policy of a track.
       Both start off (observe-only): nothing is revoked or promoted until turned on.
+      --layer-percent sets the share of signed-in accounts the 'default' ring's fast-layer offer
+      is served to (stable per-account bucket; raising it only adds accounts). Defaults: beta 100,
+      stable 0. Named rings with their own pin are not gated. 0 turns default fast layers off at once.
 
   evaluate [--track beta|stable] [--apply]
       One auto-brake + auto-promotion pass now. A dry run unless --apply; even with --apply,
@@ -101,7 +97,8 @@ Commands:
       auto (set-layer-offer --auto) also takes <fromRing>'s signed layer offer; --include-layers carries
       it onto every promoted pin, and --auto then marks them so later promotions (manual or automatic)
       carry it too. Set up friends for fast layers in one step (works before friends has a pin):
-      promote-ring beta founder friends --include-layers --auto. Stable's 'default' never gets an offer.
+      promote-ring beta founder friends --include-layers --auto. A 'default' offer reaches only the
+      track's layer-rollout share of accounts (policy --layer-percent).
 
   revoke <version> [--platform *|darwin|win32|linux-x64|linux-arm64] [--reason "..."] [--app daex]
       Instantly revoke a release version (blocks serving & pushes to clients on next poll).
@@ -110,14 +107,14 @@ Commands:
       Lift a release revocation.
 
   set-layer-offer <stable|beta> <ring> <version> [--platform darwin|win32] [--auto] [--only-if-auto] [--repo owner/name] [--app daex]
-      Offer the signed JS layers of GitHub tag v<version> to a ring's pin (beta 'default' too; never
-      stable 'default'). Downloads layer-release.json and checks its Ed25519 signature against the
+      Offer the signed JS layers of GitHub tag v<version> to a ring's pin ('default' too, served to the
+      track's layer-rollout share). Downloads layer-release.json and checks its Ed25519 signature against the
       baked keys first. --auto marks the pin so the release pipeline (sync-auto-ring) moves it to each
       new release; --only-if-auto changes only pins already marked.
 
   sync-auto-ring <stable|beta> <ring> <version> [--repo owner/name] [--app daex]
-      What the release pipeline runs. If the ring (beta 'default' too; never stable 'default') has a
-      pin marked --auto, moves it to GitHub tag v<version> in one step: its full-update pins (*, Linux, and darwin/win32 pins marked auto)
+      What the release pipeline runs (beta.yml for beta; release-sync-rings.yml for stable 'default'
+      when a Stable release is published). If the ring has a pin marked --auto, moves it to GitHub tag v<version> in one step: its full-update pins (*, Linux, and darwin/win32 pins marked auto)
       and its automatic layer offer. Never moves a pin to an older version. Against a server without this
       route it falls back to set-layer-offer --only-if-auto.
 
@@ -204,6 +201,7 @@ const VALUE_FLAGS = new Set([
   "founder-soak-hours",
   "friends-min-healthy",
   "friends-soak-hours",
+  "layer-percent",
 ]);
 
 const BOOLEAN_FLAGS = new Set(["json", "from-github", "help", "auto", "only-if-auto", "no-auto", "apply", "include-layers"]);
@@ -403,6 +401,7 @@ export function buildPolicyPatch(flags) {
   if (flags["founder-soak-hours"] !== undefined) patch.founderMinSoakMs = toMs(flags["founder-soak-hours"], "founder-soak-hours");
   if (flags["friends-min-healthy"] !== undefined) patch.friendsMinHealthy = Number(flags["friends-min-healthy"]);
   if (flags["friends-soak-hours"] !== undefined) patch.friendsMinSoakMs = toMs(flags["friends-soak-hours"], "friends-soak-hours");
+  if (flags["layer-percent"] !== undefined) patch.layerRolloutPercent = Number(flags["layer-percent"]);
   return patch;
 }
 
@@ -413,7 +412,8 @@ function policyLine(policy) {
   const promote = policy.autoPromoteEnabled ? "ACTIVE" : "observe";
   return `[${policy.track}] auto-brake ${brake} (>= ${policy.brakeMinFailures} failing & >= ${Math.round(policy.brakeFailureRate * 100)}%`
     + `${policy.brakeFounderSingleFailure ? ", any founder failure" : ""}), auto-promote ${promote}`
-    + ` (founder ${policy.founderMinHealthy} healthy/${hours(policy.founderMinSoakMs)}, friends ${policy.friendsMinHealthy} healthy/${hours(policy.friendsMinSoakMs)})`;
+    + ` (founder ${policy.founderMinHealthy} healthy/${hours(policy.founderMinSoakMs)}, friends ${policy.friendsMinHealthy} healthy/${hours(policy.friendsMinSoakMs)})`
+    + (typeof policy.layerRolloutPercent === "number" ? `, layer rollout: ${policy.layerRolloutPercent}%` : "");
 }
 
 function stageLine(stage) {
@@ -602,7 +602,6 @@ const COMMANDS = {
     const [track, fromRing, toRing] = args;
     if (!track || !fromRing || !toRing) throw new Error("Usage: promote-ring <stable|beta> <fromRing> <toRing> [--include-layers [--auto]]");
     if (flags.auto && !flags["include-layers"]) throw new Error("--auto needs --include-layers.");
-    if (flags["include-layers"] && !ringTakesLayerOffers(track, toRing)) throw new Error(STABLE_DEFAULT_LAYER_OFFER_REFUSAL);
     let platforms;
     if (flags.platforms !== undefined) {
       platforms = String(flags.platforms).split(",").map((p) => p.trim()).filter(Boolean);
@@ -633,7 +632,6 @@ const COMMANDS = {
     if (!track || !ringName || !version) {
       throw new Error("Usage: set-layer-offer <stable|beta> <ring> <version> [--platform <p>] [--auto] [--only-if-auto]");
     }
-    if (!ringTakesLayerOffers(track, ringName)) throw new Error(STABLE_DEFAULT_LAYER_OFFER_REFUSAL);
     const layerOffer = await buildLayerOffer(flags.repo ?? DEFAULT_REPO, version, undefined, undefined, flags.platform ?? null);
     const data = await call("POST", "/updates/admin/set-layer-offer", {
       appId,
@@ -656,7 +654,6 @@ const COMMANDS = {
   "sync-auto-ring": async ({ call, appId, args, flags }) => {
     const [track, ringName, version] = args;
     if (!track || !ringName || !version) throw new Error("Usage: sync-auto-ring <stable|beta> <ring> <version> [--repo owner/name]");
-    if (!ringTakesLayerOffers(track, ringName)) throw new Error(STABLE_DEFAULT_LAYER_OFFER_REFUSAL);
     const repo = flags.repo ?? DEFAULT_REPO;
     const layerOffer = await buildLayerOffer(repo, version);
     const platforms = await buildGithubPlatforms(repo, version);

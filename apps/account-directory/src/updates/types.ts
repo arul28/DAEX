@@ -18,18 +18,6 @@ export type UpdateTrack = "stable" | "beta";
 export type HaltTrackScope = UpdateTrack | "*";
 export type CanonicalPlatform = "darwin" | "win32" | "linux-x64" | "linux-arm64" | "*";
 
-/**
- * Whether a ring's pins may carry fast signed-layer offers (and so follow the
- * release pipeline's automatic sync). Every named ring may; `default` only on
- * `beta`: Stable's default ring stays on full updates until Stable graduates.
- */
-export function ringTakesLayerOffers(track: string, ringName: string): boolean {
-  return ringName !== DEFAULT_RING_NAME || track === "beta";
-}
-
-export const STABLE_DEFAULT_LAYER_OFFER_REFUSAL =
-  "Fast layers (layer offers and automatic ring sync) are not enabled for the stable default ring yet; only beta's default ring and named rings take them.";
-
 export type FeedFileSpec = {
   filename: string;
   platform: CanonicalPlatform;
@@ -418,6 +406,7 @@ export type UpdateControlTelemetryAction =
   | "rollout_resumed"
   | "layer_offer_set"
   | "layer_offer_cleared"
+  | "layer_rollout_percent_set"
   | "auto_brake_triggered"
   | "auto_promoted";
 

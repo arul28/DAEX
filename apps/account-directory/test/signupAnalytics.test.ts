@@ -85,6 +85,35 @@ describe("Clerk sign-up webhook", () => {
     expect(JSON.stringify(captures[0])).not.toContain("person@example.com");
   });
 
+  it("reads 1-step GitHub signup_method from server-set private_metadata when external_accounts is empty, and ignores unsafe_metadata", async () => {
+    const oneStepGithub = {
+      type: "user.created",
+      data: {
+        id: "user_1step_gh",
+        created_at: 1_789_999_990_000,
+        email_addresses: [{ email_address: "person@example.com" }],
+        external_accounts: [],
+        private_metadata: { daex_signup_method: "github" },
+      },
+    };
+    expect((await handleSignupAnalyticsRequest(delivery(oneStepGithub), ENV)).status).toBe(200);
+    expect(captures[0]).toMatchObject({ event: "ade_signed_up", properties: { signup_method: "github" } });
+
+    captures.length = 0;
+    const spoofed = {
+      type: "user.created",
+      data: {
+        id: "user_spoof",
+        created_at: 1_789_999_990_000,
+        email_addresses: [{ email_address: "person@example.com" }],
+        external_accounts: [],
+        unsafe_metadata: { daex_signup_method: "github" },
+      },
+    };
+    expect((await handleSignupAnalyticsRequest(delivery(spoofed), ENV)).status).toBe(200);
+    expect(captures[0]).toMatchObject({ event: "ade_signed_up", properties: { signup_method: "email" } });
+  });
+
   // The client writes unsafe_metadata, so only closed-list values pass.
   it.each([
     ["no metadata", undefined, "unknown", "unknown", "unknown"],

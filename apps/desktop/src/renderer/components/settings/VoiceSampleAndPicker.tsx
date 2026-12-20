@@ -1,3 +1,4 @@
+import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { CaretDown, Check, MagnifyingGlass, Play, SpinnerGap } from "@phosphor-icons/react";
@@ -50,7 +51,7 @@ export function useVoiceSamplePreview({
       setSampleError(
         engine === "codex"
           ? "Voice previews aren't available for Codex."
-          : "Sign in on a paid plan or add a Gemini key to preview voices.",
+          : isWebClientMode() ? "Sign in on a paid plan to preview voices." : "Sign in on a paid plan or add a Gemini key to preview voices.",
       );
       return;
     }

@@ -6481,6 +6481,25 @@ export function createLaneService({
         logger.warn("lane.delete.chat_records_read_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
       }
 
+      // Mark chats closed before evicting their processes, so a rejected
+      // in-flight request cannot mark the provider unhealthy for other lanes.
+      await runStep("stop_chats", async () => {
+        const svc = teardownDeps?.agentChatService;
+        if (!svc) return { detail: "no service" };
+        // Before the session rows go: what the lane's chats added on other
+        // machines is removed there, save a copy holding work nobody
+        // pushed (kept, as for an archive). Sent, never awaited.
+        try {
+          svc.releaseRemoteWorkForLane?.(laneId, "deleted");
+        } catch (error) {
+          logger.warn("lane.delete.remote_work_release_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+        }
+        const before = svc.countActiveForLane(laneId);
+        if (before === 0) return { detail: "none active" };
+        const disposed = await svc.disposeForLane(laneId, { deleting: true });
+        return { detail: `closed ${disposed} ${disposed === 1 ? "chat" : "chats"}` };
+      }, { fatal: false });
+
       // No Cursor SDK worker may run in the folder or start in it again: a
       // title or summary job one second after the delete rebuilt
       // `<lane>/.ade/cache/cursor-sdk/…/state/index.db` and kept its worker
@@ -6498,23 +6517,6 @@ export function createLaneService({
           logger.warn("lane.delete.acp_evict_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
         }
       }
-
-      await runStep("stop_chats", async () => {
-        const svc = teardownDeps?.agentChatService;
-        if (!svc) return { detail: "no service" };
-        // Before the session rows go: what the lane's chats added on other
-        // machines is removed there, save a copy holding work nobody
-        // pushed (kept, as for an archive). Sent, never awaited.
-        try {
-          svc.releaseRemoteWorkForLane?.(laneId, "deleted");
-        } catch (error) {
-          logger.warn("lane.delete.remote_work_release_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
-        }
-        const before = svc.countActiveForLane(laneId);
-        if (before === 0) return { detail: "none active" };
-        const disposed = await svc.disposeForLane(laneId, { deleting: true });
-        return { detail: `closed ${disposed} ${disposed === 1 ? "chat" : "chats"}` };
-      }, { fatal: false });
 
       await runStep("stop_ptys", async () => {
         const svc = teardownDeps?.ptyService;

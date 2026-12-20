@@ -827,6 +827,43 @@ describe("ADE Cloud agent actions: approvals", () => {
     const cliCaller: CloudApproval = { by: "agent", chatSessionId: null, viaCli: true };
     const mcp: CloudApproval = { by: "agent", chatSessionId: null, viaAdeMcp: true };
 
+    it.each([
+      ["create", cliCaller, {}],
+      ["copy", mcp, { machine: "inst_1" }],
+      ["move", cliCaller, { machine: "inst_1", to: "vm" }],
+    ] as const)("requires the owner before %s, then hands off the sign-in without self-approval", async (kind, approval, args) => {
+      const env = setup({ withExternalApprovals: true });
+      const approvalUrl = "https://example.test/device?user_code=ABCD";
+      const start = vi.fn(() => "req");
+      env.deps.desktop = () => null;
+      env.deps.maker = {
+        start,
+        make: vi.fn(),
+        status: (requestId) => ({
+          requestId, kind, stage: "approve_elsewhere", approvalUrl, message: "Sign in", done: false,
+          error: null, instanceId: "inst_new", result: null, updatedAt: Date.now(),
+        }),
+      };
+      const result = env.actions[kind]!({ ...args, approval, selfApprove: true } as never);
+      await vi.waitFor(() => expect(env.externalApprovals!.listPending()).toHaveLength(1));
+      const { id } = env.externalApprovals!.listPending()[0]!;
+      await expect(env.actions.respond_approval!({ id, decision: "accept", approval } as never)).rejects.toThrow();
+      expect(start).not.toHaveBeenCalled();
+      await env.actions.respond_approval!({ id, decision: "accept", approval: person } as never);
+      await expect(result).resolves.toMatchObject({ requestId: "req", status: "needs_approval", approvalUrl });
+      expect(start).toHaveBeenCalledWith(expect.objectContaining({ kind, selfApprove: false }));
+    });
+
+    it("keeps a terminal make on the attached desktop after owner approval", async () => {
+      const env = setup({ withExternalApprovals: true });
+      const result = env.actions.create!({ approval: cliCaller } as never);
+      await vi.waitFor(() => expect(env.externalApprovals!.listPending()).toHaveLength(1));
+      const { id } = env.externalApprovals!.listPending()[0]!;
+      await env.actions.respond_approval!({ id, decision: "accept", approval: person } as never);
+      await expect(result).resolves.toEqual({ instanceId: "inst_new" });
+      expect(env.ran).toEqual(["create"]);
+    });
+
     it("unverified chatless agent without viaCli or viaAdeMcp stays fail-closed refused", async () => {
       const env = setup({ unattendedSpend: true, maxShape: "4x16", machinesPerDay: 10, madeToday: 0, withExternalApprovals: true });
       await expect(env.actions.lane_launch!({

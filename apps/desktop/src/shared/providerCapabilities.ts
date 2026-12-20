@@ -1317,8 +1317,9 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
           "The servers in Antigravity's own mcp_config.json also load, so strict mode cannot remove them. "
           + "Antigravity 1.5.26+ advertises native `mcpCapabilities.http` in default single-process mode (all HTTP "
           + "servers and DAEX leases ride ACP `session/new` directly; SSE servers bridge via `daex mcp stdio-bridge "
-          + "registry <name>`). Client MCP servers load lazily via `call_mcp_tool` by default; DAEX keeps its own "
-          + "lease servers (`daex-cto`) eager via `_meta.antigravity.eagerMcpServers`.",
+          + "registry <name>`). Client MCP servers load lazily via `call_mcp_tool` by default; DAEX only keeps compact "
+          + "`daex-apps` eager via `_meta.antigravity.eagerMcpServers` while `daex-cto` marks its hot core with "
+          + "`_meta[\"antigravity/alwaysLoad\"]: true` and leaves the rest lazy so no tools are evicted.",
         delivery: "ACP session/new `mcpServers` for stdio, native HTTP (1.5.26+), and bridged registry SSE (`daex mcp stdio-bridge registry <name>`)",
         unsupportedTransports: ["sse"],
       },

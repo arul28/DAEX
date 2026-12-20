@@ -9,7 +9,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { useHarnessPresets } from "../../settings/harnesses/useHarnessPresets";
-import { harnessPresetMatchesQuery } from "../../../../shared/harnessPresets";
+import { harnessPresetMatchesQuery, type HarnessPresetBody } from "../../../../shared/harnessPresets";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowClockwise, MagnifyingGlass } from "@phosphor-icons/react";
 import {
@@ -303,6 +303,19 @@ export type ModelPickerContentProps = {
 /** How the ADE Free Models rows are held in the list (`ModelPickerContentProps.adeFreeLock`). */
 export type AdeFreeRowLock = { line: string; dimmed: boolean };
 
+const HARNESS_PICKER_FAMILY: Record<HarnessPresetBody, ProviderFamily> = {
+  claude: "anthropic",
+  codex: "openai",
+  opencode: "opencode",
+  droid: "factory",
+  pi: "pi",
+  qwen: "qwen",
+  kimi: "moonshot",
+  grok: "xai",
+  copilot: "github-copilot",
+  cursor: "cursor",
+};
+
 const NO_ADE_FREE_MODELS: readonly string[] = [];
 
 export const ModelPickerContent = memo(function ModelPickerContent({
@@ -594,14 +607,19 @@ export const ModelPickerContent = memo(function ModelPickerContent({
 
   const searchActive = query.trim().length > 0;
   const harnessesActive = listsHarnessPresets && selection === "harnesses";
+  const isHarnessEligible = useCallback(
+    (harness: HarnessPresetBody): boolean =>
+      !unsupportedProviderReason?.(HARNESS_PICKER_FAMILY[harness]),
+    [unsupportedProviderReason],
+  );
   // Search covers the model catalog only. Saved custom providers that match
   // are named beside the count, one click from their own tab.
   const { presets: harnessPresets } = useHarnessPresets();
   const matchingCustomCount = useMemo(
     () => (listsHarnessPresets && searchActive && !harnessesActive
-      ? harnessPresets.filter((preset) => harnessPresetMatchesQuery(preset, query)).length
+      ? harnessPresets.filter((preset) => isHarnessEligible(preset.harness) && harnessPresetMatchesQuery(preset, query)).length
       : 0),
-    [harnessPresets, harnessesActive, listsHarnessPresets, query, searchActive],
+    [harnessPresets, harnessesActive, isHarnessEligible, listsHarnessPresets, query, searchActive],
   );
 
   // The Custom tab searches its own lists (saved providers and what the Run-in
@@ -1445,6 +1463,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                 activePresetId={activePresetId}
                 mode={harnessLaunchMode}
                 {...(catalogScopeKey ? { catalogScopeKey } : {})}
+                {...(unsupportedProviderReason ? { isHarnessEligible } : {})}
                 onSelect={handleCustomSelect}
                 {...(onOpenHarnessSettings ? { onOpenHarnessSettings } : {})}
               />

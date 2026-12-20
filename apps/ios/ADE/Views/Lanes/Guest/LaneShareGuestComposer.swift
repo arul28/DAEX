@@ -109,7 +109,7 @@ struct LaneShareGuestComposer: View {
           .contentShape(Capsule())
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("Ask \(store.activeOwnerName) for more access")
+      .accessibilityLabel("Ask \(store.visibleOwnerName) for more access")
     }
     .padding(.leading, 16)
     .padding(.trailing, 7)
@@ -124,7 +124,7 @@ struct LaneShareGuestComposer: View {
         .fill(ADEColor.warning)
         .frame(width: 6, height: 6)
         .accessibilityHidden(true)
-      Text("Drafts wait for \(store.activeOwnerName)")
+      Text("Drafts wait for \(store.visibleOwnerName)")
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(ADEColor.textSecondary)
         .lineLimit(1)
@@ -149,7 +149,7 @@ struct LaneShareGuestComposer: View {
 
   private var placeholder: String {
     switch submitAction {
-    case .draft: return "Draft for \(store.activeOwnerName)…"
+    case .draft: return "Draft for \(store.visibleOwnerName)…"
     case .steer: return "Steer this turn…"
     case .send: return "Message \(store.activeLaneName)…"
     case .none:
@@ -224,7 +224,7 @@ struct LaneShareGuestComposer: View {
     .disabled(!live)
     .animation(LaneShareMotion.select, value: stop)
     .animation(LaneShareMotion.select, value: canSubmit)
-    .accessibilityLabel(stop ? "Interrupt" : (isDraftAction ? "Save draft for \(store.activeOwnerName)" : (submitAction == .steer ? "Steer" : "Send")))
+    .accessibilityLabel(stop ? "Interrupt" : (isDraftAction ? "Save draft for \(store.visibleOwnerName)" : (submitAction == .steer ? "Steer" : "Send")))
   }
 
   private var canSubmit: Bool {
@@ -382,7 +382,7 @@ struct LaneShareGuestComposer: View {
       }
       ADEHaptics.success()
       if drafted {
-        toast = ADEToastMessage(text: "Draft saved for \(store.activeOwnerName)", kind: .success)
+        toast = ADEToastMessage(text: "Draft saved for \(store.visibleOwnerName)", kind: .success)
       }
     } catch {
       ADEHaptics.error()
@@ -463,13 +463,13 @@ private struct LaneShareGuestPendingInputs: View {
         }
       }
       if let message = input.message {
-        Text(message)
+        Text(StreamerMode.notice(message))
           .font(.system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(5)
       }
       if !allowed {
-        Text("Waiting for \(store.activeOwnerName).")
+        Text("Waiting for \(store.visibleOwnerName).")
           .font(.system(size: 12))
           .foregroundStyle(ADEColor.textMuted)
       } else if isApproval {

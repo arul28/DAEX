@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useEffect, useState } from "react";
 import { UserCircle } from "@phosphor-icons/react";
 import { accountAvatarImage, accountInitials, providerTint } from "../../lib/account";
@@ -24,6 +25,8 @@ export function AccountAvatar({
   const [broken, setBroken] = useState(false);
   useEffect(() => setBroken(false), [image]);
   const ring = `0 0 0 1.5px color-mix(in srgb, ${tint} 55%, transparent)`;
+
+  if (useStreamerMode()) return <UserCircle size={size} className="shrink-0" />;
 
   if (image && !broken) {
     return (

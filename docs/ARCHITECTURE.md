@@ -353,10 +353,13 @@ that app over the desktop bridge (`app_update.install`). Release tags carry a
 its tag.
 
 **CLI on PATH from the desktop.** macOS and Linux get a launcher at
-`$HOME/.local/bin/ade`; `ensureUserBinOnShellPath` adds a marked `PATH` line to
-the shell rc when needed. Windows gets `%LOCALAPPDATA%\ADE\bin\ade.cmd` (plus an
-extensionless `ade` for Git Bash) and an HKCU `Path` update. The launcher file
-names keep the old name.
+`$HOME/.local/bin/ade` (and `daex`); `ensureUserBinOnShellPath` adds a marked
+`PATH` line to the shell rc when needed. Windows gets native
+`%LOCALAPPDATA%\ADE\bin\daex.exe` and `ade.exe` launchers (each beside a
+`.launch` sidecar, with `.cmd` wrappers as the fallback and extensionless
+scripts for Git Bash; channel builds use `-beta`/`-alpha` suffixes) and an HKCU
+`Path` update. Locked running `.exe` launchers are renamed aside on upgrade and
+swept on a later start or uninstall. The install folder keeps the old name.
 
 **Desktop bridge.** The brain runs as Node (`ELECTRON_RUN_AS_NODE=1`), so it has
 no renderer-side Electron APIs. Services that own real desktop UI, mainly

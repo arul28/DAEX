@@ -302,6 +302,7 @@ final class PrMergeMergeStateTests: XCTestCase {
     let detail = try JSONDecoder().decode(PrDetail.self, from: Data(#"""
     {
       "prId": "pr-1",
+      "title": "Outside the loaded history",
       "body": "Ship it",
       "nodeId": "PR_kwDOPull",
       "reactions": [
@@ -317,6 +318,7 @@ final class PrMergeMergeStateTests: XCTestCase {
     }
     """#.utf8))
 
+    XCTAssertEqual(detail.title, "Outside the loaded history")
     XCTAssertEqual(detail.nodeId, "PR_kwDOPull")
     XCTAssertEqual(detail.reactions?.first?.content, "hooray")
     XCTAssertEqual(detail.reactions?.first?.count, 2)

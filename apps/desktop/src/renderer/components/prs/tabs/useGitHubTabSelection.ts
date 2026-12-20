@@ -77,10 +77,9 @@ export function useGitHubTabSelection({
 
     if (!linkedItem) {
       pendingSelectedItemIdRef.current = null;
-      if (selectedPrTarget) {
-        setSelectedItemId(null);
-        setSelectedItemIdsByFilter((prev) => prev[filter] == null ? prev : { ...prev, [filter]: null });
-      }
+      // Hide the old highlight without forgetting the last row in this
+      // bucket. The incoming link may belong to a different bucket.
+      if (selectedPrTarget) setSelectedItemId(null);
       return;
     }
 

@@ -61,7 +61,11 @@ import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
-import { saveCloudFiles, withAttachmentPaths } from "../cloudChats/cloudAttachmentFiles";
+import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "../cloudChats/cloudAttachmentFiles";
+import {
+  readCloudLaunchFileIntents,
+  readCloudLaunchUploadedFiles,
+} from "../../../../desktop/src/shared/cloudLaneLaunch";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type {
@@ -172,7 +176,7 @@ export type CloudBootLaunchDeps = {
   sendChatMessage?: (
     projectId: string,
     sessionId: string,
-    message: { text: string; clientSendId: string; attachments?: Array<{ path: string; type: "image" | "file" }>; compactFirst?: boolean },
+    message: { text: string; clientSendId: string; attachments?: SavedCloudFile[]; compactFirst?: boolean },
   ) => Promise<void>;
   /**
    * Types a queued message at a restored CLI's prompt (`typeIntoAgentCliWhenFree`
@@ -277,7 +281,7 @@ type PendingContinue = {
   text: string;
   /** The same id as the person's send, so a retry is the same message. */
   clientMessageId: string;
-  attachments: Array<{ path: string; type: "image" | "file" }>;
+  attachments: SavedCloudFile[];
   /** The person's picked settings (a chat only, never a CLI); applied once the chat is restored. */
   settings?: CloudChatMessageSettings;
 };
@@ -519,7 +523,7 @@ function launchPayloadOf(
   launchId: string,
   record: Pick<CloudLaunchRecord, "createdAt">,
   request: CloudServerLaunchRequest,
-  attachments: Array<{ path: string; type: "image" | "file" }>,
+  attachments: SavedCloudFile[],
   priorStages: CloudLaunchStage[],
   options: { startFetched?: boolean } = {},
 ): Record<string, unknown> {
@@ -745,9 +749,18 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       ? { laneId: request.lane.id, projectKey: request.project.origin }
       : null;
     try {
+      const fallbackIntents = readCloudLaunchFileIntents(request.launch);
+      const rawLaunchFiles = request.chat?.attachments?.length
+        ? request.chat.attachments
+        : readCloudLaunchUploadedFiles(request.launch);
+      const launchFiles = rawLaunchFiles.map((file, index) => (
+        file.intent === "user_prompt" || fallbackIntents[index] !== "user_prompt"
+          ? file
+          : { ...file, intent: "user_prompt" as const }
+      ));
       const attachments = await saveCloudFiles(
         path.join(resolveProjectAdeDir(project.rootPath), "attachments", `launch-${launchId}`),
-        request.chat?.attachments ?? [],
+        launchFiles,
         (file) => api.readLaunchFile(launchId, file.fileId),
         "launch",
       );

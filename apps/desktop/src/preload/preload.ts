@@ -14,6 +14,7 @@ import type {
 } from "../shared/types/chat";
 import type { SlowLinkPreference } from "../shared/slowLinkMode";
 import { supportsMacPasswordAutofill } from "../shared/macPasswordAutofill";
+import { doesChatEventMutateSummaryCache } from "../shared/chatEventFilter";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
@@ -28,6 +29,7 @@ import type { MessagesIntegrationSettings, MessagesIntegrationStatus } from "../
 import type { MacAppId, MacAppSettings, MacAppStatus } from "../shared/types/macAppsIntegration";
 import type {
   AppStoreConnectConnectArgs,
+  AppStoreConnectLocalWebSessionStatus,
   AppStoreConnectStatus,
   AppleIdSignInSnapshot,
   AppleIdSignInStartArgs,
@@ -296,7 +298,7 @@ import { deriveSmartLinkPreview, type SmartLinkPreview } from "../shared/smartLi
 import { sessionLifecycleApplied } from "../shared/sessionLifecycleResult";
 import {
   createRemoteRuntimeFanout,
-  dispatchRemoteRuntimeFanouts,
+  createRemoteRuntimeFanoutDispatcher,
   hasRemoteRuntimeFanoutSubscribers,
   type RemoteRuntimeFanout,
   type RemoteRuntimeFanoutEntry,
@@ -4090,35 +4092,52 @@ async function callProjectRuntimeSyncOr<T>(
  * pump-liveness check and the dispatcher both read this array, so they cannot
  * disagree about what is wired.
  */
+function invalidateAgentChatSummaryCacheForEvent(
+  envelope: AgentChatEventEnvelope,
+): void {
+  if (!doesChatEventMutateSummaryCache(envelope)) return;
+  const sessionId = typeof envelope.sessionId === "string" ? envelope.sessionId : "";
+  if (sessionId) {
+    agentChatSummaryCache.clear(sessionId);
+  } else {
+    agentChatSummaryCache.clear();
+  }
+}
+
 const remoteAgentChatEventFanout = createRemoteRuntimeFanout<AgentChatEventEnvelope>({
   eventType: "agent_chat_event",
   label: "agent chat",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchPayloadKey: "sessionId",
   extract: (payload) => toAgentChatEventEnvelope(payload),
-  invalidate: () => agentChatSummaryCache.clear(),
+  invalidate: (envelope) => invalidateAgentChatSummaryCacheForEvent(envelope),
 });
 const remoteAccountSettingsChangedFanout = createRemoteRuntimeFanout<Record<string, never>>({
   eventType: "account_settings_changed",
   label: "account settings",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchTypes: ["account_settings_changed"],
   extract: (payload) => payload.type === "account_settings_changed" ? {} : null,
 });
 const remoteAccountProjectsChangedFanout = createRemoteRuntimeFanout<Record<string, never>>({
   eventType: "account_projects_changed",
   label: "account projects",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchTypes: ["account_projects_changed"],
   extract: (payload) => payload.type === "account_projects_changed" ? {} : null,
 });
 const remoteProviderLoginsChangedFanout = createRemoteRuntimeFanout<Record<string, never>>({
   eventType: "provider_logins_changed",
   label: "provider sign-ins",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchTypes: ["provider_logins_changed"],
   extract: (payload) => payload.type === "provider_logins_changed" ? {} : null,
 });
 const remoteSessionChangedFanout = createRemoteRuntimeFanout<TerminalSessionChangedEvent>({
   eventType: "terminal_session_changed",
   label: "session",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchTypes: ["terminal_session_changed"],
   extract: (payload) => toTerminalSessionChangedEvent(payload),
   invalidate: () => sessionDeltaCache.clear(),
 });
@@ -4169,6 +4188,7 @@ const remoteOpenCodeOAuthStatusFanout = createRemoteRuntimeFanout<OpenCodeOAuthS
   eventType: "opencodeOAuthStatus",
   label: "OpenCode OAuth status",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchKinds: ["opencodeOAuthStatus"],
   extract: (payload) => toAuthStatusEvent<OpenCodeOAuthStatusEvent>(
     payload,
     "opencodeOAuthStatus",
@@ -4179,6 +4199,7 @@ const remotePiAuthStatusFanout = createRemoteRuntimeFanout<PiAuthStatusEvent>({
   eventType: "piAuthStatus",
   label: "Pi sign-in status",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchKinds: ["piAuthStatus"],
   extract: (payload) => toAuthStatusEvent<PiAuthStatusEvent>(
     payload,
     "piAuthStatus",
@@ -4189,6 +4210,7 @@ const remoteCursorAuthStatusFanout = createRemoteRuntimeFanout<CursorSdkAuthEven
   eventType: "cursorAuthStatus",
   label: "Cursor sign-in status",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchKinds: ["cursorAuthStatus"],
   extract: (payload) => toAuthStatusEvent<CursorSdkAuthEvent>(
     payload,
     "cursorAuthStatus",
@@ -4228,6 +4250,7 @@ const remoteTestEventFanout = createRemoteRuntimeFanout<TestEvent>({
   eventType: "test_event",
   label: "test",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchTypes: ["run", "log"],
   extract: (payload) => toTestEvent(payload),
 });
 const remoteFileChangeEventFanout = createRemoteRuntimeFanout<FileChangeEvent>({
@@ -4250,6 +4273,7 @@ const remoteSyncStatusEventFanout = createRemoteRuntimeFanout<SyncStatusEventPay
   eventType: "sync-status",
   label: "sync",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchTypes: ["sync-status"],
   // A status event is the envelope itself, not a wrapped `event`.
   extract: (payload) => (
     payload.type === "sync-status" && isRecord(payload.snapshot)
@@ -4261,6 +4285,7 @@ const remoteUsageUpdateEventFanout = createRemoteRuntimeFanout<UsageSnapshot>({
   eventType: "usage",
   label: "usage",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchTypes: ["usage"],
   extract: (payload) => (
     payload.type === "usage" && isRecord(payload.snapshot)
       ? (payload.snapshot as unknown as UsageSnapshot)
@@ -4271,6 +4296,12 @@ const remoteAutomationsEventFanout = createRemoteRuntimeFanout<AutomationsEventP
   eventType: "automations_event",
   label: "automation",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
+  matchTypes: [
+    "runs-updated",
+    "webhook-status-updated",
+    "ingress-updated",
+    "webhook-deliveries-updated",
+  ],
   extract: (payload) => toAutomationsRuntimeEvent(payload),
 });
 const remoteConflictEventFanout = createRemoteRuntimeFanout<ConflictEventPayload>({
@@ -4394,6 +4425,8 @@ export const REMOTE_RUNTIME_FANOUTS: readonly RemoteRuntimeFanoutEntry[] = [
   remoteDevServerEventFanout,
   remoteLaneShareEventFanout,
 ];
+
+const dispatchCompiledRemoteRuntimeFanouts = createRemoteRuntimeFanoutDispatcher(REMOTE_RUNTIME_FANOUTS);
 
 function createLocalIpcEventSubscription<T>(
   channel: string,
@@ -4966,6 +4999,13 @@ ipcRenderer.on(IPC.runtimeEvent, (_event, payload: unknown) => {
   handleRemoteRuntimeEventNotification(payload);
 });
 
+ipcRenderer.on(IPC.runtimeEventBatch, (_event, payloads: unknown) => {
+  if (!Array.isArray(payloads)) return;
+  for (let i = 0; i < payloads.length; i += 1) {
+    handleRemoteRuntimeEventNotification(payloads[i]);
+  }
+});
+
 /**
  * Main says a runtime event stream of `bindingKey` ended by itself (its
  * runtime connection closed). The pumps on that copy poll now, which
@@ -4984,7 +5024,7 @@ function dispatchRemoteRuntimeEventPayload(
 ): void {
   // Not a domain: nothing subscribes to a head change, it only invalidates.
   if (payload.type === "lane_head_changed") clearGitReadCaches();
-  dispatchRemoteRuntimeFanouts(REMOTE_RUNTIME_FANOUTS, payload);
+  dispatchCompiledRemoteRuntimeFanouts(payload);
 }
 
 function subscribeRemoteAgentChatEvents(
@@ -5263,11 +5303,102 @@ function subscribeDevServerEvents(
   return removePinned ?? remoteDevServerEventFanout.subscribe(cb);
 }
 
+// Refcounted per-window chat event subscription filter sent to Main.
+// Stays completely dormant (Main is fail-open by default) until at least one
+// caller opts into `mode: "lifecycle"` or scoped `sessionIds`.
+let chatEventFilterConfigured = false;
+let chatEventWildcardCount = 0;
+const chatEventSessionRefCounts = new Map<string, number>();
+let lastSyncedChatEventFilterSignature: string | null = null;
+let chatEventFilterSyncScheduled = false;
+
+function flushChatEventSubscriptionsToMain(): void {
+  chatEventFilterSyncScheduled = false;
+  if (!chatEventFilterConfigured) return;
+  const wildcard = chatEventWildcardCount > 0;
+  const sessionIds = wildcard ? [] : [...chatEventSessionRefCounts.keys()].sort();
+  const signature = `${wildcard ? "1" : "0"}:${sessionIds.join("\0")}`;
+  if (signature === lastSyncedChatEventFilterSignature) return;
+  lastSyncedChatEventFilterSignature = signature;
+  void Promise.resolve(
+    ipcRenderer.invoke(IPC.chatEventSubscriptions, { wildcard, sessionIds }),
+  ).catch((error: unknown) => {
+    if (lastSyncedChatEventFilterSignature === signature) {
+      lastSyncedChatEventFilterSignature = null;
+    }
+    console.warn("preload failed to sync chat event subscriptions", error);
+  });
+}
+
+function scheduleChatEventSubscriptionsSync(immediate = false): void {
+  if (!chatEventFilterConfigured) return;
+  if (immediate) {
+    // Widening the filter (adding a new sessionId or enabling wildcard) MUST
+    // send synchronously ahead of any subsequent `createAndSend` / `getEventHistory`
+    // invoke so FIFO IPC ordering prevents dropping early streaming deltas.
+    flushChatEventSubscriptionsToMain();
+    return;
+  }
+  if (chatEventFilterSyncScheduled) return;
+  chatEventFilterSyncScheduled = true;
+  queueMicrotask(flushChatEventSubscriptionsToMain);
+}
+
+function registerChatEventSubscriptionScope(options?: {
+  mode?: "full" | "lifecycle";
+  sessionIds?: readonly string[];
+}): () => void {
+  const isScoped = options?.mode === "lifecycle" || Array.isArray(options?.sessionIds);
+  if (isScoped) {
+    chatEventFilterConfigured = true;
+  }
+  const normalizedIds: string[] = [];
+  let widened = false;
+  if (!isScoped) {
+    if (chatEventWildcardCount === 0) widened = true;
+    chatEventWildcardCount += 1;
+  } else if (Array.isArray(options?.sessionIds)) {
+    const unique = new Set<string>();
+    for (const raw of options.sessionIds) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (trimmed) unique.add(trimmed);
+    }
+    for (const id of unique) {
+      normalizedIds.push(id);
+      const prev = chatEventSessionRefCounts.get(id) ?? 0;
+      if (prev === 0) widened = true;
+      chatEventSessionRefCounts.set(id, prev + 1);
+    }
+  }
+  scheduleChatEventSubscriptionsSync(widened);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (!isScoped) {
+      chatEventWildcardCount = Math.max(0, chatEventWildcardCount - 1);
+    } else {
+      for (const id of normalizedIds) {
+        const next = (chatEventSessionRefCounts.get(id) ?? 0) - 1;
+        if (next <= 0) chatEventSessionRefCounts.delete(id);
+        else chatEventSessionRefCounts.set(id, next);
+      }
+    }
+    scheduleChatEventSubscriptionsSync(false);
+  };
+}
+
 function subscribeAgentChatEvents(
   cb: (payload: AgentChatEventEnvelope) => void,
   pin?: OpenProjectBinding | null,
-  options?: { forcePinned?: boolean },
+  options?: {
+    forcePinned?: boolean;
+    mode?: "full" | "lifecycle";
+    sessionIds?: readonly string[];
+  },
 ): () => void {
+  const releaseScope = registerChatEventSubscriptionScope(options);
   const forcePinned = Boolean(pin && options?.forcePinned === true);
   const removeLocal = forcePinned ? () => undefined : agentChatEventFanout(cb);
   if (pin && (forcePinned || pin.key !== currentProjectBinding?.key)) {
@@ -5281,17 +5412,19 @@ function subscribeAgentChatEvents(
         if (isPinnedRuntimeEventStale(startedAtMs, event.timestamp)) return;
         const envelope = toAgentChatEventEnvelope(event.payload);
         if (!envelope) return;
-        if (pin.kind === "local") agentChatSummaryCache.clear();
+        if (pin.kind === "local") invalidateAgentChatSummaryCacheForEvent(envelope);
         cb(envelope);
       },
     });
     return () => {
+      releaseScope();
       stopPump();
       removeLocal();
     };
   }
   const removeRemote = subscribeRemoteAgentChatEvents(cb);
   return () => {
+    releaseScope();
     removeRemote();
     removeLocal();
   };
@@ -6148,17 +6281,20 @@ function createIpcEventFanout<T>(
   beforeDispatch?: (payload: T) => void,
   /** False drops the payload before `beforeDispatch` and every subscriber. */
   accept?: (payload: T) => boolean,
+  batchChannel?: string,
 ): (cb: (payload: T) => void) => () => void {
   const callbacks = new Set<(payload: T) => void>();
+  let snapshot: readonly ((payload: T) => void)[] = [];
   let subscribed = false;
-  const listener = (_event: Electron.IpcRendererEvent, payload: T) => {
+  const deliver = (payload: T) => {
     if (accept && !accept(payload)) return;
     beforeDispatch?.(payload);
-    for (const cb of [...callbacks]) {
+    const listeners = snapshot;
+    for (let i = 0; i < listeners.length; i += 1) {
       // Isolate subscribers: a single throwing listener must not abort
       // delivery to the rest of the fanout.
       try {
-        cb(payload);
+        listeners[i]!(payload);
       } catch (error) {
         console.error(
           `preload IPC fanout listener failed for ${channel}`,
@@ -6167,17 +6303,39 @@ function createIpcEventFanout<T>(
       }
     }
   };
+  const listener = (_event: Electron.IpcRendererEvent, payload: T) => {
+    deliver(payload);
+  };
+  const batchListener = batchChannel
+    ? (_event: Electron.IpcRendererEvent, payloads: unknown) => {
+        if (!Array.isArray(payloads)) return;
+        for (let i = 0; i < payloads.length; i += 1) {
+          deliver(payloads[i] as T);
+        }
+      }
+    : null;
 
   return (cb: (payload: T) => void) => {
-    callbacks.add(cb);
+    if (!callbacks.has(cb)) {
+      callbacks.add(cb);
+      snapshot = [...callbacks];
+    }
     if (!subscribed) {
       ipcRenderer.on(channel, listener);
+      if (batchChannel && batchListener) {
+        ipcRenderer.on(batchChannel, batchListener);
+      }
       subscribed = true;
     }
     return () => {
-      callbacks.delete(cb);
+      if (callbacks.delete(cb)) {
+        snapshot = callbacks.size === 0 ? [] : [...callbacks];
+      }
       if (callbacks.size === 0 && subscribed) {
         ipcRenderer.removeListener(channel, listener);
+        if (batchChannel && batchListener) {
+          ipcRenderer.removeListener(batchChannel, batchListener);
+        }
         subscribed = false;
       }
     };
@@ -6186,9 +6344,11 @@ function createIpcEventFanout<T>(
 
 const agentChatEventFanout = createIpcEventFanout<AgentChatEventEnvelope>(
   IPC.agentChatEvent,
-  // Streamed/background agent activity changes session state too — invalidate
-  // the 1s summary cache before listeners can read a stale value.
-  () => agentChatSummaryCache.clear(),
+  // Streamed/background agent activity changes session state on lifecycle/meta
+  // edges — invalidate only that session's summary cache entry (skip pure text/reasoning deltas).
+  (envelope) => invalidateAgentChatSummaryCacheForEvent(envelope),
+  undefined,
+  IPC.agentChatEventBatch,
 );
 let computerUseMediaBaseUrl: Promise<string | null> | null = null;
 
@@ -7385,8 +7545,24 @@ const adeBridge = {
     call: async (
       request: PersonalChatCallArgs,
       target?: PersonalChatMachineTarget | null,
-    ): Promise<PersonalChatCallResponse> =>
-      ipcRenderer.invoke(IPC.personalChatsCall, request, target ?? null),
+    ): Promise<PersonalChatCallResponse> => {
+      const enrichedRequest = request.action === "create"
+        && request.args
+        && typeof request.args === "object"
+        && !Array.isArray(request.args)
+        && typeof request.args.presetId === "string"
+        ? {
+          ...request,
+          args: await withPresetSnapshot(
+            request.args as Record<string, unknown> & {
+              presetId?: string;
+              presetSnapshot?: AgentChatCreateArgs["presetSnapshot"];
+            },
+          ),
+        }
+        : request;
+      return ipcRenderer.invoke(IPC.personalChatsCall, enrichedRequest, target ?? null);
+    },
     streamEvents: async (
       request: PersonalChatStreamEventsArgs = {},
       target?: PersonalChatMachineTarget | null,
@@ -15328,6 +15504,10 @@ const adeBridge = {
     removeTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("removeTeam", { teamId }),
     setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }): Promise<AppStoreConnectStatus> =>
       callAppStoreConnect("setProjectTeam", { ...args }),
+    setAllowLocalAscLogin: (enabled: boolean): Promise<AppStoreConnectStatus> =>
+      callAppStoreConnect("setAllowLocalAscLogin", { enabled }),
+    getLocalWebSessionStatus: (args?: { fresh?: boolean }): Promise<AppStoreConnectLocalWebSessionStatus | null> =>
+      callAppStoreConnect("getLocalWebSessionStatus", args ? { ...args } : {}),
     appleIdStart: (args: AppleIdSignInStartArgs): Promise<AppleIdSignInSnapshot> =>
       callAppStoreConnect("appleIdStart", { ...args }),
     appleIdStatus: (sessionId: string): Promise<AppleIdSignInSnapshot> =>
@@ -16571,12 +16751,24 @@ const adeBridge = {
     await ipcRenderer.invoke(IPC.keepAwakeMigrateLegacy).catch(() => false);
     return await ipcRenderer.invoke(IPC.keepAwakeGet);
   },
-  keepAwakeSetLevel: async (level: KeepAwakeLevel, pin?: OpenProjectBinding | null): Promise<KeepAwakeSnapshot> => {
+  keepAwakeSetLevel: async (
+    level: KeepAwakeLevel,
+    pin?: OpenProjectBinding | null,
+    options?: { allowOnBattery?: boolean },
+  ): Promise<KeepAwakeSnapshot> => {
+    const allowOnBattery = typeof options?.allowOnBattery === "boolean" ? options.allowOnBattery : undefined;
     if (pin) {
-      return await callPinnedRuntimeAction<KeepAwakeSnapshot>(pin, "keep_awake", "setLevel", { args: { level } });
+      return await callPinnedRuntimeAction<KeepAwakeSnapshot>(
+        pin,
+        "keep_awake",
+        "setLevel",
+        { args: allowOnBattery !== undefined ? { level, allowOnBattery } : { level } },
+      );
     }
     await ipcRenderer.invoke(IPC.keepAwakeMigrateLegacy).catch(() => false);
-    return await ipcRenderer.invoke(IPC.keepAwakeSetLevel, level);
+    return allowOnBattery !== undefined
+      ? await ipcRenderer.invoke(IPC.keepAwakeSetLevel, level, { allowOnBattery })
+      : await ipcRenderer.invoke(IPC.keepAwakeSetLevel, level);
   },
   keepAwakeFixSystemSleep: async (pin?: OpenProjectBinding | null): Promise<KeepAwakeFixResult> => {
     if (pin) return await callPinnedRuntimeAction<KeepAwakeFixResult>(pin, "keep_awake", "fixSystemSleep", {});

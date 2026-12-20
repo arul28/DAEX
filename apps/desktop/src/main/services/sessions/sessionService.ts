@@ -3015,14 +3015,36 @@ export function createSessionService({
      */
     setLastOutputPreview(sessionId: string, preview: string, opts?: { clearSettled?: boolean }): void {
       const now = new Date().toISOString();
-      repairStaleDetachOnActivity(sessionId);
       if (!opts?.clearSettled) {
-        db.run(
-          "update terminal_sessions set last_output_preview = ?, last_output_at = ? where id = ?",
+        // Common path (~1 Hz per active session): update preview in one SQLite
+        // write without running a separate `repairStaleDetachOnActivity` UPDATE.
+        // Only when the row is actually `detached` (0 rows matched here) do we
+        // repair status/ended_at/exit_code and emit `meta-updated`.
+        const updated = db.runChanged(
+          `update terminal_sessions
+           set last_output_preview = ?, last_output_at = ?
+           where id = ? and (status is null or status != 'detached')`,
           [preview, now, sessionId],
         );
+        if (updated === 0) {
+          const trimmed = typeof sessionId === "string" ? sessionId.trim() : "";
+          if (trimmed) {
+            const repaired = db.runChanged(
+              `update terminal_sessions
+               set last_output_preview = ?,
+                   last_output_at = ?,
+                   status = 'running',
+                   ended_at = null,
+                   exit_code = null
+               where id = ? and status = 'detached'`,
+              [preview, now, trimmed],
+            );
+            if (repaired > 0) emitChanged({ sessionId: trimmed, reason: "meta-updated" });
+          }
+        }
         return;
       }
+      repairStaleDetachOnActivity(sessionId);
       writeSettleLifecycle({
         intent: { kind: "clearOnActivity", cause: "mechanical" },
         extraSet: { last_output_preview: preview, last_output_at: now },

@@ -1313,6 +1313,14 @@ export type IosWebDiagnostics = {
   errorText?: string | null;
 };
 
+export type IosSnapshotAppHealth = {
+  bundleId: string | null;
+  state: "running" | "stopped" | "unknown";
+  pid: number | null;
+  frontmostBundleId: string | null;
+  hint: string;
+};
+
 export type IosScreenSnapshot = {
   deviceUdid: string;
   capturedAt: string;
@@ -1324,6 +1332,8 @@ export type IosScreenSnapshot = {
   inspectorSnapshot: IosInspectorSnapshot | null;
   truncated?: boolean;
   webDiagnostics?: IosWebDiagnostics | null;
+  /** Process-health diagnostic & recovery hint populated when a snapshot returns 0 elements. */
+  appHealth?: IosSnapshotAppHealth | null;
   /** Monotonic content frame sequence from IOSurface, when available. */
   frameSeq?: number;
   /** Status-bar-masked frame hash from IOSurface, when available. */
@@ -2694,6 +2704,8 @@ export type AppleRunTestsResult = {
   reason?: string | null;
   /** One entry per failing test (XCTest and Swift Testing), in log order. Absent from an older brain. */
   failures?: AppleTestFailure[];
+  /** Last started test case that had no matching completion line (useful when a run stalls or times out). */
+  lastActiveTest?: string | null;
   durationMs: number;
   /** Folders whose `project.yml` XcodeGen turned into the Xcode project (or refreshed it) before this build. */
   generatedXcodeProjects?: string[];

@@ -696,11 +696,49 @@ final class AccessibilityDriver {
         return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
     }
 
+    /// Roles whose selection in macOS sidebars, tables, and Open/Save file
+    /// pickers is controlled by setting `kAXSelectedAttribute = true` rather
+    /// than performing `AXPress`.
+    static func isSelectableItem(role: String, subrole: String?) -> Bool {
+        role == kAXRowRole || role == "AXOutlineRow" || role == kAXCellRole || subrole == "AXOutlineRow"
+    }
+
+    /// Selects a row or cell by setting `kAXSelectedAttribute = true` when
+    /// settable, then reading back `kAXSelectedAttribute` to verify that
+    /// selection actually took effect before claiming success.
+    private static func selectElement(_ element: AXUIElement) -> Bool {
+        var settable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXSelectedAttribute as CFString, &settable) == .success,
+              settable.boolValue else { return false }
+        let selected = AXUIElementSetAttributeValue(element, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+        guard AXCallResult.wasDelivered(rawError: selected.rawValue) else { return false }
+        var readBack: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXSelectedAttribute as CFString, &readBack) == .success,
+           let confirmed = (readBack as? NSNumber)?.boolValue {
+            return confirmed
+        }
+        return false
+    }
+
     /// A press, with a per-role fallback.
     ///
     /// Trying the element's own action list beats guessing when no preferred
     /// action answers.
     func click(_ element: AXUIElement, record: ObservedElement) throws {
+        // `NSOpenPanel` / `NSSavePanel` sidebar items and file-list rows
+        // (`AXRow`, `AXOutlineRow`, `AXCell`) select via `AXSelected = true`
+        // rather than `AXPress`. Confirm selection by reading back `AXSelected`
+        // before falling back to action perform.
+        if Self.isSelectableItem(role: record.role, subrole: record.subrole) {
+            if Self.selectElement(element) { return }
+            if record.role == kAXCellRole,
+               let parent = Self.elementAttribute(element, kAXParentAttribute),
+               let parentRole = WindowControl.stringAttribute(parent, kAXRoleAttribute),
+               parentRole == kAXRowRole || parentRole == "AXOutlineRow",
+               Self.selectElement(parent) {
+                return
+            }
+        }
         // A timed-out perform was delivered: see `AXCallResult.wasDelivered`.
         // Trying the next action after one would press the element twice.
         for action in Self.clickPreferredActions(forRole: record.role) where record.actions.contains(action) {

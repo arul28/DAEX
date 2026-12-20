@@ -215,11 +215,20 @@ import {
   draftAttachmentImageMimeType,
   draftAttachmentPastedLines,
   draftAttachmentSource,
+  forgetBrowserAttachment,
   attachmentMachine,
   rememberAttachmentMachine,
   rememberDraftAttachmentSource,
 } from "./draftAttachmentSources";
-import { holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments } from "./heldChatAttachments";
+import {
+  holdAttachmentBytes,
+  isHeldAttachmentPath,
+  releaseHeldAttachments,
+} from "./heldChatAttachments";
+import {
+  collectCopiedComposerAttachmentIds,
+  restoreCopiedComposerAttachments,
+} from "./composerAttachmentClipboard";
 import { ChatComposerShell } from "./ChatComposerShell";
 import { ComposerSmartLinkMenu } from "./ComposerSmartLinkMenu";
 import { smartLinkChipMarkSvg } from "./smartLinkChipMark";
@@ -301,6 +310,7 @@ import { ChatCommandMenu, type ChatCommandMenuItem, type ChatCommandMenuHandle, 
 import { isMacPlatform, modifierKeyLabel } from "../../lib/platform";
 import { eventKeyCandidates, type LayoutKeyEvent } from "../../lib/keybindings";
 import { openLinkFromUi } from "../../lib/openExternal";
+import { checkWebHostActionSupport } from "../../webclient/adapter/hostCapabilities";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { fixedMenuAboveAnchorStyle } from "../../lib/fixedMenuPlacement";
 import {
@@ -488,12 +498,16 @@ export function resolveCloudSendBlock(input: {
   hasEligibleModels: boolean;
   modelReady: boolean;
   hasContent: boolean;
+  unsupportedAttachmentReason?: string | null;
 }): CloudSendBlock | null {
   if (!input.hasEligibleModels) {
     return { reason: CURSOR_CLOUD_MODELS_NOT_LOADED_MESSAGE, notify: true };
   }
   if (!input.modelReady) {
     return { reason: CURSOR_CLOUD_MODEL_BLOCKED_MESSAGE, notify: true };
+  }
+  if (input.unsupportedAttachmentReason) {
+    return { reason: input.unsupportedAttachmentReason, notify: true };
   }
   if (!input.hasContent) {
     return { reason: CURSOR_CLOUD_SEND_EMPTY_CONTENT_MESSAGE, notify: false };
@@ -686,6 +700,24 @@ function isMacPasteShortcut(event: PasteShortcutEvent): boolean {
     && !event.altKey
     && !event.shiftKey
   );
+}
+
+/**
+ * Whether a paste brings text the editor inserts: plain text, or markup with
+ * words in it from an app that offers only HTML. Markup with only an `<img>` is
+ * not text, so a copied picture still gets the clipboard-image fallback.
+ */
+function pasteCarriesText(data: DataTransfer): boolean {
+  if (data.getData("text/plain")) return true;
+  const html = data.getData("text/html");
+  return Boolean(html && new DOMParser().parseFromString(html, "text/html").body.textContent?.trim());
+}
+
+/** Cancel the macOS clipboard-image fallback that Cmd+V armed, if it is pending. */
+function disarmClipboardImagePasteFallback(timerRef: { current: number | null }): void {
+  if (timerRef.current == null) return;
+  window.clearTimeout(timerRef.current);
+  timerRef.current = null;
 }
 
 /**
@@ -3262,7 +3294,10 @@ function AgentChatComposerImpl({
   const cloudHasEligibleModels = cloudLaunch?.hasEligibleModels ?? true;
   const cloudModeActive = cloudLaunch?.active ?? false;
   const cloudTargetLabel = cloudLaunch ? CLOUD_LANE_LABELS[cloudLaunch.provider] : "the cloud";
-  const cloudFileAttachmentsDelivered = cloudLaunch?.provider === "devin";
+  // Neither Cursor Cloud nor Devin Cloud launch APIs accept file/image attachments yet.
+  const cloudLaunchUnsupportedAttachmentReason = cloudCanLaunch && cloudModeActive && attachments.length > 0
+    ? `${cloudTargetLabel} doesn't support file or image attachments on launch. Remove them to send this chat.`
+    : null;
   // Cursor-only controls (the service-tier picker) key off this, so a Devin
   // cloud chat must not turn it on.
   const cursorCloudSessionActive = (cloudModeActive || cursorRuntime === "cloud") && cloudLaunch?.provider !== "devin";
@@ -3976,13 +4011,12 @@ function AgentChatComposerImpl({
     && draft.trim().length > 0;
 
   // ── Voice dictation ──────────────────────────────────────────────────────
-  const voiceInputEnabled = useAppStore((s) => s.voiceInputEnabled);
+  const webVoice = isWebClientMode();
+  const voiceInputEnabled = useAppStore((s) => s.voiceInputEnabled) && !webVoice;
   const voiceModelInstalled = useVoiceModelInstalled(voiceInputEnabled);
   const [voiceError, setVoiceError] = useState<string | null>(null);
-  // Codex voice: a voice layer on any chat, carried by the user's Codex
-  // (ChatGPT) sign-in. Shown when enabled in Settings and Codex is signed in;
-  // the full composer only, not grid tiles or parallel launches. Desktop only
-  // for now: the web client has no path to the brain's voice host.
+  // Web calls use managed voice on a compatible pinned host. The desktop
+  // also supports Codex and personal Gemini keys.
   const codexVoicePreferences = useAppStore((s) => s.codexVoice);
   // Voice runs on the chat machine's brain and Codex sign-in, not this window's.
   // The chat-scope pin is null when the chat is on the tab's machine, which
@@ -3998,8 +4032,11 @@ function AgentChatComposerImpl({
   chatRuntimePinRef.current = chatRuntimePin;
   const chatRuntimePinKey = chatRuntimePin?.key ?? null;
   const voicePin = projectChatPane ? chatRuntimePin : chatPaneScope?.agentChat.codex.voiceSettingsPin;
-  const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !!voicePin && codexVoicePreferences.enabled }).status.openai;
-  const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && !isWebClientMode()));
+  const managedHost = !webVoice || Boolean(projectChatPane && voicePin && [
+    "chat.startGeminiVoice", "chat.executeGeminiVoiceTool", "chat.syncGeminiVoiceState", "chat.stopGeminiVoice",
+  ].every((action) => checkWebHostActionSupport(action, voicePin).supported === true));
+  const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !webVoice && !!voicePin && codexVoicePreferences.enabled }).status.openai;
+  const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && managedHost));
   const daexVoiceReady = isDaexVoiceReady(daexVoiceStatus);
   const activeProjectStateKey = useAppStore(selectActiveProjectStateKey);
   const voiceToolStateKey = projectStateKeyForBinding(chatRuntimePin, activeProjectStateKey) || activeProjectStateKey;
@@ -4025,14 +4062,14 @@ function AgentChatComposerImpl({
     sessionId
     && voicePin
     && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
-    && !isWebClientMode()
+    && managedHost
     && !parallelChatMode
     && layoutVariant !== "grid-tile",
   );
   const codexVoiceOffered = Boolean(
     voiceHostEligible
     && codexVoicePreferences.enabled
-    && (daexVoiceReady || codexAuth === "ok"),
+    && (daexVoiceReady || (!webVoice && codexAuth === "ok")),
   );
   const codexVoice = useCodexVoice({
     sessionId: voiceHostEligible ? sessionId ?? null : null,
@@ -4083,10 +4120,7 @@ function AgentChatComposerImpl({
   useEffect(() => {
     const objectPreviewUrls = objectPreviewUrlsRef.current;
     return () => {
-      if (clipboardImagePasteFallbackTimerRef.current != null) {
-        window.clearTimeout(clipboardImagePasteFallbackTimerRef.current);
-        clipboardImagePasteFallbackTimerRef.current = null;
-      }
+      disarmClipboardImagePasteFallback(clipboardImagePasteFallbackTimerRef);
       if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
         for (const url of objectPreviewUrls) URL.revokeObjectURL(url);
       }
@@ -4100,10 +4134,7 @@ function AgentChatComposerImpl({
     setLinearIssuePickerOpen(false);
     closeCommandMenu();
     setDragActive(false);
-    if (clipboardImagePasteFallbackTimerRef.current != null) {
-      window.clearTimeout(clipboardImagePasteFallbackTimerRef.current);
-      clipboardImagePasteFallbackTimerRef.current = null;
-    }
+    disarmClipboardImagePasteFallback(clipboardImagePasteFallbackTimerRef);
     clipboardImagePasteFallbackAttachedRef.current = false;
     // Staged attachments are deliberately NOT discarded here. A pending
     // question locks the composer, and throwing away an image the user already
@@ -4852,7 +4883,7 @@ function AgentChatComposerImpl({
           ? undefined
           : () => canRetryUpload(uploadScope, pendingImage?.id);
         try {
-          // The two transports differ only in HOW the bytes reach the host.
+          // The transports differ only in HOW the bytes reach the host.
           // Each yields the same three facts, and everything after — the
           // binding-changed guard, the cancelled-pending guard, the preview and
           // size bookkeeping, the hand-off to the parent — is identical, so it
@@ -4874,6 +4905,20 @@ function AgentChatComposerImpl({
               sourcePath: attachmentOwnerBinding?.kind === "local" ? stagedPath : plan.sourcePath,
               filename: normalizeImageAttachmentFilename(sourceAttachmentName, file.type),
             });
+          } else if (plan.transport === "chunked") {
+            const upload = attachmentApi.stageBrowserAttachment;
+            if (!upload) throw new Error("Browser upload is unavailable.");
+            const filename = normalizeImageAttachmentFilename(sourceAttachmentName, file.type);
+            // A lost acknowledgement can mean a chunk already landed. Restart
+            // the file with a fresh upload ID, never replay an individual chunk.
+            const result = await uploadChatAttachment(attachmentApiPin, (pin) => upload({
+              file, filename,
+              cancelled: () => sessionSwitched()
+                || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
+                || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
+            }, pin), canRetry);
+            staged = { ...result, previewDataUrl: null };
+            rememberDraftAttachmentSource(result.path, { kind: "browser", filename, file });
           } else {
             staged = await stageAttachmentBytesFromFile({
               api: attachmentApi,
@@ -4889,6 +4934,7 @@ function AgentChatComposerImpl({
 
           // Not attached after all: bytes held for it may go.
           const notAttached = () => {
+            forgetBrowserAttachment(staged.path);
             if (isHeldAttachmentPath(staged.path)) releaseHeldAttachments([staged.path]);
           };
           if (sessionSwitched()) {
@@ -4921,7 +4967,7 @@ function AgentChatComposerImpl({
             // The line count rides with the bytes, so the chip still reads
             // "Pasted · N lines" after the draft moves to another machine.
             const source = draftAttachmentSource(staged.path);
-            if (source?.kind === "bytes") {
+            if (source && source.kind !== "local") {
               rememberDraftAttachmentSource(staged.path, { ...source, pastedLines: pastedLineCount });
             }
           }
@@ -7878,9 +7924,7 @@ function AgentChatComposerImpl({
       const handledPasteGeneration = clipboardImagePasteHandledRef.current;
       // The caret at Cmd+V, not wherever it is when the timer fires.
       const fallbackChipPlacement = captureAttachmentChipPlacement();
-      if (clipboardImagePasteFallbackTimerRef.current != null) {
-        window.clearTimeout(clipboardImagePasteFallbackTimerRef.current);
-      }
+      disarmClipboardImagePasteFallback(clipboardImagePasteFallbackTimerRef);
       clipboardImagePasteFallbackAttachedRef.current = false;
       clipboardImagePasteFallbackTimerRef.current = window.setTimeout(() => {
         clipboardImagePasteFallbackTimerRef.current = null;
@@ -8169,11 +8213,17 @@ function AgentChatComposerImpl({
     const { text, labels } = serializeComposerDom(range.cloneContents());
     if (!text) return false;
 
+    const attachmentIds = collectCopiedComposerAttachmentIds(
+      text,
+      attachmentsRef.current,
+      latestComposerMachineBindingRef.current,
+    );
+
     clipboard.setData("text/plain", text);
     try {
       clipboard.setData(
         COMPOSER_CLIPBOARD_MIME,
-        serializeComposerClipboard(buildComposerClipboardPayload(text, labels)),
+        serializeComposerClipboard(buildComposerClipboardPayload(text, labels, attachmentIds)),
       );
     } catch {
       // A platform that refuses the custom MIME type still gets canonical
@@ -8200,6 +8250,43 @@ function AgentChatComposerImpl({
   };
 
   /**
+   * Collect attachment paths whose chips live exclusively inside the current
+   * rich-editor selection and will therefore be deleted when pasting over it.
+   */
+  const collectReplacedAttachmentPathsInSelection = (): Set<string> => {
+    const replaced = new Set<string>();
+    const editor = useRichComposer ? richEditorRef.current : null;
+    if (!editor) return replaced;
+    const selection = window.getSelection();
+    const activeRange = selection && selection.rangeCount > 0 && editor.contains(selection.getRangeAt(0).commonAncestorContainer)
+      ? selection.getRangeAt(0)
+      : richSelectionRef.current && editor.contains(richSelectionRef.current.commonAncestorContainer)
+        ? richSelectionRef.current
+        : null;
+    if (!activeRange || activeRange.collapsed) return replaced;
+    const chips = Array.from(editor.querySelectorAll<HTMLElement>("[data-composer-attachment-path]"));
+    const remainingOutside = new Set<string>();
+    const inside = new Set<string>();
+    const chipRange = document.createRange();
+    for (const chip of chips) {
+      const path = chip.dataset.composerAttachmentPath;
+      if (!path) continue;
+      chipRange.selectNode(chip);
+      const overlaps = activeRange.compareBoundaryPoints(Range.START_TO_END, chipRange) > 0
+        && activeRange.compareBoundaryPoints(Range.END_TO_START, chipRange) < 0;
+      if (overlaps) {
+        inside.add(path);
+      } else {
+        remainingOutside.add(path);
+      }
+    }
+    for (const path of inside) {
+      if (!remainingOutside.has(path)) replaced.add(path);
+    }
+    return replaced;
+  };
+
+  /**
    * Restore chips from an ADE clipboard payload. Registering the labels first
    * is what makes a cross-chat paste work: the rebuild filter only promotes a
    * mention token it has a label for, and a new chat's registry starts empty.
@@ -8213,9 +8300,43 @@ function AgentChatComposerImpl({
       onMentionLabelChange?.(chip.token, chip.label);
     }
 
+    let pastedText = payload.text;
+    let addedAttachments: AgentChatFileRef[] = [];
+    if (payload.attachments?.length && !attachmentPersistenceUnavailableReason && !composerInputLocked) {
+      const replacedPaths = collectReplacedAttachmentPathsInSelection();
+      const effectiveExisting = replacedPaths.size
+        ? attachmentsRef.current.filter((candidate) => !replacedPaths.has(candidate.path))
+        : attachmentsRef.current;
+      const effectiveSlotsUsed = Math.max(0, attachmentSlotsUsed - replacedPaths.size);
+      const maxAdded = parallelChatMode
+        ? Math.max(0, PARALLEL_CHAT_MAX_ATTACHMENTS - effectiveSlotsUsed)
+        : undefined;
+      const pasted = restoreCopiedComposerAttachments({
+        text: payload.text,
+        refs: payload.attachments,
+        existingAttachments: effectiveExisting,
+        maxAdded,
+      });
+      pastedText = pasted.text;
+      addedAttachments = pasted.added;
+      if (pasted.limitSkipped.length > 0) {
+        setAttachError(`You can attach up to ${PARALLEL_CHAT_MAX_ATTACHMENTS} files for parallel launch.`);
+      } else if (pasted.dropped.length > 0) {
+        const names = pasted.dropped
+          .map((item) => basenameCrossPlatform(item.path) || "attachment")
+          .slice(0, 2)
+          .join(", ");
+        setAttachError(
+          pasted.dropped.length === 1
+            ? `Couldn't paste ${names} — attach the file again directly.`
+            : `Couldn't paste ${pasted.dropped.length} files (${names}) — attach them again directly.`,
+        );
+      }
+    }
+
     event.preventDefault();
     if (useRichComposer) {
-      insertRichTextQuietly(payload.text, {
+      insertRichTextQuietly(pastedText, {
         inputType: "insertFromPaste",
         restoreSelection: true,
         after: () => {
@@ -8223,15 +8344,20 @@ function AgentChatComposerImpl({
           tokenizeSmartLinksInEditor({ skipSync: true });
         },
       });
+      // Add restored attachments AFTER `insertRichTextQuietly` removes any
+      // chip that the paste replaced, so pasting an attachment on top of
+      // itself is never removed right after being added.
+      for (const attachment of addedAttachments) onAddAttachment(attachment);
       return true;
     }
 
+    for (const attachment of addedAttachments) onAddAttachment(attachment);
     const node = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget : null;
     if (!node) return true;
     const currentDraft = getComposerDraft();
     const start = node.selectionStart ?? currentDraft.length;
     const end = node.selectionEnd ?? start;
-    const normalized = normalizeComposerNewlines(payload.text);
+    const normalized = normalizeComposerNewlines(pastedText);
     const next = `${currentDraft.slice(0, start)}${normalized}${currentDraft.slice(end)}`;
     const nextCaret = start + normalized.length;
     onDraftChange(next);
@@ -8271,6 +8397,14 @@ function AgentChatComposerImpl({
   };
 
   const handlePaste = (event: React.ClipboardEvent<HTMLElement>) => {
+    // Cmd+V armed the macOS clipboard-image fallback for a paste event that
+    // carries nothing. One carrying text is the paste itself. Left armed, the
+    // fallback puts an uploading chip at the caret from before the paste, finds
+    // no image, and removes it with the caret still there: left of the link or
+    // text just pasted.
+    if (clipboardImagePasteFallbackTimerRef.current != null && pasteCarriesText(event.clipboardData)) {
+      disarmClipboardImagePasteFallback(clipboardImagePasteFallbackTimerRef);
+    }
     // Runs before the attachment gate: pasting a chip is text, not an upload,
     // so a composer that cannot accept files can still accept chips.
     if (!composerInputLocked && pasteComposerChipPayload(event)) return;
@@ -8835,11 +8969,10 @@ function AgentChatComposerImpl({
       const block = resolveCloudSendBlock({
         hasEligibleModels: cloudHasEligibleModels,
         modelReady: cloudModelReady,
-        // The launch prompt carries typed text, issue context, and delivered
-        // file attachments — visual-context items are not part of it, so a
-        // visual-only draft must stay blocked rather than launch with "".
-        hasContent: trimmed.length > 0 || contextAttachmentCount > 0
-          || (cloudFileAttachmentsDelivered && attachments.length > 0),
+        // The launch prompt carries typed text and issue context; file/image
+        // attachments are blocked honestly rather than silently dropped.
+        hasContent: trimmed.length > 0 || contextAttachmentCount > 0,
+        unsupportedAttachmentReason: cloudLaunchUnsupportedAttachmentReason,
       });
       if (block) {
         if (block.notify) onSubmitBlocked?.(block.reason);
@@ -8876,7 +9009,7 @@ function AgentChatComposerImpl({
     closeCommandMenu();
     if (attachmentSessionRef.current === null) draftSendOpensSessionRef.current = true;
     onSubmit();
-  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudFileAttachmentsDelivered, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, hasPendingAttachments, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
+  }, [sendBlocked, onSendBlocked, activeTurnHasContent, closeCommandMenu, attachments.length, backgroundLaunchBusy, busy, cloudLaunchUnsupportedAttachmentReason, cloudSessionLinked, composerInputLocked, contextAttachmentCount, contextAttachments, cloudCanLaunch, cloudHasEligibleModels, cloudModeActive, cloudModelReady, getComposerDraft, onDraftChange, onSubmit, onSubmitBlocked, onSubmitToCloud, hasPendingAttachments, pendingInput, pendingRedirectActive, parallelChatMode, parallelLaunchBusy, parallelModelSlots.length, singleModelBlockedMessage, singleModelReady]);
 
   const submitActiveTurnDraft = useCallback(() => {
     if (effectiveActiveTurnSendMode === "queue") {
@@ -8967,13 +9100,13 @@ function AgentChatComposerImpl({
       hasEligibleModels: cloudHasEligibleModels,
       modelReady: cloudModelReady,
       // Match the predicate of the path the send will actually take: a fresh
-      // launch delivers text + issue context + file attachments, while a
-      // linked reply rides submit, which accepts composer context and folded
-      // pasted prompts, but not ordinary file-only payloads.
+      // launch delivers text + issue context (file/image attachments are blocked
+      // on launch), while a linked reply rides submit, which accepts composer
+      // context and folded pasted prompts, but not ordinary file-only payloads.
       hasContent: cloudCanLaunch
         ? draft.trim().length > 0 || contextAttachmentCount > 0
-          || (cloudFileAttachmentsDelivered && attachments.length > 0)
         : hasComposerContextContent || hasPastedTextPromptAttachment(attachments),
+      unsupportedAttachmentReason: cloudLaunchUnsupportedAttachmentReason,
     })
     : null;
   const failedPendingImageAttachments = pendingImageAttachments.filter((attachment) => attachment.error);

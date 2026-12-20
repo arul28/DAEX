@@ -278,8 +278,8 @@ dir's `mcp.json`), Muse, Qwen (Gemini's shape), Kimi, Devin and Antigravity.
 - Project files (`.mcp.json` and similar) are not scanned; they come with the
   repository.
 - The same name in two providers is one row. Names outside `[A-Za-z0-9_-]` are
-  listed as not offered. Reserved names (`computer_use`, `daex-cto`, and the
-  pre-rename `ade-cto`) are skipped.
+  listed as not offered. Reserved names (`computer_use`, `daex-cto`, `daex-apps`, and the
+  pre-rename `ade-cto`, plus underscore/case variants) are skipped.
 - Codex's `bearer_token_env_var` / `env_http_headers` are read from the
   desktop's environment; when unset, the header imports with no value.
 - The Codex/Grok reader is not a full TOML parser: an inline

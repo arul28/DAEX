@@ -189,7 +189,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // The App Store Connect key is the person's: an agent asks with the connect card.
   app_store_connect: {
     only: [
-      "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+      "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam", "setAllowLocalAscLogin",
       "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
     ],
   },
@@ -475,7 +475,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // Saving, removing or moving the App Store Connect key is the person's, from
   // Settings or the connect card; `verify` only re-asks Apple and stays open.
   app_store_connect: [
-    "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam", "setAllowLocalAscLogin",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
   ],
   // Only the person's desktop saves a key or runs Claude's sign-in for new machines.
@@ -612,6 +612,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // The account's App Store Connect key, from a window with no project (`appStoreConnect.call`).
   app_store_connect: [
     "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "setAllowLocalAscLogin", "getLocalWebSessionStatus",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
     "listApps", "appStatus", "activity",
   ],
@@ -1147,6 +1148,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "rerunChecks",
     "setLabels",
     "addLabels",
+    "removeLabels",
     "setAssignees",
     "setReviewThreadResolved",
     "preflightCreateLaneFromPrBranch",
@@ -1569,6 +1571,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // Status (never the key), Apple check, and the person's own writes.
   app_store_connect: [
     "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "setAllowLocalAscLogin", "getLocalWebSessionStatus",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
     "listApps", "appStatus", "activity",
   ],

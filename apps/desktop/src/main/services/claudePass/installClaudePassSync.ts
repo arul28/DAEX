@@ -80,7 +80,7 @@ export async function installClaudePassSync(args: {
     accountUserId: stores.accountUserId,
     restart: (provider, options) => hooks.restartProviderRuntimesWhenIdle(provider, options),
     noteChanged: (provider) => {
-      noteProviderLoginChanged(provider);
+      noteProviderLoginChanged(provider, { restart: false });
       // Open windows read `claudePasses` again (an added, removed or ended pass).
       hooks.notifyProviderLoginsChanged();
     },

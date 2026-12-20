@@ -154,12 +154,12 @@ export function useWorkLaneContextMenu(options?: {
   // disable the actions that would now fail rather than keep offering them.
   const foreignMachineOnline = useRootAppStore((state) =>
     foreignMenuState
-      ? state.crossMachineLanesByMachineId[foreignMenuState.machineId]?.online ?? false
+      ? state.crossMachineMetaByMachineId[foreignMenuState.machineId]?.online ?? false
       : false,
   );
   const foreignComputerGone = useRootAppStore((state) =>
     foreignMenuState
-      ? state.crossMachineLanesByMachineId[foreignMenuState.machineId]?.computerGone === true
+      ? state.crossMachineMetaByMachineId[foreignMenuState.machineId]?.computerGone === true
       : false,
   );
   const { lanes: keptCloudLanes, known: keptCloudLanesKnown } = useCloudLanesWithoutComputer(foreignComputerGone);

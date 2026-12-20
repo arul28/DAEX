@@ -36,6 +36,7 @@ import {
 } from "../envStore";
 import { WebRelayAuthRequiredError, type WebRelayAccess } from "../relayPolicy";
 import {
+  clearDpopSecretHashCache,
   generateDpopKeyPair,
   exportPublicKeyX963Base64,
   rawEcdsaSignatureToDer,
@@ -56,6 +57,7 @@ import {
   MAX_ENVELOPE_CHUNK_ID_BYTES,
   MAX_UNCOMPRESSED_SYNC_ENVELOPE_BYTES,
   parseEnvelopeChunkPayload,
+  utf8ByteLength,
 } from "../wireProtocol";
 import {
   createSyncDpopNonceCache,
@@ -1042,6 +1044,7 @@ describe("browser sync endpoints and storage", () => {
 
 describe("browser sync connection and client", () => {
   afterEach(() => {
+    clearDpopSecretHashCache();
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -4702,6 +4705,83 @@ describe("decodeChatLaunchEventPayload", () => {
     expect(decodeChatLaunchEventPayload(updated)).toBe(updated);
     const removed = { type: "launch-removed", launchId: "launch-1" };
     expect(decodeChatLaunchEventPayload(removed)).toBe(removed);
+  });
+
+  it("matches TextEncoder UTF-8 byte lengths across ASCII, BMP, surrogate pairs, and lone surrogates", () => {
+    const encoder = new TextEncoder();
+    const samples = [
+      "",
+      "hello world 123",
+      "\x1b[32mPASS\x1b[0m",
+      "café naïve résumé — ✓ 日本語",
+      "rocket 🚀 family 👨‍👩‍👧‍👦 flag 🇺🇸",
+      "\uD800",
+      "\uDC00",
+      "\uD800a\uDC00",
+      "\uD83D\uD83D\uDE80",
+      "a\uDFFFb\uD800",
+    ];
+    for (const sample of samples) {
+      expect(utf8ByteLength(sample)).toBe(encoder.encode(sample).byteLength);
+    }
+  });
+
+  it("isolates personal-chat chat_event delivery from project onChatEvent listeners and skips unchanged tailnet saves", async () => {
+    const storage = new MemoryStorage();
+    const environment = await makeEnvironment(storage);
+    const tailnetUrl = "wss://studio.tail1234.ts.net:8787/sync";
+    await new WebClientEnvStore(storage).saveEnvironment({
+      ...environment,
+      accountOwnerUserId: "account-user-1",
+      explicitWssEndpoints: [tailnetUrl],
+    });
+    const listSpy = vi.spyOn(storage, "list");
+    const putSpy = vi.spyOn(storage, "put");
+
+    const script = createSocketFactory((socket, envelope) => {
+      if (envelope.type === "hello") {
+        socket.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: helloOk() });
+      }
+    });
+    const client = new AdeSyncClient({ storage, socketFactory: script.factory, document: null });
+    await client.adoptDirectoryTailnetRoutes(
+      [{
+        machineKey: "mk-1",
+        deviceId: environment.hostDeviceId,
+        name: "Studio Mac",
+        online: true,
+        reachableEndpoints: [{ url: tailnetUrl, kind: "tailnet" }],
+        relayUrl: null,
+      } as unknown as AdeAccountMachine],
+      "account-user-1",
+      [],
+    );
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy).not.toHaveBeenCalled();
+
+    const connecting = client.connect(environment.envId, signedInRelayAccess);
+    await completeRelayReadyV2AfterOpen(script.sockets, 0);
+    await connecting;
+
+    const projectEvents: string[] = [];
+    const personalEvents: string[] = [];
+    client.onChatEvent((payload) => projectEvents.push(payload.sessionId));
+    client.subscribeChat("proj-chat", {}, {});
+    client.subscribeChat("pers-chat", { chatScope: "personal" }, {
+      event: (payload) => personalEvents.push(payload.sessionId),
+    });
+
+    script.sockets[0]!.serverSend({
+      type: "chat_event",
+      payload: { sessionId: "pers-chat", seq: 1, timestamp: "2026-01-01T00:00:00Z", event: { kind: "delta" } },
+    });
+    script.sockets[0]!.serverSend({
+      type: "chat_event",
+      payload: { sessionId: "proj-chat", seq: 1, timestamp: "2026-01-01T00:00:00Z", event: { kind: "delta" } },
+    });
+    expect(personalEvents).toEqual(["pers-chat"]);
+    expect(projectEvents).toEqual(["proj-chat"]);
+    client.dispose();
   });
 
   it("drops malformed or unknown payloads", () => {

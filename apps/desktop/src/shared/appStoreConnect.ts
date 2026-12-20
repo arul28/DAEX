@@ -35,6 +35,37 @@ export const APP_STORE_CONNECT_DEVICE_KEY = "app-store-connect" as const;
 export const APP_STORE_CONNECT_TEAMS_DEVICE_KEY = "app-store-connect-teams" as const;
 /** Encrypted pending storage for a newly minted one-time Apple `.p8` key awaiting verification/save. */
 export const APP_STORE_CONNECT_PENDING_DEVICE_KEY = "app-store-connect-pending" as const;
+/**
+ * Machine-local, user-only opt-in (default OFF) allowing `daex asc` to use this
+ * computer's local `asc` login / Keychain / Apple web session instead of strict
+ * `ASC_BYPASS_KEYCHAIN=1` + isolated config isolation. Never synced to the vault.
+ */
+export const APP_STORE_CONNECT_LOCAL_LOGIN_DEVICE_KEY = "app-store-connect-local-login" as const;
+
+export type AppStoreConnectLocalWebSessionState =
+  | "authenticated"
+  | "expiring_soon"
+  | "expired"
+  | "not_signed_in"
+  | "unknown";
+
+/** Non-secret local Apple web-session status read from `asc web auth status`. */
+export type AppStoreConnectLocalWebSessionStatus = {
+  state: AppStoreConnectLocalWebSessionState;
+  authenticated: boolean;
+  /** ISO timestamp when the cached web session expires, when reported by `asc`. */
+  expiresAt: string | null;
+  /** ISO timestamp when the cached web session was last used, when reported by `asc`. */
+  lastUsed: string | null;
+  /** Whether local `asc` reports automatic web re-sign-in is enabled. */
+  autoSignIn: boolean;
+  /** ISO timestamp until which `asc` auto-sign-in cooldown is active, if any. */
+  autoSignInPausedUntil: string | null;
+  /** Plain-English one-line summary safe for CLI status & Settings (never contains secrets or email). */
+  summary: string;
+  /** ISO timestamp when this status was checked. */
+  checkedAt: string;
+};
 
 /** The stored JSON value for a single App Store Connect team key. */
 export type AppStoreConnectVaultCredential = {
@@ -787,6 +818,12 @@ export type AppStoreConnectStatus = {
   appsCount?: number | null;
   /** Newly minted keys preserved encrypted on this computer after an incomplete save/verify, available for recovery. */
   pendingKeys?: AppStoreConnectPendingKeySummary[];
+  /**
+   * User-only per-computer opt-in (default false): when true, `daex asc` may use
+   * this computer's local `asc` login / Keychain / web session instead of strict
+   * `ASC_BYPASS_KEYCHAIN=1` isolation.
+   */
+  allowLocalAscLogin?: boolean;
 };
 
 /** Why Apple (or the network) refused a check, in words the card and Settings show. */
@@ -811,6 +848,7 @@ export function emptyAppStoreConnectStatus(overrides: Partial<AppStoreConnectSta
     teams: [],
     projectTeams: {},
     appsCount: null,
+    allowLocalAscLogin: false,
     ...overrides,
   };
 }
@@ -835,5 +873,6 @@ export function appStoreConnectSummary(status: AppStoreConnectStatus): { tone: "
     if (status.teamName?.trim()) return { tone: "ok", label: status.teamName.trim() };
     return { tone: "ok", label: status.keyId ? `Key ${status.keyId}` : "Connected" };
   }
+  if (status.allowLocalAscLogin) return { tone: "ok", label: "Local asc login" };
   return { tone: "neutral", label: "Not connected" };
 }

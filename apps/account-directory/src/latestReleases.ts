@@ -41,32 +41,32 @@ export type LatestReleasesOptions = {
 const READ_INTERVAL_MS = 10 * 60_000;
 
 /** One public GitHub read through the shared upstream cache (`updates/upstreamFeedCache.ts`). */
-async function readPublicUpstream(url: string, headers?: Record<string, string>) {
-  const answer = await sharedUpstreamFeedCache.read(url, (u) => fetchUpstreamOnce(u, headers));
+async function readPublicUpstream(url: string, headers?: Record<string, string>, db?: D1Database) {
+  const answer = await sharedUpstreamFeedCache.read(url, (u) => fetchUpstreamOnce(u, headers), undefined, db);
   if (!answer) throw new Error("upstream_unreachable");
   if (answer.kind === "resting") throw new Error("upstream_resting");
   return answer;
 }
 
 /** The parsed JSON, `null` for a 404 (a release older than its manifest); throws on other failures. */
-async function fetchManifestJson(url: string): Promise<unknown | null> {
-  const answer = await readPublicUpstream(url);
+async function fetchManifestJson(url: string, db?: D1Database): Promise<unknown | null> {
+  const answer = await readPublicUpstream(url, undefined, db);
   if (answer.status === 404) return null;
   if (answer.status < 200 || answer.status >= 300) throw new Error(`HTTP ${answer.status}`);
   return JSON.parse(answer.body) as unknown;
 }
 
-const readPublicArgs: LatestByTrackReadArgs = {
-  fetchJson: fetchManifestJson,
+const readPublicArgs = (db?: D1Database): LatestByTrackReadArgs => ({
+  fetchJson: (url) => fetchManifestJson(url, db),
   // GitHub's REST API (rate limited when unauthenticated), so it goes through the same cache.
   fetchStableFallback: async () => (await fetchAdeLatestRelease({
     fetchImpl: async (input, init) => {
-      const answer = await readPublicUpstream(String(input), Object.fromEntries(new Headers(init?.headers).entries()));
+      const answer = await readPublicUpstream(String(input), Object.fromEntries(new Headers(init?.headers).entries()), db);
       return new Response(answer.body, { status: answer.status });
     },
   }))?.version ?? null,
   logger: { warn: (event, data) => console.warn(event, JSON.stringify(data)) },
-};
+});
 
 /**
  * The newest public build of each track, read at most every `intervalMs`.
@@ -75,10 +75,10 @@ const readPublicArgs: LatestByTrackReadArgs = {
  * `refresh` never rejects.
  */
 export function createPublicLatestReader(deps: {
-  read: () => Promise<LatestReleasesResponse>;
+  read: (db?: D1Database) => Promise<LatestReleasesResponse>;
   nowMs?: () => number;
   intervalMs?: number;
-}): { refresh(): Promise<LatestReleasesResponse> } {
+}): { refresh(db?: D1Database): Promise<LatestReleasesResponse> } {
   const nowMs = deps.nowMs ?? Date.now;
   const intervalMs = deps.intervalMs ?? READ_INTERVAL_MS;
   // Each track keeps the answer of the latest-started read that answered it:
@@ -92,10 +92,10 @@ export function createPublicLatestReader(deps: {
   let started = 0;
   const value = (): LatestReleasesResponse => ({ stable: tracks.stable.version, beta: tracks.beta.version });
   return {
-    async refresh() {
+    async refresh(db?: D1Database) {
       if (readAtMs != null && nowMs() - readAtMs < intervalMs) return value();
       const seq = ++started;
-      const answered = await deps.read();
+      const answered = await deps.read(db);
       for (const track of ["stable", "beta"] as const) {
         const version = answered[track];
         if (version != null && seq > tracks[track].seq) tracks[track] = { version, seq };
@@ -106,11 +106,11 @@ export function createPublicLatestReader(deps: {
   };
 }
 
-const publicLatest = createPublicLatestReader({ read: () => readLatestByTrack(readPublicArgs) });
+const publicLatest = createPublicLatestReader({ read: (db) => readLatestByTrack(readPublicArgs(db)) });
 
 /** The newest public build of each track, from this isolate's settled public read (`daexUpdatesHost.ts` uses it too). */
-export function readPublicLatestReleases(): Promise<LatestReleasesResponse> {
-  return publicLatest.refresh();
+export function readPublicLatestReleases(db?: D1Database): Promise<LatestReleasesResponse> {
+  return publicLatest.refresh(db);
 }
 
 export function isLatestReleasesRequest(url: URL): boolean {
@@ -153,7 +153,7 @@ export async function handleLatestReleasesRequest(
   const signedOut = env.DB ? await refuseSignedOutMachine(request, caller.userId, { DB: env.DB }) : null;
   if (signedOut) return finalize(signedOut);
 
-  const readFallback = options.readGithubFallback ?? readPublicLatestReleases;
+  const readFallback = options.readGithubFallback ?? (() => readPublicLatestReleases(env.DB));
   if (!env.DB) {
     return finalize(json(await readFallback()));
   }

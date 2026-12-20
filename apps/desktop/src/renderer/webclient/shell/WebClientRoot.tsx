@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { parseDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
 import type { WebClientEnvironmentRecord, WebRelayAccess, AdeSyncClient } from "../sync";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { WebClientEnvStore } from "../sync";
+import { clearDpopSecretHashCache, WebClientEnvStore } from "../sync";
 import {
   BrowserAccountClient,
   browserAccountIsSignedIn,
@@ -163,6 +163,9 @@ function preloadWorkspaceModules(): void {
     import("../../components/app/App"),
     import("../../components/app/RendererErrorBoundary"),
     import("../../state/appStore"),
+    import("./WebOwnedLinkBanner"),
+    import("./WebCloudPlanLink"),
+    import("../../state/cloudTranscriptDiskCache"),
   ]).catch(() => undefined);
 }
 
@@ -736,10 +739,16 @@ export function WebClientRoot({
     () => relayAccessFromAccount(account, () => accountClient.getAccessToken()),
     [account, accountClient],
   );
+  const relayAccessRef = useRef(relayAccess);
+  relayAccessRef.current = relayAccess;
 
   useEffect(() => {
     sessionManager.setRelayAccess(relayAccess);
   }, [relayAccess, sessionManager]);
+
+  useEffect(() => accountClient.onSessionCleared(() => {
+    clearDpopSecretHashCache();
+  }), [accountClient]);
 
   useEffect(() => {
     let disposed = false;
@@ -748,21 +757,38 @@ export function WebClientRoot({
       if (disposed || checkInFlight) return;
       checkInFlight = true;
       try {
-        for (const session of workspaceSnapshotRef.current.sessions) {
+        const checkedOwners = new Set<string>();
+        const activeSessions = workspaceSnapshotRef.current.sessions;
+        const currentRelayAccess = relayAccessRef.current;
+        for (const session of activeSessions) {
           if (session.state !== "live" && session.state !== "reconnecting") continue;
           const expectedOwnerUserId = accountLeaseOwnerForActiveConnection({
             environment: session.environment,
             endpoint: session.status.endpoint,
-            relayAccess,
+            relayAccess: currentRelayAccess,
           });
           const syncClient = sessionManager.getClient(session.targetId);
-          if (!expectedOwnerUserId || !syncClient) continue;
+          if (!expectedOwnerUserId || !syncClient || checkedOwners.has(expectedOwnerUserId)) continue;
+          checkedOwners.add(expectedOwnerUserId);
           const result = await reconcileActiveAccountLease({
             accountClient,
             syncClient,
             expectedOwnerUserId,
           });
           if (result.state !== "revoked") continue;
+          // Disconnect any sibling sessions owned by the same revoked account.
+          for (const sibling of activeSessions) {
+            if (sibling.targetId === session.targetId) continue;
+            if (sibling.state !== "live" && sibling.state !== "reconnecting") continue;
+            const siblingOwner = accountLeaseOwnerForActiveConnection({
+              environment: sibling.environment,
+              endpoint: sibling.status.endpoint,
+              relayAccess: currentRelayAccess,
+            });
+            if (siblingOwner === expectedOwnerUserId) {
+              sessionManager.getClient(sibling.targetId)?.disconnect();
+            }
+          }
           setAccount(result.snapshot);
           const visible = (await applyAccountPrivacy(result.snapshot)) ?? [];
           sessionManager.replaceEnvironments(visible);
@@ -785,10 +811,11 @@ export function WebClientRoot({
       window.clearInterval(interval);
     };
   }, [
+    account.state,
+    account.userId,
     accountClient,
     applyAccountPrivacy,
     installFederatedAdapter,
-    relayAccess,
     sessionManager,
   ]);
 
@@ -1216,6 +1243,7 @@ export function WebClientRoot({
       signIn,
       async signOut() {
         resetWebClientAnalyticsIdentity();
+        clearDpopSecretHashCache();
         const snapshot = await accountClient.signOut();
         setAccount(snapshot);
         for (const session of sessionManager.getSnapshot().sessions) {
@@ -1326,12 +1354,12 @@ export function WebClientRoot({
     // showing the previous tab. The full remount used to hide that.
     activeAdapterGeneration,
     applyAccountPrivacy,
+    clearPendingTarget,
     connectMachineEntry,
     connectingMachineKey,
     directoryLoading,
-    clearPendingTarget,
-    federatedAdapter,
     dismissOwnedLink,
+    federatedAdapter,
     installFederatedAdapter,
     ownedLink,
     pendingTargetBelongsToActiveProject,

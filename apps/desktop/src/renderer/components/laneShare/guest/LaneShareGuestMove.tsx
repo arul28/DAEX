@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../../lib/streamerMode";
 import React from "react";
 import { ArrowsLeftRight, FolderPlus } from "@phosphor-icons/react";
 import type { OpenProjectBinding, RecentProjectSummary } from "../../../../shared/types";
@@ -15,6 +16,7 @@ import { localProjectBindingForRoot } from "../../../state/appStore";
 import { copyMachines, existingCopiesForRepo, repoKeyForUrl } from "../../projects/projectCopies";
 import { LaneShareRightsPanel } from "../LaneShareRightsPanel";
 import { confirmHighRiskShare } from "../laneShareDefaults";
+import { requireVisibleRecipient } from "../laneShareIdentity";
 import type { LaneShareGuestConnection } from "./laneShareGuestConnection";
 import { receiveMoveHere, sendMoveToOwner, type LaneShareMoveProgress } from "./laneShareMoveRunner";
 import { BRAND } from "../../../../shared/brand";
@@ -166,6 +168,7 @@ export function LaneShareGuestMoveCard({
   const [machineId, setMachineId] = React.useState("");
   const abortRef = React.useRef<AbortController | null>(null);
   const { destinations, loaded } = useMoveDestinations(entry.repoKey, Boolean(offered) && !webMode);
+  const streamerMode = useStreamerMode();
   const ownerLabel = entry.giverLabel ?? "The owner";
 
   React.useEffect(() => {
@@ -194,7 +197,11 @@ export function LaneShareGuestMoveCard({
     if (!destination || running) return;
     const shareRights = rights ?? move.rights;
     const high = shareRights ? laneShareRiskLevel(shareRights).level === "high" : false;
-    if (shareRights && high && move.shareBackEmail && !(await confirmHighRiskShare(move.shareBackEmail, shareRights))) return;
+    if (shareRights && move.shareBackEmail) {
+      const recipient = streamerMode && entry.giverLabel?.trim() ? entry.giverLabel : move.shareBackEmail;
+      if (!requireVisibleRecipient(recipient)) return;
+      if (high && !(await confirmHighRiskShare(recipient, shareRights))) return;
+    }
     const controller = new AbortController();
     abortRef.current = controller;
     setOutcome(null);
@@ -356,7 +363,7 @@ export function LaneShareGuestMoveOut({
   React.useEffect(() => () => abortRef.current?.abort(), []);
 
   const start = async () => {
-    if (!destination || !sessionId || running) return;
+    if (!destination || !sessionId || running || !requireVisibleRecipient(ownerLabel)) return;
     const controller = new AbortController();
     abortRef.current = controller;
     setOutcome(null);

@@ -40,6 +40,29 @@ const MARKERS: readonly Marker[] = [
   },
 ];
 
+const MANAGED_BLOCKS = [
+  ...MARKERS,
+  { start: /<!--\s*ade:link\b[^>]*-->/i, end: /<!--\s*\/ade:link\s*-->/i },
+  { start: /<!--\s*greptile_comment\s*-->/i, end: /<!--\s*\/greptile_comment\s*-->/i },
+];
+
+/** Keep complete blocks verbatim, in source order. The writer's version wins. */
+export function preservePrBodyManagedBlocks(current: string, replacement: string): string {
+  const blocks = [];
+  for (const { start, end } of MANAGED_BLOCKS) {
+    const opening = start.exec(current);
+    if (!opening || start.test(replacement)) continue;
+    const offset = opening.index + opening[0].length;
+    const closing = end.exec(current.slice(offset));
+    if (closing) blocks.push({ start, index: opening.index, text: current.slice(opening.index, offset + closing.index + closing[0].length) });
+  }
+  let body = replacement;
+  for (const block of blocks.sort((a, b) => a.index - b.index)) {
+    if (!block.start.test(body)) body += `\n\n${block.text}`;
+  }
+  return body;
+}
+
 /** A rule line or blank line left dangling after a section is cut. */
 function trimSeparators(text: string): string {
   return text

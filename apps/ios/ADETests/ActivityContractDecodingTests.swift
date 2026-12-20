@@ -289,4 +289,382 @@ final class ActivityContractDecodingTests: XCTestCase {
             updatedAt: timestamp
         )
     }
+
+    // MARK: - Multi-machine perf contracts (Timestamps, Widgets, Roster Delta)
+
+    func testRemoteRosterTimestampFastASCIIParityWithISO8601DateFormatter() {
+        let fractionalFormatter = ISO8601DateFormatter()
+        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let wholeFormatter = ISO8601DateFormatter()
+        wholeFormatter.formatOptions = [.withInternetDateTime]
+
+        let samples: [String] = [
+            "1970-01-01T00:00:00Z",
+            "1999-12-31T23:59:59.999Z",
+            "2000-02-29T12:34:56.789Z",
+            "2024-02-29T00:00:00Z",
+            "2026-07-04T18:45:12.5Z",
+            "2026-07-04T18:45:12.05Z",
+            "2026-07-04T18:45:12.005Z",
+            "2026-07-04T18:45:12.123456Z", // >3 fractional digits -> formatter fallback
+            "2026-07-04T18:45:12+05:30",
+            "2026-07-04T18:45:12.250-07:00",
+            "2026-07-04T00:00:00-00:00",
+            "2099-11-30T23:59:59+14:00",
+            "  2026-03-15T09:10:11.321z  ",
+            "2026-03-15 09:10:11Z",
+            "not-a-timestamp",
+            "2026-02-30T12:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            ""
+        ]
+
+        // Lowercase 't'/'z' must fall back to ISO8601DateFormatter rather than fast-pathing.
+        XCTAssertNil(RemoteRosterTimestamp.fastParseASCII("2026-03-15t09:10:11.321Z"))
+        XCTAssertNil(RemoteRosterTimestamp.fastParseASCII("2026-03-15T09:10:11.321z"))
+
+        for raw in samples {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expected = fractionalFormatter.date(from: trimmed) ?? wholeFormatter.date(from: trimmed)
+            let actual = RemoteRosterTimestamp.parseDate(raw)
+            if let expected {
+                XCTAssertNotNil(actual, "expected valid date for \(raw)")
+                XCTAssertEqual(actual!.timeIntervalSince1970, expected.timeIntervalSince1970, accuracy: 0.0005, "mismatch for \(raw)")
+            } else {
+                XCTAssertNil(actual, "expected nil for invalid timestamp \(raw)")
+            }
+            // Repeated parse exercises the 2-generation bounded cache with identical result.
+            XCTAssertEqual(RemoteRosterTimestamp.parseDate(raw), actual, "cache mismatch for \(raw)")
+        }
+    }
+
+    func testSignedInFreshAccountAttentionSkipsWidgetReloadAndSignedOutPreservesLeadPreview() {
+        let now = Date(timeIntervalSince1970: 1_765_000_000)
+        func makeWorkspace(
+            leadPreview: String,
+            secondPreview: String,
+            elapsed: Int,
+            generatedAt: Date? = nil
+        ) -> WorkspaceSnapshot {
+            WorkspaceSnapshot(
+                generatedAt: generatedAt ?? now,
+                agents: [
+                    AgentSnapshot(
+                        sessionId: "lead",
+                        provider: "claude",
+                        title: "Lead agent",
+                        status: "running",
+                        awaitingInput: false,
+                        lastActivityAt: now,
+                        elapsedSeconds: elapsed,
+                        preview: leadPreview,
+                        progress: nil,
+                        phase: nil,
+                        toolCalls: 3
+                    ),
+                    AgentSnapshot(
+                        sessionId: "second",
+                        provider: "codex",
+                        title: "Second agent",
+                        status: "running",
+                        awaitingInput: false,
+                        lastActivityAt: now.addingTimeInterval(-5),
+                        elapsedSeconds: elapsed + 5,
+                        preview: secondPreview,
+                        progress: nil,
+                        phase: nil,
+                        toolCalls: 1
+                    ),
+                ],
+                prs: [],
+                connection: "connected",
+                awaitingInputCount: 0,
+                idleCount: 0
+            )
+        }
+
+        let freshAccount = AccountAttentionSnapshot(
+            revision: 1,
+            generatedAt: now.addingTimeInterval(-3_600),
+            machines: [],
+            items: []
+        )
+        let staleAccount = AccountAttentionSnapshot(
+            revision: 1,
+            generatedAt: now.addingTimeInterval(-90_000),
+            machines: [],
+            items: []
+        )
+
+        let base = makeWorkspace(leadPreview: "Step 1", secondPreview: "Other 1", elapsed: 10)
+        // Signed in with fresh <24h AccountAttentionSnapshot -> never reloads widget timelines.
+        let signedInGate = SyncService.shouldReloadWidgetTimelines(
+            for: base,
+            previousSignature: nil,
+            isSignedIn: true,
+            attentionSnapshot: freshAccount,
+            now: now
+        )
+        XCTAssertFalse(signedInGate.shouldReload)
+
+        // Signed out (or stale >24h account snapshot) -> reloads on first write.
+        let initial = SyncService.shouldReloadWidgetTimelines(
+            for: base,
+            previousSignature: nil,
+            isSignedIn: false,
+            attentionSnapshot: nil,
+            now: now
+        )
+        XCTAssertTrue(initial.shouldReload)
+
+        // Elapsed seconds and non-lead preview churn do NOT trigger a widget reload.
+        let noisyTick = makeWorkspace(leadPreview: "Step 1", secondPreview: "Other 999", elapsed: 75)
+        let afterNoise = SyncService.shouldReloadWidgetTimelines(
+            for: noisyTick,
+            previousSignature: initial.nextSignature,
+            isSignedIn: false,
+            attentionSnapshot: nil,
+            now: now
+        )
+        XCTAssertFalse(afterNoise.shouldReload)
+
+        // Lead running agent preview change DOES still reload in signed-out / stale fallback.
+        let leadTick = makeWorkspace(leadPreview: "Step 2", secondPreview: "Other 999", elapsed: 76)
+        let afterLeadChange = SyncService.shouldReloadWidgetTimelines(
+            for: leadTick,
+            previousSignature: initial.nextSignature,
+            lastReloadedAt: initial.nextReloadedAt,
+            isSignedIn: true,
+            attentionSnapshot: staleAccount,
+            now: now
+        )
+        XCTAssertTrue(afterLeadChange.shouldReload)
+
+        // Switching to an active account feed clears cached fallback signature so
+        // the first fallback write after expiry/sign-out reloads even with identical content.
+        let duringAccountFeed = SyncService.shouldReloadWidgetTimelines(
+            for: base,
+            previousSignature: initial.nextSignature,
+            lastReloadedAt: initial.nextReloadedAt,
+            isSignedIn: true,
+            attentionSnapshot: freshAccount,
+            now: now
+        )
+        XCTAssertFalse(duringAccountFeed.shouldReload)
+        XCTAssertNil(duringAccountFeed.nextSignature)
+        XCTAssertNil(duringAccountFeed.nextReloadedAt)
+        let firstAfterExpiry = SyncService.shouldReloadWidgetTimelines(
+            for: base,
+            previousSignature: duringAccountFeed.nextSignature,
+            lastReloadedAt: duringAccountFeed.nextReloadedAt,
+            isSignedIn: true,
+            attentionSnapshot: staleAccount,
+            now: now
+        )
+        XCTAssertTrue(firstAfterExpiry.shouldReload)
+
+        // Freshness restoration: identical content skips inside 90s, reloads past 90s.
+        let withinFreshWindow = now.addingTimeInterval(60)
+        let freshIdentical = makeWorkspace(
+            leadPreview: "Step 1",
+            secondPreview: "Other 1",
+            elapsed: 70,
+            generatedAt: withinFreshWindow
+        )
+        let withinWindowDecision = SyncService.shouldReloadWidgetTimelines(
+            for: freshIdentical,
+            previousSignature: initial.nextSignature,
+            lastReloadedAt: initial.nextReloadedAt,
+            isSignedIn: false,
+            attentionSnapshot: nil,
+            now: withinFreshWindow
+        )
+        XCTAssertFalse(withinWindowDecision.shouldReload)
+
+        let pastStaleThreshold = now.addingTimeInterval(95)
+        let restoredFresh = makeWorkspace(
+            leadPreview: "Step 1",
+            secondPreview: "Other 1",
+            elapsed: 105,
+            generatedAt: pastStaleThreshold
+        )
+        let restoredDecision = SyncService.shouldReloadWidgetTimelines(
+            for: restoredFresh,
+            previousSignature: withinWindowDecision.nextSignature,
+            lastReloadedAt: withinWindowDecision.nextReloadedAt,
+            isSignedIn: false,
+            attentionSnapshot: nil,
+            now: pastStaleThreshold
+        )
+        XCTAssertTrue(restoredDecision.shouldReload)
+        XCTAssertEqual(restoredDecision.nextReloadedAt, pastStaleThreshold)
+    }
+
+    func testRosterDeltaAndLiveMetaOnlyMatchBruteForceActivityOrderAcrossThousandDeltas() {
+        // Deterministic SplitMix64 PRNG so this 1,000-delta property check is reproducible.
+        var rngState: UInt64 = 0xD00D_F00D_1234_5678
+        func nextRand() -> UInt64 {
+            rngState &+= 0x9E37_79B9_7F4A_7C15
+            var z = rngState
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+
+        let baseEpoch: TimeInterval = 1_765_000_000
+        let iso = ISO8601DateFormatter()
+        func ts(_ offsetSeconds: Int) -> String {
+            iso.string(from: Date(timeIntervalSince1970: baseEpoch + Double(offsetSeconds)))
+        }
+
+        let projectCount = 8
+        let chatsPerProject = 12
+        var current: [RemoteRosterProject] = (0..<projectCount).map { p in
+            let pid = "proj-\(p)"
+            let chats: [RemoteRosterChat] = (0..<chatsPerProject).map { c in
+                RemoteRosterChat(
+                    id: "\(pid)-chat-\(c)",
+                    laneId: "\(pid)-lane-\(c % 3)",
+                    chatSessionId: nil,
+                    title: "Chat \(c)",
+                    provider: "claude",
+                    model: "claude-opus",
+                    toolType: "claude-chat",
+                    status: c % 4 == 0 ? .running : .idle,
+                    awaitingInput: false,
+                    pinned: nil,
+                    archived: nil,
+                    lastActivityAt: ts((p * 100) + (c * 7)),
+                    preview: "initial"
+                )
+            }
+            return RemoteRosterProject(
+                projectId: pid,
+                rootPath: "/repo/\(pid)",
+                displayName: "Project \(p)",
+                iconDataUrl: nil,
+                lastOpenedAt: ts(p * 10),
+                booted: true,
+                runningCount: 3,
+                attentionCount: 0,
+                lanes: (0..<3).map {
+                    RemoteRosterLane(
+                        id: "\(pid)-lane-\($0)",
+                        name: "lane \($0)",
+                        color: nil,
+                        icon: nil,
+                        laneType: "worktree",
+                        branchRef: "main"
+                    )
+                },
+                chats: chats
+            )
+        }
+
+        func bruteForceChatOrder(_ chats: [RemoteRosterChat]) -> [String] {
+            chats.enumerated()
+                .sorted { lhs, rhs in
+                    let lAt = lhs.element.lastActivityAt ?? ""
+                    let rAt = rhs.element.lastActivityAt ?? ""
+                    if lAt != rAt { return lAt > rAt }
+                    return lhs.offset < rhs.offset
+                }
+                .map(\.element.id)
+        }
+
+        func bruteForceActivityOrder(_ projects: [RemoteRosterProject]) -> [String] {
+            bruteForceChatOrder(projects.flatMap(\.chats))
+        }
+
+        var seq = 1
+        var clockOffset = 2_000
+        for step in 0..<1_000 {
+            seq += 1
+            let pIndex = Int(nextRand() % UInt64(projectCount))
+            let cIndex = Int(nextRand() % UInt64(chatsPerProject))
+            let project = current[pIndex]
+            var patchedChat = project.chats[cIndex]
+            patchedChat.preview = "delta-\(step)"
+
+            let mode = Int(nextRand() % 5)
+            switch mode {
+            case 0:
+                // Preview-only change (same timestamp): must be liveMetaOnly.
+                break
+            case 1:
+                // Advance timestamp to newest: flips order unless already #1.
+                clockOffset += 5
+                patchedChat.lastActivityAt = ts(clockOffset)
+            case 2:
+                // Small timestamp nudge that may or may not cross a neighbor.
+                let delta = Int(nextRand() % 40) - 20
+                let base = (RemoteRosterTimestamp.parseDate(patchedChat.lastActivityAt)?.timeIntervalSince1970 ?? baseEpoch)
+                patchedChat.lastActivityAt = iso.string(from: Date(timeIntervalSince1970: base + Double(delta)))
+            case 3:
+                // Status change -> structural change, NEVER liveMetaOnly.
+                patchedChat.status = patchedChat.status == .running ? .idle : .running
+            default:
+                // Equal-timestamp tie case.
+                let otherProject = current[Int(nextRand() % UInt64(projectCount))]
+                patchedChat.lastActivityAt = otherProject.chats[Int(nextRand() % UInt64(chatsPerProject))].lastActivityAt
+            }
+
+            let deltaPayload = RemoteRosterDeltaPayload(
+                seq: seq,
+                changed: nil,
+                removed: nil,
+                patched: [
+                    RemoteRosterProjectPatch(
+                        projectId: project.projectId,
+                        head: nil,
+                        chats: [patchedChat],
+                        removedChatIds: nil,
+                        order: nil
+                    )
+                ]
+            )
+            guard case let .applied(next, appliedSeq) = rosterApplyDelta(
+                current: current,
+                currentSeq: seq - 1,
+                delta: deltaPayload
+            ) else {
+                XCTFail("expected .applied at step \(step)")
+                return
+            }
+            XCTAssertEqual(appliedSeq, seq)
+            let optimizedLiveMetaOnly = rosterChangeIsLiveMetaOnly(previous: current, next: next)
+
+            // Independent reference projection mirroring RemoteRosterChat's structural fields
+            // (without accessing `fileprivate withoutLiveMeta` across module files).
+            func referenceStructuralProjection(_ chat: RemoteRosterChat) -> RemoteRosterChat {
+                var copy = chat
+                copy.preview = nil
+                if copy.lifecycleUpdatedAt != nil { copy.lastActivityAt = nil }
+                return copy
+            }
+
+            let structuralSame = { () -> Bool in
+                guard current.count == next.count else { return false }
+                for (a, b) in zip(current, next) {
+                    if a.projectId != b.projectId || a.chats.count != b.chats.count { return false }
+                    var headA = a; var headB = b
+                    headA.chats = []; headB.chats = []
+                    if headA != headB { return false }
+                    for (ca, cb) in zip(a.chats, b.chats) {
+                        if ca.id != cb.id || referenceStructuralProjection(ca) != referenceStructuralProjection(cb) { return false }
+                    }
+                    if bruteForceChatOrder(a.chats) != bruteForceChatOrder(b.chats) { return false }
+                }
+                return true
+            }()
+            let expectedLiveMetaOnly = structuralSame && (bruteForceActivityOrder(current) == bruteForceActivityOrder(next))
+            XCTAssertEqual(
+                optimizedLiveMetaOnly,
+                expectedLiveMetaOnly,
+                "liveMetaOnly diverged at step \(step) (mode \(mode))"
+            )
+            current = next
+        }
+    }
 }

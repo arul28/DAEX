@@ -47,6 +47,7 @@ final class MachineConnection {
   private(set) var phase: Phase = .idle
   private(set) var rosterProjects: [RemoteRosterProject]
   private(set) var rosterRevision = 0
+  private(set) var liveMetaRevision = 0
   /// Older chats the user loaded per project id (`rosterChatPagesV1`), beyond
   /// the roster's head rows. Not persisted; a full snapshot drops them.
   private(set) var rosterOlderChats: [String: RosterOlderChats] = [:]
@@ -115,8 +116,14 @@ final class MachineConnection {
   private var compressionThresholdBytes = syncApplicationCompressionThresholdBytes
   private var chunkedEnvelopes = false
   private var maxFrameBytes = syncDefaultMaxFrameBytes
+  private static var nextIncarnation: UInt64 = 0
+  /// Monotonic incarnation unique to this `MachineConnection` instance so
+  /// recreating a connection under the same `machineKey` never aliases an old
+  /// `rosterRevision`.
+  let incarnation: UInt64
   private var rosterSeq: Int?
   private var rosterPersistTask: Task<Void, Never>?
+  private var rosterPersistDirty = false
   private var heartbeatTask: Task<Void, Never>?
   private var lastInboundUptime: TimeInterval = 0
   private var consecutiveFailures = 0
@@ -190,6 +197,8 @@ final class MachineConnection {
     syncService: SyncService,
     registry: ChatThreadRegistry
   ) {
+    Self.nextIncarnation &+= 1
+    self.incarnation = Self.nextIncarnation
     self.machineKey = machineKey
     self.profile = profile
     self.syncService = syncService
@@ -234,12 +243,18 @@ final class MachineConnection {
   }
 
   /// Stop and close the socket. `clearAttention` lets a user retry a machine
-  /// that needed attention.
-  func stop(reason: String, clearAttention: Bool = false) {
+  /// that needed attention. Ordinary disconnects/backgrounding flush any
+  /// pending coalesced roster save so recent updates survive offline relaunch;
+  /// sign-out and machine removal pass `discardPendingRoster: true`.
+  func stop(reason: String, clearAttention: Bool = false, discardPendingRoster: Bool = false) {
     generation &+= 1
     runTask?.cancel()
     runTask = nil
-    discardPendingRosterSave()
+    if discardPendingRoster {
+      discardPendingRosterSave()
+    } else {
+      flushPendingRosterSave()
+    }
     waitingToRetry = false
     closeSocket(reason: reason)
     if clearAttention {
@@ -556,68 +571,128 @@ final class MachineConnection {
   // MARK: - Receive
 
   private func receiveLoop(for task: URLSessionWebSocketTask, generation loopGeneration: UInt64) async {
-    while socket === task, generation == loopGeneration, !Task.isCancelled {
-      let message: URLSessionWebSocketTask.Message
-      do {
-        message = try await task.receive()
-      } catch {
-        if socket === task {
-          let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-          machineConnectionLog.notice(
-            "fleet socket closed machine=\(self.machineKey, privacy: .public) code=\(task.closeCode.rawValue) reason=\(reason, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
-          )
-          if heartbeatClosedSocket !== task { SyncLiveDropReport.report(
-            connection: "fleet",
-            routeKind: liveRouteKind,
-            closeCode: syncWebSocketCloseCode(task),
-            connectionAgeSeconds: liveSinceUptime.map { ProcessInfo.processInfo.systemUptime - $0 },
-            error: error
-          ) }
+    let workerTask = Task.detached(priority: .utility) { [weak self] in
+      let decoder = JSONDecoder()
+      let chunkBox = SyncReceiveChunkAssemblerBox()
+      defer { chunkBox.cancel() }
+      while !Task.isCancelled {
+        let message: URLSessionWebSocketTask.Message
+        do {
+          message = try await task.receive()
+        } catch {
+          await self?.handleReceiveSocketError(error, task: task, generation: loopGeneration)
+          return
         }
-        return
-      }
-      guard socket === task, generation == loopGeneration else { return }
-      var binaryFrame: Data?
-      let text: String
-      switch message {
-      case .string(let value):
-        text = value
-      case .data(let data):
-        if SyncBinaryFrame.isBinaryFrame(data) {
-          binaryFrame = data
+        var binaryFrame: Data?
+        let text: String
+        switch message {
+        case .string(let value):
+          text = value
+        case .data(let data):
+          if SyncBinaryFrame.isBinaryFrame(data) {
+            binaryFrame = data
+            text = ""
+          } else {
+            text = String(decoding: data, as: UTF8.self)
+          }
+        @unknown default:
           text = ""
-        } else {
-          text = String(decoding: data, as: UTF8.self)
         }
-      @unknown default:
-        text = ""
-      }
-      lastInboundUptime = ProcessInfo.processInfo.systemUptime
-      // `receiveLoop` only runs after `hello_ok` has already completed in
-      // `dialFleetConnection`. Keep a zero-allocation prefilter for any stray
-      // relay control frame so normal traffic never calls `JSONSerialization`
-      // on `@MainActor` before `Task.detached` decodes it.
-      if binaryFrame == nil,
-         syncRelayTransportControl(fromText: text) != nil {
-        continue
-      }
-      do {
-        let frame = binaryFrame
-        let preprocessed = try await Task.detached(priority: .utility) {
-          if let frame { return try syncPreprocessIncomingData(frame) }
-          return try syncPreprocessIncoming(text)
-        }.value
-        guard socket === task, generation == loopGeneration else { return }
-        if let preprocessed {
-          await handle(preprocessed, generation: loopGeneration)
+        // `receiveLoop` only runs after `hello_ok` has already completed in
+        // `dialFleetConnection`. Record inbound activity before dropping stray
+        // relay control frames so heartbeat silence checks see the live link.
+        if binaryFrame == nil,
+           syncRelayTransportControl(fromText: text) != nil {
+          let keepGoing = await self?.noteInboundActivity(task: task, generation: loopGeneration) ?? false
+          if !keepGoing { return }
+          continue
         }
-      } catch {
-        machineConnectionLog.error(
-          "fleet frame failed machine=\(self.machineKey, privacy: .public) error=\(String(describing: error), privacy: .public)"
-        )
-        return
+        do {
+          switch try chunkBox.preprocess(
+            binaryFrame: binaryFrame,
+            text: text,
+            decoder: decoder,
+            discardNestedDecodeErrors: true
+          ) {
+          case .envelope(let preprocessed):
+            let keepGoing = await self?.deliverPreprocessedFrame(
+              preprocessed,
+              task: task,
+              generation: loopGeneration
+            ) ?? false
+            if !keepGoing { return }
+          case .bufferedOrDroppedChunk:
+            // Validated partial chunk or unreadable inner nested envelope:
+            // record live wire traffic and continue reading.
+            let keepGoing = await self?.noteInboundActivity(task: task, generation: loopGeneration) ?? false
+            if !keepGoing { return }
+            continue
+          case .ignored:
+            continue
+          }
+        } catch {
+          await self?.handleReceiveDecodeError(error, task: task, generation: loopGeneration)
+          return
+        }
       }
     }
+    await withTaskCancellationHandler {
+      await workerTask.value
+    } onCancel: {
+      workerTask.cancel()
+    }
+  }
+
+  private func handleReceiveSocketError(
+    _ error: Error,
+    task: URLSessionWebSocketTask,
+    generation loopGeneration: UInt64
+  ) {
+    guard socket === task, generation == loopGeneration else { return }
+    let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    machineConnectionLog.notice(
+      "fleet socket closed machine=\(self.machineKey, privacy: .public) code=\(task.closeCode.rawValue) reason=\(reason, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+    )
+    if heartbeatClosedSocket !== task {
+      SyncLiveDropReport.report(
+        connection: "fleet",
+        routeKind: liveRouteKind,
+        closeCode: syncWebSocketCloseCode(task),
+        connectionAgeSeconds: liveSinceUptime.map { ProcessInfo.processInfo.systemUptime - $0 },
+        error: error
+      )
+    }
+  }
+
+  private func handleReceiveDecodeError(
+    _ error: Error,
+    task: URLSessionWebSocketTask,
+    generation loopGeneration: UInt64
+  ) {
+    guard socket === task, generation == loopGeneration else { return }
+    machineConnectionLog.error(
+      "fleet frame failed machine=\(self.machineKey, privacy: .public) error=\(String(describing: error), privacy: .public)"
+    )
+  }
+
+  private func noteInboundActivity(
+    task: URLSessionWebSocketTask,
+    generation loopGeneration: UInt64
+  ) -> Bool {
+    guard socket === task, generation == loopGeneration else { return false }
+    lastInboundUptime = ProcessInfo.processInfo.systemUptime
+    return true
+  }
+
+  private func deliverPreprocessedFrame(
+    _ pre: SyncPreprocessedEnvelope,
+    task: URLSessionWebSocketTask,
+    generation loopGeneration: UInt64
+  ) async -> Bool {
+    guard socket === task, generation == loopGeneration else { return false }
+    lastInboundUptime = ProcessInfo.processInfo.systemUptime
+    await handle(pre, generation: loopGeneration)
+    return socket === task && generation == loopGeneration
   }
 
   private func handle(_ pre: SyncPreprocessedEnvelope, generation frameGeneration: UInt64) async {
@@ -662,14 +737,18 @@ final class MachineConnection {
         let message = dict["message"] as? String ?? "Remote command rejected."
         resolve(requestId: pre.requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: [NSLocalizedDescriptionKey: message])))
       }
-    case "command_result", "chat_history", "chat_tool_result", "file_response", "relay_reauthorize_result",
+    case "command_result", "chat_history", "chat_history_page", "chat_tool_result", "file_response", "relay_reauthorize_result",
          "project_set_icon_result", "roster_chats", "terminal_snapshot", "terminal_history",
          // The project actions Start on and Add project send to a computer
          // that is not the primary.
          "project_browse_result", "project_default_parent_dir", "project_open_result",
          "project_create_result", "project_clone_result", "project_forget_result",
          "project_list_my_github_repos_result":
-      resolve(requestId: pre.requestId, result: .success(payload))
+      if case let .chatHistoryPage(decodedPage) = pre.decodedHotPayload {
+        resolve(requestId: pre.requestId, result: .success(decodedPage))
+      } else {
+        resolve(requestId: pre.requestId, result: .success(payload))
+      }
     case "terminal_data":
       handleTerminalData(payload)
     case "terminal_exit":
@@ -677,25 +756,52 @@ final class MachineConnection {
     case "terminal_input_ack":
       if let dict = payload as? [String: Any] { terminalStream.handleAcknowledgement(dict) }
     case "roster_snapshot":
-      // Decoded off the main actor: a full roster is large enough to hang the
-      // app. The receive loop awaits each frame, so ordering holds.
-      let snapshot = await machineConnectionDecodeOffMain(payload, as: RemoteRosterSnapshotPayload.self)
-      guard let snapshot, generation == frameGeneration else { return }
-      applyRosterSnapshot(snapshot)
+      if case let .rosterSnapshot(snapshot) = pre.decodedHotPayload {
+        applyRosterSnapshot(snapshot)
+      } else {
+        // Legacy fallback when frame bypassed single-pass hot decode.
+        let snapshot = await machineConnectionDecodeOffMain(payload, as: RemoteRosterSnapshotPayload.self)
+        guard let snapshot, generation == frameGeneration else { return }
+        applyRosterSnapshot(snapshot)
+      }
     case "roster_delta":
-      let delta = await machineConnectionDecodeOffMain(payload, as: RemoteRosterDeltaPayload.self)
-      guard let delta, generation == frameGeneration else { return }
-      applyRosterDelta(delta)
-    case "chat_subscribe" where BotChatStreams.shared.claims(payload, machineKey: machineKey),
-         "chat_event" where BotChatStreams.shared.claims(payload, machineKey: machineKey):
-      // A scout's chat: its stream owns the answer and the rows.
-      await BotChatStreams.shared.receive(type: pre.type, payload: payload, machineKey: machineKey, generation: frameGeneration)
+      if case let .rosterDelta(delta) = pre.decodedHotPayload {
+        applyRosterDelta(delta)
+      } else {
+        let delta = await machineConnectionDecodeOffMain(payload, as: RemoteRosterDeltaPayload.self)
+        guard let delta, generation == frameGeneration else { return }
+        applyRosterDelta(delta)
+      }
+    case "chat_subscribe":
+      if case let .chatSubscribe(frame) = pre.decodedHotPayload {
+        if BotChatStreams.shared.claims(sessionId: frame.sessionId, machineKey: machineKey) {
+          if let dict = (try? JSONSerialization.jsonObject(with: frame.rawData)) as? [String: Any] {
+            await BotChatStreams.shared.receive(type: pre.type, payload: dict, machineKey: machineKey, generation: frameGeneration)
+          }
+        } else {
+          applyDecodedChatSnapshot(frame)
+        }
+      } else if BotChatStreams.shared.claims(payload, machineKey: machineKey) {
+        await BotChatStreams.shared.receive(type: pre.type, payload: payload, machineKey: machineKey, generation: frameGeneration)
+      } else {
+        await handleChatSnapshot(payload, generation: frameGeneration)
+      }
+    case "chat_event":
+      if case let .chatEvent(frame) = pre.decodedHotPayload {
+        if BotChatStreams.shared.claims(sessionId: frame.sessionId, machineKey: machineKey) {
+          if let dict = (try? JSONSerialization.jsonObject(with: frame.liveEvent.raw)) as? [String: Any] {
+            await BotChatStreams.shared.receive(type: pre.type, payload: dict, machineKey: machineKey, generation: frameGeneration)
+          }
+        } else {
+          applyDecodedChatEvent(frame)
+        }
+      } else if BotChatStreams.shared.claims(payload, machineKey: machineKey) {
+        await BotChatStreams.shared.receive(type: pre.type, payload: payload, machineKey: machineKey, generation: frameGeneration)
+      } else {
+        await handleChatEvent(payload, generation: frameGeneration)
+      }
     case "bots_event":
       BotsStore.shared.handleEvent(payload)
-    case "chat_subscribe":
-      await handleChatSnapshot(payload, generation: frameGeneration)
-    case "chat_event":
-      await handleChatEvent(payload, generation: frameGeneration)
     case "macDesktop.streamRecord":
       await syncService?.receiveRemoteMacDesktopRecord(
         payload, machineKey: machineKey,
@@ -1262,34 +1368,46 @@ final class MachineConnection {
       send(type: "roster_subscribe", requestId: nil, payload: [:])
     case .dropped:
       break
-    case let .applied(projects, seq):
+    case let .applied(next, seq):
       rosterSeq = seq
-      let byId = Dictionary(projects.map { ($0.projectId, $0) }, uniquingKeysWith: { first, _ in first })
-      // Keep the previous order stable; new projects go last.
-      var next: [RemoteRosterProject] = rosterProjects.compactMap { byId[$0.projectId] }
-      let known = Set(next.map(\.projectId))
-      next.append(contentsOf: projects.filter { !known.contains($0.projectId) })
+      let changedProjectIds = delta.touchedProjectIds
       let delivered = delta.deliveredChatRows(in: next)
       RosterChatLiveMetaStore.shared.ingest(delivered)
-      if next != rosterProjects {
+      if rosterDeltaChangesContent(changedProjectIds, next: next) {
         // A streaming chat's preview or activity time alone: keep the rows
-        // without a revision or a fleet rebuild (`MachineFleet.machines`
+        // without a structural revision or a fleet rebuild (`MachineFleet.machines`
         // publishes on it). Those rows read the fields from
         // `RosterChatLiveMetaStore`, fed above.
         let liveMetaOnly = rosterChangeIsLiveMetaOnly(
           previous: rosterProjects,
           next: next,
-          changedProjectIds: delta.touchedProjectIds
+          changedProjectIds: changedProjectIds
         )
         rosterProjects = next
         schedulePersistRoster()
-        if !liveMetaOnly {
+        if liveMetaOnly {
+          liveMetaRevision &+= 1
+        } else {
           rosterRevision &+= 1
           onChange?()
         }
       }
       applyRosterFreshness(delivered)
     }
+  }
+
+  private func rosterDeltaChangesContent(
+    _ changedProjectIds: Set<String>,
+    next: [RemoteRosterProject]
+  ) -> Bool {
+    guard next.count == rosterProjects.count,
+          next.map(\.projectId) == rosterProjects.map(\.projectId)
+    else { return true }
+    guard !changedProjectIds.isEmpty else { return false }
+    for (index, project) in next.enumerated() where changedProjectIds.contains(project.projectId) {
+      if rosterProjects[index] != project { return true }
+    }
+    return false
   }
 
   private func applyRosterFreshness(_ projects: [RemoteRosterProject]) {
@@ -1316,21 +1434,49 @@ final class MachineConnection {
   func discardPendingRosterSave() {
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
+  }
+
+  /// Flushes any pending coalesced roster save on ordinary app backgrounding so
+  /// an offline relaunch still sees recent project updates.
+  func flushPendingRosterSave() {
+    guard rosterPersistDirty || rosterPersistTask != nil else { return }
+    rosterPersistTask?.cancel()
+    rosterPersistTask = nil
+    rosterPersistDirty = false
+    guard let key = rosterCacheKey else { return }
+    if let data = try? JSONEncoder().encode(rosterProjects) {
+      ADESharedContainer.defaults.set(data, forKey: key)
+    }
   }
 
   private func schedulePersistRoster() {
-    rosterPersistTask?.cancel()
     guard let key = rosterCacheKey else { return }
-    let snapshot = rosterProjects
-    rosterPersistTask = Task { @MainActor in
-      try? await Task.sleep(nanoseconds: 600_000_000)
-      guard !Task.isCancelled else { return }
-      // Encode off `@MainActor` so fleet roster updates never hitch UI scrolling.
-      let encoded = await Task.detached(priority: .utility) {
-        try? JSONEncoder().encode(snapshot)
-      }.value
-      guard !Task.isCancelled, let data = encoded else { return }
-      ADESharedContainer.defaults.set(data, forKey: key)
+    rosterPersistDirty = true
+    // Leading-window 3s coalescing: keep the active window's deadline running
+    // during sustained delta streams so offline state advances periodically,
+    // encode off `@MainActor`, and serialize the final generation/cancellation
+    // check with the UserDefaults write on `@MainActor`.
+    guard rosterPersistTask == nil else { return }
+    rosterPersistTask = Task { @MainActor [weak self] in
+      while let self, !Task.isCancelled, self.rosterPersistDirty {
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        guard !Task.isCancelled, self.rosterPersistDirty else { break }
+        let snapshot = self.rosterProjects
+        let accountGeneration = self.syncService?.accountDataGeneration
+        self.rosterPersistDirty = false
+        let data = await Task.detached(priority: .utility) {
+          try? JSONEncoder().encode(snapshot)
+        }.value
+        guard !Task.isCancelled,
+              let data,
+              accountGeneration == self.syncService?.accountDataGeneration
+        else { break }
+        ADESharedContainer.defaults.set(data, forKey: key)
+      }
+      if let self, !Task.isCancelled {
+        self.rosterPersistTask = nil
+      }
     }
   }
 
@@ -1475,6 +1621,98 @@ final class MachineConnection {
         self.registry.markSnapshotStalled(key, message: nil)
       }
       self.onChange?()
+    }
+  }
+
+  private func applyDecodedChatSnapshot(_ frame: SyncDecodedChatSubscribeFrame) {
+    let sessionId = frame.sessionId
+    let rawEventCount = frame.rawEventCount
+    guard supportsChatStreaming else {
+      noteSnapshotDropped(sessionId: sessionId, reason: "noChatStreaming", rawEventCount: rawEventCount)
+      return
+    }
+    guard chatScopes[sessionId] != nil else {
+      noteSnapshotDropped(sessionId: sessionId, reason: "notSubscribed", rawEventCount: rawEventCount)
+      return
+    }
+    if let unavailable = frame.unavailable {
+      let code = unavailable.code ?? "unknown"
+      let message = unavailable.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+      CrashReporting.breadcrumb("chat.stream", message: "fleet chat_subscribe unavailable", data: [
+        "machine": machineKey,
+        "session": sessionId,
+        "code": code,
+      ])
+      chatStreamTraces[sessionId, default: ChatStreamTrace()].unavailableCode = code
+      pendingSnapshotSessionIds.remove(sessionId)
+      snapshotWatchdogs.removeValue(forKey: sessionId)?.cancel()
+      stalledChatSessionIds.insert(sessionId)
+      if let key = chatThreadKey(sessionId: sessionId) {
+        registry.markSnapshotStalled(key, message: message?.isEmpty == false ? message : nil)
+      }
+      onChange?()
+      return
+    }
+    guard var decoded = frame.snapshot else {
+      noteSnapshotDropped(sessionId: sessionId, reason: "decodeFailed", rawEventCount: rawEventCount)
+      return
+    }
+    decoded.hostSupportsChatLogV2 = supportsChatLogV2
+    guard let key = chatThreadKey(sessionId: sessionId) else {
+      noteSnapshotDropped(sessionId: sessionId, reason: "unsubscribedDuringDecode", rawEventCount: rawEventCount)
+      return
+    }
+    var trace = chatStreamTraces[sessionId, default: ChatStreamTrace()]
+    trace.noteSnapshotApplied(
+      rawEventCount: rawEventCount,
+      decodedEventCount: decoded.events.count,
+      resumed: decoded.resumed,
+      gap: decoded.gap
+    )
+    chatStreamTraces[sessionId] = trace
+    CrashReporting.breadcrumb("chat.stream", message: "fleet chat_subscribe ack", data: [
+      "machine": machineKey,
+      "session": sessionId,
+      "rawEvents": String(rawEventCount),
+      "decodedEvents": String(decoded.events.count),
+      "resumed": String(decoded.resumed),
+      "resumeKind": decoded.resumeKind ?? "nil",
+      "gap": String(decoded.gap),
+      "truncated": String(decoded.truncated),
+    ])
+    registry.routeSnapshot(decoded, key: key)
+    pendingSnapshotSessionIds.remove(sessionId)
+    snapshotWatchdogs.removeValue(forKey: sessionId)?.cancel()
+    stalledChatSessionIds.remove(sessionId)
+    if !decoded.resumed || decoded.resumeKind == "sequence" {
+      chatLastSeq.removeValue(forKey: sessionId)
+    }
+  }
+
+  private func applyDecodedChatEvent(_ frame: SyncDecodedChatEventFrame) {
+    guard supportsChatStreaming else { return }
+    let sessionId = frame.sessionId
+    guard chatScopes[sessionId] != nil else {
+      chatStreamTraces[sessionId]?.liveEventsDropped += 1
+      return
+    }
+    if let seq = frame.seq, let lastSeq = chatLastSeq[sessionId], seq <= lastSeq {
+      chatStreamTraces[sessionId, default: ChatStreamTrace()].liveEventsDroppedAsOld += 1
+      return
+    }
+    guard let key = chatThreadKey(sessionId: sessionId) else {
+      chatStreamTraces[sessionId, default: ChatStreamTrace()].liveEventsDropped += 1
+      return
+    }
+    chatStreamTraces[sessionId, default: ChatStreamTrace()].noteLiveEvent()
+    if let seq = frame.seq { chatLastSeq[sessionId] = seq }
+    registry.routeLive(frame.liveEvent, key: key)
+    let typeName = frame.liveEvent.envelope.event.typeName
+    if typeName == "session_meta_updated" || typeName == "system_notice" {
+      if let dict = (try? JSONSerialization.jsonObject(with: frame.liveEvent.raw)) as? [String: Any] {
+        syncService?.applyChatSessionMetaModeUpdateIfNeeded(envelope: frame.liveEvent.envelope, rawPayload: dict)
+        syncService?.applyCrossMachineHandoffNoticeIfNeeded(sessionId: sessionId, rawPayload: dict)
+      }
     }
   }
 
@@ -1680,6 +1918,12 @@ final class MachineConnection {
   }
 
   private func decodeOlderPage(_ raw: Any, sessionId: String) async throws -> ChatThreadOlderPageInput {
+    if var alreadyDecoded = raw as? ChatThreadOlderPageInput {
+      if alreadyDecoded.sessionId.isEmpty {
+        alreadyDecoded.sessionId = sessionId
+      }
+      return alreadyDecoded
+    }
     let decoded = await Task.detached(priority: .userInitiated) {
       chatThreadDecodeOlderPage(raw, requestedSessionId: sessionId)
     }.value

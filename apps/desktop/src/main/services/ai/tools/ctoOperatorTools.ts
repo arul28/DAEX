@@ -43,7 +43,7 @@ import {
 } from "../../cto/ctoProofShare";
 import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
-import { z } from "zod";
+import { z, type ZodType } from "zod";
 import { getModelById, resolveModelDescriptor, resolveChatProviderForDescriptor } from "../../../../shared/modelRegistry";
 import type {
   AgentChatCreateArgs,
@@ -744,6 +744,197 @@ export type CtoOperatorTool = Tool & {
 };
 
 export type CtoOperatorToolMap = Record<string, CtoOperatorTool>;
+
+/**
+ * Dispatcher tool added by {@link filterCtoCompactAdvertisedTools} so models on
+ * 128-tool-capped or non-ToolSearch providers can invoke any unloaded extension
+ * tool by name without registering all 155 schemas upfront.
+ */
+export const CTO_CALL_TOOL_NAME = "callCtoTool";
+
+/**
+ * Repository-write stubs that unconditionally throw `CTO_REPOSITORY_WRITE_REFUSED`.
+ * Kept in {@link createCtoOperatorTools} so direct calls and existing refusal
+ * tests still receive the explicit refusal, but omitted from compact advertised
+ * tool catalogs and `loadCtoTools` listings so they do not burn tool slots.
+ */
+export const CTO_ALWAYS_REFUSED_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "gitCommit",
+  "gitPush",
+  "gitPull",
+  "gitUndoLastHeadChange",
+  "gitRedoLastHeadChange",
+  "gitCheckoutBranch",
+  "gitStashPush",
+  "gitStashPop",
+  "gitRebaseContinue",
+  "gitRebaseAbort",
+  "gitMergeAbort",
+  "applyConflictProposal",
+  "undoConflictProposal",
+]);
+
+function compactJsonSchemaNode(node: unknown, depth = 0): unknown {
+  if (Array.isArray(node)) return node.map((item) => compactJsonSchemaNode(item, depth + 1));
+  if (!isRecord(node)) return node;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "$schema") continue;
+    if (key === "additionalProperties" && typeof value === "boolean") continue;
+    if (key === "properties" && isRecord(value)) {
+      const entries = Object.entries(value).map(([prop, child]) => [prop, compactJsonSchemaNode(child, depth + 1)] as const);
+      if (depth > 0 && entries.length === 0) continue;
+      out.properties = Object.fromEntries(entries);
+      continue;
+    }
+    out[key] = compactJsonSchemaNode(value, depth + 1);
+  }
+  return out;
+}
+
+/** Compact JSON Schema for a CTO tool's input contract (returned by `loadCtoTools`). */
+function compactJsonSchemaForCtoTool(
+  inputSchema: Tool["inputSchema"],
+  options?: { toolName?: string; logger?: Pick<CtoOperatorToolDeps["logger"], "warn"> },
+): Record<string, unknown> {
+  try {
+    const raw = z.toJSONSchema(inputSchema as ZodType, { unrepresentable: "any" });
+    const compacted = compactJsonSchemaNode(raw);
+    return isRecord(compacted) ? compacted : { type: "object" };
+  } catch (error) {
+    const toolName = options?.toolName ?? "unknown";
+    if (options?.logger) {
+      options.logger.warn("cto.tool_schema_compact_failed", {
+        toolName,
+        error: getErrorMessage(error),
+      });
+    } else {
+      console.warn(`[cto] failed to compact JSON schema for ${toolName}: ${getErrorMessage(error)}`);
+    }
+    return { type: "object" };
+  }
+}
+
+export type CtoCompactAdvertisedToolsOptions = {
+  /**
+   * Optional hard cap on the number of advertised tools returned (including
+   * `callCtoTool`). Always keeps non-refused `core` tools and `callCtoTool`;
+   * loaded extension packs are included most-recently-loaded first while they
+   * fit, and any remaining extension tools stay callable via `callCtoTool`.
+   */
+  maxTools?: number;
+};
+
+/**
+ * Compact advertised view of the CTO tool map for providers without native
+ * tool search or with strict tool-count caps (e.g. 128-tool APIs).
+ *
+ * - Omits the 13 always-refused repository-write stubs (they remain in the
+ *   runtime `tools` map so direct calls still return the refusal).
+ * - Advertises non-refused `core` tools (88) + non-refused `loadedPacks` tools
+ *   (bounded by `options.maxTools` when supplied).
+ * - Adds a single `callCtoTool` dispatcher that validates args against the
+ *   target tool's Zod schema and executes any runtime CTO tool by name, so
+ *   every one of the 155 CTO tools remains reachable at all times.
+ */
+export function filterCtoCompactAdvertisedTools(
+  tools: CtoOperatorToolMap,
+  loadedPacks: Iterable<CtoToolPack>,
+  options?: CtoCompactAdvertisedToolsOptions,
+): CtoOperatorToolMap {
+  const out: CtoOperatorToolMap = {};
+  for (const [name, definition] of Object.entries(tools)) {
+    if (CTO_ALWAYS_REFUSED_TOOL_NAMES.has(name)) continue;
+    if (definition.alwaysLoad || definition.pack === "core") {
+      out[name] = definition;
+    }
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(out, CTO_CALL_TOOL_NAME)) {
+    const callCtoToolSchema = z.object({
+      name: z.string().trim().min(1).describe("Exact DAEX operator tool name to execute."),
+      args: z.record(z.string(), z.unknown()).optional().describe("JSON object of arguments matching that tool's inputSchema (omit or pass {} when none)."),
+    });
+    const callCtoTool: CtoOperatorTool = {
+      pack: "core",
+      alwaysLoad: true,
+      description:
+        "Invoke any DAEX operator tool by name, including extension-pack tools omitted from this turn's direct tool list. "
+        + "Call loadCtoTools with no pack to list packs, or loadCtoTools({ pack }) to inspect exact tool names and inputSchema contracts.",
+      inputSchema: callCtoToolSchema,
+      budgetMs: (rawArgs: unknown) => {
+        const parsedOuter = callCtoToolSchema.safeParse(rawArgs);
+        if (!parsedOuter.success) return DEFAULT_ADE_TOOL_BUDGET_MS;
+        const { name, args } = parsedOuter.data;
+        if (name === CTO_CALL_TOOL_NAME || !Object.prototype.hasOwnProperty.call(tools, name)) {
+          return DEFAULT_ADE_TOOL_BUDGET_MS;
+        }
+        const target = tools[name]!;
+        if (typeof target.budgetMs === "function") {
+          const parsedInner = target.inputSchema.safeParse(args ?? {});
+          return parsedInner.success ? target.budgetMs(parsedInner.data) : DEFAULT_ADE_TOOL_BUDGET_MS;
+        }
+        return target.budgetMs ?? DEFAULT_ADE_TOOL_BUDGET_MS;
+      },
+      execute: async (rawArgs: unknown) => {
+        const parsedOuter = callCtoToolSchema.safeParse(rawArgs);
+        if (!parsedOuter.success) {
+          return { success: false, error: "Pass { name, args? } with a non-empty tool name." };
+        }
+        const { name, args } = parsedOuter.data;
+        if (name === CTO_CALL_TOOL_NAME || !Object.prototype.hasOwnProperty.call(tools, name)) {
+          return {
+            success: false,
+            error: `Unknown DAEX tool "${name}". Call loadCtoTools with no pack to list tool packs, or loadCtoTools({ pack }) to inspect tool names and input schemas.`,
+          };
+        }
+        const target = tools[name]!;
+        const parsedInner = target.inputSchema.safeParse(args ?? {});
+        if (!parsedInner.success) {
+          const issues = parsedInner.error.issues
+            .map((issue) => `${issue.path.length ? issue.path.join(".") : "args"}: ${issue.message}`)
+            .join("; ");
+          return {
+            success: false,
+            error: `Invalid arguments for ${name}: ${issues}`,
+            inputSchema: compactJsonSchemaForCtoTool(target.inputSchema, { toolName: name }),
+          };
+        }
+        try {
+          return await target.execute(parsedInner.data);
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
+        }
+      },
+    };
+    out[CTO_CALL_TOOL_NAME] = callCtoTool;
+  }
+
+  const requestedPacks: CtoToolPack[] = [];
+  for (const pack of loadedPacks) {
+    if (pack === "core" || requestedPacks.includes(pack)) continue;
+    requestedPacks.push(pack);
+  }
+  const maxTools = typeof options?.maxTools === "number" && Number.isFinite(options.maxTools) && options.maxTools > 0
+    ? Math.floor(options.maxTools)
+    : null;
+  const packOrder = maxTools === null ? requestedPacks : [...requestedPacks].reverse();
+  let count = Object.keys(out).length;
+  for (const pack of packOrder) {
+    const members = Object.entries(tools).filter(
+      ([name, definition]) =>
+        definition.pack === pack
+        && !CTO_ALWAYS_REFUSED_TOOL_NAMES.has(name)
+        && !Object.prototype.hasOwnProperty.call(out, name),
+    );
+    if (maxTools !== null && count + members.length > maxTools) continue;
+    for (const [name, definition] of members) {
+      out[name] = definition;
+      count += 1;
+    }
+  }
+  return out;
+}
 
 /** First sentence (or 180 chars) of a description — enough for ToolSearch to match on. */
 function summarizeToolDescription(description: string): string {
@@ -4819,8 +5010,12 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       }
       deps.onToolPackLoaded?.(pack);
       const members = Object.entries(tools)
-        .filter(([, definition]) => definition.pack === pack)
-        .map(([name, definition]) => ({ name, description: definition.description }));
+        .filter(([name, definition]) => definition.pack === pack && !CTO_ALWAYS_REFUSED_TOOL_NAMES.has(name))
+        .map(([name, definition]) => ({
+          name,
+          description: definition.description,
+          inputSchema: compactJsonSchemaForCtoTool(definition.inputSchema, { toolName: name, logger: deps.logger }),
+        }));
       return {
         success: true,
         pack,

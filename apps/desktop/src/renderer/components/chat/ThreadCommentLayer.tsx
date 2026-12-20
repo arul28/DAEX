@@ -1,5 +1,5 @@
 import { useOnSurfaceHidden } from "../../lib/parkedSurface";
-import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { createPortal } from "react-dom";
 import { ChatTeardropText } from "@phosphor-icons/react";
@@ -57,6 +57,8 @@ const HIGHLIGHT_ACTIVE = "ade-thread-comment-active";
 const MIN_MARGIN_PX = 196;
 const CARD_GAP_PX = 8;
 const POPOVER_WIDTH_PX = 300;
+const GEOMETRY_THROTTLE_MS = 150;
+const EMPTY_CARD_LAYOUT: Array<{ comment: ChatThreadComment; top: number }> = [];
 
 type Draft = {
   /** The chat the box was opened in. */
@@ -100,6 +102,67 @@ function messageElement(root: HTMLElement, messageKey: string): HTMLElement | nu
     if (el.dataset.threadCommentKey === messageKey) return el;
   }
   return null;
+}
+
+function buildMessageElementIndex(root: HTMLElement): Map<string, HTMLElement> {
+  const index = new Map<string, HTMLElement>();
+  for (const el of root.querySelectorAll<HTMLElement>(THREAD_COMMENT_MESSAGE_SELECTOR)) {
+    const key = el.dataset.threadCommentKey;
+    if (key && !index.has(key)) index.set(key, el);
+  }
+  return index;
+}
+
+function messageElementForResolvedEntry(entry: Resolved): HTMLElement | null {
+  const anchorNode = entry.media?.box ?? entry.range.endContainer;
+  if (!anchorNode.isConnected) return null;
+  const el = anchorNode instanceof HTMLElement ? anchorNode : anchorNode.parentElement;
+  return el?.closest<HTMLElement>(THREAD_COMMENT_MESSAGE_SELECTOR) ?? null;
+}
+
+function findLowestCommentedMessage(resolved: readonly Resolved[]): HTMLElement | null {
+  let lowest: HTMLElement | null = null;
+  for (const entry of resolved) {
+    const msg = messageElementForResolvedEntry(entry);
+    if (!msg) return null;
+    if (!lowest) {
+      lowest = msg;
+    } else if (
+      lowest !== msg
+      && (lowest.compareDocumentPosition(msg) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    ) {
+      lowest = msg;
+    }
+  }
+  return lowest;
+}
+
+function areMutationsStrictlyAfterElement(
+  records: readonly MutationRecord[],
+  boundary: HTMLElement,
+): boolean {
+  if (!boundary.isConnected) return false;
+  for (let i = 0; i < records.length; i += 1) {
+    const target = records[i].target;
+    if (!target.isConnected) return false;
+    if (target === boundary || boundary.contains(target)) return false;
+    if ((boundary.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameCardLayout(
+  prev: ReadonlyArray<{ comment: ChatThreadComment; top: number }>,
+  next: ReadonlyArray<{ comment: ChatThreadComment; top: number }>,
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (prev[i].comment !== next[i].comment) return false;
+    if (Math.abs(prev[i].top - next[i].top) >= 0.5) return false;
+  }
+  return true;
 }
 
 /** Height of a fresh comment box or an open comment, for placing it before it renders. */
@@ -183,6 +246,7 @@ export function ThreadCommentLayer({
   const [rowButton, setRowButton] = useState<{ row: HTMLTableRowElement; rect: DOMRect } | null>(null);
   const cardHeightsRef = useRef(new Map<string, number>());
   const [cardHeightsVersion, setCardHeightsVersion] = useState(0);
+  const [cardLayout, setCardLayout] = useState<Array<{ comment: ChatThreadComment; top: number }>>(EMPTY_CARD_LAYOUT);
 
   const marginMode = marginWidth >= MIN_MARGIN_PX;
   const marginModeRef = useRef(marginMode);
@@ -254,24 +318,29 @@ export function ThreadCommentLayer({
     const previous = new Map(resolvedRef.current.map((entry) => [entry.comment.id, entry]));
     const next: Resolved[] = [];
     let changed = resolvedRef.current.length !== commentsRef.current.length;
+    let messageIndex: Map<string, HTMLElement> | null = null;
+    const lookupMessage = (messageKey: string): HTMLElement | null => {
+      if (!messageIndex) messageIndex = buildMessageElementIndex(root);
+      return messageIndex.get(messageKey) ?? null;
+    };
     for (const comment of commentsRef.current) {
-      const message = messageElement(root, comment.messageKey);
-      if (!message) {
-        if (previous.has(comment.id)) changed = true;
-        continue;
-      }
+      const keptEntry = previous.get(comment.id);
       if (comment.anchor.kind === "media") {
+        const message = lookupMessage(comment.messageKey);
+        if (!message) {
+          if (keptEntry) changed = true;
+          continue;
+        }
         // Media loads late and swaps its placeholder for the picture, so look
         // it up every time (a few elements); keep the old range while the box is the same.
         const element = resolveThreadMediaElement(message, comment.anchor);
         const box = element ? threadMediaBox(element) : null;
-        const kept = previous.get(comment.id);
         if (!element || !box) {
-          if (kept) changed = true;
+          if (keptEntry) changed = true;
           continue;
         }
-        if (kept?.media?.box === box && kept.media.element === element) {
-          next.push(kept.comment === comment ? kept : { ...kept, comment });
+        if (keptEntry?.media?.box === box && keptEntry.media.element === element) {
+          next.push(keptEntry.comment === comment ? keptEntry : { ...keptEntry, comment });
           continue;
         }
         changed = true;
@@ -279,12 +348,30 @@ export function ThreadCommentLayer({
         continue;
       }
       // A finished reply does not change, so a range whose nodes are still
-      // in it is still right. Only rows that remounted are searched again —
-      // which keeps a streaming reply elsewhere from re-scanning every frame.
-      const kept = previous.get(comment.id)?.range;
-      const range = kept && kept.startContainer.isConnected && kept.endContainer.isConnected && message.contains(kept.startContainer)
-        ? kept
-        : resolveThreadCommentRange(message, comment.anchor);
+      // connected inside its message is still right. Avoid even querying the
+      // DOM for all messages when the kept range is still attached.
+      const kept = keptEntry?.range;
+      if (
+        kept
+        && kept.startContainer.isConnected
+        && kept.endContainer.isConnected
+        && root.contains(kept.startContainer)
+      ) {
+        const startEl = kept.startContainer instanceof HTMLElement
+          ? kept.startContainer
+          : kept.startContainer.parentElement;
+        const msgEl = startEl?.closest<HTMLElement>(THREAD_COMMENT_MESSAGE_SELECTOR);
+        if (msgEl && msgEl.dataset.threadCommentKey === comment.messageKey) {
+          next.push(keptEntry!.comment === comment ? keptEntry! : { comment, range: kept });
+          continue;
+        }
+      }
+      const message = lookupMessage(comment.messageKey);
+      if (!message) {
+        if (keptEntry) changed = true;
+        continue;
+      }
+      const range = resolveThreadCommentRange(message, comment.anchor);
       if (!range) {
         if (kept) changed = true;
         continue;
@@ -302,29 +389,79 @@ export function ThreadCommentLayer({
   }, [comments, layoutVersion, resolveAll]);
 
   // Rows mount late (virtualization, history paging, markdown that renders a
-  // frame after the row). Watch the column and look again, at most once a frame.
+  // frame after the row). Watch the column and look again, ignoring mutations
+  // strictly after the lowest commented message and throttling margin-card
+  // geometry re-reads during active streaming.
   useEffect(() => {
     const content = contentRef.current;
     if (!content || !comments.length) return undefined;
     let frame = 0;
-    const schedule = () => {
+    let geometryTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastGeometryTickAt = 0;
+    let lastObservedWidth = content.clientWidth;
+
+    const bumpGeometryThrottled = (immediate: boolean) => {
+      if (!marginModeRef.current || !resolvedRef.current.length) return;
+      const now = performance.now();
+      const elapsed = now - lastGeometryTickAt;
+      if (immediate || elapsed >= GEOMETRY_THROTTLE_MS) {
+        if (geometryTimer != null) {
+          clearTimeout(geometryTimer);
+          geometryTimer = null;
+        }
+        lastGeometryTickAt = now;
+        setGeometryTick((tick) => tick + 1);
+        return;
+      }
+      if (geometryTimer != null) return;
+      geometryTimer = setTimeout(() => {
+        geometryTimer = null;
+        lastGeometryTickAt = performance.now();
+        if (marginModeRef.current && resolvedRef.current.length) {
+          setGeometryTick((tick) => tick + 1);
+        }
+      }, GEOMETRY_THROTTLE_MS - elapsed);
+    };
+
+    const schedule = (immediateGeometry: boolean) => {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
         resolveAll();
         // Only margin cards read geometry; without them a streaming reply
         // elsewhere must not force a layout read every frame.
-        if (marginModeRef.current && resolvedRef.current.length) setGeometryTick((tick) => tick + 1);
+        bumpGeometryThrottled(immediateGeometry);
       });
     };
-    const mutations = new MutationObserver(schedule);
+
+    const mutations = new MutationObserver((records) => {
+      // When every comment is already resolved and attached, mutations strictly
+      // below the lowest commented message (e.g. a streaming tail reply) cannot
+      // affect any comment range or margin card above it.
+      if (
+        resolvedRef.current.length === commentsRef.current.length
+        && resolvedRef.current.length > 0
+      ) {
+        const lowest = findLowestCommentedMessage(resolvedRef.current);
+        if (lowest && areMutationsStrictlyAfterElement(records, lowest)) {
+          return;
+        }
+      }
+      schedule(false);
+    });
     mutations.observe(content, { childList: true, subtree: true });
-    const resize = new ResizeObserver(schedule);
+    const resize = new ResizeObserver((entries) => {
+      const nextWidth = entries[entries.length - 1]?.contentRect.width ?? content.clientWidth;
+      const widthChanged = Math.abs(nextWidth - lastObservedWidth) >= 0.5;
+      lastObservedWidth = nextWidth;
+      schedule(widthChanged);
+    });
     resize.observe(content);
     return () => {
       mutations.disconnect();
       resize.disconnect();
       if (frame) cancelAnimationFrame(frame);
+      if (geometryTimer != null) clearTimeout(geometryTimer);
     };
   }, [comments.length, contentRef, resolveAll]);
 
@@ -574,9 +711,15 @@ export function ThreadCommentLayer({
   };
 
   // ── Margin card layout: each card at its anchor's height, pushed down past the one above ──
-  const cardLayout = useMemo(() => {
+  // Read DOM geometry in `useLayoutEffect` (after commit, before paint) rather
+  // than inside render (`useMemo`) so React commits never force synchronous
+  // layout mid-render, and skip state updates when positions did not move.
+  useLayoutEffect(() => {
     const content = contentRef.current;
-    if (!marginMode || !content || !resolved.length) return [];
+    if (!marginMode || !content || !resolved.length) {
+      setCardLayout((prev) => (prev.length === 0 ? prev : EMPTY_CARD_LAYOUT));
+      return;
+    }
     const contentTop = content.getBoundingClientRect().top;
     const zoom = cssZoomOf(content);
     const placed: Array<{ comment: ChatThreadComment; top: number }> = [];
@@ -589,8 +732,7 @@ export function ThreadCommentLayer({
       placed.push({ comment: entry.comment, top });
       floor = top + (cardHeightsRef.current.get(entry.comment.id) ?? 64) + CARD_GAP_PX;
     }
-    return placed;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- geometry re-reads on these ticks
+    setCardLayout((prev) => (sameCardLayout(prev, placed) ? prev : placed));
   }, [cardHeightsVersion, contentRef, geometryTick, marginMode, resolved]);
 
   const measureCard = useCallback((commentId: string, el: HTMLElement | null) => {

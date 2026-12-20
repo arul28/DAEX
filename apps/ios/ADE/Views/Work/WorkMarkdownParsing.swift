@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UIKit
 import AVKit
@@ -438,12 +439,20 @@ func parseMarkdownBlocksForStreaming(_ markdown: String, cacheKey: String) -> [W
   parseMarkdownBlocksForStreaming(markdown, cacheKey: cacheKey, appendOnly: true)
 }
 
-/// Append-only variant used by the live assistant tail. The cache records the
-/// UTF-16 boundary where the next delta starts, so the successful path touches
-/// only the new suffix. The prefix guard is required because transport
-/// de-duplication can rewrite a message under the same cache key; such a
-/// rewrite must fall back to the authoritative parser instead of being treated
-/// as an append.
+/// Append-only variant used by the live assistant tail.
+///
+/// Two O(delta) fast paths avoid rescanning the full growing message on every
+/// token batch while remaining 100% identical to `parseMarkdownBlocksInternal`:
+/// 1. Single-paragraph plain prose (no line breaks or Markdown punctuation)
+///    appends directly onto the last bounded prose row.
+/// 2. Multi-block Markdown freezes all settled leading blocks up to the last
+///    immutable block boundary (closed fence, heading, rule, citation,
+///    blockquote, table, list, or paragraph terminated by a finalized line)
+///    and parses ONLY the active tail slice, preserving exact block IDs and
+///    precomputed digests.
+///
+/// The prefix guard is required because transport de-duplication can rewrite a
+/// message under the same cache key; any rewrite falls back to a full parse.
 func parseMarkdownBlocksForStreaming(
   _ markdown: String,
   cacheKey: String,
@@ -451,22 +460,17 @@ func parseMarkdownBlocksForStreaming(
 ) -> [WorkMarkdownBlock] {
   let key = cacheKey as NSString
   let cached = workStreamingMarkdownCache.object(forKey: key)
-  if let cached {
-    if appendOnly {
-      if cached.appendBoundaryUTF16Count == markdown.utf16.count,
-         cached.fullText == markdown
-      {
-        return cached.blocks
-      }
-    } else if cached.fullText == markdown {
-      return cached.blocks
-    }
+  if let cached,
+     cached.appendBoundaryUTF8Count == markdown.utf8.count,
+     workString(markdown, equalsUTF8: cached.fullText)
+  {
+    return cached.blocks
   }
 
   if let cached,
      cached.isPlainProse,
      appendOnly,
-     markdown.hasPrefix(cached.fullText),
+     workString(markdown, hasUTF8Prefix: cached.fullText),
      let appended = workStreamingAppendText(from: markdown, after: cached)
   {
     let blocks = workAppendPlainProse(
@@ -486,17 +490,102 @@ func parseMarkdownBlocksForStreaming(
     return blocks
   }
 
-  let blocks = parseMarkdownBlocksInternal(markdown)
+  // Multi-block streaming fast path: reuse all frozen leading blocks and parse
+  // only the active tail starting at `settledBoundaryUTF8Count`. Requires the
+  // entire previous `fullText` to match byte-for-byte as a prefix so rewrites
+  // that change the lookahead establishing the cut (e.g. indenting a line after
+  // a list) always fall back to a full parse.
+  if let cached,
+     appendOnly,
+     cached.settledBoundaryUTF8Count > 0,
+     markdown.utf8.count >= cached.appendBoundaryUTF8Count,
+     workString(markdown, hasUTF8Prefix: cached.fullText)
+  {
+    let tailStart = markdown.utf8.index(
+      markdown.utf8.startIndex,
+      offsetBy: cached.settledBoundaryUTF8Count
+    )
+    let tailText = String(markdown[tailStart...])
+    let tailParsed = parseMarkdownBlocksIncremental(
+      tailText,
+      baseBlockIndex: cached.settledBlocks.count
+    )
+    var combined = cached.settledBlocks
+    combined.reserveCapacity(cached.settledBlocks.count + tailParsed.blocks.count)
+    combined.append(contentsOf: tailParsed.blocks)
+
+    let nextSettledBlocks: [WorkMarkdownBlock]
+    let nextSettledBoundaryUTF8: Int
+    if tailParsed.settledBlockCount > 0 || tailParsed.settledUTF8Length > 0 {
+      var grownSettled = cached.settledBlocks
+      grownSettled.reserveCapacity(cached.settledBlocks.count + tailParsed.settledBlockCount)
+      grownSettled.append(contentsOf: tailParsed.blocks.prefix(tailParsed.settledBlockCount))
+      nextSettledBlocks = grownSettled
+      nextSettledBoundaryUTF8 = cached.settledBoundaryUTF8Count + tailParsed.settledUTF8Length
+    } else {
+      nextSettledBlocks = cached.settledBlocks
+      nextSettledBoundaryUTF8 = cached.settledBoundaryUTF8Count
+    }
+
+    workStreamingMarkdownCache.setObject(
+      WorkStreamingMarkdownCacheBox(
+        fullText: markdown,
+        blocks: combined,
+        isPlainProse: false,
+        trailingWhitespace: "",
+        settledBlocks: nextSettledBlocks,
+        settledBoundaryUTF8Count: nextSettledBoundaryUTF8
+      ),
+      forKey: key
+    )
+    return combined
+  }
+
+  let parsed = parseMarkdownBlocksIncremental(markdown, baseBlockIndex: 0)
+  let blocks = parsed.blocks
+  let settledBlocks = parsed.settledBlockCount > 0
+    ? Array(blocks.prefix(parsed.settledBlockCount))
+    : []
   workStreamingMarkdownCache.setObject(
     WorkStreamingMarkdownCacheBox(
       fullText: markdown,
       blocks: blocks,
-      isPlainProse: workIsPlainProse(markdown, blocks: blocks),
-      trailingWhitespace: workTrailingWhitespace(in: markdown)
+      isPlainProse: parsed.settledUTF8Length == 0 && workIsPlainProse(markdown, blocks: blocks),
+      trailingWhitespace: parsed.settledUTF8Length == 0 ? workTrailingWhitespace(in: markdown) : "",
+      settledBlocks: settledBlocks,
+      settledBoundaryUTF8Count: parsed.settledUTF8Length
     ),
     forKey: key
   )
   return blocks
+}
+
+/// Fast byte-exact UTF-8 equality check (stricter than Unicode-normalized `==`,
+/// so canonical-equivalent strings with distinct UTF-8 bytes never share a
+/// byte-derived block digest).
+private func workString(_ lhs: String, equalsUTF8 rhs: String) -> Bool {
+  lhs.utf8.count == rhs.utf8.count && workString(lhs, hasUTF8Prefix: rhs)
+}
+
+/// Fast byte-exact UTF-8 prefix check. Stricter than Unicode-normalized
+/// `String.hasPrefix`, which is ideal for cache validation: any byte rewrite
+/// falls back safely to a full parse, while normal appends hit SIMD `memcmp`.
+private func workString(_ string: String, hasUTF8Prefix prefix: String) -> Bool {
+  let prefixCount = prefix.utf8.count
+  guard string.utf8.count >= prefixCount else { return false }
+  if prefixCount == 0 { return true }
+  if let fastResult = string.utf8.withContiguousStorageIfAvailable({ haystack -> Bool? in
+    prefix.utf8.withContiguousStorageIfAvailable { needle in
+      guard haystack.count >= needle.count,
+            let hBase = haystack.baseAddress,
+            let nBase = needle.baseAddress
+      else { return false }
+      return memcmp(hBase, nBase, needle.count) == 0
+    }
+  }) ?? nil {
+    return fastResult
+  }
+  return string.utf8.prefix(prefixCount).elementsEqual(prefix.utf8)
 }
 
 /// The append-only fast path is deliberately narrower than Markdown parsing:
@@ -568,8 +657,11 @@ private func workStreamingAppendText(
   from markdown: String,
   after cached: WorkStreamingMarkdownCacheBox
 ) -> String? {
-  guard markdown.utf16.count > cached.appendBoundaryUTF16Count else { return nil }
-  let start = String.Index(utf16Offset: cached.appendBoundaryUTF16Count, in: markdown)
+  guard markdown.utf8.count > cached.appendBoundaryUTF8Count else { return nil }
+  let start = markdown.utf8.index(
+    markdown.utf8.startIndex,
+    offsetBy: cached.appendBoundaryUTF8Count
+  )
   let appended = String(markdown[start...])
   guard workHasPlainProseCharacters(appended),
         !appended.contains(where: { $0 == "\n" || $0 == "\r" }) else { return nil }
@@ -907,13 +999,66 @@ private struct WorkInlineMarkupBalance {
   }
 }
 
+private struct WorkIncrementalMarkdownParseResult {
+  let blocks: [WorkMarkdownBlock]
+  let settledBlockCount: Int
+  let settledUTF8Length: Int
+}
+
+/// Splits `markdown` into lines matching `replacingOccurrences(of: "\r\n", with: "\n")
+/// .split(separator: "\n", omittingEmptySubsequences: false)` while recording
+/// the exact UTF-8 byte offset right after each line's terminating `\n`.
+private func workSplitMarkdownLinesWithUTF8Ends(
+  _ markdown: String
+) -> (lines: [String], lineEndUTF8Offsets: [Int]) {
+  let utf8 = markdown.utf8
+  var lines: [String] = []
+  var endOffsets: [Int] = []
+  var lineStart = utf8.startIndex
+  var cursor = utf8.startIndex
+  var byteOffset = 0
+
+  while cursor < utf8.endIndex {
+    let byte = utf8[cursor]
+    let next = utf8.index(after: cursor)
+    byteOffset += 1
+    if byte == 0x0A { // '\n'
+      var contentEnd = cursor
+      if contentEnd > lineStart {
+        let prev = utf8.index(before: contentEnd)
+        if utf8[prev] == 0x0D { // '\r' in "\r\n"
+          contentEnd = prev
+        }
+      }
+      lines.append(String(markdown[lineStart..<contentEnd]))
+      endOffsets.append(byteOffset)
+      lineStart = next
+    }
+    cursor = next
+  }
+  lines.append(String(markdown[lineStart..<utf8.endIndex]))
+  endOffsets.append(byteOffset)
+  return (lines, endOffsets)
+}
+
 private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlock] {
-  let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+  parseMarkdownBlocksIncremental(markdown, baseBlockIndex: 0).blocks
+}
+
+private func parseMarkdownBlocksIncremental(
+  _ markdown: String,
+  baseBlockIndex: Int
+) -> WorkIncrementalMarkdownParseResult {
+  let (lines, lineEndUTF8Offsets) = workSplitMarkdownLinesWithUTF8Ends(markdown)
+  let lastLineIndex = lines.count - 1
   var index = 0
   var blocks: [WorkMarkdownBlock] = []
+  var settledBlockCount = 0
+  var settledUTF8Length = 0
+  var stillSettling = true
 
   func appendBlock(_ kind: WorkMarkdownBlockKind) {
-    blocks.append(WorkMarkdownBlock(id: "markdown-block-\(blocks.count)", kind: kind))
+    blocks.append(WorkMarkdownBlock(id: "markdown-block-\(baseBlockIndex + blocks.count)", kind: kind))
   }
 
   func appendParagraph(_ lines: [String]) {
@@ -935,11 +1080,18 @@ private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlo
   }
 
   while index < lines.count {
+    let startLine = index
     let line = lines[index]
     let trimmed = line.trimmingCharacters(in: .whitespaces)
 
     if trimmed.isEmpty {
       index += 1
+      if stillSettling && startLine < lastLineIndex {
+        settledBlockCount = blocks.count
+        settledUTF8Length = lineEndUTF8Offsets[startLine]
+      } else {
+        stillSettling = false
+      }
       continue
     }
 
@@ -951,12 +1103,22 @@ private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlo
         codeLines.append(lines[index])
         index += 1
       }
-      if index < lines.count { index += 1 }
+      var closingLineIndex: Int? = nil
+      if index < lines.count {
+        closingLineIndex = index
+        index += 1
+      }
       let code = codeLines.joined(separator: "\n")
       if language.lowercased() == workProofCompareFenceLanguage, let compare = workParseProofCompare(code) {
         appendBlock(.proofCompare(compare))
       } else {
         appendBlock(.code(language: language.isEmpty ? nil : language, code: code))
+      }
+      if stillSettling, let closeLine = closingLineIndex, closeLine < lastLineIndex {
+        settledBlockCount = blocks.count
+        settledUTF8Length = lineEndUTF8Offsets[closeLine]
+      } else {
+        stillSettling = false
       }
       continue
     }
@@ -964,6 +1126,12 @@ private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlo
     if let citation = workProofCitation(fromLine: trimmed) {
       appendBlock(.proofCitation(artifactId: citation.artifactId, caption: citation.caption))
       index += 1
+      if stillSettling && startLine < lastLineIndex {
+        settledBlockCount = blocks.count
+        settledUTF8Length = lineEndUTF8Offsets[startLine]
+      } else {
+        stillSettling = false
+      }
       continue
     }
 
@@ -972,12 +1140,24 @@ private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlo
       let text = trimmed[heading...].trimmingCharacters(in: .whitespaces)
       appendBlock(.heading(level, text))
       index += 1
+      if stillSettling && startLine < lastLineIndex {
+        settledBlockCount = blocks.count
+        settledUTF8Length = lineEndUTF8Offsets[startLine]
+      } else {
+        stillSettling = false
+      }
       continue
     }
 
     if ["---", "***", "___"].contains(trimmed) {
       appendBlock(.rule)
       index += 1
+      if stillSettling && startLine < lastLineIndex {
+        settledBlockCount = blocks.count
+        settledUTF8Length = lineEndUTF8Offsets[startLine]
+      } else {
+        stillSettling = false
+      }
       continue
     }
 
@@ -990,6 +1170,12 @@ private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlo
         index += 1
       }
       appendBlock(.blockquote(quoteLines))
+      if stillSettling && index < lastLineIndex && index > startLine {
+        settledBlockCount = blocks.count
+        settledUTF8Length = lineEndUTF8Offsets[index - 1]
+      } else {
+        stillSettling = false
+      }
       continue
     }
 
@@ -1006,6 +1192,12 @@ private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlo
         index += 1
       }
       appendBlock(.table(headers: headers, rows: rows, alignments: alignments))
+      if stillSettling && index < lastLineIndex && index > startLine {
+        settledBlockCount = blocks.count
+        settledUTF8Length = lineEndUTF8Offsets[index - 1]
+      } else {
+        stillSettling = false
+      }
       continue
     }
 
@@ -1023,13 +1215,40 @@ private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlo
         appendListBlocks(list.items)
       }
       index = list.nextIndex
+      if stillSettling && index < lastLineIndex && index > startLine {
+        let nextTrimmed = lines[index].trimmingCharacters(in: .whitespaces)
+        var terminatorSettled = !nextTrimmed.isEmpty
+        if !terminatorSettled {
+          var probe = index + 1
+          while probe < lines.count, lines[probe].trimmingCharacters(in: .whitespaces).isEmpty {
+            probe += 1
+          }
+          // A list run can continue across blank lines if followed by an
+          // indented item/continuation; settle only once the non-empty line
+          // that proved the list ended is itself already terminated by `\n`.
+          terminatorSettled = probe < lastLineIndex
+        }
+        if terminatorSettled {
+          settledBlockCount = blocks.count
+          settledUTF8Length = lineEndUTF8Offsets[index - 1]
+        } else {
+          stillSettling = false
+        }
+      } else {
+        stillSettling = false
+      }
       continue
     }
 
     var paragraphLines: [String] = []
+    var brokeOnTableHeader = false
     while index < lines.count {
       let value = lines[index].trimmingCharacters(in: .whitespaces)
-      if value.isEmpty || value.hasPrefix("```") || value.hasPrefix(">") || isMarkdownTableHeader(lines: lines, index: index) || isMarkdownListItem(value, ordered: false) || isMarkdownListItem(value, ordered: true) || ["---", "***", "___"].contains(value) {
+      if value.isEmpty || value.hasPrefix("```") || value.hasPrefix(">") || isMarkdownListItem(value, ordered: false) || isMarkdownListItem(value, ordered: true) || ["---", "***", "___"].contains(value) {
+        break
+      }
+      if isMarkdownTableHeader(lines: lines, index: index) {
+        brokeOnTableHeader = true
         break
       }
       // A citation line is its own block, never part of a paragraph. The
@@ -1046,9 +1265,23 @@ private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlo
       index += 1
     }
     appendParagraph(paragraphLines)
+    if stillSettling
+      && index < lastLineIndex
+      && index > startLine
+      && (!brokeOnTableHeader || index + 1 < lastLineIndex)
+    {
+      settledBlockCount = blocks.count
+      settledUTF8Length = lineEndUTF8Offsets[index - 1]
+    } else {
+      stillSettling = false
+    }
   }
 
-  return blocks
+  return WorkIncrementalMarkdownParseResult(
+    blocks: blocks,
+    settledBlockCount: settledBlockCount,
+    settledUTF8Length: settledUTF8Length
+  )
 }
 
 /// Detects the common malformed-but-readable form of a numbered narrative.
@@ -1373,19 +1606,25 @@ private final class WorkStreamingMarkdownCacheBox: NSObject {
   let blocks: [WorkMarkdownBlock]
   let isPlainProse: Bool
   let trailingWhitespace: String
-  let appendBoundaryUTF16Count: Int
+  let appendBoundaryUTF8Count: Int
+  let settledBlocks: [WorkMarkdownBlock]
+  let settledBoundaryUTF8Count: Int
 
   init(
     fullText: String,
     blocks: [WorkMarkdownBlock],
     isPlainProse: Bool = false,
-    trailingWhitespace: String = ""
+    trailingWhitespace: String = "",
+    settledBlocks: [WorkMarkdownBlock] = [],
+    settledBoundaryUTF8Count: Int = 0
   ) {
     self.fullText = fullText
     self.blocks = blocks
     self.isPlainProse = isPlainProse
     self.trailingWhitespace = trailingWhitespace
-    self.appendBoundaryUTF16Count = fullText.utf16.count
+    self.appendBoundaryUTF8Count = fullText.utf8.count
+    self.settledBlocks = settledBlocks
+    self.settledBoundaryUTF8Count = settledBoundaryUTF8Count
   }
 }
 
@@ -1476,7 +1715,7 @@ func markdownAttributedString(_ text: String, intermediate: Bool = false) -> Att
   // detector does not run per frame during streaming).
   if text.contains("http"), attributed.runs.allSatisfy({ $0.link == nil }) {
     let plain = String(attributed.characters)
-    if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+    if let detector = workSharedLinkDataDetector() {
       let matches = detector.matches(in: plain, options: [], range: NSRange(plain.startIndex..., in: plain))
       for match in matches {
         guard let url = match.url,
@@ -1493,6 +1732,23 @@ func markdownAttributedString(_ text: String, intermediate: Bool = false) -> Att
 
   store(attributed)
   return attributed
+}
+
+private let workLinkDataDetectorThreadKey = "ADE.WorkMarkdownLinkDataDetector"
+
+/// Per-thread cached `NSDataDetector(types: .link)` so inline Markdown parsing
+/// avoids compiling a new detector on every uncached URL paragraph while staying
+/// 100% thread-safe across MainActor and `ChatThreadEngine` worker threads.
+private func workSharedLinkDataDetector() -> NSDataDetector? {
+  let threadDictionary = Thread.current.threadDictionary
+  if let existing = threadDictionary[workLinkDataDetectorThreadKey] as? NSDataDetector {
+    return existing
+  }
+  guard let created = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+    return nil
+  }
+  threadDictionary[workLinkDataDetectorThreadKey] = created
+  return created
 }
 
 /// Whether the shared inline-markdown cache is currently holding a render for

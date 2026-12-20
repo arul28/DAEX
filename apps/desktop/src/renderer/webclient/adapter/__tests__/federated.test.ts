@@ -1074,6 +1074,89 @@ describe("createFederatedWebAdapter", () => {
     }
   });
 
+  it("never re-stamps stale bootstrap instances after TTL or forceRefresh and invalidates after wake", async () => {
+    let nowMs = 10_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    cloudWake.wake.mockClear();
+    cloudWake.wake.mockImplementation(() => Promise.resolve());
+    try {
+      const fixture = managerFixture();
+      noteCloudLaneMachines([{ instanceId: "box-seed", machineKey: "cloud-seed" } as CloudMachine]);
+      const machine = {
+        deviceId: "dev-seed",
+        machineKey: "cloud-seed",
+        name: "Seed Cloud",
+        online: true,
+        sleepState: null,
+        sleepStateAt: null,
+        lastSeenAt: nowMs - 10_000,
+      };
+      const environment = { envId: "machine-a", machineName: "Seed Cloud", hostDeviceId: "dev-seed", addressCandidates: [] };
+      fixture.disconnect("machine-a");
+      fixture.sessions[0]!.state = "idle" as "live";
+      Object.assign(fixture.manager, {
+        listEnvironments: vi.fn(() => [environment]),
+        findAccountMachineEnvironment: vi.fn(() => environment),
+        acceptUserConnect: vi.fn(),
+        connectAccountMachine: vi.fn(async () => ({ targetId: environment.envId, environment })),
+      });
+      let liveStatus = "starting";
+      const listComputers = vi.fn(async () => [
+        { id: "box-seed", status: liveStatus, metadata: { ade_machine_key: "cloud-seed" } },
+      ]);
+      const noteCloudWrite = vi.fn();
+      const cloudAccount = {
+        getSnapshot: () => ({ userId: "user-1", machines: [machine] }),
+        loadMachines: async () => ({ userId: "user-1", machines: [machine] }),
+        onMachinesChanged: () => () => {},
+        peekBootstrapCloudInstances: () => ({
+          instances: [{ id: "box-seed", status: "sleeping", metadata: { ade_machine_key: "cloud-seed" } }],
+          atMs: 10_000,
+        }),
+        noteCloudWrite,
+        cloudApi: () => ({ listComputers, wake: vi.fn(async () => undefined) }),
+      } as unknown as BrowserAccountClient;
+      const federated = createFederatedWebAdapter({
+        manager: fixture.manager,
+        accountClient: cloudAccount,
+        accountKey: "seed-ttl-check",
+        fallbackClient: fixture.fallbackClient,
+      });
+
+      // t=11s (< 5s from seed atMs=10s): uses fresh bootstrap seed without hitting GET /cloud/instances.
+      nowMs = 11_000;
+      await expect(federated.ade.machines.connect("cloud-seed", { background: true })).resolves.toMatchObject({
+        ok: false,
+        reason: "unreachable",
+      });
+      expect(listComputers).toHaveBeenCalledTimes(0);
+
+      // t=16s (> 5s from seed atMs=10s): MUST query live server instead of re-stamping stale t=10s bootstrap seed.
+      nowMs = 16_000;
+      liveStatus = "running";
+      await expect(federated.ade.machines.connect("cloud-seed", { background: true })).resolves.toMatchObject({ ok: true });
+      expect(listComputers).toHaveBeenCalledTimes(1);
+
+      // Wake invalidation (even when wakeWebCloudMachine wakes via another machine's RPC) clears cache & notifies accountClient.
+      nowMs = 17_000;
+      liveStatus = "sleeping";
+      await federated.ade.machines.connect("cloud-seed", { forceWakeCheck: true });
+      expect(listComputers).toHaveBeenCalledTimes(2);
+      expect(cloudWake.wake).toHaveBeenCalledTimes(1);
+      expect(noteCloudWrite).toHaveBeenCalledTimes(1);
+
+      // Immediately after wake, a subsequent check must query the server fresh rather than reusing pre-wake "sleeping".
+      liveStatus = "running";
+      await expect(federated.ade.machines.connect("cloud-seed", { background: true })).resolves.toMatchObject({ ok: true });
+      expect(listComputers).toHaveBeenCalledTimes(3);
+      federated.dispose();
+    } finally {
+      nowSpy.mockRestore();
+      cloudWake.wake.mockReset();
+      cloudWake.wake.mockImplementation(() => Promise.resolve());
+    }
+  });
+
   it("never wakes a sleeping ADE Cloud computer when opening a project without a resting repo copy", async () => {
     const fixture = managerFixture();
     // No git origin on the project -> no resting ADE Cloud repo tab exists.

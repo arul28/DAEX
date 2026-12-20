@@ -682,7 +682,9 @@ final class GitHubAccountConnection: ObservableObject {
   }()
 
   /// Starts the GitHub sign-in in the web sheet and waits for its end.
-  func connect(forCloudLaunch: Bool = false, mode: ConnectMode = .auto) async {
+  /// Pass `ephemeralSession: true` when switching accounts so Safari does not
+  /// immediately reuse cookies from the currently held GitHub account.
+  func connect(forCloudLaunch: Bool = false, mode: ConnectMode = .auto, ephemeralSession: Bool = false) async {
     guard !connecting else { return }
     connecting = true
     offersSignInInstead = false
@@ -716,7 +718,7 @@ final class GitHubAccountConnection: ObservableObject {
       authorizeURL = url
       start = decoded
     }
-    guard let callback = await presentWebSheet(url: authorizeURL) else {
+    guard let callback = await presentWebSheet(url: authorizeURL, ephemeralSession: ephemeralSession) else {
       // iOS would not open the GitHub page at all: nothing happened on GitHub.
       problem = "\(Brand.name) couldn't open GitHub. Try again."
       return
@@ -731,6 +733,12 @@ final class GitHubAccountConnection: ObservableObject {
       callback: parsed,
       wantsCloudLaunch: wantsCloudLaunch
     )
+  }
+
+  /// Opens a fresh private GitHub auth sheet so the person can sign in with a
+  /// different GitHub account (used when the current one is `too_new` or `used`).
+  func switchAccount(forCloudLaunch: Bool = false) async {
+    await connect(forCloudLaunch: forCloudLaunch, mode: .auto, ephemeralSession: true)
   }
 
   /// `ade://github/connected?signIn=…&status=…` reached the app outside the
@@ -875,15 +883,15 @@ final class GitHubAccountConnection: ObservableObject {
 
   /// Nil when the sheet never opened (`start()` refused); else the callback,
   /// itself nil when the person closed the sheet first.
-  private func presentWebSheet(url: URL) async -> URL?? {
+  private func presentWebSheet(url: URL, ephemeralSession: Bool = false) async -> URL?? {
     defer { webSession = nil }
     return await withCheckedContinuation { (continuation: CheckedContinuation<URL??, Never>) in
       let once = WebAuthResumeOnce(continuation)
       let session = ASWebAuthenticationSession(url: url, callbackURLScheme: Self.clientScheme) { callbackURL, _ in
         once.resume(with: .success(callbackURL))
       }
-      // The person is usually signed in to GitHub in Safari already: reuse it.
-      session.prefersEphemeralWebBrowserSession = false
+      // Reuse Safari cookies for normal sign-in, but isolate when switching accounts.
+      session.prefersEphemeralWebBrowserSession = ephemeralSession
       session.presentationContextProvider = anchor
       webSession = session
       if !session.start() {

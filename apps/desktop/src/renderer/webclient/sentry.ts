@@ -31,6 +31,7 @@ import { resolveReleaseChannel } from "../../shared/packageChannel";
 import { SENTRY_DATA_COLLECTION, SENTRY_DSNS, sentryCommonTags, sentryReleaseName } from "../../shared/sentry/config";
 import { createSentryEventHooks } from "../../shared/sentry/eventFilter";
 import { isAdeUnavailableError } from "../lib/adeAvailability";
+import { isChunkLoadFailure, isStaleChunkReloading } from "../lib/staleChunkReload";
 import { webClientVersion } from "../lib/webClientMode";
 
 export function initWebClientSentry(): void {
@@ -60,8 +61,15 @@ export function initWebClientSentry(): void {
     // A desktop-only member called on web is expected, not a crash.
     // A page the browser translated has had its text nodes swapped under
     // React, which then fails to insert or remove them: not ADE's DOM.
+    // While a stale-chunk reload is already underway, drop chunk-load noise.
     beforeSend: (event, hint) => {
-      if (isAdeUnavailableError(hint?.originalException) || isTranslationDomError(hint?.originalException)) return null;
+      if (
+        isAdeUnavailableError(hint?.originalException)
+        || isTranslationDomError(hint?.originalException)
+        || (isStaleChunkReloading() && isChunkLoadFailure(hint?.originalException))
+      ) {
+        return null;
+      }
       if (isReactDomMoveError(hint?.originalException)) event.tags = { ...event.tags, ...foreignDomTags() };
       return hooks.beforeSend(event, hint);
     },

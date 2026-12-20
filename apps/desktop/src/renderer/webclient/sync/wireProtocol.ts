@@ -78,6 +78,35 @@ function normalizeOptionalString(value: string | null | undefined): string | nul
 }
 
 type Base64Capable = typeof Uint8Array & { fromBase64?: (value: string) => Uint8Array };
+type Base64Uint8Array = Uint8Array & { toBase64?: () => string };
+
+/**
+ * Allocation-free UTF-8 byte length matching `new TextEncoder().encode(value).byteLength`
+ * across ASCII, 2/3-byte BMP, 4-byte surrogate pairs, and lone surrogates (replaced with U+FFFD = 3 bytes).
+ */
+export function utf8ByteLength(value: string): number {
+  const length = value.length;
+  let bytes = 0;
+  for (let index = 0; index < length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 function base64ToBytes(value: string): Uint8Array {
   // Browsers that ship the Uint8Array base64 methods decode natively instead of
@@ -114,6 +143,10 @@ function concatBytes(parts: Uint8Array[], total: number): Uint8Array {
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
+  const nativeToBase64 = (bytes as Base64Uint8Array).toBase64;
+  if (typeof nativeToBase64 === "function") {
+    return nativeToBase64.call(bytes);
+  }
   if (typeof btoa === "function") {
     let binary = "";
     const chunkBytes = 32 * 1024;
@@ -161,6 +194,8 @@ async function decompressWithCap(
     }
     chunks.push(value);
   }
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0]!;
   return concatBytes(chunks, total);
 }
 
@@ -172,10 +207,13 @@ async function compress(
     throw new Error(`This browser does not support ${codec} sync envelopes.`);
   }
   const transform = new CompressionStream(codec) as unknown as ReadableWritablePair<Uint8Array, Uint8Array>;
-  const source = Uint8Array.from(uncompressed).buffer;
-  const compressed = await new Response(
-    new Blob([source]).stream().pipeThrough(transform),
-  ).arrayBuffer();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(uncompressed);
+      controller.close();
+    },
+  }).pipeThrough(transform);
+  const compressed = await new Response(stream).arrayBuffer();
   return new Uint8Array(compressed);
 }
 
@@ -232,7 +270,7 @@ export function tryEncodeEnvelopeSync(
   const couldFitCompression = !compression || text.length < compression.thresholdBytes;
   const couldFitFrame = !maxFrameBytes || text.length <= maxFrameBytes;
   if (couldFitCompression && couldFitFrame) {
-    const exactBytes = textEncoder.encode(text).byteLength;
+    const exactBytes = utf8ByteLength(text);
     if (
       (!compression || exactBytes < compression.thresholdBytes)
       && (!maxFrameBytes || exactBytes <= maxFrameBytes)
@@ -389,7 +427,7 @@ export function parseEnvelopeChunkPayload(payload: unknown): SyncEnvelopeChunkPa
   const value = payload as Partial<SyncEnvelopeChunkPayload>;
   const chunkId = typeof value.chunkId === "string"
     && value.chunkId.trim()
-    && textEncoder.encode(value.chunkId).byteLength <= MAX_ENVELOPE_CHUNK_ID_BYTES
+    && utf8ByteLength(value.chunkId) <= MAX_ENVELOPE_CHUNK_ID_BYTES
     ? value.chunkId
     : null;
   const index = typeof value.index === "number" && Number.isInteger(value.index) && value.index >= 0 ? value.index : null;

@@ -3,6 +3,7 @@ import SwiftUI
 // MARK: - Brain
 
 struct CtoBrainPage: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   @ObservedObject var store: CtoStore
   @ObservedObject var live: CtoLiveModel
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -22,9 +23,18 @@ struct CtoBrainPage: View {
 
   private var accent: Color { live.look.ctoAccent }
 
+  /// Active desktop custom provider preset or API-key credential: multi-account
+  /// switching applies only to native provider logins.
+  private var hasCustomRoute: Bool {
+    nonEmptyTrimmed(store.identity?.modelPreferences?.presetId) != nil
+      || nonEmptyTrimmed(store.identity?.modelPreferences?.credentialId) != nil
+  }
+
   /// Claude or Codex: the providers with more than one login per machine.
   /// A desktop pick can store the family ("anthropic", "openai"), so it is normalized first.
-  private var accountProvider: ProviderAccountProvider? { ProviderAccountProvider(rawValue: providerFamilyKey(mainProvider)) }
+  private var accountProvider: ProviderAccountProvider? {
+    hasCustomRoute ? nil : ProviderAccountProvider(rawValue: providerFamilyKey(mainProvider))
+  }
   /// The accounts that can run the CTO. The row shows only with two or more.
   private var usableAccounts: [ProviderAccount] { accounts.filter(\.canTakeChats) }
   private var currentAccountId: String? {
@@ -78,7 +88,7 @@ struct CtoBrainPage: View {
         .buttonStyle(.plain)
         .disabled(modelBusy)
         .accessibilityLabel("Main model, \(mainModelId.isEmpty ? "none" : ctoChainModelName(mainModelId))\(runningOnBackup ? ", on \(ctoChainModelName(liveModelId ?? "")) for now" : "")")
-        if usableAccounts.count >= 2 {
+        if !hasCustomRoute, usableAccounts.count >= 2 {
           accountRow
         }
       } header: {
@@ -283,9 +293,9 @@ struct CtoBrainPage: View {
           Task { await setAccount(account) }
         } label: {
           if account.id == currentAccountId {
-            Label(account.displayName, systemImage: "checkmark")
+            Label(account.displayName(masked: streamerMode), systemImage: "checkmark")
           } else {
-            Text(account.displayName)
+            Text(account.displayName(masked: streamerMode))
           }
         }
       }
@@ -300,7 +310,7 @@ struct CtoBrainPage: View {
         if accountBusy {
           ProgressView().controlSize(.small)
         } else {
-          Text(current?.displayName ?? "Default")
+          Text(current?.displayName(masked: streamerMode) ?? "Default")
             .foregroundStyle(ADEColor.textMuted)
             .lineLimit(1)
             .truncationMode(.middle)
@@ -313,12 +323,12 @@ struct CtoBrainPage: View {
       .contentShape(Rectangle())
     }
     .disabled(accountBusy || modelBusy)
-    .accessibilityLabel("Account, \(current?.displayName ?? "default")")
+    .accessibilityLabel("Account, \(current?.displayName(masked: streamerMode) ?? "default")")
   }
 
   /// The home and the provider the account list belongs to: either changing reads it again.
   private var accountsTaskKey: String {
-    "\(store.isFixture ? "" : syncPublishes.service.ctoHomeMachineKey ?? "")|\(providerFamilyKey(mainProvider))"
+    "\(store.isFixture ? "" : syncPublishes.service.ctoHomeMachineKey ?? "")|\(providerFamilyKey(mainProvider))|\(hasCustomRoute)"
   }
 
   @MainActor
@@ -423,14 +433,34 @@ struct CtoBrainPage: View {
     let previous = store.identity?.modelPreferences
     let previousMainId = mainModelId
     let reasoning = nonEmptyTrimmed(pick.reasoning)
+    let keepsSameMainModel = previous != nil && workModelIdsEquivalent(option.id, previousMainId)
+    let previousRuntime = previous.map { ctoRuntimeProvider(modelId: $0.modelId, provider: $0.provider) }
+    let previousNativeModelRuntime = previous?.modelId.flatMap { workResolveCliProvider(for: $0, provider: "") }
+    let isReasoningOrFastEdit = keepsSameMainModel && (
+      reasoning != nonEmptyTrimmed(previous?.reasoningEffort)
+      || store.ctoSession.map { pick.fastMode != $0.effectiveFastMode } == true
+    )
+    let preservesPresetRuntime = previousRuntime == pick.runtime
+      || (isReasoningOrFastEdit && previousNativeModelRuntime == pick.runtime)
+    let preservedPresetId = keepsSameMainModel && preservesPresetRuntime ? nonEmptyTrimmed(previous?.presetId) : nil
+    let preservedCredentialId: String? = {
+      guard keepsSameMainModel, preservedPresetId == nil, let previous,
+            previousRuntime == pick.runtime else {
+        return nil
+      }
+      return nonEmptyTrimmed(previous.credentialId)
+    }()
     var preferences = CtoModelPreferences(
-      provider: pick.runtime,
-      model: ctoModelPreferenceName(option.id),
+      provider: preservedPresetId != nil ? (previous?.provider ?? pick.runtime) : pick.runtime,
+      model: preservedPresetId != nil ? (previous?.model ?? ctoModelPreferenceName(option.id)) : ctoModelPreferenceName(option.id),
       reasoningEffort: reasoning,
-      modelId: option.id
+      modelId: option.id,
+      presetId: preservedPresetId,
+      credentialId: preservedCredentialId
     )
     // The login stays when the runtime does (the host keeps it on a patch without one).
-    if let previous, ctoRuntimeProvider(modelId: previous.modelId, provider: previous.provider) == pick.runtime {
+    if let previous, preservedPresetId == nil, preservedCredentialId == nil,
+       ctoRuntimeProvider(modelId: previous.modelId, provider: previous.provider) == pick.runtime {
       preferences.instanceId = previous.instanceId
     }
     var patch = CtoIdentityPatch()
@@ -473,11 +503,13 @@ struct CtoBrainPage: View {
       let keepsChainStep = store.fallbackChainView?.fallbackChainState?.origin != nil
         && workModelIdsEquivalent(option.id, previousMainId)
       if !keepsChainStep {
-        let sameModel = workModelIdsEquivalent(option.id, session.modelId)
+        let sameModel = workModelIdsEquivalent(option.id, session.modelId ?? session.model)
+          || (preservedPresetId != nil && session.presetId == preservedPresetId)
+          || (preservedCredentialId != nil && session.credentialId == preservedCredentialId)
         let nextReasoning = reasoning ?? ""
         _ = try await sync.updateChatSession(
           sessionId: session.sessionId,
-          modelId: option.id,
+          modelId: sameModel && (preservedPresetId != nil || preservedCredentialId != nil) ? nil : option.id,
           // As on desktop: the effort goes with the model the thread already runs.
           reasoningEffort: sameModel && nextReasoning != (session.reasoningEffort ?? "") ? nextReasoning : nil,
           codexFastMode: pick.fastMode == session.effectiveFastMode ? nil : pick.fastMode

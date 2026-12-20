@@ -3480,7 +3480,11 @@ declare global {
         onEvent: (
           cb: (ev: AgentChatEventEnvelope) => void,
           pin: OpenProjectBinding,
-          options?: { forcePinned?: boolean },
+          options?: {
+            forcePinned?: boolean;
+            mode?: "full" | "lifecycle";
+            sessionIds?: readonly string[];
+          },
         ) => () => void;
         slashCommands: (
           args: AgentChatSlashCommandsArgs,
@@ -3626,6 +3630,11 @@ declare global {
           },
           pin: OpenProjectBinding,
         ) => Promise<{ path: string }>;
+        /** Browser only. Never send File or cancellation callbacks over IPC. */
+        stageBrowserAttachment?: (
+          args: { file: File; filename: string; cancelled?: () => boolean },
+          pin: OpenProjectBinding,
+        ) => Promise<{ path: string; mimeType: string; byteLength: number }>;
         getAttachmentStagingMode: (
           pin: OpenProjectBinding,
         ) => Promise<ChatAttachmentStagingMode>;
@@ -3757,7 +3766,7 @@ declare global {
         revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => Promise<void>;
         reportUsage: (args: import("../shared/types/chat").DaexVoiceUsageReportArgs) => Promise<void>;
         sample: (voice: string) => Promise<import("../shared/types/chat").DaexVoiceSampleResult>;
-        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void) => () => void;
+        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void, pin?: OpenProjectBinding | null) => () => void;
       };
       /**
        * Agent-authored scenes. Local-only; see `shared/chatScene.ts`.
@@ -6066,6 +6075,10 @@ declare global {
         setDefaultTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         removeTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        /** User-only, machine-local opt-in (default OFF) allowing `daex asc` to use this computer's local `asc` login/Keychain. */
+        setAllowLocalAscLogin?: (enabled: boolean) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        /** Read-only local Apple web-session status/expiry probe (`asc web auth status`), returns null when opted out. */
+        getLocalWebSessionStatus?: (args?: { fresh?: boolean }) => Promise<import("../shared/appStoreConnect").AppStoreConnectLocalWebSessionStatus | null>;
         /** Local-only 1-click Apple ID onboarding (absent in remote webclient mode so passwords never leave this computer). */
         appleIdStart?: (args: import("../shared/appStoreConnect").AppleIdSignInStartArgs) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
         appleIdStatus?: (sessionId: string) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
@@ -6602,7 +6615,11 @@ declare global {
         pin?: OpenProjectBinding | null,
       ) => Promise<T>;
       keepAwakeGet: (pin?: OpenProjectBinding | null) => Promise<KeepAwakeSnapshot>;
-      keepAwakeSetLevel: (level: KeepAwakeLevel, pin?: OpenProjectBinding | null) => Promise<KeepAwakeSnapshot>;
+      keepAwakeSetLevel: (
+        level: KeepAwakeLevel,
+        pin?: OpenProjectBinding | null,
+        options?: { allowOnBattery?: boolean },
+      ) => Promise<KeepAwakeSnapshot>;
       keepAwakeFixSystemSleep: (pin?: OpenProjectBinding | null) => Promise<KeepAwakeFixResult>;
       keepAwakeApplyLidClosed: (disabled: boolean, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error: string | null }>;
       updateCheckForUpdates: () => Promise<void>;

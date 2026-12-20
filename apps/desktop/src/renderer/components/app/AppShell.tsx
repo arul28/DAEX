@@ -1189,7 +1189,7 @@ ${githubReaderPin.key}`;
       if (now - lastChatEventRefreshAt < AI_STATUS_CHAT_EVENT_REFRESH_MIN_GAP_MS) return;
       lastChatEventRefreshAt = now;
       refreshAiStatus({ force: true });
-    }, chatEventPin) : () => {};
+    }, chatEventPin, { mode: "lifecycle" }) : () => {};
     const onAiStatusCacheInvalidated = (event: Event) => {
       const detail = (event as CustomEvent<AiStatusCacheInvalidatedEventDetail>).detail;
       if (detail && !detail.allProjects && detail.projectRoot !== aiStatusProjectRoot) return;

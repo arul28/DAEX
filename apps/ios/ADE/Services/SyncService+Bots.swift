@@ -2405,8 +2405,15 @@ final class BotChatStreams {
   /// True when this frame is for an open scout chat on `machineKey`; the
   /// connection then hands it to `receive` and nothing else applies it.
   func claims(_ payload: Any, machineKey: String?) -> Bool {
+    guard let sessionId = (payload as? [String: Any])?["sessionId"] as? String else { return false }
+    return claims(sessionId: sessionId, machineKey: machineKey)
+  }
+
+  /// Session-id overload for single-pass decoded hot frames (avoids
+  /// materializing a `[String: Any]` dictionary for non-scout chats).
+  func claims(sessionId: String?, machineKey: String?) -> Bool {
     guard let machineKey,
-          let sessionId = (payload as? [String: Any])?["sessionId"] as? String,
+          let sessionId,
           let stream = streams[sessionId] else { return false }
     switch stream.mode {
     case .live(let link), .subscribing(let link), .polling(let link):

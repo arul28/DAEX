@@ -22,6 +22,7 @@ private struct LaneShareShareItem: Identifiable {
 }
 
 struct LaneShareSheet: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   @Environment(\.dismiss) private var dismiss
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -387,6 +388,7 @@ struct LaneShareSheet: View {
             .autocorrectionDisabled()
             .submitLabel(.send)
             .focused($emailFocused)
+            .streamerFieldMask(streamerMode && typing && (!model.email.hasPrefix("@") || StreamerMode.hidesAddress(model.email)))
             .onSubmit { model.invite(sync: syncService) }
             .disabled(controlsDisabled || model.atLimit)
             .accessibilityLabel("Email address or GitHub collaborator to invite")
@@ -560,13 +562,19 @@ private extension View {
       ),
       presenting: model.pendingHighRisk
     ) { pending in
-      Button("Trust \(pending.who) and share", role: .destructive) {
-        model.pendingHighRisk = nil
-        pending.run()
+      if !StreamerMode.hidesAddress(pending.who) {
+        Button("Trust \(pending.who) and share", role: .destructive) {
+          model.pendingHighRisk = nil
+          pending.run()
+        }
       }
       Button("Cancel", role: .cancel) { model.pendingHighRisk = nil }
     } message: { pending in
-      Text("This access lets \(pending.who) act on your computer:\n\n" + pending.reasons.map { "• \($0)" }.joined(separator: "\n"))
+      if StreamerMode.hidesAddress(pending.who) {
+        Text("Stop sharing your screen and turn off Streamer mode to verify the email address before granting this access.")
+      } else {
+        Text("This access lets \(pending.who) act on your computer:\n\n" + pending.reasons.map { "• \($0)" }.joined(separator: "\n"))
+      }
     }
   }
 }
@@ -580,7 +588,7 @@ extension View {
     onRevoked: (() -> Void)? = nil
   ) -> some View {
     alert(
-      "Stop sharing with \(pending.wrappedValue?.guestLabel(fallback: "this guest") ?? "this guest")?",
+      "Stop sharing with \(StreamerMode.participant(pending.wrappedValue?.guestLabel(fallback: "this guest") ?? "this guest"))?",
       isPresented: Binding(
         get: { pending.wrappedValue != nil },
         set: { if !$0 { pending.wrappedValue = nil } }

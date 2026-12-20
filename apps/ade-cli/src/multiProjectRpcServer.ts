@@ -63,7 +63,7 @@ import type {
   SearchQueryResult,
   SearchResultItem,
 } from "../../desktop/src/shared/types";
-import type { BufferedEvent } from "./eventBuffer";
+import { getSerializedBufferedEventJson, type BufferedEvent } from "./eventBuffer";
 import {
   isHighVolumeRuntimeEvent,
   passesPtyDataFilter,
@@ -77,6 +77,7 @@ import type { MachineUpdateAndRestartDeps } from "./services/runtime/machineUpda
 import {
   JsonRpcError,
   JsonRpcErrorCode,
+  withPreSerializedJson,
   type JsonRpcHandler,
   type JsonRpcNotifyOptions,
   type JsonRpcRequest,
@@ -714,6 +715,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
     ...(botsRuntime ? [summarizeRuntimeActivity(botsRuntime)] : []),
   ];
   const activeAgentTurns = parts.reduce((total, part) => total + part.activeAgentTurns, 0);
+  const waitingOnPersonTurns = parts.reduce((total, part) => total + (part.waitingOnPersonTurns ?? 0), 0);
   const activeWorkSessions = parts.reduce((total, part) => total + part.activeWorkSessions, 0);
   const activeAgentCliSessions = parts.reduce(
     (total, part) => total + (part.activeAgentCliSessions ?? 0),
@@ -725,6 +727,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   const activeRecordings = parts.reduce((total, part) => total + (part.activeRecordings ?? 0), 0);
   const idle =
     activeAgentTurns === 0
+    && waitingOnPersonTurns === 0
     && activeWorkSessions === 0
     && laneSetups === 0
     && watchedTerminals === 0
@@ -792,6 +795,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   return {
     idle,
     activeAgentTurns,
+    ...(waitingOnPersonTurns > 0 ? { waitingOnPersonTurns } : {}),
     activeWorkSessions,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),
     ...(laneSetups > 0 ? { laneSetups } : {}),
@@ -2594,23 +2598,32 @@ export function createMultiProjectRpcRequestHandler(
     projectId: ProjectId | null,
     event: BufferedEvent,
     eventEpoch: string,
+    preBuiltEnvelope?: { prefix: string; suffix: string },
   ): void => {
-    const params = {
+    if (!notifier) return;
+    const scope = projectId == null ? "personal" : "project";
+    // Reuse `EventBuffer`'s cached serialized event JSON so fan-out across N
+    // subscribed clients does not re-stringify the same event N times.
+    const eventJson = getSerializedBufferedEventJson(event);
+    const paramsJson = preBuiltEnvelope
+      ? `${preBuiltEnvelope.prefix}${eventJson}${preBuiltEnvelope.suffix}`
+      : `{"subscriptionId":${JSON.stringify(subscriptionId)},"projectId":${JSON.stringify(projectId)},"scope":${JSON.stringify(scope)},"event":${eventJson},"eventEpoch":${JSON.stringify(eventEpoch)}}`;
+    const params = withPreSerializedJson({
       subscriptionId,
       projectId,
-      scope: projectId == null ? "personal" : "project",
+      scope,
       event,
       eventEpoch,
-    };
+    }, paramsJson);
     // A frame is skipped for a client that is behind; the newest skipped frame
     // of each lane follows once it catches up.
     if (isHighVolumeRuntimeEvent(event)) {
-      notifier?.("runtime/event", params, {
+      notifier("runtime/event", params, {
         droppable: true,
         supersedeKey: `${subscriptionId}:${runtimeEventFrameLaneId(event) ?? ""}`,
       });
     } else {
-      notifier?.("runtime/event", params);
+      notifier("runtime/event", params);
     }
   };
 
@@ -3153,6 +3166,10 @@ export function createMultiProjectRpcRequestHandler(
     const scope = await scopeFor(projectId);
     const subscriptionId = `runtime-events-${nextSubscriptionId++}`;
     const eventEpoch = scope.runtime.eventBuffer.epoch();
+    const preBuiltEnvelope = {
+      prefix: `{"subscriptionId":${JSON.stringify(subscriptionId)},"projectId":${JSON.stringify(projectId)},"scope":"project","event":`,
+      suffix: `,"eventEpoch":${JSON.stringify(eventEpoch)}}`,
+    };
     const shouldForward = (event: BufferedEvent): boolean => {
       if (category && event.category !== category) return false;
       // Skipped, never queued: the frame after this one is already a better
@@ -3163,7 +3180,7 @@ export function createMultiProjectRpcRequestHandler(
     };
     const unsubscribe = scope.runtime.eventBuffer.subscribe((event) => {
       if (shouldForward(event))
-        emitRuntimeEvent(subscriptionId, projectId, event, eventEpoch);
+        emitRuntimeEvent(subscriptionId, projectId, event, eventEpoch, preBuiltEnvelope);
     });
     // Same race as the personal path below: `scopeRegistry.get` is awaited
     // above, and a connection that closed during it has already drained the
@@ -4719,7 +4736,9 @@ export function createMultiProjectRpcRequestHandler(
         case "getSnapshot":
           return await keepAwake.getSnapshot();
         case "setLevel":
-          return await keepAwake.setLevel(args.level);
+          return args.allowOnBattery !== undefined
+            ? await keepAwake.setLevel(args.level, { allowOnBattery: args.allowOnBattery })
+            : await keepAwake.setLevel(args.level);
         case "migrateLegacyPreference":
           return await keepAwake.migrateLegacyPreference(args.level);
         case "fixSystemSleep":

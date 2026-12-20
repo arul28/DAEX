@@ -8,9 +8,10 @@
  * machine, but other files have no reader, so without this the draft drops
  * them: a long paste (staged as a text file) vanished on every machine switch.
  *
- * Two sources, both known only to this window:
+ * Three sources, both known only to this window:
  * - `bytes`: the composer read the bytes itself (a paste, a clipboard file, a
  *   file with no path). Kept so they can be saved again on the new machine.
+ * - `browser`: the original File, sliced on demand without retaining base64.
  * - `local`: a file on this computer, staged by path. Staged again from the
  *   same path.
  *
@@ -23,6 +24,7 @@ import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 
 export type DraftAttachmentSource =
   | { kind: "bytes"; data: string; filename: string; pastedLines?: number }
+  | { kind: "browser"; file: File; filename: string; pastedLines?: number }
   | { kind: "local"; sourcePath: string; filename: string };
 
 /** Total base64 characters kept for `bytes` entries. */
@@ -33,6 +35,7 @@ const sources = new Map<string, DraftAttachmentSource>();
 let bytesChars = 0;
 
 function sizeOf(source: DraftAttachmentSource): number {
+  if (source.kind === "browser") return source.file.size;
   return source.kind === "bytes" ? source.data.length : 0;
 }
 
@@ -51,6 +54,13 @@ export function rememberDraftAttachmentSource(path: string, source: DraftAttachm
   }
 }
 
+export function forgetBrowserAttachment(path: string): void {
+  const source = sources.get(path);
+  if (source?.kind !== "browser") return;
+  bytesChars -= sizeOf(source);
+  sources.delete(path);
+}
+
 export function draftAttachmentSource(path: string): DraftAttachmentSource | null {
   return sources.get(path) ?? null;
 }
@@ -58,7 +68,7 @@ export function draftAttachmentSource(path: string): DraftAttachmentSource | nul
 /** A pasted-text attachment's line count, for its "Pasted · N lines" chip. */
 export function draftAttachmentPastedLines(path: string): number | null {
   const source = sources.get(path);
-  return source?.kind === "bytes" ? source.pastedLines ?? null : null;
+  return source && source.kind !== "local" ? source.pastedLines ?? null : null;
 }
 
 /**

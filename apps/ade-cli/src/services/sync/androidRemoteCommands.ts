@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import type { SyncRemoteCommandAction, SyncRemoteCommandPolicy } from "../../../../desktop/src/shared/types/sync";
 import { isAllowedAdeAction, isSecretBearingAdeAction } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { buildAndroidDomainService } from "../../../../desktop/src/main/services/android/androidActionDomain";
@@ -33,9 +35,8 @@ import {
  * - **Status carries no secret.** The stream token stays out of every answer
  *   here. A remote viewer gets the picture through `android.streamTicket`, a
  *   single-use relay ticket, as `apple.streamTicket`.
- * - **No licence from afar.** `android.invoke` refuses the SDK install, its
- *   cancel and the SDK folder: the setup card on the machine is where a
- *   person reads and accepts Google's licences.
+ * - SDK setup stays local on personal computers. Only a Cloud host accepts
+ *   setup from a controller, with explicit licence consent on each install.
  */
 
 /**
@@ -50,6 +51,7 @@ export type AndroidStatusPayload = {
   laneId: string;
   unavailable: string | null;
   sdkFound: boolean;
+  canSetupSdkRemotely: boolean;
   device: {
     avdName: string;
     origin: string | null;
@@ -118,6 +120,7 @@ export function buildAndroidStatusPayload(laneId: string, status: unknown, liveV
       ? asString(source.unsupportedReason) ?? "This machine cannot run the Android emulator."
       : null,
     sdkFound: sdk.found === true,
+    canSetupSdkRemotely: isAdeCloudComputer(),
     device: avdName
       ? {
         avdName,
@@ -171,12 +174,8 @@ async function readAndroidActivity(
   return { recording, owner: { holder, chatSessionId, chatTitle, expiresAt: asString(current.expiresAt) } };
 }
 
-/**
- * `android.invoke` methods a remote person may not reach: the ones whose
- * answer carries a secret (the stream token), and the SDK setup writes.
- */
+const SDK_SETUP: ReadonlySet<string> = new Set(ANDROID_SDK_PERSON_ONLY_ACTIONS);
 const ANDROID_INVOKE_REFUSED: ReadonlySet<string> = new Set([
-  ...ANDROID_SDK_PERSON_ONLY_ACTIONS,
   // The remote live view goes through a relay ticket, never the local token,
   // and its finger through `android.input` kind `touch`.
   "startStream",
@@ -393,6 +392,13 @@ export function createAndroidRemoteCommandHandlers(deps: {
           : requireString(payload.laneId, `android.invoke '${method}' requires laneId.`);
         const chatSessionId = asString(payload.chatSessionId);
         const methodArgs = isRecord(payload.args) ? payload.args : {};
+        if (SDK_SETUP.has(method)) {
+          if (!isAdeCloudComputer()) throw new Error(`Set up Android in the ${BRAND.NAME} desktop app on that computer.`);
+          // The domain still requires the specific licence IDs the person reviewed.
+          if ((method === "installSdk" || method === "installSystemImage") && methodArgs.acceptedLicense !== true) {
+            throw new Error("Review and accept Google's licences in the Android tool before installing (acceptedLicense must be true).");
+          }
+        }
         return call({
           ...methodArgs,
           ...(laneId ? { laneId } : {}),

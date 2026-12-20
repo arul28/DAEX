@@ -285,7 +285,7 @@ const TIP_LIST = [
   {
     id: "free-models", group: "free", icon: Sparkle, title: `${BRAND.NAME} Free Models`,
     size: "screen", shot: { src: freeModelsShot, alt: "The Free page of the model picker" },
-    sentence: "Chat with capable models without an AI account or a key. Ads pay for them, in the US and Canada.",
+    sentence: "Chat with capable models without an AI account or a key. Available in the US, Canada, the UK, and Australia.",
     offer: () => cloudAccountNow()?.freeModels?.available === true,
     action: draft(spot("composer-controls", "Open the model picker. The free models are on its Free page.")),
   },

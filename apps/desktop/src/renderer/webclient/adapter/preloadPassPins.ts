@@ -296,6 +296,8 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     setModelPriceOverride: 1,
   },
   workTools: {
+    onShowRequest: 1,
+    acknowledgeShow: 1,
     getLaneState: 1,
     handBack: 1,
     listHolds: 1,

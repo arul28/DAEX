@@ -165,13 +165,17 @@ export function parseChecksums(body: string): Map<string, string>
 
 Split a tool name into `{ server, tool }`.
 
-Accepts, in this order:
+When a structured `mcp` source carries both `server` and `tool`, it wins
+outright. Otherwise accepts, in this order:
   - `mcp__<server>__<tool>` — Claude's spelling. The server is the segment
     up to the next `__`; everything after it is the tool, so a tool whose
     own name contains `__` survives intact.
   - `mcp:<server>:<tool>` — the permission-policy spelling. `*` is a valid
     tool here and is returned as-is.
-  - `<server>:<tool>` — Codex and ACP dialects.
+  - `mcp_<daex-server>_<tool>` / `<daex-server>_<tool>` / `<daex-server>__<tool>`
+    — Antigravity, Droid, OpenCode, and Grok spellings for DAEX-owned servers
+    (`daex-cto`, `daex-apps`, legacy `ade-cto`).
+  - `<server>:<tool>` — Codex, Copilot, Cursor, and ACP dialects.
   - `<tool>` — a built-in. `server` is null.
 
 Never throws. Surrounding whitespace is trimmed. A name that starts with
@@ -184,7 +188,7 @@ which server owns it.
 this package only as an optional peer); the two must agree.
 
 ````ts
-export function parseToolIdentity(name: string): ToolIdentity
+export function parseToolIdentity(name: string, mcp?: ToolMcpSource | null): ToolIdentity
 ````
 
 ### `pickDefaultModel`

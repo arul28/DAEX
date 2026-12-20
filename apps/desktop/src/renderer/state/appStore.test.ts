@@ -1,4 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { AttentionItem, AttentionSnapshot } from "../../shared/types";
+import { activityStore } from "./activityStore";
+import {
+  activityBadgeCount,
+  summarizeActivity,
+  summarizeActivityHeaderMeta,
+} from "../components/activity/activityPriority";
 
 // ---------------------------------------------------------------------------
 // Mock window.localStorage and window.ade before importing the store
@@ -374,6 +381,125 @@ describe("appStore", () => {
         "remote unavailable",
       );
     });
+  });
 
+  describe("activityStore presence stability & activityPriority equivalence", () => {
+    const makeAttentionItem = (overrides: Partial<AttentionItem> & { id: string }): AttentionItem => ({
+      revision: 1,
+      kind: "agent",
+      boardColumn: "needs_you",
+      phase: "needs_you",
+      activityTier: "active",
+      priority: 1,
+      urgency: "high",
+      title: `Item ${overrides.id}`,
+      createdAt: "2026-12-19T16:00:00.000Z",
+      updatedAt: "2026-12-19T16:05:00.000Z",
+      seenAt: null,
+      dismissedAt: null,
+      expiresAt: null,
+      machine: {
+        machineKey: "mk-1",
+        name: "MacBook",
+        online: true,
+        lastSeenAt: "2026-12-19T17:00:00.000Z",
+      },
+      ...overrides,
+    } as AttentionItem);
+
+    it("keeps itemsById reference identity on online heartbeats while updating immediately on offline transitions", () => {
+      activityStore.getState().resetStream();
+      activityStore.getState().applySnapshot({
+        scope: "account",
+        streamId: "s1",
+        revision: 1,
+        generatedAt: "2026-12-19T17:00:00.000Z",
+        availability: { state: "ready" },
+        machines: [{ machineKey: "mk-1", name: "MacBook", online: true, lastSeenAt: "2026-12-19T17:00:00.000Z" }],
+        items: [makeAttentionItem({ id: "a1" })],
+        tombstones: [],
+      } as unknown as AttentionSnapshot);
+
+      const beforeHeartbeat = activityStore.getState().itemsById;
+      activityStore.getState().applySnapshot({
+        scope: "account",
+        streamId: "s1",
+        revision: 2,
+        generatedAt: "2026-12-19T17:01:00.000Z",
+        availability: { state: "ready" },
+        machines: [{ machineKey: "mk-1", name: "MacBook", online: true, lastSeenAt: "2026-12-19T17:01:00.000Z" }],
+        items: [],
+        tombstones: [],
+      } as unknown as AttentionSnapshot);
+      expect(activityStore.getState().itemsById).toBe(beforeHeartbeat);
+
+      activityStore.getState().applySnapshot({
+        scope: "account",
+        streamId: "s1",
+        revision: 3,
+        generatedAt: "2026-12-19T17:02:00.000Z",
+        availability: { state: "ready" },
+        machines: [{ machineKey: "mk-1", name: "MacBook", online: false, lastSeenAt: "2026-12-19T17:02:00.000Z" }],
+        items: [],
+        tombstones: [],
+      } as unknown as AttentionSnapshot);
+      const afterOffline = activityStore.getState().itemsById;
+      expect(afterOffline).not.toBe(beforeHeartbeat);
+      expect(afterOffline.a1?.machine.online).toBe(false);
+      expect(afterOffline.a1?.machine.lastSeenAt).toBe("2026-12-19T17:02:00.000Z");
+    });
+
+    it("keeps activityBadgeCount and summarizeActivityHeaderMeta identical to summarizeActivity", () => {
+      const now = Date.parse("2026-12-19T17:00:00.000Z");
+      const items: Record<string, AttentionItem> = {
+        need1: makeAttentionItem({ id: "need1", boardColumn: "needs_you", phase: "needs_you" }),
+        needFail: makeAttentionItem({ id: "needFail", boardColumn: "needs_you", phase: "failed" }),
+        working1: makeAttentionItem({ id: "working1", boardColumn: "working", phase: "running" }),
+        waiting1: makeAttentionItem({ id: "waiting1", boardColumn: "waiting", phase: "completed" }),
+        done1: makeAttentionItem({ id: "done1", boardColumn: "done", phase: "completed" }),
+        dismissed: makeAttentionItem({ id: "dismissed", boardColumn: "needs_you", dismissedAt: "2026-12-19T16:59:00.000Z" }),
+        expired: makeAttentionItem({ id: "expired", boardColumn: "needs_you", expiresAt: "2026-12-19T16:59:59.000Z" }),
+        offlinePr: makeAttentionItem({
+          id: "offlinePr",
+          kind: "pull_request",
+          boardColumn: undefined,
+          machine: { machineKey: "mk-2", name: "LinuxBox", online: false, lastSeenAt: "2026-12-19T16:30:00.000Z" },
+        }),
+      };
+
+      const full = summarizeActivity(items, now);
+      const meta = summarizeActivityHeaderMeta(items, now);
+      expect(activityBadgeCount(items, now)).toBe(full.needsYouCount);
+      expect(meta.counts).toEqual(full.counts);
+      expect(meta.needsYouCount).toBe(full.needsYouCount);
+      expect(meta.workingCount).toBe(full.workingCount);
+      expect(meta.waitingCount).toBe(full.waitingCount);
+      expect(meta.doneCount).toBe(full.doneCount);
+      expect(meta.trackedCount).toBe(full.trackedCount);
+      expect(meta.tone).toBe(full.tone);
+      expect(meta.headline).toBe(full.headline);
+      expect(full.failedCount).toBe(1);
+      expect(full.machinesTotal).toBe(2);
+      expect(full.machinesOnline).toBe(1);
+      expect(full.offlineMachines).toHaveLength(1);
+      expect(full.staleMachineCount).toBe(1);
+    });
+
+    it("propagates computerGone onto crossMachinePrsByMachineId so deleted cloud computers stay filtered", () => {
+      useAppStore.getState().mergeCrossMachineLanes({
+        machineId: "cloud-gone-1",
+        machineName: "Deleted Cloud",
+        targetId: "cloud-gone-1",
+        projectId: "proj-1",
+        online: false,
+        computerGone: true,
+        lanes: [],
+        sessions: [],
+        prs: [],
+      });
+      expect(useAppStore.getState().crossMachinePrsByMachineId["cloud-gone-1"]?.computerGone).toBe(true);
+      expect(useAppStore.getState().crossMachineLaneCatalogByMachineId["cloud-gone-1"]?.computerGone).toBe(true);
+      expect(useAppStore.getState().crossMachineMetaByMachineId["cloud-gone-1"]?.computerGone).toBe(true);
+    });
   });
 });

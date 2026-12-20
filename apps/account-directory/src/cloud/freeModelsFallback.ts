@@ -4,7 +4,10 @@ import { sendOwnerAlert } from "./blocks";
 import { barLimitMicros, barReportLine, holdAllowance, parkHold, parkedHolds, releaseHold, settleHold, usdMicros, type AllowanceHold } from "./freeModelsBar";
 import { ALL, type GravityEnv } from "./gravity";
 import { utcDay } from "./plans";
-import { heldUnder, isCloudSettingValue, readCloudSettings, type CloudSettingValue, type CloudSettings } from "./settings";
+import { type CloudSettings } from "./settings";
+import { fallbackMode } from "./sponsoredSwitch";
+export { fallbackMode };
+import { readCloudSettings } from "./settings";
 import { logCloud, readTimeSetting, reportCloudFailure, writeSetting } from "./store";
 import { fallbackAnswerReader, readRefusal, relayHeaders, relayPlain, tokenCount, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
 import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttachmentNotes } from "./freeModelsContent";
@@ -114,16 +117,6 @@ export async function fallbackLimits(env: GravityEnv, now: number, settings: Clo
 }
 
 const keySet = (env: GravityEnv): boolean => Boolean(env.OPENROUTER_FREE_MODELS_KEY?.trim());
-
-/**
- * The switch in force: the setting held under its deploy variable (unset or
- * `off`: a hard off), and `off` with no key.
- */
-export function fallbackMode(env: GravityEnv, settings: CloudSettings): CloudSettingValue<"free_models_fallback"> {
-  if (!keySet(env)) return "off";
-  const ceiling = env.FREE_MODELS_FALLBACK?.trim().toLowerCase();
-  return heldUnder("free_models_fallback", settings.free_models_fallback, isCloudSettingValue("free_models_fallback", ceiling) ? ceiling : "off");
-}
 
 /** For the owner page: the deploy variable's ceiling, or `off (no key)` with no key. */
 export function fallbackCeilingLabel(env: GravityEnv): string {

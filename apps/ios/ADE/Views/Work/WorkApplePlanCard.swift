@@ -243,7 +243,7 @@ struct WorkApplePlanCard: View {
     pickable.first { $0.id == selectedId } ?? pickable.first { $0.recommended } ?? pickable.first
   }
   private var remember: Bool {
-    rememberChoice ?? (card.canRemember && !WorkApplePlanWords.publishes(selected, intent: card.intent))
+    rememberChoice ?? (card.canRemember && !WorkApplePlanWords.startsUnticked(selected, intent: card.intent))
   }
   private var blocked: Bool { card.checklist.contains { !$0.ok } }
   /// Nothing can run yet (desktop's rule): the brain sent Check again and every

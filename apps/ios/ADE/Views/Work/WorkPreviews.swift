@@ -598,6 +598,33 @@ func workPreviewChatSessionView(
   }
   var summaryContext = WorkChatSummaryRenderContext(summary)
   summaryContext.offersSideChat = !isSideChat
+  let actions = WorkChatSessionActions(
+    onOpenLane: {},
+    onSend: { _, _, _ in true },
+    onSendWithCompaction: compactFirst ? { _, _, _, _ in true } : nil,
+    onInterrupt: { _ in },
+    onRestoreCancelledQueue: nil,
+    onApproveRequest: { _, _, _ in },
+    onRespondToQuestion: { _, _, _, _ in },
+    onSubmitQuestionAnswers: { _, _, _ in },
+    onDeclineQuestion: { _ in },
+    onRespondToPermission: { _, _ in },
+    onRetryLoad: {},
+    onOpenFile: { _ in },
+    onOpenPr: { _ in },
+    onLoadArtifact: { _, _ in },
+    onRefreshArtifacts: {},
+    onCancelSteer: { _ in },
+    onEditSteer: { _, _ in },
+    onDispatchSteerInline: nil,
+    onDispatchSteerInterrupt: nil,
+    onMoveSteer: nil,
+    onSelectModel: { _, _ in true },
+    onSelectRuntimeMode: { _ in true },
+    onSelectEffort: { _ in },
+    onSelectCodexFastMode: { _ in true },
+    onSelectCopilotTiers: { _, _ in true }
+  )
   var view = WorkChatSessionView(
     session: WorkChatSessionRenderContext(WorkPreviewData.terminalSession),
     chatSummaryContext: summaryContext,
@@ -638,31 +665,8 @@ func workPreviewChatSessionView(
     transportHealth: .connected,
     composerDraftRestore: nil,
     transitionNamespace: nil,
-    onOpenLane: {},
-    onSend: { _, _, _ in true },
-    onSendWithCompaction: compactFirst ? { _, _, _, _ in true } : nil,
-    onInterrupt: { _ in },
-    onRestoreCancelledQueue: nil,
-    onApproveRequest: { _, _, _ in },
-    onRespondToQuestion: { _, _, _, _ in },
-    onSubmitQuestionAnswers: { _, _, _ in },
-    onDeclineQuestion: { _ in },
-    onRespondToPermission: { _, _ in },
-    onRetryLoad: {},
-    onOpenFile: { _ in },
-    onOpenPr: { _ in },
-    onLoadArtifact: { _, _ in },
-    onRefreshArtifacts: {},
-    onCancelSteer: { _ in },
-    onEditSteer: { _, _ in },
-    onDispatchSteerInline: nil,
-    onDispatchSteerInterrupt: nil,
-    onMoveSteer: nil,
-    onSelectModel: { _, _ in true },
-    onSelectRuntimeMode: { _ in true },
-    onSelectEffort: { _ in },
-    onSelectCodexFastMode: { _ in true },
-    onSelectCopilotTiers: { _, _ in true },
+    actions: actions,
+    actionsAvailabilityMask: actions.availabilityMask,
     resolvedSessionStatus: compactFirst ? "idle" : normalizedWorkChatSessionStatus(
       session: WorkPreviewData.terminalSession,
       summary: WorkPreviewData.chatSummary
@@ -2144,6 +2148,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case settingsSpendCap = "settings-spend-cap"
   /// Settings › Chat with no machine: the phone's own Dictation language row.
   /// See `SettingsChatPreviewHost`.
+  case settingsAppearance = "settings-appearance"
   case settingsChat = "settings-chat"
   /// The Work list's slim "Couldn't load your chats" notice. See
   /// `WorkLoadNoticePreviewHost`.
@@ -2456,6 +2461,10 @@ struct ADEPreviewScreenHost: View {
       SettingsIntegrationsPreviewHost()
     case .settingsSpendCap:
       SpendCapPreviewHost()
+    case .settingsAppearance:
+      NavigationStack {
+        ADESettingsPage(route: .appearance) { SettingsAppearanceSection() }
+      }
     case .settingsChat:
       SettingsChatPreviewHost()
     case .settingsMachinePage:
@@ -5346,7 +5355,7 @@ struct WorkApplePhoneLinkPreview: View {
   }
 
   var body: some View {
-    let install = Self.card(#"{"cardId":"apple-phone-link:install_link:mock-1","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Tap to install it on this iPhone.","phoneLink":{"kind":"install_link","url":"https://appdrop.example/i/abc123"},"actions":[{"id":"open_on_phone","label":"Open on this iPhone","kind":"primary"}],"fallbackText":"Pulse is ready to install: https://appdrop.example/i/abc123"}"#)
+    let install = Self.card(#"{"cardId":"apple-phone-link:install_link:mock-1","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Opens in your browser to install.","phoneLink":{"kind":"install_link","url":"https://appdrop.app/d/pulse42","version":"1.2"},"actions":[{"id":"open_on_phone","label":"Open install link","kind":"primary"}],"fallbackText":"Pulse is ready to install: https://appdrop.app/d/pulse42"}"#)
     let expo = Self.card(#"{"cardId":"apple-phone-link:expo_go:mock-2","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Tap to open it in Expo Go.","phoneLink":{"kind":"expo_go","laneId":"lane-preview-1","expiresAt":"2099-01-01T00:00:00Z"},"actions":[{"id":"open_on_phone","label":"Open on this iPhone","kind":"primary"}],"fallbackText":"Your preview is ready in Expo Go. Open it from DAEX on your iPhone."}"#)
     let watch = Self.card(#"{"cardId":"apple-phone-link:simulator:mock-3","variant":"apple_phone_link","state":"terminal","title":"Pulse is running","subtitle":"Live from your Mac. Nothing to install.","phoneLink":{"kind":"simulator","laneId":"lane-preview-1"},"actions":[{"id":"open_on_phone","label":"Watch on this iPhone","kind":"primary"}],"fallbackText":"Pulse is running on this Mac's simulator. Watch it live in DAEX on your iPhone."}"#)
     let transcript = [

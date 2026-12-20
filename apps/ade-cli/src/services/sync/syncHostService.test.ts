@@ -11300,6 +11300,11 @@ describe("chatLogV2 durable chat log", () => {
     maxSequence?: number;
     history?: Partial<AgentChatEventHistorySnapshot>;
     legacyTranscript?: string;
+    getKnownLiveTranscriptFlushState?: (filePath: string) => {
+      range: { startOffset: number; endOffset: number } | null;
+      queuedSeq: number;
+      flushedSeq: number;
+    } | null;
   } = {}) {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const durablePath = path.join(projectRoot, ".ade", "transcripts", "chat", `${SESSION_ID}.jsonl`);
@@ -11333,6 +11338,9 @@ describe("chatLogV2 durable chat log", () => {
         sessionFound: true,
       })),
       getSessionSummary: vi.fn(() => Promise.resolve({ status: "idle" })),
+      ...(options.getKnownLiveTranscriptFlushState
+        ? { getKnownLiveTranscriptFlushState: options.getKnownLiveTranscriptFlushState }
+        : {}),
     };
     const base = createHostArgs(projectRoot, []);
     const host = createSyncHostService({
@@ -11499,6 +11507,58 @@ describe("chatLogV2 durable chat log", () => {
       await waitForEnvelope(client.envelopes, "chat_subscribe", "big-1");
       fs.appendFileSync(harness.durablePath, line(envelopeRow(10, "after the cap")));
       await waitForValue(() => (harness.chatEventSequences(client.envelopes).includes(10) ? true : null), "row past the cap");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("never skips pending-before-subscribe flushes or multi-chunk catch-up backlogs in the live fast path", async () => {
+    let flushState: {
+      range: { startOffset: number; endOffset: number } | null;
+      queuedSeq: number;
+      flushedSeq: number;
+    } = { range: null, queuedSeq: 1, flushedSeq: 0 };
+    let stateReadsWhilePending = 0;
+    const harness = await startLogHost({
+      generation: 1,
+      maxSequence: 0,
+      getKnownLiveTranscriptFlushState: () => {
+        if (flushState.flushedSeq < flushState.queuedSeq) stateReadsWhilePending += 1;
+        return flushState;
+      },
+    });
+    try {
+      const client = await harness.connect("phone-fastpath-guard");
+      // Subscribe while event 1 is queued in memory (`queuedSeq: 1, flushedSeq: 0`)
+      // and not yet on disk. The immediate post-subscribe poll sees an empty
+      // file, so dirty MUST stay armed until `flushedSeq >= 1` is read to EOF.
+      client.send("chat_subscribe", "sub-pending", { sessionId: SESSION_ID });
+      await waitForEnvelope(client.envelopes, "chat_subscribe", "sub-pending");
+      await waitForValue(() => (stateReadsWhilePending >= 2 ? true : null), "poll while flush still pending");
+
+      // Now flush event 1 + a >128 KB multi-chunk backlog (events 2..4) marked
+      // as live-broadcast. The first disk read hits the 128 KB delta cap
+      // (`reachedEof: false`), so dirty must remain armed until event 4 lands.
+      const chunk70k = "x".repeat(70_000);
+      const batch = [
+        line(envelopeRow(1, "queued-before-subscribe")),
+        line(envelopeRow(2, chunk70k)),
+        line(envelopeRow(3, chunk70k)),
+        line(envelopeRow(4, "after-128k-delta-cap")),
+      ].join("");
+      fs.writeFileSync(harness.durablePath, batch, "utf8");
+      const sizeAfterFlush = fs.statSync(harness.durablePath).size;
+      flushState = {
+        range: { startOffset: 0, endOffset: sizeAfterFlush },
+        queuedSeq: 1,
+        flushedSeq: 1,
+      };
+
+      await waitForValue(() => {
+        const seqs = harness.chatEventSequences(client.envelopes);
+        return [1, 2, 3, 4].every((n) => seqs.includes(n)) ? seqs : null;
+      }, "all pending and multi-chunk backlog rows delivered");
+      expect(harness.chatEventSequences(client.envelopes)).toEqual(expect.arrayContaining([1, 2, 3, 4]));
     } finally {
       await harness.dispose();
     }

@@ -625,7 +625,7 @@ user's own MCP config. They merge with DAEX-managed servers.
 - Absent `strictMcpConfig` loads the user's MCP, except on the lightweight
   profile (SDK/personal chats), which is strict by default.
 - Create refuses invalid servers, reserved names (`computer_use`, `daex-cto`,
-  `ade-cto`), transports the provider cannot express (Codex has no SSE), more
+  `daex-apps`, `ade-cto`, and underscore/case variants), transports the provider cannot express (Codex has no SSE), more
   than `MAX_CALLER_MCP_SERVERS`, or any injected servers on Pi.
 - See [DAEX SDK](../sdk/README.md#strict-mcp-honesty).
 

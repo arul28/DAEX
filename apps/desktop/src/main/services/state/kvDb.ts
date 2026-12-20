@@ -399,12 +399,41 @@ function ensureParentDir(filePath: string) {
 // such connections reachable until the original file returns or the process
 // exits, when the OS releases their handles without a SQLite checkpoint.
 const deferredDatabaseClosures = new Set<DatabaseSyncType>();
-const databasePathGuards = new WeakMap<DatabaseSyncType, () => void>();
+type DatabasePathGuardEntry = {
+  assertPath: () => void;
+  /** Synchronous transaction nesting depth; path identity is checked once at entry (`txDepth === 0`). */
+  txDepth: number;
+};
+const databasePathGuards = new WeakMap<DatabaseSyncType, DatabasePathGuardEntry>();
+
+function assertDatabasePathIfNeeded(db: DatabaseSyncType): void {
+  const guard = databasePathGuards.get(db);
+  if (!guard || guard.txDepth > 0) return;
+  guard.assertPath();
+}
+
+/**
+ * Run a synchronous transaction block with one upfront `assertDatabasePath()`
+ * check instead of re-statting the database file on every statement inside
+ * `BEGIN ... COMMIT`. Same-thread relocation cannot happen mid-synchronous JS
+ * turn, and `finally` guarantees `txDepth` returns to 0 even on throws.
+ */
+function withSyncTransactionGuard<T>(db: DatabaseSyncType, fn: () => T): T {
+  const guard = databasePathGuards.get(db);
+  if (!guard) return fn();
+  if (guard.txDepth === 0) guard.assertPath();
+  guard.txDepth += 1;
+  try {
+    return fn();
+  } finally {
+    guard.txDepth = Math.max(0, guard.txDepth - 1);
+  }
+}
 
 function reapRestoredDatabaseClosures(): void {
   for (const db of deferredDatabaseClosures) {
     try {
-      databasePathGuards.get(db)?.();
+      databasePathGuards.get(db)?.assertPath();
     } catch {
       continue;
     }
@@ -439,15 +468,15 @@ function guardDatabasePath(db: DatabaseSyncType, dbPath: string): void {
       ), "user");
     }
   };
-  databasePathGuards.set(db, assertDatabasePath);
+  databasePathGuards.set(db, { assertPath: assertDatabasePath, txDepth: 0 });
   const prepare = db.prepare.bind(db);
   const exec = db.exec.bind(db);
   db.prepare = (...args) => {
-    assertDatabasePath();
+    assertDatabasePathIfNeeded(db);
     return prepare(...args);
   };
   db.exec = (...args) => {
-    assertDatabasePath();
+    assertDatabasePathIfNeeded(db);
     return exec(...args);
   };
 }
@@ -650,6 +679,11 @@ function openRawDatabase(dbPath: string): DatabaseSyncType {
   try {
     db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
     trySetSynchronousNormal(db);
+    // 16 MiB page cache and in-memory temp B-trees reduce disk thrash across
+    // ~450 base + cr-sqlite shadow tables. Never set `mmap_size` (breaks
+    // Windows unlink/rename on open handles).
+    db.exec("PRAGMA cache_size = -16384");
+    db.exec("PRAGMA temp_store = MEMORY");
   } catch (error) {
     closeDatabase(db);
     throw error;
@@ -672,7 +706,7 @@ function openRawDatabase(dbPath: string): DatabaseSyncType {
  */
 function closeDatabase(db: DatabaseSyncType): void {
   try {
-    databasePathGuards.get(db)?.();
+    databasePathGuards.get(db)?.assertPath();
   } catch {
     // Finalization and native close are unsafe when identity cannot be
     // verified. Retain the handle so GC cannot close it behind this guard.
@@ -747,7 +781,7 @@ function preparedStatement(db: DatabaseSyncType, sql: string): StatementSync {
   }
   const cached = cache.get(sql);
   if (cached) {
-    databasePathGuards.get(db)?.();
+    assertDatabasePathIfNeeded(db);
     cache.delete(sql);
     cache.set(sql, cached);
     return cached;
@@ -2911,18 +2945,32 @@ function isTransientSqliteError(error: unknown): boolean {
   return isSqliteBusyOrLockedError(error) || isReadonlyDatabaseError(error);
 }
 
-/** Whether `table` has column `cid`, with one `pragma table_info` per table. */
-function createTableColumnLookup(db: DatabaseSyncType): (tableName: string, columnName: string) => boolean {
-  const columnsByTable = new Map<string, Set<string>>();
-  return (tableName, columnName) => {
-    let columns = columnsByTable.get(tableName);
-    if (!columns) {
-      columns = new Set(
-        allRows<{ name: string }>(db, `pragma table_info('${tableName.replace(/'/g, "''")}')`).map((column) => column.name),
+type TableSchemaInfo = {
+  columns: Set<string>;
+  primaryKeyCount: number;
+};
+type TableSchemaLookup = (tableName: string) => TableSchemaInfo;
+
+/** Cached `pragma table_info` (column set + PK count), at most one pragma per table per batch. */
+function createTableSchemaLookup(db: DatabaseSyncType): TableSchemaLookup {
+  const schemaByTable = new Map<string, TableSchemaInfo>();
+  return (tableName) => {
+    let info = schemaByTable.get(tableName);
+    if (!info) {
+      const rows = allRows<{ name: string; pk: number }>(
+        db,
+        `pragma table_info('${tableName.replace(/'/g, "''")}')`,
       );
-      columnsByTable.set(tableName, columns);
+      const columns = new Set<string>();
+      let primaryKeyCount = 0;
+      for (const column of rows) {
+        columns.add(column.name);
+        if (Number(column.pk) > 0) primaryKeyCount += 1;
+      }
+      info = { columns, primaryKeyCount };
+      schemaByTable.set(tableName, info);
     }
-    return columns.has(columnName);
+    return info;
   };
 }
 
@@ -2931,8 +2979,12 @@ function createTableColumnLookup(db: DatabaseSyncType): (tableName: string, colu
  * that loses to the local clock (a re-delivered batch) is dropped, not an error.
  * Returns how many rows SQLite reported changed.
  */
-function applyCrsqlChange(db: DatabaseSyncType, rawChange: CrsqlChangeRow): number {
-  const change = normalizeIncomingCrsqlChange(db, rawChange);
+function applyCrsqlChange(
+  db: DatabaseSyncType,
+  rawChange: CrsqlChangeRow,
+  getTableSchema?: TableSchemaLookup,
+): number {
+  const change = normalizeIncomingCrsqlChange(db, rawChange, getTableSchema);
   return runStatement(
     db,
     `insert or ignore into crsql_changes ([table], pk, cid, val, col_version, db_version, site_id, cl, seq)
@@ -2989,7 +3041,7 @@ function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void
       return;
     }
   }
-  const hasColumn = createTableColumnLookup(db);
+  const getTableSchema = createTableSchemaLookup(db);
   const crrReadyCache = new Map<string, boolean>();
   const isCrrTableReady = (tableName: string): boolean => {
     let ready = crrReadyCache.get(tableName);
@@ -3000,65 +3052,67 @@ function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void
     return ready;
   };
   const ready = candidates.filter(
-    (row) => isCrrTableReady(row.tableName) && (row.cid === "-1" || hasColumn(row.tableName, row.cid)),
+    (row) => isCrrTableReady(row.tableName) && (row.cid === "-1" || getTableSchema(row.tableName).columns.has(row.cid)),
   );
   if (!ready.length) return;
   let replayed = 0;
   let dropped = 0;
   try {
-    for (const row of ready) {
-      runStatement(db, "savepoint ade_replay_deferred_column");
-      let parsed: CrsqlChangeRow | null = null;
-      let failedTombstone = false;
-      try {
-        parsed = JSON.parse(row.changeJson) as CrsqlChangeRow;
-        applyCrsqlChange(db, parsed);
-        replayed += 1;
-      } catch (error) {
-        // A busy or read-only database is not this row's fault: stop, and
-        // keep it and the rest for the next open.
-        if (isTransientSqliteError(error)) throw error;
-        runStatement(db, "rollback to ade_replay_deferred_column");
-        dropped += 1;
-        failedTombstone = row.cid === "-1" && parsed != null && parsed.cl % 2 === 0;
-        logger.warn("sync.deferred_column_replay_dropped", { table: row.tableName, column: row.cid, err: String(error) });
-      }
-      runStatement(db, `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`, [row.changeKey]);
-      // If a deferred tombstone delete (`cid = "-1"` with even `cl`) failed to
-      // apply and was dropped, also purge older deferred column changes for the
-      // same `(table, pk)` (`cl <= tombstone.cl`) so a future upgrade cannot
-      // resurrect a row the peer deleted.
-      if (failedTombstone && parsed) {
-        const pkJson = JSON.stringify(parsed.pk);
-        const siblingRows = allRows<{ changeKey: string; cl: number; changeJson: string }>(
-          db,
-          `select change_key as changeKey, cl, change_json as changeJson
-           from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE}
-           where table_name = ? and cl <= ?`,
-          [row.tableName, parsed.cl],
-        );
-        for (const sibling of siblingRows) {
-          try {
-            const siblingParsed = JSON.parse(sibling.changeJson) as CrsqlChangeRow;
-            if (JSON.stringify(siblingParsed.pk) === pkJson) {
-              runStatement(
-                db,
-                `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`,
-                [sibling.changeKey],
-              );
+    withSyncTransactionGuard(db, () => {
+      for (const row of ready) {
+        runStatement(db, "savepoint ade_replay_deferred_column");
+        let parsed: CrsqlChangeRow | null = null;
+        let failedTombstone = false;
+        try {
+          parsed = JSON.parse(row.changeJson) as CrsqlChangeRow;
+          applyCrsqlChange(db, parsed, getTableSchema);
+          replayed += 1;
+        } catch (error) {
+          // A busy or read-only database is not this row's fault: stop, and
+          // keep it and the rest for the next open.
+          if (isTransientSqliteError(error)) throw error;
+          runStatement(db, "rollback to ade_replay_deferred_column");
+          dropped += 1;
+          failedTombstone = row.cid === "-1" && parsed != null && parsed.cl % 2 === 0;
+          logger.warn("sync.deferred_column_replay_dropped", { table: row.tableName, column: row.cid, err: String(error) });
+        }
+        runStatement(db, `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`, [row.changeKey]);
+        // If a deferred tombstone delete (`cid = "-1"` with even `cl`) failed to
+        // apply and was dropped, also purge older deferred column changes for the
+        // same `(table, pk)` (`cl <= tombstone.cl`) so a future upgrade cannot
+        // resurrect a row the peer deleted.
+        if (failedTombstone && parsed) {
+          const pkJson = JSON.stringify(parsed.pk);
+          const siblingRows = allRows<{ changeKey: string; cl: number; changeJson: string }>(
+            db,
+            `select change_key as changeKey, cl, change_json as changeJson
+             from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE}
+             where table_name = ? and cl <= ?`,
+            [row.tableName, parsed.cl],
+          );
+          for (const sibling of siblingRows) {
+            try {
+              const siblingParsed = JSON.parse(sibling.changeJson) as CrsqlChangeRow;
+              if (JSON.stringify(siblingParsed.pk) === pkJson) {
+                runStatement(
+                  db,
+                  `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`,
+                  [sibling.changeKey],
+                );
+              }
+            } catch (siblingError) {
+              // Corrupt sibling JSON will be dropped on its own replay turn; log
+              // loudly once rather than swallowing silently.
+              logger.warn("sync.deferred_tombstone_sibling_parse_failed", {
+                table: row.tableName,
+                err: String(siblingError),
+              });
             }
-          } catch (siblingError) {
-            // Corrupt sibling JSON will be dropped on its own replay turn; log
-            // loudly once rather than swallowing silently.
-            logger.warn("sync.deferred_tombstone_sibling_parse_failed", {
-              table: row.tableName,
-              err: String(siblingError),
-            });
           }
         }
+        runStatement(db, "release ade_replay_deferred_column");
       }
-      runStatement(db, "release ade_replay_deferred_column");
-    }
+    });
   } catch (error) {
     // The bookkeeping itself failed (a locked or read-only database). What was
     // released is applied; the rest stays kept for the next open.
@@ -3074,14 +3128,19 @@ function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void
   logger.info("sync.deferred_columns_replayed", { replayed, dropped });
 }
 
-function normalizeIncomingCrsqlChange(db: DatabaseSyncType, change: CrsqlChangeRow): CrsqlChangeRow {
-  const tableInfo = allRows<{ pk: number }>(
-    db,
-    `pragma table_info('${change.table.replace(/'/g, "''")}')`
-  );
-  const primaryKeyColumns = tableInfo.filter((column) => Number(column.pk) > 0);
+function normalizeIncomingCrsqlChange(
+  db: DatabaseSyncType,
+  change: CrsqlChangeRow,
+  getTableSchema?: TableSchemaLookup,
+): CrsqlChangeRow {
+  const primaryKeyCount = getTableSchema
+    ? getTableSchema(change.table).primaryKeyCount
+    : allRows<{ pk: number }>(
+        db,
+        `pragma table_info('${change.table.replace(/'/g, "''")}')`,
+      ).filter((column) => Number(column.pk) > 0).length;
   if (isSyncScalarBytes(change.pk)) {
-    if (primaryKeyColumns.length === 0) {
+    if (primaryKeyCount === 0) {
       throw new Error(`Unsupported incoming CRSQL primary key for ${change.table}.${change.cid}: no primary key.`);
     }
     const packedPk = packedCrsqlPrimaryKey(change.pk);
@@ -3089,10 +3148,10 @@ function normalizeIncomingCrsqlChange(db: DatabaseSyncType, change: CrsqlChangeR
     throw new Error(`Unsupported incoming CRSQL primary key for ${change.table}.${change.cid}: invalid packed key.`);
   }
 
-  if (primaryKeyColumns.length !== 1) {
-    const shape = primaryKeyColumns.length === 0
+  if (primaryKeyCount !== 1) {
+    const shape = primaryKeyCount === 0
       ? "no primary key"
-      : `${primaryKeyColumns.length} primary key columns`;
+      : `${primaryKeyCount} primary key columns`;
     throw new Error(`Unsupported incoming CRSQL primary key for ${change.table}.${change.cid}: ${shape}.`);
   }
 
@@ -3967,6 +4026,8 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
       project_root text,
       started_at text not null,
       last_seen text not null,
+      boot_id text,
+      proc_start_ticks integer,
       primary key (pid, started_at)
     )
   `);
@@ -3993,6 +4054,8 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
             project_root text,
             started_at text not null,
             last_seen text not null,
+            boot_id text,
+            proc_start_ticks integer,
             primary key (pid, started_at)
           )
         `);
@@ -4034,6 +4097,8 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
     // Best-effort local bookkeeping migration; the next process heartbeat will
     // recreate a usable row even if an older malformed table could not migrate.
   }
+  safeAddColumn(db, "alter table runtime_processes add column boot_id text");
+  safeAddColumn(db, "alter table runtime_processes add column proc_start_ticks integer");
   db.run("create index if not exists idx_runtime_processes_last_seen on runtime_processes(last_seen)");
 
   db.run(`
@@ -6447,34 +6512,36 @@ async function openKvDbOnce(
     },
     exportChangesSince: (version: number, options?: ExportChangesOptions) => {
       if (!crsqliteLoaded) return [];
-      const plan = exportChangesPlan(version, options, desiredSiteId);
-      let openedSnapshotTxn = false;
-      try {
-        let step = plan.next();
-        while (!step.done) {
-          const query = step.value;
-          if (query === EXPORT_PLAN_BEGIN_SNAPSHOT) {
-            try {
-              runStatement(db, "BEGIN");
-              openedSnapshotTxn = true;
-            } catch {
-              // Already inside a caller-managed transaction — its snapshot works too.
+      return withSyncTransactionGuard(db, () => {
+        const plan = exportChangesPlan(version, options, desiredSiteId);
+        let openedSnapshotTxn = false;
+        try {
+          let step = plan.next();
+          while (!step.done) {
+            const query = step.value;
+            if (query === EXPORT_PLAN_BEGIN_SNAPSHOT) {
+              try {
+                runStatement(db, "BEGIN");
+                openedSnapshotTxn = true;
+              } catch {
+                // Already inside a caller-managed transaction — its snapshot works too.
+              }
+              step = plan.next([]);
+            } else {
+              step = plan.next(allRows<ExportedChangeRow>(db, query.sql, query.params));
             }
-            step = plan.next([]);
-          } else {
-            step = plan.next(allRows<ExportedChangeRow>(db, query.sql, query.params));
+          }
+          return mapExportedChangeRows(step.value);
+        } finally {
+          if (openedSnapshotTxn) {
+            try {
+              runStatement(db, "COMMIT");
+            } catch {
+              try { runStatement(db, "ROLLBACK"); } catch {}
+            }
           }
         }
-        return mapExportedChangeRows(step.value);
-      } finally {
-        if (openedSnapshotTxn) {
-          try {
-            runStatement(db, "COMMIT");
-          } catch {
-            try { runStatement(db, "ROLLBACK"); } catch {}
-          }
-        }
-      }
+      });
     },
     exportChangesSinceOffThread: async (version: number, options?: ExportChangesOptions) => {
       if (!crsqliteLoaded) return [];
@@ -6542,104 +6609,106 @@ async function openKvDbOnce(
         }
         return present;
       };
-      const hasIncomingColumn = createTableColumnLookup(db);
-      runStatement(db, "BEGIN IMMEDIATE");
-      try {
-        for (const rawChange of changes) {
-          // A local-only table still exists as a plain table here (or may not
-          // exist yet on an older build), so cr-sqlite has no schema record for
-          // it and `insert into crsql_changes` would throw and roll back the
-          // whole batch. Skip it up front for both known and unknown tables.
-          if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(rawChange.table)) continue;
-          if (isRetiredIncomingSyncTable(rawChange.table)) continue;
-          if (!hasIncomingTable(rawChange.table)) {
-            if (!isDeferrableSyncTableName(rawChange.table)) {
-              const invalidKey = `invalid:${typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table}`;
-              if (!deferredUnknownSyncTables.has(invalidKey) && deferredUnknownSyncTables.size < 64) {
-                deferredUnknownSyncTables.add(invalidKey);
-                logger.warn("sync.invalid_unknown_table_skipped", {
-                  table: typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table,
-                });
+      const getIncomingTableSchema = createTableSchemaLookup(db);
+      withSyncTransactionGuard(db, () => {
+        runStatement(db, "BEGIN IMMEDIATE");
+        try {
+          for (const rawChange of changes) {
+            // A local-only table still exists as a plain table here (or may not
+            // exist yet on an older build), so cr-sqlite has no schema record for
+            // it and `insert into crsql_changes` would throw and roll back the
+            // whole batch. Skip it up front for both known and unknown tables.
+            if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(rawChange.table)) continue;
+            if (isRetiredIncomingSyncTable(rawChange.table)) continue;
+            if (!hasIncomingTable(rawChange.table)) {
+              if (!isDeferrableSyncTableName(rawChange.table)) {
+                const invalidKey = `invalid:${typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table}`;
+                if (!deferredUnknownSyncTables.has(invalidKey) && deferredUnknownSyncTables.size < 64) {
+                  deferredUnknownSyncTables.add(invalidKey);
+                  logger.warn("sync.invalid_unknown_table_skipped", {
+                    table: typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table,
+                  });
+                }
+                continue;
+              }
+              // A table this build does not have yet (a newer peer added it, or
+              // this machine rolled back) is kept aside instead of throwing
+              // `unknown_sync_table` and halting all sync with that peer. Once a
+              // build that creates the table opens this DB,
+              // `replayDeferredColumnChanges` replays every deferred row and
+              // sentinel (`cid = "-1"`).
+              deferColumnChange(db, rawChange);
+              if (!deferredUnknownSyncTables.has(rawChange.table)) {
+                deferredUnknownSyncTables.add(rawChange.table);
+                logger.warn("sync.unknown_table_deferred", { table: rawChange.table });
               }
               continue;
             }
-            // A table this build does not have yet (a newer peer added it, or
-            // this machine rolled back) is kept aside instead of throwing
-            // `unknown_sync_table` and halting all sync with that peer. Once a
-            // build that creates the table opens this DB,
-            // `replayDeferredColumnChanges` replays every deferred row and
-            // sentinel (`cid = "-1"`).
-            deferColumnChange(db, rawChange);
-            if (!deferredUnknownSyncTables.has(rawChange.table)) {
-              deferredUnknownSyncTables.add(rawChange.table);
-              logger.warn("sync.unknown_table_deferred", { table: rawChange.table });
+            // If a table exists locally without a `__crsql_clock` (e.g.
+            // `crsql_as_crr` was refused for a non-critical table at startup),
+            // inserting into `crsql_changes` would throw and roll back the entire
+            // batch, permanently wedging sync with this peer. Defer it instead.
+            if (!hasIncomingClockTable(rawChange.table)) {
+              if (isDeferrableSyncTableName(rawChange.table)) {
+                deferColumnChange(db, rawChange);
+              }
+              const nonCrrKey = `non_crr:${rawChange.table}`;
+              if (!deferredUnknownSyncTables.has(nonCrrKey) && deferredUnknownSyncTables.size < 64) {
+                deferredUnknownSyncTables.add(nonCrrKey);
+                logger.warn("sync.non_crr_table_deferred", { table: rawChange.table });
+              }
+              continue;
             }
-            continue;
-          }
-          // If a table exists locally without a `__crsql_clock` (e.g.
-          // `crsql_as_crr` was refused for a non-critical table at startup),
-          // inserting into `crsql_changes` would throw and roll back the entire
-          // batch, permanently wedging sync with this peer. Defer it instead.
-          if (!hasIncomingClockTable(rawChange.table)) {
-            if (isDeferrableSyncTableName(rawChange.table)) {
+            // A column this build does not have (a newer peer added it) is
+            // kept aside, not applied. cr-sqlite rejects the insert with "SQL
+            // logic error", which rolls back the whole batch; the peer's outbound
+            // cursor only advances on an ok ack, so every later batch replays
+            // the same poison and ALL sync with that peer stops until this
+            // machine updates. Deferring keeps every other change flowing, and
+            // the kept change is applied on the first open of a build that has
+            // the column (`replayDeferredColumnChanges`). cr-sqlite syncs per
+            // column, so without that a value written once (at creation) would
+            // never arrive. `-1` is cr-sqlite's row sentinel (create/delete),
+            // never a real column.
+            if (rawChange.cid !== "-1" && !getIncomingTableSchema(rawChange.table).columns.has(rawChange.cid)) {
               deferColumnChange(db, rawChange);
+              const key = `${rawChange.table}.${rawChange.cid}`;
+              if (!deferredUnknownSyncColumns.has(key)) {
+                deferredUnknownSyncColumns.add(key);
+                logger.warn("sync.unknown_column_deferred", { table: rawChange.table, column: rawChange.cid });
+              }
+              continue;
             }
-            const nonCrrKey = `non_crr:${rawChange.table}`;
-            if (!deferredUnknownSyncTables.has(nonCrrKey) && deferredUnknownSyncTables.size < 64) {
-              deferredUnknownSyncTables.add(nonCrrKey);
-              logger.warn("sync.non_crr_table_deferred", { table: rawChange.table });
-            }
-            continue;
-          }
-          // A column this build does not have (a newer peer added it) is
-          // kept aside, not applied. cr-sqlite rejects the insert with "SQL
-          // logic error", which rolls back the whole batch; the peer's outbound
-          // cursor only advances on an ok ack, so every later batch replays
-          // the same poison and ALL sync with that peer stops until this
-          // machine updates. Deferring keeps every other change flowing, and
-          // the kept change is applied on the first open of a build that has
-          // the column (`replayDeferredColumnChanges`). cr-sqlite syncs per
-          // column, so without that a value written once (at creation) would
-          // never arrive. `-1` is cr-sqlite's row sentinel (create/delete),
-          // never a real column.
-          if (rawChange.cid !== "-1" && !hasIncomingColumn(rawChange.table, rawChange.cid)) {
-            deferColumnChange(db, rawChange);
-            const key = `${rawChange.table}.${rawChange.cid}`;
-            if (!deferredUnknownSyncColumns.has(key)) {
-              deferredUnknownSyncColumns.add(key);
-              logger.warn("sync.unknown_column_deferred", { table: rawChange.table, column: rawChange.cid });
-            }
-            continue;
-          }
-          // Decoded before the apply, reported only after it: an undecodable
-          // key still applies, it is simply not reconciled.
-          let settleTupleChange: RemoteSettleTupleChange | null = null;
-          if (remoteSettleTupleHandler && isSettleTupleChange(rawChange)) {
-            const sessionId = decodeSingleTextCrsqlPrimaryKey(rawChange.pk);
-            if (sessionId) {
-              settleTupleChange = { sessionId, column: rawChange.cid };
-              const key = settleTupleKey(settleTupleChange);
-              if (!settleTupleBefore.has(key)) {
-                settleTupleBefore.set(key, readSettleTupleColumn(db, sessionId, rawChange.cid));
+            // Decoded before the apply, reported only after it: an undecodable
+            // key still applies, it is simply not reconciled.
+            let settleTupleChange: RemoteSettleTupleChange | null = null;
+            if (remoteSettleTupleHandler && isSettleTupleChange(rawChange)) {
+              const sessionId = decodeSingleTextCrsqlPrimaryKey(rawChange.pk);
+              if (sessionId) {
+                settleTupleChange = { sessionId, column: rawChange.cid };
+                const key = settleTupleKey(settleTupleChange);
+                if (!settleTupleBefore.has(key)) {
+                  settleTupleBefore.set(key, readSettleTupleColumn(db, sessionId, rawChange.cid));
+                }
               }
             }
+            appliedCount += applyCrsqlChange(db, rawChange, getIncomingTableSchema);
+            touchedTables.add(rawChange.table);
+            // `insert or ignore` silently drops a change whose col_version does
+            // not beat the local clock, which is exactly what a re-delivered
+            // batch looks like. Reporting one of those would bump the revision
+            // and abandon an in-flight settle over a duplicate packet.
+            if (settleTupleChange) candidateSettleTuple.push(settleTupleChange);
           }
-          appliedCount += applyCrsqlChange(db, rawChange);
-          touchedTables.add(rawChange.table);
-          // `insert or ignore` silently drops a change whose col_version does
-          // not beat the local clock, which is exactly what a re-delivered
-          // batch looks like. Reporting one of those would bump the revision
-          // and abandon an in-flight settle over a duplicate packet.
-          if (settleTupleChange) candidateSettleTuple.push(settleTupleChange);
+          if (touchedTables.has("terminal_sessions")) {
+            purgeRetiredTerminalSessions(db);
+          }
+          runStatement(db, "commit");
+        } catch (err) {
+          safeRollbackTransaction(db);
+          throw err;
         }
-        if (purgeRetiredTerminalSessions(db) > 0) {
-          touchedTables.add("terminal_sessions");
-        }
-        runStatement(db, "commit");
-      } catch (err) {
-        safeRollbackTransaction(db);
-        throw err;
-      }
+      });
 
       // AFTER the commit on purpose: the handler writes, and re-entering a
       // write inside this `BEGIN IMMEDIATE` would risk rolling back a peer's
@@ -6680,26 +6749,28 @@ async function openKvDbOnce(
     discardUnpublishedChangesForTables: (tableNames: string[]) => {
       const normalizedTableNames = Array.from(new Set(tableNames.map((tableName) => tableName.trim()).filter(Boolean)));
       if (!crsqliteLoaded || normalizedTableNames.length === 0) return;
-      runStatement(db, "BEGIN IMMEDIATE");
-      try {
-        const throughDbVersion = sync.getDbVersion();
-        const createdAt = new Date().toISOString();
-        for (const tableName of normalizedTableNames) {
-          runStatement(
-            db,
-            `insert into ${LOCAL_CRR_CHANGE_SUPPRESSIONS_TABLE}(table_name, site_id, through_db_version, created_at)
-             values (?, ?, ?, ?)
-             on conflict(table_name, site_id) do update set
-               through_db_version = max(${LOCAL_CRR_CHANGE_SUPPRESSIONS_TABLE}.through_db_version, excluded.through_db_version),
-               created_at = excluded.created_at`,
-            [tableName, desiredSiteId, throughDbVersion, createdAt]
-          );
+      withSyncTransactionGuard(db, () => {
+        runStatement(db, "BEGIN IMMEDIATE");
+        try {
+          const throughDbVersion = sync.getDbVersion();
+          const createdAt = new Date().toISOString();
+          for (const tableName of normalizedTableNames) {
+            runStatement(
+              db,
+              `insert into ${LOCAL_CRR_CHANGE_SUPPRESSIONS_TABLE}(table_name, site_id, through_db_version, created_at)
+               values (?, ?, ?, ?)
+               on conflict(table_name, site_id) do update set
+                 through_db_version = max(${LOCAL_CRR_CHANGE_SUPPRESSIONS_TABLE}.through_db_version, excluded.through_db_version),
+                 created_at = excluded.created_at`,
+              [tableName, desiredSiteId, throughDbVersion, createdAt]
+            );
+          }
+          runStatement(db, "commit");
+        } catch (err) {
+          safeRollbackTransaction(db);
+          throw err;
         }
-        runStatement(db, "commit");
-      } catch (err) {
-        safeRollbackTransaction(db);
-        throw err;
-      }
+      });
     },
   };
 

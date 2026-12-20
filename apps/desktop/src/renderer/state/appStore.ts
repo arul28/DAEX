@@ -1849,6 +1849,48 @@ export type CrossMachineMachineLanes = {
   failedReads?: number;
 };
 
+/**
+ * Stable non-session metadata slice of `CrossMachineMachineLanes`.
+ * Readers that only inspect machine online/binding/error state subscribe to
+ * `crossMachineMetaByMachineId` so foreign session ticks trigger zero re-renders.
+ */
+export type CrossMachineMachineMeta = Pick<
+  CrossMachineMachineLanes,
+  | "machineId"
+  | "machineName"
+  | "targetId"
+  | "accountMachineKey"
+  | "projectId"
+  | "binding"
+  | "online"
+  | "computerGone"
+  | "error"
+  | "failedReads"
+> & {
+  /** True when an offline slice carries at least one `cloudSavedCopy` session. */
+  hasCloudSavedCopySession?: boolean;
+  /** True when the slice currently carries at least one session row. */
+  hasSessions?: boolean;
+};
+
+/**
+ * Stable lane-catalog slice of `CrossMachineMachineLanes` (meta + lanes +
+ * `lanesSyncedAtMs`, omitting volatile `sessions`, `prs`, and `lastSyncedAtMs`).
+ */
+export type CrossMachineLaneCatalogEntry = CrossMachineMachineMeta & {
+  lanes: LaneSummary[];
+  lanesSyncedAtMs: number | null;
+};
+
+/**
+ * Stable PR-mapping slice of `CrossMachineMachineLanes` (meta + lanes + prs,
+ * omitting volatile `sessions` and `lastSyncedAtMs`).
+ */
+export type CrossMachinePrsEntry = Pick<
+  CrossMachineMachineLanes,
+  "machineId" | "machineName" | "targetId" | "projectId" | "binding" | "online" | "computerGone" | "lanes" | "prs"
+>;
+
 export type BrowserDockState = {
   open: boolean;
   chat: { targetKey: string; sessionId: string } | null;
@@ -2040,6 +2082,14 @@ export type AppState = {
    * own subscription or fetch.
    */
   crossMachineLanesByMachineId: Record<string, CrossMachineMachineLanes>;
+  /**
+   * Referentially stable sibling slices derived automatically whenever
+   * `crossMachineLanesByMachineId` changes. Each updates ONLY when its own
+   * fields change, so foreign session ticks do not wake non-session readers.
+   */
+  crossMachineMetaByMachineId: Record<string, CrossMachineMachineMeta>;
+  crossMachineLaneCatalogByMachineId: Record<string, CrossMachineLaneCatalogEntry>;
+  crossMachinePrsByMachineId: Record<string, CrossMachinePrsEntry>;
   /**
    * Chats whose send is waking their sleeping cloud computer: session id →
    * when the wake started (ISO). Display only. The chat pane shows its working
@@ -2823,6 +2873,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
   crossMachineLaneScopeKey: null,
   crossMachineLaneIntendedMachineIds: null,
   crossMachineLanesByMachineId: {},
+  crossMachineMetaByMachineId: {},
+  crossMachineLaneCatalogByMachineId: {},
+  crossMachinePrsByMachineId: {},
   cloudWakingSinceBySessionId: {},
 
   setProject: (incomingProject, opts) =>
@@ -4751,7 +4804,186 @@ const createAppState: StateCreator<AppState> = (set, get) => {
 
 export type AppStoreApi = StoreApi<AppState>;
 
-const rootAppStore = createStore<AppState>()(createAppState);
+function offlineHasCloudSavedCopySession(entry: CrossMachineMachineLanes): boolean {
+  if (entry.online || entry.computerGone === true) return false;
+  return entry.sessions.some((session) => session.cloudSavedCopy === true);
+}
+
+function sameCrossMachineMeta(
+  prev: CrossMachineMachineMeta | undefined,
+  next: CrossMachineMachineLanes,
+  nextHasCloudSavedCopy: boolean,
+  nextHasSessions: boolean,
+): boolean {
+  return Boolean(
+    prev
+    && prev.machineId === next.machineId
+    && prev.machineName === next.machineName
+    && prev.targetId === next.targetId
+    && prev.accountMachineKey === next.accountMachineKey
+    && prev.projectId === next.projectId
+    && prev.binding === next.binding
+    && prev.online === next.online
+    && (prev.computerGone === true) === (next.computerGone === true)
+    && prev.error === next.error
+    && (prev.failedReads ?? 0) === (next.failedReads ?? 0)
+    && (prev.hasCloudSavedCopySession === true) === nextHasCloudSavedCopy
+    && (prev.hasSessions === true) === nextHasSessions,
+  );
+}
+
+function buildCrossMachineMetaEntry(
+  entry: CrossMachineMachineLanes,
+  hasCloudSavedCopy: boolean,
+  hasSessions: boolean,
+): CrossMachineMachineMeta {
+  return {
+    machineId: entry.machineId,
+    machineName: entry.machineName,
+    targetId: entry.targetId,
+    ...(entry.accountMachineKey !== undefined ? { accountMachineKey: entry.accountMachineKey } : {}),
+    projectId: entry.projectId,
+    ...(entry.binding !== undefined ? { binding: entry.binding } : {}),
+    online: entry.online,
+    ...(entry.computerGone ? { computerGone: true } : {}),
+    error: entry.error,
+    ...(entry.failedReads !== undefined ? { failedReads: entry.failedReads } : {}),
+    ...(hasCloudSavedCopy ? { hasCloudSavedCopySession: true } : {}),
+    ...(hasSessions ? { hasSessions: true } : {}),
+  };
+}
+
+function deriveCrossMachineSiblingSlices(
+  prev: Pick<
+    AppState,
+    | "crossMachineMetaByMachineId"
+    | "crossMachineLaneCatalogByMachineId"
+    | "crossMachinePrsByMachineId"
+  >,
+  nextMap: Record<string, CrossMachineMachineLanes>,
+): Partial<
+  Pick<
+    AppState,
+    | "crossMachineMetaByMachineId"
+    | "crossMachineLaneCatalogByMachineId"
+    | "crossMachinePrsByMachineId"
+  >
+> {
+  const prevMeta = prev.crossMachineMetaByMachineId ?? {};
+  const prevCatalog = prev.crossMachineLaneCatalogByMachineId ?? {};
+  const prevPrs = prev.crossMachinePrsByMachineId ?? {};
+  const nextKeys = Object.keys(nextMap);
+
+  let metaChanged = nextKeys.length !== Object.keys(prevMeta).length;
+  let catalogChanged = nextKeys.length !== Object.keys(prevCatalog).length;
+  let prsChanged = nextKeys.length !== Object.keys(prevPrs).length;
+
+  const nextMeta: Record<string, CrossMachineMachineMeta> = {};
+  const nextCatalog: Record<string, CrossMachineLaneCatalogEntry> = {};
+  const nextPrs: Record<string, CrossMachinePrsEntry> = {};
+
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const id = nextKeys[i]!;
+    const entry = nextMap[id]!;
+    const hasCloudSavedCopy = offlineHasCloudSavedCopySession(entry);
+    const hasSessions = entry.sessions.length > 0;
+    const pm = prevMeta[id];
+    if (sameCrossMachineMeta(pm, entry, hasCloudSavedCopy, hasSessions)) {
+      nextMeta[id] = pm!;
+    } else {
+      metaChanged = true;
+      nextMeta[id] = buildCrossMachineMetaEntry(entry, hasCloudSavedCopy, hasSessions);
+    }
+
+    const pc = prevCatalog[id];
+    if (
+      pc
+      && sameCrossMachineMeta(pc, entry, hasCloudSavedCopy, hasSessions)
+      && pc.lanes === entry.lanes
+      && pc.lanesSyncedAtMs === entry.lanesSyncedAtMs
+    ) {
+      nextCatalog[id] = pc;
+    } else {
+      catalogChanged = true;
+      nextCatalog[id] = {
+        ...nextMeta[id]!,
+        lanes: entry.lanes,
+        lanesSyncedAtMs: entry.lanesSyncedAtMs,
+      };
+    }
+
+    const pp = prevPrs[id];
+    if (
+      pp
+      && pp.machineId === entry.machineId
+      && pp.machineName === entry.machineName
+      && pp.targetId === entry.targetId
+      && pp.projectId === entry.projectId
+      && pp.binding === entry.binding
+      && pp.online === entry.online
+      && (pp.computerGone === true) === (entry.computerGone === true)
+      && pp.lanes === entry.lanes
+      && pp.prs === entry.prs
+    ) {
+      nextPrs[id] = pp;
+    } else {
+      prsChanged = true;
+      nextPrs[id] = {
+        machineId: entry.machineId,
+        machineName: entry.machineName,
+        targetId: entry.targetId,
+        projectId: entry.projectId,
+        ...(entry.binding !== undefined ? { binding: entry.binding } : {}),
+        online: entry.online,
+        ...(entry.computerGone ? { computerGone: true } : {}),
+        lanes: entry.lanes,
+        prs: entry.prs,
+      };
+    }
+  }
+
+  if (!metaChanged && !catalogChanged && !prsChanged) return {};
+  return {
+    ...(metaChanged ? { crossMachineMetaByMachineId: nextMeta } : {}),
+    ...(catalogChanged ? { crossMachineLaneCatalogByMachineId: nextCatalog } : {}),
+    ...(prsChanged ? { crossMachinePrsByMachineId: nextPrs } : {}),
+  };
+}
+
+function createSyncedAppStore(): AppStoreApi {
+  return createStore<AppState>()((set, get, api) => {
+    const syncSet: typeof set = (partial, replace) => {
+      if (replace) {
+        return set(partial as AppState | ((state: AppState) => AppState), true);
+      }
+      return set((prev) => {
+        const nextPartial = typeof partial === "function" ? partial(prev) : partial;
+        if (!nextPartial || nextPartial === prev) return nextPartial;
+        if (!Object.prototype.hasOwnProperty.call(nextPartial, "crossMachineLanesByMachineId")) {
+          return nextPartial;
+        }
+        const nextMap = (nextPartial as Partial<AppState>).crossMachineLanesByMachineId;
+        if (!nextMap || nextMap === prev.crossMachineLanesByMachineId) return nextPartial;
+        const derived = deriveCrossMachineSiblingSlices(prev, nextMap);
+        if (
+          !derived.crossMachineMetaByMachineId
+          && !derived.crossMachineLaneCatalogByMachineId
+          && !derived.crossMachinePrsByMachineId
+        ) {
+          return nextPartial;
+        }
+        return {
+          ...nextPartial,
+          ...derived,
+        };
+      });
+    };
+    api.setState = syncSet as typeof api.setState;
+    return createAppState(syncSet, get, api);
+  });
+}
+
+const rootAppStore = createSyncedAppStore();
 // One context object for `useAppStore` and `useAppearanceStore`. A context is
 // both written and read, so its two types cannot meet without a cast; every
 // value put in it is a full app store.
@@ -4808,7 +5040,7 @@ export function createProjectAppStore(
   project: ProjectInfo,
   projectBinding: OpenProjectBinding = createLocalProjectBinding(project),
 ): AppStoreApi {
-  const store = createStore<AppState>()(createAppState);
+  const store = createSyncedAppStore();
   const rootState = rootAppStore.getState();
   const projectKey = projectStateKeyForBinding(projectBinding, project.rootPath);
   const cachedLanes =

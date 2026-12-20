@@ -69,6 +69,10 @@ describe("createSentryEventHooks", () => {
     expect(scrubRelayPath(`/${"a".repeat(40)}/x`)).toBe(`/${"a".repeat(40)}/x`);
     // File paths are not URLs and stay whole.
     expect(scrubString("src/host/tunnel.ts")).toBe("src/host/tunnel.ts");
+    // Auth callback ticket query parameters are redacted.
+    expect(scrubString("http://127.0.0.1:63287/auth/callback?status=success&ticket=tF7kluHGptk1acMv.SecretPayload")).toBe(
+      "http://127.0.0.1:63287/auth/callback?status=success&ticket=[redacted]",
+    );
   });
 
   it("scrubs spans and breadcrumbs, which never pass beforeSend", () => {

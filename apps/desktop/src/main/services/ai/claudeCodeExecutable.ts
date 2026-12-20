@@ -78,12 +78,39 @@ function claudeNativeBinaryCoordinates(args?: ClaudeBinaryLookupArgs): { package
   return packageName ? { packageName, binaryName: getClaudeNativeBinaryFileName(platform), arch } : null;
 }
 
+const MAX_BUNDLED_CACHE_ENTRIES = 64;
+const packagedClaudeBinaryCache = new Map<string, string | null>();
+const ownInstallClaudeBinaryCache = new Map<string, string | null>();
+
+function rememberCachedLookup(cache: Map<string, string | null>, key: string, value: string | null): string | null {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > MAX_BUNDLED_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return value;
+}
+
 /** The copy a packaged app ships unpacked next to its asar. */
 function resolvePackagedClaudeBinary(args?: ClaudeBinaryLookupArgs): string | null {
   const coordinates = claudeNativeBinaryCoordinates(args);
   if (!coordinates) return null;
   const { packageName, binaryName, arch } = coordinates;
   const resourcesPath = args?.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? null;
+  // Outside Electron (no `resourcesPath`), there is no `app.asar.unpacked`; skip
+  // 4x synchronous `createRequire(...).resolve(...)` probes unless a test injects
+  // `packageResolver`.
+  if (!resourcesPath && !args?.packageResolver) return null;
+
+  const platform = args?.platform ?? process.platform;
+  const cacheKey = args?.packageResolver ? null : `${platform}:${arch}:${resourcesPath ?? ""}:${process.cwd()}`;
+  if (cacheKey && packagedClaudeBinaryCache.has(cacheKey)) {
+    const cached = packagedClaudeBinaryCache.get(cacheKey) ?? null;
+    if (cached === null || isExecutablePath(cached)) return cached;
+    packagedClaudeBinaryCache.delete(cacheKey);
+  }
+
   const packageParts = scopedPackagePath(packageName);
   const candidates: string[] = [];
 
@@ -94,7 +121,9 @@ function resolvePackagedClaudeBinary(args?: ClaudeBinaryLookupArgs): string | nu
   }
 
   for (const candidate of candidates) {
-    if (isExecutablePath(candidate)) return candidate;
+    if (isExecutablePath(candidate)) {
+      return cacheKey ? rememberCachedLookup(packagedClaudeBinaryCache, cacheKey, candidate) : candidate;
+    }
   }
 
   try {
@@ -103,11 +132,14 @@ function resolvePackagedClaudeBinary(args?: ClaudeBinaryLookupArgs): string | nu
     const normalized = path.normalize(packageJsonPath);
     const packagedNodeModule = normalized.includes(`${path.sep}app.asar.unpacked${path.sep}`)
       || normalized.includes(`${path.sep}app-${arch}.asar.unpacked${path.sep}`);
-    if (!packagedNodeModule) return null;
+    if (!packagedNodeModule) {
+      return cacheKey ? rememberCachedLookup(packagedClaudeBinaryCache, cacheKey, null) : null;
+    }
     const binaryPath = path.join(path.dirname(packageJsonPath), binaryName);
-    return isExecutablePath(binaryPath) ? binaryPath : null;
+    const found = isExecutablePath(binaryPath) ? binaryPath : null;
+    return cacheKey ? rememberCachedLookup(packagedClaudeBinaryCache, cacheKey, found) : found;
   } catch {
-    return null;
+    return cacheKey ? rememberCachedLookup(packagedClaudeBinaryCache, cacheKey, null) : null;
   }
 }
 
@@ -123,10 +155,20 @@ function resolveOwnInstallClaudeBinary(args?: ClaudeBinaryLookupArgs): string | 
   const script = process.argv[1];
   const fromFile = typeof __filename === "string" ? __filename : script && path.isAbsolute(script) ? script : null;
   if (!coordinates || !fromFile) return null;
+
+  const platform = args?.platform ?? process.platform;
+  const cacheKey = `${platform}:${coordinates.arch}:${fromFile}:${process.env.NODE_PATH ?? ""}`;
+  if (ownInstallClaudeBinaryCache.has(cacheKey)) {
+    const cached = ownInstallClaudeBinaryCache.get(cacheKey) ?? null;
+    if (cached === null || isExecutablePath(cached)) return cached;
+    ownInstallClaudeBinaryCache.delete(cacheKey);
+  }
+
   try {
     const packageJsonPath = createRequire(fromFile).resolve(`${coordinates.packageName}/package.json`);
     const binaryPath = path.join(path.dirname(packageJsonPath), coordinates.binaryName);
-    return isExecutablePath(binaryPath) ? binaryPath : null;
+    const found = isExecutablePath(binaryPath) ? binaryPath : null;
+    return rememberCachedLookup(ownInstallClaudeBinaryCache, cacheKey, found);
   } catch (error) {
     // Not installed (a packaged app ships no platform package) is the ordinary miss.
     if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") {
@@ -135,7 +177,7 @@ function resolveOwnInstallClaudeBinary(args?: ClaudeBinaryLookupArgs): string | 
         fingerprint: ["claude-executable", "own-install-lookup"],
       });
     }
-    return null;
+    return rememberCachedLookup(ownInstallClaudeBinaryCache, cacheKey, null);
   }
 }
 

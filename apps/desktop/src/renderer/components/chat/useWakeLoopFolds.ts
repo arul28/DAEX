@@ -1,8 +1,9 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import type { TurnFold } from "../../../shared/chatTurnFold";
 import { sameSetContents, useStableIdentity } from "../../lib/stableIdentity";
 import { deriveWakeTurns, sameWakeChains, type WakeChain } from "./chatScheduledWorkRows";
 import type { ChatActivityBundleItem, ChatTranscriptGroupedEnvelope } from "./chatTranscriptRows";
+import { isTailOnlyTextGroupedPatch } from "./chatTranscriptTailPatch";
 
 const EMPTY_TURN_IDS: ReadonlySet<string> = new Set();
 
@@ -17,10 +18,25 @@ export function useWakeLoopFolds(
   scheduledWorkByTurnEndKey: ReadonlyMap<string, readonly ChatActivityBundleItem[]>,
   turnFolds: readonly TurnFold[],
 ) {
-  const wakeTurns = useMemo(
-    () => deriveWakeTurns(presentedRows, scheduledWorkByTurnEndKey),
-    [presentedRows, scheduledWorkByTurnEndKey],
-  );
+  const wakeTurnsCacheRef = useRef<{
+    presentedRows: readonly ChatTranscriptGroupedEnvelope[];
+    scheduledWorkByTurnEndKey: ReadonlyMap<string, readonly ChatActivityBundleItem[]>;
+    result: ReturnType<typeof deriveWakeTurns>;
+  } | null>(null);
+  const wakeTurns = useMemo(() => {
+    const prev = wakeTurnsCacheRef.current;
+    if (
+      prev
+      && prev.scheduledWorkByTurnEndKey === scheduledWorkByTurnEndKey
+      && (prev.presentedRows === presentedRows || isTailOnlyTextGroupedPatch(prev.presentedRows, presentedRows))
+    ) {
+      wakeTurnsCacheRef.current = { presentedRows, scheduledWorkByTurnEndKey, result: prev.result };
+      return prev.result;
+    }
+    const result = deriveWakeTurns(presentedRows, scheduledWorkByTurnEndKey);
+    wakeTurnsCacheRef.current = { presentedRows, scheduledWorkByTurnEndKey, result };
+    return result;
+  }, [presentedRows, scheduledWorkByTurnEndKey]);
   const wakeChains = useStableIdentity(wakeTurns.chains, sameWakeChains);
   const wakeTurnIds = useStableIdentity(wakeTurns.turnIds.size ? wakeTurns.turnIds : EMPTY_TURN_IDS, sameSetContents);
   return useMemo(() => {

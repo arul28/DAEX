@@ -13,7 +13,7 @@ import { machineLabelForMachine, useAdeCloudLaneComputers } from "../../state/ad
  */
 export function useMachineLabelForMachine(): (machine: { machineId?: string | null; binding?: OpenProjectBinding | null; name: string }) => string {
   const { computers } = useAdeCloudLaneComputers();
-  const bindings = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  const bindings = useRootAppStore((state) => state.crossMachineMetaByMachineId);
   return useCallback((machine) => {
     if (!computers.length) return machine.name;
     const binding = machine.binding ?? (machine.machineId ? bindings[machine.machineId]?.binding ?? null : null);

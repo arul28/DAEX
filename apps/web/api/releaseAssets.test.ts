@@ -373,3 +373,103 @@ test("handoff routes isolate private links and preserve a long target when the s
     }
   }
 });
+
+test("video byte ranges stream exact slices, cancel early on bytes=0-1, and preserve 416/If-Range/suffix parity", async () => {
+  const payload = new Uint8Array(256 * 1024);
+  for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 31 + 7) & 0xff;
+  const CHUNK = 16 * 1024;
+
+  function makeEnv(options: { includeLength?: boolean } = {}) {
+    let bytesPulled = 0;
+    let cancelled = 0;
+    const env = {
+      ASSETS: {
+        async fetch() {
+          let offset = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (offset >= payload.length) {
+                controller.close();
+                return;
+              }
+              const next = payload.slice(offset, Math.min(payload.length, offset + CHUNK));
+              offset += next.byteLength;
+              bytesPulled += next.byteLength;
+              controller.enqueue(next);
+            },
+            cancel() {
+              cancelled += 1;
+            },
+          });
+          const headers = new Headers({
+            "Content-Type": "video/mp4",
+            "ETag": "\"video-etag-1\"",
+          });
+          if (options.includeLength !== false) headers.set("Content-Length", String(payload.length));
+          return new Response(stream, { status: 200, headers });
+        },
+      },
+    };
+    return { env, stats: () => ({ bytesPulled, cancelled }) };
+  }
+
+  // Safari probe: bytes=0-1 cancels upstream after a single chunk instead of buffering the full file.
+  const probe = makeEnv();
+  const resProbe = await worker.fetch(
+    new Request("https://daex.dev/film/demo.mp4", { headers: { Range: "bytes=0-1" } }),
+    probe.env,
+  );
+  assert.equal(resProbe.status, 206);
+  assert.equal(resProbe.headers.get("Content-Range"), `bytes 0-1/${payload.length}`);
+  assert.equal(resProbe.headers.get("Content-Length"), "2");
+  assert.deepEqual(new Uint8Array(await resProbe.arrayBuffer()), payload.slice(0, 2));
+  assert.equal(probe.stats().cancelled, 1);
+  assert.ok(probe.stats().bytesPulled <= CHUNK * 2, `pulled ${probe.stats().bytesPulled} bytes`);
+
+  // Multi-chunk middle range matches blob().slice() byte-for-byte.
+  const mid = makeEnv();
+  const resMid = await worker.fetch(
+    new Request("https://daex.dev/film/demo.mp4", { headers: { Range: "bytes=10000-45000", "If-Range": "\"video-etag-1\"" } }),
+    mid.env,
+  );
+  assert.equal(resMid.status, 206);
+  assert.equal(resMid.headers.get("Content-Range"), `bytes 10000-45000/${payload.length}`);
+  assert.deepEqual(new Uint8Array(await resMid.arrayBuffer()), payload.slice(10000, 45001));
+
+  // Suffix range: bytes=-500.
+  const suffix = makeEnv();
+  const resSuffix = await worker.fetch(
+    new Request("https://daex.dev/film/demo.mp4", { headers: { Range: "bytes=-500" } }),
+    suffix.env,
+  );
+  assert.equal(resSuffix.status, 206);
+  assert.equal(resSuffix.headers.get("Content-Range"), `bytes ${payload.length - 500}-${payload.length - 1}/${payload.length}`);
+  assert.deepEqual(new Uint8Array(await resSuffix.arrayBuffer()), payload.slice(payload.length - 500));
+
+  // Out-of-bounds range -> 416 and cancels upstream body.
+  const oob = makeEnv();
+  const res416 = await worker.fetch(
+    new Request("https://daex.dev/film/demo.mp4", { headers: { Range: `bytes=${payload.length}-` } }),
+    oob.env,
+  );
+  assert.equal(res416.status, 416);
+  assert.equal(res416.headers.get("Content-Range"), `bytes */${payload.length}`);
+
+  // If-Range mismatch -> 200 full body.
+  const mismatch = makeEnv();
+  const resFull = await worker.fetch(
+    new Request("https://daex.dev/film/demo.mp4", { headers: { Range: "bytes=0-1", "If-Range": "\"other\"" } }),
+    mismatch.env,
+  );
+  assert.equal(resFull.status, 200);
+  assert.equal((await resFull.arrayBuffer()).byteLength, payload.length);
+
+  // Missing Content-Length falls back cleanly to blob().slice().
+  const noLen = makeEnv({ includeLength: false });
+  const resNoLen = await worker.fetch(
+    new Request("https://daex.dev/film/demo.mp4", { headers: { Range: "bytes=10-25" } }),
+    noLen.env,
+  );
+  assert.equal(resNoLen.status, 206);
+  assert.deepEqual(new Uint8Array(await resNoLen.arrayBuffer()), payload.slice(10, 26));
+});

@@ -224,10 +224,23 @@ private func workGroupFNV1aHash(_ input: String) -> String {
 }
 
 enum SessionWorkGroupCoding {
+  private static let sharedDecoderLock = NSLock()
+  private static let sharedDecoder = JSONDecoder()
+
   static func decode(_ raw: String?) -> SessionWorkGroup? {
     guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
     guard let data = raw.data(using: .utf8) else { return nil }
-    return try? JSONDecoder().decode(SessionWorkGroup.self, from: data)
+    sharedDecoderLock.lock()
+    defer { sharedDecoderLock.unlock() }
+    return try? sharedDecoder.decode(SessionWorkGroup.self, from: data)
+  }
+
+  /// Overload for callers that already own a queue-confined `JSONDecoder`
+  /// (e.g., `DatabaseService.decoder` / `readDecoder`), avoiding lock overhead.
+  static func decode(_ raw: String?, using decoder: JSONDecoder) -> SessionWorkGroup? {
+    guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    guard let data = raw.data(using: .utf8) else { return nil }
+    return try? decoder.decode(SessionWorkGroup.self, from: data)
   }
 
   /// Sorted keys: the same group always encodes to the same text, which the

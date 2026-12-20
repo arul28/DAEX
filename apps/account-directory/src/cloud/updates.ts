@@ -961,7 +961,7 @@ export async function recordBootReport(
       // `last_boot_update_started_at` are already recorded above (Dekker ordering),
       // and `startCloudUpdate` will trigger `failUpdate` immediately once its call returns.
       const meta = await readComputerUpdateMeta(env, computer.instance_id);
-      if (meta?.in_flight_started_at === computer.update_started_at) {
+      if (isUpdateInFlight(meta, computer.update_started_at, now)) {
         return { sleepWhenIdle: false, closedFreeWindow: false, dbHealthy: false, rollbackOutcome: "none" };
       }
       const startedAt = computer.update_started_at;
@@ -1179,9 +1179,19 @@ function reportClockStart(computer: ComputerRow): number {
  *    stranded asleep.
  * A resting computer is not updated here: that would wake it for free.
  */
+/** Grace window before cron starts a sleeping wake-update, avoiding races with `finishRestingUpdateWake`. */
+const WAKE_UPDATE_CRON_START_GRACE_MS = 60_000;
+/** Max age of an `in_flight_started_at` marker before treating it as abandoned (`LIFECYCLE_TIMEOUT_MS` 3 min + reconcile buffer). */
+const IN_FLIGHT_UPDATE_LEASE_MS = 4 * 60_000;
+const AWAKE_OR_WAKING_STATUSES = new Set(["running", "starting", "waking", "updating"]);
+
+function isUpdateInFlight(meta: CloudComputerUpdateMetaRow | null, startedAt: number, now: number): boolean {
+  return meta?.in_flight_started_at === startedAt && now - meta.in_flight_started_at < IN_FLIGHT_UPDATE_LEASE_MS;
+}
+
 export async function runCloudAutoUpdates(
   env: CloudEnv,
-  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "startInstance">>,
+  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "startInstance" | "getInstance">>,
   computers: ComputerRow[],
   now: number,
 ): Promise<void> {
@@ -1214,18 +1224,28 @@ export async function runCloudAutoUpdates(
   }
   // A wake-triggered update that the provider left asleep (e.g. after a
   // `waitUntil` cut before the follow-up start): finish waking it inside its
-  // window, unless the account is blocked, idle-claimed for delete, or a stop/
-  // sleep (`account_blocked`, `out_of_hours`, `user`, `idle_request`, etc.)
+  // window, unless the update call is still in flight, still within its grace
+  // window, the account is blocked, idle-claimed for delete, or a stop/sleep
+  // (`account_blocked`, `out_of_hours`, `user`, `idle_request`, etc.)
   // intentionally ended it at or after `update_started_at`.
   if (provider.startInstance && budget > 0) {
     const strandedWake = waiting.filter((computer) =>
       computer.update_state === "updating" && computer.update_reason === "wake"
       && computer.idle_claimed_at == null
       && (computer.status === "sleeping" || computer.status === "stopped")
-      && now - computer.update_started_at! < UPDATE_FREE_WINDOW_MS);
+      && now - computer.update_started_at! < UPDATE_FREE_WINDOW_MS
+      && now - Math.max(computer.update_started_at!, computer.status_changed_at ?? 0) >= WAKE_UPDATE_CRON_START_GRACE_MS);
     for (const computer of strandedWake) {
       if (budget <= 0) break;
       try {
+        const meta = await readComputerUpdateMeta(env, computer.instance_id);
+        if (isUpdateInFlight(meta, computer.update_started_at!, now)) continue;
+        const expiredInFlight = meta?.in_flight_started_at === computer.update_started_at;
+        if (expiredInFlight) {
+          await env.DB.prepare(
+            "update cloud_computer_update_meta set in_flight_started_at = null where instance_id = ? and in_flight_started_at = ?",
+          ).bind(computer.instance_id, meta.in_flight_started_at).run();
+        }
         if (await isCloudBlocked(env, computer.user_id)) continue;
         // Enforce credits and awake cap before starting a stranded wake-update.
         const account = await loadAccount(env, computer.user_id, now);
@@ -1249,13 +1269,38 @@ export async function runCloudAutoUpdates(
         `).bind(computer.instance_id, computer.update_started_at!).first<{ one: number }>();
         if (stoppedAfter) continue;
         budget -= 1;
-        const status = await provider.startInstance(computer.instance_id, "wake");
+        let status: string | null = null;
+        let reconciled = false;
+        if (expiredInFlight && provider.getInstance) {
+          const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+          if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) {
+            status = seen.status;
+            reconciled = true;
+          }
+        }
+        if (status == null) {
+          try {
+            status = await provider.startInstance(computer.instance_id, "wake");
+          } catch (startError) {
+            const reconcilable = startError instanceof CloudProviderError
+              && (startError.code === "invalid_request" || startError.status === 524 || startError.code === "timeout");
+            const seen = reconcilable && provider.getInstance
+              ? await provider.getInstance(computer.instance_id).catch(() => null)
+              : null;
+            if (!seen || !AWAKE_OR_WAKING_STATUSES.has(seen.status)) throw startError;
+            status = seen.status;
+            reconciled = true;
+          }
+        }
         const applied = await applyUpdateBootStatements(env, computer, status, now);
         if (!applied) {
           const fallback = statusChangeStatements(env, computer, status, now, "wake");
           if (fallback.length) await env.DB.batch(fallback);
         }
-        logCloud("cloud.wake_update_cron_started", { instanceId: computer.instance_id, status });
+        logCloud(reconciled ? "cloud.wake_update_cron_reconciled" : "cloud.wake_update_cron_started", {
+          instanceId: computer.instance_id,
+          status,
+        });
       } catch (error) {
         reportCloudFailure("cloud.wake_update_cron_start_failed", {
           instanceId: computer.instance_id,

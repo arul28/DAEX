@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import type { CSSProperties } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { publicAssetUrl } from "../../lib/publicAssetUrl";
@@ -10,6 +11,13 @@ import { publicAssetUrl } from "../../lib/publicAssetUrl";
  * First-run setup draws it inline, on its own white inset.
  */
 export function AdeQrCode({ value, title, size }: { value: string; title: string; size: number }) {
+  if (useStreamerMode()) {
+    return (
+      <span style={{ display: "grid", placeItems: "center", width: size, height: size, color: "#374151", fontSize: 12, lineHeight: 1.25, textAlign: "center" }}>
+        QR code hidden
+      </span>
+    );
+  }
   const markSize = Math.round(size * (32 / 148));
   return (
     <QRCodeSVG

@@ -353,7 +353,9 @@ function keyringPresenceProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv)
     };
   }
   if (platform === "linux") {
-    if (!env.DBUS_SESSION_BUS_ADDRESS?.trim()) return null;
+    const hasSessionBus = Boolean(env.DBUS_SESSION_BUS_ADDRESS?.trim())
+      || Boolean(env.XDG_RUNTIME_DIR?.trim() && fs.existsSync(path.join(env.XDG_RUNTIME_DIR.trim(), "bus")));
+    if (!hasSessionBus) return null;
     // Secret Service `SearchItems` returns the unlocked and locked item paths
     // that match; it neither unlocks a collection nor reads a secret.
     return {
@@ -370,6 +372,14 @@ function keyringPresenceProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv)
   return null;
 }
 
+/** True when this OS/environment has a usable keyring presence probe (macOS, Windows, or Linux with a session bus). */
+export function hasAntigravityKeyringProbe(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return keyringPresenceProbe(platform, env) !== null;
+}
+
 /** True when the OS keyring holds the CLI's sign-in item. Attributes only; cached. */
 export function antigravityKeyringItemExists(
   env: NodeJS.ProcessEnv = process.env,
@@ -378,10 +388,16 @@ export function antigravityKeyringItemExists(
   if (keyringCache && Date.now() - keyringCache.at < keyringCache.ttlMs) return Promise.resolve(keyringCache.present === true);
   if (keyringInFlight) return keyringInFlight;
   const probe = keyringPresenceProbe(platform, env);
-  if (!probe) return Promise.resolve(false);
+  if (!probe) {
+    // No keyring probe is available here (e.g. headless Linux with neither
+    // DBUS_SESSION_BUS_ADDRESS nor $XDG_RUNTIME_DIR/bus). Cache `present: null`
+    // (unknown, never absent) so capture never deletes an Allowed keyring copy.
+    keyringCache = { at: Date.now(), ttlMs: KEYRING_CACHE_MS, present: null, createdAtMs: null };
+    return Promise.resolve(false);
+  }
   const generation = keyringGeneration;
   const asked = offThreadSpawnEnabled()
-    ? execFileOffThread(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024 }).then((result) => {
+    ? execFileOffThread(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024, env }).then((result) => {
         const hasError = Boolean(result.error) || (result.exitCode !== null && result.exitCode !== 0);
         const present = !hasError ? probe.present(result.stdout)
           : probe.notFoundExit !== undefined && result.exitCode === probe.notFoundExit ? false
@@ -395,7 +411,7 @@ export function antigravityKeyringItemExists(
         return present === true;
       })
     : new Promise<boolean>((resolve) => {
-        execFile(probe.command, probe.args, { timeout: 2_000, windowsHide: true, maxBuffer: 512 * 1024 }, (error, stdout) => {
+        execFile(probe.command, probe.args, { timeout: 2_000, windowsHide: true, maxBuffer: 512 * 1024, env }, (error, stdout) => {
           const present = !error ? probe.present(String(stdout ?? ""))
             : probe.notFoundExit !== undefined && error.code === probe.notFoundExit ? false
               : null;

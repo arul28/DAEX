@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { Copy, DownloadSimple } from "@phosphor-icons/react";
 import { Dialog } from "../ui/dialog";
 import { showToast } from "../app/toast/toastStore";
@@ -24,6 +25,7 @@ export function ShareImageDialog({
   fileName: string;
   onClose: () => void;
 }) {
+  const streamerMode = useStreamerMode();
   const shareBridge = isAdeAvailable(window.ade?.home?.share) ? window.ade.home.share : undefined;
   return (
     <Dialog
@@ -65,7 +67,11 @@ export function ShareImageDialog({
         </div>
       )}
     >
-      <img className="share-image-preview" src={url} alt={alt} />
+      {streamerMode ? (
+        <p>Streamer mode hides the preview. A copied or saved image can still include your account name.</p>
+      ) : (
+        <img className="share-image-preview" src={url} alt={alt} />
+      )}
     </Dialog>
   );
 }

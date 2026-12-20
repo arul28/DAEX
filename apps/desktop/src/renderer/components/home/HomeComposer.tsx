@@ -656,16 +656,18 @@ export default function HomeComposer({
     ? aiStatusFailedScope === destinationScopeKey ? "Select model" : "Loading models…"
     : undefined;
 
-  // Files save where the chat will run, as they do in a Work draft. With no
-  // destination yet, desktop keeps them on this computer.
+  // Files save where the chat will run, as they do in a Work draft. When no
+  // project binding is active yet (no project picked, personal chat, or a
+  // remote computer still to connect), hold them on this device until Send so
+  // switching to a remote machine or DAEX Cloud always copies them cleanly.
   const attachmentBinding = destinationBinding && !(pick?.kind === "remote" && pick.needsConnection) ? destinationBinding : null;
   // Files stay on this device until Send for destinations this window can't
   // write to directly: DAEX Cloud (its computer is created on Send, and main
-  // uploads held bytes straight to DAEX Cloud), a local project with no open
-  // tab, and on the web a personal chat or a computer still to connect.
+  // uploads held bytes straight to DAEX Cloud), any draft with no destination
+  // binding yet, and a local project with no open tab.
   const openTabRoots = useAppStore((state) => state.openProjectTabRoots);
   const holdFilesOnDevice = isCloudTarget
-    || (webMode && selected != null && !attachmentBinding)
+    || !attachmentBinding
     || (destinationBinding?.kind === "local"
       && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath)));
   const attachmentUnavailable = webMode && !selected ? "Pick a project to add files." : null;

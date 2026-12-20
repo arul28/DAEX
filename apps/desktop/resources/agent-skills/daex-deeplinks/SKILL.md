@@ -104,13 +104,18 @@ daex link <url>                                             # round-trip an exis
 --ade            # emit ade:// instead of https:// (default: https)
 --no-envelope    # skip best-effort repo/branch/PR envelope lookup
 --web            # emit the hosted web client URL (https://app.ade-app.dev/...)
+--copy           # copy the URL to the clipboard (alias: --clipboard)
 --no-clipboard   # print without copying
 ```
 
-Every form copies to the clipboard by default and prints the URL to stdout.
-When a live DAEX runtime is bound, `daex link lane`, `session --lane`, and
-`commit --lane` attach repo/branch/PR envelope params best-effort. Use
-`--no-envelope` to skip that lookup and `--no-clipboard` in scripts.
+Outside agent sessions (interactive terminals), every form copies to the
+clipboard by default and prints the URL to stdout. Inside an agent session
+(`DAEX_CHAT_SESSION_ID` / `ADE_CHAT_SESSION_ID`), clipboard copy is skipped by
+default so background commands never overwrite the user's clipboard; pass
+`--copy` (or `--clipboard`) to opt in. When a live DAEX runtime is bound,
+`daex link lane`, `session --lane`, and `commit --lane` attach repo/branch/PR
+envelope params best-effort. Use `--no-envelope` to skip that lookup and
+`--no-clipboard` in non-agent scripts.
 
 Concrete examples:
 

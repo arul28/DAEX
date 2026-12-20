@@ -537,6 +537,52 @@ describe("GitHub App sign-in", () => {
       expect(again.status).toBe(410);
       expect(github.exchanges).toHaveLength(1);
     });
+
+    it("setup_action=update without code continues on the same signInId via PKCE OAuth without looping", async () => {
+      const started = await start({ client: "desktop", mode: "auto" });
+      expect(started.connectMode).toBe("install_and_auth");
+      const firstState = started.url.searchParams.get("state") ?? "";
+
+      // GitHub's Update/Save button redirects with installation_id & setup_action=update and omits code.
+      const hop = await callback({ installation_id: "42", setup_action: "update", state: firstState });
+      expect(hop.status).toBe(302);
+      const nextUrl = new URL(hop.headers.get("location") ?? "");
+      expect(`${nextUrl.origin}${nextUrl.pathname}`).toBe(`${WEB}/login/oauth/authorize`);
+      expect(nextUrl.searchParams.get("redirect_uri")).toBe(`${BASE}/github/app/callback`);
+      expect(nextUrl.searchParams.get("code_challenge_method")).toBe("S256");
+      const nextState = nextUrl.searchParams.get("state") ?? "";
+      expect(nextState).not.toBe("");
+      expect(nextState).not.toBe(firstState);
+      expect(github.exchanges).toHaveLength(0);
+
+      // The polling client keeps seeing pending on the same signInId, and the old state cannot be replayed.
+      const midRead = await call("GET", `/github/app/sign-in/${started.signInId}`);
+      expect(await midRead.json()).toMatchObject({ status: "pending", connectMode: "oauth_reauth", setupAction: "update" });
+      expect((await callback({ installation_id: "42", setup_action: "update", state: firstState })).status).toBe(200);
+
+      // Completing the PKCE OAuth callback exchanges with code_verifier + redirect_uri and preserves setupAction=update.
+      const page = await callback({ code: "reauth-code", state: nextState });
+      expect(page.status).toBe(200);
+      expect(github.exchanges).toHaveLength(1);
+      expect(github.exchanges[0]?.get("code_verifier")).toBeTruthy();
+      expect(github.exchanges[0]?.get("redirect_uri")).toBe(`${BASE}/github/app/callback`);
+      const html = await page.text();
+      const confirm = html.match(/name="confirm" value="([^"]*)"/)?.[1] ?? "";
+      const done = await confirmForm({ signIn: started.signInId, confirm, choice: "connect" });
+      expect(done.status).toBe(200);
+      expect(grantLogin()).toBe("octo");
+      const finalRead = await call("GET", `/github/app/sign-in/${started.signInId}`);
+      expect(await finalRead.json()).toMatchObject({ status: "done", resultCode: "ok", setupAction: "update" });
+
+      // Never loops: a second missing-code setup_action=update once in oauth_reauth fails cleanly.
+      const startedLoop = await start({ client: "desktop", mode: "install" });
+      const loopHop = await callback({ installation_id: "42", setup_action: "update", state: startedLoop.url.searchParams.get("state") ?? "" });
+      expect(loopHop.status).toBe(302);
+      const loopNextState = new URL(loopHop.headers.get("location") ?? "").searchParams.get("state") ?? "";
+      const loopStop = await callback({ installation_id: "42", setup_action: "update", state: loopNextState });
+      expect(loopStop.status).toBe(500);
+      expect(await (await call("GET", `/github/app/sign-in/${startedLoop.signInId}`)).json()).toMatchObject({ status: "failed", resultCode: "error" });
+    });
   });
 
   describe("One-step GitHub account auth", () => {
@@ -632,6 +678,7 @@ describe("GitHub App sign-in", () => {
         email_address: ["octo@example.com"],
         first_name: "Octo",
         last_name: "Cat",
+        private_metadata: { daex_signup_method: "github" },
         unsafe_metadata: { daex_signup_surface: "web_client", daex_signup_source: "direct" },
       });
 

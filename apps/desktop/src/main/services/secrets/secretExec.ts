@@ -26,6 +26,7 @@ import { destroyChildProcessStreams, isWindowsUncLikePath, resolvePathWithinRoot
 export const MIN_MASKED_LENGTH = 8;
 /** Output kept per stream; the tail beyond it is dropped and said so. */
 export const MAX_EXEC_OUTPUT_BYTES = 1_000_000;
+export const MAX_EXEC_STDIN_BYTES = 1_000_000;
 export const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
 export const MAX_EXEC_TIMEOUT_MS = 60 * 60_000;
 const MASK = "[secret]";
@@ -103,6 +104,7 @@ function cwdWithinAllowedRoots(cwd: string, allowedRoots: readonly string[]): st
 
 export async function runWithSecrets(input: {
   command: string[];
+  stdin?: string;
   cwd: string;
   /** Folders the command may run in: the project and its lanes. */
   allowedRoots: readonly string[];
@@ -110,6 +112,10 @@ export async function runWithSecrets(input: {
   timeoutMs?: number;
   baseEnv?: NodeJS.ProcessEnv;
 }): Promise<SecretExecResult> {
+  const { stdin } = input;
+  if (stdin !== undefined && Buffer.byteLength(stdin, "utf8") > MAX_EXEC_STDIN_BYTES) {
+    throw new AdeExpectedError(`secrets exec stdin must be ${MAX_EXEC_STDIN_BYTES} bytes or fewer.`, "user");
+  }
   const [file, ...args] = input.command;
   if (!file) throw new AdeExpectedError("Give the command to run after `--`, e.g. `ade secrets exec -- npm run deploy`.", "user");
   // The command runs in the folder the check resolved (links followed), so a
@@ -138,7 +144,7 @@ export async function runWithSecrets(input: {
     const child = spawn(invocation.command, invocation.args, {
       cwd,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       // Its own process group off Windows, so a timeout reaches everything it
       // started (each of which holds the secrets in its environment).
       detached: process.platform !== "win32",
@@ -189,6 +195,13 @@ export async function runWithSecrets(input: {
       }
       reject(new Error(`Could not start ${file}: ${error.message}`));
     });
+    if (stdin !== undefined && child.stdin) {
+      child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+        // A command may exit without consuming all of its input.
+        if (error.code !== "EPIPE") reject(error);
+      });
+      child.stdin.end(stdin, "utf8");
+    }
     let settled = false;
     let exitCode: number | null = null;
     let exitSignal: NodeJS.Signals | null = null;

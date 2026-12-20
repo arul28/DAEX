@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseOutsideDiffFindings, summarizePoll } from "./ship-poll.mjs";
+import { formatText, parseOutsideDiffFindings, summarizePoll } from "./ship-poll.mjs";
 
 // A CodeRabbit review body as GitHub returns it, cut to the finding it carries.
 const CODERABBIT_REVIEW_BODY = [
@@ -248,4 +248,124 @@ test("a cancelled or timed-out job is reported apart from failures, with one rer
     "windows-foundation (desktop-sync) (cancelled)",
   ]);
   assert.deepEqual(summary.ciReruns, ["gh run rerun 123 --failed"]);
+});
+
+const CODERABBIT_ARCH_REVIEW_BODY = [
+  "<!-- coderabbit-ai-generated:v1 -->",
+  "<!-- actionable-findings-layout:v1 -->",
+  "",
+  "## Review comments",
+  "",
+  "#### Architecture Findings",
+  "",
+  "<details>",
+  "<summary>Major · The atomic lane writer hands a path to the search index…</summary>",
+  "<!-- actionable-architecture-row:start -->",
+  "<!-- severity:major -->",
+  "<div><div class=\"badge\">Major</div>The atomic lane writer hands a path to the search index after its checked write has finished. A symlink replacement can escape the workspace.</div>",
+  "<!-- actionable-architecture-row:end -->",
+  "</details>",
+  "",
+  "<details>",
+  "<summary>Trivial · Cold chat origin hint…</summary>",
+  "<!-- actionable-architecture-row:start -->",
+  "<!-- severity:trivial -->",
+  "<div>Cold chat origin hint may warm asynchronously.</div>",
+  "<!-- actionable-architecture-row:end -->",
+  "</details>",
+].join("\n");
+
+test("parses CodeRabbit Architecture Findings rows with deterministic keys and dedupes across reviews", () => {
+  const findings = parseOutsideDiffFindings(CODERABBIT_ARCH_REVIEW_BODY, 6423111874);
+  assert.equal(findings.length, 2);
+  assert.match(findings[0].key, /^cr-arch:[0-9a-f]{12}$/);
+  assert.equal(findings[0].kind, "architecture");
+  assert.equal(findings[0].severity, "major");
+  assert.match(findings[0].title, /atomic lane writer/i);
+  assert.equal(findings[1].severity, "trivial");
+
+  // Repeat review on a newer commit produces the exact same key and dedupes cleanly.
+  const first = {
+    id: 6423020589,
+    commit_id: "old0000001",
+    user: { login: "coderabbitai[bot]" },
+    state: "COMMENTED",
+    submitted_at: "2026-10-05T17:10:00Z",
+    body: CODERABBIT_ARCH_REVIEW_BODY,
+  };
+  const repeat = {
+    ...first,
+    id: 6423111874,
+    commit_id: "abc1234567",
+    submitted_at: "2026-10-05T17:40:00Z",
+  };
+  const open = poll({ reviews: [first, repeat] });
+  assert.equal(open.next, "fix");
+  assert.equal(open.reviewFindings.length, 2);
+  assert.match(formatText(open), /\[architecture\/major\]/);
+
+  // Marking both deterministic keys addressed clears fix work.
+  const handled = poll({
+    reviews: [first, repeat],
+    state: { lastPushAt: PUSHED_AT, addressedReviewFindings: findings.map((f) => f.key) },
+  });
+  assert.equal(handled.reviewFindings.length, 0);
+  assert.equal(handled.next, "merge");
+});
+
+test("separates current-head bot notices from historical notices in JSON and text output", () => {
+  const summary = poll({
+    reviews: [
+      {
+        id: 100,
+        commit_id: "old0000001",
+        user: { login: "coderabbitai[bot]" },
+        state: "COMMENTED",
+        submitted_at: "2026-10-05T17:00:00Z",
+        body: "Your plan provides up to 2 included reviews per hour; 0 remain after this review.",
+      },
+      {
+        id: 101,
+        commit_id: "abc1234567",
+        user: { login: "greptile-apps[bot]" },
+        state: "COMMENTED",
+        submitted_at: "2026-10-05T17:35:00Z",
+        body: "Reviews paused on this PR.",
+      },
+    ],
+    issueComments: [
+      {
+        id: 200,
+        user: { login: "cursor[bot]" },
+        created_at: "2026-10-05T17:05:00Z",
+        body: "Bugbot couldn't run - usage limit reached",
+      },
+      {
+        id: 201,
+        user: { login: "devin-ai-integration[bot]" },
+        created_at: "2026-10-05T17:40:00Z",
+        body: [
+          "<!-- This is an auto-generated comment: rate limited by devin -->",
+          "> [!WARNING]",
+          "> ## Review limit reached",
+        ].join("\n"),
+      },
+    ],
+  });
+  assert.equal(summary.currentHeadBotNotices.length, 2);
+  assert.deepEqual(
+    summary.currentHeadBotNotices.map((n) => n.bot).sort(),
+    ["devin-ai-integration[bot]", "greptile-apps[bot]"],
+  );
+  const devinNotice = summary.currentHeadBotNotices.find((n) => n.bot === "devin-ai-integration[bot]");
+  assert.equal(devinNotice?.notice, "Review limit reached");
+  assert.equal(summary.historicalBotNotices.length, 2);
+  assert.deepEqual(
+    summary.historicalBotNotices.map((n) => n.bot).sort(),
+    ["coderabbitai[bot]", "cursor[bot]"],
+  );
+  const text = formatText(summary);
+  assert.match(text, /bot notices \(current head\): 2/);
+  assert.match(text, /bot notices \(historical\): 2/);
+  assert.match(text, /coderabbitai\[bot\] \(old0000\)/);
 });

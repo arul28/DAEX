@@ -109,7 +109,7 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
     // when no chat was found; a terminal beside a listed chat goes unnamed.
     const projectsWithChats = new Set(chats.map((chat) => chat.projectRoot ?? chat.projectName)).size;
     const moreIsRunning = (activity.activeWorkSessions > 0 && chats.length === 0)
-      || activity.activeAgentTurns > projectsWithChats;
+      || (activity.activeAgentTurns + (activity.waitingOnPersonTurns ?? 0)) > projectsWithChats;
     return moreIsRunning ? { ...answer, busyWithoutDetail: true } : answer;
   };
 
