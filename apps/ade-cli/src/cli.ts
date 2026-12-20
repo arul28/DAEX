@@ -5998,11 +5998,10 @@ ${ASC_HELP}`,
     $ daex cloud invite --text                    Your invite link: friends joined, rewards left, credits earned
                                                     (enter an invite or promo code in Settings › Account)
     $ daex cloud create --kind vm --shape large --name "android vm"
-    $ daex cloud make-status <requestId>         Show progress and the sign-in link for create, copy or move
-      After owner approval, terminals wait for sign-in. Use --wait to follow a piped command.
-                                                    A computer with no lane. An agent never makes one alone: it asks
-                                                    you on a card in its chat, and with nobody to ask the answer is no.
+                                                    A computer with no lane. An agent needs your approval first.
                                                     Agents start a lane with the size it needs (--machine cloud --size).
+    $ daex cloud make-status <requestId>          Show progress and the sign-in link for create, copy or move
+                                                    After approval, terminals wait for sign-in. Use --wait for pipes.
     $ daex cloud sleep <machine>                  Sleep now (uses no credits)
     $ daex cloud wake <machine>                   Wake (at 0 credits the server refuses it, except a Small one)
     $ daex cloud wake <machine> --wait [--timeout 5m]
@@ -25979,10 +25978,11 @@ ${change}`;
 }
 
 function formatCloudResult(value: unknown): string {
-  if (isRecord(value) && typeof value.approvalUrl === "string" && value.stage === "approve_elsewhere") {
-    return `${value.message}\n${value.approvalUrl}`;
+  const job = unwrapActionEnvelope(value);
+  if (isRecord(job) && typeof job.approvalUrl === "string" && job.stage === "approve_elsewhere") {
+    return `${job.message}\n${job.approvalUrl}`;
   }
-  const raw = isRecord(value) && isRecord(value.result) ? value.result : value;
+  const raw = isRecord(job) && isRecord(job.result) ? job.result : job;
   if (isRecord(raw) && typeof raw.message === "string") return raw.message;
   if (isRecord(raw) && typeof raw.name === "string" && typeof raw.instanceId === "string") {
     return `${raw.name} (${raw.instanceId})${raw.joined === false ? " is signed in and still starting." : " is ready."}`;

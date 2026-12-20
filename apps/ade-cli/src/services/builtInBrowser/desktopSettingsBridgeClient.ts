@@ -1,6 +1,8 @@
 import { DesktopSettingsDisconnected, type DesktopAppSettingsPort, type DesktopAppSettingValue } from "../../../../desktop/src/shared/desktopAppSettings";
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
-import { JsonRpcResponseError } from "../../lib/jsonRpcClient";
+import { resolveDesktopGlobalStatePath } from "../runtime/updatePolicyStore";
+import { resolveMachineAdeLayout } from "../projects/machineLayout";
+import { JsonRpcResponseError, RpcRequestTimeoutError } from "../../lib/jsonRpcClient";
 import { createDesktopBridgeConnection } from "./desktopBridgeConnection";
 
 /** The desktop app's own settings as the brain reaches them, over the desktop bridge. */
@@ -16,11 +18,13 @@ export function createDesktopSettingsBridgeClient(args: { socketPath: string }):
       return await connection.request<T>(`${DESKTOP_SETTINGS_BRIDGE_PREFIX}${method}`, params, TIMEOUT_MS);
     } catch (error) {
       // Anything but the app's own answer means no app is there to ask.
-      if (error instanceof JsonRpcResponseError) throw new AdeExpectedError(error.message, "environment");
+      if (error instanceof JsonRpcResponseError || error instanceof RpcRequestTimeoutError) throw new AdeExpectedError(error.message, "environment");
       throw new DesktopSettingsDisconnected();
     }
   };
   return {
+    desktopStatePath: resolveDesktopGlobalStatePath,
+    machineAdeDir: () => resolveMachineAdeLayout().adeDir,
     get: async (setting) => (await call<{ value: DesktopAppSettingValue }>("get", { setting })).value,
     set: async (setting, value) => {
       await call("set", { setting, ...(value === undefined ? {} : { value }) });

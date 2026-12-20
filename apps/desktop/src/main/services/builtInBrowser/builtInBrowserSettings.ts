@@ -40,6 +40,16 @@ export function assertWritableDirectory(dir: string): void {
   }
 }
 
+export async function validateDownloadDirectory(folder: string): Promise<string> {
+  const dir = folder.trim();
+  if (!dir || !path.isAbsolute(dir)) throw new Error("The download folder must be an absolute path.");
+  await fs.mkdir(dir, { recursive: true });
+  const stat = await fs.stat(dir);
+  if (!stat.isDirectory()) throw new Error(`The download folder is not a directory: ${dir}`);
+  assertWritableDirectory(dir);
+  return dir;
+}
+
 export type BuiltInBrowserSettingsStore = {
   read: () => BuiltInBrowserSettingsPersisted | null | undefined;
   write: (state: BuiltInBrowserSettingsPersisted) => void;
@@ -67,9 +77,9 @@ export function createBuiltInBrowserSettingsController(args: {
     if (saved) {
       loaded = {
         ...loaded,
-        ...(saved["browser.tabLimit"] !== undefined ? { tabLimit: saved["browser.tabLimit"] } : {}),
+        ...(saved["browser.tabLimit"] !== undefined ? { tabLimit: saved["browser.tabLimit"] ?? undefined } : {}),
         ...(saved["browser.downloadDir"] !== undefined ? { downloadDir: saved["browser.downloadDir"] } : {}),
-        ...(saved["browser.searchEngine"] !== undefined ? { searchEngine: saved["browser.searchEngine"] } : {}),
+        ...(saved["browser.searchEngine"] !== undefined ? { searchEngine: saved["browser.searchEngine"] ?? undefined } : {}),
       };
     }
   } catch (error) {
@@ -124,15 +134,7 @@ export function createBuiltInBrowserSettingsController(args: {
     async update(patch: BuiltInBrowserSettingsPatch): Promise<BuiltInBrowserSettings> {
       let next = patch;
       if (patch.downloadDir !== undefined && patch.downloadDir !== null) {
-        const dir = patch.downloadDir.trim();
-        if (!dir || !path.isAbsolute(dir)) {
-          throw new Error("The download folder must be an absolute path.");
-        }
-        await fs.mkdir(dir, { recursive: true });
-        const stat = await fs.stat(dir);
-        if (!stat.isDirectory()) throw new Error(`The download folder is not a directory: ${dir}`);
-        assertWritableDirectory(dir);
-        next = { ...patch, downloadDir: dir };
+        next = { ...patch, downloadDir: await validateDownloadDirectory(patch.downloadDir) };
       }
       const candidate = applyBuiltInBrowserSettingsPatch(current, next);
       if (next.tabLimit !== undefined || next.downloadDir !== undefined || next.searchEngine !== undefined) {

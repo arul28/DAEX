@@ -48,6 +48,9 @@ export function isDesktopAppSetting(value: unknown): value is DesktopAppSetting 
 }
 
 export type DesktopAppSettingsPort = {
+  /** The brain resolves its own home even while the bridge is disconnected. */
+  machineAdeDir?(): string;
+  desktopStatePath?(): string | null;
   get(setting: DesktopAppSetting): Promise<DesktopAppSettingValue>;
   /** `undefined` puts the default back. */
   set(setting: DesktopAppSetting, value: DesktopAppSettingValue | undefined): Promise<void>;

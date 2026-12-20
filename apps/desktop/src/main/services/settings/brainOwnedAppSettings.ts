@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { BRAIN_OWNED_APP_SETTINGS, isBrainOwnedAppSetting, type BrainOwnedAppSetting, type DesktopAppSettingValue } from "../../../shared/desktopAppSettings";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { DEFAULT_AUTO_UPDATE_PREFERENCES, type AutoUpdatePreferences } from "../../../shared/types/core";
@@ -18,6 +18,10 @@ type Values = {
   "browser.downloadDir": string | null;
   "browser.searchEngine": BuiltInBrowserSettings["searchEngine"];
 };
+
+// Missing keys fall back to legacy state. Null follows the product default,
+// even when an older desktop saved a different value before a headless reset.
+type Saved = { [K in keyof Values]?: Values[K] | null };
 
 const defaults: Values = {
   "updates.automatic": DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall,
@@ -38,31 +42,57 @@ function valid(key: BrainOwnedAppSetting, value: unknown): boolean {
   }
 }
 
-function parse(raw: string): Partial<Values> {
-  const data = JSON.parse(raw);
+function parse(raw: string): Saved {
+  let data: unknown;
+  try { data = JSON.parse(raw); }
+  catch { throw new Error("Invalid machine app settings JSON."); }
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid machine app settings.");
+  const saved = data as Saved;
   for (const key of BRAIN_OWNED_APP_SETTINGS) {
-    if (key in data && !valid(key, data[key])) throw new Error(`Invalid machine setting ${key}.`);
+    if (saved[key] != null && !valid(key, saved[key])) throw new Error(`Invalid machine setting ${key}.`);
   }
-  return data;
+  return saved;
 }
 
-function missing(error: unknown): Partial<Values> {
+function missing(error: unknown): Saved {
   if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
   throw error;
 }
 
-export function updateOverrides(values: Partial<Values>): Partial<AutoUpdatePreferences> {
+export function updateOverrides(values: Saved): Partial<AutoUpdatePreferences> {
   return {
-    ...(values["updates.automatic"] !== undefined ? { automaticInstall: values["updates.automatic"] } : {}),
-    ...(values["updates.onlyWhenIdle"] !== undefined ? { onlyWhenIdle: values["updates.onlyWhenIdle"] } : {}),
+    ...(values["updates.automatic"] !== undefined ? { automaticInstall: values["updates.automatic"] ?? defaults["updates.automatic"] } : {}),
+    ...(values["updates.onlyWhenIdle"] !== undefined ? { onlyWhenIdle: values["updates.onlyWhenIdle"] ?? defaults["updates.onlyWhenIdle"] } : {}),
   };
 }
 
+// Older desktops persisted these preferences only in ade-state.json. Read
+// just the requested field, without migrating browser grants or custom URLs.
+function legacyChoice(file: string, key: BrainOwnedAppSetting): DesktopAppSettingValue | undefined {
+  let state;
+  try {
+    state = JSON.parse(fs.readFileSync(file, "utf8")) as {
+      autoUpdatePreferences?: Partial<AutoUpdatePreferences>;
+      builtInBrowserSettings?: Partial<BuiltInBrowserSettings>;
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error("Could not read previous desktop settings.");
+  }
+  const value = {
+    "updates.automatic": state?.autoUpdatePreferences?.automaticInstall,
+    "updates.onlyWhenIdle": state?.autoUpdatePreferences?.onlyWhenIdle,
+    "browser.tabLimit": state?.builtInBrowserSettings?.tabLimit,
+    "browser.downloadDir": state?.builtInBrowserSettings?.downloadDir,
+    "browser.searchEngine": state?.builtInBrowserSettings?.searchEngine,
+  }[key];
+  return valid(key, value) ? value : undefined;
+}
+
 /** Share only the five machine choices. Browser grants and custom URLs stay in Desktop. */
-export function brainOwnedAppSettings(adeDir = resolveMachineAdeLayout().adeDir) {
+export function brainOwnedAppSettings(adeDir = path.resolve(process.env.ADE_HOME?.trim() || resolveDefaultAdeHome())) {
   const file = path.join(adeDir, "machine-app-settings.json");
-  const read = (): Partial<Values> => {
+  const read = (): Saved => {
     try { return parse(fs.readFileSync(file, "utf8")); }
     catch (error) { return missing(error); }
   };
@@ -73,9 +103,8 @@ export function brainOwnedAppSettings(adeDir = resolveMachineAdeLayout().adeDir)
       let changed = false;
       for (const [key, value] of Object.entries(changes)) {
         if (!isBrainOwnedAppSetting(key)) throw new Error("Unknown machine app setting.");
-        // Persist resets explicitly so a stale desktop preference cannot win on restart.
-        const next = value === undefined ? defaults[key] : value;
-        if (!valid(key, next)) throw new AdeExpectedError(`Invalid value for ${key}.`, "user");
+        const next = value ?? null;
+        if (value !== undefined && !valid(key, value)) throw new AdeExpectedError(`Invalid value for ${key}.`, "user");
         if (values[key] === next) continue;
         Object.assign(values, { [key]: next });
         changed = true;
@@ -86,9 +115,11 @@ export function brainOwnedAppSettings(adeDir = resolveMachineAdeLayout().adeDir)
   return {
     read,
     patch,
-    get(key: BrainOwnedAppSetting) {
-      const value = read()[key];
-      return value === undefined ? defaults[key] : value;
+    get(key: BrainOwnedAppSetting, desktopStatePath?: () => string | null) {
+      const saved = read()[key];
+      if (saved !== undefined) return saved ?? defaults[key];
+      const legacy = desktopStatePath?.();
+      return (legacy && legacyChoice(legacy, key)) ?? defaults[key];
     },
     set: (key: BrainOwnedAppSetting, value: DesktopAppSettingValue | undefined) => patch({ [key]: value }),
     clear: (key: BrainOwnedAppSetting) => patch({ [key]: undefined }),

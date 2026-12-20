@@ -258,6 +258,7 @@ describe("closed-app Brain: the automatic-install preference on a machine whose 
 
   it("keeps it off through a Go back pause, and turns it back on past the build Go back left", async () => {
     const userData = makeTempHome();
+    brainOwnedAppSettings(path.join(userData, "home")).set("updates.automatic", true);
     const wentBackFrom = { version: "1.2.151", toVersion: "1.2.150", at: "2026-12-12T00:00:00.000Z" };
     writeState(userData, { autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true }, wentBackFrom });
 

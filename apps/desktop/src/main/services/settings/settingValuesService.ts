@@ -18,6 +18,7 @@ import {
   type SettingValueHome,
   type SettingValueSpec,
 } from "../../../shared/settingValues";
+import { validateDownloadDirectory } from "../builtInBrowser/builtInBrowserSettings";
 import { brainOwnedAppSettings } from "./brainOwnedAppSettings";
 import { DesktopSettingsDisconnected, isBrainOwnedAppSetting, type DesktopAppSetting, type DesktopAppSettingsPort } from "../../../shared/desktopAppSettings";
 import { defaultQuickSlots, normalizeQuickSlots, QUICK_SLOTS_ACCOUNT_KEY, type ModelProfile, type QuickSlotsPreferences } from "../../../shared/quickSlots";
@@ -267,22 +268,27 @@ export function createSettingValuesService(deps: SettingValuesDeps) {
       catch (error) { if (!(error instanceof DesktopSettingsDisconnected)) throw error; }
     }
     if (!isBrainOwnedAppSetting(key)) throw new DesktopSettingsDisconnected();
-    return brainOwnedAppSettings().get(key);
+    return brainOwnedAppSettings(deps.app?.machineAdeDir?.()).get(key, deps.app?.desktopStatePath);
   };
 
   const writeApp = async (key: DesktopAppSetting, value: Value) => {
+    let attached = false;
     if (deps.app) {
       try {
         await deps.app.set(key, value);
+        attached = true;
         if (!isBrainOwnedAppSetting(key)) return;
       } catch (error) {
         if (!(error instanceof DesktopSettingsDisconnected)) throw error;
       }
     }
     if (!isBrainOwnedAppSetting(key)) throw new DesktopSettingsDisconnected();
+    if (!attached && key === "browser.downloadDir" && typeof value === "string") {
+      value = await validateDownloadDirectory(value);
+    }
     // Older desktops only persist to ade-state.json. A current desktop already
     // mirrored the change, in which case the store skips the write.
-    brainOwnedAppSettings().set(key, value);
+    brainOwnedAppSettings(deps.app?.machineAdeDir?.()).set(key, value);
   };
 
   const requireSpec = (id: unknown): SettingValueSpec => {
