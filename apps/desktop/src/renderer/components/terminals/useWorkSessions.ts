@@ -101,6 +101,7 @@ import {
 } from "./cliLaunch";
 import { sortLanesForTabs } from "../lanes/laneUtils";
 import { setPendingSessionAnchor } from "./pendingSessionAnchors";
+import { useWorkSendStarts } from "./useWorkSendStarts";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
 import {
   loadMoreForeignSettledSessions,
@@ -1354,6 +1355,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const workSessionFilters = projectViewState.workSessionFilters ?? EMPTY_WORK_SESSION_FILTERS;
   const workFoldBusyLanes = projectViewState.workFoldBusyLanes;
   const workFocusGrid = projectViewState.workFocusGrid === true;
+  // Derive filing and filtered lists from the same optimistic view. The
+  // indexes used for host reads and mutations keep the actual machine rows.
+  const withSendStarts = useWorkSendStarts(
+    workFoldBusyLanes && sessionListOrganization === "by-lane",
+    workFocusGrid && !scoutOpen && isWorkRoute,
+  );
+  const listSessions = useMemo(() => withSendStarts(sessions), [sessions, withSendStarts]);
   const workSeenAtBySessionId = projectViewState.workSeenAtBySessionId ?? EMPTY_WORK_SEEN_AT;
   // This index is intentionally active-binding-only: local lane selection,
   // refresh cadence, and optimistic writes must never target a foreign slice.
@@ -1382,8 +1390,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // kept open in this tab. An attached shell must follow its settled chat even
   // when either row belongs to a different machine.
   const allKnownSessions = useMemo(
-    () => [...sessionsById.values()],
-    [sessionsById],
+    () => withSendStarts([...sessionsById.values()]),
+    [sessionsById, withSendStarts],
   );
   const filingNowMs = useMemo(() => {
     // The epoch is a deadline tick; reading it makes this clock refresh when a
@@ -3210,7 +3218,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // controls to its separately rendered cross-machine rows.
     const parsedQuery = parseWorkSearchQuery(q);
     const nowMs = Date.now();
-    return sessions.filter((session) => {
+    return listSessions.filter((session) => {
       if (filterLaneId !== "all" && session.laneId !== filterLaneId) return false;
       if (parsedQuery.tracked === "yes" || parsedQuery.tracked === "true") {
         if (!session.tracked) return false;
@@ -3242,7 +3250,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ],
       });
     });
-  }, [effectiveFilingBuckets, sessions, filterLaneId, q]);
+  }, [effectiveFilingBuckets, listSessions, filterLaneId, q]);
 
   const prsByLaneId = useLanePrsByLaneId();
   const laneStatusById = useMemo(() => {
@@ -4005,6 +4013,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // Raw active-binding inventory; SessionListPane layers foreign rows from
     // the cross-machine store rather than treating them as local refresh data.
     sessions,
+    listSessions,
+    withSendStarts,
     sessionsById,
     canPruneSessionIndex,
     lanes,

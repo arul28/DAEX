@@ -1258,6 +1258,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   snoozedFiltered = EMPTY_SESSIONS,
   effectiveFilingBuckets: effectiveFilingBucketsProp,
   allSessionsUnfiltered,
+  withSendStarts,
   loading,
   filterLaneId,
   setFilterLaneId,
@@ -1336,6 +1337,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   /** All sessions before the search/lane filter — the live-children badge counts
    * from this so a filtered-out running child doesn't undercount its parent. */
   allSessionsUnfiltered: TerminalSessionSummary[];
+  withSendStarts: (rows: TerminalSessionSummary[]) => TerminalSessionSummary[];
   loading: boolean;
   filterLaneId: string;
   setFilterLaneId: (v: string) => void;
@@ -1451,7 +1453,7 @@ export const SessionListPane = React.memo(function SessionListPane({
    * unfolded (`workFocusQueueBuckets`). Reported up so the Focus grid shows
    * the same set as the Focus count and unfolded sidebar, with urgent rows first.
    */
-  onFocusQueueChange?: (items: readonly WorkFocusQueueItem[]) => void;
+  onFocusQueueChange?: (items: readonly WorkFocusQueueItem[], workingCount: number) => void;
   /** Focus grid with the sidebar open: each waiting chat's page mark. */
   focusMarks?: ReadonlyMap<string, WorkFocusCardMark> | null;
   /** Focus grid with the sidebar open and several pages: the toolbar's pager. */
@@ -1538,6 +1540,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   // roster on purpose: ownership is a shape question, not a visibility one, and
   // passing the visible rows would make a chip-filtered session reappear as a
   // foreign row.
+  const isByLane = sessionListOrganization === "by-lane";
+  const foldBusyLanesActive = workFoldBusyLanes && isByLane;
   const { foreignRows: unionForeignRows, markersByLaneId } = useCrossMachineLaneUnion(
     crossMachineSyncActive,
     allSessionsUnfiltered,
@@ -1564,8 +1568,11 @@ export const SessionListPane = React.memo(function SessionListPane({
     () => unionForeignRows.filter((row) =>
       rowShowsConnected(row)
       || reconnectingMachineIds.includes(row.machineId)
-      || updatingMachines.has(machineIdOfSlot(row.machineId))),
-    [reconnectingMachineIds, unionForeignRows, updatingMachines],
+      || updatingMachines.has(machineIdOfSlot(row.machineId))).map((row) => {
+        const sessions = withSendStarts(row.sessions);
+        return sessions === row.sessions ? row : { ...row, sessions };
+      }),
+    [reconnectingMachineIds, unionForeignRows, updatingMachines, withSendStarts],
   );
   // The one visible line of a machine being redialled, on its first lane:
   // when its list was last read, worked out now (nothing ticks; the next
@@ -1758,7 +1765,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     workPinnedLaneIds,
   });
 
-  const isByLane = sessionListOrganization === "by-lane";
   const isByTime = sessionListOrganization === "by-time";
   // The board is only reachable when the caller actually supplied its columns:
   // a persisted `workViewMode: "board"` on a pane wired without board data must
@@ -2405,7 +2411,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     unfilteredSessionsByLane,
     workSeenAtBySessionId,
   ]);
-  const foldBusyLanesActive = workFoldBusyLanes && isByLane;
   const focusPagerShown = Boolean(focusPager && foldBusyLanesActive && workFocusGrid);
   /**
    * Local lanes in the Working shelf. Pins never fold: a pin is the user's
@@ -5100,6 +5105,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     active: foldBusyLanesActive,
     localSessions: allSessions,
     localBuckets: focusQueueBuckets,
+    localWorkingCount: runningFiltered.length,
     foreignRows: visibleForeignRows,
     foldedForeignLaneIds,
     filingBucketsFor: filingBucketsForForeignSessions,
