@@ -308,6 +308,9 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     const direct = computer.kind !== "cloud" && signIns.reads.get(computer.id)?.state === "ok" ? signIns.reach(computer.id) : null;
     const via = direct ?? (here ? signIns.reach(here.id) : null) ?? computers.map((other) => signIns.reach(other.id)).find(Boolean);
     if (!via || !bridge?.setOnComputer) throw new Error(`${BRAND.NAME} couldn't reach a computer to make this change. Try again.`);
+    // Only the computer itself can sign out a login the account has no copy of: never relayed (another
+    // computer would fill in a key of its own and change that account instead).
+    if (!best && !direct) throw new Error(`${computerLabel(computer)} can't be reached now. Try again when it's online.`);
     const machineKey = computer.kind === "cloud" ? DAEX_CLOUD_WHERE_KEY : direct ? null : computer.machineKey;
     const rival = on && computer.kind === "cloud" ? rivalOn(computer) : undefined;
     if (rival) {
@@ -440,8 +443,18 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
         bridge.signOutEverywhere({ provider, key: best.key, evenIfInUse }, via.pin));
       if (!done) return;
       if (done.result !== "done" && done.result !== "finishing") throw new Error(done.message);
-      for (const computer of ownOnly) await run(computer, false, () => write(computer, false));
-      showToast({ tone: "success", title: `Signed out of ${who}`, message: done.message });
+      const ended = new Set<string>();
+      for (const computer of ownOnly) {
+        await run(computer, false, async () => {
+          const own = await write(computer, false);
+          if (own?.result === "done" || own?.result === "finishing") ended.add(computer.id);
+          return own;
+        });
+      }
+      const kept = ownOnly.filter((computer) => !ended.has(computer.id));
+      showToast(kept.length
+        ? { tone: "warning", title: `${Who} is still signed in on ${kept.map((computer) => computerLabel(computer)).join(", ")}`, message: `${done.message} Sign out there to end it.` }
+        : { tone: "success", title: `Signed out of ${who}`, message: done.message });
       signIns.refresh();
     } catch (error) {
       showToast({

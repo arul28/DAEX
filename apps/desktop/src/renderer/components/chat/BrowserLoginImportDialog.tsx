@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Dialog as AdeDialog, DialogTitle } from "../ui/dialog";
+import { NoticeCloseButton } from "../ui/notice/NoticeParts";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   Browser,
@@ -12,7 +13,6 @@ import {
   MagnifyingGlass,
   SignIn,
   SpinnerGap,
-  X,
   type Icon,
 } from "@phosphor-icons/react";
 import type {
@@ -275,15 +275,9 @@ export function BrowserLoginImportDialog({
           Import logins
         </DialogTitle>
         <StepIndicator step={step} />
-        <Dialog.Close asChild>
-          <button
-            type="button"
-            aria-label="Close"
-            className="ml-auto inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] text-muted-fg/70 transition-colors duration-[120ms] ease-out hover:bg-fg/[0.06] hover:text-fg focus-visible:outline-none focus-visible:shadow-[inset_0_0_0_1px_var(--color-accent)]"
-          >
-            <X size={13} />
-          </button>
-        </Dialog.Close>
+        <span className="ml-auto inline-flex">
+          <NoticeCloseButton onClick={() => onOpenChange(false)} label="Close" title="Close" />
+        </span>
       </div>
       <Dialog.Description className="px-3.5 pt-2.5 text-[11px] leading-[16px] text-muted-fg">
         {step === "sources"

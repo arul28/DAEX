@@ -247,8 +247,8 @@ function menuRows(panel: HTMLElement): HTMLElement[] {
   ).filter((row) => row.offsetParent !== null && row.closest("[role='menu']") === ownMenu);
 }
 
-/** Arrow keys, Home and End move focus between the menu's enabled rows. */
-function moveMenuFocus(event: React.KeyboardEvent<HTMLDivElement>): void {
+/** Arrow keys, Home and End move focus between the menu's enabled rows (any `role="menu"` panel's `onKeyDown`). */
+export function moveMenuFocus(event: React.KeyboardEvent<HTMLDivElement>): void {
   const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
   if (!keys.includes(event.key) || event.defaultPrevented) return;
   // A field inside the menu (rename, tag) keeps its own caret keys.

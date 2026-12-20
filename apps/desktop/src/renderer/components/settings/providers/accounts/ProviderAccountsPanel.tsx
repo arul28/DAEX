@@ -163,7 +163,7 @@ export function ProviderAccountsPanel({
   const nowMs = Date.now();
 
   const [actionError, setActionError] = useState<string | null>(null);
-  // The card a link just landed on, flashed for a moment: `i:<instance id>` here, `a:<account id>` from elsewhere.
+  // The card a link just landed on, flashed for a moment: an account of this computer's, or one from elsewhere.
   const [highlighted, setHighlighted] = useState<AccountCardRef | null>(null);
   const elsewhereRefs = useRef(new Map<string, HTMLDivElement>());
   const page = useProviderComputers();
@@ -188,14 +188,33 @@ export function ProviderAccountsPanel({
       ? "cloud"
       : "loading";
 
-  /** `addOn` below (past the early return), for the add link. */
-  const addOnRef = useRef<((computerId: string | null) => void) | null>(null);
+  /** A checked computer signs in right here when the login can't be copied to it. */
+  const signInOn = (email: string | null) => (computers: readonly SignInComputer[]) => signInSheet.openEach(computers.flatMap((computer) => {
+    const read = where?.signIns.reads.get(computer.id);
+    const reach = where?.signIns.reach(computer.id);
+    if (!reach) return [];
+    // Its signed-out login first, so the sign-in lands there and not beside it.
+    const empty = read?.state === "ok" ? read.instances?.find((entry) => entry.provider === provider && !entry.signedIn && !isClaudePassAccountId(entry.id)) : undefined;
+    return [{
+      existing: empty ?? null,
+      ...(email ? { email } : {}),
+      machine: { pin: reach.pin, isThisMachine: computer.kind === "this", machineName: computer.name },
+    }];
+  }));
+  /** "Add account" on a computer: the page's own opens here; another one's, through its connection. */
+  const addOn = (computerId: string | null) => {
+    const computer = computerId && computerId !== where?.computerId ? where?.computers.find((entry) => entry.id === computerId) : null;
+    if (computer) signInOn(null)([computer]);
+    else openSheet({ existing: null });
+  };
+  const addOnRef = useRef(addOn);
+  addOnRef.current = addOn;
   useEffect(() => {
     if (!onAddOpened || loading || bridgeMissing) return;
     // The link names the computer to add on (`on`, the Details'): another one's sign-in runs there.
     const linked = page && page.pickable.size > 0 ? page.pickedId : null;
     if (linked && !where) return;
-    if (linked && where && linked !== where.computerId && addOnRef.current) addOnRef.current(linked);
+    if (linked && where && linked !== where.computerId) addOnRef.current(linked);
     else openSheet({ existing: null });
     onAddOpened();
   }, [bridgeMissing, loading, onAddOpened, openSheet, page, where]);
@@ -410,27 +429,7 @@ export function ProviderAccountsPanel({
   }
 
   const shownError = actionError ?? error;
-  /** A checked computer signs in right here when the login can't be copied to it. */
-  const signInOn = (email: string | null) => (computers: readonly SignInComputer[]) => signInSheet.openEach(computers.flatMap((computer) => {
-    const read = where?.signIns.reads.get(computer.id);
-    const reach = where?.signIns.reach(computer.id);
-    if (!reach) return [];
-    // Its signed-out login first, so the sign-in lands there and not beside it.
-    const empty = read?.state === "ok" ? read.instances?.find((entry) => entry.provider === provider && !entry.signedIn && !isClaudePassAccountId(entry.id)) : undefined;
-    return [{
-      existing: empty ?? null,
-      ...(email ? { email } : {}),
-      machine: { pin: reach.pin, isThisMachine: computer.kind === "this", machineName: computer.name },
-    }];
-  }));
-  /** "Add account" on a computer: the page's own opens here; another one's, through its connection. */
   const addComputers = choosing ? ownComputersOf(where.computers) : null;
-  const addOn = (computerId: string | null) => {
-    const computer = computerId && computerId !== where?.computerId ? where?.computers.find((entry) => entry.id === computerId) : null;
-    if (computer) signInOn(null)([computer]);
-    else openSheet({ existing: null });
-  };
-  addOnRef.current = addOn;
   const chooseFor = (account: ProviderAccount) => (choosing && picksComputers(provider, account)
     ? { where, account, onSignIn: signInOn(account.kind === "account" ? account.title : null) }
     : null);

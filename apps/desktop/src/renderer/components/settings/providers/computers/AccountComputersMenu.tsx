@@ -193,8 +193,8 @@ export function SignInUsedOn({ where, resendRef }: { where: AccountsWhere; resen
   useEffect(() => {
     resendRef.current = () => {
       if (!off.size && clearedRef.current) return;
-      clearedRef.current = !off.size;
-      void send(off).catch(() => undefined);
+      // Marked only once it's saved: a failed clear is tried again on the next click.
+      void send(off).then(() => { clearedRef.current = !off.size; }, () => undefined);
     };
     return () => { resendRef.current = null; };
   });

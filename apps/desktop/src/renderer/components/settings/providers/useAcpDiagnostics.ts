@@ -75,7 +75,9 @@ export function useAcpDiagnostics(pin: OpenProjectBinding | null) {
           result = await read({ provider, runDoctor: true }, pinRef.current);
         }
       } else {
-        result = await read!({ provider, runDoctor: true }, pinRef.current);
+        // Without the doctor action, the guard above leaves the read.
+        if (!isAdeAvailable(read)) return;
+        result = await read({ provider, runDoctor: true }, pinRef.current);
       }
       setAcpDiagnostics((prev) => ({ ...prev, [provider]: result }));
       setAcpDiagnosticsError((prev) => without(prev, provider));

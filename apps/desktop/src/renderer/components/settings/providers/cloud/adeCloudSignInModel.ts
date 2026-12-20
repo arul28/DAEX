@@ -54,12 +54,20 @@ type KeyringStore = ProviderLoginKeyringStore | null | undefined;
  *  - `where`: on the computer that owns it ("this Mac's Keychain").
  *  - `label`, `waiting`: the copy button, and the button while the read waits.
  *  - `asks`: what the OS may ask before the read; "" when it never asks.
+ *  - `askLine`: that warning as one sentence for a confirm that asks something else.
+ *  - `confirm`: the "Are you at this Mac?" confirm (`confirmKeyringPrompt`).
  */
-const KEYRING_WORDS: Record<ProviderLoginKeyringStore | "unknown", { name: string; where: string; label: string; waiting: string; asks: string; askLine: string }> = {
-  keychain: { name: "Keychain", where: "this Mac's Keychain", label: "Copy from Keychain", waiting: "Waiting for macOS…", asks: "macOS asks you to allow it first.", askLine: "On this Mac, macOS may ask you to allow it first: only continue if you're at this Mac." },
-  credential_manager: { name: "Credential Manager", where: "this computer's Credential Manager", label: "Copy from Credential Manager", waiting: "Reading Credential Manager…", asks: "", askLine: "" },
-  keyring: { name: "keyring", where: "this computer's keyring", label: "Copy from keyring", waiting: "Waiting for the keyring…", asks: "Your keyring may ask you to unlock it.", askLine: "Your keyring may ask you to unlock it first: only continue if you're at this computer." },
-  unknown: { name: "password store", where: "this computer's OS keyring", label: "Copy sign-in", waiting: "Reading…", asks: "", askLine: "" },
+const KEYRING_WORDS: Record<ProviderLoginKeyringStore | "unknown", {
+  name: string; where: string; label: string; waiting: string; asks: string; askLine: string;
+  /** The "Are you at this Mac?" confirm before a read; null where reading never asks. */
+  confirm: { title: string; line: string; label: string } | null;
+}> = {
+  keychain: { name: "Keychain", where: "this Mac's Keychain", label: "Copy from Keychain", waiting: "Waiting for macOS…", asks: "macOS asks you to allow it first.", askLine: "On this Mac, macOS may ask you to allow it first: only continue if you're at this Mac.",
+    confirm: { title: "Are you at this Mac?", line: "macOS may show a window on this Mac asking you to allow it.", label: "I'm at this Mac" } },
+  credential_manager: { name: "Credential Manager", where: "this computer's Credential Manager", label: "Copy from Credential Manager", waiting: "Reading Credential Manager…", asks: "", askLine: "", confirm: null },
+  keyring: { name: "keyring", where: "this computer's keyring", label: "Copy from keyring", waiting: "Waiting for the keyring…", asks: "Your keyring may ask you to unlock it.", askLine: "Your keyring may ask you to unlock it first: only continue if you're at this computer.",
+    confirm: { title: "Are you at this computer?", line: "Your keyring may ask you to unlock it on this computer.", label: "I'm at this computer" } },
+  unknown: { name: "password store", where: "this computer's OS keyring", label: "Copy sign-in", waiting: "Reading…", asks: "", askLine: "", confirm: null },
 };
 
 /** The words for one store (`KEYRING_WORDS`), and the copy button's accessible name. */

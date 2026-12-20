@@ -86,9 +86,9 @@ function useFocusAccountLink(): { instanceId: string; onHandled: () => void } | 
   );
 }
 
-/** How the page shows a part of the provider on another of the person's computers: under that computer's own scope (`ProvidersSection`). */
 /** A part of the page drawn under another computer's scope: its Details, or a sign-in for a new account there. */
 export type ProviderComputerPart = "details" | "signin";
+/** How the page shows a part of the provider on another of the person's computers: under that computer's own scope (`ProvidersSection`). */
 export type ProviderOnComputerView = ComponentType<{ providerId: string; machine: ProjectMachine; part: ProviderComputerPart }>;
 
 /** Each account of the provider once, with the computers it is on; null with nothing to tell apart. */

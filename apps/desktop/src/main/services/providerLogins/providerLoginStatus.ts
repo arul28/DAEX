@@ -45,12 +45,12 @@ export function createStatus(s: SyncShared) {
     // Antigravity's sign-in only the OS store has: agy names it (no secret read
     // here, and only where the store opens without asking the person: never a
     // locked Linux keyring). Cached; a first read waits at most 3 s.
-    const agyEmail = (!provider || provider === "antigravity") && !deps.cloudComputer && !deps.staticOff && await antigravityKeyringReadsQuietly().catch((error: unknown) => {
+    const agyAsked = (!provider || provider === "antigravity") && !deps.cloudComputer && !deps.staticOff;
+    const agyQuiet = agyAsked && await antigravityKeyringReadsQuietly().catch((error: unknown) => {
       deps.logger.warn("provider_login.keyring_probe_failed", { provider: "antigravity", name: error instanceof Error ? error.name : "unknown" });
       return false;
-    })
-      ? await antigravityStatusEmail()
-      : null;
+    });
+    const agyEmail = agyQuiet ? await antigravityStatusEmail() : null;
     const providers = PROVIDER_LOGIN_CARRY
       .filter((row) => !provider || row.provider === provider)
       .map((row) => {

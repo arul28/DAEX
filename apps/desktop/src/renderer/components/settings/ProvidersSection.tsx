@@ -81,6 +81,9 @@ type ProvidersSectionProps = {
   harnessesParam?: boolean;
 };
 
+/** What another computer's part of a provider's page draws (`ProviderOnComputer`). */
+const PART_VIEW = { details: ProviderDetailsBody, signin: ProviderSignInControls } as const;
+
 function toastActionError(title: string, err: unknown): void {
   showToast({ tone: "error", title, message: plainErrorText(err, "That didn't work.") });
 }
@@ -132,8 +135,8 @@ function MachineProvidersSection({
 }: ProvidersSectionProps & { part?: "page" | ProviderComputerPart }) {
   const usageHeaderPreferences = useUsageHeaderPreferences();
   // The machine whose providers this page shows. Every runtime call below
-  // carries `pin` (null = the tab's binding); the page is
-  // remounted per machine, so a pin never changes under a live closure.
+  // carries its pin (null = the tab's binding), read through `pinRef`; the
+  // page is remounted per machine, so a pin never changes under a live closure.
   const { pin, isThisMachine, machineName, machineId } = useSettingsMachineScope();
   // On a provider's page, its read of every computer: a change in another computer's part is news there too.
   const pageComputers = useProviderComputers();
@@ -852,6 +855,7 @@ function MachineProvidersSection({
 
   const terminalSignIn = signInRequest?.kind === "terminal" ? providerSignIn(signInRequest.provider) : null;
 
+  const PartView = part === "page" ? null : PART_VIEW[part];
   return (
     // The `ai-providers` anchor lives on the section below. This wrapper is
     // layout only — giving it the id too would put the anchor in the DOM twice.
@@ -868,10 +872,8 @@ function MachineProvidersSection({
         />
       )}
 
-      {selectedDescriptor && part === "details" ? (
-        <ProviderDetailsBody descriptor={selectedDescriptor} ctx={ctx} />
-      ) : selectedDescriptor && part === "signin" ? (
-        <ProviderSignInControls descriptor={selectedDescriptor} ctx={ctx} />
+      {selectedDescriptor && PartView ? (
+        <PartView descriptor={selectedDescriptor} ctx={ctx} />
       ) : selectedDescriptor ? (
         <div id={`ai-provider-${selectedDescriptor.id}`}>
           <ProviderDetailPage

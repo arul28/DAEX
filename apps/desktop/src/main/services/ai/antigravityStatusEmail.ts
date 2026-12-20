@@ -11,7 +11,10 @@
  * ten minutes at most (a minute where the item has no creation time, and for
  * a lookup agy did not answer). Past that, the same login's address shows at
  * once while agy is asked again, so it never blinks out. A status read waits
- * for a first answer at most 3 s; an answer after that notifies open pages.
+ * for a first answer at most 3 s; an answer after that notifies this
+ * computer's open pages. A page on another computer reads this one once, so it
+ * shows a late address on its next read (its Refresh), not by itself: no page
+ * keeps a change listener open on every computer for this.
  */
 import os from "node:os";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";

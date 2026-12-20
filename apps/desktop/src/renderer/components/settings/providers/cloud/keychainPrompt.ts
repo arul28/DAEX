@@ -16,9 +16,9 @@ import { keyringWords } from "./adeCloudSignInModel";
 
 type Store = ProviderLoginKeyringStore | null | undefined;
 
-/** Whether reading this store can make the OS ask the person (`KEYRING_WORDS.asks`). */
-export function keyringAsks(store: Store): store is ProviderLoginKeyringStore {
-  return keyringWords(store).asks !== "";
+/** Whether reading this store can make the OS ask the person (`KEYRING_WORDS.confirm`). */
+export function keyringAsks(store: Store): store is "keychain" | "keyring" {
+  return keyringWords(store).confirm !== null;
 }
 
 /** One sentence for a confirm that already asks something else (`KEYRING_WORDS.askLine`); "" when the store never asks. */
@@ -28,16 +28,12 @@ export function keyringAskLine(store: Store): string {
 
 /** "Are you at this Mac?" before a read that can prompt; true at once when the store never asks. */
 export function confirmKeyringPrompt(store: Store, what: string): Promise<boolean> {
-  if (!keyringAsks(store)) return Promise.resolve(true);
-  const mac = store === "keychain";
+  const { confirm } = keyringWords(store);
+  if (!confirm) return Promise.resolve(true);
   return confirmDialog({
-    title: mac ? "Are you at this Mac?" : "Are you at this computer?",
-    message: [
-      what,
-      mac ? "macOS may show a window on this Mac asking you to allow it." : "Your keyring may ask you to unlock it on this computer.",
-      `Only continue if you're at it and can answer. ${BRAND.NAME} waits up to 2 minutes, then stops.`,
-    ].join(" "),
-    confirmLabel: mac ? "I'm at this Mac" : "I'm at this computer",
+    title: confirm.title,
+    message: [what, confirm.line, `Only continue if you're at it and can answer. ${BRAND.NAME} waits up to 2 minutes, then stops.`].join(" "),
+    confirmLabel: confirm.label,
     tone: "warning",
     icon: true,
   });
