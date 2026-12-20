@@ -376,8 +376,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     threadComments: {
       list: async (args: ChatThreadCommentListArgs, pin?: RuntimePinArg) => {
         guardPin("threadComments.list", pin);
-        const result = await call<unknown>("chat.listThreadComments", args, []);
-        return Array.isArray(result) ? result as ChatThreadComment[] : [];
+        // A cached list can resurrect sent comments. A fabricated empty
+        // list can hide comments that the host deliberately held back.
+        const result = await commands.call<unknown>("chat.listThreadComments", asRecord(args), {
+          fallback: [], authoritative: true, retainLastRead: false,
+        });
+        if (!Array.isArray(result)) throw new Error("Invalid thread comment list.");
+        return result as ChatThreadComment[];
       },
       create: async (args: ChatThreadCommentCreateArgs, pin?: RuntimePinArg) => {
         guardPin("threadComments.create", pin);
