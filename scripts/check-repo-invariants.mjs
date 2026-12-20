@@ -752,9 +752,37 @@ const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/
 const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
 const PAPAPARSE_WORKER_RE = /["']?\bworker["']?\s*:\s*true\b/;
 
-/** Source with its comments removed, so a commented-out setting never counts as set. */
+/**
+ * Source with its comments removed, so a commented-out setting never counts
+ * as set. String literals are kept whole: a `//` inside one is not a comment.
+ * Regex literals are not recognized (a quote or `//` inside one can misread
+ * the rest of its line); the files these checks read have none that matter.
+ */
 function withoutComments(text) {
-  return text.replace(/\/\*[\s\S]*?\*\/|(^|[^:\\])\/\/.*$/gm, "$1");
+  const out = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      // A quote string ends at its line; a template may span lines.
+      while (j < text.length && text[j] !== c && (c === "`" || text[j] !== "\n")) j += text[j] === "\\" ? 2 : 1;
+      out.push(text.slice(i, j + 1));
+      i = j + 1;
+    } else if (c === "/" && text[i + 1] === "/") {
+      const end = text.indexOf("\n", i);
+      i = end < 0 ? text.length : end;
+    } else if (c === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 2;
+    } else {
+      let j = i + 1;
+      while (j < text.length && !"\"'`/".includes(text[j])) j += 1;
+      out.push(text.slice(i, j));
+      i = j;
+    }
+  }
+  return out.join("");
 }
 
 /**

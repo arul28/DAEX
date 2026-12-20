@@ -23,9 +23,12 @@ function decodeWith(label: string, bytes: Uint8Array): string | null {
 }
 
 function decodeUtf16(bytes: Buffer, order: "utf-16le" | "utf-16be"): string {
-  // Big-endian is little-endian after a byte swap (on a copy of the whole pairs).
-  const le = order === "utf-16le" ? bytes : Buffer.from(bytes.subarray(0, bytes.length - (bytes.length % 2))).swap16();
-  return new TextDecoder("utf-16le").decode(le);
+  const decoder = new TextDecoder("utf-16le");
+  if (order === "utf-16le") return decoder.decode(bytes);
+  // Big-endian is little-endian after a byte swap (on a copy of the whole
+  // pairs); a dangling last byte shows as U+FFFD, as little-endian's does.
+  const odd = bytes.length % 2;
+  return decoder.decode(Buffer.from(bytes.subarray(0, bytes.length - odd)).swap16()) + (odd ? "\uFFFD" : "");
 }
 
 /**

@@ -168,7 +168,8 @@ export async function streamFileText(
 ): Promise<{ text: string; truncated: boolean; cancelled: boolean; error: Error | null }> {
   const { prefix, onText, textEvery = 1, ...rangeOpts } = opts;
   const parts: string[] = [prefix];
-  const decoder = new TextDecoder();
+  // The prefix holds the file's start: a U+FEFF here is text, not a BOM.
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   let sinceText = 0;
   try {
     const result = await streamFileRanges(files, workspaceId, path, {

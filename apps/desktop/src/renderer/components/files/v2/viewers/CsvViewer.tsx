@@ -37,9 +37,13 @@ type Mode = "table" | "source";
  * Source is only offered when the payload round-trips as text (`!readOnly`):
  * an oversized streamed CSV keeps the table so a partial buffer can never be
  * saved back and truncate the file.
+ *
+ * `revision` is the reload `content` was read under: a large file whose first
+ * chunk is unchanged can still have changed after it, so a new revision reads
+ * the rest again (keeping the table on screen meanwhile).
  */
-export function CsvViewer(props: ViewerProps) {
-  const { files, workspaceId, tab, content, registry, readOnly } = props;
+export function CsvViewer(props: ViewerProps & { revision?: number }) {
+  const { files, workspaceId, tab, content, registry, readOnly, revision } = props;
   const [storedMode, setModeState] = useState<Mode>(() => readViewerMode<Mode>(tab.id, "table"));
   const setMode = (next: Mode) => {
     rememberViewerMode(tab.id, next);
@@ -124,7 +128,7 @@ export function CsvViewer(props: ViewerProps) {
     return () => {
       controller.abort();
     };
-  }, [files, workspaceId, tab.path, baseText, streams, content.nextOffset, delimiter, inlineParse, mode, retryNonce]);
+  }, [files, workspaceId, tab.path, baseText, streams, content.nextOffset, delimiter, inlineParse, mode, retryNonce, revision]);
 
   const { rows, truncated, parsing, byteCapped, streamError, parseError } = inlineParse ? { ...inlineParse, ...NO_STATUS } : effectView;
 

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Code, Copy, Eye } from "@phosphor-icons/react";
 import { showToast } from "../../../app/toast/toastStore";
 import { COLORS } from "../../../lanes/laneDesignTokens";
@@ -12,12 +12,18 @@ import { ZoomControls } from "./ZoomControls";
 import { readViewerMode, rememberViewerMode } from "./viewerModeMemory";
 import { plainErrorText } from "../../../../lib/plainError";
 import { BRAND } from "../../../../../shared/brand";
+import { retryableLazy } from "../../../../lib/retryableLoad";
 
-// Mermaid is heavy, so load it only after a diagram viewer is opened.
-const MermaidDiagram = lazy(() =>
-  import("../../../shared/MermaidDiagram").then((module) => ({
-    default: module.MermaidDiagram,
-  })),
+// Mermaid is heavy, so load it only after a diagram viewer is opened (again
+// on "Try again" after a failed load).
+const LOADING_RENDERER = (
+  <div className="px-6 py-4 text-xs" style={{ color: COLORS.textDim }}>
+    Loading diagram renderer…
+  </div>
+);
+const MermaidDiagram = retryableLazy(
+  () => import("../../../shared/MermaidDiagram").then((module) => module.MermaidDiagram),
+  LOADING_RENDERER,
 );
 
 type Mode = "diagram" | "source";
@@ -276,25 +282,14 @@ export function MermaidViewer(props: ViewerProps) {
                   transformOrigin: "center center",
                 }}
               >
-                <Suspense
-                  fallback={
-                    <div
-                      className="px-6 py-4 text-xs"
-                      style={{ color: COLORS.textDim }}
-                    >
-                      Loading diagram renderer…
-                    </div>
-                  }
-                >
-                  <MermaidDiagram
-                    key={renderAttempt}
-                    source={source}
-                    variant="file"
-                    renderCode={() => null}
-                    keepLastGood
-                    onRenderResult={handleRenderResult}
-                  />
-                </Suspense>
+                <MermaidDiagram
+                  key={renderAttempt}
+                  source={source}
+                  variant="file"
+                  renderCode={() => null}
+                  keepLastGood
+                  onRenderResult={handleRenderResult}
+                />
               </div>
             </div>
           )}

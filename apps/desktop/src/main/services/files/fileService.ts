@@ -602,6 +602,37 @@ function readExistingWithinRoot(rootPath: string, relPath: string, offset: numbe
   }
 }
 
+/**
+ * Refuses a text write over UTF-16 text. A client that knows `textDecoding`
+ * keeps such a file read-only, but an earlier DAEX build connected to this
+ * host sees decoded text it can edit, and its save would rewrite the file as
+ * UTF-8. A base64 write is a deliberate byte-for-byte replace and stays allowed.
+ */
+function refuseTextOverUtf16(rootPath: string, relPath: string): void {
+  const { absPath } = ensureSafePath(rootPath, relPath, { allowMissing: true });
+  let fd: number;
+  try {
+    // Only a regular file: a folder or a pipe is the write's to refuse (a
+    // pipe would block the open).
+    if (!nonAsarFs.statSync(absPath).isFile()) return;
+    fd = nonAsarFs.openSync(absPath, "r");
+  } catch {
+    // Missing or unreadable: the write itself reports what is wrong.
+    return;
+  }
+  const head = Buffer.alloc(2);
+  try {
+    nonAsarFs.readSync(fd, head, 0, 2, 0);
+  } finally {
+    nonAsarFs.closeSync(fd);
+  }
+  if (utf16ByteOrder(head) === null) return;
+  throw markExpected(
+    new Error(`${relPath} is UTF-16 text, so it stays read-only: saving text over it would turn the whole file into UTF-8. To replace it anyway, write its bytes base64-encoded (\`daex files write --base64\`).`),
+    "user",
+  );
+}
+
 function assertMutablePathAllowed(rootPath: string, relPath: string): string {
   // Actions arrive from agents and the CLI as untyped JSON (ADE-BRAIN-8W: a
   // write with no `relPath` threw a TypeError here).
@@ -1742,6 +1773,7 @@ export function createFileService({
         }
         content = Buffer.concat([existing, chunk]);
       }
+      if (offset === 0 && (retry !== undefined || args.encoding !== "base64")) refuseTextOverUtf16(workspace.rootPath, normalizedRel);
       checkSaveOrder(workspace, normalizedRel, args.editorSave, retry ? "retry" : "write");
       withUserPath(() => secureWriteAtomicWithinRoot(
         workspace.rootPath, args.path, content,

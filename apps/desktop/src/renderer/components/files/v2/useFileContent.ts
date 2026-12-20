@@ -161,10 +161,12 @@ function contentAcceptsTextUpdate(content: FileContent): boolean {
 /**
  * The payload after the editor wrote `text` (UTF-8) to disk, sizes included,
  * so the watcher's re-read of that write compares equal and re-reads nothing.
+ * The file is UTF-8 now, so a decoding mark from an older read goes.
  */
 function withSavedText(content: FileContent, text: string): FileContent {
   const size = new TextEncoder().encode(text).length;
-  return { ...content, content: text, size, totalSize: size };
+  const { textDecoding: _written, ...rest } = content;
+  return { ...rest, content: text, size, totalSize: size };
 }
 
 /**

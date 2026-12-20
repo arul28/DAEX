@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { Lock } from "@phosphor-icons/react";
 import { COLORS } from "../../lanes/laneDesignTokens";
-import { retryableLoad } from "../../../lib/retryableLoad";
+import { retryableLazy } from "../../../lib/retryableLoad";
 import { Banner } from "../../ui/notice";
 import type { MonacoModelRegistry } from "../monacoModelRegistry";
 import type { EditorTab, ViewerKind } from "./editorGroupsStore";
 import { useFileContent } from "./useFileContent";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
-import type { FileContent, FileTextDecoding, OpenProjectBinding } from "../../../../shared/types";
+import type { FileTextDecoding, OpenProjectBinding } from "../../../../shared/types";
 import { tabIsTextEditable, viewerKindForContent } from "./viewerRegistry";
 import { CodeViewer } from "./viewers/CodeViewer";
 import { CenteredBanner, ViewerCrashBoundary } from "./viewers/ViewerCrashBoundary";
@@ -32,28 +32,10 @@ import type { EditorApi, EditorThemeMode, ViewerProps } from "./viewers/types";
  * the 3D viewer is its own chunk, fetched the first time one opens. A fetch
  * that fails goes to the viewer's boundary, whose "Try again" fetches it again.
  */
-const loadModel3dViewer = retryableLoad(() => import("./viewers/Model3dViewer")).get;
-
-function Model3dViewer(props: ViewerProps) {
-  const [loaded, setLoaded] = useState<{ Viewer: React.ComponentType<ViewerProps> } | { error: unknown } | null>(null);
-  useEffect(() => {
-    let live = true;
-    loadModel3dViewer().then(
-      (module) => {
-        if (live) setLoaded({ Viewer: module.Model3dViewer });
-      },
-      (error: unknown) => {
-        if (live) setLoaded({ error });
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
-  if (!loaded) return <Centered>Loading the 3D viewer…</Centered>;
-  if ("error" in loaded) throw loaded.error;
-  return <loaded.Viewer {...props} />;
-}
+const Model3dViewer = retryableLazy(
+  () => import("./viewers/Model3dViewer").then((module) => module.Model3dViewer),
+  <Centered>Loading the 3D viewer…</Centered>,
+);
 
 export type ViewerHostProps = {
   workspaceId: string;
@@ -174,12 +156,14 @@ const TEXT_DECODING_NOTICE: Record<FileTextDecoding, string> = {
 };
 
 /**
- * Previews drawn wholly from the loaded `content`. A reload re-renders them in
- * place with their scroll and view state; every other non-code viewer reads
- * the file's bytes itself, so it remounts once a reload lands to read them.
+ * Viewers that stay mounted across a reload, keeping their scroll and view
+ * state: previews drawn wholly from the loaded `content`, and the CSV table,
+ * which reads the rest of a large file again itself when `revision` moves.
+ * Every other non-code viewer reads the file's bytes itself, so it remounts
+ * once a reload lands to read them.
  */
-function drawsFromContent(kind: ViewerKind, content: FileContent): boolean {
-  return kind === "markdown" || kind === "html" || kind === "mermaid" || (kind === "csv" && !content.isPartial);
+function staysMountedOnReload(kind: ViewerKind): boolean {
+  return kind === "markdown" || kind === "html" || kind === "mermaid" || kind === "csv";
 }
 
 function renderViewer(kind: ViewerKind, viewerProps: ViewerProps, revision: number): React.ReactNode {
@@ -189,7 +173,7 @@ function renderViewer(kind: ViewerKind, viewerProps: ViewerProps, revision: numb
   // intentionally NOT keyed: one stable Monaco instance per group re-binds
   // models via the registry, so tab switches are an instant setModel rather than
   // an editor rebuild.
-  const key = drawsFromContent(kind, viewerProps.content) ? tab.id : `${tab.id}:${revision}`;
+  const key = staysMountedOnReload(kind) ? tab.id : `${tab.id}:${revision}`;
   switch (kind) {
     case "image":
       return <ImageViewer key={key} {...viewerProps} />;
@@ -198,7 +182,7 @@ function renderViewer(kind: ViewerKind, viewerProps: ViewerProps, revision: numb
     case "html":
       return <HtmlViewer key={key} {...viewerProps} />;
     case "csv":
-      return <CsvViewer key={key} {...viewerProps} />;
+      return <CsvViewer key={key} {...viewerProps} revision={revision} />;
     case "spreadsheet":
       return <SpreadsheetViewer key={key} {...viewerProps} />;
     case "presentation":

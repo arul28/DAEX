@@ -53,7 +53,9 @@ edit when the full payload loaded; a partial streamed payload stays read-only
 so a truncated buffer is never saved. Text that is not UTF-8 (UTF-16 from
 Windows PowerShell, a Windows-1252 CSV, damaged UTF-8) is shown decoded but
 stays read-only (`textDecoding`, kept across sync): writing it back as UTF-8
-would change bytes nobody touched.
+would change bytes nobody touched. The host also refuses a text write over
+UTF-16 text (`refuseTextOverUtf16`), since an earlier DAEX build shows it as
+editable; a base64 write still replaces it on purpose.
 
 ## Explorer
 

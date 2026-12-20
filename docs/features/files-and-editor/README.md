@@ -43,9 +43,9 @@ Renderer (`renderer/components/files/`):
 | `v2/monacoLoader.ts`, `monacoModelRegistry.ts` | Monaco init and themes; model lifetime. |
 | `v2/viewerRegistry.ts`, `v2/viewers/` (incl. `office/`, `OoxmlPreviewShell.tsx`) | Viewer choice, `tabIsTextEditable`, the viewers (code, markdown, HTML, image, Mermaid, font, media, CSV, PDF, Office, large text, binary, diff). |
 | `v2/useFileContent.ts` | Cache-first open with revalidation. Its `revision` remounts viewers that read their own bytes only when a reload found a change or could not prove there was none (partial and decoded payloads compare `modifiedAtMs`). |
-| `v2/viewers/csvParse.ts`, `csvParse.worker.ts`, `csvRows.ts` | CSV parsing: inline for small text, else a module worker whose every failure settles and falls back to an inline parse. |
+| `v2/viewers/csvParse.ts`, `csvParse.worker.ts`, `csvRows.ts` | CSV parsing: inline for small text, else a module worker whose every failure settles and falls back to an inline parse. A reload keeps the table, filter and scroll while a large file's rest is read again. |
 | `v2/viewers/ViewerCrashBoundary.tsx`, `renderer/components/app/ContainedRenderBoundary.tsx` | A viewer that throws shows a card with **Try again** in its pane, not a blank Files tab. |
-| `renderer/lib/retryableLoad.ts` | Lazy loads (Monaco, pdf.js, fflate, the 3D viewer) that forget a failed attempt, so **Try again** really reloads. |
+| `renderer/lib/retryableLoad.ts` | Lazy loads (Monaco, pdf.js, fflate; `retryableLazy` for the markdown, Mermaid and 3D viewers) that forget a failed attempt, so **Try again** really reloads. |
 | `apps/desktop/vite.workerOptions.ts` | Worker bundles build strict; `check-repo-invariants.mjs` keeps it so. |
 | `renderer/components/shared/AdeDiffViewer.tsx`, `diffWhitespace.ts` | Read-only diff chrome (also in Lanes, chat and PRs). |
 | `renderer/components/ui/OpenInSubmenu.tsx` | The shared **Open in** submenu. |
