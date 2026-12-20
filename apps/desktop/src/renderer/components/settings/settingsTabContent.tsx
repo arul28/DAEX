@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useRef } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   CaretLeft,
@@ -27,9 +27,8 @@ import { isSettingsProviderId } from "./providers/providerLabels";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
 import {
+  MachineRouted,
   MachineUnavailableNotice,
-  routedPageFor,
-  machineRouteNeedsUpdate,
   machineSectionAvailable,
   type MachineSectionKind,
   type PickableSectionKind,
@@ -97,7 +96,7 @@ const MacAppDetailPage = React.lazy(() => import("./integrations/MacAppDetailPag
 const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedGitHubPage })));
 const AppStoreConnectSection = React.lazy(() => import("./AppStoreConnectSection").then((m) => ({ default: m.AppStoreConnectSection })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
-import { SettingsMachineScopeProvider, useProvidersPlace } from "./SettingsMachineScope";
+import { PROVIDER_COMPUTER_PARAM, useProvidersPlace } from "./SettingsMachineScope";
 import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "./ProjectCopyScope";
 import {
   SETTINGS_ENTRIES,
@@ -218,9 +217,17 @@ function AgentsTabContent() {
     if (next) nextParams.set("provider", next);
     else nextParams.delete("provider");
     nextParams.delete("harnesses");
-    // Back from a tool picked in a computer's own list returns to that list.
-    if (next && place === "computer") nextParams.set("from", "tools");
-    else nextParams.delete("from");
+    // A tool picked in a computer's own list is the provider's one page with
+    // that computer picked; Back returns to the list.
+    const machine = nextParams.get("machine");
+    if (next && place === "computer" && machine) {
+      nextParams.delete("machine");
+      nextParams.set(PROVIDER_COMPUTER_PARAM, machine);
+      nextParams.set("from", "tools");
+    } else {
+      nextParams.delete("from");
+      if (!next) nextParams.delete(PROVIDER_COMPUTER_PARAM);
+    }
     navigate(
       {
         pathname: location.pathname,
@@ -890,60 +897,6 @@ function ProjectCopyTabContent({ tab }: { tab: SettingsTabId }) {
       </div>
       <MachineTabContent tab={tab} machine={copy.page} standalone={false} />
     </ProjectCopyScopeProvider>
-  );
-}
-
-/**
- * A `machine` or `account` section: rendered under the machine's routed
- * scope (`routedPageFor`), so its pin is the copy of this repository there or
- * else the machine's own route. Keyed on that route: a machine that gains or
- * loses its copy remounts the section on the new route instead of keeping
- * closures and feeds bound to the old one. A machine whose brain is too old
- * for the machine route gets the sentence that says to update it.
- */
-function MachineRouted({
-  page,
-  domain,
-  titles,
-  holdWhileActiveSignIn = false,
-  children,
-}: {
-  page: SettingsMachinePage;
-  domain?: MachineScopeLaterDomain;
-  titles: string[];
-  holdWhileActiveSignIn?: boolean;
-  children: React.ReactNode;
-}) {
-  const computedRouted = useMemo(() => routedPageFor(page, domain), [domain, page]);
-  const lastRoutedRef = useRef<ReturnType<typeof routedPageFor>>(null);
-  const holdingCurrentMachine = holdWhileActiveSignIn && lastRoutedRef.current?.machineId === page.machineId;
-  useEffect(() => {
-    if (holdingCurrentMachine) return;
-    if (computedRouted) lastRoutedRef.current = computedRouted;
-    else lastRoutedRef.current = null;
-  }, [computedRouted, holdingCurrentMachine]);
-  // While a sign-in sheet is actively running on this machine, keep the exact
-  // mounted route (and SettingsMachineScopeProvider key) so a transient drop
-  // of `machineRoute` that falls back to `page.target` never remounts the
-  // Providers subtree and cancels the open sign-in.
-  const routed = holdingCurrentMachine ? lastRoutedRef.current : computedRouted;
-  if (!routed) {
-    return (
-      <MachineUnavailableNotice
-        machine={page}
-        unavailableTitles={titles}
-        needsUpdate={machineRouteNeedsUpdate(page, domain)}
-      />
-    );
-  }
-  // Keyed on both routes: a machine that gains or loses its copy of this
-  // repository remounts the section, so nothing stays bound to the old copy.
-  const projectTarget = routed.projectTarget;
-  const projectKey = projectTarget?.kind === "pinned" ? projectTarget.binding.key : projectTarget?.kind ?? "";
-  return (
-    <SettingsMachineScopeProvider key={`${routed.pin?.key ?? routed.machineId}|${projectKey}`} scope={routed}>
-      {children}
-    </SettingsMachineScopeProvider>
   );
 }
 

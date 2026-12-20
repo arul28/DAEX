@@ -57,7 +57,10 @@ import { useProvidersPlace, useSettingsMachineScope } from "./SettingsMachineSco
 import { useSettingsProjectPin, withProjectSettingsBound } from "./ProjectCopyScope";
 import { PROJECT_AI_CONFIG_ACTION, isMachineScopePin, machineScopeActionAllowed } from "../../../shared/machineScope";
 import { AdeCloudProvidersView } from "./providers/cloud/AdeCloudProvidersView";
-import { acpLoginCommand } from "./providers/acpProviders";
+import { MachineRouted, MachineUnavailableNotice, machineSectionAvailable, useSettingsMachinePage } from "./SettingsMachinesNav";
+import { useHasActiveSignIn } from "./providers/signInTransport";
+import { settingsProviderLabel } from "./providers/providerLabels";
+import type { ProjectMachine } from "../../state/projectMachines";
 import { isAgentCliLoginProvider, type AgentCliLoginProvider } from "../../../shared/types";
 
 import {
@@ -155,6 +158,13 @@ type ProvidersSectionProps = {
   onProviderChange?: (providerId: string | null) => void;
   /** `#ai-harnesses` — scroll the Custom section into view on mount. */
   harnessesParam?: boolean;
+  /**
+   * One part of a provider's page about the scope's computer, rendered by
+   * `ProviderOnComputer` under that computer's scope: `details` (its Details)
+   * or `signin` (a sign-in for a new account there). No list, no Custom
+   * section.
+   */
+  part?: "page" | "details" | "signin";
 };
 
 function toastActionError(title: string, err: unknown): void {
@@ -173,10 +183,32 @@ export function ProvidersSection(props: ProvidersSectionProps = {}) {
   return <MachineProvidersSection {...props} />;
 }
 
+/**
+ * A part of a provider's page on another of the person's computers (its
+ * Details, or a sign-in there): that computer's own scope (its machine route,
+ * held while a sign-in runs there), and its own status, sheets and errors.
+ * Nothing it does can fall through to This computer.
+ */
+function ProviderOnComputer({ providerId, machine, part }: { providerId: string; machine: ProjectMachine; part: "details" | "signin" }) {
+  const page = useSettingsMachinePage(machine);
+  const hasActiveSignIn = useHasActiveSignIn();
+  const titles = [settingsProviderLabel(providerId) ?? "These settings"];
+  if (!page) return null;
+  if (!machineSectionAvailable("machine", page) && !hasActiveSignIn) {
+    return <MachineUnavailableNotice machine={page} unavailableTitles={titles} />;
+  }
+  return (
+    <MachineRouted page={page} titles={titles} holdWhileActiveSignIn={hasActiveSignIn}>
+      <MachineProvidersSection providerParam={providerId} part={part} />
+    </MachineRouted>
+  );
+}
+
 function MachineProvidersSection({
   providerParam = null,
   onProviderChange,
   harnessesParam = false,
+  part = "page",
 }: ProvidersSectionProps) {
   const usageHeaderPreferences = useUsageHeaderPreferences();
   // The machine whose providers this page shows. Every runtime call below
@@ -360,7 +392,8 @@ function MachineProvidersSection({
     // caches the main process already holds. It starts no CLI, agent or
     // server, so the page draws without waiting on any of them.
     void refreshStatus();
-    void loadAuthMethods();
+    // Another computer's part asks for OpenCode's sign-in options only on OpenCode's page.
+    if (part === "page" || providerParam === "opencode") void loadAuthMethods();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1110,17 +1143,9 @@ function MachineProvidersSection({
     ? descriptors.find((descriptor) => descriptor.id === selectedProviderId) ?? null
     : null;
 
-  // Opening an ACP provider's page is what pays for its CLI facts. Loading them
-  // for the grid would spawn four CLIs to draw four tiles.
-  const selectedAcpProvider = selectedDescriptor && acpLoginCommand(selectedDescriptor.id)
-    ? (selectedDescriptor.id as AcpSettingsProviderId)
-    : null;
-  // Only a page about one computer shows them.
-  useEffect(() => {
-    if (!selectedAcpProvider || place === "everywhere") return;
-    if (acpDiagnostics[selectedAcpProvider]) return;
-    void loadAcpDiagnostics(selectedAcpProvider);
-  }, [acpDiagnostics, loadAcpDiagnostics, place, selectedAcpProvider]);
+  // An ACP provider's CLI facts are read by the computer's panel on its page
+  // (`ProviderDetailPage`), never for the grid: that would spawn four CLIs to
+  // draw four tiles.
 
   const Grid = place === "everywhere" ? EverywhereGrid : ProviderGrid;
   const cloudOn = useAdeCloudEnabled();
@@ -1143,11 +1168,14 @@ function MachineProvidersSection({
         />
       )}
 
-      {selectedDescriptor ? (
+      {selectedDescriptor && part !== "page" ? (
+        <ProviderDetailPage descriptor={selectedDescriptor} ctx={ctx} part={part} />
+      ) : selectedDescriptor ? (
         <div id={`ai-provider-${selectedDescriptor.id}`}>
           <ProviderDetailPage
             descriptor={selectedDescriptor}
             ctx={ctx}
+            OnComputer={ProviderOnComputer}
           />
         </div>
       ) : (
@@ -1175,7 +1203,7 @@ function MachineProvidersSection({
         </section>
       )}
 
-      {selectedDescriptor ? null : <CustomProvidersSection status={status} storedProviders={storedProviders} />}
+      {selectedDescriptor || part !== "page" ? null : <CustomProvidersSection status={status} storedProviders={storedProviders} />}
 
       {signInRequest?.kind === "cli" ? (
         <CliSignInSheet

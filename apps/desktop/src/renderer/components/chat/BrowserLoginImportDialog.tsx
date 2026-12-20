@@ -303,7 +303,9 @@ export function BrowserLoginImportDialog({
                 </div>
                 <Dialog.Description className="px-3.5 pt-2.5 text-[11px] leading-[16px] text-muted-fg">
                   {step === "sources"
-                    ? `Copy cookies from a browser you are already signed in to, so ${BRAND.NAME}'s browser opens those sites signed in too. Passwords are never read.`
+                    ? `Copy cookies from a browser you are already signed in to, so ${BRAND.NAME}'s browser opens those sites signed in too. Passwords are never read.${
+                      // Chrome, Edge, Brave and Arc lock their cookies with a Keychain item macOS asks about.
+                      isMacRuntimeTarget() ? " From Chrome, Edge, Brave or Arc, macOS asks you to allow it on this Mac: only import if you're at it." : ""}`
                     : step === "domains"
                       ? "Pick the sites worth carrying over. Everything else stays where it is."
                       : `Here is what landed in ${BRAND.NAME}'s browser profile.`}

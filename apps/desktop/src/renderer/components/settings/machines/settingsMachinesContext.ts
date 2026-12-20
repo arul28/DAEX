@@ -20,11 +20,15 @@ export function settingsMachineNames(
   })));
 }
 
-/** One provider's page on a computer. */
+/** One provider's page, with a computer picked (`PROVIDER_COMPUTER_PARAM`). */
 export type ProviderPageLink = {
   provider?: string;
-  /** Where Back returns to; the computer's own page without it. */
-  from?: "provider" | "tools";
+  /**
+   * Where Back returns to: the computer's list of AI tools (`tools`), its
+   * Machines page (`machine`, the default with a computer), or, from DAEX
+   * Cloud's page of a provider, the provider's own page (`provider`).
+   */
+  from?: "tools" | "machine" | "provider";
   /** Opens its sign-in for another account at once. */
   addAccount?: boolean;
 };
@@ -40,7 +44,11 @@ export type SettingsMachinesValue = {
   thisMachineName: string | null;
   /** What each machine is called in a list (`settingsMachineNames`), by machine id. */
   machineNames: ReadonlyMap<string, string>;
-  /** Opens a page about one machine: its Machines page, or its AI tools (one of them with `provider`). Pass null to return to the list. */
+  /**
+   * Opens a page about one machine: its Machines page, or its AI tools. With
+   * `provider`, that provider's one page with the machine picked. Pass null
+   * to return to the list.
+   */
   openMachine: (machineId: string | null, tab?: "machines" | "agents" | "android" | "apple", page?: ProviderPageLink) => void;
   /** Opens another Settings page, at a card when `anchor` is given. */
   openTab: (tab: string, anchor?: string) => void;

@@ -77,6 +77,14 @@ export function keyringAllowWords(store: ProviderLoginKeyringStore | null | unde
   };
 }
 
+/** The store's own name: "Keychain", "Credential Manager", "keyring". */
+export function keyringName(store: ProviderLoginKeyringStore | null | undefined): string {
+  return store === "keychain" ? "Keychain"
+    : store === "credential_manager" ? "Credential Manager"
+      : store === "keyring" ? "keyring"
+        : "password store";
+}
+
 /** A sign-in that ends within this many days warns on its tile (T12). */
 const ENDS_SOON_DAYS = 3;
 

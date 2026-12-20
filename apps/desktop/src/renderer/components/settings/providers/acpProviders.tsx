@@ -32,6 +32,7 @@ import type {
   ProvidersViewContext,
 } from "./types";
 import { statusProbeFailed } from "./types";
+import { useFreshSignIn } from "./signInFresh";
 import { providerStatusConnected } from "./providerConnected";
 import { signInStatusView } from "./providerSignInView";
 import { BRAND } from "../../../../shared/brand";
@@ -282,11 +283,14 @@ function AntigravitySwitch({ ctx }: { ctx: ProvidersViewContext }) {
 function AcpAuthActions({ ctx, id }: { ctx: ProvidersViewContext; id: AcpSettingsProviderId }) {
   const spec = specFor(id);
   const status = acpStatus(ctx, id);
+  // A sign-in for a new account starts at the form, signed in or not.
+  const fresh = useFreshSignIn();
   if (status.state === "checking") return null;
+  const connected = status.state === "connected" && !fresh;
   // No terminal login: ADE runs the agent's own `authenticate` on that
   // machine. Shown when connected too, to switch method or account.
-  if (!spec.loginCommand) return status.state === "connected" ? <AntigravitySwitch ctx={ctx} /> : <AntigravitySignIn ctx={ctx} />;
-  if (status.state === "connected") {
+  if (!spec.loginCommand) return connected ? <AntigravitySwitch ctx={ctx} /> : <AntigravitySignIn ctx={ctx} />;
+  if (connected) {
     return isAgentCliLoginProvider(id)
       ? <SettingsAgentCliSignIn ctx={ctx} provider={id} providerLabel={spec.label} fallback={null} again="switch" />
       : <SwitchAccountButton onClick={() => ctx.actions.openSignIn(id)} />;

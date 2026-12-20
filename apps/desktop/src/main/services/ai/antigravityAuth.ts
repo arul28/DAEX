@@ -531,6 +531,11 @@ export function peekAntigravityKeyringCreatedAtMs(): number | null {
   return keyringCache?.present === true ? keyringCache.createdAtMs : null;
 }
 
+/** Changes whenever the cached answers are dropped (a sign-in or sign-out here): a cache keyed by it starts over. */
+export function antigravityAuthGeneration(): number {
+  return keyringGeneration;
+}
+
 /** The last keyring answer, without asking again: null before the first, and when the check failed. */
 export function peekAntigravityKeyringPresent(): boolean | null {
   return keyringCache ? keyringCache.present : null;

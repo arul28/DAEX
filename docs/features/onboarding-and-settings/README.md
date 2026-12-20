@@ -950,14 +950,78 @@ whole page. With several (`ProvidersPlace`, `SettingsMachineScope.tsx`):
 | URL | Shows |
 | --- | --- |
 | `?tab=agents` | Each provider once: how many accounts, and the computers it is signed in on |
-| `?tab=agents&provider=X` | Every account of that provider, with its computers and usage. Add, switches, models and API keys are This computer's |
-| `?tab=agents&provider=X&machine=Y` | The full page for one computer, as part of Machines: only that computer's accounts, plus version, troubleshooting, plugins, compaction and context window |
-| `?tab=agents&machine=ade-cloud` | What DAEX Cloud signs in with |
+| `?tab=agents&provider=X` | The provider's page: the banner, the Accounts box for every computer, then **Details on [computer ▾]** |
+| `?tab=agents&provider=X&on=Y` | The same page with the Details of computer `Y` (a machine id) |
+| `?tab=agents&machine=Y` | One computer's AI tools list (Machines); a tile opens `provider=X&on=Y&from=tools` |
+| `?tab=agents&machine=ade-cloud` | What DAEX Cloud signs in with; `&provider=X` is DAEX Cloud's page of that provider |
 
-A machine id this window does not know opens the page for every computer. Each
-reachable computer is asked when the list or a provider page opens (never a
-timer, never a cloud computer); the last answers stay in memory and show at once
-the next time (`useComputerSignIns.ts`).
+A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
+
+1. **The banner** (`ProviderHero.tsx`). With several computers its chip says
+   where the provider is signed in ("Signed in on 3 of 4 computers", DAEX Cloud
+   not counted). Its panel is the account's 30-day usage; a provider whose
+   tool keeps no history DAEX reads (Antigravity, Kimi, Devin, Muse) shows this
+   computer's turns from the turn ledger instead, labelled **This computer**.
+   "No chats ran" shows only when both are empty.
+2. **The Accounts box**, the one place logins are managed. Each account once,
+   with the computers it is on; its ▾ checklist puts it on a computer (for a
+   one-login provider, that switches the computer to it) or signs it out there
+   ("Signs in when it's back online" for an offline one). Antigravity's login
+   kept in the OS Keychain, Credential Manager or keyring (which DAEX never
+   reads on its own) is named by agy itself: the status read runs DAEX's pinned
+   `agy login --status` ("Signed in as person@gmail.com (Google OAuth).", about
+   0.2 s, cached per keyring item and sign-in, at most 10 min; no prompt), so
+   the row is the account. On This computer, with no copy in the DAEX account,
+   the row has **Use on other computers**: the one click that reads the item
+   (the row says "macOS asks you to allow it first") and saves it to the
+   account. When agy can't name it (no pinned agy yet, an older DAEX there) the
+   row reads "Signed in, account unknown" and the button is **Show account**.
+   The button is only ever on This computer's row, so a prompt is on the screen
+   in front of the person, and every read that can prompt (this button, "Copy
+   again", DAEX Cloud's Copy, unchecking This computer on a Keychain copy)
+   first asks **Are you at this Mac?** (`keychainPrompt.ts`; a Linux keyring:
+   "this computer"; Credential Manager never prompts, so no dialog). Seeing the
+   account never needs it. "Sign out everywhere" and the browser login import
+   say it in their own dialog.
+   Under the rows, a shaded group lists the computers with no account, one row
+   per reason ("Not signed in", "Offline") with the computers as chips.
+   **Add account ▾** asks which computer the sign-in
+   runs on (each with its online dot and what it uses now; offline ones can't
+   be picked):
+   - Claude and Codex: their sign-in sheet on that computer. The account cards
+     with usage stay as they are.
+   - Grok, Devin, Muse, Copilot, Droid, Kimi: DAEX's CLI sign-in sheet there
+     (`switchAccount` when it is signed in with another account).
+   - OpenCode and Pi (one sign-in per model provider): that computer's Details,
+     where their list is.
+   - The rest (Antigravity, Cursor, Qwen): a drawer under the box's header runs
+     the provider's own sign-in on that computer (`part="signin"`), at its form
+     even when signed in (`FreshSignInContext`). Gemini Enterprise is disabled
+     on another computer: Antigravity opens its browser there.
+   With one computer, the button signs in here, and the header has **Sign out**.
+3. **Details on [computer ▾]**: version, models, troubleshooting, the
+   provider's settings, compaction, API keys and the starting context, about
+   one of the person's own computers (never DAEX Cloud; its page is
+   `machine=ade-cloud&provider=X`, opened from its chip). For Claude and Codex
+   it starts with that computer's account choice: **New chats use**, **Smart
+   balance**, **Auto-start 5-hour windows** (`ComputerAccountSettings.tsx`).
+   This computer's Details use the page's scope; another computer's run under
+   that computer's scope (`ProviderOnComputer`, `MachineRouted`, its pin,
+   `part="details"`), so nothing they do lands on This computer; an offline one
+   says what it had when last seen. With one computer the header is just
+   **Details**.
+
+Picking a computer changes only `on=` (replace navigation): nothing is asked
+again, and only the picked computer's Details load. A chip in an account's list
+shows that computer's Details. **Back** returns to what opened the page:
+`from=tools` to that computer's AI tools, `from=machine` to its Machines page,
+else the Providers list (DAEX Cloud's page of a provider goes back to the
+provider's page with `from=provider`, else to DAEX Cloud's list). An older link
+`provider=X&machine=Y` is rewritten to `provider=X&on=Y` before it renders. A
+machine id this window does not know shows This computer. Each reachable
+computer is asked once when the list or a provider page opens (never a timer,
+never a cloud computer); the last answers stay in memory and show at once the
+next time (`useComputerSignIns.ts`).
 
 A forced status read after a setup, key or sign-in re-reads only that
 provider's model list on that machine (`refreshRuntimeCatalogsForMachine`).

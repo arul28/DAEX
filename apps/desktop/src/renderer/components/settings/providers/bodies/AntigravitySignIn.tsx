@@ -221,7 +221,13 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const busy = isAntigravitySignInRunning(state);
   const available = METHODS.filter((entry) => state && (state.supportedMethods?.includes(entry.id) ?? true));
   const selected = available.find((entry) => entry.id === method);
-  const methodHint = selected?.hint ?? (state
+  // Gemini Enterprise opens its browser on the computer that runs Antigravity,
+  // so it can't finish from here for another computer.
+  const enterpriseElsewhere = !isThisMachine;
+  const blocked = selected?.id === "oauth-business" && enterpriseElsewhere;
+  const methodHint = blocked
+    ? `Gemini Enterprise has to be signed in on ${where} itself: Antigravity opens the browser there. Google account works from here.`
+    : selected?.hint ?? (state
     ? "This version of Antigravity no longer offers separate Gemini Enterprise sign-in. Your saved account is unchanged."
     : "Checking sign-in methods…");
   // A sign-in the account copied here can land before DAEX's Antigravity
@@ -263,11 +269,13 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
             >
               {!selected && <option disabled value="">Choose a sign-in method</option>}
               {available.map((entry) => (
-                <option key={entry.id} value={entry.id}>{entry.label}</option>
+                <option key={entry.id} value={entry.id} disabled={entry.id === "oauth-business" && enterpriseElsewhere && entry.id !== selected?.id}>
+                  {entry.id === "oauth-business" && enterpriseElsewhere ? `${entry.label} (sign in on ${where} itself)` : entry.label}
+                </option>
               ))}
             </select>
           </label>
-          <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textMuted, lineHeight: 1.5 }}>{methodHint}</div>
+          <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: blocked ? COLORS.warning : COLORS.textMuted, lineHeight: 1.5 }}>{methodHint}</div>
           {method === "agent-platform" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <input aria-label="Google Cloud project" placeholder="Project (optional with an API key)" value={project} onChange={(event) => setProject(event.target.value)} style={textInput} />
@@ -277,7 +285,8 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
           ) : null}
           <button
             type="button"
-            disabled={!selected || action.busy === "start"}
+            disabled={!selected || blocked || action.busy === "start"}
+            title={blocked ? `Sign in to Gemini Enterprise on ${where} itself.` : undefined}
             onClick={openSheetAndStart}
             style={{ ...outlineButton({ height: 30, padding: "0 14px", fontSize: 12 }), alignSelf: "flex-start" }}
           >

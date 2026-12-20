@@ -175,9 +175,8 @@ export function AdeCloudProvidersView({
   }, [accountPin, runWrite]);
 
   const { allowing, allow: allowKeychain } = useAllowAntigravityKeychain(runWrite, accountPin);
-  const keyringWords = keyringAllowWords(
-    account.state === "ok" ? account.status.providers.find((row) => row.provider === "antigravity")?.keychain?.store : null,
-  );
+  const keyringStore = account.state === "ok" ? account.status.providers.find((row) => row.provider === "antigravity")?.keychain?.store : null;
+  const keyringWords = keyringAllowWords(keyringStore);
 
   // ── The Claude pass approve: one sheet for the tile and Claude's page ──
   const [passRequest, setPassRequest] = useState<ClaudePassRequest | null>(null);
@@ -246,7 +245,7 @@ export function AdeCloudProvidersView({
           label: "Copy",
           aria: keyringWords.aria,
           busy: allowing,
-          run: allowKeychain,
+          run: () => allowKeychain(keyringStore),
           pageLabel: keyringWords.label,
           busyLabel: keyringWords.waiting,
         };

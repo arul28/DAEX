@@ -11,11 +11,13 @@ import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { signInMachineWords } from "../signInSheetParts";
 import { answerChange } from "./useAccountComputers";
 
-export function SignOutHere({ provider, slot = null, label, onDone }: {
+export function SignOutHere({ provider, slot = null, label, compact = false, onDone }: {
   provider: ProviderLoginProvider;
   /** Pi: the model provider. */
   slot?: string | null;
   label: string;
+  /** The small button of a card's header. */
+  compact?: boolean;
   onDone: () => void;
 }) {
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
@@ -42,7 +44,15 @@ export function SignOutHere({ provider, slot = null, label, onDone }: {
     }
   };
   return (
-    <button type="button" disabled={busy} aria-busy={busy || undefined} onClick={() => void signOut()} style={outlineButton({ height: 28, padding: "0 12px", fontSize: 12 })}>
+    <button
+      type="button"
+      disabled={busy}
+      aria-busy={busy || undefined}
+      onClick={() => void signOut()}
+      className={compact ? "kit-btn" : undefined}
+      data-size={compact ? "sm" : undefined}
+      style={compact ? undefined : outlineButton({ height: 28, padding: "0 12px", fontSize: 12 })}
+    >
       <SignOut size={13} /> {busy ? "Signing out…" : "Sign out"}
     </button>
   );

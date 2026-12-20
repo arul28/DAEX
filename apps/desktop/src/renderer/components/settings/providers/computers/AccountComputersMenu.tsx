@@ -8,6 +8,7 @@ import { ArrowUpRight, CaretDown, Check } from "@phosphor-icons/react";
 import type { ProviderLoginProvider } from "../../../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../../../shared/whereScope";
 import { BRAND } from "../../../../../shared/brand";
+import { isProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { ipcErrorMessage } from "../../../../lib/format";
 import { showToast } from "../../../app/toast/toastStore";
@@ -103,7 +104,7 @@ export function AccountComputersMenu({ where, account, name, onSignIn }: {
       <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-start" remeasureKey={`${shown.length}:${Math.min(picked.length, 2)}`} role="dialog" aria-label={`Computers with ${name}`} className="ade-mpick-menu ade-acm-menu">
         <div className="ade-acm-head">
           <span className="ade-acm-title" data-ph-mask="">{name}</span>
-          <span className="ade-acm-sub">{copyOff ?? (claudePassKey ? CLAUDE_PASS_CARRY_WORDS : `${each ? `${signInOnEachWords(where.providerLabel)} ` : ""}Uncheck one to sign out there.`)}</span>
+          <span className="ade-acm-sub">{copyOff ?? (claudePassKey ? CLAUDE_PASS_CARRY_WORDS : `${each ? `${signInOnEachWords(where.providerLabel)} ` : isProviderInstanceProvider(where.provider) ? "Check a computer to use it there too. " : "Check a computer to switch it to this account. "}Uncheck one to sign out there.`)}</span>
         </div>
         {shown.map((row) => {
           const { computer } = row;
@@ -128,7 +129,7 @@ export function AccountComputersMenu({ where, account, name, onSignIn }: {
                 </span>
               </button>
               {visit ? (
-                <button type="button" className="ade-acm-visit" title={`Open ${label}`} aria-label={`Open ${label}`} onClick={visit}>
+                <button type="button" className="ade-acm-visit" title={`${computer.kind === "cloud" ? "Open" : "Show"} ${label}`} aria-label={`${computer.kind === "cloud" ? "Open" : "Show"} ${label}`} onClick={visit}>
                   <ArrowUpRight size={13} />
                 </button>
               ) : null}

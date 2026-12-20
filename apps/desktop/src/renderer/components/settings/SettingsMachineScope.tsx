@@ -114,14 +114,22 @@ export function adeCloudSettingsSearch({ base, provider, renew }: { base?: URLSe
 /**
  * What a Providers page is about:
  *  - `only`: the person's one computer, and everything about it.
- *  - `everywhere`: several computers. Each account once, with the computers it
- *    is on. Actions run on This computer (the scope above).
- *  - `computer`: one of several computers (`?machine=`), everything about it,
- *    shown as part of Machines.
+ *  - `everywhere`: several computers. Each account once, with the computers
+ *    it is on. One provider's page shows the Details of one computer at a
+ *    time (`PROVIDER_COMPUTER_PARAM`), through that computer's own scope.
+ *  - `computer`: one of several computers' list of AI tools (`?machine=`),
+ *    shown as part of Machines. A tool opened from it is the provider's one
+ *    page with that computer's Details.
  *  - `ade-cloud`: not a machine. The machine scope stays This computer's, so
  *    the account-wide calls of the page go through it.
  */
 export type ProvidersPlace = "only" | "everywhere" | "computer" | "ade-cloud";
+
+/**
+ * `?on=<machine id>` on a provider's page: the computer its Details are
+ * about. Absent or unknown: This computer.
+ */
+export const PROVIDER_COMPUTER_PARAM = "on";
 
 const ProvidersPlaceContext = createContext<ProvidersPlace>("only");
 

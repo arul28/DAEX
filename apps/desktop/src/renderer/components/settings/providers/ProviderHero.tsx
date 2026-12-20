@@ -1,10 +1,13 @@
 /**
  * The top of a provider page: the maker's banner, the logo standing on it in
  * 3D, the provider's name and state, and what the user ran on it across
- * every machine on their ADE account in the last 30 days.
+ * every machine on their ADE account in the last 30 days. A provider with no
+ * history of its own to read (Antigravity, Kimi, Devin, Muse) shows this
+ * computer's turns from DAEX's own ledger instead, and says so.
  */
 import React, { cloneElement, isValidElement, useEffect, useMemo, useState, type CSSProperties, type ReactNode, type SVGProps } from "react";
 import type { AdeUsageStats } from "../../../../shared/types/usage";
+import type { AdeTurnUsageLedgerSummary, AdeTurnUsageSummaryRow } from "../../../../shared/types/turnUsage";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import { formatCost, formatTokens } from "../../../lib/format";
 import { providerBrand, type ProviderBrandLogo } from "./providerBrand";
@@ -16,13 +19,18 @@ type HeroUsage = {
   tokens: number;
   costUsd: number;
   /**
-   * Null when the stats counted no requests. Provider-ledger model rows carry
-   * tokens and dollars but no request count (`calls` stays 0), so a sum of
-   * them read "0 requests" beside billions of tokens.
+   * Requests, or turns when the figures come from the turn ledger; null when
+   * none were counted. Provider-ledger model rows carry tokens and dollars but
+   * no request count (`calls` stays 0), so a sum of them read "0 requests"
+   * beside billions of tokens.
    */
-  requests: number | null;
+  count: number | null;
+  countLabel: "requests" | "turns";
   models: Array<{ id: string; label: string; tokens: number }>;
 };
+
+/** Where the panel's figures come from: every computer, one of them, or this computer's turn ledger. */
+type HeroScope = "all" | "one" | "this";
 
 /** This provider's slice of the account's 30-day usage, or null when it ran nothing. */
 function usageFor(stats: AdeUsageStats, providerId: string, labelFor: (id: string) => string): HeroUsage | null {
@@ -35,28 +43,67 @@ function usageFor(stats: AdeUsageStats, providerId: string, labelFor: (id: strin
   return {
     tokens: provider.totalTokens,
     costUsd: provider.rangeCostUsd,
-    requests: requests > 0 ? requests : null,
+    count: requests > 0 ? requests : null,
+    countLabel: "requests",
     models: models.slice(0, 3).map((row) => ({ id: row.model, label: labelFor(row.model), tokens: row.totalTokens })),
   };
 }
 
+/**
+ * The turn ledger's 30 days of this provider. The account's usage comes from
+ * each tool's own history files, and some tools keep none DAEX reads
+ * (Antigravity, Kimi, Devin, Muse); their chats are only in the ledger, which
+ * is per computer.
+ */
+function ledgerUsageFor(summary: AdeTurnUsageLedgerSummary, labelFor: (id: string) => string): HeroUsage | null {
+  if (!summary.available || summary.turns <= 0) return null;
+  const tokensOf = (row: AdeTurnUsageSummaryRow) => row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens;
+  const byModel = new Map<string, number>();
+  for (const row of summary.rows) {
+    if (!row.model) continue;
+    byModel.set(row.model, (byModel.get(row.model) ?? 0) + tokensOf(row));
+  }
+  const models = [...byModel.entries()].filter(([, tokens]) => tokens > 0).sort((a, b) => b[1] - a[1]);
+  return {
+    tokens: summary.rows.reduce((sum, row) => sum + tokensOf(row), 0),
+    costUsd: summary.rows.reduce((sum, row) => sum + row.apiEquivalentUsd, 0),
+    count: summary.turns,
+    countLabel: "turns",
+    models: models.slice(0, 3).map(([id, tokens]) => ({ id, label: labelFor(id), tokens })),
+  };
+}
+
+const HERO_DAYS = 30;
+
 function useProviderUsage(providerId: string, pin: OpenProjectBinding | null, labelFor: (id: string) => string) {
-  const [stats, setStats] = useState<AdeUsageStats | null | undefined>(undefined);
+  const [read, setRead] = useState<{ stats: AdeUsageStats; ledger: AdeTurnUsageLedgerSummary | null } | null | undefined>(undefined);
   useEffect(() => {
     let cancelled = false;
-    setStats(undefined);
+    setRead(undefined);
     // A host without usage stats (an older preload) shows the banner without its panel.
-    const read = window.ade.usage?.getAdeStats;
-    if (typeof read !== "function") {
-      setStats(null);
+    const getStats = window.ade.usage?.getAdeStats;
+    if (typeof getStats !== "function") {
+      setRead(null);
       return;
     }
     // A stat about the user is every machine's, never just the one showing
     // the page. Account scope answers from stored rollups at once and
-    // refreshes the other machines in the background.
-    read({ preset: "30d", scope: "account" }, pin)
-      .then((next) => { if (!cancelled) setStats(next ?? null); })
-      .catch(() => { if (!cancelled) setStats(null); });
+    // refreshes the other machines in the background. Only a provider the
+    // account's usage has no row for asks the turn ledger.
+    void (async () => {
+      const stats = await getStats({ preset: "30d", scope: "account" }, pin).catch(() => null);
+      if (cancelled) return;
+      if (!stats) {
+        setRead(null);
+        return;
+      }
+      const missing = !stats.providers.some((row) => row.provider === providerId && row.totalTokens > 0);
+      const getLedger = window.ade.usage?.getTurnUsageSummary;
+      const ledger = missing && typeof getLedger === "function"
+        ? await getLedger({ provider: providerId, days: HERO_DAYS, groupBy: "provider_model" }, pin).catch(() => null)
+        : null;
+      if (!cancelled) setRead({ stats, ledger });
+    })();
     return () => { cancelled = true; };
     // A rebuilt pin with the same key is the same machine.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -64,11 +111,16 @@ function useProviderUsage(providerId: string, pin: OpenProjectBinding | null, la
   // Loading or unreadable stats show no panel: "no chats ran" is only for a read that worked.
   // The reach is the response's, kept apart from the figures: an older host
   // that answered for one machine with nothing for this provider still says so.
-  return useMemo(
-    () => (stats ? { usage: usageFor(stats, providerId, labelFor), allMachines: stats.scope === "account" } : undefined),
-    [stats, providerId, labelFor],
-  );
+  return useMemo(() => {
+    if (!read) return undefined;
+    const fromStats = usageFor(read.stats, providerId, labelFor);
+    const fromLedger = fromStats ? null : read.ledger ? ledgerUsageFor(read.ledger, labelFor) : null;
+    const scope: HeroScope = fromLedger ? "this" : read.stats.scope === "account" ? "all" : "one";
+    return { usage: fromStats ?? fromLedger, scope, allMachines: read.stats.scope === "account" };
+  }, [read, providerId, labelFor]);
 }
+
+const SCOPE_WORDS: Record<HeroScope, string> = { all: "All machines", one: "One machine", this: "This computer" };
 
 const SOLID_DEPTH = 10;
 
@@ -216,8 +268,8 @@ export function ProviderHero({
         {hero === undefined ? null : (
           <div className="ade-pv-hero-stats">
             <div className="ade-pv-hero-stats-head">
-              <span>{accountUsageOnly ? "Chats on all your computers" : hero.allMachines ? "All machines" : "One machine"}</span>
-              <span>30 days</span>
+              <span>{accountUsageOnly ? "Chats on all your computers" : SCOPE_WORDS[hero.scope]}</span>
+              <span>{HERO_DAYS} days</span>
             </div>
             {usage ? (
               <>
@@ -226,10 +278,10 @@ export function ProviderHero({
                     <b>{formatTokens(usage.tokens)}</b>
                     <span>tokens</span>
                   </div>
-                  {usage.requests != null ? (
+                  {usage.count != null ? (
                     <div className="ade-pv-hero-figure">
-                      <b>{usage.requests.toLocaleString("en-US")}</b>
-                      <span>requests</span>
+                      <b>{usage.count.toLocaleString("en-US")}</b>
+                      <span>{usage.countLabel}</span>
                     </div>
                   ) : null}
                   <div className="ade-pv-hero-figure" title="The turns at public list prices">

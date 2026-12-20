@@ -56,6 +56,17 @@ export function pinnedProviderInstances(pin: OpenProjectBinding | null): Provide
   };
 }
 
+/**
+ * Two views of one machine's accounts (the Accounts box and that computer's
+ * Details) read them apart; a change made through one reads the other again.
+ * Keyed on the pin's key and the provider.
+ */
+const changeListeners = new Map<string, Set<() => void>>();
+
+function changeKey(pin: OpenProjectBinding | null, provider: ProviderInstanceProvider): string {
+  return `${pin?.key ?? ""}|${provider}`;
+}
+
 export type ProviderInstancesState = {
   instances: ProviderInstance[];
   settings: ProviderInstanceSettings;
@@ -67,6 +78,8 @@ export type ProviderInstancesState = {
   reload: () => Promise<void>;
   /** Optimistic settings write; reverts to the host's answer either way. */
   saveSettings: (patch: Partial<ProviderInstanceSettings>) => Promise<void>;
+  /** After a write of its own: every other view of these accounts reads them again. */
+  announce: () => void;
 };
 
 export function useProviderInstances(provider: ProviderInstanceProvider): ProviderInstancesState {
@@ -114,6 +127,23 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
     void reload();
   }, [reload]);
 
+  const key = changeKey(pin, provider);
+  const listenerRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    const listener = () => void reload();
+    listenerRef.current = listener;
+    const set = changeListeners.get(key) ?? new Set();
+    set.add(listener);
+    changeListeners.set(key, set);
+    return () => {
+      set.delete(listener);
+      if (!set.size) changeListeners.delete(key);
+    };
+  }, [key, reload]);
+  const announce = useCallback(() => {
+    for (const listener of changeListeners.get(key) ?? []) if (listener !== listenerRef.current) listener();
+  }, [key]);
+
   const saveSettings = useCallback(
     async (patch: Partial<ProviderInstanceSettings>) => {
       const api = pinnedProviderInstances(pin);
@@ -126,16 +156,17 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
           setSettings(next);
           setError(null);
         }
+        announce();
       } catch (err) {
         if (!aliveRef.current) return;
         setSettings(previous);
         setError(providerActionMessage(err, "That switch could not be saved."));
       }
     },
-    [pin, provider, settings],
+    [announce, pin, provider, settings],
   );
 
-  return { instances, settings, loading, bridgeMissing, error, reload, saveSettings };
+  return { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce };
 }
 
 /**

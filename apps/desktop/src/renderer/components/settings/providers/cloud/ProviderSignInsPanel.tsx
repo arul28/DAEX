@@ -1,7 +1,9 @@
 /**
  * The accounts list of a one-account provider (Grok, Cursor, Droid, Copilot,
- * Kimi, Devin, Qwen, Antigravity, OpenCode, Pi, Muse): its own sign-in on the
- * page's computer, then each account once, with the computers it is on.
+ * Kimi, Devin, Qwen, Antigravity, OpenCode, Pi, Muse): each account once, with
+ * the computers it is on, and in its header the page's "Add account" (which
+ * asks the computer) and, on one computer, its "Sign out". A sign-in started
+ * from there opens under the header (`signIn`).
  *
  * - On the page of one of several computers (`useProvidersPlace`), only the
  *   accounts that computer is signed in with.
@@ -39,8 +41,6 @@ import { useAccountMachineNames, withMachineNames } from "./useAccountMachineNam
 import { BRAND } from "../../../../../shared/brand";
 import { formatPiProviderLabel } from "../../../../../shared/modelRegistry";
 import { AccountPlaces, AccountRows, AskComputersButton, SAVED_ONLY, type AccountsWhere } from "../computers/AccountPlaces";
-import { isAgentCliLoginProvider } from "../../../../../shared/types/agentCliLogin";
-import { agentCliSignInSupported, useCliSignInOnEach } from "../CliSignInSheet";
 import { picksComputers } from "../computers/AccountComputersMenu";
 import { accountTitle, computerRow, countedAccounts, originNames, type LiveSignIn, type SignInComputer } from "../computers/computerSignInsModel";
 import { CardOverflowMenu } from "./accountCardParts";
@@ -52,13 +52,19 @@ export function ProviderSignInsPanel({
   provider,
   providerLabel,
   signIn = null,
+  actions = null,
+  onSignInEach = null,
   where = null,
   live,
 }: {
   provider: ProviderLoginProvider;
   providerLabel: string;
-  /** The provider's own sign-in on the page's machine. Stays mounted: it can hold an open sheet. */
+  /** A sign-in the page started (on any computer). Stays mounted: it can hold an open sheet. */
   signIn?: React.ReactNode;
+  /** The header's buttons: "Add account", and "Sign out" on one computer. */
+  actions?: React.ReactNode;
+  /** Signs in on computers the login can't be copied to (a checked computer in an account's list). */
+  onSignInEach?: ((computers: readonly SignInComputer[]) => void) | null;
   /** The computers each account is on. */
   where?: AccountsWhere | null;
   /** The provider's own answer on the page's computer. */
@@ -68,13 +74,7 @@ export function ProviderSignInsPanel({
   const place = useProvidersPlace();
   const oneComputer = place === "computer";
   /** The computers an account can be put on, when there is more than one. */
-  const cli = isAgentCliLoginProvider(provider) && agentCliSignInSupported() ? provider : null;
-  const signInEach = useCliSignInOnEach({ provider: cli, providerLabel, onChanged: (id) => void where?.signIns.askAgain([id]) });
-  const onSignIn = (computers: readonly SignInComputer[]) => signInEach.openEach(computers.flatMap((computer) => {
-    const reach = where?.signIns.reach(computer.id);
-    return reach ? [{ id: computer.id, pin: reach.pin, isThisMachine: computer.kind === "this", machineName: computer.name }] : [];
-  }));
-  const choose = place === "everywhere" && where && where.computers.length > 1 ? { where, ...(cli ? { onSignIn } : {}) } : null;
+  const choose = place === "everywhere" && where && where.computers.length > 1 ? { where, ...(onSignInEach ? { onSignIn: onSignInEach } : {}) } : null;
   const pageKey = pin?.key ?? null;
   const { accountPin, keyringIsThisComputer } = useThisComputerPin();
   const { held, hold } = useHeldWrites();
@@ -149,10 +149,45 @@ export function ProviderSignInsPanel({
   const unusedCards = where ? cards.filter((card) => (accountOf(card)?.places.length ?? 0) === 0) : [];
   const accountCount = where ? countedAccounts(where.accounts).length : cards.length + uncopied.length;
   // Nothing to show: no sign-in to offer, no account anywhere, no keyring to allow.
-  if (!signIn && !where && !cards.length && !uncopied.length && !keychain && !unreadableKey) return null;
+  if (!signIn && !actions && !where && !cards.length && !uncopied.length && !keychain && !unreadableKey) return null;
 
   const machineWords = signInMachineWords(isThisMachine, machineName);
   const keyringWords = keyringAllowWords(keychain?.store);
+  // A login only this computer's OS store has, with no copy in the account. Its
+  // row carries the one click that reads it and saves it to the account:
+  // "Show account" while DAEX can't name it, "Use on other computers" once agy
+  // has named it. The button is only ever on This computer's row, so a macOS
+  // prompt it starts is on the screen in front of the person, and the row says so.
+  const canCopyKeychain = keychain != null && !keychain.allowedAt && isThisMachine && keyringIsThisComputer && keychain.canAllow;
+  const keychainHere = (entry: { kind: string; keys: readonly string[] }) => entry.kind === "account" && entry.keys.length === 0;
+  const keychainRow = canCopyKeychain && where
+    ? where.accounts.find((entry) => keychainHere(entry) && entry.places.some((place) => place.own && place.computer.kind === "this")) ?? null
+    : null;
+  // One computer's own list: its login has no account row, so the button goes on the sign-in's own row.
+  const keychainUncopied = canCopyKeychain && !where ? uncopied.find(keychainHere) ?? null : null;
+  const keychainNamed = keychainRow ? keychainRow.named : keychainUncopied?.name != null;
+  const promptWords = keychain?.store === "keychain" ? " macOS asks you to allow it first."
+    : keychain?.store === "keyring" ? " Your keyring may ask you to unlock it."
+      : "";
+  const keychainWords = keychainNamed
+    ? `Kept in ${keyringWords.where}. To use it on your other computers too, ${BRAND.NAME} saves a copy to your ${BRAND.NAME} account.${promptWords}`
+    : `Kept in ${keyringWords.where}, which ${BRAND.NAME} opens only when you ask. Show account saves it to your ${BRAND.NAME} account, so you see the email and your other computers can use it.${promptWords}`;
+  const keychainLabel = keychainNamed ? "Use on other computers" : "Show account";
+  const keychainButton = canCopyKeychain ? (
+    <button
+      type="button"
+      className="kit-btn"
+      data-size="sm"
+      disabled={allowing}
+      aria-busy={allowing || undefined}
+      aria-label={keyringWords.aria}
+      onClick={() => allow(keychain?.store)}
+    >
+      {allowing ? keyringWords.waiting : keychainLabel}
+    </button>
+  ) : null;
+  // The box under the list: a copy is in the account ("Copy again"), or one computer's list with no row for the button.
+  const keychainBox = keychain != null && (keychain.allowedAt != null || (canCopyKeychain && !where && !keychainUncopied));
   const inUseHere = (card: SignInCardModel): boolean => {
     if (!cloudComputer) return row?.local.key != null && card.keys.includes(row.local.key);
     const applied = (status?.applied ?? []).find((entry) => entry.place === card.place);
@@ -290,10 +325,14 @@ export function ProviderSignInsPanel({
         <UserCircle size={14} />
         Accounts
         {accountCount ? <span className="kit-card-head-count">{accountCount}</span> : null}
-        {where ? <span style={{ marginLeft: "auto", display: "inline-flex" }}><AskComputersButton where={where} /></span> : null}
+        {where || actions ? (
+          <span className="ade-pv-accounts-actions">
+            {where ? <AskComputersButton where={where} /> : null}
+            {actions}
+          </span>
+        ) : null}
       </header>
       {signIn}
-      {signInEach.element}
       <div className="kit-card-body ade-accounts-body">
         {unreadableKey ? (
           <Banner
@@ -324,9 +363,24 @@ export function ProviderSignInsPanel({
             }}
           />
         ) : null}
-        <AccountRows provider={provider} accounts={elsewhere} where={where} choose={choose}>
+        <AccountRows
+          provider={provider}
+          accounts={elsewhere}
+          where={where}
+          choose={choose}
+          extra={keychainRow ? (entry) => (entry === keychainRow ? { actions: keychainButton, subtitle: keychainWords } : null) : null}
+        >
           {activeCards.length || uncopied.length ? [...uncopied.map((entry) => (
-            <AccountPlaces key={entry.id} provider={provider} account={accountTitle(entry)} title={accountTitle(entry)} subtitle={entry.note} places={[]} note={entry.how} />
+            <AccountPlaces
+              key={entry.id}
+              provider={provider}
+              account={accountTitle(entry)}
+              title={accountTitle(entry)}
+              subtitle={entry === keychainUncopied ? keychainWords : entry.note}
+              places={[]}
+              note={entry.how}
+              actions={entry === keychainUncopied ? keychainButton : null}
+            />
           )), ...activeCards.map((card) => renderCard(card, false))] : null}
         </AccountRows>
         {unusedCards.length ? (
@@ -339,11 +393,11 @@ export function ProviderSignInsPanel({
         ) : null}
         {provider === "copilot" && cards.length > 0 ? <span style={noteStyle}>{COPILOT_REPO_LINE}</span> : null}
         {provider === "pi" ? <span style={noteStyle}>Pi's Claude sign-in stays on each computer.</span> : null}
-        {keychain ? (
+        {keychain && keychainBox ? (
           <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", borderTop: `1px solid ${COLORS.borderMuted}`, paddingTop: 12 }}>
             <span style={{ ...noteStyle, flex: "1 1 240px" }}>
               {/* Only this computer's ADE can ask its OS keyring; another computer's page says where to do it. */}
-              {isThisMachine ? keychain.message : `Allow it on ${machineName}. ${BRAND.NAME} reads a computer's OS keyring only on that computer.`}
+              {isThisMachine ? (keychain.allowedAt ? keychain.message : keychainWords) : `Allow it on ${machineName}. ${BRAND.NAME} reads a computer's OS keyring only on that computer.`}
             </span>
             {isThisMachine && keyringIsThisComputer && keychain.canAllow ? (
               <button
@@ -351,11 +405,11 @@ export function ProviderSignInsPanel({
                 disabled={allowing}
                 aria-busy={allowing || undefined}
                 aria-label={keyringWords.aria}
-                onClick={allow}
+                onClick={() => allow(keychain?.store)}
                 style={outlineButton({ height: 28, padding: "0 11px", fontSize: 12 })}
               >
                 {/* A copy is in the account: copying again is only for a newer sign-in here. */}
-                {allowing ? keyringWords.waiting : keychain.allowedAt ? "Copy again" : keyringWords.label}
+                {allowing ? keyringWords.waiting : keychain.allowedAt ? "Copy again" : keychainLabel}
               </button>
             ) : null}
           </div>

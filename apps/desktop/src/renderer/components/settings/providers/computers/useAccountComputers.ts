@@ -11,7 +11,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../../../shared/types";
-import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginProvider, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
+import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginKeyringStore, type ProviderLoginProvider, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { isProviderInstanceProvider, type ProviderInstance } from "../../../../../shared/types/providerInstances";
@@ -22,8 +22,10 @@ import { catalogRefreshProviderOf, refreshRuntimeCatalogsForMachine } from "../.
 import { showToast } from "../../../app/toast/toastStore";
 import { checkboxConfirmDialog, confirmDialog } from "../../../ui/dialog";
 import { pinnedProviderInstances } from "../accounts/useProviderInstances";
+import { keyringName } from "../cloud/adeCloudSignInModel";
+import { confirmKeyringPrompt, keyringAskLine, keyringAsks } from "../cloud/keychainPrompt";
 import type { AccountsWhere } from "./AccountPlaces";
-import { accountOfInstance, chosenFor, computerLabel, computerWords, isLocalOnlyAccount, signInsOf, signsInOnEach, type ProviderAccount, type SignInComputer } from "./computerSignInsModel";
+import { accountOfInstance, chosenFor, computerLabel, computerWords, isLocalOnlyAccount, signInsOf, UNKNOWN_ACCOUNT, signsInOnEach, type ProviderAccount, type SignInComputer } from "./computerSignInsModel";
 
 /** A switched login file follows within a pass or two. */
 const FINISHING_MS = 6_000;
@@ -90,7 +92,7 @@ function rivalStatus(rival: ProviderAccount | undefined): string | null {
   if (!rival) return null;
   if (rival.named) return `Signed in as ${rival.title}`;
   if (rival.kind === "key") return "Using saved API key";
-  return isLocalOnlyAccount(rival) ? "Local login · click to replace" : "Signed in with another account";
+  return isLocalOnlyAccount(rival) ? UNKNOWN_ACCOUNT : "Signed in with another account";
 }
 
 /** Asks the person what the change needs, and makes it. Null: the person said no. */
@@ -434,6 +436,20 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     }
   };
 
+  /**
+   * This Mac's store, when signing this account out here reads Antigravity's
+   * login from it first (a copy the person allowed from the Keychain: DAEX
+   * checks it is this account before it signs agy out). Null otherwise.
+   */
+  const keyringReadOnSignOut = (): ProviderLoginKeyringStore | null => {
+    const thisComputer = computers.find((entry) => entry.kind === "this");
+    if (provider !== "antigravity" || !thisComputer) return null;
+    const read = signIns.reads.get(thisComputer.id);
+    const entry = read?.state === "ok" ? read.status.providers.find((candidate) => candidate.provider === "antigravity") : null;
+    const fromKeychain = entry?.keychain?.allowedAt != null && entry.local.key != null && account.keys.includes(entry.local.key);
+    return fromKeychain && keyringAsks(entry.keychain?.store) ? entry.keychain!.store! : null;
+  };
+
   const toggle = (row: AccountComputerRow) => {
     const { computer } = row;
     if (row.fixed || row.busy) return;
@@ -479,13 +495,18 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
           return;
         }
       }
+      const store = !on && computer.kind === "this" ? keyringReadOnSignOut() : null;
+      if (store && !(await confirmKeyringPrompt(store, `Before signing ${who} out here, ${BRAND.NAME} reads Antigravity's sign-in from this computer's ${keyringName(store)} to check it's this account.`))) return;
       await run(computer, on, () => write(computer, on));
     })();
   };
 
   const askSignOutEverywhere = () => void confirmDialog({
     title: "Sign out everywhere?",
-    message: `${Who} is signed out of ${providerLabel} on all your computers. A computer that is off signs out when it's back online.`,
+    message: [
+      `${Who} is signed out of ${providerLabel} on all your computers. A computer that is off signs out when it's back online.`,
+      keyringAskLine(keyringReadOnSignOut()),
+    ].filter(Boolean).join(" "),
     confirmLabel: "Sign out everywhere",
     destructive: true,
   }).then((ok) => (ok ? endEverywhere() : undefined));

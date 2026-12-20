@@ -34,7 +34,7 @@ import { formatPiProviderLabel } from "../../../../../shared/modelRegistry";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine } from "../../../../../shared/whereScope";
 import { BRAND } from "../../../../../shared/brand";
 import { agoText } from "../cloud/adeCloudTime";
-import { GONE_COMPUTER_NAME, signInOriginName } from "../cloud/adeCloudSignInModel";
+import { GONE_COMPUTER_NAME, keyringAllowWords, keyringName, signInOriginName } from "../cloud/adeCloudSignInModel";
 import type { ProviderStatusView } from "../types";
 
 export type SignInComputer = {
@@ -421,10 +421,20 @@ function askedRow(
   if (state === "os_store") {
     const here = computerWords(computer);
     const isThis = computer.kind === "this";
+    // agy keeps its login, email included, in the OS store, which DAEX reads only on a click there (macOS asks first).
+    const store = entry.keychain?.store ?? null;
+    // agy named it (`agy login --status`): the account, by its address, the same row as its copies elsewhere.
+    const named = entry.keychain?.account?.trim() || null;
+    if (named) {
+      return row([{
+        id: accountIdIn(provider, "", { email: named, id: null }), kind: "account", name: named, group: null, keys: [], ...cameBy(null),
+        note: `Kept in ${isThis ? keyringAllowWords(store).where : `${here}'s ${keyringName(store)}`}.`,
+      }], null);
+    }
     return row([unnamed(null, provider === "antigravity"
       ? (isThis
-          ? `Stored in this computer's credential store, so ${BRAND.NAME} can't read its email. Copy it below to sync across computers.`
-          : `Stored locally on ${here} without sync, so ${BRAND.NAME} can't read its email. Assign an account above to replace it, or sync it on ${here}.`)
+          ? `Kept in ${keyringAllowWords(store).where}, which ${BRAND.NAME} opens only when you ask.`
+          : `Kept in ${here}'s ${keyringName(store)}, which ${BRAND.NAME} opens only when you ask. To see the account, choose Show account in ${BRAND.NAME} on ${here}.`)
       : `Only on ${here}.`)], null);
   }
   if (state === "from_saved_key") {
@@ -508,10 +518,13 @@ function usableVerifiedClaudePasses(account: ProviderLoginStatus | null) {
     !pass.unreadable && pass.state !== "ended" && pass.check === "match" && pass.email?.trim() ? [{ key: pass.key, email: pass.email.trim() }] : []));
 }
 
+/** A login a computer has that names nobody and is in no account: only that computer can use it. */
+export const UNKNOWN_ACCOUNT = "Signed in, account unknown";
+
 export function accountTitle(held: Pick<HeldAccount, "kind" | "name">, onlyComputer?: SignInComputer | null): string {
   if (held.kind === "github") return held.name ? `GitHub login (${held.name})` : "GitHub login";
   if (held.name) return held.name;
-  return onlyComputer ? `Unsynced login on ${computerWords(onlyComputer)}` : "Signed in";
+  return onlyComputer ? UNKNOWN_ACCOUNT : "Signed in";
 }
 
 export function isLocalOnlyAccount(account: Pick<ProviderAccount, "kind" | "named" | "keys" | "places">): boolean {

@@ -8,15 +8,16 @@
  * each has left, and how to add another without disturbing the ones already
  * signed in.
  *
- * Layout: one slim routing strip (smart balance, auto-start), then one card per
- * account in a responsive grid, so a wide window shows accounts side by side
+ * Layout: one slim routing strip (smart balance, auto-start; on a provider's
+ * page it is each computer's, in its Details), then one card per account in a
+ * responsive grid, so a wide window shows accounts side by side
  * instead of stretching one row across it. Each card's usage IS the top-bar
  * popover's `UsageAccountRow` (email, pace pill, reset credit, meters), so the
  * two surfaces draw one account the same way.
  *
  * With `where` (the provider page), each card also names the computers its
- * account is on, and the accounts that are only on other computers follow as
- * cards with no actions: every action here runs on the page's machine.
+ * account is on, and the accounts that are only on other computers follow.
+ * "Add account" then asks which computer the sign-in runs on.
  *
  * The routing switches are gated on the fact that makes them meaningful —
  * smart balance on there being more than one account, auto-start on the
@@ -25,7 +26,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowsClockwise, EyeSlash } from "@phosphor-icons/react";
-import { COLORS, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
+import { COLORS, SANS_FONT } from "../../../lanes/laneDesignTokens";
 import { ProviderPanel } from "../../providerSectionPrimitives";
 import { SettingsToggle } from "../../primitives/SettingsControls";
 import { confirmDialog } from "../../../ui/dialog";
@@ -52,7 +53,9 @@ import { CompactionSettings } from "../CompactionSettings";
 import { AdeCloudPassLink, LocalPassLine, passAccountLine, passAccountTitle, useComputerPassRows } from "../cloud/passAccounts";
 import { claudePassKeyOfAccountId, isClaudePassAccountId } from "../../../../../shared/types/providerLogins";
 import { BRAND } from "../../../../../shared/brand";
-import { AccountPlaces, AccountRows, AddAccountButton, AskComputersButton, type AccountsWhere } from "../computers/AccountPlaces";
+import { signInMachineWords } from "../signInSheetParts";
+import { AccountPlaces, AccountRows, AskComputersButton, type AccountsWhere } from "../computers/AccountPlaces";
+import { AddAccountMenu } from "../computers/ComputerMenus";
 import { picksComputers } from "../computers/AccountComputersMenu";
 import { answerChange, confirmStopClaudePass, STOP_CLAUDE_PASS_IN_USE_LABEL } from "../computers/useAccountComputers";
 import { ElsewhereAccountCard } from "./ElsewhereAccountCard";
@@ -61,7 +64,7 @@ import { accountOfInstance, countedAccounts, signsInOnEach, type ProviderAccount
 
 export const SMART_BALANCE_HINT =
   "On: each new chat goes to the account furthest behind the pace needed to use its weekly room before it resets, after counting the chats already running there, so no account's room expires unused and no account is stacked with more work than it can finish. A chat that hits a usage limit moves to another account that still has room. Off: new chats use the account marked New chats. Click an account to use it.";
-const AUTO_START_HINT =
+export const AUTO_START_HINT =
   `When a 5-hour window ends, ${BRAND.NAME} sends one tiny request on the cheapest model so the next window starts right away. Each request is logged with its cost.`;
 
 /** One routing switch in the strip: switch, name, (?). */
@@ -137,6 +140,7 @@ export function ProviderAccountsPanel({
   onAddOpened = null,
   focusInstanceId = null,
   onFocusHandled = null,
+  routing = true,
 }: {
   provider: ProviderInstanceProvider;
   providerLabel: string;
@@ -152,11 +156,13 @@ export function ProviderAccountsPanel({
   focusInstanceId?: string | null;
   /** Clears the link parameter once the target card has been focused. */
   onFocusHandled?: (() => void) | null;
+  /** False: the routing switches are elsewhere (each computer's Details). */
+  routing?: boolean;
 }) {
   // Accounts belong to the machine the Settings page is showing.
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
   const place = useProvidersPlace();
-  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings } =
+  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce } =
     useProviderInstances(provider);
   // The usage numbers come from the same machine as the accounts.
   const { snapshot } = useUsageSnapshot({ pin });
@@ -165,8 +171,9 @@ export function ProviderAccountsPanel({
   const signInSheet = useAccountSignInSheet({
     provider,
     providerLabel,
-    // DAEX Cloud uses the main account, never an added one.
-    useOn: choosing && !signsInOnEach(provider) ? where.computers.filter((computer) => computer.kind !== "cloud") : null,
+    // DAEX Cloud uses the main account, never an added one. Only from This
+    // computer's card: another computer's add lands there alone.
+    useOn: choosing && isThisMachine && !signsInOnEach(provider) ? where.computers.filter((computer) => computer.kind !== "cloud") : null,
     onChanged: (signedIn) => {
       void reload();
       where?.refresh();
@@ -242,13 +249,14 @@ export function ProviderAccountsPanel({
       try {
         await work();
         await reload();
+        announce();
       } catch (err) {
         // The store is the authority on what is allowed, so its sentence is
         // shown verbatim rather than replaced with a guess about why.
         setActionError(providerActionMessage(err, "That account change did not go through."));
       }
     },
-    [reload],
+    [announce, reload],
   );
 
   const onAction = useCallback(
@@ -420,6 +428,13 @@ export function ProviderAccountsPanel({
       machine: { pin: reach.pin, isThisMachine: computer.kind === "this", machineName: computer.name },
     }];
   }));
+  /** "Add account" on a computer: the page's own opens here; another one's, through its connection. */
+  const addComputers = choosing ? where.computers.filter((computer) => computer.kind !== "cloud") : null;
+  const addOn = (computerId: string | null) => {
+    const computer = computerId && computerId !== where?.computerId ? where?.computers.find((entry) => entry.id === computerId) : null;
+    if (computer) signInOn(null)([computer]);
+    else openSheet({ existing: null });
+  };
   const chooseFor = (account: ProviderAccount) => (choosing && picksComputers(provider, account)
     ? { where, account, onSignIn: signInOn(account.kind === "account" ? account.title : null) }
     : null);
@@ -543,11 +558,14 @@ export function ProviderAccountsPanel({
         actions={
           <>
             {where ? <AskComputersButton where={where} /> : null}
-            <AddAccountButton
-              where={signsInOnEach(provider) ? where : null}
-              style={outlineButton({ height: 26, padding: "0 10px", fontSize: 12 })}
-              onAddHere={() => openSheet({ existing: null })}
-              onAddOn={signInOn(null)}
+            <AddAccountMenu
+              provider={provider}
+              computers={addComputers}
+              accounts={where}
+              signIns={where?.signIns ?? null}
+              title="Add an account on"
+              note="The sign-in runs on the computer you pick. To put an account on more computers, use its list of computers."
+              onPick={addOn}
             />
           </>
         }
@@ -561,7 +579,7 @@ export function ProviderAccountsPanel({
           </div>
         ) : null}
 
-        {showSmartBalance || showAutoStart ? (
+        {routing && (showSmartBalance || showAutoStart) ? (
           <div
             style={{
               display: "flex",
@@ -575,8 +593,8 @@ export function ProviderAccountsPanel({
               background: COLORS.recessedBg,
             }}
           >
-            {place === "everywhere" ? (
-              <span style={{ fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textMuted }}>On this computer:</span>
+            {where ? (
+              <span style={{ fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textMuted }} data-ph-mask="">On {signInMachineWords(isThisMachine, machineName)}:</span>
             ) : null}
             {showSmartBalance ? (
               <RoutingSwitch

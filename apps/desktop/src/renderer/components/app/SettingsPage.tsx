@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft, HardDrives } from "@phosphor-icons/react";
 import { RemoteSettingsBanner } from "../settings/RemoteContextBadge";
-import { ADE_CLOUD_PLACE_ID, ProvidersPlaceProvider, SettingsMachineScopeProvider, type ProvidersPlace } from "../settings/SettingsMachineScope";
+import { ADE_CLOUD_PLACE_ID, PROVIDER_COMPUTER_PARAM, ProvidersPlaceProvider, SettingsMachineScopeProvider, type ProvidersPlace } from "../settings/SettingsMachineScope";
 import { useSettingsMachinePage } from "../settings/SettingsMachinesNav";
 import { SettingsMachinesContext, settingsMachineNames, type ProviderPageLink, type SettingsMachinesValue } from "../settings/machines/settingsMachinesContext";
 import { settingsProviderLabel } from "../settings/providers/providerLabels";
@@ -137,7 +137,7 @@ const FLASH_STYLES = (
 
 
 /** The params of one provider's page (`ProviderPageLink`, and the Custom providers link). */
-const PROVIDER_PAGE_PARAMS = ["provider", "harnesses", "from", "add", "account"] as const;
+const PROVIDER_PAGE_PARAMS = ["provider", "harnesses", "from", "add", "account", PROVIDER_COMPUTER_PARAM] as const;
 
 export function SettingsPage({
   active = true,
@@ -165,9 +165,6 @@ export function SettingsPage({
   const defaultMachineId = linkedEntryId && BOUND_MACHINE_ENTRY_IDS.has(linkedEntryId)
     ? (machines.find((machine) => machine.isActiveBinding)?.machineId ?? THIS_MACHINE_ID)
     : THIS_MACHINE_ID;
-  const selectedMachine: ProjectMachine | null = machinesEnabled
-    ? (machines.find((machine) => machine.machineId === (machineParam ?? defaultMachineId)) ?? machines[0] ?? null)
-    : null;
   // Machine-scoped settings write to the machine the active project tab is
   // bound to, so on web they exist only while one is open. The manifest is what
   // nav, search and the palette all consult, and it has no store of its own —
@@ -256,12 +253,20 @@ export function SettingsPage({
   // The machine the open page is about. Providers and Machines follow
   // `?machine=`; This computer's own pages (General, Appearance, Browser,
   // Apple devices, Advanced) are always This computer, whatever it says.
+  const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
+  // One provider's page is about every computer, and its scope is This
+  // computer's: a `?machine=` on it (an older link) is the computer its
+  // Details show, rewritten to `?on=` below, never the page's own machine.
+  // DAEX Cloud's page of a provider is a page of its own.
+  const pageMachineParam = section === "agents" && openProvider && machineParam !== ADE_CLOUD_PLACE_ID ? null : machineParam;
+  const selectedMachine: ProjectMachine | null = machinesEnabled
+    ? (machines.find((machine) => machine.machineId === (pageMachineParam ?? defaultMachineId)) ?? machines[0] ?? null)
+    : null;
   const thisMachine = machines.find((machine) => machine.machineId === THIS_MACHINE_ID) ?? null;
   const pageMachine: ProjectMachine | null = isThisComputerOnlyTab(section)
     ? (thisMachine ?? selectedMachine)
     : selectedMachine;
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
 
   // Opening bare `/settings` restores the last Settings page + sub-page the
   // person visited, unless a deeplink or caller asked for a specific target.
@@ -362,7 +367,6 @@ export function SettingsPage({
     // A provider's page belongs to the link that opened it.
     for (const name of PROVIDER_PAGE_PARAMS) nextParams.delete(name);
     if (page?.provider) nextParams.set("provider", page.provider);
-    if (page?.from) nextParams.set("from", page.from);
     if (page?.addAccount) nextParams.set("add", "1");
     // So does one integration's page; a setting on one opens it by its hash.
     nextParams.delete("integration");
@@ -370,9 +374,21 @@ export function SettingsPage({
     // The machine travels with Machines pages only. Account and Project pages
     // have no machine, and a stale one in the URL would mislead the next link.
     // Appearance describes this computer's own screen, so it never carries one.
-    const targetMachine = isMachineSelectableSettingsTab(next)
+    let targetMachine = isMachineSelectableSettingsTab(next)
       ? (machineId === undefined ? nextParams.get("machine") : machineId)
       : null;
+    // One provider's page is every computer's: the machine is the one its
+    // Details show, and Back returns to what opened it. DAEX Cloud's page of
+    // a provider keeps its machine.
+    if (next === "agents" && page?.provider && machineId !== ADE_CLOUD_PLACE_ID) {
+      const picked = machineId ?? null;
+      if (picked) nextParams.set(PROVIDER_COMPUTER_PARAM, picked);
+      const from = page.from ?? (picked ? "machine" : null);
+      if (from) nextParams.set("from", from);
+      targetMachine = null;
+    } else if (page?.from) {
+      nextParams.set("from", page.from);
+    }
     // On Machines and Providers, This computer's own page needs its id;
     // elsewhere it is the default and stays out of the URL.
     // ADE Cloud is a place of Providers only, not a machine of any other page.
@@ -456,9 +472,10 @@ export function SettingsPage({
 
   // Providers with no machine is about every computer; `?machine=` is one
   // computer's own tools, and `?machine=ade-cloud` is ADE Cloud's. A machine
-  // this window doesn't know is never shown as another one.
-  const adeCloudPlace = section === "agents" && machinesEnabled && cloudEnabled && machineParam === ADE_CLOUD_PLACE_ID;
-  const machineNamed = machineParam != null && machines.some((machine) => machine.machineId === machineParam);
+  // this window doesn't know is never shown as another one. One provider's
+  // page is about every computer whatever `?machine=` says (`pageMachineParam`).
+  const adeCloudPlace = section === "agents" && machinesEnabled && cloudEnabled && pageMachineParam === ADE_CLOUD_PLACE_ID;
+  const machineNamed = pageMachineParam != null && machines.some((machine) => machine.machineId === pageMachineParam);
   const oneMachine = machines.every((machine) => machine.isThisMachine);
   const providersPlace: ProvidersPlace = section !== "agents" || !machinesEnabled
     ? "only"
@@ -469,7 +486,22 @@ export function SettingsPage({
   // and for the first list, so "one computer" is never a guess.
   const machinePending = section === "agents" && machinesEnabled && !adeCloudPlace
     && ((oneMachine && !machinesListed)
-      || (!machinesSettled && machineParam != null && machineParam !== ADE_CLOUD_PLACE_ID && !machineNamed));
+      || (!machinesSettled && pageMachineParam != null && pageMachineParam !== ADE_CLOUD_PLACE_ID && !machineNamed));
+
+  // An older link to one computer's page of a provider (`?machine=Y&provider=X`,
+  // from other screens and saved routes) opens the provider's one page with Y
+  // picked, and Back goes where that computer's page went back to. DAEX
+  // Cloud's page of a provider stays its own.
+  useEffect(() => {
+    if (!active || section !== "agents" || !openProvider || !machineParam || machineParam === ADE_CLOUD_PLACE_ID) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("machine");
+    if (!next.get(PROVIDER_COMPUTER_PARAM)) next.set(PROVIDER_COMPUTER_PARAM, machineParam);
+    const from = next.get("from");
+    if (from === "provider") next.delete("from");
+    else if (from !== "tools") next.set("from", "machine");
+    navigate({ pathname: location.pathname, search: `?${next.toString()}`, hash: location.hash }, { replace: true });
+  }, [active, location.hash, location.pathname, machineParam, navigate, openProvider, searchParams, section]);
 
   const hasProjectSidebar = useHasProjectSidebar();
 
@@ -503,16 +535,31 @@ export function SettingsPage({
     const next = new URLSearchParams(searchParams);
     for (const name of PROVIDER_PAGE_PARAMS) next.delete(name);
     if (section === "machines") next.delete("machine");
-    // One computer's AI tools, and DAEX Cloud's, go back to what opened them:
-    // that provider's page, the list of tools, or (a computer) its page.
     const from = searchParams.get("from");
-    if ((providersPlace === "computer" || providersPlace === "ade-cloud") && openProvider && from === "provider") {
-      next.set("provider", openProvider);
+    const picked = searchParams.get(PROVIDER_COMPUTER_PARAM);
+    if (providersPlace === "ade-cloud" && openProvider) {
+      // DAEX Cloud's page of a provider: back to the provider's own page that
+      // opened it, else to DAEX Cloud's list.
+      if (from === "provider") {
+        next.set("provider", openProvider);
+        next.delete("machine");
+      }
+    } else if (section === "agents" && openProvider) {
+      // One provider's page goes back to what opened it: a computer's list of
+      // AI tools, a computer's page, or the Providers list.
       next.delete("machine");
-    } else if (providersPlace === "computer" && (!openProvider || from !== "tools")) {
+      if (from === "tools" && picked) {
+        next.set("machine", picked);
+      } else if (from === "machine" && picked) {
+        next.set("tab", "machines");
+        next.set("machine", picked);
+        setSection("machines");
+      }
+    } else if (providersPlace === "computer") {
+      // One computer's AI tools go back to that computer's page.
       next.set("tab", "machines");
       setSection("machines");
-    } else if (providersPlace === "ade-cloud" && !openProvider) {
+    } else if (providersPlace === "ade-cloud") {
       next.delete("machine");
     }
     const search = next.toString();
