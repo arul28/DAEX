@@ -570,5 +570,4 @@ describe("ooxmlFailureMessage", () => {
     expect(ooxmlFailureMessage(unexpected)).not.toContain("Chat session");
     expect(ooxmlFailureMessage(unexpected).length).toBeGreaterThan(0);
   });
-
 });

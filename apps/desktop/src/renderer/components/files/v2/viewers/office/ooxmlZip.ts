@@ -25,9 +25,6 @@ import { retryableLoad } from "../../../../../lib/retryableLoad";
 import { OoxmlError } from "./ooxmlError";
 import { captureError } from "../../../../../../shared/sentry/capture";
 
-/** The async inflate's fallback is reported once per window: a broken worker fails every read. */
-let asyncInflateFallbackReported = false;
-
 /** Largest single entry this module will inflate (uncompressed). */
 const ZIP_MAX_ENTRY_BYTES = 24 * 1024 * 1024;
 
@@ -59,6 +56,9 @@ const ASYNC_INFLATE_STALL_MS = 15_000;
 
 /** Set once the worker inflate stalls; later reads go straight to the synchronous decoder. */
 let asyncInflateStalled = false;
+
+/** A worker fault is reported once per window: a broken worker fails every read. */
+let asyncInflateFaultReported = false;
 
 class InflateStalledError extends Error {
   constructor() {
@@ -324,22 +324,30 @@ export async function openOoxmlZip(bytes: Uint8Array): Promise<OoxmlZip> {
     } catch (err) {
       // Over the cap is an answer, not a worker fault.
       if (err instanceof OoxmlError && err.reason === "too-large") throw err;
-      if (err instanceof InflateStalledError) asyncInflateStalled = true;
-      if (!asyncInflateFallbackReported) {
-        asyncInflateFallbackReported = true;
+      const stalled = err instanceof InflateStalledError;
+      if (stalled) asyncInflateStalled = true;
+      const reportFault = () => {
+        if (asyncInflateFaultReported) return;
+        asyncInflateFaultReported = true;
         captureError(err, {
           fingerprint: ["files-office", "async-inflate-fallback"],
-          tags: { area: "files_office_viewer", stalled: String(err instanceof InflateStalledError) },
+          tags: { area: "files_office_viewer", stalled: String(stalled) },
           level: "warning",
           handled: true,
         });
-      }
+      };
+      // A stall is the worker's fault whatever the entry holds.
+      if (stalled) reportFault();
       // Once more on this thread, with only this read's charge given back
       // (other reads of the package keep theirs), so a worker fault never
       // shows as a broken file.
       budget.remaining += spent.bytes;
       if (!chargedBefore) budget.charged.delete(name);
-      return readEntryStreaming(fflate, bytes, name, maxBytes, budget, false);
+      const data = await readEntryStreaming(fflate, bytes, name, maxBytes, budget, false);
+      // Any other error is the worker's only if this thread reads the entry:
+      // a damaged entry fails here too.
+      reportFault();
+      return data;
     }
   }
 

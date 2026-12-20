@@ -83,18 +83,19 @@ export function getCachedFileContent(
 
 /**
  * The payload is the whole file, byte for byte, so comparing it compares the
- * file. Text decoded from another encoding is not: a lossy decode can map
- * different bytes to the same characters.
+ * file. A partial payload is not, nor is text decoded from another encoding:
+ * a lossy decode can map different bytes to the same characters.
  */
-function holdsWholeFile(content: FileContent): boolean {
+function comparesExactly(content: FileContent): boolean {
   return !content.contentOmitted && !content.isPartial && !content.textDecoding;
 }
 
 /**
  * Whether a re-read produced the same payload as one already held: the
- * fields a viewer renders and, for a payload that holds only part of the
- * file, when the file was last written. (A whole payload compares exactly,
- * so a save that left the cache with an older time still matches.)
+ * fields a viewer renders and, for a payload that does not compare exactly
+ * (partial or decoded), when the file was last written. (An exact payload
+ * needs no time, so a save that left the cache with an older time still
+ * matches.)
  */
 export function sameFileContent(a: FileContent, b: FileContent): boolean {
   return a.content === b.content
@@ -104,16 +105,16 @@ export function sameFileContent(a: FileContent, b: FileContent): boolean {
     && a.isBinary === b.isBinary
     && a.isPartial === b.isPartial
     && a.textDecoding === b.textDecoding
-    && ((holdsWholeFile(a) && holdsWholeFile(b)) || a.modifiedAtMs === b.modifiedAtMs);
+    && ((comparesExactly(a) && comparesExactly(b)) || a.modifiedAtMs === b.modifiedAtMs);
 }
 
 /**
  * Whether `sameFileContent` on this payload means the file is unchanged: it
- * holds the whole file, or the time it was written. A host too old to send
- * that time, with a payload that holds only part of the file, cannot tell.
+ * compares exactly, or carries the time it was written. A host too old to
+ * send that time, with a partial or decoded payload, cannot tell.
  */
 function provesUnchanged(content: FileContent): boolean {
-  return content.modifiedAtMs != null || holdsWholeFile(content);
+  return content.modifiedAtMs != null || comparesExactly(content);
 }
 
 export function primeFileContent(
@@ -158,6 +159,15 @@ function contentAcceptsTextUpdate(content: FileContent): boolean {
 }
 
 /**
+ * The payload after the editor wrote `text` (UTF-8) to disk, sizes included,
+ * so the watcher's re-read of that write compares equal and re-reads nothing.
+ */
+function withSavedText(content: FileContent, text: string): FileContent {
+  const size = new TextEncoder().encode(text).length;
+  return { ...content, content: text, size, totalSize: size };
+}
+
+/**
  * Sync the cached payload (and every mounted `useFileContent` state for the
  * same file) with text the editor just wrote to disk. Keeps clean-model reads
  * (markdown preview, CSV table, fallback saves) consistent with the last save
@@ -181,8 +191,7 @@ export function updateCachedFileContentText(
   }
   const existing = cache.get(key);
   if (existing && contentAcceptsTextUpdate(existing.content)) {
-    const updatedContent = { ...existing.content, content: text };
-    primeFileContent(scope, workspaceId, path, updatedContent);
+    primeFileContent(scope, workspaceId, path, withSavedText(existing.content, text));
   }
   for (const listener of savedTextListeners) listener(key, text);
 }
@@ -245,7 +254,7 @@ export function useFileContent(
         // saved text with pre-save bytes returned by the earlier read.
         const latestSaved = lastSavedByKey.get(key);
         const resolved = latestSaved && latestSaved.version !== savedVersionAtStart && contentAcceptsTextUpdate(content)
-          ? { ...content, content: latestSaved.text }
+          ? withSavedText(content, latestSaved.text)
           : content;
         primeFileContent(scopeKey, workspaceId, path, resolved);
         setState((prev) => {
@@ -276,7 +285,7 @@ export function useFileContent(
       if (updatedKey !== key) return;
       setState((prev) => (
         prev.status === "ready" && prev.key === key && contentAcceptsTextUpdate(prev.content)
-          ? { ...prev, content: { ...prev.content, content: text } }
+          ? { ...prev, content: withSavedText(prev.content, text) }
           : prev
       ));
     };

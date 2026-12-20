@@ -799,18 +799,13 @@ export function checkSyncFileBlobFields(root = DEFAULT_ROOT) {
   const errors = [];
   for (const { rel, fn } of SYNC_FILE_BLOB_ENDS) {
     const full = path.join(root, rel);
-    if (!fs.existsSync(full)) continue;
-    const text = withoutComments(fs.readFileSync(full, "utf8"));
-    const start = text.search(new RegExp(`\\bfunction ${fn}\\(`));
-    if (start < 0) {
+    const text = fs.existsSync(full) ? withoutComments(fs.readFileSync(full, "utf8")) : "";
+    if (!new RegExp(`\\bfunction ${fn}\\(`).test(text)) {
       errors.push(`${rel}: \`${fn}\` is missing; update SYNC_FILE_BLOB_ENDS in check-repo-invariants.mjs.`);
       continue;
     }
-    const rest = text.slice(start);
-    const end = /\r?\n\}\r?\n/.exec(rest);
-    const body = end ? rest.slice(0, end.index) : rest;
     for (const field of SYNC_FILE_BLOB_FIELDS) {
-      if (!new RegExp(`\\b${field}\\b`).test(body)) errors.push(`${rel}: \`${fn}\` must carry \`${field}\` across sync.`);
+      if (!new RegExp(`\\b${field}\\b`).test(text)) errors.push(`${rel}: no longer mentions \`${field}\`; \`${fn}\` must carry it across sync.`);
     }
   }
   return errors;

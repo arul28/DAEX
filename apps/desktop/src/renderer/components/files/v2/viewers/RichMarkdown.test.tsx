@@ -5,9 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { RichMarkdown, resolveMarkdownImageWorkspacePath } from "./RichMarkdown";
 import { buildHtmlPreviewDocument, HtmlViewer } from "./HtmlViewer";
 import type { ViewerProps } from "./types";
-import type { MonacoModelRegistry } from "../../monacoModelRegistry";
-import { createPinnedFilesApi, type PinnedFilesApi } from "../pinnedFilesApi";
-import type { OpenProjectBinding } from "../../../../../shared/types";
+import type { PinnedFilesApi } from "../pinnedFilesApi";
 
 // Mermaid lazy-imports inside the component; stub it so the spawned import
 // resolves immediately to a no-op renderer.
@@ -108,7 +106,6 @@ describe("RichMarkdown", () => {
       URL.revokeObjectURL = originalRevoke;
     }
   });
-
 });
 
 describe("resolveMarkdownImageWorkspacePath", () => {
@@ -128,30 +125,12 @@ describe("resolveMarkdownImageWorkspacePath", () => {
 });
 
 describe("HtmlViewer preview", () => {
-  const pin: OpenProjectBinding = { kind: "local", key: "local:/repo", rootPath: "/repo", displayName: "repo" };
-  function htmlProps(source: string): ViewerProps {
-    return {
-      files: createPinnedFilesApi(pin),
-      workspaceId: "workspace-a",
-      rootPath: "/repo",
-      pathPin: pin,
-      tab: {
-        id: "workspace-a::index.html",
-        workspaceId: "workspace-a",
-        laneId: "lane-a",
-        path: "index.html",
-        title: "index.html",
-        viewerKind: "html",
-        languageId: "html",
-        preview: false,
-        pinned: false,
-      },
-      content: { content: source, encoding: "utf-8", size: source.length, languageId: "html", isBinary: false },
-      readOnly: false,
-      theme: "dark",
-      registry: { isDirty: vi.fn(() => false), getValue: vi.fn(() => null) } as unknown as MonacoModelRegistry,
-    };
-  }
+  // The preview reads only these; source mode (Monaco) is stubbed above.
+  const htmlProps = (source: string) => ({
+    tab: { id: "index.html", title: "index.html" },
+    content: { content: source },
+    registry: { isDirty: () => false },
+  }) as unknown as ViewerProps;
 
   it("renders HTML in a lazy, fully sandboxed, no-referrer iframe", () => {
     render(<HtmlViewer {...htmlProps("<h1>Hello</h1>")} />);
