@@ -81,9 +81,16 @@ export function getCachedFileContent(
   return entry.content;
 }
 
+/** The payload is the whole file, so comparing it compares the file. */
+function holdsWholeFile(content: FileContent): boolean {
+  return !content.contentOmitted && !content.isPartial;
+}
+
 /**
  * Whether a re-read produced the same payload as one already held: the
- * fields a viewer renders, and when the file was last written.
+ * fields a viewer renders and, for a payload that holds only part of the
+ * file, when the file was last written. (A whole payload compares exactly,
+ * so a save that left the cache with an older time still matches.)
  */
 export function sameFileContent(a: FileContent, b: FileContent): boolean {
   return a.content === b.content
@@ -93,7 +100,7 @@ export function sameFileContent(a: FileContent, b: FileContent): boolean {
     && a.isBinary === b.isBinary
     && a.isPartial === b.isPartial
     && a.textDecoding === b.textDecoding
-    && a.modifiedAtMs === b.modifiedAtMs;
+    && ((holdsWholeFile(a) && holdsWholeFile(b)) || a.modifiedAtMs === b.modifiedAtMs);
 }
 
 /**
@@ -102,7 +109,7 @@ export function sameFileContent(a: FileContent, b: FileContent): boolean {
  * that time, with a payload that holds only part of the file, cannot tell.
  */
 function provesUnchanged(content: FileContent): boolean {
-  return content.modifiedAtMs != null || (!content.contentOmitted && !content.isPartial);
+  return content.modifiedAtMs != null || holdsWholeFile(content);
 }
 
 export function primeFileContent(

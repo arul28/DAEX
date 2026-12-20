@@ -141,7 +141,9 @@ export function ViewerHost(props: ViewerHostProps) {
   // would rebuild the shared code editor on every tab switch.
   const decoding = contentState.content.textDecoding;
   return (
-    <ViewerCrashBoundary resetKey={`${tab.id}:${reloadToken}`} title={tab.title} kind={kind}>
+    // Reset when new content lands, not when a reload starts: until then the
+    // old content is still what would draw.
+    <ViewerCrashBoundary resetKey={`${tab.id}:${contentState.revision}`} title={tab.title} kind={kind}>
       <div className="flex h-full min-h-0 flex-col">
         {decoding ? (
           <div className="shrink-0 px-3 pt-2">
