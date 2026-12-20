@@ -1466,6 +1466,7 @@ const TOOL_SPECS: ToolSpec[] = [
         prId: { type: "string", minLength: 1 },
         body: { type: "string" },
         allowEmpty: { type: "boolean" },
+        preserveManagedBlocks: { type: "boolean" },
       }
     }
   },
@@ -11378,7 +11379,9 @@ async function runTool(args: {
     if (!body.trim() && toolArgs.allowEmpty !== true) {
       throw new Error("Refusing to clear the PR description. Pass allowEmpty: true to clear it.");
     }
-    await requirePrService(runtime).updateBody({ prId, body });
+    await requirePrService(runtime).updateBody({
+      prId, body, preserveManagedBlocks: toolArgs.allowEmpty !== true && toolArgs.preserveManagedBlocks !== false,
+    });
     return { success: true, prId };
   }
 

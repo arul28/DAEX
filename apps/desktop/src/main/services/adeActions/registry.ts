@@ -547,7 +547,7 @@ function requireWebhooks(runtime: AdeRuntime) {
 
 /** ADE Cloud as a rule's home needs the account to have it: refused here, as the editor hides the choice. */
 async function requireAdeCloudHome(runtime: AdeRuntime): Promise<void> {
-  if (!(await cloudAccessEnabled(cloudAccessDeps(runtime)))) throw new Error(ADE_CLOUD_HOME_UNAVAILABLE);
+  if (!(await cloudAccessEnabled(cloudAccessDeps(runtime)))) throw new AdeExpectedError(ADE_CLOUD_HOME_UNAVAILABLE, "user");
 }
 
 function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainService | null {
@@ -649,7 +649,7 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
         // Nothing saved: the URL must not linger as an orphan.
         await webhooks.retireEndpoint(endpoint.hookId).catch(() => false);
         const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`The webhook automation was not saved: ${message}`);
+        throw carryExpected(error, new Error(`The webhook automation was not saved: ${message}`));
       }
       // The rule and URL exist from here on, so describing them must not fail
       // the call: a retry would make a second of each. The URL read back falls
@@ -676,12 +676,12 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
     },
     webhookRetire: async ({ hookId }) => {
       const id = hookId?.trim();
-      if (!id) throw new Error("hookId is required (wh-…).");
+      if (!id) throw new AdeExpectedError("hookId is required (wh-…).", "user");
       const stillUsedBy = automationService.list()
         .filter((rule) => webhookTriggersOf(rule).some((trigger) => trigger.hookId === id))
         .map((rule) => rule.name);
       if (stillUsedBy.length) {
-        throw new Error(`Still used by ${stillUsedBy.join(", ")}. Delete or change that automation first; deleting it retires the URL.`);
+        throw new AdeExpectedError(`Still used by ${stillUsedBy.join(", ")}. Delete or change that automation first; deleting it retires the URL.`, "user");
       }
       return { hookId: id, retired: await requireWebhooks(runtime).retireEndpoint(id), stillUsedBy };
     },
@@ -2603,15 +2603,21 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
     setSessionStatusNote: (args?: unknown) => {
       const record = readObjectActionArg(args, "session.setSessionStatusNote");
       const sessionId = requireCallerSessionId(record.sessionId);
-      if (typeof record.note !== "string") {
-        throw new Error("setSessionStatusNote requires a string `note` field.");
+      const quiet = record.quietReport === true;
+      const note = record.note;
+      if (typeof note !== "string" && !(quiet && note === undefined)) {
+        throw new AdeExpectedError("setSessionStatusNote requires a string `note` field.", "user");
       }
-      if (!sessionService.setStatusNote(sessionId, record.note || null)) {
+      if (typeof note === "string" && (!quiet || note.trim()) && !sessionService.setStatusNote(sessionId, note || null)) {
         throw new AdeExpectedError(`Session '${sessionId}' was not found.`, "user");
       }
-      const quietReportRequested = runtime.agentChatService?.requestQuietReport?.(sessionId, record.quietReport === true) ?? false;
-      if (record.quietReport === true) {
-        return { ok: true, sessionId, quietReportRequested };
+      const outcome = runtime.agentChatService?.requestQuietReport?.(sessionId, quiet)
+        ?? { armed: false, reason: "unavailable" };
+      if (quiet) {
+        return {
+          ok: true, sessionId, quietReportRequested: true, quietReportArmed: outcome.armed,
+          ...(outcome.reason ? { quietReportReason: outcome.reason } : {}),
+        };
       }
       return { ok: true, sessionId };
     },
@@ -4951,7 +4957,7 @@ function buildExternalSessionsDomainService(runtime: AdeRuntime): OpaqueService 
  */
 
 /** What `project_secret.exec` reads; the RPC server stamps `chatSessionId` and `calledBy`. */
-const PROJECT_SECRET_EXEC_KEYS: ReadonlySet<string> = new Set(["command", "cwd", "names", "timeoutMs", "chatSessionId", "calledBy"]);
+const PROJECT_SECRET_EXEC_KEYS: ReadonlySet<string> = new Set(["command", "cwd", "names", "stdin", "timeoutMs", "chatSessionId", "calledBy"]);
 
 function buildProjectSecretDomainService(runtime: AdeRuntime): OpaqueService | null {
   const projectSecretService = runtime.projectSecretService;
@@ -4976,6 +4982,9 @@ function buildProjectSecretDomainService(runtime: AdeRuntime): OpaqueService | n
       if (unknownKeys.length) {
         throw new AdeExpectedError(`secrets exec: unknown field ${unknownKeys.join(", ")}. Pick secrets with names (--env NAME).`, "user");
       }
+      if (input.stdin !== undefined && typeof input.stdin !== "string") {
+        throw new AdeExpectedError("secrets exec stdin must be text.", "user");
+      }
       const command = Array.isArray(input.command) ? input.command.filter((part): part is string => typeof part === "string") : [];
       const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : runtime.projectRoot;
       const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch((error: unknown) => {
@@ -4997,6 +5006,7 @@ function buildProjectSecretDomainService(runtime: AdeRuntime): OpaqueService | n
         cwd,
         allowedRoots: [runtime.projectRoot, ...lanes.map((lane) => lane.worktreePath).filter(Boolean)],
         secrets: chosen,
+        stdin: input.stdin,
         timeoutMs: typeof input.timeoutMs === "number" ? input.timeoutMs : undefined,
       }).catch((error: unknown) => {
         capturePasswordsAnalytics({ analytics: runtime.productAnalyticsService, surface: "api", action: "secrets_exec", outcome: "failed" });

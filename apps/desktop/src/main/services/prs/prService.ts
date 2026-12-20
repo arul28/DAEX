@@ -223,6 +223,7 @@ import {
   ensureGitHubPrReferences,
   type GitHubPrIssueReference,
 } from "../../../shared/githubMagicWords";
+import { preservePrBodyManagedBlocks } from "../../../shared/prBodyBotSections";
 import { ensureAdeDeeplinkFooter } from "../../../shared/adeDeeplinkFooter";
 import { createShellPrBodyRepair, type ShellPrBodyRepairArgs, type ShellPrBodyRepairResult } from "./prShellBodyRepair";
 import { ensureAdePrTranscriptGistLinks, hasAdePrTranscriptGistLinks, type AdePrTranscriptGistLink } from "../../../shared/adePrTranscriptGists";
@@ -2802,7 +2803,7 @@ export function createPrService({
       throw new AdeExpectedError("invalid_argument: prId is required.", "user");
     }
     const id = prId.trim();
-    if (!parseSyntheticGithubPrId(id) && !/^#?\d+$/.test(id)) return id;
+    if (!parseSyntheticGithubPrId(id) && !/^#?\d+$/.test(id) && !/^[a-z][\w+.-]*:\/\//i.test(id)) return id;
     const coords = await projectPrCoords(id);
     if (!coords) throw new AdeExpectedError("Cannot verify this PR against the project's GitHub repository.", "user");
     return syntheticGithubPrId(coords);
@@ -2819,6 +2820,13 @@ export function createPrService({
     repoName: target.repo.name,
     githubPrNumber: target.prNumber,
   });
+
+  // Validate locators before looking up rows: another repository can have
+  // the same PR number. A local row id still resolves without a GitHub call.
+  const resolveReadPrTarget = async (prId: string) => {
+    const target = await resolvePrTarget(prId);
+    return { ...target, coords: coordsFromTarget(target) };
+  };
 
   /**
    * Post-mutation bookkeeping. A mapped PR re-reads its row and opens a hot
@@ -6370,6 +6378,27 @@ export function createPrService({
     }
   };
 
+  // Read fresh text before replacing it. A spent REST quota must still
+  // allow the same GraphQL path as the write. Preservation is best effort.
+  const readBodyForReplacement = async ({ repo, prNumber }: { repo: GitHubRepoRef; prNumber: number }): Promise<string> => {
+    try {
+      const { data } = await githubService.apiRequest<{ body: string | null }>({
+        method: "GET", path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`,
+      });
+      return data.body ?? "";
+    } catch (error) {
+      if (isGithubRateLimitFailure(error) && isGithubPrimaryRateLimitError(error)) {
+        const data = await graphqlRequest<{ repository?: { pullRequest?: { body?: string | null } | null } | null }>(
+          `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ body } } }`,
+          { owner: repo.owner, name: repo.name, number: prNumber },
+          { repo },
+        );
+        return data.repository?.pullRequest?.body ?? "";
+      }
+      throw error;
+    }
+  };
+
   /** Draft and auto-merge mutations take the PR's GraphQL node id, not its number. */
   const fetchPullRequestNodeId = async (target: { repo: GitHubRepoRef; prNumber: number }): Promise<string> => {
     const data = await graphqlRequest<{ repository?: { pullRequest?: { id?: unknown } | null } | null }>(
@@ -7801,26 +7830,10 @@ export function createPrService({
     githubPrNumber: Number(row.github_pr_number),
   });
 
-  const getChecks = async (prId: string): Promise<PrCheck[]> => {
-    const synthetic = parseSyntheticGithubPrId(prId);
-    if (synthetic) return await getChecksByCoords(synthetic);
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
-    return await getChecksByCoords(coordsFromRow(row));
-  };
-
   const getReviewsByCoords = async (coords: PrGithubCoords): Promise<PrReview[]> => {
     const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
     const prNumber = Number(coords.githubPrNumber);
     return rememberActivityInput("reviews", repo, prNumber, await fetchReviews(repo, prNumber));
-  };
-
-  const getReviews = async (prId: string): Promise<PrReview[]> => {
-    const synthetic = parseSyntheticGithubPrId(prId);
-    if (synthetic) return await getReviewsByCoords(synthetic);
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
-    return await getReviewsByCoords(coordsFromRow(row));
   };
 
   const getCommentsByCoords = async (coords: PrGithubCoords, strict = false): Promise<PrComment[]> => {
@@ -7860,14 +7873,6 @@ export function createPrService({
     return rememberActivityInput("comments", repo, prNumber, hydrated);
   };
 
-  const getComments = async (prId: string): Promise<PrComment[]> => {
-    const synthetic = parseSyntheticGithubPrId(prId);
-    if (synthetic) return await getCommentsByCoords(synthetic);
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
-    return await getCommentsByCoords(coordsFromRow(row));
-  };
-
   /**
    * Coordinate-based PR detail fetch. `prId` is the synthetic id the renderer
    * uses to key the row in `PrDetail.prId` — it has no DB row. We never call
@@ -7905,9 +7910,9 @@ export function createPrService({
     return (await getGithubPullDetailByCoords(coords, prId)).detail;
   };
 
-  const getDetailSnapshot = async (prId: string): Promise<PrDetail> => {
-    const row = requireRow(prId);
-    const detail = await getDetailSnapshotByCoords(coordsFromRow(row), prId);
+  const getDetailSnapshot = async (coords: PrGithubCoords, row: PullRequestRow | null): Promise<PrDetail> => {
+    const detail = await getDetailSnapshotByCoords(coords, row?.id ?? syntheticGithubPrId(coords));
+    if (!row) return detail;
     return {
       ...detail,
       baseBranch: detail.baseBranch ?? row.base_branch,
@@ -7933,17 +7938,12 @@ export function createPrService({
     }));
   };
 
-  const getFilesSnapshot = async (prId: string): Promise<PrFile[]> => {
-    const row = requireRow(prId);
-    return await getFilesSnapshotByCoords(coordsFromRow(row));
-  };
-
   const getReviewSnapshot = async (prId: string): Promise<PrReviewSnapshot> => {
     const row = requireRow(prId);
     const repo = repoFromRow(row);
     const [pr, files] = await Promise.all([
       fetchPr(repo, Number(row.github_pr_number)),
-      getFilesSnapshot(prId),
+      getFilesSnapshotByCoords(coordsFromRow(row)),
     ]);
 
     return {
@@ -8269,11 +8269,6 @@ export function createPrService({
       ...commit,
       checkStatus: results[i] ?? "none",
     }));
-  };
-
-  const getCommitsSnapshot = async (prId: string): Promise<PrCommit[]> => {
-    const row = requireRow(prId);
-    return await getCommitsSnapshotByCoords(coordsFromRow(row));
   };
 
   /**
@@ -8973,13 +8968,13 @@ export function createPrService({
     const row = requireRow(prId);
     const coords = coordsFromRow(row);
     const [detail, status, checks, reviews, comments, files, commits] = await Promise.allSettled([
-      getDetailSnapshot(prId),
+      getDetailSnapshot(coords, row),
       computeStatus(rowToSummary(row)),
-      getChecks(prId),
-      getReviews(prId),
+      getChecksByCoords(coords),
+      getReviewsByCoords(coords),
       getCommentsByCoords(coords, true),
-      getFilesSnapshot(prId),
-      getCommitsSnapshot(prId),
+      getFilesSnapshotByCoords(coords),
+      getCommitsSnapshotByCoords(coords),
     ]);
     // Only overwrite columns whose fetch succeeded so a transient GitHub
     // failure never wipes an existing cached description, files, or checks.
@@ -9193,6 +9188,15 @@ export function createPrService({
       path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/labels`,
       body: { labels },
     });
+
+  const requirePrLabels = (input: string[]): string[] => {
+    if (!Array.isArray(input) || input.some((label) => typeof label !== "string")) {
+      throw new AdeExpectedError("Labels must be an array of names.", "user");
+    }
+    const labels = [...new Set(input.map((label) => label.trim()).filter(Boolean))];
+    if (!labels.length) throw new AdeExpectedError("At least one label is required.", "user");
+    return labels;
+  };
 
   /**
    * After GitHub took a label change. A label-only change is not a material
@@ -12080,21 +12084,18 @@ export function createPrService({
   };
 
   const getPrHealth = async (prId: string): Promise<PrHealth> => {
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
-
-    const summary = rowToSummary(row);
-    const status = await computeStatus(summary);
-
-    let analysis: PrConflictAnalysis | null = null;
-    try { analysis = await getConflictAnalysis(prId); } catch { /* skip */ }
-
+    const { row, coords } = await resolveReadPrTarget(prId);
+    const status = row ? await computeStatus(rowToSummary(row)) : await getStatusByCoords(coords);
+    const analysis = row ? await getConflictAnalysis(row.id).catch((error) => {
+      logger.warn("prs.health_conflict_analysis_failed", { prId: row.id, error: getErrorMessage(error) });
+      return null;
+    }) : null;
     return {
-      prId,
-      laneId: row.lane_id,
-      state: summary.state,
-      checksStatus: summary.checksStatus,
-      reviewStatus: summary.reviewStatus,
+      prId: status.prId,
+      laneId: row?.lane_id ?? "",
+      state: status.state,
+      checksStatus: status.checksStatus,
+      reviewStatus: status.reviewStatus,
       conflictAnalysis: analysis,
       rebaseNeeded: (status.behindBaseBy ?? 0) > 0,
       behindBy: status.behindBaseBy ?? 0,
@@ -12366,20 +12367,19 @@ export function createPrService({
   };
 
   const loadDetailBundle = async (prId: string): Promise<PrDetailBundle> => {
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
+    const { row, coords } = await resolveReadPrTarget(prId);
     const [statusResult, checksResult, reviewsResult, commentsResult] = await Promise.allSettled([
-      computeStatus(rowToSummary(row)),
-      getChecks(prId),
-      getReviews(prId),
-      getComments(prId),
+      row ? computeStatus(rowToSummary(row)) : getStatusByCoords(coords),
+      getChecksByCoords(coords),
+      getReviewsByCoords(coords),
+      getCommentsByCoords(coords),
     ]);
     const status = statusResult.status === "fulfilled" ? statusResult.value : null;
     const checks = checksResult.status === "fulfilled" ? checksResult.value : [];
     const reviews = reviewsResult.status === "fulfilled" ? reviewsResult.value : [];
     const comments = commentsResult.status === "fulfilled" ? commentsResult.value : [];
-    upsertSnapshotRow({
-      prId,
+    if (row) upsertSnapshotRow({
+      prId: row.id,
       ...(statusResult.status === "fulfilled" ? { status } : {}),
       ...(checksResult.status === "fulfilled" ? { checks } : {}),
       ...(reviewsResult.status === "fulfilled" ? { reviews } : {}),
@@ -12787,28 +12787,30 @@ export function createPrService({
     },
 
     async getStatus(prId: string): Promise<PrStatus> {
-      const row = getRow(prId);
-      if (!row) throw new Error(`PR not found: ${prId}`);
-      const status = await computeStatus(rowToSummary(row));
-      upsertSnapshotRow({ prId, status });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const status = row ? await computeStatus(rowToSummary(row)) : await getStatusByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, status });
       return status;
     },
 
     async getChecks(prId: string): Promise<PrCheck[]> {
-      const checks = await getChecks(prId);
-      if (!parseSyntheticGithubPrId(prId)) upsertSnapshotRow({ prId, checks });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const checks = await getChecksByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, checks });
       return checks;
     },
 
     async getComments(prId: string): Promise<PrComment[]> {
-      const comments = await getComments(prId);
-      if (!parseSyntheticGithubPrId(prId)) upsertSnapshotRow({ prId, comments });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const comments = await getCommentsByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, comments });
       return comments;
     },
 
     async getReviews(prId: string): Promise<PrReview[]> {
-      const reviews = await getReviews(prId);
-      if (!parseSyntheticGithubPrId(prId)) upsertSnapshotRow({ prId, reviews });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const reviews = await getReviewsByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, reviews });
       return reviews;
     },
 
@@ -12817,9 +12819,8 @@ export function createPrService({
     },
 
     async getReviewThreads(prId: string): Promise<PrReviewThread[]> {
-      const row = requireRow(prId);
-      const repo = repoFromRow(row);
-      return await fetchReviewThreadsWhileQuiet(repo, Number(row.github_pr_number));
+      const { repo, prNumber } = await resolveReadPrTarget(prId);
+      return await fetchReviewThreadsWhileQuiet(repo, prNumber);
     },
 
     async updateDescription(args: UpdatePrDescriptionArgs): Promise<void> {
@@ -13350,28 +13351,29 @@ export function createPrService({
     // ------------------------------------------------------------------
 
     async getDetail(prId: string): Promise<PrDetail> {
-      const detail = await getDetailSnapshot(prId);
-      upsertSnapshotRow({ prId, detail });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const detail = await getDetailSnapshot(coords, row);
+      if (row) upsertSnapshotRow({ prId: row.id, detail });
       return detail;
     },
 
     async getFiles(prId: string): Promise<PrFile[]> {
-      const files = await getFilesSnapshot(prId);
-      upsertSnapshotRow({ prId, files });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const files = await getFilesSnapshotByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, files });
       return files;
     },
 
     async getCommits(prId: string): Promise<PrCommit[]> {
-      const commits = await getCommitsSnapshot(prId);
-      upsertSnapshotRow({ prId, commits });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const commits = await getCommitsSnapshotByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, commits });
       return commits;
     },
 
     async getActionRuns(prId: string): Promise<PrActionRun[]> {
-      const synthetic = parseSyntheticGithubPrId(prId);
-      if (synthetic) return await getActionRunsByCoords(synthetic);
-      const row = requireRow(prId);
-      return await getActionRunsByCoords(coordsFromRow(row));
+      const { coords } = await resolveReadPrTarget(prId);
+      return await getActionRunsByCoords(coords);
     },
 
     /**
@@ -13489,25 +13491,8 @@ export function createPrService({
     },
 
     async getActivity(prId: string): Promise<PrActivityEvent[]> {
-      const row = requireRow(prId);
-      const repo = repoFromRow(row);
-      const prNumber = Number(row.github_pr_number);
-
-      // Same reuse as the coords path: the comments/reviews/checks RPCs this
-      // detail open already issued publish their results for the feed to read.
-      const [comments, reviews, checks, timelineEvents] = await Promise.all([
-        recallActivityInput<PrComment[]>("comments", repo, prNumber)
-          ?? getComments(prId).catch(() => [] as PrComment[]),
-        recallActivityInput<PrReview[]>("reviews", repo, prNumber)
-          ?? getReviews(prId).catch(() => [] as PrReview[]),
-        recallActivityInput<PrCheck[]>("checks", repo, prNumber)
-          ?? getChecks(prId).catch(() => [] as PrCheck[]),
-        fetchAllPages<any>({
-          path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/timeline`
-        }).catch(() => [] as any[])
-      ]);
-
-      return buildActivityEvents(comments, reviews, checks, timelineEvents);
+      const { coords } = await resolveReadPrTarget(prId);
+      return await getActivityByCoords(coords);
     },
 
     async getActivityByGithub(input: PrGithubCoords): Promise<PrActivityEvent[]> {
@@ -13651,9 +13636,8 @@ export function createPrService({
     },
 
     async getDeployments(prId: string): Promise<PrDeployment[]> {
-      const row = requireRow(prId);
-      const repo = repoFromRow(row);
-      const pr = await fetchPr(repo, Number(row.github_pr_number));
+      const { repo, prNumber } = await resolveReadPrTarget(prId);
+      const pr = await fetchPr(repo, prNumber);
       const headSha = asString(pr?.head?.sha);
       if (!headSha) return [];
       const { data } = await githubService.apiRequest<any[]>({
@@ -13715,7 +13699,15 @@ export function createPrService({
 
     async updateBody(args: UpdatePrBodyArgs): Promise<void> {
       const target = await resolvePrTarget(args.prId);
-      await patchPullRequestText(target, { body: args.body });
+      let body = args.body;
+      if (args.preserveManagedBlocks) {
+        const current = await readBodyForReplacement(target).catch((error) => {
+          logger.warn("prs.managed_blocks_read_failed", { prNumber: target.prNumber, error: getErrorMessage(error) });
+          return "";
+        });
+        body = preservePrBodyManagedBlocks(current, body);
+      }
+      await patchPullRequestText(target, { body });
       await refreshAfterSavedTextEdit(target);
     },
 
@@ -13731,11 +13723,36 @@ export function createPrService({
 
     /** Adds labels and keeps the ones already there (GitHub's add, not a read-then-replace). */
     async addLabels(args: SetPrLabelsArgs): Promise<void> {
-      const labels = [...new Set((Array.isArray(args.labels) ? args.labels : []).map((label) => String(label).trim()).filter(Boolean))];
-      if (!labels.length) throw new Error("At least one label is required.");
+      const labels = requirePrLabels(args.labels);
       const target = await resolvePrTarget(args.prId);
       await postPrLabels(target.repo, target.prNumber, labels);
       await afterLabelWrite(target);
+    },
+
+    async removeLabels(args: SetPrLabelsArgs): Promise<void> {
+      const labels = requirePrLabels(args.labels);
+      // URL parsers normalize dot segments, potentially deleting every label.
+      if (labels.some((label) => label === "." || label === "..")) {
+        throw new AdeExpectedError("Cannot remove a dot path segment as a label.", "user");
+      }
+      const target = await resolvePrTarget(args.prId);
+      const { repo, prNumber } = target;
+      // Each DELETE is independent. A later failure must not leave
+      // earlier removals hidden behind the cached snapshot.
+      try {
+        for (const label of labels) {
+          try {
+            await githubService.apiRequest({
+              method: "DELETE",
+              path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/labels/${encodeURIComponent(label)}`,
+            });
+          } catch (error) {
+            if ((error as { status?: number } | null)?.status !== 404) throw error;
+          }
+        }
+      } finally {
+        await afterLabelWrite(target);
+      }
     },
 
     async requestReviewers(args: RequestPrReviewersArgs): Promise<void> {

@@ -1427,6 +1427,7 @@ export type UpdatePrTitleArgs = {
 };
 
 export type UpdatePrBodyArgs = {
+  preserveManagedBlocks?: boolean;
   prId: string;
   body: string;
 };

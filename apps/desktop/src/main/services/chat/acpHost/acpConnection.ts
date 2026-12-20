@@ -124,7 +124,7 @@ export function acpAgentErrorText(input: unknown): string {
 
 /** The connection went away before the request settled. */
 export class AcpConnectionClosedError extends Error {
-  constructor(reason: string) {
+  constructor(reason: string, readonly intentional = false) {
     super(`ACP connection closed: ${reason}`);
     this.name = "AcpConnectionClosedError";
   }
@@ -213,7 +213,7 @@ export type AcpConnection = {
   onExit(handler: (exit: AcpConnectionExit) => void): () => void;
   /** Resolves when the process has actually gone. */
   waitForExit(): Promise<AcpConnectionExit>;
-  dispose(reason: string, options?: { immediate?: boolean }): void;
+  dispose(reason: string, options?: { immediate?: boolean; intentional?: boolean }): void;
 };
 
 /**
@@ -808,7 +808,7 @@ export function createAcpConnection(args: CreateAcpConnectionArgs): AcpConnectio
         logEvent("info", "agent_chat.acp_dispose", { reason, immediate });
         for (const [, waiter] of pending) {
           if (waiter.timer) clearTimeout(waiter.timer);
-          waiter.reject(new AcpConnectionClosedError(reason));
+          waiter.reject(new AcpConnectionClosedError(reason, options?.intentional ?? true));
         }
         pending.clear();
         try {

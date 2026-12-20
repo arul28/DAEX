@@ -1,3 +1,4 @@
+import { AdeExpectedError } from "../../../shared/expectedError";
 import type {
   AutomationRule,
   AutomationRuleHome,
@@ -216,14 +217,14 @@ export function createAutomationRuleAccountSync(args: {
       home = { kind: "cloud", deviceId: ADE_CLOUD_HOME_DEVICE_ID, name: ADE_CLOUD_HOME_NAME, chosenAt: new Date(now()).toISOString(), checkout: null };
     } else if (requested === "this-computer") {
       home = store.thisComputerHome();
-      if (!home) throw new Error("This computer is still being identified. Try again in a moment.");
+      if (!home) throw new AdeExpectedError("This computer is still being identified. Try again in a moment.", "environment");
     } else {
       home = args.coerceHome({ ...requested, chosenAt: new Date(now()).toISOString() }) ?? null;
-      if (!home) throw new Error("A rule's computer needs a device id and a name.");
+      if (!home) throw new AdeExpectedError("A rule's computer needs a device id and a name.", "user");
       // The checkout on another computer is that computer's to claim.
       home = { ...home, checkout: home.deviceId === store.thisDeviceId() ? store.checkout : null };
     }
-    if (!home) throw new Error("A rule's computer needs a device id and a name.");
+    if (!home) throw new AdeExpectedError("A rule's computer needs a device id and a name.", "user");
     // Choosing the same computer again keeps the home as it is, wait
     // included: dropping an active handover would let it start before the
     // old home's lease runs out.
@@ -548,7 +549,7 @@ export function createAutomationRuleAccountSync(args: {
     ): { handled: true } | { handled: false; keepHome?: AutomationRuleHome } {
       const existing = accountRule(saved.id);
       if (existing?.needsNewerAde) {
-        throw new Error(`'${existing.rule.name ?? saved.id}' was made with a newer ${BRAND.NAME}. Update ${BRAND.NAME} on this computer to change it.`);
+        throw new AdeExpectedError(`'${existing.rule.name ?? saved.id}' was made with a newer ${BRAND.NAME}. Update ${BRAND.NAME} on this computer to change it.`, "environment");
       }
       // ADE Cloud as the home (asked for now, or kept): the rule must be one its server can run.
       const toCloud = options.home === "ade-cloud" || (typeof options.home === "object" && isAdeCloudHome(options.home));
@@ -556,19 +557,19 @@ export function createAutomationRuleAccountSync(args: {
       let rule = saved;
       if (toCloud || staysOnCloud) {
         if (isChatScopedAutomationRule(saved)) {
-          throw new Error(`This rule belongs to one chat, which lives on its computer, so it can't run on ${BRAND.CLOUD_NAME}.`);
+          throw new AdeExpectedError(`This rule belongs to one chat, which lives on its computer, so it can't run on ${BRAND.CLOUD_NAME}.`, "user");
         }
-        if (!store.scope()) throw new Error(`Only a rule in a repository with a GitHub remote can run on ${BRAND.CLOUD_NAME}.`);
+        if (!store.scope()) throw new AdeExpectedError(`Only a rule in a repository with a GitHub remote can run on ${BRAND.CLOUD_NAME}.`, "user");
         rule = forCloudHome(saved);
         const problem = automationCloudHomeProblem(rule);
-        if (problem) throw new Error(problem);
-        if (!store.signedIn()) throw new Error(`Sign in to ${BRAND.NAME} to run this automation on ${BRAND.CLOUD_NAME}.`);
+        if (problem) throw new AdeExpectedError(problem, "user");
+        if (!store.signedIn()) throw new AdeExpectedError(`Sign in to ${BRAND.NAME} to run this automation on ${BRAND.CLOUD_NAME}.`, "user");
       }
       if (isChatScopedAutomationRule(rule) || !store.scope()) return { handled: false };
       const fileCopy = args.readFileRules().find((entry) => entry.id === rule.id);
       if (belongsToAnotherAccount(rule.id)) {
         // Saved for another account: it stays here until that account is back.
-        if (options.home) throw new Error(`This automation belongs to another ${BRAND.NAME} account. Sign in to that account to change which computer runs it.`);
+        if (options.home) throw new AdeExpectedError(`This automation belongs to another ${BRAND.NAME} account. Sign in to that account to change which computer runs it.`, "user");
         return { handled: false, keepHome: fileCopy?.home };
       }
       // A rule bound for ADE Cloud is never kept in the file: there it would run on this computer.
@@ -596,13 +597,13 @@ export function createAutomationRuleAccountSync(args: {
       }
       if (!fitsInAccount(content(rule))) {
         const size = Math.ceil((JSON.stringify(content(rule)) ?? "").length / 1000);
-        throw new Error(`This automation is too large to follow your ${BRAND.NAME} account (${size} KB; the limit is 16 KB). Shorten its prompt or steps.`);
+        throw new AdeExpectedError(`This automation is too large to follow your ${BRAND.NAME} account (${size} KB; the limit is 16 KB). Shorten its prompt or steps.`, "user");
       }
       const currentHome = existing.rule.home;
       const requestedHome = options.home ? resolveHome(options.home, currentHome) : null;
       if (!store.signedIn()) {
         if (requestedHome && requestedHome.deviceId !== currentHome?.deviceId) {
-          throw new Error(`Sign in to ${BRAND.NAME} to change which computer runs this automation.`);
+          throw new AdeExpectedError(`Sign in to ${BRAND.NAME} to change which computer runs this automation.`, "user");
         }
         // Kept here with its home until sign-in; the home keeps running the
         // last synced version meanwhile.
@@ -645,7 +646,7 @@ export function createAutomationRuleAccountSync(args: {
       });
       if (!inAccount) return undefined;
       if (!store.remove(ruleId)) {
-        throw new Error(`This automation follows your ${BRAND.NAME} account. Sign in to ${BRAND.NAME} to delete it.`);
+        throw new AdeExpectedError(`This automation follows your ${BRAND.NAME} account. Sign in to ${BRAND.NAME} to delete it.`, "user");
       }
       store.dropPending([ruleId]);
       store.clearOfflineSave([ruleId]);

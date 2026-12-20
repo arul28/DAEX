@@ -171,7 +171,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "ingestGithubWebhook", "land", "linkToLane", "postReviewComment",
       "reactToComment", "refresh", "addGithubStackPullRequests",
       "requestReviewers", "resolveReviewThread", "retargetBase", "reopenPr", "setDraft",
-      "setAutoMerge", "replyToReviewThread", "rerunChecks", "setLabels", "addLabels", "setAssignees",
+      "setAutoMerge", "replyToReviewThread", "rerunChecks", "setLabels", "addLabels", "removeLabels", "setAssignees",
       "setReviewThreadResolved",
       "preflightCreateLaneFromPrBranch", "submitReview", "syncGithubStacks",
       "unstackGithubStack", "linkChatSession", "unlinkChatSession", "linkChatStack",

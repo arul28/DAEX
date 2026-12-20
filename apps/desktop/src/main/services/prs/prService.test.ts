@@ -5910,6 +5910,50 @@ describe("prService destructive paths on a PR with no local row", () => {
     });
   }
 
+  it("reads unlinked project PRs without writing snapshots and removes only named labels", async () => {
+    const db = makeMockDb();
+    installPullRequestRowStore(db);
+    const apiRequest = vi.fn(async ({ method, path }: { method: string; path: string }) => {
+      if (method === "DELETE" && path.endsWith("/gone")) throw Object.assign(new Error("gone"), { status: 404 });
+      if (method === "GET" && path.endsWith("/pulls/404")) return { data: makeGitHubPull({ number: 404, body: "Unlinked" }) };
+      return { data: [] };
+    });
+    const { service } = buildService({ db, githubService: makeGithubService({ apiRequest }) });
+    const url = `https://github.com/${REPO.owner}/${REPO.name}/pull/404`;
+    const foreign = "https://github.com/elsewhere/other/pull/404";
+    await expect(service.getDetail(foreign)).rejects.toThrow(/repository/i);
+    await expect(service.getComments("gh:elsewhere/other#404")).rejects.toThrow(/repository/i);
+    await expect(service.removeLabels({ prId: url, labels: ["bug", "."] })).rejects.toThrow(/dot path/);
+    await expect(service.removeLabels({ prId: foreign, labels: ["bug"] })).rejects.toThrow(/repository/i);
+    expect(apiRequest).not.toHaveBeenCalled();
+    for (const id of ["404", "#404", SYNTHETIC, url]) {
+      await expect(service.getDetail(id)).resolves.toMatchObject({ prId: SYNTHETIC, body: "Unlinked" });
+    }
+    expect(db.run.mock.calls.some(([sql]: [string]) => sql.includes("pull_request_snapshots"))).toBe(false);
+    await service.removeLabels({ prId: url, labels: [" gone ", "a/b", "a/b"] });
+    expect(apiRequest.mock.calls.filter(([call]) => call.method !== "GET" && call.path !== "/graphql")
+      .map(([call]) => [call.method, call.path])).toEqual([
+      ["DELETE", "/repos/test-owner/test-repo/issues/404/labels/gone"],
+      ["DELETE", "/repos/test-owner/test-repo/issues/404/labels/a%2Fb"],
+    ]);
+  });
+
+  it("keeps managed text exactly once when both body read and write need GraphQL", async () => {
+    const link = "<!-- ade:link v=1 -->\r\n[DAEX](ade://example)\r\n<!-- /ade:link -->";
+    const bot = "<!-- greptile_comment -->review<!-- /greptile_comment -->";
+    const replacement = `New\n\n${bot}`;
+    const updates: string[] = [];
+    const apiRequest = vi.fn(async (args: any) => {
+      if (args.path !== "/graphql") throw new GitHubRateLimitError("API rate limit exceeded for user ID 1.", null);
+      if (args.body.query.includes("updatePullRequest")) updates.push(args.body.variables.body);
+      return { data: { data: { repository: { pullRequest: { id: "PR_node", body: `Old\n${link}\n${bot}` } } } } };
+    });
+    const { service } = buildService({ githubService: makeGithubService({ apiRequest }) });
+    await service.updateBody({ prId: SYNTHETIC, body: replacement, preserveManagedBlocks: true });
+    await service.updateBody({ prId: SYNTHETIC, body: replacement });
+    expect(updates).toEqual([`${replacement}\n\n${link}`, replacement]);
+  });
+
   it("binds unlinked number writes to the project and rejects foreign coordinates before mutation", async () => {
     const db = makeMockDb();
     installPullRequestRowStore(db);

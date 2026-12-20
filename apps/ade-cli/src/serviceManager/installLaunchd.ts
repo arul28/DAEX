@@ -10,6 +10,7 @@ import {
   currentUid,
   type BackgroundItemStatus,
   launchAgentDisabledListArgs,
+  isLaunchAgentRegistered,
   loadLaunchAgent,
   MATERIALIZE_DATALESS_FILES_KEY,
   listStaleChannelServePids,
@@ -54,7 +55,7 @@ import {
 } from "../services/sync/syncHostSingleton";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { resolveDefaultAdeHome } from "../../../desktop/src/shared/adeDirNames";
-import { captureError } from "../../../desktop/src/shared/sentry/capture";
+import { captureError, sendSentryLog } from "../../../desktop/src/shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../desktop/src/shared/sentry/scrub";
 
 type LaunchdServiceManagerDeps = {
@@ -363,6 +364,13 @@ function handoverFailure(
   failureStep: NonNullable<ServiceManagerResult["failureStep"]>,
   message: string,
 ): ServiceManagerResult {
+  if (failureStep !== "background_item_blocked") {
+    captureError(new Error(scrubFreeTextThenCut(message, 600)), {
+      handled: true,
+      fingerprint: ["service_manager", "launchd_handover", failureStep],
+      tags: { area: "service_manager", platform: "darwin", step: failureStep },
+    });
+  }
   return {
     ok: false,
     serviceName: ADE_RUNTIME_SERVICE_NAME,
@@ -409,13 +417,13 @@ export function kickstartLaunchdServiceImmediate(
   }
   const uid = currentUid();
   const label = options.label ?? ADE_RUNTIME_SERVICE_NAME;
-  let firstError: string | null = null;
+  const errors: string[] = [];
   for (const domain of [`gui/${uid}`, `user/${uid}`]) {
     const result = run("launchctl", ["kickstart", "-k", `${domain}/${label}`], { encoding: "utf8" });
     if (result.status === 0) return { ok: true, domain, error: null };
-    firstError ??= serviceManagerResultText(result) || `launchctl kickstart -k exited with status ${result.status ?? "unknown"}.`;
+    errors.push(`${domain}: ${serviceManagerResultText(result) || `launchctl kickstart -k exited with status ${result.status ?? "unknown"}.`}`);
   }
-  return { ok: false, domain: null, error: firstError };
+  return { ok: false, domain: null, error: errors.join(" ") };
 }
 
 /**
@@ -476,23 +484,21 @@ export async function kickstartLaunchdServiceImmediateAsync(
   // `-k` would kill it; plain `kickstart` starts the job now, or does nothing
   // when it already runs.
   const kickstart = previousGone ? ["kickstart"] : ["kickstart", "-k"];
-  let firstError: string | null = null;
+  const errors: string[] = [];
   for (const domain of domains) {
     const result = await runAsync("launchctl", [...kickstart, `${domain}/${label}`], timeoutMs);
     if (result.status === 0) return { ok: true, domain, error: null };
-    firstError ??= serviceManagerResultText(result) || `launchctl ${kickstart.join(" ")} exited with status ${result.status ?? "unknown"}.`;
+    errors.push(`${domain}: ${serviceManagerResultText(result) || `launchctl ${kickstart.join(" ")} exited with status ${result.status ?? "unknown"}.`}`);
   }
-  return { ok: false, domain: null, error: firstError };
+  return { ok: false, domain: null, error: errors.join(" ") };
 }
 
-function captureLaunchdKickstartFallback(step: "install_fast_restart" | "install_post_load", detail: string | null): void {
-  const scrubbed = scrubFreeTextThenCut(detail ?? "launchctl kickstart -k failed", 200);
-  captureError(new Error(`launchd kickstart -k fallback (${step}): ${scrubbed}`), {
-    handled: true,
-    level: "warning",
-    fingerprint: ["service_manager", "launchd_kickstart_k_fallback", step],
-    tags: { area: "service_manager", platform: "darwin", step },
-  });
+function unloadLaunchdAgent(servicePath: string, run: ServiceManagerSpawnSync): void {
+  const uid = currentUid();
+  for (const domain of [`gui/${uid}`, `user/${uid}`]) {
+    run("launchctl", ["bootout", `${domain}/${ADE_RUNTIME_SERVICE_NAME}`], { stdio: "ignore" });
+  }
+  run("launchctl", ["unload", servicePath], { stdio: "ignore" });
 }
 
 /**
@@ -510,22 +516,21 @@ function captureLaunchdKickstartFallback(step: "install_fast_restart" | "install
  * Returns launchctl's own error when the kickstart fails, so a failure names
  * launchd's reason instead of only "no replacement pid".
  */
-export function kickstartLaunchdService(run: ServiceManagerSpawnSync = spawnSync): string | null {
+export function kickstartLaunchdService(run: ServiceManagerSpawnSync = spawnSync, preferredDomain?: string): string | null {
   // The launchd watchdog legitimately calls this with
   // ADE_DISABLE_RUNTIME_SERVICE_INSTALL=1 (it may kickstart, never install), so
   // only a test run refuses here.
   if (run === spawnSync && runtimeServiceMutationsDisabledByTestRunner()) return "disabled_in_test";
   const uid = currentUid();
-  // The job lands in the gui domain from a desktop session and in the user
-  // domain from ssh; `getLoadedLaunchdState` reads the same pair. The gui
-  // error is the one worth reporting when both fail.
-  let firstError: string | null = null;
-  for (const domain of [`gui/${uid}`, `user/${uid}`]) {
+  const domains = [`gui/${uid}`, `user/${uid}`];
+  if (preferredDomain === domains[1]) domains.reverse();
+  const errors: string[] = [];
+  for (const domain of domains) {
     const result = run("launchctl", ["kickstart", `${domain}/${ADE_RUNTIME_SERVICE_NAME}`], { encoding: "utf8" });
     if (result.status === 0) return null;
-    firstError ??= serviceManagerResultText(result) || `launchctl kickstart exited with status ${result.status ?? "unknown"}.`;
+    errors.push(`${domain}: ${serviceManagerResultText(result) || `launchctl kickstart exited with status ${result.status ?? "unknown"}.`}`);
   }
-  return firstError;
+  return errors.join(" ");
 }
 
 /**
@@ -738,7 +743,7 @@ export async function installLaunchdService(
       if (!plistUnchanged) {
         fs.writeFileSync(servicePath, plist, "utf8");
         if (loaded?.running === true) {
-          run("launchctl", ["unload", servicePath], { stdio: "ignore" });
+          unloadLaunchdAgent(servicePath, run);
           await terminatePidGracefullyAsync(loaded.pid, launchdTerminateDeps(deps.terminateDeps, socketPath));
         }
       }
@@ -812,19 +817,26 @@ export async function installLaunchdService(
         kickstartMode = "kickstart_k";
       } else {
         kickstartMode = "kickstart_k_fallback";
-        captureLaunchdKickstartFallback("install_fast_restart", immediate.error);
+        sendSentryLog("warn", "service_manager.launchd_restart_fallback", {
+          detail: scrubFreeTextThenCut(immediate.error ?? "kickstart failed", 500),
+        });
       }
     }
   }
 
   if (!usedFastKickstartRestart) {
-    run("launchctl", ["unload", servicePath], { stdio: "ignore" });
+    unloadLaunchdAgent(servicePath, run);
     // launchctl unload does not reliably terminate a wedged child, and an
     // orphaned brain keeps the channel socket and sync lock hostage. Reap the
     // previous service child plus any stale same-channel serve processes
     // before loading the replacement.
     await terminatePidGracefullyAsync(loaded?.pid ?? null, launchdTerminateDeps(deps.terminateDeps, socketPath));
     await reapStaleSiblings();
+    // Bootout returns before the label disappears. Bound the wait even
+    // when launchd keeps reporting the old job.
+    for (let attempt = 0; attempt < 10 && isLaunchAgentRegistered(ADE_RUNTIME_SERVICE_NAME, run); attempt++) {
+      await sleep(50);
+    }
     let load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
     if (!load.ok) {
       // A bootout launchd has not finished tearing down refuses the same label
@@ -839,17 +851,15 @@ export async function installLaunchdService(
         `launchd did not register the ${BRAND.NAME} background service. ${load.detail}`,
       );
     }
-    if (forceRestart || loaded?.running === true) {
-      const immediate = kickstartLaunchdServiceImmediate(run);
-      if (immediate.ok) {
-        kickstartMode ??= "kickstart_k";
-      } else {
-        kickstartMode = "kickstart_k_fallback";
-        captureLaunchdKickstartFallback("install_post_load", immediate.error);
-        kickstartError = kickstartLaunchdService(run) ?? immediate.error;
-      }
-    } else {
-      kickstartError = kickstartLaunchdService(run);
+    // RunAtLoad may already have started the replacement. Never kill it.
+    kickstartError = kickstartLaunchdService(run, load.domain);
+    if (kickstartError && /could not find service/i.test(kickstartError)) {
+      sendSentryLog("warn", "service_manager.launchd_registration_lost", {
+        detail: scrubFreeTextThenCut(kickstartError, 500),
+      });
+      await sleep(LAUNCHD_REGISTER_RETRY_MS);
+      load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
+      kickstartError = load.ok ? kickstartLaunchdService(run, load.domain) : `${kickstartError} ${load.detail}`;
     }
   }
   const oldPid = loaded?.pid ?? null;
@@ -975,10 +985,7 @@ export function uninstallLaunchdService(deps: LaunchdServiceUninstallDeps = {}):
     parentPid: deps.parentPid,
   });
   if (selfBlock) return selfBlock;
-  const uid = currentUid();
-  run("launchctl", ["bootout", `gui/${uid}/${ADE_RUNTIME_SERVICE_NAME}`], { stdio: "ignore" });
-  run("launchctl", ["bootout", `user/${uid}/${ADE_RUNTIME_SERVICE_NAME}`], { stdio: "ignore" });
-  run("launchctl", ["unload", servicePath], { stdio: "ignore" });
+  unloadLaunchdAgent(servicePath, run);
   const uninstallHome = env.ADE_HOME?.trim() || resolveDefaultAdeHome(null, deps.homeDir ?? os.homedir());
   terminatePidGracefully(loaded?.pid ?? null, launchdTerminateDeps(deps.terminateDeps, path.join(uninstallHome, "sock", "ade.sock")));
   // Remove the watchdog with the brain it guards. Left behind, it would keep

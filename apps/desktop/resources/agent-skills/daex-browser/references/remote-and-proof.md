@@ -8,7 +8,7 @@ When the user drives your chat from another computer, `daex browser` automatical
 - `browser: on <machine>, whose browser holds this tab.` — tab on a third machine reached via `--tab`.
 
 One task stays on one machine: commands with `--tab` or `--browser-session` always route to the machine holding that tab.
-- **Force local browser (`--here`):** needed to test on this OS, or for `upload`, `har`, and `record` (which read/write local files and are refused when routed to the user's computer). Requires DAEX Desktop open here.
+- **Force local browser (`--here`):** needed to test on this OS, or for `upload`, `har`, and `record` (which read/write local files and are refused when routed to the user's computer). Requires DAEX Desktop open here. For an explicitly local open on a headless Linux cloud computer with a lane screen, use `daex screen open <url> --text` directly.
 - **Loopback & dev servers:** `daex browser open localhost:5173 --new-tab --text` tunnels to the user's computer (first use of a port asks their approval; `awaitingApproval: true` exits 0 — don't re-open while waiting). List/stop dev servers your chat started:
   ```bash
   daex browser dev-servers --text
@@ -19,7 +19,7 @@ One task stays on one machine: commands with `--tab` or `--browser-session` alwa
   daex browser emulate --tab <id> --width 1280 --height 800 --scale 2 --text
   daex browser emulate --tab <id> --off --text               # restore when done
   ```
-- **Headless / no DAEX Desktop attached:** `open` falls back to the lane's own screen (`status: "opened_on_lane_screen"`, prints `opened: on this lane's own screen`). Drive that page with `daex screen observe/click/type` (**daex-computer-use**) — do not retry `daex browser` page actions there. (A Scout's `open` prints a `next:` hint instead of auto-starting its screen.)
+- **Headless / no DAEX Desktop attached:** To keep a loopback page on the lane screen, use `daex screen open http://localhost:5173 --text` directly. Otherwise, `open` falls back to the lane's own screen (`status: "opened_on_lane_screen"`, prints `opened: on this lane's own screen`). Drive that page with `daex screen observe/click/type` (**daex-computer-use**) — do not retry `daex browser` page actions there. (A Scout's `open` prints a `next:` hint instead of auto-starting its screen.)
 
 ## 2. Scratch screenshots, proof & recording
 

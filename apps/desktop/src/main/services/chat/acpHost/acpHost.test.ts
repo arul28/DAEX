@@ -318,7 +318,7 @@ describe("handshake", () => {
     connection.dispose("test finished");
   });
 
-  it("rejects every pending request when the process exits", async () => {
+  it.each([false, true])("identifies why an in-flight ACP request closed (intentional=%s)", async (intentional) => {
     const agent = createMockAcpAgent();
     const connection = createAcpConnection({
       dialect: qwenDialect,
@@ -331,8 +331,9 @@ describe("handshake", () => {
     agent.on(ACP_METHOD.sessionList, () => new Promise<never>(() => undefined));
     const pending = connection.request(ACP_METHOD.sessionList);
     await agent.waitForMethod(ACP_METHOD.sessionList);
-    agent.exit(1);
-    await withDeadline("rejection", expect(pending).rejects.toThrow(/closed/i));
+    if (intentional) connection.dispose("lane deleting", { immediate: true });
+    else agent.exit(1);
+    await withDeadline("rejection", expect(pending).rejects.toMatchObject({ name: "AcpConnectionClosedError", intentional }));
   });
 
   it("answers an agent request the client never advertised, instead of hanging", async () => {
