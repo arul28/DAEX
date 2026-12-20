@@ -10,6 +10,7 @@ import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../../../shared/whe
 import { BRAND } from "../../../../../shared/brand";
 import { isProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
+import { captureError } from "../../../../../shared/sentry/capture";
 import { ipcErrorMessage } from "../../../../lib/format";
 import { showToast } from "../../../app/toast/toastStore";
 import { AnchoredMenu } from "../../../ui/AnchoredMenu";
@@ -194,7 +195,15 @@ export function SignInUsedOn({ where, resendRef }: { where: AccountsWhere; resen
     resendRef.current = () => {
       if (!off.size && clearedRef.current) return;
       // Marked only once it's saved: a failed clear is tried again on the next click.
-      void send(off).then(() => { clearedRef.current = !off.size; }, () => undefined);
+      void send(off).then(() => { clearedRef.current = !off.size; }, (error: unknown) => {
+        // An older DAEX there has no choice to keep: nothing to report.
+        if (isUnsupportedAdeActionError(error)) return;
+        captureError(error, {
+          tags: { feature: "provider_logins", action: "sign_in_where_resend" },
+          fingerprint: ["provider_logins", "sign_in_where_resend"],
+          handled: true,
+        });
+      });
     };
     return () => { resendRef.current = null; };
   });
