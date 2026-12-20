@@ -56,6 +56,8 @@ export function createDesktopAppSettings(deps: {
       }
     },
     async set(setting, value) {
+      // The browser and updater mirror their own writes, including changes
+      // made directly from Settings without crossing this bridge.
       const browser = BUILT_IN_BROWSER_SETTINGS_DEFAULTS;
       const updates = DEFAULT_AUTO_UPDATE_PREFERENCES;
       const text = typeof value === "string" ? value : null;

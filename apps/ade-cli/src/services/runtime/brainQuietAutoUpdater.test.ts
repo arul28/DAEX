@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
+import { brainOwnedAppSettings } from "../../../../desktop/src/main/services/settings/brainOwnedAppSettings";
 import { createBrainQuietAutoUpdater, type BrainFastLayerDeps } from "./brainQuietAutoUpdater";
 import { activateStagedFastLayer, checkAndStageFastLayer } from "../../../../desktop/src/main/services/updates/fastLayerUpdate";
 import { createLayerStore } from "../../../../desktop/src/main/services/shared/layers/layerStore";
@@ -224,6 +225,19 @@ describe("closed-app Brain: the automatic-install preference on a machine whose 
     fs.writeFileSync(path.join(userData, "ade-state.json"), JSON.stringify(state));
   };
   const readState = (userData: string) => JSON.parse(fs.readFileSync(path.join(userData, "ade-state.json"), "utf8")) as Record<string, any>;
+
+  it("uses the machine opt-out before legacy state and restores the default on reset", async () => {
+    const userData = makeTempHome();
+    const settings = brainOwnedAppSettings(path.join(userData, "home"));
+    const updater = headlessBrain({ userData });
+    writeState(userData, { autoUpdateDefaultOnMigratedV1: true, autoUpdatePreferences: { automaticInstall: true } });
+    settings.set("updates.automatic", false);
+    expect(await updater.checkNow()).toMatchObject({ reason: "automatic_install_disabled" });
+    writeState(userData, { autoUpdateDefaultOnMigratedV1: true, autoUpdatePreferences: { automaticInstall: false } });
+    settings.clear("updates.automatic");
+    expect(await updater.checkNow()).toMatchObject({ reason: "up_to_date" });
+    updater.stop();
+  });
 
   it("turns the legacy off on once, then keeps a later opt-out for good", async () => {
     const userData = makeTempHome();

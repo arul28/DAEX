@@ -277,6 +277,12 @@ describe("auto-update error classification", () => {
   });
 });
 
+// Each test represents a different computer, including its machine preferences.
+beforeEach(() => {
+  vi.stubEnv("ADE_HOME", path.dirname(makeStatePath()));
+});
+afterEach(() => vi.unstubAllEnvs());
+
 describe("createAutoUpdateService", () => {
   afterEach(() => {
     vi.useRealTimers();

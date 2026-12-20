@@ -56,7 +56,8 @@ import {
   isFastLayerSupportedPlatform,
   type StagedLayerRelease,
 } from "../../../../desktop/src/main/services/shared/layers/layerApplier";
-import { resolveMachineAdeDir } from "../projects/machineLayout";
+import { brainOwnedAppSettings } from "../../../../desktop/src/main/services/settings/brainOwnedAppSettings";
+import { resolveMachineAdeDir, resolveMachineAdeLayout } from "../projects/machineLayout";
 import { readUpdatePolicy } from "./updatePolicyStore";
 
 /**
@@ -123,7 +124,7 @@ export type BrainQuietAutoUpdaterDeps = {
   quietGraceMs?: number;
   remoteInteractionWindowMs?: number;
   scheduledWorkLeadMs?: number;
-  /** True when the machine has `automaticInstall` enabled in desktop `ade-state.json`. */
+  /** True when the machine allows automatic installation. */
   readAutomaticInstallEnabled?: () => Promise<boolean> | boolean;
   /** Checks whether this machine's desktop install is manual-only (e.g. Linux `.deb`). */
   readUpdateInstallMode?: () => { updateInstallMode?: "automatic" | "manual_download" };
@@ -242,7 +243,7 @@ export type BrainQuietAutoUpdater = {
 const automaticInstallStampCache = new Map<string, { stamp: string; enabled: boolean }>();
 
 /**
- * Async, stat-stamped reader for `autoUpdatePreferences.automaticInstall` in
+ * Machine choice first, then the stat-stamped legacy preference in
  * desktop `ade-state.json`. Never blocks the Brain event loop with sync I/O
  * and avoids re-parsing JSON when the file's inode/mtime/size has not changed.
  *
@@ -255,6 +256,14 @@ export async function readDesktopAutomaticInstallEnabled(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
+  try {
+    const machine = brainOwnedAppSettings(resolveMachineAdeLayout(env, platform).adeDir);
+    const { automaticInstall } = await machine.readUpdatesPreferences();
+    if (automaticInstall !== undefined) return automaticInstall;
+  } catch {
+    // An unreadable machine file could contain an explicit opt-out.
+    return false;
+  }
   const statePath = resolveDesktopGlobalStatePath(env, platform);
   if (!statePath) {
     return isMachineHomeWithoutDesktopState(env, platform) && DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;

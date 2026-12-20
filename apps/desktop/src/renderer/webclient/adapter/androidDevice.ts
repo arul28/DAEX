@@ -1,6 +1,5 @@
 import {
   ANDROID_AGENT_ACTIONS,
-  ANDROID_SDK_PERSON_ONLY_ACTIONS,
   ANDROID_USER_ONLY_ACTIONS,
   type AndroidEmulatorEvent,
   type AndroidLaneDeviceStatus,
@@ -34,8 +33,7 @@ import { BRAND } from "../../../shared/brand";
  *   or web tab), never to a desktop pairing at viewer role.
  * - **The rest is the allowlisted passthrough** (`android.invoke`), the same
  *   allowlist as the `android_emulator` action domain.
- * - **No SDK install from a browser.** Google's licences are accepted on the
- *   machine itself, so the setup writes refuse here with a plain message.
+ * - The host decides whether this controller can set up the SDK.
  * - **Events come from a status read.** The brain's Android events are not on
  *   the sync bus. While the Android tool or the floating player is open and
  *   the tab is visible, the lanes read most recently are re-read every few
@@ -63,7 +61,6 @@ type AndroidCall = <T>(
 type AndroidMethod = (args?: unknown, pin?: unknown) => Promise<unknown>;
 
 const NO_HOST = `The Android emulator isn't available on the connected ${BRAND.NAME} host.`;
-const SETUP_ON_MACHINE = `Set up Android in the ${BRAND.NAME} desktop app on that computer.`;
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -141,12 +138,6 @@ export function createAndroidDeviceNamespace(
   for (const method of new Set<string>([...ANDROID_AGENT_ACTIONS, ...ANDROID_USER_ONLY_ACTIONS])) {
     namespace[method] = ((args?: unknown) => invoke(method, args)) satisfies AndroidMethod;
   }
-  for (const method of ANDROID_SDK_PERSON_ONLY_ACTIONS) {
-    namespace[method] = (async () => {
-      throw new Error(SETUP_ON_MACHINE);
-    }) satisfies AndroidMethod;
-  }
-
   const overrides: Record<string, AndroidMethod> = {
     async getStatus(args) {
       const laneId = text(record(args).laneId);
@@ -162,7 +153,7 @@ export function createAndroidDeviceNamespace(
         if (laneStates.size <= ANDROID_WEB_POLLED_LANES_MAX) break;
         laneStates.delete(oldest);
       }
-      return status.raw ?? status;
+      return { ...record(status.raw ?? status), canSetupSdkRemotely: status.canSetupSdkRemotely === true };
     },
     listDevices: (args) => call("android.deviceList", { laneId: text(record(args).laneId) }, unavailable(NO_HOST), true),
     async startStream(args): Promise<AndroidStreamStatus> {

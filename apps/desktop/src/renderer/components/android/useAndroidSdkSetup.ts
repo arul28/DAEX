@@ -113,10 +113,8 @@ export function useAndroidSdkSetup(
     setStarting(true);
     setActionError(null);
     try {
-      const next = await api.installSdk(
-        { sdkRoot: choicesRef.current.chosenRoot, includeAndroidCli: choicesRef.current.includeAndroidCli, acceptedLicenseIds, surface },
-        pinRef.current,
-      );
+      const request = { includeAndroidCli: choicesRef.current.includeAndroidCli, sdkRoot: choicesRef.current.chosenRoot, acceptedLicenseIds, acceptedLicense: true, surface };
+      const next = await api.installSdk(request, pinRef.current);
       setInstall(next);
       return true;
     } catch (caught) {
