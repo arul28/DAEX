@@ -599,7 +599,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     const { locate, observed } = await elementLocatorForInput(session, input);
     if (options.focus || options.clear) await checkDispatch(client, input);
     const expectedTarget = observedTargetBindingForCollector(observed);
-    const result = await evaluateAgentDom(client, {
+    const runLocate = () => evaluateAgentDom(client, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       ...(options.pointer ? { pointer: true } : options.focus ? { focus: true } : {}),
       ...(options.select ? { select: true } : {}),
@@ -608,6 +608,12 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       ...(expectedTarget ? { expectedTarget } : {}),
       locate,
     });
+    let result = await runLocate();
+    // Wait briefly for a dismissing/fading overlay blocking the pointer target (e2e #1682).
+    for (let attempt = 0; attempt < 7 && options.pointer === true && result.targetReachable === false && result.targetBlockerFading === true; attempt += 1) {
+      await delay(50);
+      result = await runLocate();
+    }
     const error = stringOrNull(result.error);
     if (error) throw new Error(error);
     const target = normalizeElementWithContext(result.target);

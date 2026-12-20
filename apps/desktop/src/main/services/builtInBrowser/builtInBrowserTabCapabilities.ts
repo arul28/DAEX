@@ -166,15 +166,77 @@ const READ_TEXT_ISOLATED_WORLD_ID = 1_071_131;
 const readTextSource = (selector: string | null): string => `(() => {
   const selector = ${JSON.stringify(selector)};
   const clean = (value) => String(value || "").replace(/[ \\t]+\\n/g, "\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
+  const collectSupplementalText = (root, win, depth) => {
+    if (!root || depth > 5 || typeof root.querySelectorAll !== "function") return [];
+    const chunks = [];
+    for (const el of Array.from(root.querySelectorAll("*"))) {
+      if (el.shadowRoot) {
+        const srText = clean(el.shadowRoot.textContent);
+        if (srText) chunks.push(srText);
+        chunks.push(...collectSupplementalText(el.shadowRoot, win, depth + 1));
+      }
+      const tag = el.tagName;
+      if (tag === "IFRAME" || tag === "FRAME") {
+        try {
+          const doc = el.contentDocument;
+          const body = doc && (doc.body || doc.documentElement);
+          if (body) {
+            const frameText = clean(body.innerText ?? body.textContent);
+            if (frameText) chunks.push(frameText);
+            chunks.push(...collectSupplementalText(doc, doc.defaultView || win, depth + 1));
+          }
+        } catch {}
+      } else if (!el.childElementCount && !String(el.textContent || "").trim()) {
+        try {
+          for (const pseudo of ["::before", "::after"]) {
+            const raw = (win || window).getComputedStyle(el, pseudo)?.content;
+            if (!raw || raw === "none" || raw === "normal" || raw === '""' || raw === "''") continue;
+            const text = raw.replace(/^["']|["']$/g, "").trim();
+            if (text) chunks.push(text);
+          }
+        } catch {}
+      }
+    }
+    return chunks;
+  };
+  const findSelectorDeep = (root, depth) => {
+    if (!root || depth > 5 || typeof root.querySelector !== "function") return null;
+    try {
+      const direct = root.querySelector(selector);
+      if (direct) return direct;
+    } catch { return null; }
+    for (const el of Array.from(root.querySelectorAll("*"))) {
+      if (el.shadowRoot) {
+        const found = findSelectorDeep(el.shadowRoot, depth + 1);
+        if (found) return found;
+      }
+      if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+        try {
+          if (el.contentDocument) {
+            const found = findSelectorDeep(el.contentDocument, depth + 1);
+            if (found) return found;
+          }
+        } catch {}
+      }
+    }
+    return null;
+  };
   if (selector) {
-    const node = document.querySelector(selector);
+    const node = findSelectorDeep(document, 0);
     if (!node) return { error: "No element matches " + selector + "." };
-    return { source: "selector", text: clean(node.innerText ?? node.textContent) };
+    const base = clean(node.innerText ?? node.textContent);
+    const extra = collectSupplementalText(node, node.ownerDocument?.defaultView || window, 0);
+    const combined = clean([base, ...extra.filter((c) => !base.includes(c))].join("\\n"));
+    return { source: "selector", text: combined };
   }
   const body = document.body || document.documentElement;
-  const bodyText = clean(body && (body.innerText ?? body.textContent));
+  const bodyBase = clean(body && (body.innerText ?? body.textContent));
+  const extra = collectSupplementalText(document, window, 0);
+  const bodyText = clean([bodyBase, ...extra.filter((c) => !bodyBase.includes(c))].join("\\n"));
   const main = document.querySelector("main, [role=main], article");
-  const mainText = main ? clean(main.innerText ?? main.textContent) : "";
+  const mainBase = main ? clean(main.innerText ?? main.textContent) : "";
+  const mainExtra = main ? collectSupplementalText(main, window, 0) : [];
+  const mainText = main ? clean([mainBase, ...mainExtra.filter((c) => !mainBase.includes(c))].join("\\n")) : "";
   if (mainText.length >= 500 || (mainText && mainText.length >= bodyText.length * 0.5)) {
     return { source: "main", text: mainText };
   }
@@ -463,6 +525,8 @@ export type BuiltInBrowserTabCapabilityDeps = {
   /** Optional proof-drawer filer so captioned auto-stopped browser recordings file themselves like Screen/App Control. */
   ingestArtifacts?: ((request: ComputerUseArtifactIngestionRequest) =>
     Promise<ComputerUseArtifactIngestionResult> | ComputerUseArtifactIngestionResult) | null;
+  /** Exact completed download paths from this browser session, allowed for round-trip uploads. */
+  listCompletedDownloadPaths?: () => string[];
   /** Injected for tests; production builds an off-screen capture window. */
   createRecordingWindow: (() => CaptureWindowLike | null) | null;
   /** Injected for tests; production records through `getDisplayMedia`. */
@@ -1230,6 +1294,29 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
           button: "left",
           clickCount: 1,
         });
+        // Background/offscreen Electron WebContents do not start an OS drag
+        // loop from synthesized CDP mouse events alone. When the source element
+        // uses HTML5 `draggable="true"`, also dispatch a real DataTransfer
+        // dragstart -> dragenter -> dragover -> drop -> dragend sequence.
+        await sendDebuggerCommand(wc, "Runtime.evaluate", {
+          expression: `(() => {
+            const fromEl = document.elementFromPoint(${Math.round(from.x)}, ${Math.round(from.y)});
+            const src = fromEl && typeof fromEl.closest === "function" ? fromEl.closest('[draggable="true"]') : null;
+            if (!src || !src.draggable) return false;
+            const dst = document.elementFromPoint(${Math.round(to.x)}, ${Math.round(to.y)}) || document.body;
+            if (!dst || dst === src) return false;
+            const dt = new DataTransfer();
+            const opts = (x, y) => ({ bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt });
+            src.dispatchEvent(new DragEvent("dragstart", opts(${Math.round(from.x)}, ${Math.round(from.y)})));
+            dst.dispatchEvent(new DragEvent("dragenter", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+            dst.dispatchEvent(new DragEvent("dragover", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+            dst.dispatchEvent(new DragEvent("drop", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+            src.dispatchEvent(new DragEvent("dragend", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+            return true;
+          })()`,
+          returnByValue: true,
+          silent: true,
+        }).catch(() => {});
       });
       emitStatus();
       return actionResult(tab, input);
@@ -1304,7 +1391,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         observationRoot: observationRootPath,
         tmpDir: os.tmpdir(),
       });
-      const paths = await resolveReadableBrowserFiles(input.paths as readonly unknown[], "upload", roots);
+      const allowedDownloads = deps.listCompletedDownloadPaths?.() ?? [];
+      const paths = await resolveReadableBrowserFiles(input.paths as readonly unknown[], "upload", roots, allowedDownloads);
       const triggerSelector = stringOrNull(input.triggerSelector);
       if (triggerSelector) {
         await attachFilesThroughOpenedChooser(tab, triggerSelector, paths);

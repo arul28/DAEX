@@ -4528,10 +4528,15 @@ function createBuiltInBrowserWindowService(args: {
    * waiting and fails with what the page asks for and what to do, and the
    * sign-in stays open for the person (`withHttpAuthGuard`).
    */
+  /** Tracks tabs currently inside `withDialogGuard` so `tabCdpMessageListener` does not double-answer. */
+  const activeDialogGuardWebContents = new WeakSet<WebContents>();
+
   const withDialogGuard = async <T>(tab: BrowserTabState, fn: () => Promise<T>, dialogs?: string[][]): Promise<T> => {
     const wc = tab.webContents;
     return withTemporaryDebugger(wc, async () => withHttpAuthGuard(tab, async () => {
+      ensureTabCdpListener(tab);
       await ensurePageEnabledInTab(cdpEvaluateDeps, wc);
+      activeDialogGuardWebContents.add(wc);
       const dispose = onDebuggerMessage(wc, (method, params) => {
         if (method !== "Page.javascriptDialogOpening") return;
         const type = typeof params.type === "string" ? params.type : "alert";
@@ -4555,9 +4560,10 @@ function createBuiltInBrowserWindowService(args: {
       try {
         return await fn();
       } finally {
+        activeDialogGuardWebContents.delete(wc);
         dispose();
       }
-    }));
+    }), { keepWarmMs: CDP_WARM_IDLE_MS });
   };
 
   /** An agent action that fails, rather than waits, when the page starts an HTTP sign-in (`raceHttpAuthChallenge`). */
@@ -8695,7 +8701,7 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     text: string,
     typing: ReturnType<typeof demoTypingPlan> | null,
-    options: { followFocusIntoFrames?: boolean; skipFrameRoute?: boolean; input?: object } = {},
+    options: { followFocusIntoFrames?: boolean; skipFrameRoute?: boolean; perChar?: boolean; input?: object } = {},
   ): Promise<void> {
     const wc = tab.webContents;
     await withTemporaryDebugger(wc, () => {
@@ -8706,6 +8712,18 @@ function createBuiltInBrowserWindowService(args: {
             { expression: checkAndSetStructuredInputValueExpression(text), returnByValue: true, silent: true }, sessionId);
           if (outcome.result?.value === "applied") return;
           requireEditingFocus(outcome.result?.value === "insert_text");
+        }
+        const chars = [...text];
+        // Short `typeText` bursts dispatch per-character `Input.insertText` calls
+        // so auto-advancing segmented inputs (OTP boxes) and per-keystroke
+        // debounced handlers receive each character cleanly while preserving
+        // CDP `Input.insertText` semantics (including Unicode and password fields).
+        if (options.perChar && !typing && chars.length > 0 && chars.length <= 64) {
+          for (let i = 0; i < chars.length; i += 1) {
+            if (options.input) await checkDispatch(tab, options.input);
+            await sendDebuggerCommand(wc, "Input.insertText", { text: chars[i]! }, sessionId);
+          }
+          return;
         }
         let firstChunk = true;
         await typeDemoText(text, typing, async (piece) => {
@@ -8734,7 +8752,7 @@ function createBuiltInBrowserWindowService(args: {
       // No label: what had focus is unknown, so the text may be a secret.
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { seconds: typing.seconds });
-      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true, input });
+      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true, perChar: true, input });
       emitStatus();
       return actionResult(tab, input);
     });
@@ -8901,8 +8919,9 @@ function createBuiltInBrowserWindowService(args: {
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { element, label: demoTypedLabel(text, element), seconds: typing.seconds });
       await insertTextForAction(tab, text, recording ? typing : null, {
-        followFocusIntoFrames: true,
-        skipFrameRoute: element.tagName !== "iframe" && element.tagName !== "frame",
+        followFocusIntoFrames: !element.cdpBackendNodeId && !element.cdpFrameId,
+        skipFrameRoute: !element.cdpFrameId && element.tagName !== "iframe" && element.tagName !== "frame",
+        perChar: Boolean(element.cdpFrameId),
         input,
       });
       emitStatus();
@@ -9203,6 +9222,26 @@ function createBuiltInBrowserWindowService(args: {
     (_event, method, params) => {
       if (method.startsWith("Network.")) {
         tabCapabilities.handleNetworkCdpEvent(tab, method, params);
+        return;
+      }
+      // Handle deferred JS dialogs that fire after an action's `withDialogGuard`
+      // has returned, so a timed `confirm`/`alert`/`prompt` never deadlocks the tab.
+      if (method === "Page.javascriptDialogOpening" && !activeDialogGuardWebContents.has(tab.webContents)) {
+        const rec = isRecord(params) ? params : {};
+        const type = typeof rec.type === "string" ? rec.type : "alert";
+        const accept = type === "alert" || type === "beforeunload";
+        const message = typeof rec.message === "string" ? rec.message.slice(0, 500) : null;
+        void sendDebuggerCommand(tab.webContents, "Page.handleJavaScriptDialog", { accept })
+          .then(() => {
+            logger()?.info("built_in_browser.deferred_dialog_answered", { tabId: tab.id, type, accept, message });
+          })
+          .catch((error) => {
+            logger()?.warn("built_in_browser.deferred_dialog_answer_failed", {
+              tabId: tab.id,
+              type,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
       }
     };
 
@@ -10012,6 +10051,187 @@ function createBuiltInBrowserWindowService(args: {
     );
   };
 
+  /**
+   * Supplements the in-page JS DOM snapshot with elements that JS alone cannot
+   * cross: (1) sandboxed same-site `about:srcdoc` child iframes whose opaque
+   * origin blocks `frameElement.contentDocument`, and (2) closed shadow roots
+   * whose `host.shadowRoot` is `null`. Cross-origin third-party iframes stay
+   * excluded by design.
+   */
+  const collectCdpSupplementalElements = async (
+    wc: WebContents,
+    baseSnapshot: BuiltInBrowserDomSnapshot,
+    maxElements: number,
+  ): Promise<BuiltInBrowserElementSnapshot[]> => {
+    const extras: BuiltInBrowserElementSnapshot[] = [];
+    const remaining = () => Math.max(0, maxElements - baseSnapshot.elements.length - extras.length);
+    if (remaining() <= 0) return extras;
+    const viewportW = baseSnapshot.viewport.width || 1280;
+    const viewportH = baseSnapshot.viewport.height || 800;
+
+    // 1. Sandboxed `about:srcdoc` child frames (same renderer, opaque origin).
+    try {
+      await ensurePageEnabledInTab(cdpEvaluateDeps, wc);
+      const treeRes = await sendDebuggerCommand<{
+        frameTree?: { frame?: { id?: string; url?: string }; childFrames?: Array<{ frame?: { id?: string; url?: string; name?: string } }> };
+      }>(wc, "Page.getFrameTree");
+      const childFrames = treeRes.frameTree?.childFrames ?? [];
+      const srcdocFrames = childFrames.filter((c) => c.frame?.id && c.frame.url === "about:srcdoc");
+      if (srcdocFrames.length > 0) {
+        await sendDebuggerCommand(wc, "DOM.enable").catch(() => {});
+        for (const child of srcdocFrames) {
+          if (remaining() <= 0) break;
+          const frameId = child.frame!.id!;
+          try {
+            const owner = await sendDebuggerCommand<{ backendNodeId?: number }>(wc, "DOM.getFrameOwner", { frameId });
+            if (typeof owner.backendNodeId !== "number") continue;
+            const box = await sendDebuggerCommand<{ model?: { content?: number[] } }>(wc, "DOM.getBoxModel", {
+              backendNodeId: owner.backendNodeId,
+            });
+            const quad = box.model?.content;
+            if (!Array.isArray(quad) || quad.length < 8) continue;
+            const offsetX = quad[0]!;
+            const offsetY = quad[1]!;
+            const world = await sendDebuggerCommand<{ executionContextId?: number }>(wc, "Page.createIsolatedWorld", {
+              frameId,
+              worldName: "__daex_srcdoc_observe__",
+            });
+            if (typeof world.executionContextId !== "number") continue;
+            const evalRes = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate", {
+              contextId: world.executionContextId,
+              expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${JSON.stringify({ maxElements: remaining() })})`,
+              returnByValue: true,
+              silent: true,
+            });
+            const rec = isRecord(evalRes.result?.value) ? evalRes.result.value : null;
+            const snap = rec ? normalizeDomWithContext(rec.snapshot) : null;
+            if (!snap) continue;
+            for (const el of snap.elements) {
+              if (remaining() <= 0) break;
+              const fx = el.frame.x + offsetX;
+              const fy = el.frame.y + offsetY;
+              if (fx + el.frame.width < 0 || fy + el.frame.height < 0 || fx > viewportW || fy > viewportH) continue;
+              // Deduplicate against elements already collected via same-origin contentDocument.
+              const dup = baseSnapshot.elements.some((b) =>
+                b.tagName === el.tagName
+                && Math.abs(b.center.x - (el.center.x + offsetX)) < 4
+                && Math.abs(b.center.y - (el.center.y + offsetY)) < 4);
+              if (dup) continue;
+              extras.push({
+                ...el,
+                index: baseSnapshot.elements.length + extras.length + 1,
+                cdpFrameId: frameId,
+                frame: { x: fx, y: fy, width: el.frame.width, height: el.frame.height },
+                center: { x: el.center.x + offsetX, y: el.center.y + offsetY },
+              });
+            }
+          } catch {
+            // Skip unreachable child frames without failing main observation.
+          }
+        }
+      }
+    } catch {
+      // Ignore frame-tree probe failures.
+    }
+
+    // 2. Closed shadow roots via `DOM.getDocument({ depth: -1, pierce: true })`.
+    if (remaining() > 0) {
+      try {
+        await sendDebuggerCommand(wc, "DOM.enable").catch(() => {});
+        type CdpDomNode = {
+          nodeId?: number;
+          backendNodeId?: number;
+          nodeType?: number;
+          nodeName?: string;
+          localName?: string;
+          attributes?: string[];
+          children?: CdpDomNode[];
+          shadowRoots?: Array<CdpDomNode & { shadowRootType?: string }>;
+          nodeValue?: string;
+        };
+        const docRes = await sendDebuggerCommand<{ root?: CdpDomNode }>(wc, "DOM.getDocument", {
+          depth: -1,
+          pierce: true,
+        });
+        const attrMap = (attrs?: string[]): Record<string, string> => {
+          const out: Record<string, string> = {};
+          if (!Array.isArray(attrs)) return out;
+          for (let i = 0; i + 1 < attrs.length; i += 2) {
+            out[attrs[i]!.toLowerCase()] = attrs[i + 1]!;
+          }
+          return out;
+        };
+        const subtreeText = (n: CdpDomNode): string => {
+          if (n.nodeType === 3) return n.nodeValue || "";
+          return (n.children ?? []).map(subtreeText).join(" ").replace(/\s+/g, " ").trim();
+        };
+        const CLOSED_INTERACTIVE_TAGS = new Set(["input", "button", "textarea", "select", "a"]);
+        const closedNodes: Array<{ node: CdpDomNode; attrs: Record<string, string>; text: string }> = [];
+        const walk = (node: CdpDomNode | undefined, inClosedShadow: boolean, depth: number) => {
+          if (!node || depth > 24 || closedNodes.length >= 40) return;
+          const tag = (node.localName || node.nodeName || "").toLowerCase();
+          if (inClosedShadow && node.nodeType === 1 && typeof node.backendNodeId === "number") {
+            const attrs = attrMap(node.attributes);
+            const role = (attrs.role || "").toLowerCase();
+            if (CLOSED_INTERACTIVE_TAGS.has(tag) || role === "button" || role === "textbox" || role === "link") {
+              closedNodes.push({ node, attrs, text: subtreeText(node) });
+            }
+          }
+          for (const sr of node.shadowRoots ?? []) {
+            walk(sr, inClosedShadow || sr.shadowRootType === "closed", depth + 1);
+          }
+          for (const child of node.children ?? []) {
+            walk(child, inClosedShadow, depth + 1);
+          }
+        };
+        walk(docRes.root, false, 0);
+        for (const item of closedNodes) {
+          if (remaining() <= 0) break;
+          const backendNodeId = item.node.backendNodeId!;
+          try {
+            const box = await sendDebuggerCommand<{ model?: { border?: number[] } }>(wc, "DOM.getBoxModel", {
+              backendNodeId,
+            });
+            const quad = box.model?.border;
+            if (!Array.isArray(quad) || quad.length < 8) continue;
+            const x = Math.min(quad[0]!, quad[2]!, quad[4]!, quad[6]!);
+            const y = Math.min(quad[1]!, quad[3]!, quad[5]!, quad[7]!);
+            const right = Math.max(quad[0]!, quad[2]!, quad[4]!, quad[6]!);
+            const bottom = Math.max(quad[1]!, quad[3]!, quad[5]!, quad[7]!);
+            const width = right - x;
+            const height = bottom - y;
+            if (width <= 0 || height <= 0 || right < 0 || bottom < 0 || x > viewportW || y > viewportH) continue;
+            const tagName = (item.node.localName || item.node.nodeName || "").toLowerCase();
+            const label = item.attrs["aria-label"] || item.attrs.placeholder || item.attrs.title || item.attrs.name || item.text || null;
+            const editable = tagName === "input" || tagName === "textarea";
+            extras.push({
+              index: baseSnapshot.elements.length + extras.length + 1,
+              tagName,
+              role: item.attrs.role || null,
+              label: label ? label.slice(0, 300) : null,
+              text: item.text ? item.text.slice(0, 300) : null,
+              value: null,
+              placeholder: item.attrs.placeholder ? item.attrs.placeholder.slice(0, 300) : null,
+              selector: item.attrs.id ? `${tagName}#${item.attrs.id}` : tagName,
+              testId: item.attrs["data-testid"] || item.attrs["data-test-id"] || null,
+              href: tagName === "a" ? (item.attrs.href || null) : null,
+              disabled: "disabled" in item.attrs || item.attrs["aria-disabled"] === "true",
+              ...(editable ? { editable: true } : {}),
+              cdpBackendNodeId: backendNodeId,
+              frame: { x, y, width, height },
+              center: { x: x + width / 2, y: y + height / 2 },
+            });
+          } catch {
+            // Skip unlaid-out / invisible closed shadow nodes.
+          }
+        }
+      } catch {
+        // Ignore pierced DOM failures.
+      }
+    }
+    return extras;
+  };
+
   const readDomSnapshotWithMetrics = async (
     wc: WebContents,
     input: BuiltInBrowserObservationArgs,
@@ -10022,15 +10242,27 @@ function createBuiltInBrowserWindowService(args: {
     viewportMetrics: Record<string, unknown> | null;
     pageGuard?: unknown;
   }> => {
+    const maxElements = normalizeObservationMaxElements(input.maxElements);
     const result = await evaluateBrowserDom(wc, {
-      maxElements: normalizeObservationMaxElements(input.maxElements),
+      maxElements,
       ...(includePageGuard ? { includePageGuard: true } : {}),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     if (tracker) noteAgentActionAfterInputState(tracker, result);
     const record = isRecord(result) ? result : {};
+    let snapshot = normalizeDomWithContext(record.snapshot);
+    if (snapshot && snapshot.elements.length < maxElements) {
+      const supplemental = await collectCdpSupplementalElements(wc, snapshot, maxElements);
+      if (supplemental.length > 0) {
+        snapshot = {
+          ...snapshot,
+          elementCount: snapshot.elementCount + supplemental.length,
+          elements: [...snapshot.elements, ...supplemental],
+        };
+      }
+    }
     return {
-      snapshot: normalizeDomWithContext(record.snapshot),
+      snapshot,
       viewportMetrics: isRecord(record.viewportMetrics) ? record.viewportMetrics : null,
       ...(includePageGuard ? { pageGuard: record.pageGuard } : {}),
     };
@@ -10178,14 +10410,50 @@ function createBuiltInBrowserWindowService(args: {
 
     const tracker = actionEffectTrackers.get(tab)?.tracker;
     const { locate, observed } = await elementLocatorForInput(tab, input);
-    const result = await evaluateBrowserDom(tab.webContents, {
+    // Handles minted from CDP closed shadow roots or sandboxed `srcdoc` iframes
+    // live outside main-world JS reach: resolve live geometry via CDP directly.
+    if (observed?.element?.cdpBackendNodeId) {
+      const backendNodeId = observed.element.cdpBackendNodeId;
+      const box = await withTemporaryDebugger(tab.webContents, async () => {
+        await sendDebuggerCommand(tab.webContents, "DOM.enable").catch(() => {});
+        return sendDebuggerCommand<{ model?: { border?: number[] } }>(tab.webContents, "DOM.getBoxModel", { backendNodeId });
+      });
+      const quad = box.model?.border;
+      if (!Array.isArray(quad) || quad.length < 8) {
+        throw new Error("Observed closed-shadow element is no longer visible. Observe again before acting.");
+      }
+      const x = (Math.min(quad[0]!, quad[2]!, quad[4]!, quad[6]!) + Math.max(quad[0]!, quad[2]!, quad[4]!, quad[6]!)) / 2;
+      const y = (Math.min(quad[1]!, quad[3]!, quad[5]!, quad[7]!) + Math.max(quad[1]!, quad[3]!, quad[5]!, quad[7]!)) / 2;
+      await captureActionBaseline(tab, input);
+      noteAgentActionResolved(tracker, observed.element, input.handle);
+      return { x: normalizeDimension(x), y: normalizeDimension(y), element: observed.element, hasIframes: false };
+    }
+    if (observed?.element?.cdpFrameId) {
+      await captureActionBaseline(tab, input);
+      noteAgentActionResolved(tracker, observed.element, input.handle);
+      return {
+        x: normalizeDimension(observed.element.center.x),
+        y: normalizeDimension(observed.element.center.y),
+        element: observed.element,
+        hasIframes: true,
+      };
+    }
+    const evalLocate = () => evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       locate,
       expectedTarget: observedTargetBindingForCollector(observed),
       pointer: true,
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
-    const record = isRecord(result) ? result : {};
+    let result = await evalLocate();
+    let record = isRecord(result) ? result : {};
+    // Failure class #2 (e2e #1682 / agent-device #4388): if a dismissing overlay
+    // is actively fading out over the target, wait briefly for it to clear.
+    for (let retry = 0; retry < 7 && record.targetReachable === false && record.targetBlockerFading === true; retry += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      result = await evalLocate();
+      record = isRecord(result) ? result : {};
+    }
     const error = stringOrNull(record.error);
     if (error) throw new Error(error);
     const target = normalizeElementWithContext(record.target);
@@ -10222,6 +10490,59 @@ function createBuiltInBrowserWindowService(args: {
     const tracker = actionEffectTrackers.get(tab)?.tracker;
     const { locate, observed } = await elementLocatorForInput(tab, input);
     await checkDispatch(tab, input);
+    // Focus closed shadow root inputs directly via CDP `DOM.focus`, or sandboxed
+    // `srcdoc` iframe inputs via an isolated world in that child frame.
+    if (observed?.element?.cdpBackendNodeId) {
+      const backendNodeId = observed.element.cdpBackendNodeId;
+      await captureActionBaseline(tab, input);
+      const wc = tab.webContents;
+      await withTemporaryDebugger(wc, async () => {
+        await sendDebuggerCommand(wc, "DOM.enable").catch(() => {});
+        await sendDebuggerCommand(wc, "DOM.focus", { backendNodeId });
+        if (options.clear) {
+          const selectAllKey = process.platform === "darwin" ? "Meta+a" : "Control+a";
+          for (const key of [selectAllKey, "Backspace"]) {
+            const ev = keyEventsForAgentInput(key);
+            await sendDebuggerCommand(wc, "Input.dispatchKeyEvent", ev.down);
+            await releaseInput(wc, () => sendDebuggerCommand(wc, "Input.dispatchKeyEvent", ev.up));
+          }
+        }
+      });
+      noteAgentActionResolved(tracker, observed.element, input.handle);
+      return observed.element;
+    }
+    if (observed?.element?.cdpFrameId) {
+      const frameId = observed.element.cdpFrameId;
+      await captureActionBaseline(tab, input);
+      const wc = tab.webContents;
+      await withTemporaryDebugger(wc, async () => {
+        await dispatchPageClick(tab, {
+          x: normalizeDimension(observed.element.center.x),
+          y: normalizeDimension(observed.element.center.y),
+        }, { button: "left", clickCount: 1 });
+        const world = await sendDebuggerCommand<{ executionContextId?: number }>(wc, "Page.createIsolatedWorld", {
+          frameId,
+          worldName: "__daex_srcdoc_observe__",
+        }).catch(() => null);
+        if (world && typeof world.executionContextId === "number") {
+          await sendDebuggerCommand(wc, "Runtime.evaluate", {
+            contextId: world.executionContextId,
+            expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${JSON.stringify({
+              focus: true,
+              select: options.select === true,
+              clear: options.clear === true,
+              editableRequired: options.clear === true,
+              commitClear: options.commitClear === true,
+              locate: observed.element.selector ? { selector: observed.element.selector } : locate,
+            })})`,
+            returnByValue: true,
+            silent: true,
+          }).catch(() => {});
+        }
+      });
+      noteAgentActionResolved(tracker, observed.element, input.handle);
+      return observed.element;
+    }
     const expectedTarget = observedTargetBindingForCollector(observed);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
@@ -10799,6 +11120,10 @@ function createBuiltInBrowserWindowService(args: {
     observationRelativeBasePath,
     traceAutoEndedRecording,
     getCollectionProjectRoot: () => args.collection.projectRoot,
+    listCompletedDownloadPaths: () => downloads
+      .list((download) => download.state === "completed" && typeof download.savePath === "string" && download.savePath.length > 0, MAX_TRACKED_DOWNLOADS)
+      .map((download) => download.savePath!)
+      .filter(Boolean),
     // A tab that gains or loses its last watcher has to be re-placed: parked
     // just outside the window while somebody previews it, detached once nobody
     // does. `attachViewsToCurrentWindow` is the one place that decides that.

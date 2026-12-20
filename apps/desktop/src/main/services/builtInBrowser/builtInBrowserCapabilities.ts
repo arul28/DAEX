@@ -440,8 +440,9 @@ export async function resolveReadableBrowserFiles(
   rawPaths: readonly unknown[],
   verb: string,
   roots: readonly string[],
+  allowedExactFiles: readonly string[] = [],
 ): Promise<string[]> {
-  const paths = resolveBuiltInBrowserUploadPaths(rawPaths, roots);
+  const paths = resolveBuiltInBrowserUploadPaths(rawPaths, roots, allowedExactFiles);
   if (paths.length > MAX_UPLOAD_FILE_COUNT) {
     throw new Error(`Browser ${verb} accepts at most ${MAX_UPLOAD_FILE_COUNT} files.`);
   }
@@ -511,14 +512,20 @@ function isDeniedBrowserUploadPath(resolvedPath: string, normalizedRoots: readon
 export function resolveBuiltInBrowserUploadPaths(
   rawPaths: readonly unknown[],
   roots: readonly string[],
+  allowedExactFiles: readonly string[] = [],
 ): string[] {
   if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
     throw new Error("Browser upload requires at least one file path.");
   }
-  if (roots.length === 0) {
+  if (roots.length === 0 && allowedExactFiles.length === 0) {
     throw new Error("Browser upload is unavailable because no allowed file root is configured.");
   }
   const normalizedRoots = roots.map((root) => path.resolve(root));
+  const exactAllowSet = new Set(
+    allowedExactFiles
+      .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      .map((entry) => realpathOrSelf(path.resolve(entry.trim()))),
+  );
   return rawPaths.map((value) => {
     if (typeof value !== "string" || !value.trim()) {
       throw new Error("Browser upload paths must be non-empty strings.");
@@ -541,6 +548,17 @@ export function resolveBuiltInBrowserUploadPaths(
           throw error;
         }
         // Outside this root (or the root does not exist) — try the next one.
+      }
+    }
+    // Allow re-uploading exact files that the built-in browser itself downloaded
+    // in this session, without opening the user's entire Downloads directory.
+    if (exactAllowSet.size > 0) {
+      const canonicalCandidate = realpathOrSelf(path.resolve(candidate));
+      if (exactAllowSet.has(canonicalCandidate)) {
+        if (isDeniedBrowserUploadPath(canonicalCandidate, normalizedRoots)) {
+          throw new Error(`Browser upload path is in a protected secrets directory: ${canonicalCandidate}`);
+        }
+        return canonicalCandidate;
       }
     }
     throw new Error(
