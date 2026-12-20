@@ -987,7 +987,7 @@ describe("createAgentChatService", () => {
         .not.toBe((dispatchedWake!.event as any).metadata.spawnCompletion.childTurnId);
     });
 
-    it.each(["armed", "watch removed", "note replaced"])("rechecks quiet progress at completion (%s)", async (state) => {
+    it.each(["armed", "watch removed", "watch replaced", "note replaced"])("rechecks quiet progress at completion (%s)", async (state) => {
       const events: AgentChatEventEnvelope[] = [];
       const watches = new Map();
       let childId = "";
@@ -997,7 +997,8 @@ describe("createAgentChatService", () => {
           events.push(event);
           if (event.sessionId !== childId || event.event.type !== "text") return;
           if (requested !== undefined) return;
-          requested = service.requestQuietReport(childId);
+          requested = service.requestQuietReport(childId).armed;
+          if (state === "watch replaced") watches.get(childId).fingerprint = "3210,3212";
           if (state === "watch removed") watches.clear();
           if (state === "note replaced") service.requestQuietReport(childId, false);
         },
@@ -1027,7 +1028,7 @@ describe("createAgentChatService", () => {
         orchestrationParentSessionId: parent.id, spawnKind: "subagent",
       });
       childId = child.id;
-      watches.set(childId, { count: 1, githubPrNumber: 3210, startedAt: new Date().toISOString() });
+      watches.set(childId, { count: 2, githubPrNumber: 3210, startedAt: new Date().toISOString(), fingerprint: "3210,3211" });
       const reports = () => events.filter(e => e.sessionId === parent.id && e.event.type === "user_message"
         && e.event.metadata?.spawnCompletion?.childSessionId === childId);
       await service.sendMessage({ sessionId: childId, text: "Watch CI." });

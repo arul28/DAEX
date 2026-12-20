@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import type { CSSProperties } from "react";
 import { CircleNotch } from "@phosphor-icons/react";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
@@ -20,8 +21,10 @@ export function AnotherDeviceSignInPanel({
   prompt: AccountDeviceLoginPrompt;
   onCancel: () => void;
 }) {
+  const streamerMode = useStreamerMode();
   const link = prompt.verificationUriComplete ?? prompt.verificationUri;
-  const { copy, copied } = useCopyToClipboard({
+  const needsCode = streamerMode && !prompt.verificationUriComplete;
+  const { copy, isCopied } = useCopyToClipboard({
     // Through the main process: `navigator.clipboard` is not reliable here.
     write: async (value) => {
       const writeClipboardText = window.ade?.app?.writeClipboardText;
@@ -59,28 +62,42 @@ export function AnotherDeviceSignInPanel({
       }}
     >
       <AdeQrCodeTile value={link} title="Sign-in link for another device" size={156} style={{ lineHeight: 0 }} />
-      <div style={{ fontSize: 14, fontWeight: 650 }}>Scan with your phone</div>
+      <div style={{ fontSize: 14, fontWeight: 650 }}>
+        {streamerMode ? "Copy the sign-in link to another device" : "Scan with your phone"}
+      </div>
       <div style={quiet}>
         Sign in there and this computer signs in too. Your password is never typed on this computer.
       </div>
-      <div style={quiet}>
-        Or open <span style={{ fontFamily: MONO_FONT }}>{prompt.verificationUri.replace(/^https?:\/\//, "")}</span>{" "}
-        on another device and enter this code:
-      </div>
+      {streamerMode ? (
+        <div style={quiet}>
+          {needsCode ? "Open the link there, then copy and paste the hidden code." : "Streamer mode hides the QR image and code."}
+        </div>
+      ) : (
+        <div style={quiet}>
+          Or open <span style={{ fontFamily: MONO_FONT }}>{prompt.verificationUri.replace(/^https?:\/\//, "")}</span>{" "}
+          on another device and enter this code:
+        </div>
+      )}
       <div
+        data-streamer-private=""
         data-testid="another-device-sign-in-code"
         style={{ fontFamily: MONO_FONT, fontSize: 20, fontWeight: 600, letterSpacing: "0.16em", userSelect: "text" }}
       >
         {prompt.userCode}
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: 10 }}>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, ...quiet }}>
           <CircleNotch size={13} weight="bold" className="animate-spin" />
           Waiting for you to sign in…
         </span>
-        <button type="button" style={textButton} onClick={() => void copy(link)}>
-          {copied ? "Link copied" : "Copy link"}
+        <button type="button" style={textButton} onClick={() => void copy(link, link)}>
+          {isCopied(link) ? "Link copied" : "Copy link"}
         </button>
+        {needsCode ? (
+          <button type="button" style={textButton} onClick={() => void copy(prompt.userCode, prompt.userCode)}>
+            {isCopied(prompt.userCode) ? "Code copied" : "Copy code"}
+          </button>
+        ) : null}
         <button type="button" style={textButton} onClick={onCancel}>
           Cancel
         </button>

@@ -5704,7 +5704,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * `project.yml` that has none (or refreshed its own earlier one). Not for a
    * prebuilt `.app` or a call that does not build.
    */
-  const resolveLaunchTarget = async (launchArgs: IosSimulatorLaunchArgs, deviceUdid: string, projectRoot: string): Promise<ResolvedLaunchTarget> => {
+  const resolveLaunchTarget = async (
+    launchArgs: IosSimulatorLaunchArgs, deviceUdid: string, projectRoot: string, operation: "launch" | "install" = "launch",
+  ): Promise<ResolvedLaunchTarget> => {
+    // The picker collapses equal bundle ids in favor of projects. A bare
+    // --no-build launch can use the device copy even with no DerivedData.
+    const bundleId = launchArgs.bundleId?.trim();
+    if (operation === "launch" && bundleId && launchArgs.build === false && !launchArgs.targetId
+      && !launchArgs.appBundlePath && !launchArgs.projectPath && !launchArgs.scheme && !launchArgs.configuration?.trim()) {
+      const installed = await listInstalledLaunchTargets(deviceUdid, { systemBundleId: bundleId });
+      const target = installed.find((candidate) => candidate.bundleId === bundleId);
+      if (target) {
+        return { target, bundleId, projectPath: null, scheme: null, appBundlePath: null, shouldBuild: false, shouldInstall: false };
+      }
+    }
     // An installed or prebuilt app never builds, so nothing is generated for it.
     const targetKind = decodeTargetId(launchArgs.targetId)[0];
     const generatedXcodeProjects = launchArgs.appBundlePath || launchArgs.build === false || targetKind === "installed" || targetKind === "built"
@@ -9480,7 +9493,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         bundleId: installArgs.bundleId ?? null,
         appBundlePath: installArgs.appBundlePath ?? null,
         ...(installArgs.build === false ? { build: false } : {}),
-      }, device.udid, projectRoot);
+      }, device.udid, projectRoot, "install");
       if (target.target.kind === "installed") {
         throw new AdeExpectedError(
           `${target.target.name} is an installed app, not one this lane builds, so there is nothing to install. Name the lane's app with --target (daex apple apps lists them).`,

@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useTicker } from "../../lib/ticker";
 import {
   ArrowSquareOut,
@@ -603,27 +604,34 @@ const INSTALL_LINK_STEPS = [
  * line stays on one line.
  */
 function InstallLinkLine({ text, url }: { text: string; url: string }) {
+  const streamerMode = useStreamerMode();
   const { copy, copied } = useCopyToClipboard();
   const lead = (text.endsWith(url) ? text.slice(0, -url.length) : text).trim().replace(/[.:]$/, "");
   const title = lead.replace(/ is ready to install$/i, " is ready");
   return (
     <div className={cn("ade-apple-plan-card ade-install-card", CHAT_CARD_WIDTH_CLASS)} data-testid="apple-phone-link-install">
-      <div className="ade-install-card-qr" aria-hidden>
-        <AdeQrCode value={url} title="" size={88} />
-      </div>
+      {!streamerMode && (
+        <div className="ade-install-card-qr" aria-hidden>
+          <AdeQrCode value={url} title="" size={88} />
+        </div>
+      )}
       <div className="ade-install-card-body">
         <div className="ade-install-card-title">{title}</div>
         <div className="ade-install-card-sub">
-          <span className="ade-install-card-sub-text">Scan with your iPhone camera to install.</span>
-          <InfoTip steps={INSTALL_LINK_STEPS} label="installing" />
+          <span className="ade-install-card-sub-text">
+            {streamerMode ? "Copy the link and open it on your iPhone to install." : "Scan with your iPhone camera to install."}
+          </span>
+          {!streamerMode && <InfoTip steps={INSTALL_LINK_STEPS} label="installing" />}
         </div>
-        <a
-          href={url}
-          className="ade-install-card-url"
-          onClick={(event) => { event.preventDefault(); openExternalUrl(url); }}
-        >
-          {url.replace(/^https:\/\//i, "")}
-        </a>
+        {!streamerMode && (
+          <a
+            href={url}
+            className="ade-install-card-url"
+            onClick={(event) => { event.preventDefault(); openExternalUrl(url); }}
+          >
+            {url.replace(/^https:\/\//i, "")}
+          </a>
+        )}
         <div className="ade-install-card-actions">
           <button type="button" className="ade-install-card-btn" data-primary="true" onClick={() => openExternalUrl(url)}>
             <ArrowSquareOut size={12} weight="bold" aria-hidden />

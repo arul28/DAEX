@@ -135,7 +135,8 @@ export function useAndroidSystemImages(pin: OpenProjectBinding | null, open: boo
     try {
       installingRef.current = { id: entry.id, name: entry.name };
       setInstallingId(entry.id);
-      const next = await api.installSystemImage({ id: entry.id, acceptedLicenseIds }, pinRef.current);
+      const request = { id: entry.id, acceptedLicenseIds, acceptedLicense: true };
+      const next = await api.installSystemImage(request, pinRef.current);
       settle(next);
       return true;
     } catch (caught) {

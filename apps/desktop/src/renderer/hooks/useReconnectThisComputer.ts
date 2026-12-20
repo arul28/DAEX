@@ -9,6 +9,7 @@ import {
   type ReconnectThisComputerOptions,
 } from "../lib/reconnectThisComputer";
 import type { ReconnectOutcome } from "../../shared/reconnectOutcome";
+import { useStreamerMode } from "../lib/streamerMode";
 import { reconnectActionView, type ReconnectActionView } from "../lib/thisComputerRefusal";
 
 /**
@@ -36,6 +37,7 @@ export type ReconnectThisComputer = {
  */
 export function useReconnectThisComputer(options: ReconnectThisComputerOptions = {}): ReconnectThisComputer {
   const participant = useRef(options);
+  const streamerMode = useStreamerMode();
   useEffect(() => {
     participant.current = options;
   });
@@ -55,11 +57,11 @@ export function useReconnectThisComputer(options: ReconnectThisComputerOptions =
   const view = useCallback(
     (idle: { label: string; detail?: string }) =>
       reconnectActionView(
-        { reconnecting: flow.reconnecting, signInPrompt: flow.signInPrompt, outcome },
+        { reconnecting: flow.reconnecting, signInPrompt: flow.signInPrompt, outcome, streamerMode },
         idle,
         { reconnect: () => void reconnect(), cancel: cancelReconnect },
       ),
-    [flow.reconnecting, flow.signInPrompt, outcome, reconnect],
+    [flow.reconnecting, flow.signInPrompt, outcome, reconnect, streamerMode],
   );
 
   return {

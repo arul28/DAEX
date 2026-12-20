@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../../lib/streamerMode";
 /**
  * The parts of every provider sign-in, in the three places one runs: the
  * Settings and first-setup sheet (`ProviderSignInSheet`), the chat card that
@@ -403,6 +404,7 @@ export function SignInCodePanel({
   codeTestId?: string;
 }) {
   const { copy, isCopied } = useCopyToClipboard();
+  const streamerMode = useStreamerMode();
   const [codeCopiedByOpen, setCodeCopiedByOpen] = useState(false);
   const [showQr, setShowQr] = useState(false);
   const openRef = useRef<HTMLButtonElement | null>(null);
@@ -421,8 +423,9 @@ export function SignInCodePanel({
         <div className="ade-sis-code-row" data-testid={codeTestId}>
           <button
             type="button"
+            data-streamer-private=""
             className="ade-sis-code"
-            aria-label={`One-time code ${deviceCode}. Copy it.`}
+            aria-label={streamerMode ? "Copy one-time code" : `One-time code ${deviceCode}. Copy it.`}
             title="Copy the code"
             onClick={() => void copy(deviceCode, "code")}
           >
@@ -446,14 +449,14 @@ export function SignInCodePanel({
           <button type="button" className="ade-sis-button" onClick={() => void copy(url, "link")}>
             {isCopied("link") ? <Check size={13} /> : <Copy size={13} />} {isCopied("link") ? "Copied" : "Copy link"}
           </button>
-          {deviceCode ? (
+          {deviceCode && !streamerMode ? (
             <button type="button" className="ade-sis-button" aria-pressed={showQr} onClick={() => setShowQr((shown) => !shown)}>
               <QrCode size={13} /> {showQr ? "Hide QR" : "QR"}
             </button>
           ) : null}
         </div>
       ) : null}
-      {url && deviceCode && showQr ? (
+      {url && deviceCode && showQr && !streamerMode ? (
         <div className="ade-sis-qr">
           <AdeQrCodeTile value={url} title={`Sign-in link for ${host ?? "the sign-in page"}`} size={132} style={{ padding: 10 }} />
           <span className="ade-sis-qr-note">Scan it with your phone to open the page there, then enter the code.</span>
@@ -504,6 +507,7 @@ export function SignInPasteBox({
           id={id}
           ref={inputRef}
           className="ade-sis-input"
+          data-streamer-private=""
           value={value}
           placeholder={placeholder}
           autoComplete="off"

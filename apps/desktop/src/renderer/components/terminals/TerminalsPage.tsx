@@ -2395,38 +2395,46 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     work.setWorkFocusGrid(false);
   });
   const renderFocusSurface = useLatestCallback((session: TerminalSessionSummary) => (
-    <SessionSurface
-      session={session}
-      lanes={sortedLanes}
-      isActive={session.id === focus.activeId}
-      shouldAutofocus={session.id === focus.focusedId}
-      runtimePin={focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session)}
-      pageActive={active}
-      terminalVisible
-      onContextMenu={handleContextMenu}
-      onInfoClick={handleInfoClick}
-      onOpenChatSession={handleOpenChatSession}
-      onContinueCliSession={handleContinueCliSession}
-      onResumeCliSession={handleResumeCliSession}
-      onToggleTerminalPane={toggleTerminalPane}
-      onOpenTerminalPane={openTerminalPane}
-      terminalPaneOpen={terminalPaneOpen}
-      onOpenFullView={() => openFocusChatInWork(session.id)}
-    />
+    <div
+      key={session.id}
+      className="contents"
+      onFocusCapture={() => focus.setFocusedId(session.id)}
+      onPointerDownCapture={() => focus.setFocusedId(session.id)}
+    >
+      <SessionSurface
+        session={session}
+        lanes={sortedLanes}
+        isActive={session.id === focus.activeId}
+        shouldAutofocus={session.id === focus.focusedId}
+        runtimePin={focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session)}
+        pageActive={active}
+        terminalVisible
+        onContextMenu={handleContextMenu}
+        onInfoClick={handleInfoClick}
+        onOpenChatSession={handleOpenChatSession}
+        onContinueCliSession={handleContinueCliSession}
+        onResumeCliSession={handleResumeCliSession}
+        onToggleTerminalPane={toggleTerminalPane}
+        onOpenTerminalPane={openTerminalPane}
+        terminalPaneOpen={terminalPaneOpen}
+        onOpenFullView={() => openFocusChatInWork(session.id)}
+      />
+    </div>
   ));
   const focusGrid = focusGridMode ? (
     <div className="flex h-full min-h-0 w-full flex-col" data-testid="work-focus-grid">
-      <div key={focus.pageKey} {...focus.pageProps}>
+      <div {...focus.pageProps}>
         {focus.members.length === 0 ? (
           <WorkFocusGridEmpty
-            workingCount={work.runningFiltered.length}
+            workingCount={focus.workingCount}
             playing={active}
           />
-        ) : focus.members.length === 1 ? (
+        ) : focus.gridSet.sessionIds.length === 1 ? (
           renderFocusSurface(focus.members[0]!)
         ) : (
           <WorkGridView
             gridSet={focus.gridSet}
+            focusSlots={focus.slots}
             sessions={focus.members}
             lanes={sortedLanes}
             activeItemId={focus.activeId}
@@ -2550,7 +2558,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             onLoadMoreSettled={work.loadMoreSettled}
             snoozedFiltered={work.snoozedFiltered}
             effectiveFilingBuckets={work.effectiveFilingBuckets}
-            allSessionsUnfiltered={work.sessions}
+            allSessionsUnfiltered={work.listSessions}
+            withSendStarts={work.withSendStarts}
             loading={work.loading}
             filterLaneId={work.filterLaneId}
             setFilterLaneId={work.setFilterLaneId}

@@ -1937,6 +1937,8 @@ import { PI_ROUTE_PROVIDER_ID } from "./harnessRouteLaunch";
 import { checkKimiWindowsPrerequisites, resolveAcpExecutable } from "../ai/acpExecutables";
 import { checkGrokPermissionNeutralization } from "../ai/grokPermissionPreflight";
 import { isAcpAuthError, recordAcpAuthProbeResult } from "../ai/acpAuthProbe";
+import { AcpConnectionClosedError } from "./acpHost/acpConnection";
+import type { ActiveChatWatch } from "../prs/prChatWatchStore";
 import { envRequiresPrivateAcpProcess } from "./acpHost/acpSessionPool";
 import {
   acpAgentErrorText,
@@ -3273,6 +3275,10 @@ type DeferredChildNote = {
 
 function childNoteId(sender: string, key: string): string {
   return "child-note:" + createHash("sha256").update(JSON.stringify([sender, key])).digest("hex");
+}
+
+function reportChatProviderFailure(managed: ManagedChatSession, ...failure: Parameters<typeof reportProviderRuntimeFailure>): void {
+  if (!managed.closed && !managed.deleted) reportProviderRuntimeFailure(...failure);
 }
 
 function rememberChildNote(managed: ManagedChatSession, event: AgentChatEvent): void {
@@ -15036,7 +15042,7 @@ export function createAgentChatService(args: {
   laneService: ReturnType<typeof createLaneService>;
   sessionService: ReturnType<typeof createSessionService>;
   /** This machine's live PR watches by chat, for the Work row. One read per chat listing. */
-  listActivePrWatches?: () => ReadonlyMap<string, SessionActivePrWatch>;
+  listActivePrWatches?: () => ReadonlyMap<string, ActiveChatWatch>;
   processRegistry?: ProcessRegistryService | null;
   /** The installed machine brain's pid when it is live on this project. */
   machineBrainPid?: () => number | null;
@@ -45429,7 +45435,7 @@ export function createAgentChatService(args: {
       } else if (timeoutError) {
         markSessionIdleWithFreshCache(managed);
         const errorMessage = effectiveError instanceof Error ? effectiveError.message : String(effectiveError);
-        reportProviderRuntimeFailure("claude", errorMessage, {
+        reportChatProviderFailure(managed, "claude", errorMessage, {
           stderrTail: claudeSubprocessReaper.stderrTail(managed.session.id) ?? null,
         });
         emitChatEvent(managed, {
@@ -45506,7 +45512,7 @@ export function createAgentChatService(args: {
         } else if (!(runtime.sdkSessionId && isClaudeStaleSessionError(effectiveError))) {
           // A thread Claude no longer has (a restored or moved chat) is not
           // Claude failing: the recovery below opens a new thread.
-          reportProviderRuntimeFailure("claude", errorMessage, {
+          reportChatProviderFailure(managed, "claude", errorMessage, {
             stderrTail: claudeSubprocessReaper.stderrTail(managed.session.id) ?? null,
           });
         }
@@ -46123,7 +46129,7 @@ export function createAgentChatService(args: {
       if (result.status === "completed") {
         reportProviderRuntimeReady("claude");
       } else {
-        reportProviderRuntimeFailure("claude", result.state?.detail ?? result.state?.state ?? result.status);
+        reportChatProviderFailure(managed, "claude", result.state?.detail ?? result.state?.state ?? result.status);
       }
       const endSha = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
       if (endSha) {
@@ -46142,7 +46148,7 @@ export function createAgentChatService(args: {
       if (undispatchedTurnContext) restoreConsumedTurnContext(managed, undispatchedTurnContext);
       markSessionIdleWithFreshCache(managed);
       const errorMessage = error instanceof Error ? error.message : String(error);
-      reportProviderRuntimeFailure("claude", errorMessage);
+      reportChatProviderFailure(managed, "claude", errorMessage);
       emitChatEvent(managed, {
         type: "error",
         message: errorMessage,
@@ -47842,8 +47848,8 @@ export function createAgentChatService(args: {
       const stderrTail = managed.acpLastExitStderrTail ?? readAgentStderrTail(error);
       // Settings shows this as the provider's blocker: the agent's sentence, not the RPC lead-in.
       // A turn refused behind another one is no fault of the provider.
-      if (!refusedBehindActiveTurn) {
-        reportProviderRuntimeFailure(provider, qwenExecutionSandboxRefusal(stderrTail, "chat") ?? acpAgentErrorText(message));
+      if (!refusedBehindActiveTurn && !(error instanceof AcpConnectionClosedError && error.intentional)) {
+        reportChatProviderFailure(managed, provider, qwenExecutionSandboxRefusal(stderrTail, "chat") ?? acpAgentErrorText(message));
       }
       emitAcpTurnFailure(managed, turnId, message, stderrTail);
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
@@ -48028,7 +48034,9 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "interrupted", ...doneModel });
       } else {
-        reportProviderRuntimeFailure(provider, acpAgentErrorText(message));
+        if (!(error instanceof AcpConnectionClosedError && error.intentional)) {
+          reportChatProviderFailure(managed, provider, acpAgentErrorText(message));
+        }
         emitAcpTurnFailure(managed, turnId, message);
         emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "failed", ...doneModel });
@@ -49439,7 +49447,7 @@ export function createAgentChatService(args: {
       // Refused behind another turn: that turn runs on, so its chat stays active.
       if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = describeMuseError(error);
-      reportProviderRuntimeFailure("muse", message);
+      reportChatProviderFailure(managed, "muse", message);
       emitChatEvent(managed, { type: "error", message, turnId });
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
       emitChatEvent(managed, { type: "done", turnId, status: "failed", ...doneModel() });
@@ -49565,7 +49573,7 @@ export function createAgentChatService(args: {
       } else {
         const message = museErrorKindText(outcome.errorKind)
           ?? outcome.errorMessage ?? outcome.reason ?? "Muse ended the turn with an error.";
-        reportProviderRuntimeFailure("muse", message);
+        reportChatProviderFailure(managed, "muse", message);
         // A plain error, not `presentChatFailure`: that card is for a failure
         // a process owns (its stderr tail leads it). A turn Muse ended is not one.
         emitChatEvent(managed, {
@@ -49588,7 +49596,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "done", turnId, status: "interrupted", ...doneModel() });
       } else {
         const message = describeMuseError(error);
-        reportProviderRuntimeFailure("muse", message);
+        reportChatProviderFailure(managed, "muse", message);
         emitChatEvent(managed, { type: "error", message, turnId });
         emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "failed", ...doneModel() });
@@ -49860,7 +49868,7 @@ export function createAgentChatService(args: {
       if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = error instanceof Error ? error.message : String(error);
       // Another writer holding the session is the user's to resolve; Pi itself is fine.
-      if (!(error instanceof PiSessionLeaseConflictError)) reportProviderRuntimeFailure("pi", message);
+      if (!(error instanceof PiSessionLeaseConflictError)) reportChatProviderFailure(managed, "pi", message);
       emitChatEvent(managed, { type: "error", message, turnId: setupTurnId });
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId: setupTurnId });
       emitChatEvent(managed, {
@@ -49972,7 +49980,7 @@ export function createAgentChatService(args: {
         if (signInRefused) {
           emitChatEvent(managed, { type: "error", ...piSignInRefusedError(signInRefused, message), turnId });
         } else {
-          reportProviderRuntimeFailure("pi", message);
+          reportChatProviderFailure(managed, "pi", message);
           emitChatEvent(managed, { type: "error", message, turnId });
         }
         emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
@@ -62048,7 +62056,7 @@ export function createAgentChatService(args: {
           ) === "unreadable";
           if (warmupStopped()) return;
           if (keychainUnreadable) {
-            reportProviderRuntimeFailure("claude", CLAUDE_KEYCHAIN_UNREADABLE_ERROR);
+            reportChatProviderFailure(managed, "claude", CLAUDE_KEYCHAIN_UNREADABLE_ERROR);
             emitChatEvent(managed, {
               type: "system_notice",
               noticeKind: "auth",
@@ -62064,7 +62072,7 @@ export function createAgentChatService(args: {
             });
           }
         } else {
-          reportProviderRuntimeFailure("claude", errorMessage);
+          reportChatProviderFailure(managed, "claude", errorMessage);
         }
         const warmupVersionRejection = detectClaudeVersionRejectionInError(error);
         if (warmupVersionRejection) {
@@ -63324,8 +63332,8 @@ export function createAgentChatService(args: {
   const reportContinuation = (sessionId: string): string | null => {
     try {
       const watch = args.listActivePrWatches?.().get(sessionId);
-      if (watch?.count === 1 && watch.githubPrNumber != null) {
-        return `pr:${watch.githubPrNumber}:${watch.startedAt}`;
+      if (watch && watch.count >= 1) {
+        return `pr:${watch.count}:${watch.fingerprint ?? `${watch.githubPrNumber}:${watch.startedAt}`}`;
       }
       if (!scheduledWorkScheduler || scheduledWorkScheduler.isSessionPaused(sessionId)
         || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true) return null;
@@ -63339,19 +63347,22 @@ export function createAgentChatService(args: {
     }
   };
 
-  const requestQuietReport = (sessionId: string, requested = true): boolean => {
+  const requestQuietReport = (sessionId: string, requested = true): { armed: boolean; reason?: string } => {
     const child = managedSessions.get(sessionId);
-    if (!child) return false;
+    if (!child) return { armed: false, reason: "not_managed" };
     // The latest status note wins, even if the new request cannot be armed.
     delete child.quietReport;
-    if (!requested || child.deleted || child.session.spawnKind !== "subagent") return false;
+    if (!requested) return { armed: false };
+    if (child.deleted || child.closed) return { armed: false, reason: "closed" };
+    if (child.session.spawnKind !== "subagent") return { armed: false, reason: "not_subagent" };
     const parentId = child.session.orchestrationParentSessionId?.trim();
     const turnId = activeTurnIdForManaged(child);
-    if (!parentId || !turnId || isTrackedAgentCliSession(parentId)) return false;
+    if (!parentId || isTrackedAgentCliSession(parentId)) return { armed: false, reason: "no_managed_parent" };
+    if (!turnId) return { armed: false, reason: "no_active_turn" };
     const continuation = reportContinuation(sessionId);
-    if (!continuation) return false;
+    if (!continuation) return { armed: false, reason: "no_continuation" };
     child.quietReport = { turnId, parentId, continuation };
-    return true;
+    return { armed: true };
   };
 
   const setSpawnKind = ({ sessionId, spawnKind, actingAgentSessionId }: AgentChatSetSpawnKindArgs): AgentChatSession => {
@@ -76595,7 +76606,7 @@ export function createAgentChatService(args: {
         if (isCursorRuntimeAuthError(error)) {
           reportProviderRuntimeAuthFailure("cursor", CURSOR_RUNTIME_AUTH_ERROR);
         } else {
-          reportProviderRuntimeFailure("cursor", errorMessage);
+          reportChatProviderFailure(managed, "cursor", errorMessage);
         }
       }
       closeHttpMcpServers(managed);
@@ -98668,15 +98679,18 @@ export function createAgentChatService(args: {
     if (managed.runtime?.kind === "cursor") {
       managed.runtime.interrupted = true;
       cancelQueuedSteers(managed, managed.runtime, "disposed");
+      // A deleting lane retires the worker after closing its chats. Never
+      // wait indefinitely for a wedged worker to acknowledge cancellation.
+      const runtime = managed.runtime;
       try {
-        await managed.runtime.sdk.cancel();
-      } catch {
-        // ignore
+        await withTimeout(runtime.sdk.cancel(), CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS, "Cursor cancel timed out");
+      } catch (error) {
+        logger.warn("agent_chat.cursor_dispose_cancel_failed", { sessionId, error: getErrorMessage(error) });
       }
-      for (const [, waiter] of managed.runtime.permissionWaiters) {
+      for (const [, waiter] of runtime.permissionWaiters) {
         cancelCursorPermissionWaiter(waiter, "Cursor tool approval was cancelled because the session was disposed.");
       }
-      managed.runtime.permissionWaiters.clear();
+      runtime.permissionWaiters.clear();
     }
 
     if (managed.runtime?.kind === "droid") {

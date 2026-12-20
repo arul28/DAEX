@@ -701,6 +701,17 @@ describe("createSecretTempFileStore", () => {
 });
 
 describe("runWithSecrets", () => {
+  it("feeds a local interpreter bounded UTF-8 stdin and masks its output", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-secret-stdin-"));
+    tempRoots.push(root);
+    const input = { command: [process.execPath, "-"], cwd: root, allowedRoots: [root], secrets: { TOKEN: "test-value-only" } };
+    const result = await runWithSecrets({ ...input, stdin: 'console.log("✓", process.env.TOKEN)' });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("✓ [secret]");
+    expect(JSON.stringify(result)).not.toContain(input.secrets.TOKEN);
+    await expect(runWithSecrets({ ...input, stdin: "✓".repeat(333_334) })).rejects.toThrow(/1000000 bytes/);
+  });
+
   it("returns the output with every secret masked, and never puts a value in the result", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-secret-exec-"));
     tempRoots.push(root);

@@ -29,7 +29,7 @@ function fakeChild() {
     stdout: PassThrough;
     stderr: PassThrough;
     kill: ReturnType<typeof vi.fn>;
-    pid: number;
+    pid: number | undefined;
     exitCode: number | null;
     signalCode: NodeJS.Signals | null;
   };
@@ -37,7 +37,10 @@ function fakeChild() {
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.kill = vi.fn(() => true);
-  child.pid = 1234;
+  // No synthetic OS pid: terminateProcessTree signals `-pid` on POSIX and
+  // spawns async `taskkill /PID` on Windows, which would target real OS
+  // processes and skip synchronous `child.kill()` assertions.
+  child.pid = undefined;
   child.exitCode = null;
   child.signalCode = null;
   return child;

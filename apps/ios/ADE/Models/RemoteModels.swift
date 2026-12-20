@@ -9176,6 +9176,7 @@ struct PrFile: Codable, Identifiable, Equatable {
 
 struct PrDetail: Codable, Equatable {
   var prId: String
+  var title: String? = nil
   var body: String?
   var assignees: [PrUser]
   var author: PrUser

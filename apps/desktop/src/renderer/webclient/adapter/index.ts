@@ -1,3 +1,4 @@
+import { createManagedVoice } from "./voice";
 import type { AutoUpdateSnapshot, ProjectInfo } from "../../../shared/types";
 import type { UpdateTrack } from "../../../shared/updateTrack";
 import type { SyncMobileProjectSummary } from "../../../shared/types/sync";
@@ -199,6 +200,7 @@ export function createAdeWebAdapter(
     [WEB_HOST_CAPABILITIES]: hostCapabilities,
     app: createAppNamespace(infra),
     account: createAccountNamespace(accountClient),
+    voice: createManagedVoice(infra, accountClient),
     accountSettings,
     attention: createAttentionNamespace(infra, accountClient),
     analytics,

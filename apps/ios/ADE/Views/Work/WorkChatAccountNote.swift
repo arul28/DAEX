@@ -65,6 +65,7 @@ func workChatAccountRoomLeft(_ account: ProviderAccount, quota: MobileUsageQuota
 }
 
 struct WorkChatAccountNote: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let provider: String
   let instanceId: String?
   let presetId: String?
@@ -167,7 +168,8 @@ struct WorkChatAccountNote: View {
         }
       }
       .opacity(0.85)
-      Text(model.primary)
+      let title = streamerMode ? model.current?.anonymousName : nil
+      Text(title ?? model.primary)
         .font(.caption)
         .foregroundStyle(ADEColor.textSecondary)
         .lineLimit(1)
@@ -192,13 +194,13 @@ struct WorkChatAccountNote: View {
   private func accessibilityLabel(_ model: WorkChatAccountNoteModel) -> String {
     let providerName = workChatSurfaceProviderName(model.provider)
     if model.current == nil { return "\(providerName) runs on a \(model.primary.lowercased())" }
-    return "Runs on \(providerName) account \(model.primary)"
+    return streamerMode ? "Runs on a \(providerName) account" : "Runs on \(providerName) account \(model.primary)"
   }
 
   /// The second line of an account row: its `@domain` and the room it has left.
   @ViewBuilder
   private func accountMenuDetail(_ account: ProviderAccount, quota: MobileUsageQuotaSnapshot?) -> some View {
-    let parts = [account.menuNameParts.domain, roomLabel(account, quota: quota)].compactMap { $0 }
+    let parts = [streamerMode ? nil : account.menuNameParts.domain, roomLabel(account, quota: quota)].compactMap { $0 }
     if !parts.isEmpty { Text(parts.joined(separator: " · ")) }
   }
 
@@ -211,7 +213,7 @@ struct WorkChatAccountNote: View {
     return ADEMenu {
       Section("Run this chat on") {
         Button {} label: {
-          Label(current.menuNameParts.title, systemImage: "checkmark")
+          Label(streamerMode ? current.anonymousName : current.menuNameParts.title, systemImage: "checkmark")
           accountMenuDetail(current, quota: quota)
         }
         .accessibilityAddTraits(.isSelected)
@@ -219,7 +221,7 @@ struct WorkChatAccountNote: View {
           Button {
             switchTo(target, onSwitch: onSwitch)
           } label: {
-            Text(target.menuNameParts.title)
+            Text(streamerMode ? target.anonymousName : target.menuNameParts.title)
             accountMenuDetail(target, quota: quota)
           }
           .disabled(busy || pendingId != nil)

@@ -830,6 +830,38 @@ An agent changes a setting by name, from a DAEX chat, a terminal or DAEX MCP:
 - **Vault cache** (`accountVaultStore.ts`): encrypted, purged on sign-out or
   account switch, never reaches the renderer settings bridge.
 
+### Streamer mode
+
+Before recording or sharing your screen, open **Settings → Appearance → Screen
+sharing**. Turn on **Streamer mode** and check the example. The change takes
+effect in that window immediately. Check each window you plan to share
+after turning it on. Switch it off there to restore the usual view.
+
+- On desktop and the web, the switch hides DAEX account details, pairing
+  and sign-in codes, and QR images. It also masks common email addresses and
+  home folder names in rendered text, including a Windows path like
+  `C:\Users\Sam\project`. It leaves the rest of the project path visible.
+- On iPhone, the same switch covers the account, provider, pairing and home
+  folder fields in the app. Each provider account gets a label on this
+  phone that stays the same when another account joins or leaves. Check
+  the account with the switch off if you need its identity.
+  The phone does not scan messages or file contents.
+- If an email address is the only way to identify a recipient, stop sharing
+  your screen and switch off Streamer mode before granting access,
+  changing permissions or moving a chat to that person. You can still
+  deny requests, stop sharing a lane or invite a visible GitHub handle
+  with `@username`.
+- Each installation or browser profile remembers its own choice. The switch
+  defaults to off and stays out of shared appearance settings. A window
+  connected to another machine follows the setting on the device showing it.
+  If the browser cannot save the setting, Appearance warns you that only
+  the current window has the change until you reload.
+
+This is a visual aid. Check chats, editors, terminal output, shared links,
+notifications and other windows before sharing. Copy actions still copy the
+original data. Copied and saved share images can still contain your name,
+even when the preview is hidden. Screen sharing does not start automatically.
+
 ### Themes and backgrounds
 
 - `shared/theme/library.ts`, `resolve.ts`, `renderer/theme/applyTheme.ts`:

@@ -102,6 +102,51 @@ afterEach(() => {
 });
 
 describe("DAEX Voice account-directory routes", () => {
+  it("allows exact web origins before authentication and rejects opaque and foreign origins", async () => {
+    const origin = "https://app.daex.dev";
+    const env = makeEnv({ WEB_CLIENT_ORIGIN: origin });
+    const prepare = vi.spyOn(env.DB, "prepare");
+    const request = (value: string, method = "OPTIONS") => handleDaexVoiceRequest(
+      new Request("https://directory.test/voice/session", { method, headers: { origin: value } }), env, NOW,
+    );
+    const preflight = await request(origin);
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe(origin);
+    for (const value of ["null", origin + ".example.org"]) {
+      expect((await request(value)).status).toBe(403);
+      expect((await request(value, "POST")).status).toBe(403);
+    }
+    expect(prepare).not.toHaveBeenCalled();
+    const denied = await request(origin, "POST");
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get("access-control-allow-origin")).toBe(origin);
+    expect(denied.headers.get("vary")).toContain("Origin");
+  });
+
+  it("only signals owned, live interactions with the ephemeral credential and bounds reconnects", async () => {
+    const env = makeEnv();
+    await env.setPaidPlan("user_1");
+    const calls = mockGemini();
+    const { interactionId, authToken } = await (await callVoice(env, "/voice/session")).json() as Record<string, string>;
+    const body = { interactionId, authToken, offerSdp: "v=0" };
+    const route = "/voice/webrtc";
+    const custom = { ...env, GEMINI_API_BASE_URL: "https://other.example.com" };
+    expect((await callVoice(custom, route, { body })).status).toBe(503);
+    expect((await callVoice(env, route, { sub: "user_2", body })).status).toBe(404);
+    expect((await callVoice(env, route, { nowMs: NOW + 31 * 60_000, body })).status).toBe(404);
+    expect((await callVoice(env, route, { body: { ...body, url: "https://example.com" } })).status).toBe(400);
+    expect((await callVoice(env, route, { body: { ...body, offerSdp: "a".repeat(64001) } })).status).toBe(400);
+    expect(calls).toHaveLength(2);
+    for (let i = 0; i < 6; i++) expect((await callVoice(env, route, { body })).status).toBe(200);
+    expect(calls[2]?.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions/int_abc123:webrtc");
+    expect(new Headers(calls[2]?.init?.headers).get("x-goog-api-key")).toBe(authToken);
+    expect((await callVoice(env, route, { body })).status).toBe(429);
+    await callVoice(env, "/voice/revoke", { body: { interactionId, authToken } });
+    expect(calls.at(-1)?.init?.method).toBe("DELETE");
+    expect((await callVoice(env, "/voice/usage", { body: { interactionId, durationSeconds: 0 } })).status).toBe(200);
+    expect((await callVoice(env, route, { body })).status).toBe(404);
+  });
+
   it("refuses unauthenticated callers and free-plan accounts without calling Gemini", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const calls = mockGemini();

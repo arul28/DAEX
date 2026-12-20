@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -79,7 +80,7 @@ export function WelcomeHero({
   machinesTotal: number;
 }) {
   const { status } = useAccountStatus();
-  const firstName = status.signedIn ? status.name?.trim().split(/\s+/)[0] || null : null;
+  const firstName = !useStreamerMode() && status.signedIn ? status.name?.trim().split(/\s+/)[0] || null : null;
   const now = new Date();
   const date = now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
   const target = headline?.target;

@@ -1,9 +1,11 @@
+import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 import * as Sentry from "@sentry/cloudflare";
 import {
   buildGeminiLiveInteractionBody,
   buildGeminiTtsSampleBody,
   DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS,
   DAEX_VOICE_DEFAULT_MODEL,
+  DAEX_VOICE_MAX_OFFER_SDP_CHARS,
   DAEX_VOICE_DEFAULT_TTS_MODEL,
   decodeGeminiTtsAudioResponse,
   SAFE_VOICE_AUTH_TOKEN_SUFFIX,
@@ -17,7 +19,7 @@ import type { CloudPlanId } from "./cloud/contract";
 import { isCompAccount, limitsPlanIdOf, type AccountRow } from "./cloud/store";
 import { logDaexVoiceRequest } from "./logging";
 import { refuseSignedOutMachine } from "./machineGrants";
-import { dailyLimitVar, readBoundedJson, secondsUntilNextUtcDay, utcDayKey } from "./sinkUtils";
+import { dailyLimitVar, readBoundedBody, readBoundedJson, secondsUntilNextUtcDay, utcDayKey } from "./sinkUtils";
 
 /**
  * DAEX Voice (`gemini-live-1`, Google Live Interactions API).
@@ -46,6 +48,7 @@ const STATUS_PATH = "/voice/status";
 const SESSION_PATH = "/voice/session";
 const USAGE_PATH = "/voice/usage";
 const REVOKE_PATH = "/voice/revoke";
+const WEBRTC_PATH = "/voice/webrtc";
 const SAMPLE_PATH = "/voice/sample";
 
 const DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com";
@@ -103,7 +106,7 @@ const MICROS_PER_M_OUTPUT_AUDIO = 12_000_000;
 // Conservative floor ($0.005/min audio in) if a call disconnects before usage_update arrives.
 const FALLBACK_MICROS_PER_SECOND = 84;
 
-export type DaexVoiceEnv = CallerTokenEnv & {
+export type DaexVoiceEnv = CallerTokenEnv & WebClientOriginEnv & {
   DB: D1Database;
   /** Google Gemini API key. Secret only, never a var. */
   GEMINI_API_KEY?: string;
@@ -180,6 +183,7 @@ export function isDaexVoiceRequest(url: URL): boolean {
     || pathname === SESSION_PATH
     || pathname === USAGE_PATH
     || pathname === REVOKE_PATH
+    || pathname === WEBRTC_PATH
     || pathname === SAMPLE_PATH;
 }
 
@@ -487,12 +491,33 @@ async function synthesizeSample(
   return { ok: true, audioBase64: decoded.audioBase64, mimeType: decoded.mimeType, upstreamStatus: upstream.status };
 }
 
+export function voiceResponse(request: Request, env: WebClientOriginEnv, response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", "no-store");
+  headers.append("vary", "Origin");
+  const origin = matchTrustedWebClientOrigin(request.headers.get("origin"), env);
+  if (origin) {
+    headers.set("access-control-allow-origin", origin);
+    headers.set("access-control-expose-headers", "Retry-After");
+    if (request.method === "OPTIONS") {
+      headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
+      headers.set("access-control-allow-headers", "Authorization, Content-Type");
+    }
+  }
+  return new Response(response.body, { status: response.status, headers });
+}
+
 export async function handleDaexVoiceRequest(
   request: Request,
   env: DaexVoiceEnv,
   nowMs: number = Date.now(),
   waitUntil?: CloudWaitUntil,
 ): Promise<Response> {
+  const origin = request.headers.get("origin");
+  if (origin !== null && !matchTrustedWebClientOrigin(origin, env)) {
+    return voiceResponse(request, env, json({ error: "forbidden_origin" }, 403));
+  }
+  if (request.method === "OPTIONS") return voiceResponse(request, env, new Response(null, { status: 204 }));
   const startedAt = performance.now();
   const pathname = new URL(request.url).pathname.replace(/\/+$/, "");
   const routeName = pathname.slice(DAEX_VOICE_PREFIX.length + 1) || "unknown";
@@ -530,7 +555,7 @@ export async function handleDaexVoiceRequest(
         seedKey: analyticsSeedKey,
       }, nowMs);
     }
-    return response;
+    return voiceResponse(request, env, response);
   };
 
   const authentication = await authenticate(request, env);
@@ -545,7 +570,11 @@ export async function handleDaexVoiceRequest(
   if (signedOut) return finish(signedOut, "machine_signed_out");
 
   const apiKey = env.GEMINI_API_KEY?.trim() ?? "";
-  const apiBase = apiBaseOf(env);
+  // Browser signaling has one fixed credential destination. Never mint for
+  // another backend and then present that token to Google (or vice versa).
+  const configuredBase = apiBaseOf(env);
+  const browserRoute = request.headers.has("origin") || pathname === WEBRTC_PATH;
+  const apiBase = browserRoute && configuredBase !== DEFAULT_GEMINI_API_BASE ? null : configuredBase;
   const day = utcDayKey(nowMs);
   const caps = capsOf(env);
 
@@ -597,6 +626,49 @@ export async function handleDaexVoiceRequest(
 
   if (request.method !== "POST") {
     return finish(json({ error: DAEX_VOICE_ERRORS.methodNotAllowed }, 405, { allow: "POST" }), "method_not_allowed");
+  }
+
+  if (pathname === WEBRTC_PATH) {
+    if (!apiBase) return finish(json({ error: DAEX_VOICE_ERRORS.notConfigured }, 503), "not_configured");
+    const input = await readBoundedJson(request, 132_000);
+    const { interactionId, authToken, offerSdp } = input ?? {};
+    if (!input || Object.keys(input).length !== 3
+      || typeof interactionId !== "string" || !SAFE_VOICE_INTERACTION_ID.test(interactionId)
+      || typeof authToken !== "string" || !authToken.startsWith("auth_tokens/")
+      || !SAFE_VOICE_AUTH_TOKEN_SUFFIX.test(authToken.slice("auth_tokens/".length))
+      || typeof offerSdp !== "string" || !offerSdp.trim() || offerSdp.length > DAEX_VOICE_MAX_OFFER_SDP_CHARS) {
+      return finish(json({ error: DAEX_VOICE_ERRORS.badRequest }, 400), "bad_request");
+    }
+    try {
+      const owned = await env.DB.prepare(
+        "select day from voice_sessions where interaction_id = ? and user_id = ? and settled_at is null and created_at > ?",
+      ).bind(interactionId, caller, nowMs - DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1000).first<{ day: string }>();
+      if (!owned) return finish(json({ error: DAEX_VOICE_ERRORS.notFound }, 404), "not_found");
+      // Atomic across isolates. The mint day keeps midnight from resetting the reconnect limit.
+      if (!await claimCallSlot(env, owned.day, `__webrtc__:${interactionId}`, 6, 1, 0, nowMs)) {
+        return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429), "user_call_cap");
+      }
+    } catch {
+      return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
+    }
+    try {
+      const upstream = await fetch(`${DEFAULT_GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}:webrtc`, {
+        method: "POST",
+        headers: { "x-goog-api-key": authToken, "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ offer_sdp: offerSdp }),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        redirect: "error",
+      });
+      upstreamStatus = upstream.status;
+      if (upstreamStatus >= 300 && upstreamStatus < 400) throw new Error("Unexpected redirect");
+      const result = await readBoundedBody(new Request(request.url, {
+        method: "POST", body: upstream.body, headers: upstream.headers, duplex: "half",
+      } as RequestInit), 128_000);
+      if (!result.ok) throw new Error("Invalid signaling response");
+      return finish(json({ status: upstream.status, body: result.text }, 200));
+    } catch {
+      return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 502), "upstream_failed");
+    }
   }
 
   if (pathname === REVOKE_PATH) {
@@ -676,6 +748,7 @@ export async function handleDaexVoiceRequest(
     const settlementDay = sessionRow.day || day;
     usageForLog = { durationSeconds: usage.durationSeconds, estimatedCostMicros };
     analyticsSeedKey = `usage:${interactionId}`;
+    skipAnalytics = body.skipAnalytics === true && usage.durationSeconds === 0 && estimatedCostMicros === 0;
 
     // Commit both aggregate updates and the settled marker inside one atomic D1
     // transaction so retries never observe `duplicate: true` without settled totals.

@@ -683,7 +683,7 @@ import {
   type AttachmentOrdinalIds,
 } from "../../../shared/attachmentLabels";
 import { parsePendingAttachmentTokens, stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
-import { attachmentMachine, clearDraftAttachmentOriginal, rememberAttachmentMachine } from "./draftAttachmentSources";
+import { attachmentMachine, draftAttachmentSource, forgetBrowserAttachment, clearDraftAttachmentOriginal, rememberAttachmentMachine } from "./draftAttachmentSources";
 import { carriedMachineFiles, draftContentFor, isSameMachine, type ComposerDraftContent, type ComposerFileRoom } from "./composerDraftCarry";
 import { useDraftAttachmentAnnotation } from "./draftAttachmentAnnotation";
 import { prepareDeviceHeldForSend } from "./deviceHeldSend";
@@ -2863,6 +2863,16 @@ function subtractSentDraftItems<T>(
     }
   }
   return { next, changed };
+}
+
+function cloudAttachmentLimitMessage(files: readonly AgentChatFileRef[]): string | null {
+  for (const file of files) {
+    const source = draftAttachmentSource(file.path);
+    if (source?.kind === "browser" && source.file.size > CLOUD_LAUNCH_MAX_FILE_BYTES) {
+      return `Remove "${source.filename}" before starting ${BRAND.CLOUD_NAME}. Each file must be 25 MiB or smaller.`;
+    }
+  }
+  return null;
 }
 
 function subtractSentDraftAttachments(
@@ -7361,7 +7371,14 @@ function AgentChatPaneContent({
   // While the chat's ADE Cloud computer rests, a new comment stays on this
   // device until a send hands it over, so commenting never wakes the computer
   // (the scope's `machineRests`, below).
-  const threadComments = useThreadComments(threadCommentsSessionId, chatRuntimePin);
+  const turnActive = composerSessionId ? (turnActiveBySession[composerSessionId] ?? false) : false;
+  const chatConnectionMark = useRemoteConnectionMark(chatRuntimePin?.kind === "remote" ? chatRuntimePin.targetId : null);
+  const threadComments = useThreadComments(
+    threadCommentsSessionId,
+    isTileVisible && !chatComputerAway && !isAccountAnsweredPin(chatRuntimePin) ? chatRuntimePin : null,
+    chatConnectionMark,
+    turnActive,
+  );
   // Mod UI is for a readable Claude project chat (the thread-comments gate)
   // in the desktop window: the hosted client draws none, and a subagent view
   // is another agent's transcript.
@@ -8711,7 +8728,6 @@ function AgentChatPaneContent({
       && selectedSession?.awaitingInput === true
       // The answer that clears it is on its way.
       && closingPendingInputsOf(closingInputs, composerSessionId).length === 0);
-  const turnActive = composerSessionId ? (turnActiveBySession[composerSessionId] ?? false) : false;
   // A send this window made whose turn the transcript does not show yet shows
   // the turn as starting (`useComposerSendStart`).
   const { sendStarting, composerTurnActive } = useComposerSendStart({
@@ -13170,13 +13186,6 @@ function AgentChatPaneContent({
     };
   }, [applyCachedSessionView, chatRuntimePinKey, isBoundScopePane, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, preloadHistory, readableSessionId]);
 
-  // A new connection to the chat's computer (an ADE Cloud computer's new brain
-  // after a wake, or a reconnect) starts with no feed for this chat: the brain
-  // sends a chat's events to a client that has read that chat. One forced
-  // read starts the feed and brings in what ran meanwhile, such as a turn that
-  // another window or the CLI started. The first connection needs none: the
-  // read above covers it.
-  const chatConnectionMark = useRemoteConnectionMark(chatRuntimePin?.kind === "remote" ? chatRuntimePin.targetId : null);
   // Same cloud-computer record the header's cloud button reads, so the chat's
   // wake line never says "Waking the computer…" while the header already says "Awake".
   const chatCloudLaneId = selectedSession?.laneId ?? laneId ?? null;
@@ -13197,6 +13206,12 @@ function AgentChatPaneContent({
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
   })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  // A new connection to the chat's computer (an ADE Cloud computer's new brain
+  // after a wake, or a reconnect) starts with no feed for this chat: the brain
+  // sends a chat's events to a client that has read that chat. One forced
+  // read starts the feed and brings in what ran meanwhile, such as a turn that
+  // another window or the CLI started. The first connection needs none: the
+  // read above covers it.
   const lastChatConnectionMarkRef = useRef({ pinKey: chatRuntimePinKey, mark: chatConnectionMark });
   useEffect(() => {
     const previous = lastChatConnectionMarkRef.current;
@@ -15408,6 +15423,7 @@ function AgentChatPaneContent({
     setAttachmentsRenumbered((prev) => prev.filter((entry) => entry.path !== attachmentPath));
     // Its pre-annotation picture goes with it.
     if (removedId) clearDraftAttachmentOriginal(removedId);
+    forgetBrowserAttachment(attachmentPath);
     setIosElementContextItems((prev) => prev.filter((entry) => getIosContextAttachmentPath(entry) !== attachmentPath));
     setAppControlContextItems((prev) => prev.filter((entry) => getAppControlContextAttachmentPath(entry) !== attachmentPath));
     setBuiltInBrowserContextItems((prev) => prev.filter((entry) => getBuiltInBrowserContextAttachmentPath(entry) !== attachmentPath));
@@ -17813,6 +17829,11 @@ function AgentChatPaneContent({
       return false;
     }
     const prepared = prepareDraftLaunch(snapshot);
+    const sizeWarning = cloudAttachmentLimitMessage(prepared.selectedAttachments);
+    if (sizeWarning) {
+      setError({ message: sizeWarning, kind: "status" });
+      return false;
+    }
     // DAEX Web keeps held attachments only in memory: catch evicted held files before clearing the composer.
     const missingHeld = prepared.selectedAttachments.find(
       (file) => file.type !== "image-url" && isHeldAttachmentPath(file.path) && !hasHeldAttachmentBytesInMemory(file.path),
@@ -24586,6 +24607,8 @@ function AgentChatPaneContent({
       ? detachedLiveEventsBySessionRef.current[selectedSessionId] ?? EMPTY_CHAT_EVENTS
       : selectedEvents);
   }, [selectedSessionId, renderedSessionId, selectedEvents, selectedDetachedFromTail, detachedHandBackVersion]);
+  const cloudSizeWarning = !selectedSessionId && adeCloudMode
+    ? cloudAttachmentLimitMessage(attachments) : null;
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
@@ -24595,7 +24618,7 @@ function AgentChatPaneContent({
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
-    if (!handBackHold && !cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote) return providerSignInSlot;
+    if (!cloudSizeWarning && !handBackHold && !cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote) return providerSignInSlot;
     return (
       <>
         {providerSignInSlot}
@@ -24604,12 +24627,13 @@ function AgentChatPaneContent({
         ) : null}
         {tierRequests}
         {cloudTray}
+        {cloudSizeWarning ? <div role="alert" className="px-3 py-2 text-xs text-fg">{cloudSizeWarning}</div> : null}
         {laneStatus}
         {freeModelsNote}
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
+  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same

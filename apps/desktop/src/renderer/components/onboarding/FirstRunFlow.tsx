@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
@@ -590,6 +591,7 @@ export function FirstRunProjects({
 function SignedInPill({ status }: { status: AdeAccountStatus }) {
   // The URL that failed to load, so a new picture is tried again.
   const [failedImage, setFailedImage] = useState<string | null>(null);
+  if (useStreamerMode()) return <span className="ade-fr-account">Signed in</span>;
   const label = status.name?.trim() || status.email?.trim() || "Signed in";
   const image = status.imageUrl && status.imageUrl !== failedImage ? status.imageUrl : null;
   return (

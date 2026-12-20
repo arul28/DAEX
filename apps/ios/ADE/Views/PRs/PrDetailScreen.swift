@@ -165,6 +165,7 @@ struct PrDetailView: View {
 
   private var canUpdateCurrentPrMetadata: Bool {
     canRunPrActions && (capabilities?.canUpdateDescription ?? true)
+      && (routedGitHubCoordinates == nil || snapshot?.detail != nil)
   }
 
   private var shouldShowCloseAction: Bool {
@@ -207,20 +208,54 @@ struct PrDetailView: View {
   }
 
   private var hasPrDetailData: Bool {
-    pr != nil || githubItem != nil || snapshot != nil
+    if pr != nil { return true }
+    guard let route = routedGitHubCoordinates else { return githubItem != nil || snapshot != nil }
+    if let githubItem {
+      guard githubItem.githubPrNumber == route.githubPrNumber else { return false }
+      if !hasRedirectedRepository { return true }
+    }
+    // GitHub redirects old repository names. Both parts of the response
+    // must identify the pasted route before we display a different name.
+    return snapshot?.detail?.prId.caseInsensitiveCompare(prId) == .orderedSame
+      && snapshot?.status?.prId.caseInsensitiveCompare(prId) == .orderedSame
+  }
+
+  private func matchesRoute(_ item: GitHubPrListItem) -> Bool {
+    prSyntheticGitHubId(for: item).caseInsensitiveCompare(prId) == .orderedSame
+  }
+
+  private var hasRedirectedRepository: Bool {
+    guard routedGitHubCoordinates != nil, let githubItem else { return false }
+    return !matchesRoute(githubItem)
+  }
+
+  // A lane can still be recorded under the old name after a redirect.
+  // Modern hosts can verify the route before it can act on a PR or lane.
+  private var waitingForRouteVerification: Bool {
+    routedGitHubCoordinates != nil && isLive && !hasLoadedLiveSidecars
+      && syncService.supportsRemoteAction("prs.getMobileGithubDetail")
+  }
+
+  private var routedRepository: String? {
+    guard let coords = routedGitHubCoordinates else { return nil }
+    if let githubItem, hasPrDetailData { return "\(githubItem.repoOwner)/\(githubItem.repoName)" }
+    return "\(coords.repoOwner)/\(coords.repoName)"
   }
 
   /// The id every PR mutation is sent with, or nil when this screen cannot name
   /// a PR to act on at all.
   ///
   /// A PR that ADE holds no local row for still has one: the host resolves the
-  /// synthetic `gh:owner/repo#number` form straight to the GitHub API. Merge,
+  /// synthetic `gh:owner/repo#number` form for the project's repository. Merge,
   /// close, reopen, comment, labels, reviewers and re-run are all plain GitHub
   /// calls, so a local lane link is not a precondition for any of them.
   private var actionablePrId: String? {
+    guard !waitingForRouteVerification, !hasRedirectedRepository else { return nil }
     if let pr { return pr.id }
+    if routedGitHubCoordinates != nil {
+      return hasPrDetailData && belongsToProject ? prId : nil
+    }
     if let linked = githubItem?.linkedPrId { return linked }
-    if routedGitHubCoordinates != nil { return prId }
     if let githubItem,
       !githubItem.repoOwner.isEmpty,
       !githubItem.repoName.isEmpty,
@@ -324,6 +359,7 @@ struct PrDetailView: View {
   }
 
   private var unavailablePrLabel: String {
+    if let routedRepository, let routedPrNumber { return "\(routedRepository) #\(routedPrNumber)" }
     if let routedPrNumber {
       return "#\(routedPrNumber)"
     }
@@ -351,7 +387,7 @@ struct PrDetailView: View {
     )
     // No PR row here, but another machine holds this PR's lane: lane calls
     // made with its namespaced id go to that machine.
-    if let remoteLaneLink, fallback.laneId.isEmpty {
+    if let remoteLaneLink, fallback.laneId.isEmpty, !waitingForRouteVerification, !hasRedirectedRepository {
       fallback.laneId = remoteLaneLink.laneId
       fallback.laneName = remoteLaneLink.laneName
     }
@@ -381,7 +417,7 @@ struct PrDetailView: View {
       repoName: githubItem?.repoName ?? requestedRepoName ?? "",
       githubPrNumber: githubItem?.githubPrNumber ?? routedPrNumber ?? 0,
       githubUrl: githubItem?.githubUrl ?? "",
-      title: githubItem?.title ?? routedPrNumber.map { "Pull request #\($0)" } ?? "Pull request",
+      title: githubItem?.title ?? detail?.title ?? routedPrNumber.map { "Pull request #\($0)" } ?? "Pull request",
       state:
         detail?.isDraft == true || githubItem?.isDraft == true
           ? "draft"
@@ -468,16 +504,25 @@ struct PrDetailView: View {
   }
 
 
+  // The coordinate endpoint returns a GitHub item even for other projects.
+  // Its default "repo" scope alone does not authorize mutations or lane links.
+  private var belongsToProject: Bool {
+    guard githubItem?.scope != "external" else { return false }
+    guard routedGitHubCoordinates != nil else { return true }
+    guard let repo = syncService.cachedGitHubPullRequestSnapshot()?.repo else { return false }
+    return requestedRepoScope?.matches(owner: repo.owner, name: repo.name) == true
+  }
+
   private var canAutoMapCurrentPr: Bool {
     isLive && !isDetailBusy && syncService.supportsRemoteAction("prs.createLaneFromPrBranch")
-      && githubItem?.scope != "external"
+      && belongsToProject && hasActionablePrId
       && !currentPr.repoOwner.isEmpty && !currentPr.repoName.isEmpty
       && currentPr.githubPrNumber > 0
   }
 
   private var canMapCurrentPr: Bool {
     isLive && !isDetailBusy && githubItem != nil
-      && githubItem?.scope != "external"
+      && belongsToProject && hasActionablePrId
       && syncService.supportsRemoteAction("prs.linkToLane")
   }
 
@@ -1288,6 +1333,7 @@ struct PrDetailView: View {
     let routeCoordinates = routedGitHubCoordinates
     let shouldFetchLiveSidecars = isLive && (includeLiveSidecars ?? (refreshRemote || requestedPrNumber != nil))
     var liveLoadSucceeded = false
+    var verifiedGitHubId: String?
 
     do {
       var refreshError: Error?
@@ -1312,7 +1358,7 @@ struct PrDetailView: View {
         }
       }
 
-      pr = prDetailRouteListItem(
+      let linkedRow = prDetailRouteListItem(
         from: listItems,
         prId: prId,
         requestedPrNumber: requestedPrNumber,
@@ -1320,9 +1366,10 @@ struct PrDetailView: View {
         requestedRepoOwner: requestedRepoScope?.repoOwner,
         requestedRepoName: requestedRepoScope?.repoName
       )
-      let snapshotPrId = pr?.id ?? (requestedPrNumber == nil ? prId : nil)
+      pr = waitingForRouteVerification || hasRedirectedRepository ? nil : linkedRow
+      let snapshotPrId = linkedRow?.id ?? (requestedPrNumber == nil ? prId : nil)
 
-      if let snapshotPrId {
+      if let snapshotPrId, pr != nil || routeCoordinates == nil {
         let localSnapshot = try await syncService.fetchPullRequestSnapshot(prId: snapshotPrId)
         snapshot = prMergeLocalPullRequestSnapshot(local: localSnapshot, current: snapshot)
       }
@@ -1345,7 +1392,9 @@ struct PrDetailView: View {
         githubItem: githubItem ?? fallbackGitHubItem,
         routeCoordinates: routeCoordinates
       )
-      let sidecarPrId = snapshotPrId ?? githubItem?.linkedPrId ?? prId
+      // Only a row checked against the requested repository can replace a
+      // coordinate route. A cached link can belong to a different project.
+      let sidecarPrId = snapshotPrId ?? (routeCoordinates == nil ? githubItem?.linkedPrId : nil) ?? prId
 
       if shouldFetchLiveSidecars {
         if let coords, syncService.supportsRemoteAction("prs.getMobileGithubDetail") {
@@ -1353,13 +1402,13 @@ struct PrDetailView: View {
           // description, files, commits, status, checks, reviews, comments,
           // review threads, action runs, and activity even when the host's
           // `pull_request_snapshots` row is missing or only holds partial checks.
-          let deploymentsTask: Task<Result<[PrDeployment], Error>, Never>? = (pr != nil && syncService.supportsRemoteAction("prs.getDeployments"))
+          let deploymentsTask: Task<Result<[PrDeployment], Error>, Never>? = (linkedRow != nil && syncService.supportsRemoteAction("prs.getDeployments"))
             ? Task<Result<[PrDeployment], Error>, Never> {
               do { return .success(try await syncService.fetchPullRequestDeployments(prId: sidecarPrId)) }
               catch { return .failure(error) }
             }
             : nil
-          let capabilitiesTask: Task<Result<PrActionCapabilities?, Error>, Never>? = pr != nil
+          let capabilitiesTask: Task<Result<PrActionCapabilities?, Error>, Never>? = linkedRow != nil
             ? Task<Result<PrActionCapabilities?, Error>, Never> {
               do { return .success(try await syncService.fetchPrMobileSnapshot().capabilities[sidecarPrId]) }
               catch { return .failure(error) }
@@ -1383,8 +1432,16 @@ struct PrDetailView: View {
             previous: snapshot,
             unavailableParts: mobileDetail.unavailableParts
           )
+          verifiedGitHubId = prSyntheticGitHubId(for: mobileDetail.item)
+          if routeCoordinates != nil {
+            pr = matchesRoute(mobileDetail.item) ? linkedRow : nil
+          }
           if pr == nil {
-            githubItem = mobileDetail.item
+            var item = mobileDetail.item
+            if githubItem?.scope == "external" { item.scope = "external" }
+            githubItem = item
+          } else {
+            githubItem = nil
           }
           snapshot = merged
           if !unavailable.contains("review_threads") {
@@ -1398,17 +1455,21 @@ struct PrDetailView: View {
           }
           unavailableDetailParts = mobileDetail.unavailableParts
 
-          if let snapshotPrId {
+          if let snapshotPrId, !hasRedirectedRepository {
             await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
           }
-          if let deploymentsTask {
+          if hasRedirectedRepository {
+            deployments = []
+            capabilities = nil
+          }
+          if let deploymentsTask, pr != nil {
             switch await deploymentsTask.value {
             case .success(let freshDeployments): deployments = freshDeployments
             case .failure(let error):
               prDetailLog.warning("PR deployments fetch failed: \(error.localizedDescription, privacy: .public)")
             }
           }
-          if let capabilitiesTask {
+          if let capabilitiesTask, pr != nil {
             switch await capabilitiesTask.value {
             case .success(let freshCapabilities):
               if let freshCapabilities { capabilities = freshCapabilities }
@@ -1452,7 +1513,7 @@ struct PrDetailView: View {
       // Persist a warm entry once a live load settles so re-opening the PR
       // (or re-entering the tab) renders immediately while the freshness gate
       // decides whether to refetch.
-      storeWarmCache()
+      storeWarmCache(verifiedGitHubId: verifiedGitHubId)
     }
     hasAttemptedInitialLoad = true
     return liveLoadSucceeded
@@ -1551,8 +1612,8 @@ struct PrDetailView: View {
     guard !hasSeededFromWarmCache, !hasPrDetailData else { return }
     hasSeededFromWarmCache = true
     if let entry = syncService.prDetailWarmEntry(for: prId),
-       prDetailWarmEntryMatchesRequestedScope(entry, requestedRepoScope: requestedRepoScope) {
-      pr = entry.pr
+       prDetailWarmEntryMatchesRequestedScope(entry, requestedRepoScope: requestedRepoScope),
+       routedGitHubCoordinates == nil || entry.verifiedGitHubId?.caseInsensitiveCompare(prId) == .orderedSame {
       githubItem = entry.githubItem
       snapshot = entry.snapshot
       reviewThreads = entry.reviewThreads
@@ -1574,6 +1635,7 @@ struct PrDetailView: View {
       {
         hasLoadedLiveSidecars = true
       }
+      if !waitingForRouteVerification { pr = entry.pr }
       recomputeDerivedModels()
       return
     }
@@ -1593,7 +1655,7 @@ struct PrDetailView: View {
 
   /// Snapshot the current fully-loaded detail state into the service warm cache.
   @MainActor
-  private func storeWarmCache() {
+  private func storeWarmCache(verifiedGitHubId: String?) {
     syncService.storePrDetailWarmEntry(
       PrDetailWarmEntry(
         pr: pr,
@@ -1605,7 +1667,8 @@ struct PrDetailView: View {
         deployments: deployments,
         capabilities: capabilities,
         unavailableParts: unavailableDetailParts,
-        loadedAt: Date()
+        loadedAt: Date(),
+        verifiedGitHubId: verifiedGitHubId
       ),
       for: prId
     )
@@ -1650,9 +1713,9 @@ struct PrDetailView: View {
     successText: (@MainActor () -> String?)? = nil,
     onSuccess: @escaping @MainActor () -> Void = {}
   ) {
+    guard let actionablePrId else { return }
     let service = syncService
     let key = detailActionKey
-    let actionablePrId = effectivePrId
     service.runDurablePrAction(
       key: key,
       label: label,
@@ -1952,6 +2015,7 @@ struct PrDetailView: View {
     return PrDuoDetailModel(
       title: currentPr.title,
       number: displayedPrNumber ?? currentPr.githubPrNumber,
+      repository: routedRepository,
       state: state,
       author: snapshot?.detail?.author.login ?? githubItem?.author,
       description: cleanedDescription,
@@ -2222,6 +2286,7 @@ private final class PrLandOutcomeBox {
 struct PrDuoDetailModel {
   var title: String
   var number: Int
+  var repository: String? = nil
   var state: String
   var author: String?
   var description: String
@@ -2267,7 +2332,8 @@ struct PrDuoDetailModel {
 
   /// "#1367 · arul28": beside the state pill under the title.
   var metaLine: String {
-    (["#\(number)"] + [author].compactMap { $0 }.filter { !$0.isEmpty })
+    let location = repository.map { "\($0) #\(number)" } ?? "#\(number)"
+    return ([location] + [author].compactMap { $0 }.filter { !$0.isEmpty })
       .joined(separator: " · ")
   }
 
@@ -2578,7 +2644,8 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
           Text(model.metaLine)
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
+            .lineLimit(model.repository == nil ? 1 : nil)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)

@@ -162,7 +162,7 @@ struct LaneSharePersonScreen: View {
     let here = entry.isHereNow && !pending
     return VStack(spacing: 12) {
       LaneShareMonogramView(
-        name: entry.displayName,
+        name: StreamerMode.participant(entry.displayName),
         seed: entry.monogramSeed,
         size: 64,
         here: here,
@@ -171,13 +171,13 @@ struct LaneSharePersonScreen: View {
       )
       .padding(.top, 6)
       VStack(spacing: 3) {
-        Text(entry.displayName)
+        Text(StreamerMode.participant(entry.displayName))
           .font(.system(size: 20, weight: .semibold))
           .tracking(-0.3)
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
           .truncationMode(.middle)
-        if let address = address(entry) {
+        if let address = address(entry), !StreamerMode.hidesAddress(address) {
           Text(address)
             .font(.system(size: 13))
             .foregroundStyle(ADEColor.textSecondary)

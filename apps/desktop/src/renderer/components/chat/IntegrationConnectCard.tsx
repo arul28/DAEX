@@ -691,6 +691,7 @@ export function IntegrationConnectComposer({
               <span className="ade-icc-code" data-testid="integration-connect-device-code">
                 <button
                   type="button"
+                  data-streamer-private=""
                   className="ade-icc-code-value"
                   title="Copy the code"
                   onClick={() => copyCode(waitingCode.code)}

@@ -4,7 +4,7 @@ import type { LaneJiraIssue } from "./jira";
 import type { LaneCreator, LaneGitHubIssue, LaneLinearIssue } from "./lanes";
 import type { LaneStart } from "../laneStart";
 import type { OpenProjectBinding } from "./core";
-import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo } from "../../../../account-directory/src/cloud/contract";
+import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo, CloudRemoteSignInKind } from "../../../../account-directory/src/cloud/contract";
 
 /**
  * A chat (or CLI session) launched into a lane that does not exist yet.
@@ -220,6 +220,8 @@ export type ChatLaunchCloudState = {
    * Absent otherwise.
    */
   signIn?: {
+    /** Absent from older hosts. Only known non-code steps can show their instructions in Streamer mode. */
+    kind?: CloudRemoteSignInKind;
     label: string;
     url: string | null;
     userCode: string | null;

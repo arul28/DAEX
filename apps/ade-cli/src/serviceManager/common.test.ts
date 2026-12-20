@@ -828,6 +828,28 @@ describe("launchd service install", () => {
     expect(registered.has(resolveWatchdogServiceName())).toBe(true);
   });
 
+  it("reloads once when the new job disappears and starts the replacement without killing it", async () => {
+    const homeDir = makeTempHome("ade-launchd-race-");
+    const fake = fakeLaunchd({ initial: "running", bootstrap: "no-gui" });
+    const starts: string[][] = [];
+    const spawnSync: ServiceManagerSpawnSync = (command, args, options) => {
+      if (command === "launchctl" && args[0] === "kickstart" && args.at(-1)?.endsWith(`/${ADE_RUNTIME_SERVICE_NAME}`)) {
+        if (!starts.length) fake.registered.delete(ADE_RUNTIME_SERVICE_NAME);
+        starts.push(args);
+      }
+      return fake.spawnSync(command, args, options);
+    };
+    const result = await install({
+      command: serviceCommand, homeDir, spawnSync, sleep: async () => {},
+      terminateDeps: { kill: vi.fn(), pidAlive: () => false },
+    });
+    expect(result.ok).toBe(true);
+    expect(starts).toHaveLength(3);
+    expect(starts[0]).toEqual(["kickstart", currentLaunchdDomain().replace("gui/", "user/")]);
+    expect(starts[2]).toEqual(starts[0]);
+    expect(fake.registered.get(ADE_RUNTIME_SERVICE_NAME)?.pid).toBe(7777);
+  });
+
   it("registers a service left on launchd's disabled list", async () => {
     const homeDir = makeTempHome("ade-launchd-disabled-");
     const { spawnSync, registered, disabled } = fakeLaunchd({ disabled: [ADE_RUNTIME_SERVICE_NAME] });

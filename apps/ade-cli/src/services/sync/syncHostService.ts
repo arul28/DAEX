@@ -380,6 +380,8 @@ import {
   createSyncRemoteCommandService,
   evaluateRemoteCommandPolicy,
   isInteractiveControllerPeer,
+  isLiveSessionCommand,
+  ShowConnection,
   remoteCommandArgsFingerprint,
   stableJsonKey,
   type SyncBrowserTabControl,
@@ -1082,6 +1084,7 @@ type PeerState = {
    * not per device: a reconnect is a new connection and must not inherit the
    * previous socket's viewers.
    */
+  showConnection: ShowConnection;
   macDesktopConnectionId: string;
   /** O(1) per-peer routing for opt-in `macDesktop.streamAck` frames across all projects. */
   macDesktopStreamAckHandlers: Map<string, (ackId: number) => boolean>;
@@ -4273,6 +4276,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   }
 
   function releaseScreenStreams(peer: PeerState): void {
+    peer.showConnection.dispose();
     // Every Mac Desktop viewer this socket owned is gone. The release stops
     // the encoder when the set empties, same as a closing chat.
     peer.macDesktopStreamAckHandlers.clear();
@@ -4310,6 +4314,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const peer: PeerState = {
       ws,
       pendingHandoffFrames: pending?.messages,
+      showConnection: new ShowConnection(),
       macDesktopConnectionId: desktopStreams?.connectionId ?? randomUUID(),
       macDesktopStreamAckHandlers: desktopStreams?.ackHandlers ?? new Map(),
       appControlStreamAckHandlers: desktopStreams?.appControlAckHandlers ?? new Map(),
@@ -7968,7 +7973,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const commandScopeKey = matchesHostProject
       ? hostProjectId ?? args.projectRoot
       : requestedProjectId ?? hostProjectId ?? args.projectRoot;
-    const commandCacheKey = mobileCommandCacheKey(commandScopeKey, peer, commandId);
+    const commandCacheKey = isLiveSessionCommand(payload.action) ? null : mobileCommandCacheKey(commandScopeKey, peer, commandId);
     const commandArgsFingerprint = remoteCommandArgsFingerprint(payload.args ?? {});
     pruneMobileCommandResultCache();
 
@@ -8242,12 +8247,21 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         // Noted before it runs: a DAEX Cloud computer's idle sleep looks for
         // work once more after its freeze (`cloudKeepAwake.ts`), and a command
         // that came before the freeze must be in what it reads.
-        args.onRemoteUse?.({ action: payload.action, args: payload.args });
+        args.onRemoteUse?.({ action: payload.action, args: isLiveSessionCommand(payload.action) ? {} : payload.args });
         try {
           created = preparedAnalytics.captureDisabled
             ? { accepted: false, reason: "disabled" }
             : await executor.execute(routedPayload, {
                 signal,
+                attachmentOwner: JSON.stringify([commandScopeKey, peer.pairedDeviceId ?? peer.metadata?.deviceId, peer.pairingRecord?.accountOwnerUserId]),
+                ...(canonicalProjectId && peer.authenticated && isInteractiveControllerPeer(peer) && payload.action.startsWith("workTools.")
+                  ? { showSink: {
+                      projectId: canonicalProjectId,
+                      connection: peer.showConnection,
+                      send: (event) => !disposed && peers.has(peer) && peer.authenticated && isInteractiveControllerPeer(peer)
+                        && send(peer, "work_tool_show_request", event),
+                    } }
+                  : {}),
                 ...(macDesktopConnectionId ? { connectionId: macDesktopConnectionId } : {}),
                 ...(macDesktopStreamSink ? { macDesktopStream: macDesktopStreamSink } : {}),
                 ...(appControlStreamSink ? { appControlStream: appControlStreamSink } : {}),
@@ -11005,6 +11019,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           peer.relayAuthorization?.dispose();
           peer.relayAuthorization = null;
           peer.envelopeChunks.reset();
+          peer.showConnection.dispose();
           detachSocketForHandoff(peer.ws);
           // For a parked socket the next host has no close handler yet.
           // Adoption removes this temporary listener before registering its own.

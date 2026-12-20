@@ -1,3 +1,4 @@
+import { useStreamerMode, streamerTitle } from "../../lib/streamerMode";
 import React, {
   useCallback,
   useEffect,
@@ -1417,9 +1418,10 @@ export function TopBar({
   // Home and a window with no project are titled by the app alone. The main
   // process leaves a title it didn't set alone (`setWindowTitle`), so a late
   // project event can't put the folder's name back over this one.
+  const streamerMode = useStreamerMode();
   useEffect(() => {
-    document.title = frontTabName ? `${frontTabName} - ${BRAND.NAME}` : BRAND.NAME;
-  }, [activeTabBindingKey, frontTabName]);
+    document.title = frontTabName ? `${streamerTitle(frontTabName, streamerMode)} - ${BRAND.NAME}` : BRAND.NAME;
+  }, [activeTabBindingKey, frontTabName, streamerMode]);
 
   useEffect(() => {
     remoteSnapshotRef.current = remoteSnapshot;

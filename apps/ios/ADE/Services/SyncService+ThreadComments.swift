@@ -100,10 +100,33 @@ extension SyncService {
     threadCommentsWriteVersion[sessionId, default: 0] += 1
   }
 
-  func refreshThreadComments(sessionId: String) async throws {
+  /// The live list update can precede the subscription after a wake. Read
+  /// what the host kept, including comments restored by cancelling a steer.
+  func reconcileThreadComments(for thread: ChatThreadKey, after delivery: SyncChatMessageDelivery) {
+    switch delivery {
+    case .sent, .queued(steerId: .some): break
+    case .heldByServer, .dropped, .queued(steerId: nil): return
+    }
+    let sessionId = thread.sessionId
+    guard chatThreadKey(for: sessionId) == thread else { return }
+    // A reconnect read may still be returning the list from before the send.
+    threadCommentsWriteVersion[sessionId, default: 0] += 1
+    Task { @MainActor [weak self] in
+      guard let self, self.chatThreadKey(for: sessionId) == thread,
+            self.chatHostIsReachable(sessionId: sessionId) else { return }
+      do {
+        try await self.refreshThreadComments(sessionId: sessionId, retryOnChange: true)
+      } catch {
+        CrashReporting.capture(error, context: ["area": "thread-comments.send-refresh"])
+      }
+    }
+  }
+
+  func refreshThreadComments(sessionId: String, retryOnChange: Bool = false) async throws {
     let action = chatActionName("chat.listThreadComments", sessionId: sessionId)
     guard supportsThreadComments(sessionId: sessionId) else { return }
     let scope = chatCommandScope(for: sessionId)
+    let thread = chatThreadKey(for: sessionId)
     let startedAt = threadCommentsWriteVersion[sessionId, default: 0]
     let response = try await sendCommand(
       action: action,
@@ -114,8 +137,15 @@ extension SyncService {
     if let payload = response as? [String: Any], payload["queued"] as? Bool == true {
       throw QueuedRemoteCommandError(action: action)
     }
-    // A live update landed while the list was out; it is newer.
-    guard threadCommentsWriteVersion[sessionId, default: 0] == startedAt else { return }
+    guard chatThreadKey(for: sessionId) == thread, response is [Any] else { return }
+    // A live update or local save won the race. A save may have appended
+    // to the pre-send list, so check once more without dropping the save.
+    guard threadCommentsWriteVersion[sessionId, default: 0] == startedAt else {
+      if retryOnChange, !threadComments(sessionId: sessionId).isEmpty {
+        try await refreshThreadComments(sessionId: sessionId)
+      }
+      return
+    }
     setThreadComments(decodeThreadComments(response), sessionId: sessionId)
   }
 

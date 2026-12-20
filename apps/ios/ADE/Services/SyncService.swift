@@ -4582,6 +4582,7 @@ enum PrNavigationRequestTarget: Equatable {
 
 struct PrNavigationRequest: Equatable, Identifiable {
   let id: String
+  var isSearchPaste = false
   let target: PrNavigationRequestTarget
   let detailTab: PrDetailTab?
   let accountMachineKey: String?
@@ -5357,7 +5358,13 @@ final class SyncService: ObservableObject {
     id: UUID,
     machineKey: String,
     task: Task<Bool, Never>
-  )?
+  )? {
+    didSet {
+      if accountNavigationInFlight == nil, let deferredPrPaste {
+        requestedPrNavigation = deferredPrPaste
+      }
+    }
+  }
   /// Direct route to offer when a legacy (no identity pubkey) Relay adoption
   /// fails and PIN pairing is the only safe fallback.
   @Published private(set) var accountPairingPinFallbackHost: DiscoveredSyncHost?
@@ -5674,7 +5681,21 @@ final class SyncService: ObservableObject {
   var workSessionNavigationWatchdog: Task<Void, Never>?
   @Published var requestedFilesNavigation: FilesNavigationRequest?
   @Published var requestedLaneNavigation: LaneNavigationRequest?
-  @Published var requestedPrNavigation: PrNavigationRequest?
+  private var deferredPrPaste: PrNavigationRequest?
+  @Published var requestedPrNavigation: PrNavigationRequest? {
+    didSet { deferredPrPaste = nil }
+  }
+
+  /// A shared switch can be partway through pairing. Let it finish, then
+  /// present only the latest paste in the resulting project. A newer deep
+  /// link replaces the paste, just as a paste replaces an older link.
+  func deferPrPasteIfSwitching(_ request: PrNavigationRequest) -> Bool {
+    requestedPrNavigation = nil
+    guard accountNavigationInFlight != nil else { return false }
+    deferredPrPaste = request
+    deferredPrPaste?.isSearchPaste = true
+    return true
+  }
   /// Set when a pairing QR arrives via the system Camera app / universal link
   /// so the connection settings can open the pairing flow.
   @Published var requestedPairingQrNavigation: PairingQrNavigationRequest?
@@ -12094,7 +12115,8 @@ final class SyncService: ObservableObject {
     _ rawMachineKey: String?,
     sessionId: String? = nil,
     promptToWake: Bool = true,
-    allowCloudWake: Bool = false
+    allowCloudWake: Bool = false,
+    prNavigationId: String? = nil
   ) async -> Bool {
     // "The link named no machine" is not "the current machine is fine". It used
     // to be, and that is how a lock-screen tap opened a MacBook chat against a
@@ -12115,6 +12137,9 @@ final class SyncService: ObservableObject {
         return result
       }
     }
+    // A PR navigation waiting behind another switch can be superseded
+    // before its own pairing begins.
+    if let prNavigationId, requestedPrNavigation?.id != prNavigationId { return false }
     let id = UUID()
     let task = Task { @MainActor [weak self] in
       guard let self else { return false }
@@ -21573,6 +21598,7 @@ final class SyncService: ObservableObject {
     if (attachments ?? []).isEmpty, !cloudFiles.isEmpty {
       throw CloudChatFilesNeedLiveLink()
     }
+    let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
     let sendDirect: () async throws -> Any = { [self] in
       try await sendCommand(
         action: chatActionName("chat.send", sessionId: sessionId),
@@ -21631,10 +21657,9 @@ final class SyncService: ObservableObject {
         compactFirst: compactFirst
       )
     }
-    // The host takes the comments it sends and publishes the new list; the
-    // phone mirrors that update rather than guessing (a slash command or a
-    // dropped send leaves them pending there).
-    return syncChatMessageDelivery(from: response)
+    let delivery = syncChatMessageDelivery(from: response)
+    if let commentThread { reconcileThreadComments(for: commentThread, after: delivery) }
+    return delivery
   }
 
   /// A cloud chat's typing signal goes out at most this often (the desktop's
@@ -22120,6 +22145,7 @@ final class SyncService: ObservableObject {
     includeThreadComments: Bool = false
   ) async throws -> SyncChatMessageDelivery {
     let scope = chatCommandScope(for: sessionId)
+    let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
     let response = try await sendChatCommand(
       action: chatActionName("chat.steer", sessionId: sessionId),
       payload: AgentChatSteerRequest(
@@ -22132,10 +22158,9 @@ final class SyncService: ObservableObject {
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
-    // The host takes the comments it sends and publishes the new list; the
-    // phone mirrors that update rather than guessing (a slash command or a
-    // dropped send leaves them pending there).
-    return syncChatMessageDelivery(from: response)
+    let delivery = syncChatMessageDelivery(from: response)
+    if let commentThread { reconcileThreadComments(for: commentThread, after: delivery) }
+    return delivery
   }
 
   func saveChatTempAttachment(
@@ -22591,12 +22616,14 @@ final class SyncService: ObservableObject {
 
   func cancelChatSteer(sessionId: String, steerId: String) async throws {
     let scope = chatCommandScope(for: sessionId)
-    _ = try await sendChatCommand(
+    let thread = chatThreadKey(for: sessionId)
+    let response = try await sendChatCommand(
       action: chatActionName("chat.cancelSteer", sessionId: sessionId),
       payload: AgentChatCancelSteerRequest(sessionId: sessionId, steerId: steerId),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
+    if let thread { reconcileThreadComments(for: thread, after: syncChatMessageDelivery(from: response)) }
   }
 
   /// The focused machine's last-used chat model and settings, or nil when the
@@ -22660,12 +22687,14 @@ final class SyncService: ObservableObject {
 
   func editChatSteer(sessionId: String, steerId: String, text: String) async throws {
     let scope = chatCommandScope(for: sessionId)
-    _ = try await sendChatCommand(
+    let thread = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? chatThreadKey(for: sessionId) : nil
+    let response = try await sendChatCommand(
       action: chatActionName("chat.editSteer", sessionId: sessionId),
       payload: AgentChatEditSteerRequest(sessionId: sessionId, steerId: steerId, text: text),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
+    if let thread { reconcileThreadComments(for: thread, after: syncChatMessageDelivery(from: response)) }
   }
 
   /// Returns true only when the host reports it actually dispatched the row.

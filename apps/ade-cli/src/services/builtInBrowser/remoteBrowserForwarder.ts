@@ -831,8 +831,9 @@ export function createRemoteBrowserForwarder(args: {
         );
       }
       if (here) {
+        const next = args.noDesktopNextStep?.(stringOrNull(record.url) ?? "");
         throw new Error(
-          `--here asks for the browser on this machine, but ${BRAND.NAME} Desktop is not open here. Run the command without --here to use the browser on the user's computer, or open ${BRAND.NAME} Desktop on this machine.`,
+          `--here asks for the browser on this machine, but ${BRAND.NAME} Desktop is not open here. Run the command without --here to use the browser on the user's computer, or open ${BRAND.NAME} Desktop on this machine.${next ? ` ${next}` : ""}`,
         );
       }
       const notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);

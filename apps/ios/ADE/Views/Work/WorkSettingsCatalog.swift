@@ -179,6 +179,7 @@ enum WorkSettingsCatalog {
     "appearance.code-font": Setting(path: "Appearance › Code font", locked: false),
     "appearance.zoom": Setting(path: "Appearance › Zoom", locked: false),
     "appearance.reduce-motion": Setting(path: "Appearance › Reduce motion", locked: false),
+    "appearance.streamer-mode": Setting(path: "Appearance › Streamer mode", locked: false),
     "appearance.focus-grid-chats": Setting(path: "Appearance › Focus grid chats per page", locked: false),
     "appearance.terminal": Setting(path: "Appearance › Terminal text", locked: false),
     "appearance.apple-realistic-body": Setting(path: "Apple devices › Realistic body", locked: false),

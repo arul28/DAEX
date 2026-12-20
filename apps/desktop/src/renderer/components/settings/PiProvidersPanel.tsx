@@ -497,6 +497,7 @@ function PiSignInFlowCard({
                   >
                     <input
                       id={promptFieldId}
+                      data-streamer-private={prompt.kind === "manual_code" ? "" : undefined}
                       ref={promptInputRef}
                       className="ade-sis-input"
                       type={prompt.kind === "secret" ? "password" : "text"}

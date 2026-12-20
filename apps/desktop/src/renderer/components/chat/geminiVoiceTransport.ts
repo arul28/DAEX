@@ -1,3 +1,4 @@
+import { isWebClientMode } from "../../lib/webClientMode";
 // ---------------------------------------------------------------------------
 // Gemini Live 1 WebRTC transport for DAEX Voice (`@google/genai/web`).
 //
@@ -227,10 +228,11 @@ export async function connectGeminiVoiceWebRTC(args: {
     }
   };
 
-  // Route the single WebRTC SDP offer/answer POST through Desktop Main so the
+  // Signal through desktop main or the account Worker so the
   // renderer's strict CSP stays untouched and CORS never interferes. Media tracks
   // and the `"events"` DataChannel still run 100% directly peer-to-peer to Google.
   const mainSignalingBridge = window.ade?.voice?.exchangeWebRtcSdp;
+  if (isWebClientMode() && !mainSignalingBridge) throw new Error("Voice signaling unavailable.");
   const signalingFetch: typeof fetch | undefined = mainSignalingBridge
     ? async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -252,6 +254,7 @@ export async function connectGeminiVoiceWebRTC(args: {
           headers: { "content-type": "application/json" },
         });
       }
+      if (isWebClientMode()) throw new Error("Unexpected voice request.");
       return fetch(input, init);
     }
     : undefined;
@@ -264,6 +267,18 @@ export async function connectGeminiVoiceWebRTC(args: {
     },
   });
 
+  // Autoplay can be refused after the async offer exchange. Retry on the next user gesture.
+  const resumePlayback = () => {
+    if (!audio.srcObject) return;
+    void audioContext?.resume().catch(() => {});
+    void audio.play().catch(() => {});
+  };
+  const gestures = new AbortController();
+  if (isWebClientMode()) {
+    for (const event of ["pointerup", "keydown"]) {
+      window.addEventListener(event, resumePlayback, { signal: gestures.signal });
+    }
+  }
   const makeTransport = () => new InteractionWebRTCTransport({
     mediaStream: args.stream,
     audioElement: audio,
@@ -283,6 +298,8 @@ export async function connectGeminiVoiceWebRTC(args: {
     try { transport.close(); } catch { /* ignore */ }
     detachRemoteMeter();
     void audioContext?.close().catch(() => {});
+    gestures.abort();
+    if (isWebClientMode()) throw new Error("Voice could not connect.");
     captureError(error, {
       fingerprint: ["daex_voice", "webrtc_connect_failed"],
       tags: { area: "daex_voice" },
@@ -322,6 +339,7 @@ export async function connectGeminiVoiceWebRTC(args: {
   const cleanupResources = () => {
     if (resourcesCleaned) return;
     resourcesCleaned = true;
+    gestures.abort();
     detachRemoteMeter();
     closeConnectionQuietly(connection);
     try {
@@ -488,13 +506,13 @@ export async function connectGeminiVoiceWebRTC(args: {
         const errObj = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : null;
         const msg = typeof errObj?.message === "string" ? errObj.message : (typeof event.message === "string" ? event.message : "Gemini Live error.");
         const code = typeof errObj?.code === "string" || typeof errObj?.code === "number" ? String(errObj.code) : "unknown";
-        captureProblem("daex_voice_live_server_error", {
+        if (!isWebClientMode()) captureProblem("daex_voice_live_server_error", {
           fingerprint: ["daex_voice", "live_server_error", code],
           tags: { area: "daex_voice", code },
           level: "warning",
         });
         loopEnded = true;
-        notifyClosedOnce(msg);
+        notifyClosedOnce(isWebClientMode() ? "Voice connection interrupted." : msg);
         return "terminal";
       }
       default:
@@ -564,13 +582,13 @@ export async function connectGeminiVoiceWebRTC(args: {
         loopEnded = true;
         notifyClosedOnce(null);
       } else {
-        captureError(error, {
+        if (!isWebClientMode()) captureError(error, {
           fingerprint: ["daex_voice", "webrtc_receive_failed"],
           tags: { area: "daex_voice" },
           handled: true,
         });
         loopEnded = true;
-        notifyClosedOnce(error instanceof Error ? error.message : "Lost connection to DAEX Voice.");
+        notifyClosedOnce(!isWebClientMode() && error instanceof Error ? error.message : "Lost connection to DAEX Voice.");
       }
     } finally {
       markTerminal();

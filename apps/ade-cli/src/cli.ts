@@ -787,6 +787,7 @@ import {
   formatAppleShareText,
   tryBuildAppleSharePlan,
 } from "./cliAppleShare";
+import { followCloudMake } from "./cliCloud";
 import { formatCloudStatus, withCloudStatusCredits } from "./cliCloudStatus";
 import {
   formatCloudBackups,
@@ -1508,6 +1509,7 @@ export type CliPlan =
        * and prints the full launch timeline once the action returns.
        */
       progressNotice?: string;
+      cloudMake?: { wait: boolean };
       /**
        * The list this plan returns, so `--all-machines` can merge it across
        * the account's machines (see `cliMachineTargeting.ts`).
@@ -3238,8 +3240,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   for — quote that one, since most shells treat '#' as a comment.
   Merging, closing, reopening, commenting, reviewing, labels, reviewers, checks and
   branch cleanup all work on any PR in the repo, whether or not a lane exists for it.
-  The exceptions need one: create and link take a lane by definition, and threads
-  and deployments still resolve through ${BRAND.NAME}'s own row.
+  Reads including threads and deployments work without a lane. Create and link need one.
 
     $ daex prs list --text                          List PRs known to ${BRAND.NAME}
     $ daex prs show <pr> --text                     One PR: state, branch, checks and reviews
@@ -3253,7 +3254,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     block) is uploaded into the text. Prints what a reader will miss.
     $ daex prs title <pr> "<new title>"            Rename the PR (or use --title)
     $ daex prs body <pr> --body "" --allow-empty  Clear the PR description explicitly
-    $ daex prs body <pr> --body-file <temp>/pr.md   Replace the PR text; same upload and same notes (--file works too)
+    $ daex prs body <pr> --body-file <temp>/pr.md   Replace text, keeping the DAEX link and bot blocks (--file works too)
+    $ daex prs body <pr> --body-file <file> --raw   Replace everything, including managed blocks
     $ daex prs create --lane <lane> --label ready --label ship
                                                     Add labels once it exists (repeat, or a,b)
     $ daex prs create --lane <lane> --close-linear-issue-on-merge
@@ -3296,6 +3298,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                       --pr takes a ${BRAND.NAME} PR id (from 'daex prs list'), not a GitHub number or URL
     $ daex prs resolve-thread <pr> --thread <id>    Resolve a review thread
     $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the others (daex prs labels --help)
+    $ daex prs labels remove <pr> bug,ui           Remove only these labels (alias rm)
     $ daex prs labels set <pr> ready-to-merge       Replace every label
     $ daex prs assignees <pr> --add alice --remove bob
                                                     Add or remove assignees; anyone not named is kept
@@ -3897,6 +3900,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
     $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the ones already there
     $ daex prs labels add <pr> bug,ui --label p1    Several: words, a,b, or --label (repeatable)
+    $ daex prs labels remove <pr> bug,ui           Remove only these labels (alias rm)
     $ daex prs labels set <pr> ready-to-merge       Replace every label with these
     $ daex prs labels set <pr> --clear              Remove every label
     $ daex prs create --lane <lane> --label ready   Label a new PR
@@ -5787,6 +5791,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex secrets list --text                      List secret names and metadata
     $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
     $ daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe login --api-key "$STRIPE_API_KEY"'
+    $ daex secrets exec --stdin -- node -           Forward piped text locally (up to 1,000,000 UTF-8 bytes)
+                                                    Automatic for regular files or a standalone - in the command
     $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only. Relative --cwd paths start in your current working directory.
     $ daex secrets set STRIPE_API_KEY --value sk_... Save for this project, on every computer
     $ daex secrets set TOKEN --value local --storage device  This computer only
@@ -5992,9 +5998,10 @@ ${ASC_HELP}`,
     $ daex cloud invite --text                    Your invite link: friends joined, rewards left, credits earned
                                                     (enter an invite or promo code in Settings › Account)
     $ daex cloud create --kind vm --shape large --name "android vm"
-                                                    A computer with no lane. An agent never makes one alone: it asks
-                                                    you on a card in its chat, and with nobody to ask the answer is no.
+                                                    A computer with no lane. An agent needs your approval first.
                                                     Agents start a lane with the size it needs (--machine cloud --size).
+    $ daex cloud make-status <requestId>          Show progress and the sign-in link for create, copy or move
+                                                    After approval, terminals wait for sign-in. Use --wait for pipes.
     $ daex cloud sleep <machine>                  Sleep now (uses no credits)
     $ daex cloud wake <machine>                   Wake (at 0 credits the server refuses it, except a Small one)
     $ daex cloud wake <machine> --wait [--timeout 5m]
@@ -12419,6 +12426,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     // The text first, so a file path is never read as the PR.
     const body = readTextOrFileOption(args, ["--body"], ["--body-file", "--file"])?.replace(/^\uFEFF/, "");
     const allowEmpty = readFlag(args, ["--allow-empty"]);
+    const raw = readFlag(args, ["--raw"]);
     const target = prId ?? firstStandalonePositional(args);
     if (body === undefined) throw new CliUsageError("prs body needs --body <text> or --body-file <path|-> (--file works too).");
     if (!body.trim() && !allowEmpty) {
@@ -12427,6 +12435,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     const updateArgs = withPr({ prId: target });
     // Generic arguments must not replace validated text or grant consent.
     delete updateArgs.allowEmpty;
+    updateArgs.preserveManagedBlocks = !raw && !allowEmpty;
     updateArgs.body = body;
     if (allowEmpty) updateArgs.allowEmpty = true;
     const citedProof = prBodyProofIds(body);
@@ -12668,9 +12677,10 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   }
   if (sub === "labels") {
-    const mode = firstPositional(args);
-    if (mode !== "set" && mode !== "add") {
-      throw new CliUsageError("prs labels needs add or set: daex prs labels add <pr> <label>... (see daex prs labels --help).");
+    const verb = firstPositional(args);
+    const mode = verb === "rm" ? "remove" : verb;
+    if (mode !== "set" && mode !== "add" && mode !== "remove") {
+      throw new CliUsageError("prs labels needs add, remove or set: daex prs labels add <pr> <label>... (see daex prs labels --help).");
     }
     // Flags and their values first, so `--label 88 123` never reads 88 as the PR.
     const flagged = readPrLabelValues(args, ["--label", "--labels"]) ?? [];
@@ -12688,19 +12698,11 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     // `add` keeps every label already there; `set` replaces them, and
     // removing every label takes --clear.
     if (clear && (mode !== "set" || labels.length)) throw new CliUsageError("prs labels: --clear goes alone with set: daex prs labels set <pr> --clear.");
-    if (mode === "set" && !labels.length && !clear) throw new CliUsageError("prs labels set needs labels; to remove every label, pass --clear.");
-    if (mode === "add") {
-      if (!labels.length) throw new CliUsageError("prs labels add needs at least one label.");
-      return {
-        kind: "execute",
-        label: "PR labels add",
-        steps: [actionStep("result", "pr", "addLabels", { prId: id, labels, ...extra })],
-      };
-    }
+    if (!labels.length && !clear) throw new CliUsageError(`prs labels ${mode} needs at least one label. Use set --clear to remove all labels.`);
     return {
       kind: "execute",
-      label: "PR labels set",
-      steps: [actionStep("result", "pr", "setLabels", { prId: id, labels, ...extra })],
+      label: `PR labels ${mode}`,
+      steps: [actionStep("result", "pr", `${mode}Labels`, { prId: id, labels, ...extra })],
     };
   }
   if (sub === "assignees") {
@@ -17189,6 +17191,7 @@ function buildPersonalSelfReportPlan(
     };
   }
   if (sub === "note") {
+    if (readFlag(args, ["--quiet-report"])) throw new CliUsageError("--quiet-report is available only in managed chats.");
     const note = readValue(args, ["--note", "--text"]) ?? args.join(" ");
     return {
       ...base,
@@ -22486,6 +22489,7 @@ const WORK_TOOL_SHOW_SURFACE_ALIASES: Record<string, WorkToolShowSurface> = {
   proof: "proof",
   "proof-drawer": "proof",
   "mac-desktop": "mac-desktop",
+  screen: "mac-desktop",
   mac: "mac-desktop",
   desk: "mac-desktop",
   "floating-mac-desktop": "floating-mac-desktop",
@@ -25409,12 +25413,13 @@ function buildIntegrationsPlan(args: string[]): CliPlan {
 const CLOUD_PERSON_WAIT_NOTICE =
   `Waiting for the person: when this needs their yes, ${BRAND.NAME} asks on a card in this chat (5 minutes at most) and prints what happened here. Keep this command running until it ends.`;
 
-function cloudStep(label: string, action: string, input: JsonObject, formatter: FormatterId = "cloud-result", waitsForPerson = false): CliPlan {
+function cloudStep(label: string, action: string, input: JsonObject, formatter: FormatterId = "cloud-result", waitsForPerson = false, cloudMake?: { wait: boolean }): CliPlan {
   const machineScoped = isMachineScopedAdeAction("cloud", action);
   const inAgentChat = Boolean(process.env.ADE_CHAT_SESSION_ID?.trim());
   return {
     kind: "execute",
     label: `cloud ${label}`,
+    ...(cloudMake ? { cloudMake } : {}),
     formatter,
     steps: [machineScoped
       ? { key: "result", method: "cloud.call", params: { action, args: input } }
@@ -25597,9 +25602,14 @@ function buildCloudPlan(args: string[]): CliPlan {
       if (verb === "redeem" || verb === "enter") throw new CliUsageError(CLOUD_ENTER_INVITE_HINT);
       throw new CliUsageError("daex cloud invite");
     }
+    case "make-status": {
+      const requestId = firstPositional(args);
+      if (!requestId) throw new CliUsageError("daex cloud make-status <requestId>");
+      return cloudStep("make-status", "make_status", { requestId });
+    }
     case "create":
     case "new":
-      return cloudStep("create", "create", { ...(kind ? { kind } : {}), ...(shape ? { shape } : {}), ...(name ? { name } : {}) }, "cloud-result", true);
+      return cloudStep("create", "create", { ...(kind ? { kind } : {}), ...(shape ? { shape } : {}), ...(name ? { name } : {}) }, "cloud-result", true, { wait: args.includes("--wait") });
     case "sleep":
       return cloudStep("sleep", "sleep", { machine: target() });
     case "wake":
@@ -25652,12 +25662,12 @@ function buildCloudPlan(args: string[]): CliPlan {
     }
     case "copy":
     case "fork":
-      return cloudStep("copy", "copy", { machine: target(), ...(name ? { name } : {}), ...(shape ? { shape } : {}) }, "cloud-result", true);
+      return cloudStep("copy", "copy", { machine: target(), ...(name ? { name } : {}), ...(shape ? { shape } : {}) }, "cloud-result", true, { wait: args.includes("--wait") });
     case "move": {
       const machine = target();
       const destination = to ?? firstPositional(args);
       if (destination !== "vm" && destination !== "box") throw new CliUsageError("daex cloud move <machine> --to vm|box");
-      return cloudStep("move", "move", { machine, to: destination, ...(shape ? { shape } : {}) }, "cloud-result", true);
+      return cloudStep("move", "move", { machine, to: destination, ...(shape ? { shape } : {}) }, "cloud-result", true, { wait: args.includes("--wait") });
     }
     case "delete":
     case "rm":
@@ -25968,7 +25978,11 @@ ${change}`;
 }
 
 function formatCloudResult(value: unknown): string {
-  const raw = isRecord(value) && isRecord(value.result) ? value.result : value;
+  const job = unwrapActionEnvelope(value);
+  if (isRecord(job) && typeof job.approvalUrl === "string" && job.stage === "approve_elsewhere") {
+    return `${job.message}\n${job.approvalUrl}`;
+  }
+  const raw = isRecord(job) && isRecord(job.result) ? job.result : job;
   if (isRecord(raw) && typeof raw.message === "string") return raw.message;
   if (isRecord(raw) && typeof raw.name === "string" && typeof raw.instanceId === "string") {
     return `${raw.name} (${raw.instanceId})${raw.joined === false ? " is signed in and still starting." : " is ready."}`;
@@ -26073,6 +26087,16 @@ function buildMcpServersPlan(args: string[]): CliPlan {
   throw new CliUsageError(`Unknown 'daex mcp servers' command "${sub}". Use list, add or remove.`);
 }
 
+function stdinIsRegularFile(): boolean {
+  try {
+    return fs.fstatSync(0).isFile();
+  } catch (error) {
+    // A caller can explicitly close fd 0. There is no input to forward.
+    if ((error as NodeJS.ErrnoException).code === "EBADF") return false;
+    throw error;
+  }
+}
+
 function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote: false }): CliPlan {
   // The command after `--` first: its own flags (`--help` included) are its own.
   const execTail = args[0] === "exec" || args[0] === "run" ? takeArgsAfterTerminator(args) : null;
@@ -26096,6 +26120,7 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
     // `--raw`: print only the command's own stdout (masked as always), its
     // stderr to stderr, and exit with its code: no JSON or status line to unwrap.
     const rawOutput = readFlag(args, ["--raw", "--stdout-only"]);
+    const fromStdin = readFlag(args, ["--stdin"]);
     // Anything else before `--` is refused: a typo such as `--only NAME` was
     // skipped and the command got every secret.
     const leftover = args.find((arg) => arg !== "--" && !ANYWHERE_OUTPUT_SWITCHES.has(arg));
@@ -26106,24 +26131,37 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
           : `secrets exec: unexpected "${leftover}" before \`--\`. Pick secrets with --env NAME; the command goes after \`--\`.`,
       );
     }
+    if (fromStdin && process.stdin.isTTY) throw new CliUsageError("secrets exec --stdin needs piped or redirected input.");
+    const dash = execTail.includes("-");
+    const forwardStdin = fromStdin || (!process.stdin.isTTY && (dash || stdinIsRegularFile()));
+    if (forwardStdin && target.remote) throw new CliUsageError("Run secrets exec with stdin locally on the computer that holds the secrets.");
+    const stdin = forwardStdin
+      ? readAllStdinSync({ maxBytes: 1_000_000, label: "secrets exec stdin" })
+      : undefined;
     const askedTimeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : 10 * 60_000;
     // The brain caps a run at 60 minutes; say so rather than stop the command early in silence.
     const timeoutMs = Math.min(askedTimeoutMs, SECRETS_EXEC_MAX_TIMEOUT_MS);
+    const notices = [];
+    if (dash && process.stdin.isTTY) {
+      notices.push("secrets exec passes no terminal input. If - reads stdin, pipe or redirect the input.");
+    }
+    if (askedTimeoutMs > timeoutMs) {
+      notices.push(`secrets exec: --timeout ${timeoutValue} is over the 60-minute limit; the command stops after 60 minutes.`);
+    }
     return {
       kind: "execute",
       label: "secrets exec",
       formatter: "secrets-exec",
       steps: [actionStep("result", "project_secret", "exec", {
         command: execTail,
+        ...(stdin !== undefined ? { stdin } : {}),
         cwd: cwdValue != null ? resolveCliPathArg(cwdValue.trim()) : process.cwd(),
         ...(names.length ? { names } : {}),
         timeoutMs,
       })],
       ...(rawOutput ? { rawOutput: secretsExecRawOutput } : {}),
       minTimeoutMs: timeoutMs + 30_000,
-      ...(askedTimeoutMs > timeoutMs
-        ? { progressNotice: `secrets exec: --timeout ${timeoutValue} is over the 60-minute limit; the command stops after 60 minutes.` }
-        : {}),
+      ...(notices.length ? { progressNotice: notices.join("\n") } : {}),
       // The command's own exit code, in --json and --text alike (124 timed out, 128+n signal).
       exitCodeFromResult: secretsExecExitCode,
     };
@@ -49859,6 +49897,10 @@ async function executePlan(
           error: error instanceof Error ? error.message : String(error),
         };
       }
+    }
+    if (plan.cloudMake) {
+      values.result = await followCloudMake(values.result, { ...plan.cloudMake, json: options.json }, (requestId) =>
+        connection.request("ade/actions/call", { name: "run_ade_action", arguments: { domain: "cloud", action: "make_status", args: { requestId } } }));
     }
     if (plan.followShell) {
       // A followed command prints as it runs, so it is text unless --json was asked for.

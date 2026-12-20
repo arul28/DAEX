@@ -354,6 +354,22 @@ function laneNameFromPrompt(chat: unknown): string {
   return (line.length > 60 ? `${line.slice(0, 59).trimEnd()}…` : line) || "New lane";
 }
 
+/**
+ * All uploaded file attachments named by a launch request: `chat.attachments`
+ * for chat launches, or `launch.cloudUploadedFiles` for CLI-mode launches
+ * (which travel with `kind: "lane"` and no `chat`).
+ */
+export function launchAttachmentsOf(request: Pick<CloudServerLaunchRequest, "chat" | "launch"> | null | undefined): CloudLaunchAttachment[] {
+  if (!request) return [];
+  if (request.chat?.attachments?.length) return request.chat.attachments;
+  const raw = request.launch && typeof request.launch === "object"
+    ? (request.launch as Record<string, unknown>).cloudUploadedFiles
+    : undefined;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const parsed = parseAttachments(raw);
+  return typeof parsed === "string" ? [] : parsed;
+}
+
 export function parseAttachments(value: unknown): CloudLaunchAttachment[] | string {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value) || value.length > CLOUD_LAUNCH_MAX_FILES) return `A launch takes at most ${CLOUD_LAUNCH_MAX_FILES} files.`;
@@ -1205,7 +1221,7 @@ export async function startServerLaunch(
   }
 
   // Files first: each one named must already be here, at the size it says (checked in parallel).
-  const attachments = parsed.chat?.attachments ?? [];
+  const attachments = launchAttachmentsOf(parsed);
   if (attachments.length) {
     const bucket = env.CLOUD_CHATS;
     const heads = bucket

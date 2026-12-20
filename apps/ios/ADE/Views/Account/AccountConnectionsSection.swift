@@ -95,6 +95,7 @@ struct AccountSignInPromptCard: View {
 // MARK: - Identity card (signed in)
 
 struct AccountIdentityCard: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   var onSignOut: (() -> Void)?
 
@@ -104,11 +105,11 @@ struct AccountIdentityCard: View {
         AccountAvatar(identity: identity)
 
         VStack(alignment: .leading, spacing: 3) {
-          Text(identity.displayName)
+          Text(streamerMode ? "Your account" : identity.displayName)
             .font(.system(.body, design: .rounded).weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(1)
-          if let email = identity.email {
+          if !streamerMode, let email = identity.email {
             Text(email)
               .font(.caption)
               .foregroundStyle(ADEColor.textSecondary)
@@ -144,6 +145,7 @@ struct AccountIdentityCard: View {
 }
 
 struct AccountAvatar: View {
+  @AppStorage(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
 
   private var initials: String {
@@ -156,7 +158,9 @@ struct AccountAvatar: View {
     ZStack {
       Circle()
         .fill(identity.accent.opacity(0.18))
-      if let url = identity.imageURL {
+      if streamerMode {
+        Image(systemName: "person.fill").foregroundStyle(identity.accent)
+      } else if let url = identity.imageURL {
         AsyncImage(url: url) { phase in
           if let image = phase.image {
             image.resizable().aspectRatio(contentMode: .fill)

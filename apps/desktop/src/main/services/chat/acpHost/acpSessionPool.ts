@@ -259,7 +259,7 @@ export function createAcpSessionPool(): AcpSessionPool {
         ...(args.handshakeTimeoutMs !== undefined ? { timeoutMs: args.handshakeTimeoutMs } : {}),
       });
     } catch (error) {
-      connection.dispose("handshake failed");
+      connection.dispose("handshake failed", { intentional: false });
       throw error;
     }
     const isPrivate = args.dialect.oneProcessPerSession

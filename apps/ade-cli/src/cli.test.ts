@@ -2982,6 +2982,9 @@ describe("write commands that publish or destroy", () => {
     const labelArgs = (argv: string[]) =>
       (expectExecutePlan(buildCliPlan(argv)).steps[0] as { params: { arguments: { args: Record<string, unknown> } } }).params.arguments.args;
     expect(labelArgs(["prs", "labels", "add", "--label", "88", "123"])).toMatchObject({ prId: "123", labels: ["88"] });
+    expect(labelArgs(["prs", "labels", "rm", "123", "ready,bug"])).toMatchObject({ prId: "123", labels: ["ready", "bug"] });
+    expect(() => buildCliPlan(["prs", "labels", "remove", "123", "--clear"])).toThrow(/--clear/);
+    expect(() => buildCliPlan(["prs", "labels", "remove", "123"])).toThrow(/at least one label/);
     expect(labelArgs(["prs", "labels", "set", "123", "--clear"])).toMatchObject({ prId: "123", labels: [] });
     expect(() => buildCliPlan(["prs", "labels", "set", "123", "ready", "--arg-json", "labels=[]"])).toThrow(/not --arg/);
   });

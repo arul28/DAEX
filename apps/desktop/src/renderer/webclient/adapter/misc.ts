@@ -1,3 +1,4 @@
+import type { WorkToolShowAck, WorkToolShowRequest } from "../../../shared/types/workToolShow";
 import { markExpected } from "../../../shared/expectedError";
 import { WEB_PASSWORDS_SENTENCE } from "../../../shared/adeCloud/accountCalls";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
@@ -1120,7 +1121,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     zoom: zoom as AdeNamespace<"zoom">,
     layout: localNamespaces.layout as AdeNamespace<"layout">,
     tilingTree: localNamespaces.tilingTree as AdeNamespace<"tilingTree">,
-    workTools: createWorkToolsNamespace(call),
+    workTools: createWorkToolsNamespace(call, infra),
     rebase: rebase as AdeNamespace<"rebase">,
     history: history as AdeNamespace<"history">,
     cto: createCtoNamespace(call, infra, commands),
@@ -1191,16 +1192,66 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
  * privilege of the surface that actually has one open, and a web tab echoing
  * its own picker would overwrite the desktop's truth on every phone.
  */
-function createWorkToolsNamespace(call: MiscCall): AdeNamespace<"workTools"> {
+function createWorkToolsNamespace(call: MiscCall, infra: AdapterInfra): AdeNamespace<"workTools"> {
+  const { client, commands, state } = infra;
+  const listeners = new Map<(request: WorkToolShowRequest) => void, string>();
+  let live: { projectId: string; subscriptionId: string; off: () => void } | null = null;
+
+  function detach() {
+    if (!live) return;
+    const { projectId, subscriptionId, off } = live;
+    live = null;
+    off();
+    if (client.getStatus().state === "connected") {
+      void client.sendCommand("workTools.unsubscribeShow", { subscriptionId }, { projectId }).catch(() => {});
+    }
+  }
+
+  function reconcile() {
+    const projectId = state.getProjectId();
+    if (client.getStatus().state !== "connected" || !projectId || ![...listeners.values()].includes(projectId)
+      || !["subscribeShow", "unsubscribeShow", "acknowledgeShow"].every((name) => commands.hasAction(`workTools.${name}`))) {
+      detach();
+      return;
+    }
+    if (live?.projectId === projectId) return;
+    detach();
+    const subscriptionId = crypto.randomUUID();
+    const off = client.onShowRequest(projectId, subscriptionId, (request) => {
+      if (state.getProjectId() !== projectId) return;
+      for (const [listener, project] of listeners) {
+        if (project === projectId) listener(request);
+      }
+    });
+    live = { projectId, subscriptionId, off };
+    void commands.call("workTools.subscribeShow", { subscriptionId }, { idempotent: false }).catch(() => {
+      if (live?.subscriptionId === subscriptionId) detach();
+    });
+  }
+  infra.addDispose(client.subscribe(reconcile));
+  infra.addDispose(infra.events.on("projectBoundary", reconcile));
+  infra.addDispose(infra.events.on("projectChanged", reconcile));
+  infra.addDispose(() => { listeners.clear(); detach(); });
+
   return {
     getLaneState: (laneId: string) => call("workTools.getLaneState", { laneId }, null),
     setActiveTool: async () => {},
     readObservationPreview: (observationPath: string) =>
       call("workTools.readObservationPreview", { path: observationPath }, null),
-    // The web client has no tools pane to show, so it never answers `ade ui
-    // show`; a desktop that has the chat open does.
-    onShowRequest: () => () => {},
-    acknowledgeShow: async () => ({ ok: false }),
+    onShowRequest: (listener: (request: WorkToolShowRequest) => void, pin) => {
+      assertWebRuntimePinRoutable("workTools.onShowRequest", pin, infra);
+      const project = state.getProjectId();
+      if (!project) return () => {};
+      listeners.set(listener, project);
+      reconcile();
+      return () => { listeners.delete(listener); reconcile(); };
+    },
+    acknowledgeShow: async (ack: WorkToolShowAck, pin) => {
+      assertWebRuntimePinRoutable("workTools.acknowledgeShow", pin, infra);
+      if (!live || live.projectId !== state.getProjectId()) return { ok: false };
+      return commands.call<{ ok: boolean }>("workTools.acknowledgeShow",
+        { ...ack, subscriptionId: live.subscriptionId }, { idempotent: false });
+    },
     // Watching (and driving) a browser tab on the connected machine, through
     // the same commands the phone uses. A viewer that is not a controller
     // still reads frames; its input and layout size are refused there.

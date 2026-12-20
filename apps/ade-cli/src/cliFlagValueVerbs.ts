@@ -215,7 +215,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
     thread title unlink-chat unwatch update-body update-comment update-description update-title view watch
     watch-status`), ...Object.keys(PR_SCALAR_ACTIONS)]);
   add(["prs stacks", "prs stack"], words("list sync create add unstack"));
-  add(["prs labels"], ["add", "set"]);
+  add(["prs labels"], ["add", "set", "remove", "rm"]);
   add(["prs reviewers"], ["request"]);
   add(["prs review"], ["submit"]);
   add(["prs review-comment"], ["post"]);

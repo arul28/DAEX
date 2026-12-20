@@ -3592,6 +3592,10 @@ export type SyncRemoteCommandAction =
   | "chat.getClaudeUsage"
   | "chat.rewindFiles"
   | "chat.getTurnFileDiff"
+  | "chat.startGeminiVoice"
+  | "chat.executeGeminiVoiceTool"
+  | "chat.syncGeminiVoiceState"
+  | "chat.stopGeminiVoice"
   | "chat.saveTempAttachment"
   | "chat.createAttachmentUpload"
   | "chat.beginTempFileAttachment"
@@ -3933,6 +3937,7 @@ export type SyncRemoteCommandAction =
   | "cloudPhone.stop"
   | "cloudPhone.keepAlive"
   | "cloudPhone.screenshot"
+  | "cloudPhone.record"
   | "ai.getCursorCloudFleet"
   | "ai.cursorCloudResolveLane"
   | "ai.cursorCloudPullIntoLane"
@@ -4033,6 +4038,9 @@ export type SyncRemoteCommandAction =
   // Read-only mirror of the desktop's Work tools pane. There is no setter here
   // on purpose: iOS and the hosted web client observe the browser / App Control
   // panes, they never drive them.
+  | "workTools.subscribeShow"
+  | "workTools.unsubscribeShow"
+  | "workTools.acknowledgeShow"
   | "workTools.getLaneState"
   | "workTools.readObservationPreview"
   | "workTools.closeBrowserTab"
@@ -4380,6 +4388,12 @@ export type SyncChatLaunchEventPayload = ChatLaunchEvent & {
 export type SyncChatLaunchEventEnvelope = SyncEnvelopeWithPayload<"chat_launch_event", SyncChatLaunchEventPayload>;
 export type SyncCommandEnvelope = SyncEnvelopeWithPayload<"command", SyncCommandPayload>;
 export type SyncCommandAckEnvelope = SyncEnvelopeWithPayload<"command_ack", SyncCommandAckPayload>;
+export type SyncWorkToolShowPayload = {
+  projectId: string;
+  subscriptionId: string;
+  request: import("./workToolShow").WorkToolShowRequest;
+};
+export type SyncWorkToolShowEnvelope = SyncEnvelopeWithPayload<"work_tool_show_request", SyncWorkToolShowPayload>;
 export type SyncCommandResultEnvelope = SyncEnvelopeWithPayload<"command_result", SyncCommandResultPayload>;
 /**
  * One slice of an oversized encoded envelope. `part` is a base64 slice of the
@@ -4472,6 +4486,7 @@ export type SyncEnvelope =
   | SyncChatLaunchEventEnvelope
   | SyncCommandEnvelope
   | SyncCommandAckEnvelope
+  | SyncWorkToolShowEnvelope
   | SyncCommandResultEnvelope
   | SyncEnvelopeChunkEnvelope
   | PairedRuntimeSyncEnvelope;
