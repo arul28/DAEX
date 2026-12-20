@@ -172,15 +172,17 @@ function rememberReadCache(file: string, entry: OverridesReadCacheEntry): void {
   }
 }
 
-/**
- * Every recorded override under the tools root. Synchronous and cached on the
- * file's mtime (and briefly on ENOENT misses), because executable resolvers
- * read it on every spawn. A missing or unreadable file is no overrides.
- */
-export function readToolVersionOverrides(context: ToolsContext = {}): ToolVersionOverride[] {
+function readToolVersionOverridesInternal(
+  context: ToolsContext,
+  options: { bypassMissingCache?: boolean } = {},
+): ToolVersionOverride[] {
   const file = overridesPath(rootFor(context));
   const cached = readCache.get(file);
-  if (cached?.kind === "missing" && Date.now() - cached.checkedAt < MISSING_OVERRIDES_CACHE_TTL_MS) {
+  if (
+    !options.bypassMissingCache
+    && cached?.kind === "missing"
+    && Date.now() - cached.checkedAt < MISSING_OVERRIDES_CACHE_TTL_MS
+  ) {
     return [];
   }
   let stat: fs.Stats;
@@ -210,6 +212,15 @@ export function readToolVersionOverrides(context: ToolsContext = {}): ToolVersio
   return overrides;
 }
 
+/**
+ * Every recorded override under the tools root. Synchronous and cached on the
+ * file's mtime (and briefly on ENOENT misses), because executable resolvers
+ * read it on every spawn. A missing or unreadable file is no overrides.
+ */
+export function readToolVersionOverrides(context: ToolsContext = {}): ToolVersionOverride[] {
+  return readToolVersionOverridesInternal(context);
+}
+
 async function writeOverrides(toolsRoot: string, overrides: readonly ToolVersionOverride[]): Promise<void> {
   await fsp.mkdir(toolsRoot, { recursive: true });
   const target = overridesPath(toolsRoot);
@@ -231,7 +242,10 @@ function sameSlot(left: Pick<ToolVersionOverride, "tool" | "target" | "pinnedVer
 /** Record (or replace) the override for its tool, target and pin. */
 export async function writeToolVersionOverride(override: ToolVersionOverride, context: ToolsContext = {}): Promise<void> {
   const toolsRoot = rootFor(context);
-  const kept = readToolVersionOverrides({ ...context, toolsRoot }).filter((existing) => !sameSlot(existing, override));
+  // Bypass the 5s ENOENT negative cache before read-modify-write so a concurrent
+  // write from another DAEX process is never clobbered.
+  const kept = readToolVersionOverridesInternal({ ...context, toolsRoot }, { bypassMissingCache: true })
+    .filter((existing) => !sameSlot(existing, override));
   await writeOverrides(toolsRoot, [...kept, override]);
 }
 
@@ -334,7 +348,7 @@ export async function collectToolVersionOverrides(
   options: { dryRun: boolean; now?: number },
 ): Promise<Map<string, Set<string>>> {
   const now = options.now ?? Date.now();
-  const overrides = readToolVersionOverrides({ toolsRoot });
+  const overrides = readToolVersionOverridesInternal({ toolsRoot }, { bypassMissingCache: true });
   const kept: ToolVersionOverride[] = [];
   let changed = false;
   for (const override of overrides) {

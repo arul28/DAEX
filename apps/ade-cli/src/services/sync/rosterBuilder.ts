@@ -444,7 +444,7 @@ async function readSqliteFreshnessSignature(dbPath: string): Promise<{ dbInode: 
     return null;
   }
   const dbInode = String(dbStat.ino);
-  const dbIdentity = `${dbStat.ino}:${dbStat.size}:${Math.trunc(dbStat.mtimeMs)}`;
+  const dbIdentity = `${dbStat.ino}:${dbStat.size}:${dbStat.mtimeMs}`;
   let dbHeaderSig = "0:0";
   if (dbStat.size >= 44) {
     let fh: fsp.FileHandle | null = null;
@@ -470,7 +470,7 @@ async function readSqliteFreshnessSignature(dbPath: string): Promise<{ dbInode: 
     // a cleanly-checkpointed WAL database; treat it identically to absent WAL
     // so the very next scan hits the freshness cache.
     if (walStat.size > 0) {
-      const walIdentity = `${walStat.ino}:${walStat.size}:${Math.trunc(walStat.mtimeMs)}`;
+      const walIdentity = `${walStat.ino}:${walStat.size}:${walStat.mtimeMs}`;
       let walBytesSig = "";
       if (walStat.size >= 32) {
         let walFh: fsp.FileHandle | null = null;
@@ -528,6 +528,20 @@ type DiskProjectReadResult =
  */
 async function readProjectFromDisk(projectRoot: string, logger?: Pick<Logger, "warn"> | null): Promise<DiskProjectData> {
   const dbPath = resolveAdeLayout(projectRoot).dbPath;
+  // Check unanswering storage roots BEFORE any async `fsp.stat`/`fsp.open`
+  // (which bypass the Brain's `statSync` wrapper) so a hung drive never stalls
+  // the roster.
+  try {
+    assertStorageAnswering(dbPath);
+  } catch (error) {
+    diskProjectCache.delete(dbPath);
+    diskDbSchemaCache.delete(dbPath);
+    logger?.warn?.("sync_host.roster_project_read_failed", {
+      projectRoot,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return emptyDiskProject();
+  }
   const freshness = await readSqliteFreshnessSignature(dbPath);
   if (freshness === null) {
     diskProjectCache.delete(dbPath);

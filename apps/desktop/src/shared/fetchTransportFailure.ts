@@ -11,6 +11,7 @@
  */
 
 import { isErrnoLikeCode } from "./codedError";
+import { isLoopbackHostname } from "./remoteLoopbackUrl";
 
 const MAX_CAUSE_DEPTH = 8;
 
@@ -114,19 +115,14 @@ const REMOTE_TRANSIENT_NETWORK_CODES = new Set([
 const REMOTE_TRANSIENT_NETWORK_MESSAGE =
   /\b(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EPIPE|ECONNABORTED|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|ERR_NETWORK_CHANGED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_CONNECTION_CLOSED|ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_ADDRESS_UNREACHABLE|ERR_SOCKET_NOT_CONNECTED|ERR_CONNECTION_ABORTED)\b/;
 
-const LOOPBACK_IN_MESSAGE = /(?:https?:\/\/|\s|^)(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::\d+)?(?:\/|\s|$)/i;
+const LOOPBACK_IN_MESSAGE = /(?:https?:\/\/|\s|^)(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost\.?|\[::1\]|::1)(?::\d+)?(?:\/|\s|$)/i;
 
 function isLoopbackUrl(targetUrl: string | null | undefined): boolean {
   if (!targetUrl || typeof targetUrl !== "string") return false;
   const trimmed = targetUrl.trim();
   if (!trimmed) return false;
   try {
-    const hostname = new URL(trimmed).hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    return hostname === "127.0.0.1"
-      || hostname === "::1"
-      || hostname === "0.0.0.0"
-      || hostname === "localhost"
-      || hostname.endsWith(".localhost");
+    return isLoopbackHostname(new URL(trimmed).hostname);
   } catch {
     return LOOPBACK_IN_MESSAGE.test(trimmed);
   }
@@ -176,6 +172,13 @@ export function classifyRemoteUpdateTransportFailure(
     const rawCode = typeof record.code === "string" ? record.code.trim() : "";
     const message = typeof record.message === "string" ? record.message : "";
     const name = typeof record.name === "string" ? record.name : "";
+
+    // Never classify JSON/payload parse failures as transport errors even if
+    // the malformed response body happens to quote an error code like ECONNRESET.
+    if (next instanceof SyntaxError || name === "SyntaxError") {
+      if (record.cause !== undefined) pending.push(record.cause);
+      continue;
+    }
 
     if (!targetUrl && message && LOOPBACK_IN_MESSAGE.test(message)) return null;
 

@@ -80,13 +80,11 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     const projectB = createUnbootedProject("b");
     const registry = { list: () => [projectA.record, projectB.record] };
 
-    // Confirm the event loop stays responsive while cold unbooted reads run.
-    let immediateFired = false;
-    const immediatePromise = new Promise<void>((resolve) => {
-      setImmediate(() => {
-        immediateFired = true;
-        resolve();
-      });
+    // Confirm the event loop stays responsive while cold unbooted reads run:
+    // `setImmediate` must fire BEFORE `buildRosterSnapshot` resolves.
+    let immediateFiredDuringScan = false;
+    setImmediate(() => {
+      immediateFiredDuringScan = true;
     });
 
     const warnings: Array<{ event: string; meta: unknown }> = [];
@@ -96,9 +94,8 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
       hostProjectId: "host",
       logger: { warn: (event, meta) => { warnings.push({ event, meta }); } },
     });
-    await immediatePromise;
     expect(warnings).toEqual([]);
-    expect(immediateFired).toBe(true);
+    expect(immediateFiredDuringScan).toBe(true);
     expect(first).toHaveLength(2);
     expect(first[0]?.lanes.map((lane) => lane.name)).toEqual(["Alpha"]);
 

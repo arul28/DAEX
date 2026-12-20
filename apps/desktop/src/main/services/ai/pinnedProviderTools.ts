@@ -16,6 +16,7 @@
  * in the brain that owns the chat or lane: a remote chat downloads on its own
  * machine.
  */
+import os from "node:os";
 import {
   pinnedToolDownload,
   pinnedToolFetchAllowed,
@@ -202,6 +203,16 @@ export function pinnedToolState(tool: string, label: string): { state: PinnedToo
   return { state: status.state, status, blocker: pinnedToolBlocker(label, status) };
 }
 
+function isLocalLockHolderLive(holder: { pid: number; host: string }): boolean {
+  if (holder.host !== os.hostname()) return false;
+  try {
+    process.kill(holder.pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /**
  * Non-ready pinned-tool status when the caller's executable resolver already
  * checked the tools cache and missed. Avoids a duplicate `resolvePinnedTool`
@@ -247,12 +258,15 @@ function missingPinnedToolStatus(tool: string): PinnedToolStatus {
   if (downloading) return { ...withPin, state: "downloading" };
   const failure = pinnedToolLastFailure(tool);
   if (failure) {
+    const lockHolderLive = failure.lockHolder
+      ? isLocalLockHolderLive(failure.lockHolder)
+      : failure.lockHolderLive;
     return {
       ...withPin,
       state: "failed",
       errorKind: failure.kind,
       error: failure.message,
-      ...(failure.lockHolderLive !== undefined ? { lockHolderLive: failure.lockHolderLive } : {}),
+      ...(lockHolderLive !== undefined ? { lockHolderLive } : {}),
     };
   }
   return withPin;

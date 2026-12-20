@@ -78,6 +78,7 @@ function readSchema(db) {
 parentPort.on("message", (msg) => {
   const { id, dbPath, busyTimeoutMs, cachedSchema } = msg;
   let db = null;
+  let response = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec("PRAGMA busy_timeout = " + Math.max(0, Math.floor(Number(busyTimeoutMs) || 0)));
@@ -87,29 +88,29 @@ parentPort.on("message", (msg) => {
       ? cachedSchema.schema
       : readSchema(db);
     if (!schema.hasLanes) {
-      parentPort.postMessage({ id, ok: true, schemaVersion, schema, lanes: [], chats: [], pullRequests: [] });
-      return;
+      response = { id, ok: true, schemaVersion, schema, lanes: [], chats: [], pullRequests: [] };
+    } else {
+      const lanes = db.prepare(\`
+        select id, name, color, icon, lane_type, branch_ref,
+               worktree_path, attached_root_path, status, archived_at, created_at
+        from lanes
+        where coalesce(status, 'active') != 'archived'
+          and archived_at is null
+      \`).all();
+      const chats = schema.hasTerminalSessions && schema.terminalSessionSelectSql
+        ? db.prepare(schema.terminalSessionSelectSql).all()
+        : [];
+      const pullRequests = schema.hasPullRequests
+        ? db.prepare(\`
+            select lane_id, state, checks_status, review_status
+            from pull_requests
+            where state in ('open', 'draft')
+          \`).all()
+        : [];
+      response = { id, ok: true, schemaVersion, schema, lanes, chats, pullRequests };
     }
-    const lanes = db.prepare(\`
-      select id, name, color, icon, lane_type, branch_ref,
-             worktree_path, attached_root_path, status, archived_at, created_at
-      from lanes
-      where coalesce(status, 'active') != 'archived'
-        and archived_at is null
-    \`).all();
-    const chats = schema.hasTerminalSessions && schema.terminalSessionSelectSql
-      ? db.prepare(schema.terminalSessionSelectSql).all()
-      : [];
-    const pullRequests = schema.hasPullRequests
-      ? db.prepare(\`
-          select lane_id, state, checks_status, review_status
-          from pull_requests
-          where state in ('open', 'draft')
-        \`).all()
-      : [];
-    parentPort.postMessage({ id, ok: true, schemaVersion, schema, lanes, chats, pullRequests });
   } catch (error) {
-    parentPort.postMessage({
+    response = {
       id,
       ok: false,
       error: {
@@ -118,10 +119,11 @@ parentPort.on("message", (msg) => {
         errcode: error && typeof error === "object" ? error.errcode : undefined,
         errstr: error && typeof error === "object" ? error.errstr : undefined,
       },
-    });
+    };
   } finally {
     try { db?.close(); } catch {}
   }
+  parentPort.postMessage(response);
 });
 `;
 
@@ -172,7 +174,6 @@ function ensureWorker(): Worker | null {
   if (activeWorker) return activeWorker;
   try {
     const worker = new Worker(ROSTER_DISK_READER_SCRIPT, { eval: true });
-    worker.unref();
     worker.on("message", (msg: { id: number } & RosterWorkerReadResult) => {
       const req = pending.get(msg.id);
       if (!req) return;
@@ -200,6 +201,10 @@ function ensureWorker(): Worker | null {
         resetWorker(false);
       }
     });
+    // Call `unref()` AFTER attaching `"message"` listeners (Node re-refs the
+    // worker when a message listener is added) so an idle worker never keeps
+    // the process alive.
+    worker.unref();
     activeWorker = worker;
     return worker;
   } catch {

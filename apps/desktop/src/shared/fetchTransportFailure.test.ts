@@ -36,13 +36,15 @@ describe("classifyRemoteUpdateTransportFailure", () => {
       cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
     });
     expect(classifyRemoteUpdateTransportFailure(reset, "http://127.0.0.1:4321/updates/policy")).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(reset, "http://127.0.0.2:4321/updates/policy")).toBeNull();
     expect(classifyRemoteUpdateTransportFailure(reset, "http://localhost:4321/updates/policy")).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(reset, "http://localhost.:4321/updates/policy")).toBeNull();
     expect(classifyRemoteUpdateTransportFailure(reset, "http://[::1]:4321/updates/policy")).toBeNull();
 
     const http500 = new Error("HTTP 502 Bad Gateway");
     expect(classifyRemoteUpdateTransportFailure(http500, "https://api.daex.dev/updates/policy")).toBeNull();
 
-    const jsonError = new SyntaxError("Unexpected token < in JSON");
+    const jsonError = new SyntaxError('Unexpected token "ECONNRESET" is not valid JSON');
     expect(classifyRemoteUpdateTransportFailure(jsonError, "https://api.daex.dev/updates/policy")).toBeNull();
   });
 });
