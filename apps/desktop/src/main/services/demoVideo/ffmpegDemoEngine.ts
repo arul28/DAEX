@@ -68,7 +68,7 @@ import { getPinnedToolStatus, resolvePinnedTool } from "../../../../../ade-cli/s
 import { pinnedToolDownload } from "../../../../../ade-cli/src/services/tools/onDemand";
 import { ffmpegContactSheet } from "./ffmpegContactSheet";
 import { isStuckMediaProcessError, stopMediaChild } from "./demoChildStop";
-import { createDemoRawWriter } from "./demoRawFormat";
+import { DEMO_RAW_MAGIC_BYTES, encodeDemoRawRecordHeader } from "./demoRawFormat";
 import { findDemoRawRecordIndexAtTime, inspectDemoRaw, readDemoRawPayload, type DemoRawInspection } from "./demoRawReader";
 import { BRAND } from "../../../shared/brand";
 
@@ -1073,19 +1073,36 @@ async function transcodeH264DemoRawToTimedJpeg(args: {
   signal?: AbortSignal;
   logger: Logger | null;
 }): Promise<void> {
-  // Ephemeral scratch file deleted in `finally`; do not cap at RECORDING_MAX_RAW_BYTES
-  // because a <2 GB H.264 stream can expand past 2 GB when decoded to JPEG.
-  const writer = await createDemoRawWriter(args.outputPath, { maxBytes: Number.MAX_SAFE_INTEGER });
+  // Write synchronously inside onStdout so pipe backpressure keeps RAM O(1)
+  // without an unbounded async write queue or the 2 GB live-recording byte cap.
+  const fd = fs.openSync(args.outputPath, "wx");
+  let closed = false;
+  const closeFd = (): void => {
+    if (closed) return;
+    closed = true;
+    fs.closeSync(fd);
+  };
+  const writeFull = (buf: Buffer): void => {
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += fs.writeSync(fd, buf, offset, buf.length - offset);
+    }
+  };
   let pending: Buffer = Buffer.alloc(0);
   let frameIndex = 0;
+  let lastTime = 0;
   const emitJpeg = (jpeg: Buffer): void => {
-    const t = frameIndex < args.raw.records.length
+    const rawT = frameIndex < args.raw.records.length
       ? args.raw.records[frameIndex]!.t
       : args.raw.durationSeconds;
+    const t = Math.max(lastTime, Number.isFinite(rawT) ? Math.max(0, rawT) : lastTime);
+    lastTime = t;
     frameIndex += 1;
-    writer.append(DEMO_RAW_KIND_JPEG, t, jpeg);
+    writeFull(encodeDemoRawRecordHeader(DEMO_RAW_KIND_JPEG, 0, t, jpeg.byteLength));
+    writeFull(jpeg);
   };
   try {
+    writeFull(DEMO_RAW_MAGIC_BYTES);
     await runFfmpeg({
       binaryPath: args.ffmpegPath,
       args: [
@@ -1119,9 +1136,10 @@ async function transcodeH264DemoRawToTimedJpeg(args: {
         }
       },
     });
-    await writer.close();
+    closeFd();
   } catch (error) {
-    await writer.discard();
+    closeFd();
+    await fs.promises.rm(args.outputPath, { force: true }).catch(() => {});
     throw error;
   }
 }
