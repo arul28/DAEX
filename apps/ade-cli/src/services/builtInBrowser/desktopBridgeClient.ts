@@ -275,7 +275,15 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     // past `statusTimeoutMs`.
     const c = isStatusProbe
       ? await raceWithTimeout(
-        ensureClient(),
+        ensureClient().catch((error) => {
+          if (
+            error instanceof DesktopBridgeUnavailableError
+            && /timed out connecting to desktop browser bridge/i.test(error.message)
+          ) {
+            throw new DesktopBridgeTimeoutError(method, timeoutMs, error.message);
+          }
+          throw error;
+        }),
         Math.max(1, deadlineMs - Date.now()),
         timeoutMessage,
         (message) => new DesktopBridgeTimeoutError(method, timeoutMs, message),
