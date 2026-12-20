@@ -1318,7 +1318,8 @@ export const waitForShellExit = async (
  */
 export function createAppControlLaneController(context: AppControlLaneControllerContext, laneId: string) {
   const { args, recording, sourceFileCache } = context;
-  const isFrameDemanded = context.isFrameDemanded ?? (() => true);
+  const isFrameDemanded = (): boolean =>
+    recording.isRecording(laneId) || (context.isFrameDemanded ? context.isFrameDemanded() : true);
   let activeSession: AppControlSession | null = null;
   let lastSelectedItem: AppControlContextItem | null = null;
   let cdpPollTimer: NodeJS.Timeout | null = null;
