@@ -76,7 +76,7 @@ const LOG_DEFAULT_LINES = 200;
 const LOG_MAX_LINES = 2_000;
 const FILL_CLEAR_MAX = 200;
 const FILL_FOCUS_SETTLE_MS = 60;
-const KEYBOARD_DISMISS_SETTLE_MS = 180;
+const KEYBOARD_DISMISS_SETTLE_MS = 350;
 const MAX_AUTO_SCROLL_STEPS = 4;
 const MAX_EXPLICIT_SCROLL_STEPS = 10;
 const AUTO_SCROLL_SETTLE_MS = 180;
@@ -628,10 +628,19 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         initial = await ui.find(laneId, query, false);
       } catch (error) {
         // Views covered by the soft keyboard often report isVisibleToUser=false
-        // on Android and drop out of the tree while the IME is open. Dismiss
-        // the keyboard once and re-query before failing with not-found.
+        // on Android and drop out of the tree while the IME is open. Check both
+        // keyboardBounds and dumpsys input_method before sending Back so we
+        // never navigate away when no keyboard is shown.
         const snap = await ui.snapshot(laneId, { fresh: true }).catch(() => null);
-        if (!snap?.keyboardBounds) throw error;
+        let imeOpen = Boolean(snap?.keyboardBounds);
+        if (!imeOpen) {
+          const booted = await deps.requireBooted(laneId).catch(() => null);
+          const dump = booted
+            ? await runAdbOutput(booted, ["shell", "dumpsys", "input_method"], { timeoutMs: 1_500, signal }).catch(() => null)
+            : null;
+          imeOpen = Boolean(dump && dump.exitCode === 0 && /mInputShown=true/u.test(dump.text));
+        }
+        if (!imeOpen) throw error;
         await deps.input.sendKey({ laneId, key: "back" });
         invalidateUi(laneId);
         await sleep(KEYBOARD_DISMISS_SETTLE_MS);
@@ -717,7 +726,15 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       } catch (error) {
         if (args.focusFirst === false) throw error;
         const snap = await ui.snapshot(laneId, { fresh: true }).catch(() => null);
-        if (!snap?.keyboardBounds) throw error;
+        let imeOpen = Boolean(snap?.keyboardBounds);
+        if (!imeOpen) {
+          const booted = await deps.requireBooted(laneId).catch(() => null);
+          const dump = booted
+            ? await runAdbOutput(booted, ["shell", "dumpsys", "input_method"], { timeoutMs: 1_500, signal }).catch(() => null)
+            : null;
+          imeOpen = Boolean(dump && dump.exitCode === 0 && /mInputShown=true/u.test(dump.text));
+        }
+        if (!imeOpen) throw error;
         await deps.input.sendKey({ laneId, key: "back" });
         invalidateUi(laneId);
         await sleep(KEYBOARD_DISMISS_SETTLE_MS);

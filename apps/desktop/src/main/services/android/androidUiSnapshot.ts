@@ -82,6 +82,15 @@ type AndroidElementFound = {
   element: NonNullable<ReturnType<typeof pickElement>["match"]>["element"];
 };
 
+function hasEmptyWebView(elements: readonly { path: string; className?: string | null }[]): boolean {
+  for (const el of elements) {
+    if (!el.className || !/webkit\.WebView$/iu.test(el.className)) continue;
+    const prefix = `${el.path}.`;
+    if (!elements.some((other) => other.path.startsWith(prefix))) return true;
+  }
+  return false;
+}
+
 export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   const { signal, logger, now } = deps;
   const cache = new Map<string, UiCacheEntry>();
@@ -169,9 +178,21 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     const booted = await deps.requireBooted(laneId);
     const startedAt = Date.now();
     assertAvailable(laneId);
-    const live = await readers.read(laneId, booted);
+    let live = await readers.read(laneId, booted);
     assertAvailable(laneId);
     signal.throwIfAborted();
+    // Android Chromium WebViews lazily build their AccessibilityNodeProvider
+    // tree on the first UiAutomation query, so the very first read after a
+    // WebView mounts often returns the WebView node with zero descendants.
+    if (live && hasEmptyWebView(live.elements)) {
+      await sleep(250);
+      assertAvailable(laneId);
+      signal.throwIfAborted();
+      const retried = await readers.read(laneId, booted).catch(() => null);
+      if (retried && retried.elements.length > live.elements.length) {
+        live = retried;
+      }
+    }
     if (live) {
       const seqAfter = deps.readFrameSeq?.(laneId) ?? seqBefore;
       const foregroundPackage = live.elements[0]?.packageName ?? null;
