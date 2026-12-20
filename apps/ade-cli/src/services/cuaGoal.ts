@@ -1,9 +1,18 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { desktopTarget, recordCuaError, recordCuaFallback, recordCuaObserve } from "../../../desktop/src/main/services/analytics/cuaProductAnalytics";
-import { runReflexGoal, type ReflexGoal, type ReflexFrame, type ReflexModelFallback, type ReflexObservation,
-  type ReflexRect, type ReflexSurfaceDriver } from "../../../desktop/src/main/services/cua/reflex";
+import { runReflexGoal, type ReflexAction, type ReflexElement, type ReflexGoal, type ReflexFrame, type ReflexModelFallback, type ReflexObservation,
+  type ReflexRect, type ReflexResult, type ReflexSurfaceDriver } from "../../../desktop/src/main/services/cua/reflex";
 import { checkedOf, isDisabled } from "../../../desktop/src/main/services/cua/muscleMemory/stepFingerprint";
+import {
+  fingerprintElement,
+  hasExactFlow,
+  lookupParameterizedFlow,
+  matchParameterizedStep,
+  recordParameterizedFlow,
+  recordParameterizedOutcome,
+} from "../../../desktop/src/main/services/cua/muscleMemory/cuaMuscleMemory";
+import type { CuaParameterizedStepInput } from "../../../desktop/src/shared/types/cuaMuscleMemory";
 import { reflexMemory, type ReplayScreen } from "../../../desktop/src/main/services/cua/reflex/memory";
 import { reflexPerception } from "../../../desktop/src/main/services/cua/reflex/perception";
 import { readFrame } from "../../../desktop/src/main/services/cua/perception/image";
@@ -13,12 +22,39 @@ import { asRecord } from "../../../desktop/src/main/services/shared/utils";
 import type { CuaSurface } from "../../../desktop/src/shared/types/cuaTelemetry";
 
 type Fields = Record<string, unknown>;
+export type ReflexVisualFallbackInput = {
+  goal: string;
+  surface: CuaSurface;
+  frame: ReflexFrame | null;
+  observe: ReflexSurfaceDriver["observe"];
+  act: ReflexSurfaceDriver["act"];
+};
+export type ReflexVisualFallbackResult =
+  | ReflexResult
+  | {
+      ok?: boolean;
+      status?: ReflexResult["status"];
+      steps?: number;
+      tier?: ReflexResult["tier"];
+      detail?: string;
+      cause?: string;
+      reason?: string;
+      candidateLabel?: string;
+    };
 export type ReflexServices = {
   projectId: string;
   scout: boolean;
   jev?: ReflexGoal["jev"];
   chatId: string | null;
   fallback?: (chat: string, lane: string) => Promise<ReflexModelFallback | null>;
+  /**
+   * Optional visual fallback invoked ONLY when `runReflexGoal` escalates with
+   * `"uncertain"` on a broken accessibility tree / canvas-only screen (`<= 2`
+   * interactive elements). Never called when tree matching succeeds.
+   */
+  visualFallback?: (
+    input: ReflexVisualFallbackInput,
+  ) => Promise<ReflexVisualFallbackResult | null | undefined>;
 };
 type GoalCall = {
   domain: string;
@@ -34,6 +70,23 @@ type GoalCall = {
 };
 
 const STALE_DISPATCH_ERROR_RE = /Batch page changed before dispatch|The observed control changed|The observed document reloaded|The observed page URL changed|row or container context changed|expired or was pruned|Stale or ambiguous element ref|No matching .* element was found/i;
+const STATIC_CONTAINER_ROLE_RE = /^(?:ax)?(?:statictext|text|group|generic|document|window|scrollarea|pane|canvas|img|image|separator|none|presentation)$/i;
+
+function countInteractiveElements(elements: readonly ReflexElement[]): number {
+  let count = 0;
+  for (const el of elements) {
+    if (el.disabled || !el.ref.trim()) continue;
+    if (STATIC_CONTAINER_ROLE_RE.test(el.role ?? "") && !el.editable) continue;
+    count += 1;
+  }
+  return count;
+}
+
+function splitKeyChord(storedKey: string): { key: string; modifiers: string[] } {
+  const parts = storedKey.split("+").map((p) => p.trim()).filter(Boolean);
+  if (parts.length <= 1) return { key: storedKey.trim(), modifiers: [] };
+  return { key: parts[parts.length - 1]!, modifiers: parts.slice(0, -1) };
+}
 
 const text = (...values: unknown[]) => values.find((v): v is string => typeof v === "string" && !!v.trim())?.trim() ?? "";
 const roleOf = (node: Fields) => text(node.role, node.elementType, node.tagName);
@@ -141,6 +194,7 @@ export async function runCuaGoal(call: GoalCall) {
   let lastClickHash: string | undefined;
   let current: ReplayScreen = { nodes: [], dialogs: [] };
   let view: ReflexObservation;
+  let lastObservedView: ReflexObservation | null = null;
   let observed: Fields;
   type DescribedObservation = ReturnType<GoalCall["describe"]>;
   let snapshot: DescribedObservation;
@@ -277,6 +331,7 @@ export async function runCuaGoal(call: GoalCall) {
         elements: elements.map(control),
       };
       view.context = context(visibleText(elements, dom));
+      lastObservedView = view;
       return view;
     },
     async act(action, revision, consecutiveReplay) {
@@ -307,8 +362,10 @@ export async function runCuaGoal(call: GoalCall) {
       let args: Fields;
       let method = mobile ? "tapElement" : web && domain === "app_control" ? "agentClick" : "click";
       if (action.kind === "fill") {
-        if (!web) return "blocked";
-        method = domain === "app_control" ? "agentFill" : "fill";
+        if (web) method = domain === "app_control" ? "agentFill" : "fill";
+        else if (mobile) method = "fillElement";
+        else if (domain === "mac_desktop") method = "type";
+        else return "blocked";
       } else if (action.kind === "select") {
         if (domain !== "built_in_browser") return "blocked";
         method = "selectOption";
@@ -341,7 +398,11 @@ export async function runCuaGoal(call: GoalCall) {
         if (!node[key] || fresh.elements.filter((item) => item[key] === node[key]).length !== 1) return "blocked";
         if (action.kind === "fill") {
           typed.push(action.value);
-          args = { handle: node.handle, value: action.value };
+          args = web
+            ? { handle: node.handle, value: action.value }
+            : mobile
+              ? { query: { ref: node.ref }, text: action.value }
+              : { target: { handle: node.handle }, text: action.value, clear: true };
         } else if (action.kind === "select") {
           args = {
             handle: node.handle,
@@ -449,16 +510,329 @@ export async function runCuaGoal(call: GoalCall) {
         const hash = stateHash(pending, after.elements);
         if (hash !== stateHash(before, fresh.elements)) {
           lastClickHash = hash;
-          if (cache.confirmsFinalClick(hash)) return "done";
+          if (cache.confirmsFinalClick(hash)) {
+            if (recordCapturedStep && button) {
+              capturedSteps.push({
+                stepAction: action.kind === "fill" ? "fill" : action.kind === "select" ? "select" : "click",
+                node: button,
+                nodes: current.nodes,
+                dialogs: current.dialogs,
+              });
+            }
+            return "done";
+          }
         }
+      }
+      if (recordCapturedStep && "ref" in action && button) {
+        capturedSteps.push({
+          stepAction: toggle != null ? "toggle" : action.kind === "fill" ? "fill" : action.kind === "select" ? "select" : "click",
+          ...(toggle != null ? { toggleTo: !toggle } : {}),
+          node: button,
+          nodes: current.nodes,
+          dialogs: current.dialogs,
+        });
       }
       return "observed";
     },
   };
-  // Reflex currently emits clicks only. Keep the typed-value exclusion list
-  // shared by fingerprinting, healing and recording as more verbs are added.
+  type CapturedActionStep = {
+    stepAction: "click" | "fill" | "select" | "toggle";
+    toggleTo?: boolean;
+    node: Fields;
+    nodes: Fields[];
+    dialogs: string[];
+  };
+  const capturedSteps: CapturedActionStep[] = [];
+  let recordCapturedStep = false;
+  const restorePendingObservation = () => {
+    pending = observed;
+    pendingSnapshot = snapshot;
+  };
+  const getObservedState = (): { view: ReflexObservation | null; observed: Fields | undefined } => ({
+    view: lastObservedView,
+    observed,
+  });
+  // Keep the typed-value exclusion list shared by fingerprinting, healing,
+  // exact replay, and parameterized template replay.
   const typed: string[] = [];
-  const cache = noReplay || !app ? null : reflexMemory({ surface, scopeKey, goalKey: goal }, () => current, typed);
+  let cache: ReturnType<typeof reflexMemory> | null = null;
+
+  const canFillSurface = web || mobile || domain === "mac_desktop";
+  const canPressSurface = web || mobile || domain === "mac_desktop";
+  const paramMatch = !noReplay && app && !hasExactFlow({ surface, scopeKey, goalKey: goal })
+    ? lookupParameterizedFlow({ surface, scopeKey, goal })
+    : null;
+
+  if (
+    paramMatch
+    && paramMatch.steps.length > 0
+    && paramMatch.steps.length <= maxSteps
+    && paramMatch.steps.every((step) =>
+      step.action === "click"
+      || step.action === "toggle"
+      || (step.action === "fill" && canFillSurface)
+      || (step.action === "press" && canPressSurface))
+  ) {
+    if (mobile && initial.cached === true && paramMatch.steps[0]?.action === "toggle") pending = undefined;
+    let boundTimeOrigin: number | null = null;
+    let executedSteps = 0;
+    const replayStartedAt = performance.now();
+    let replayOutcome: (ReflexResult & { ok: boolean; doNotReplay?: true }) | null = null;
+    let fellThrough = false;
+
+    for (let stepIndex = 0; stepIndex < paramMatch.steps.length; stepIndex += 1) {
+      const step = paramMatch.steps[stepIndex]!;
+      let staleRetries = 0;
+      let stepDone = false;
+
+      while (!stepDone) {
+        const obs = await driver.observe();
+        if (!obs.revision.trim()) {
+          replayOutcome = {
+            status: "escalate",
+            reason: "invalid_input",
+            steps: executedSteps,
+            tier: "replay",
+            detail: "Driver returned an empty observation revision.",
+            ok: false,
+            doNotReplay: true,
+          };
+          break;
+        }
+        if (obs.blocked) {
+          recordParameterizedOutcome({ templateId: paramMatch.templateId, outcome: "miss" });
+          replayOutcome = {
+            status: "blocked_safety",
+            reason: "driver_blocked",
+            candidateLabel: "",
+            steps: executedSteps,
+            tier: "replay",
+            ok: false,
+            doNotReplay: true,
+          };
+          break;
+        }
+        const liveTimeOrigin = typeof obs.timeOrigin === "number" && Number.isFinite(obs.timeOrigin)
+          ? obs.timeOrigin
+          : (typeof current.timeOrigin === "number" && Number.isFinite(current.timeOrigin) ? current.timeOrigin : null);
+        if (stepIndex === 0 && liveTimeOrigin != null) boundTimeOrigin = liveTimeOrigin;
+
+        const matched = matchParameterizedStep(step, current.nodes, {
+          surface,
+          dialogs: current.dialogs,
+          timeOrigin: liveTimeOrigin,
+          expectedTimeOrigin: stepIndex > 0 ? boundTimeOrigin : null,
+          incompleteTree: obs.incompleteTree === true,
+          slots: paramMatch.slots,
+        });
+
+        if (!matched.matched) {
+          if (matched.reason !== "incomplete_tree" && matched.reason !== "dialogs_unknown") {
+            recordParameterizedOutcome({ templateId: paramMatch.templateId, outcome: "miss" });
+          }
+          if (executedSteps === 0) {
+            restorePendingObservation();
+            fellThrough = true;
+          } else if (matched.reason === "unexpected_modal" || matched.reason === "sensitive_target") {
+            replayOutcome = {
+              status: "blocked_safety",
+              reason: "driver_blocked",
+              candidateLabel: "",
+              steps: executedSteps,
+              tier: "replay",
+              ok: false,
+              doNotReplay: true,
+            };
+          } else {
+            replayOutcome = {
+              status: "escalate",
+              reason: "uncertain",
+              steps: executedSteps,
+              tier: "replay",
+              detail: `Parameterized replay stopped: ${matched.reason}`,
+              ok: false,
+              doNotReplay: true,
+            };
+          }
+          break;
+        }
+
+        if (step.action === "toggle") {
+          if (matched.toggle === "unknown") {
+            recordParameterizedOutcome({ templateId: paramMatch.templateId, outcome: "miss" });
+            if (executedSteps === 0) {
+              restorePendingObservation();
+              fellThrough = true;
+            } else {
+              replayOutcome = {
+                status: "blocked_safety",
+                reason: "driver_blocked",
+                candidateLabel: "",
+                steps: executedSteps,
+                tier: "replay",
+                ok: false,
+                doNotReplay: true,
+              };
+            }
+            break;
+          }
+          if (matched.toggle === "already_set") {
+            stepDone = true;
+            continue;
+          }
+        }
+
+        if (step.action === "press") {
+          signal?.throwIfAborted();
+          const keyMethod = domain === "built_in_browser"
+            ? "dispatchKey"
+            : domain === "app_control"
+              ? "agentPress"
+              : mobile
+                ? "pressKey"
+                : "press";
+          const chord = splitKeyChord(step.key);
+          const keyArgs: Fields = web
+            ? {
+                key: step.key,
+                batchGuard: getObservedState().observed?.batchGuard,
+                waitAfterMs: 0,
+                includeScreenshot: false,
+                includeDiagnostics: false,
+              }
+            : {
+                key: chord.key,
+                ...(chord.modifiers.length > 0 ? { modifiers: chord.modifiers } : {}),
+              };
+          const keyResult = await send(keyMethod, keyArgs);
+          if (
+            keyResult.ok === false
+            || keyResult.success === false
+            || asRecord(keyResult.effect)?.status === "waiting_for_approval"
+            || (Array.isArray(keyResult.batchDialogs) && keyResult.batchDialogs.length)
+          ) {
+            recordParameterizedOutcome({ templateId: paramMatch.templateId, outcome: "miss" });
+            replayOutcome = {
+              status: "blocked_safety",
+              reason: "driver_blocked",
+              candidateLabel: step.key,
+              steps: executedSteps,
+              tier: "replay",
+              ok: false,
+              doNotReplay: true,
+            };
+            break;
+          }
+          pending = (!mobile && asRecord(keyResult.observation)) || await read();
+          pendingSnapshot = describeObservation(pending);
+          if (pendingSnapshot.guard.dialogs.length || !sameTarget(pending)) {
+            recordParameterizedOutcome({ templateId: paramMatch.templateId, outcome: "miss" });
+            replayOutcome = {
+              status: "blocked_safety",
+              reason: "driver_blocked",
+              candidateLabel: step.key,
+              steps: executedSteps,
+              tier: "replay",
+              ok: false,
+              doNotReplay: true,
+            };
+            break;
+          }
+          executedSteps += 1;
+          stepDone = true;
+          continue;
+        }
+
+        const nodeIndex = matched.element ? current.nodes.indexOf(matched.element) : -1;
+        const target = obs.elements[nodeIndex];
+        const savedContext = step.target.context ?? "";
+        const liveObsContext = (target?.context ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+        const liveNodeContext = (matched.element?.context ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (
+          !target
+          || target.disabled
+          || !target.label
+          || (step.action === "toggle") !== (target.checked != null)
+          || liveObsContext !== liveNodeContext
+          || (savedContext && liveObsContext !== savedContext)
+        ) {
+          recordParameterizedOutcome({ templateId: paramMatch.templateId, outcome: "miss" });
+          if (executedSteps === 0) {
+            restorePendingObservation();
+            fellThrough = true;
+          } else {
+            replayOutcome = {
+              status: "blocked_safety",
+              reason: "driver_blocked",
+              candidateLabel: target?.label ?? "",
+              steps: executedSteps,
+              tier: "replay",
+              ok: false,
+              doNotReplay: true,
+            };
+          }
+          break;
+        }
+
+        const replayAction: ReflexAction = step.action === "fill"
+          ? { kind: "fill", ref: target.ref, value: matched.fillValue! }
+          : { kind: "click", ref: target.ref };
+        const effect = await driver.act(replayAction, obs.revision, executedSteps > 0);
+        if (effect === "stale" && staleRetries < 2) {
+          staleRetries += 1;
+          continue;
+        }
+        if (effect === "blocked") {
+          recordParameterizedOutcome({ templateId: paramMatch.templateId, outcome: "miss" });
+          replayOutcome = {
+            status: "blocked_safety",
+            reason: "driver_blocked",
+            candidateLabel: target.label,
+            steps: executedSteps,
+            tier: "replay",
+            ok: false,
+            doNotReplay: true,
+          };
+          break;
+        }
+        if (effect !== "observed" && effect !== "done") {
+          recordParameterizedOutcome({ templateId: paramMatch.templateId, outcome: "miss" });
+          if (executedSteps === 0) {
+            restorePendingObservation();
+            fellThrough = true;
+          } else {
+            replayOutcome = {
+              status: "escalate",
+              reason: "unconfirmed",
+              steps: executedSteps,
+              tier: "replay",
+              detail: "The replayed parameterized action produced no observable screen change.",
+              ok: false,
+              doNotReplay: true,
+            };
+          }
+          break;
+        }
+        executedSteps += 1;
+        stepDone = true;
+      }
+
+      if (fellThrough || replayOutcome) break;
+    }
+
+    if (replayOutcome) return replayOutcome;
+    if (!fellThrough) {
+      recordParameterizedOutcome({
+        templateId: paramMatch.templateId,
+        outcome: "hit",
+        savedMs: Math.round(performance.now() - replayStartedAt),
+      });
+      return { status: "done", steps: executedSteps, tier: "replay", ok: true };
+    }
+  }
+
+  recordCapturedStep = !noReplay && Boolean(app);
+  cache = noReplay || !app ? null : reflexMemory({ surface, scopeKey, goalKey: goal }, () => current, typed);
   // A satisfied toggle can advance or finish replay without going through
   // act's fresh guard. Use the cache for scope only in that case.
   if (mobile && initial.cached === true && cache?.startsWithToggle) pending = undefined;
@@ -468,5 +842,97 @@ export async function runCuaGoal(call: GoalCall) {
       ? () => services.fallback!(services.chatId!, lane) : undefined,
   });
   cache?.finish(result, lastClickHash);
-  return { ...result, ok: result.status === "done", ...(result.status !== "done" ? { doNotReplay: true } : {}) };
+
+  if (result.status === "done" && !noReplay && app && typed.length > 0 && capturedSteps.length === result.steps) {
+    const paramSteps: CuaParameterizedStepInput[] = [];
+    let allFingerprinted = true;
+    for (const captured of capturedSteps) {
+      const fp = fingerprintElement(captured.stepAction, captured.node, captured.nodes, {
+        surface,
+        dialogs: captured.dialogs,
+        typed,
+      });
+      if (!fp.ok) {
+        allFingerprinted = false;
+        break;
+      }
+      if (captured.stepAction === "toggle") {
+        paramSteps.push({ action: "toggle", to: captured.toggleTo ?? false, target: fp.fingerprint, risky: 0 });
+      } else {
+        paramSteps.push({ action: captured.stepAction, target: fp.fingerprint, risky: 0 });
+      }
+    }
+    if (allFingerprinted && paramSteps.length > 0) {
+      recordParameterizedFlow({ surface, scopeKey, goal, typed, steps: paramSteps });
+    }
+  }
+
+  let finalResult: ReflexResult = result;
+  const finalView = getObservedState().view;
+  if (
+    result.status === "escalate"
+    && result.reason === "uncertain"
+    && services?.visualFallback
+    && finalView
+    && !finalView.blocked
+    && countInteractiveElements(finalView.elements) <= 2
+  ) {
+    try {
+      const fallbackFrame = frame ?? await captureFrame(finalView.revision).catch(() => null);
+      const fallbackResult = await services.visualFallback({
+        goal,
+        surface,
+        frame: fallbackFrame,
+        observe: driver.observe,
+        act: driver.act,
+      });
+      if (fallbackResult) {
+        if (fallbackResult.status === "done" || (!fallbackResult.status && fallbackResult.ok === true)) {
+          finalResult = {
+            status: "done",
+            steps: typeof fallbackResult.steps === "number" ? fallbackResult.steps : result.steps,
+            tier: fallbackResult.tier ?? "jev_vision",
+            ...(fallbackResult.detail ? { detail: fallbackResult.detail } : {}),
+          };
+        } else if (fallbackResult.status === "blocked_safety") {
+          finalResult = {
+            status: "blocked_safety",
+            reason: fallbackResult.reason === "risky" || fallbackResult.reason === "destructive_mismatch"
+              ? fallbackResult.reason
+              : "driver_blocked",
+            candidateLabel: typeof fallbackResult.candidateLabel === "string" ? fallbackResult.candidateLabel : "",
+            steps: typeof fallbackResult.steps === "number" ? fallbackResult.steps : result.steps,
+            ...(fallbackResult.tier ? { tier: fallbackResult.tier } : {}),
+            ...(fallbackResult.detail ? { detail: fallbackResult.detail } : {}),
+          };
+        } else if (fallbackResult.status === "escalate") {
+          finalResult = {
+            status: "escalate",
+            reason: fallbackResult.reason === "invalid_input"
+              || fallbackResult.reason === "unconfirmed"
+              || fallbackResult.reason === "driver_failed"
+              || fallbackResult.reason === "step_limit"
+              ? fallbackResult.reason
+              : "uncertain",
+            steps: typeof fallbackResult.steps === "number" ? fallbackResult.steps : result.steps,
+            ...(fallbackResult.tier ? { tier: fallbackResult.tier } : {}),
+            ...(fallbackResult.detail ? { detail: fallbackResult.detail } : {}),
+            ...(fallbackResult.cause ? { cause: fallbackResult.cause } : {}),
+          };
+        }
+      }
+    } catch (error) {
+      recordCuaError({ surface, errorCode: "cua_visual_fallback_failed" });
+      const cause = redactSecrets(error instanceof Error ? error.message : String(error ?? ""))
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 240);
+      finalResult = {
+        ...result,
+        ...(cause ? { cause } : {}),
+      };
+    }
+  }
+
+  return { ...finalResult, ok: finalResult.status === "done", ...(finalResult.status !== "done" ? { doNotReplay: true } : {}) };
 }

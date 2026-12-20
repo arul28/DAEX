@@ -163,3 +163,107 @@ export type CuaFingerprintResult =
 export type CuaRecordResult =
   | { recorded: true; flowId: string }
   | { recorded: false; reason: CuaRecordRefusal };
+
+/**
+ * A step inside a parameterized template. Never carries a literal typed value:
+ * a `fill` step references a `{slotN}` placeholder (e.g. `"slot0"`) extracted
+ * from the live goal at replay time.
+ */
+export type CuaParameterizedStep = CuaFlowStep & {
+  slotRef?: string;
+};
+
+export type CuaParameterizedStepInput = CuaFlowStepInput & {
+  slotRef?: string;
+};
+
+export type CuaParameterizedRefusal =
+  | CuaRecordRefusal
+  | "destructive_goal"
+  | "typed_text_not_parameterizable"
+  | "pattern_too_broad";
+
+export type CuaParameterizedMatchRefusal =
+  | CuaMatchRefusal
+  | "sensitive_target"
+  | "missing_slot_value";
+
+export type CuaParameterizedMatchOptions = CuaMatchOptions & {
+  /** Extracted `{slotN}` values from `lookupParameterizedFlow` for replaying `fill` steps. */
+  slots?: Readonly<Record<string, string>>;
+};
+
+export type CuaParameterizedStepMatch<E extends CuaLiveElement = CuaLiveElement> =
+  | {
+      matched: true;
+      /** Null only for a key press that names no target. */
+      element: E | null;
+      ref: string | null;
+      /** `toggle` only. `already_set`: do not act. `unknown`: the surface does not say; look first. */
+      toggle?: "needed" | "already_set" | "unknown";
+      /** Resolved slot text for `fill` steps; validated non-empty and non-secret. */
+      fillValue?: string;
+    }
+  | { matched: false; reason: CuaParameterizedMatchRefusal };
+
+export type CuaGoalTemplateResult =
+  | {
+      ok: true;
+      /** Normalized goal pattern containing only `{slotN}` placeholders, never typed values. */
+      pattern: string;
+      /** Stable 16-hex hash key of `pattern` used to deduplicate within a scope. */
+      patternKey: string;
+      /** Case-insensitive matcher capturing `(?<slot0>...)`, `(?<slot1>...)`, etc. */
+      regex: RegExp;
+      /** Number of unique `{slotN}` placeholders in `pattern`. */
+      slotCount: number;
+      /** Slot reference assigned to each typed value in order (e.g. `["slot0"]`). */
+      slotRefs: string[];
+    }
+  | { ok: false; reason: CuaParameterizedRefusal };
+
+export type CuaRecordParameterizedInput = {
+  surface: CuaSurface;
+  /** App id, site origin, or scope tuple. Only its SHA-256 hash is stored. */
+  scopeKey: string;
+  /** Spoken or written goal used to generalize placeholders. Never stored raw. */
+  goal: string;
+  /** Literal values typed during the run; generalized to `{slotN}` and never persisted. */
+  typed?: readonly string[];
+  steps: readonly CuaParameterizedStepInput[];
+};
+
+export type CuaRecordParameterizedResult =
+  | { recorded: true; templateId: string; pattern: string; slotCount: number }
+  | { recorded: false; reason: CuaParameterizedRefusal };
+
+export type CuaParameterizedLookupKey = {
+  surface: CuaSurface;
+  scopeKey: string;
+  goal: string;
+};
+
+export type CuaParameterizedFlowMatch = {
+  templateId: string;
+  surface: CuaSurface;
+  pattern: string;
+  slotCount: number;
+  slots: Record<string, string>;
+  steps: CuaParameterizedStep[];
+};
+
+export type CuaParameterizedTemplateSummary = {
+  templateId: string;
+  surface: CuaSurface;
+  pattern: string;
+  slotCount: number;
+  steps: CuaParameterizedStep[];
+  hits: number;
+  misses: number;
+  lastUsedAt: number;
+};
+
+export type CuaParameterizedOutcomeResult = {
+  pruned: boolean;
+  misses: number;
+};

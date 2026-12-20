@@ -237,7 +237,7 @@ function isCardNumber(text: string): boolean {
 }
 
 /** Text that holds a secret itself, such as a button that shows an API key. */
-function holdsSecret(text: unknown): boolean {
+export function holdsSecret(text: unknown): boolean {
   if (typeof text !== "string" || !text || isTooLong(text)) return false;
   return containsSecretToken(text) || redactSecrets(text) !== text || SSN.test(text)
     || (text.match(LONG_NUMBER) ?? []).some(isCardNumber);
@@ -267,7 +267,7 @@ const squash = (text: string): string => text.replace(/#[0-9a-f]{16}$/, "").toLo
 const MIN_COPY_CHARS = 12;
 
 /** Whether a name repeats typed text, whole or cut. Very short text counts only as the whole name. */
-function repeatsTyped(name: unknown, typed: readonly string[]): boolean {
+export function repeatsTyped(name: unknown, typed: readonly string[]): boolean {
   if (typeof name !== "string" || !typed.length) return false;
   const copy = squash(name);
   return typed.map(squash).some((text) => text !== "" && (
@@ -435,6 +435,28 @@ export function matchStep<E extends CuaLiveElement>(
   if (step.action !== "toggle" || !element) return match;
   const checked = checkedOf(element);
   return { ...match, toggle: checked === null ? "unknown" : checked === step.to ? "already_set" : "needed" };
+}
+
+/**
+ * Live-screen sensitive/password check used by parameterized replay to fail
+ * closed whenever a matched control has become a password/secret field.
+ */
+export function isSensitiveLiveElement(element: CuaLiveElement, action: CuaStepAction): boolean {
+  const role = roleOf(element);
+  const roles = [role, element.subrole, element.elementType, ...metadataOf(element, "role_description")].map(normalizeRole);
+  if (element.password === true || roles.some((name) => SECURE_ROLE.test(name))) return true;
+  const fields = [element.title, element.label, element.ariaLabel, element.text, element.identifier, element.testId, element.context];
+  if (fields.some(holdsSecret)) return true;
+  if (action === "fill" || mayHoldTypedText(element, role)) {
+    const names = [element.title, element.label, element.ariaLabel, element.placeholder, element.identifier, element.testId];
+    if (names.some((name) => typeof name === "string" && SENSITIVE_NAME.test(spacedWords(name)))) return true;
+  }
+  return false;
+}
+
+/** Accessible label of a live element as compared by `matchStep`. */
+export function liveElementLabel(element: CuaLiveElement, action: CuaStepAction): string {
+  return nameOf(action, element, roleOf(element));
 }
 
 /**

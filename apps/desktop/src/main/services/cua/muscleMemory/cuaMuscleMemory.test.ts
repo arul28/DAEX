@@ -6,8 +6,24 @@ import type { CuaFlowStepInput, CuaLiveElement } from "../../../../shared/types/
 import type { ProductAnalyticsCapture } from "../../../../shared/types/productAnalytics";
 import { connectCuaAnalytics, flushCuaAnalytics, resetCuaAnalyticsForTesting } from "../../analytics/cuaProductAnalytics";
 import {
-  fingerprintElement, lookupFlow, matchStep, pruneStaleFlows, recordFlow, recordHealedStep, recordReplayOutcome,
+  fingerprintElement,
+  generalizeGoalTemplate,
+  lookupFlow,
+  lookupParameterizedFlow,
+  matchParameterizedStep,
+  matchStep,
+  pruneStaleFlows,
+  recordFlow,
+  recordHealedStep,
+  recordParameterizedFlow,
+  recordParameterizedOutcome,
+  recordReplayOutcome,
 } from "./cuaMuscleMemory";
+import {
+  learnFromLiveRun,
+  planToScreenControlBatchSteps,
+  tryMatchLiveTemplate,
+} from "../live/paramTemplateMemory";
 
 const DAY_MS = 24 * 60 * 60_000;
 const opts = { surface: "windows_desktop" } as const;
@@ -287,5 +303,293 @@ describe("cua muscle memory", () => {
       timeOrigin: 2000,
       expectedTimeOrigin: 1000,
     })).toEqual({ matched: false, reason: "document_reloaded" });
+  });
+
+  it("generalizes spoken goals into zero-secret parameterized templates and replays with live slot values", () => {
+    const gen = generalizeGoalTemplate("Search Kanye.", ["Kanye"]);
+    expect(gen.ok).toBe(true);
+    if (!gen.ok) return;
+    expect(gen.pattern).toBe("search {slot0}");
+    expect(gen.slotCount).toBe(1);
+    expect(gen.regex.exec("search Drake")?.groups?.slot0).toBe("Drake");
+
+    const searchBox: CuaLiveElement = { role: "AXSearchField", label: "Search", handle: "live:search" };
+    const fp = fingerprintElement("fill", searchBox, [searchBox], opts);
+    if (!fp.ok) throw new Error(fp.reason);
+
+    const saved = recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "com.apple.Music",
+      goal: "Search Kanye.",
+      typed: ["Kanye"],
+      steps: [
+        { action: "click", target: fp.fingerprint, risky: 0 },
+        { action: "fill", target: fp.fingerprint, risky: 0 },
+        { action: "press", target: {}, key: "Return", risky: 0 },
+      ],
+    });
+    expect(saved).toMatchObject({ recorded: true, pattern: "search {slot0}", slotCount: 1 });
+    if (!saved.recorded) return;
+
+    const tplFiles = files().filter((name) => name.startsWith("tpl.windows_desktop."));
+    expect(tplFiles).toHaveLength(1);
+    if (process.platform !== "win32") {
+      const mode = fs.statSync(path.join(cacheDir(), tplFiles[0]!)).mode & 0o777;
+      expect(mode).toBe(0o600);
+    }
+    expect(onDisk()).toContain("search {slot0}");
+    expect(onDisk().toLowerCase()).not.toContain("kanye");
+    expect(onDisk()).not.toContain("com.apple.Music");
+
+    const hit = lookupParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "com.apple.Music",
+      goal: "Okay, um, search Drake.",
+    });
+    expect(hit).not.toBeNull();
+    expect(hit?.slots).toEqual({ slot0: "Drake" });
+    expect(hit?.steps.map((step) => matchParameterizedStep(step, [searchBox], { ...opts, slots: hit.slots }))).toEqual([
+      { matched: true, element: searchBox, ref: "live:search" },
+      { matched: true, element: searchBox, ref: "live:search", fillValue: "Drake" },
+      { matched: true, element: null, ref: null },
+    ]);
+
+    // Caps templates at 24 per scope and respects 30-day TTL pruning.
+    for (let i = 0; i < 26; i += 1) {
+      expect(recordParameterizedFlow({
+        surface: "windows_desktop",
+        scopeKey: "com.apple.Music",
+        goal: `Filter track${i} Kanye`,
+        typed: ["Kanye"],
+        steps: [{ action: "fill", target: fp.fingerprint, risky: 0 }],
+      }).recorded).toBe(true);
+    }
+    const stored = JSON.parse(fs.readFileSync(path.join(cacheDir(), tplFiles[0]!), "utf8")) as { templates: unknown[] };
+    expect(stored.templates).toHaveLength(24);
+
+    const oldDate = new Date(Date.now() - 31 * DAY_MS);
+    fs.utimesSync(path.join(cacheDir(), tplFiles[0]!), oldDate, oldDate);
+    expect(pruneStaleFlows()).toEqual({ pruned: 1 });
+    expect(files()).toEqual([]);
+  });
+
+  it("refuses password, secret, destructive, send, payment, and ungrounded parameterized templates", () => {
+    const searchTarget = { role: "searchfield", label: "search" };
+    const apiKey = `sk-ant-api03-${"Ab1_".repeat(8)}`;
+
+    expect(recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Slack",
+      goal: "Send the billing question to CFO.",
+      steps: [{ action: "click", target: { role: "button", label: "Send" } }],
+    })).toEqual({ recorded: false, reason: "destructive_goal" });
+
+    expect(recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Mail",
+      goal: "Reply to NoMac saying Thursday works.",
+      typed: ["Thursday"],
+      steps: [{ action: "fill", target: searchTarget }],
+    })).toEqual({ recorded: false, reason: "destructive_goal" });
+
+    expect(recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Store",
+      goal: "Pay $45 for Kanye.",
+      typed: ["Kanye"],
+      steps: [{ action: "fill", target: searchTarget }],
+    })).toEqual({ recorded: false, reason: "destructive_goal" });
+
+    expect(recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Safari",
+      goal: "Fill password hunter2.",
+      typed: ["hunter2"],
+      steps: [{ action: "fill", target: { role: "AXSecureTextField", label: "Password" } }],
+    })).toEqual({ recorded: false, reason: "sensitive_input" });
+
+    expect(recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Safari",
+      goal: "Search mypass123.",
+      typed: ["mypass123"],
+      steps: [{ action: "fill", target: { role: "AXSecureTextField", label: "Password" } }],
+    })).toEqual({ recorded: false, reason: "sensitive_input" });
+
+    expect(recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Safari",
+      goal: `Search ${apiKey}`,
+      typed: [apiKey],
+      steps: [{ action: "fill", target: searchTarget }],
+    })).toEqual({ recorded: false, reason: "sensitive_input" });
+
+    expect(recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Slack",
+      goal: "Draft an update about our Expo call.",
+      typed: ["Hey team, quick note from today's Expo integration call..."],
+      steps: [{ action: "fill", target: searchTarget }],
+    })).toEqual({ recorded: false, reason: "typed_text_not_parameterizable" });
+
+    expect(recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Music",
+      goal: "Kanye",
+      typed: ["Kanye"],
+      steps: [{ action: "fill", target: searchTarget }],
+    })).toEqual({ recorded: false, reason: "pattern_too_broad" });
+
+    expect(fs.existsSync(cacheDir())).toBe(false);
+
+    // A saved read-only template must still refuse destructive goals and password live targets at replay time.
+    const saved = recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Slack",
+      goal: "Find the Expo channel.",
+      typed: ["Expo"],
+      steps: [{ action: "fill", target: { role: "textfield", label: "Search" }, risky: 0 }],
+    });
+    expect(saved.recorded).toBe(true);
+    expect(lookupParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Slack",
+      goal: "Find the Expo channel and send them a message saying hi.",
+    })).toBeNull();
+    const matched = lookupParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Slack",
+      goal: "Find the billing channel.",
+    });
+    expect(matched?.slots).toEqual({ slot0: "billing" });
+    const nowPassword: CuaLiveElement = { role: "TextField", label: "Search", password: true };
+    expect(matchParameterizedStep(matched!.steps[0]!, [nowPassword], { ...opts, slots: matched!.slots }))
+      .toEqual({ matched: false, reason: "sensitive_target" });
+  });
+
+  it("fails closed on UI drift, ambiguity, and unexpected modals, and auto-prunes after 3 consecutive misses", () => {
+    const searchBox: CuaLiveElement = { role: "AXSearchField", label: "Search", handle: "am_search" };
+    const saved = recordParameterizedFlow({
+      surface: "windows_desktop",
+      scopeKey: "Music",
+      goal: "Search Kanye.",
+      typed: ["Kanye"],
+      steps: [
+        { action: "click", target: { role: "searchfield", label: "Search" }, risky: 0 },
+        { action: "fill", target: { role: "searchfield", label: "Search" }, risky: 0 },
+      ],
+    });
+    if (!saved.recorded) throw new Error(saved.reason);
+
+    const hit = lookupParameterizedFlow({ surface: "windows_desktop", scopeKey: "Music", goal: "Okay, search Drake." });
+    expect(hit).not.toBeNull();
+    const step = hit!.steps[1]!;
+
+    expect(matchParameterizedStep(step, [button("Home")], { ...opts, slots: hit!.slots }))
+      .toEqual({ matched: false, reason: "missing_target" });
+    expect(matchParameterizedStep(step, [searchBox, { ...searchBox, handle: "am_search_2" }], { ...opts, slots: hit!.slots }))
+      .toEqual({ matched: false, reason: "ambiguous_target" });
+    expect(matchParameterizedStep(step, [searchBox, { role: "AXSheet", title: "Confirm" }], { ...opts, slots: hit!.slots }))
+      .toEqual({ matched: false, reason: "unexpected_modal" });
+    expect(matchParameterizedStep(step, [searchBox], opts))
+      .toEqual({ matched: false, reason: "missing_slot_value" });
+
+    // 2 misses + 1 hit resets counter; 3 consecutive misses auto-prune the template.
+    expect(recordParameterizedOutcome({ templateId: hit!.templateId, outcome: "miss" })).toEqual({ pruned: false, misses: 1 });
+    expect(recordParameterizedOutcome({ templateId: hit!.templateId, outcome: "miss" })).toEqual({ pruned: false, misses: 2 });
+    expect(recordParameterizedOutcome({ templateId: hit!.templateId, outcome: "hit", savedMs: 5_200 })).toEqual({ pruned: false, misses: 0 });
+    expect(recordParameterizedOutcome({ templateId: hit!.templateId, outcome: "miss" })).toEqual({ pruned: false, misses: 1 });
+    expect(recordParameterizedOutcome({ templateId: hit!.templateId, outcome: "miss" })).toEqual({ pruned: false, misses: 2 });
+    expect(lookupParameterizedFlow({ surface: "windows_desktop", scopeKey: "Music", goal: "Search Drake." })).not.toBeNull();
+    expect(recordParameterizedOutcome({ templateId: hit!.templateId, outcome: "miss" })).toEqual({ pruned: true, misses: 3 });
+    expect(lookupParameterizedFlow({ surface: "windows_desktop", scopeKey: "Music", goal: "Search Drake." })).toBeNull();
+    expect(files()).toEqual([]);
+  });
+
+  it("bridges live voice runs via paramTemplateMemory with Mode 1 local and fail-closed Mode 2 semantic match", async () => {
+    const musicElements = [
+      { id: "am_search", role: "AXSearchField", label: "Search", enabled: true, x: 100, y: 40, width: 180, height: 28 },
+      { id: "am_home", role: "AXButton", label: "Home", enabled: true, x: 40, y: 80, width: 60, height: 24 },
+    ];
+    const learned = learnFromLiveRun({
+      appScope: "Music",
+      goal: "Search Kanye.",
+      steps: [
+        { op: "click", target: { ref: 0 } },
+        { op: "type", text: "Kanye" },
+        { op: "press", key: "Return" },
+      ],
+      look: { elements: musicElements },
+    });
+    expect(learned).toMatchObject({ recorded: true, pattern: "search {slot0}", slotCount: 1 });
+    expect(onDisk().toLowerCase()).not.toContain("kanye");
+
+    // Mode 1: pure local regex (<1ms, $0 API).
+    const localHit = await tryMatchLiveTemplate({
+      appScope: "Music",
+      goal: "Okay, search Drake.",
+      liveElements: musicElements,
+    });
+    expect(localHit.matched).toBe(true);
+    if (!localHit.matched) return;
+    expect(localHit.mode).toBe("local");
+    expect(localHit.slots).toEqual({ slot0: "Drake" });
+    expect(planToScreenControlBatchSteps(localHit.plan)).toEqual([
+      { op: "click", target: { ref: 0 } },
+      { op: "type", text: "Drake" },
+      { op: "press", key: "Return" },
+    ]);
+
+    // Mode 2: optional Decision 2 semantic match for paraphrased single-slot goals.
+    const fakeDecisionFetch = (choice: string, confidence: number, safeProb: number) =>
+      async () =>
+        new Response(JSON.stringify({
+          answers: {
+            template_pick: { choice, confidence },
+            safe_replay: { noul: safeProb },
+          },
+          usage: { total_input_tokens: 42 },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+
+    const semanticHit = await tryMatchLiveTemplate({
+      appScope: "Music",
+      goal: "Can you pull up Kendrick Lamar?",
+      liveElements: musicElements,
+      apiKey: "test-key",
+      fetchImpl: fakeDecisionFetch("T0", 0.96, 0.98) as unknown as typeof fetch,
+    });
+    expect(semanticHit.matched).toBe(true);
+    if (semanticHit.matched) {
+      expect(semanticHit.mode).toBe("decision2_semantic");
+      expect(semanticHit.slots).toEqual({ slot0: "Kendrick Lamar" });
+    }
+
+    // Mode 2 fails closed when safe_replay is low or when utterance cannot yield a slot.
+    const unsafeReject = await tryMatchLiveTemplate({
+      appScope: "Music",
+      goal: "Can you pull up Kendrick Lamar?",
+      liveElements: musicElements,
+      apiKey: "test-key",
+      fetchImpl: fakeDecisionFetch("T0", 0.96, 0.30) as unknown as typeof fetch,
+    });
+    expect(unsafeReject.matched).toBe(false);
+
+    const questionReject = await tryMatchLiveTemplate({
+      appScope: "Music",
+      goal: "Which album on screen has the most tracks?",
+      liveElements: musicElements,
+      apiKey: "test-key",
+      fetchImpl: fakeDecisionFetch("T0", 0.95, 0.99) as unknown as typeof fetch,
+    });
+    expect(questionReject).toMatchObject({ matched: false, reason: "slot_extraction_failed" });
+
+    // Live AX drift/ambiguity fails closed and auto-prunes after 3 misses.
+    const drift1 = await tryMatchLiveTemplate({ appScope: "Music", goal: "Search Travis.", liveElements: [musicElements[1]!] });
+    const drift2 = await tryMatchLiveTemplate({ appScope: "Music", goal: "Search Frank.", liveElements: [musicElements[0]!, { ...musicElements[0]!, id: "am_search_2" }] });
+    const drift3 = await tryMatchLiveTemplate({ appScope: "Music", goal: "Search SZA.", liveElements: [] });
+    expect(drift1).toMatchObject({ matched: false, reason: "missing_target", pruned: false });
+    expect(drift2).toMatchObject({ matched: false, reason: "ambiguous_target", pruned: false });
+    expect(drift3).toMatchObject({ matched: false, reason: "missing_target", pruned: true });
+    expect((await tryMatchLiveTemplate({ appScope: "Music", goal: "Search Drake.", liveElements: musicElements })).matched).toBe(false);
   });
 });
