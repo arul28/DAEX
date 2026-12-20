@@ -9532,7 +9532,7 @@ export function createLaneService({
           code: "ignored_files",
           message: ignored.title,
           detail: ignored.detail,
-          disposition: "confirmation_required",
+          disposition: ignored.review ? "confirmation_required" : "blocked",
         });
       }
       if (unmerged || deleteRisk.hasUnpushedCommits) {
@@ -9555,7 +9555,7 @@ export function createLaneService({
         reclaimableBytes: worktreeBytes + generatedBytes,
         worktreeAvailable,
         ...(finishRemoval ? { finishRemoval: true } : {}),
-        ...(ignored ? { ignoredFilesReview: ignored.review } : {}),
+        ...(ignored?.review ? { ignoredFilesReview: ignored.review } : {}),
         blockedReasons,
         lastFailure: state?.last_error ?? null,
         retryCount: state?.attempts ?? 0,
@@ -9596,6 +9596,7 @@ export function createLaneService({
       await settleUpstreamPush(args.laneId);
       const risk = await laneServiceApi.getReclaimRisk({ laneId: args.laneId });
       const hardBlock = risk.blockedReasons.find((reason) => reason.disposition === "blocked");
+      if (hardBlock?.code === "ignored_files") throw new LaneUnsavedWorkError(hardBlock.message);
       if (hardBlock) throw new AdeExpectedError(hardBlock.message, "user");
       const checkIgnoredFiles = (review: string | undefined) => {
         if (review && review !== args.ignoredFilesReview) {
@@ -9691,12 +9692,16 @@ export function createLaneService({
             ) {
               throw new Error(`The lane worktree changed while ${BRAND.NAME} was preparing cleanup.`);
             }
+            // Recheck after teardown, snapshot writes and any wait for busy files,
+            // as close to removal as possible. This cannot lock out external writers.
+            const recheckIgnoredFiles = async () => {
+              const ignored = await reviewIgnoredLaneFiles(normalizedWorktree);
+              if (ignored?.review === null) throw new LaneUnsavedWorkError(ignored.title);
+              checkIgnoredFiles(ignored?.review);
+            };
             // A leftover has no git metadata left to ask, and git run inside it
             // would answer for the main checkout instead.
             if (!risk.finishRemoval) {
-              // Teardown can write files after the preview. Never remove a newly
-              // discovered local database on the strength of an older review.
-              checkIgnoredFiles((await reviewIgnoredLaneFiles(normalizedWorktree))?.review);
               const unsavedWork = await describeUnsavedWorktreeWork(normalizedWorktree);
               const otherRepoWork = unsavedWork ? await describeWorkInOtherRepos(normalizedWorktree) : null;
               if (otherRepoWork) throw new AdeExpectedError(`${otherRepoWork} ${NESTED_REPO_WORK_NOT_KEPT}`, "user");
@@ -9753,7 +9758,7 @@ export function createLaneService({
                 trashPath = await moveLaneFolderAsideWhenReleased(normalizedWorktree);
               } else {
                 const aside = await moveWorktreeAsideAndPrune(normalizedWorktree, {
-                  moveAside: moveLaneFolderAsideWhenReleased,
+                  moveAside: (folder) => moveLaneFolderAsideWhenReleased(folder, { beforeRename: recheckIgnoredFiles }),
                   prune: pruneGitWorktrees,
                   isListed: () => isListedGitWorktree(normalizedWorktree),
                 });
@@ -9778,6 +9783,7 @@ export function createLaneService({
               // And any an earlier reclaim or delete left beside it.
               void sweepLaneDeletingTrash(path.dirname(normalizedWorktree), logger);
             } else {
+              await recheckIgnoredFiles();
               const remove = await runGit(
                 ["worktree", "remove", "--force", normalizedWorktree],
                 { cwd: projectRoot, timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS },

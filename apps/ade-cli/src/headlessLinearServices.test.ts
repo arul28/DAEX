@@ -56,6 +56,7 @@ afterAll(() => {
   }
 });
 
+import { GIT_PROJECT_ENV } from "../../desktop/src/main/services/git/gitReadEnv";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
 import { createHeadlessGitHubService } from "./headlessLinearServices";
@@ -72,6 +73,7 @@ import {
 } from "../../desktop/src/main/services/github/githubRequestAccounting";
 
 const HEADLESS_GITHUB_ENV_KEYS = [
+  ...Object.keys(GIT_PROJECT_ENV),
   "ADE_HOME",
   "ADE_GITHUB_TOKEN",
   "GITHUB_TOKEN",
@@ -87,6 +89,7 @@ function isolateHeadlessGithubAuth(prefix: string, options: { emptyGhConfig?: bo
   const previousEnvironment = new Map(
     HEADLESS_GITHUB_ENV_KEYS.map((key) => [key, process.env[key]]),
   );
+  for (const key of Object.keys(GIT_PROJECT_ENV)) delete process.env[key];
   const previousFetch = globalThis.fetch;
   const temporaryDirectories = [fs.mkdtempSync(path.join(os.tmpdir(), prefix))];
   process.env.ADE_HOME = temporaryDirectories[0];
@@ -404,6 +407,7 @@ describe("headlessLinearServices", () => {
 [include]
   path = rules
 `);
+      process.env.GIT_DIR = path.join(root, "unrelated.git");
       const service = createHeadlessGitHubService(root, createDeps().logger);
       expect((await service.getRemoteStatus()).repo?.owner).toBe("original");
       fs.writeFileSync(rules, '[url "https://github.com/fork/"]\n  insteadOf = https://github.com/original/\n');

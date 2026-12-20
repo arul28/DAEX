@@ -441,6 +441,7 @@ export function createLaneLifecycleScan(options: {
                 pendingRemoval: Boolean(state?.pending_removal_at),
               }, policy, nowMs) === "due";
             if (!deleteDue && !freeUpDue) continue;
+            let deleting = deleteDue;
             const keep = (detail: string) => outcomes.push({ laneId: row.id, laneName: row.name, outcome: "skipped", detail });
             try {
               const blocked = laneSafeToTouch(row, null);
@@ -459,12 +460,12 @@ export function createLaneLifecycleScan(options: {
                 keep(`Kept: ${facts.unpushedCommitCount === 1 ? "1 commit" : `${facts.unpushedCommitCount} commits`} no remote has.`);
                 continue;
               }
-              if (deleteDue && facts.prOpen) {
-                if (!freeUpDue) {
-                  keep("Kept: its PR is still open.");
-                  continue;
-                }
-              } else if (deleteDue) {
+              deleting = deleteDue && !facts.prOpen;
+              if (!deleting && !freeUpDue) {
+                keep("Kept: its PR is still open.");
+                continue;
+              }
+              if (deleting) {
                 const started = startedMeanwhile(row.id);
                 if (started) {
                   keep(started);
@@ -499,20 +500,20 @@ export function createLaneLifecycleScan(options: {
               ));
             } catch (error) {
               if (!options.db.get("select 1 as found from lanes where id = ?", [row.id])) continue;
-              if (!deleteDue && error instanceof LaneUnsavedWorkError) {
+              if (!deleting && error instanceof LaneUnsavedWorkError) {
                 keep(error.message);
                 continue;
               }
               options.logger.warn("storage.lifecycle_archived_cleanup_failed", {
                 laneId: row.id,
-                action: deleteDue ? "delete" : "free_up",
+                action: deleting ? "delete" : "free_up",
                 error: errorText(error),
               });
               outcomes.push({
                 laneId: row.id,
                 laneName: row.name,
                 outcome: "failed",
-                detail: `Couldn't ${deleteDue ? "delete" : "free up"} it: ${errorText(error)}`,
+                detail: `Couldn't ${deleting ? "delete" : "free up"} it: ${errorText(error)}`,
               });
             }
           }

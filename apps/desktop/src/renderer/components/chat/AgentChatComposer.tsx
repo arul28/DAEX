@@ -376,7 +376,6 @@ import {
   AttachmentConversionError,
   attachmentPlanRejection,
   CONSERVATIVE_ATTACHMENT_STAGING_MODE,
-  isAttachmentConnectionError,
   normalizeImageAttachmentFilename,
   planAttachmentStaging,
   readAttachmentStagingMode,
@@ -408,6 +407,7 @@ import {
   piPermissionModeFromControls,
 } from "../../lib/nativeLaunchControls";
 import { devinChatPermissionMode, type PiPermissionMode } from "../../../shared/modelPermissions";
+import { isAttachmentConnectionError } from "../../lib/attachmentRetry";
 import { chatApiPin, requireChatPin, withChatPin } from "./chatMachinePin";
 
 /** The Devin modes a parallel slot's OpenCode word carries without loss. */
@@ -4909,14 +4909,12 @@ function AgentChatComposerImpl({
             const upload = attachmentApi.stageBrowserAttachment;
             if (!upload) throw new Error("Browser upload is unavailable.");
             const filename = normalizeImageAttachmentFilename(sourceAttachmentName, file.type);
-            // A lost acknowledgement can mean a chunk already landed. Restart
-            // the file with a fresh upload ID, never replay an individual chunk.
-            const result = await uploadChatAttachment(attachmentApiPin, (pin) => upload({
-              file, filename,
+            const result = await withChatPin(attachmentApiPin, (pin) => upload({
+              file, filename, canRetry: attachmentApiPin ? canRetry : undefined,
               cancelled: () => sessionSwitched()
                 || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
                 || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
-            }, pin), canRetry);
+            }, pin));
             staged = { ...result, previewDataUrl: null };
             rememberDraftAttachmentSource(result.path, { kind: "browser", filename, file });
           } else {

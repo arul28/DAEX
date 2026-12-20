@@ -439,7 +439,8 @@ The existing RECLAIM dialog flags likely local data that Git ignores, such as
 a SQLite database or private configuration. It lists up to three examples.
 Copy what you need elsewhere first. Restoring the lane cannot restore ignored
 files. This is a bounded scan of names, skipping common dependency, cache and
-build folders. An incomplete scan also requires individual review.
+build folders. If the scan can't finish, reclaim stops. Check permissions or
+move large ignored folders out of the lane before trying again.
 
 The host rechecks before teardown and before removal. Bulk and scheduled
 reclaim skip flagged lanes. For the CLI, inspect `daex lanes reclaim-preview`

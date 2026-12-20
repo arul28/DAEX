@@ -4,10 +4,10 @@ import path from "node:path";
 import { GITHUB_ORIGIN_UNKNOWN_MESSAGE } from "../../../shared/githubRemote";
 import type { GitHubRemoteStatus, GitHubRepoRef } from "../../../shared/types/git";
 import { resolveGitExecutable, runGit } from "../git/git";
-import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
+import { GIT_ENGLISH_MESSAGES_ENV, GIT_PROJECT_ENV } from "../git/gitReadEnv";
 import { GIT_REPO_CACHE_STABLE_TTL_MS } from "../git/gitRepoCache";
 import type { Logger } from "../logging/logger";
-import { resolveGithubRepoRef } from "./githubSshAlias";
+import { resolveCanonicalGitOrigin, resolveGithubRepoRef } from "./githubSshAlias";
 
 type Origin = Omit<GitHubRemoteStatus, "projectRoot">;
 
@@ -21,7 +21,7 @@ function readSmallFile(file: string): string | null {
 /** Reuse a status only for a simple, unchanged checkout. Never interpret URLs here. */
 function configKey(root: string, git: string, checkIncludes = false): string | null {
   const env = process.env;
-  if (!root || env.GIT_DIR || env.GIT_COMMON_DIR || env.GIT_CONFIG_PARAMETERS || env.GIT_CONFIG_COUNT) return null;
+  if (!root || env.GIT_CONFIG_PARAMETERS || env.GIT_CONFIG_COUNT) return null;
   try {
     const dotGit = path.join(root, ".git");
     let gitDir = dotGit;
@@ -37,13 +37,13 @@ function configKey(root: string, git: string, checkIncludes = false): string | n
     const files = [
       path.join(common, "config"),
       path.join(gitDir, "config.worktree"),
-      ...(env.GIT_CONFIG_GLOBAL ? [env.GIT_CONFIG_GLOBAL] : [
+      ...(env.GIT_CONFIG_GLOBAL ? [path.resolve(root, env.GIT_CONFIG_GLOBAL)] : [
         path.join(home, ".gitconfig"),
         path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "git", "config"),
       ]),
     ];
     if (!/^(1|yes|true|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? "")) {
-      if (env.GIT_CONFIG_SYSTEM) files.push(env.GIT_CONFIG_SYSTEM);
+      if (env.GIT_CONFIG_SYSTEM) files.push(path.resolve(root, env.GIT_CONFIG_SYSTEM));
       else {
         if (!path.isAbsolute(git)) return null;
         // Git for Windows can run from Git/cmd or Git/<build>/bin.
@@ -82,17 +82,21 @@ function configKey(root: string, git: string, checkIncludes = false): string | n
 // waiting for Git or starting a synchronous process.
 export function createGithubOriginReader(projectRoot: string, logger?: Pick<Logger, "warn">, timeoutMs = 8_000) {
   let git = "";
-  let cached: { key: string; origin: Origin; until: number } | null = null;
+  let cached: { key: string; origin: Origin; until: number; sessionOnly: boolean } | null = null;
   let pending: { key: string | null; work: Promise<Origin> } | null = null;
   let warned = false;
 
   const lookup = async (): Promise<Origin> => {
     const result = await runGit(["remote", "get-url", "origin"], {
-      cwd: projectRoot, timeoutMs, maxOutputBytes: 64 * 1024, env: GIT_ENGLISH_MESSAGES_ENV,
+      cwd: projectRoot, timeoutMs, maxOutputBytes: 64 * 1024, env: { ...GIT_PROJECT_ENV, ...GIT_ENGLISH_MESSAGES_ENV },
     });
     if (result && !result.timedOut && !result.stdoutTruncated && result.exitCode === 0) {
       const url = result.stdout.trim();
       const repo = url ? await resolveGithubRepoRef(url) : null;
+      // Leave failed alias lookups on the SSH resolver's short retry timer.
+      if (!repo && url && resolveCanonicalGitOrigin(url, { lookup: "cached" }).lookupFailed) {
+        return { repo: null, hasOrigin: true, originUnknown: true };
+      }
       warned = false;
       return { repo, hasOrigin: Boolean(url) };
     }
@@ -117,15 +121,22 @@ export function createGithubOriginReader(projectRoot: string, logger?: Pick<Logg
   const read = async (fresh = false): Promise<Origin> => {
     if (!git) git = await resolveGitExecutable().catch(() => "");
     const key = configKey(projectRoot, git);
-    if (!fresh && cached && cached.key === key && cached.until > Date.now()) return cached.origin;
+    if (!fresh && cached && !cached.sessionOnly && cached.key === key && cached.until > Date.now()) return cached.origin;
     if (!fresh && pending?.key === key) return pending.work;
     cached = null;
     const current = { key, work: lookup().catch(() => unknown()) };
     pending = current;
     try {
       const origin = await current.work;
-      if (pending === current && key && !origin.originUnknown && configKey(projectRoot, git, true) === key) {
-        cached = { key, origin, until: Date.now() + GIT_REPO_CACHE_STABLE_TTL_MS };
+      if (pending === current && key && !origin.originUnknown) {
+        const checked = configKey(projectRoot, git, true);
+        if (checked === key) {
+          cached = { key, origin, until: Date.now() + GIT_REPO_CACHE_STABLE_TTL_MS, sessionOnly: false };
+        } else if (!checked && origin.repo && configKey(projectRoot, git) === key) {
+          // Includes can change independently. Keep only a brief hint for
+          // synchronous chats without a live shim. All Git reads still refresh.
+          cached = { key, origin, until: Date.now() + 30_000, sessionOnly: true };
+        }
       }
       return origin;
     } finally {
@@ -135,7 +146,8 @@ export function createGithubOriginReader(projectRoot: string, logger?: Pick<Logg
 
   return {
     read,
-    peekOwner: () => cached && cached.until > Date.now() && configKey(projectRoot, git) === cached.key
+    peekOwner: (allowSessionHint = false) => cached && (!cached.sessionOnly || allowSessionHint)
+      && cached.until > Date.now() && configKey(projectRoot, git) === cached.key
       ? cached.origin.repo?.owner ?? null : null,
     // A write with an inferred target always asks Git again, even during a poll.
     async getRepoOrThrow(): Promise<GitHubRepoRef> {

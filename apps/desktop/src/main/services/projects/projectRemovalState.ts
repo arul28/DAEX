@@ -7,6 +7,7 @@ import type {
   ProjectCopyState,
 } from "../../../shared/projectRemoval";
 import { runGit, type GitRunResult } from "../git/git";
+import { GIT_PROJECT_ENV } from "../git/gitReadEnv";
 import { countChangedFilesOutsideAdeScaffold } from "../git/worktreeState";
 import { isPathInside, pathKey } from "../shared/pathCompare";
 import { listLaneWorktreeRoots } from "./projectDetailService";
@@ -162,7 +163,7 @@ async function readCheckout(args: {
   isMain: boolean;
 }): Promise<ProjectCopyCheckoutState> {
   const cwd = args.checkoutPath;
-  const opts = { cwd, timeoutMs: GIT_READ_TIMEOUT_MS };
+  const opts = { cwd, env: GIT_PROJECT_ENV, timeoutMs: GIT_READ_TIMEOUT_MS };
   const insideProject = args.isMain || isPathInside(cwd, args.projectRoot);
   const [branchRes, statusRes, unpushedRes, ignoredRes, hasSubmodules, headRes, workStatusRes] = await Promise.all([
     runGit(["rev-parse", "--abbrev-ref", "HEAD"], opts),
@@ -174,7 +175,7 @@ async function readCheckout(args: {
     // Only for folders a delete removes. `--directory` lists an ignored folder
     // (node_modules) as one line instead of every file in it.
     insideProject
-      ? runGit(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"], opts)
+      ? runGit(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], opts)
       : Promise.resolve(null),
     exists(path.join(cwd, ".gitmodules")),
     // For the fingerprint: every untracked file, not one line per folder.
@@ -183,7 +184,7 @@ async function readCheckout(args: {
   ]);
   const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : "";
   const ignoredEnvFiles = ignoredRes && ignoredRes.exitCode === 0
-    ? await findIgnoredEnvFiles(cwd, ignoredRes.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))
+    ? await findIgnoredEnvFiles(cwd, ignoredRes.stdout.split("\0"))
     : [];
   // A repository with no commit yet has no HEAD: nothing to lose but its files.
   const noCommits = unpushedRes.exitCode !== 0 && /unknown revision|bad revision|ambiguous argument 'HEAD'/i.test(unpushedRes.stderr);
@@ -214,12 +215,12 @@ export async function listIgnoredDotenvFiles(
   logger?: { warn: (event: string, meta?: Record<string, unknown>) => void },
 ): Promise<string[]> {
   try {
-    const ignored = await runGit(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"], { cwd, timeoutMs: GIT_READ_TIMEOUT_MS });
+    const ignored = await runGit(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], { cwd, env: GIT_PROJECT_ENV, timeoutMs: GIT_READ_TIMEOUT_MS });
     if (ignored.exitCode !== 0) {
       logger?.warn("projects.dotenv_list_failed", { reason: "git_exit", exitCode: ignored.exitCode });
       return [];
     }
-    const lines = ignored.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const lines = ignored.stdout.split("\0");
     // Git can list one path more than once; each file is named once.
     return [...new Set((await findIgnoredEnvFiles(cwd, lines))
       .filter((file) => DOTENV_FILE.test(file) && !DOTENV_EXAMPLE.test(file)))];

@@ -9,14 +9,8 @@ import {
   type HeicConversionErrorCode,
 } from "../../../shared/types/chat";
 import type { OpenProjectBinding } from "../../../shared/types/core";
-import {
-  isRemoteConnectStoppedError,
-  isRemoteOutcomeUnknownError,
-  isRuntimeUpdateInProgressError,
-} from "../../../shared/runtimeErrors";
-import { isProjectHostTransportDrop } from "../../../shared/syncHostRecoveryUi";
+import { withAttachmentRetry } from "../../lib/attachmentRetry";
 import { isAdeAvailable } from "../../lib/adeAvailability";
-import { isConnectionTroubleText } from "../../lib/format";
 import { rememberDraftAttachmentSource } from "./draftAttachmentSources";
 import { holdAttachmentBytes } from "./heldChatAttachments";
 import { withChatPin } from "./chatMachinePin";
@@ -144,32 +138,12 @@ export class AttachmentConversionError extends Error {
   }
 }
 
-export function isAttachmentConnectionError(error: unknown): boolean {
-  const reason = error instanceof Error ? error.message : String(error);
-  return isRemoteOutcomeUnknownError(error)
-    || isProjectHostTransportDrop(error)
-    || isConnectionTroubleText(reason)
-    || /socket hang up|failed to fetch|network ?error|network request failed|ETIMEDOUT|^timeout$/i.test(reason);
-}
-
-/** Only retry the save, leaving clipboard reads, conversion, chips and sends alone. */
 export async function uploadChatAttachment<T extends { path: string }>(
   pin: OpenProjectBinding | null | undefined,
   save: (pin: OpenProjectBinding) => Promise<T>,
   canRetry?: () => boolean,
 ): Promise<T> {
-  try {
-    return await withChatPin(pin, save);
-  } catch (error) {
-    if (!pin || !canRetry || !isAttachmentConnectionError(error)
-      || isRemoteConnectStoppedError(error) || isRuntimeUpdateInProgressError(error)
-      || /manually disconnected/i.test(String(error))) throw error;
-    // Let a brief disconnect settle. A removed image or a switched draft
-    // must not start another request when the timer fires.
-    await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
-    if (!canRetry()) throw error;
-    return await withChatPin(pin, save);
-  }
+  return withAttachmentRetry(() => withChatPin(pin, save), pin ? canRetry : undefined);
 }
 
 /**

@@ -255,7 +255,7 @@ function ManageLaneRenameControls({
         </div>
       </div>
       {duplicateLane ? (
-        <div className="text-xs text-red-300">A lane named &quot;{duplicateLane.name}&quot; already exists.</div>
+        <div className="text-xs text-red-300">A lane named &quot;{laneDisplayName(duplicateLane)}&quot; already exists.</div>
       ) : null}
       {renameError ? (
         <Banner

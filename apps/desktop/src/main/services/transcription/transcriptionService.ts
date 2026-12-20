@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathsEqual } from "../shared/pathCompare";
 import type { Logger } from "../logging/logger";
 import { resolveBundledResource } from "./bundledResources";
 import {
@@ -374,7 +375,7 @@ export function createTranscriptionService({
   };
 
   const downloadedModel = () => {
-    if (!modelDir?.trim() || path.resolve(runtimeModelDir) === path.resolve(engineDir)) return null;
+    if (!modelDir?.trim() || pathsEqual(runtimeModelDir, engineDir)) return null;
     try {
       if (!fs.lstatSync(runtimeModelDir).isDirectory()) return null;
       const stat = fs.lstatSync(speechModelPath(runtimeModelDir));

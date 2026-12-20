@@ -330,8 +330,9 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   second and retry that file once. The draft stays unsent. Removing the image,
   changing chats or switching the destination cancels the pending retry.
   A second failure leaves the usual manual retry. The composer never repeats a
-  clipboard read, a conversion or a send. A chunked browser upload restarts
-  with a fresh upload ID so the host never appends a chunk twice.
+  clipboard read, a conversion or a send. If a chunk is interrupted, a browser
+  upload starts over. If only the final reply is missing, the browser asks for
+  the same result without uploading the file again.
 - Tray (`ChatAttachmentTray`) for composer and sent messages; preview modal uses
   the Files viewers on the chat's machine.
 - Prompt grammar (`shared/attachmentLabels.ts`): the k-th image is `[Image #k]`,

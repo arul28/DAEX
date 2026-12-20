@@ -5,6 +5,7 @@ import { ReclaimConfirmDialog } from "../storage/ReclaimConfirmDialog";
 import { useStorageBytes } from "../storage/useStorageBytes";
 import { ipcErrorMessage } from "../../../lib/format";
 import { captureLaneSetupAnalytics } from "../../../lib/laneSetupAnalytics";
+import { useLatestCallback } from "../../../lib/stableIdentity";
 import { requirePin } from "../../../state/repositoryScope";
 import { BRAND } from "../../../../shared/brand";
 
@@ -36,7 +37,7 @@ export function useLaneReclaim(
   const [discardDirty, setDiscardDirty] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
 
-  const open = React.useCallback(async (laneId: string, at?: OpenProjectBinding | null) => {
+  const open = useLatestCallback(async (laneId: string, at?: OpenProjectBinding | null) => {
     const target = at ?? pin;
     try {
       const next = await window.ade.lanes.getReclaimRisk({ laneId }, requirePin(target));
@@ -47,7 +48,7 @@ export function useLaneReclaim(
     } catch (err) {
       showToast({ id: RECLAIM_TOAST_ID, tone: "error", title: ipcErrorMessage(err) || "Could not review this lane" });
     }
-  }, [pin]);
+  });
 
   const run = React.useCallback(async () => {
     if (!risk || confirm !== "RECLAIM" || (risk.dirty && !discardDirty)) return;

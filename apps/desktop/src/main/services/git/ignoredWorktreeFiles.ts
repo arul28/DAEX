@@ -3,8 +3,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { runGit } from "./git";
+import { GIT_PROJECT_ENV } from "./gitReadEnv";
 
-const MAX_MATCHES = 20;
+const MAX_PROJECT_ENV_FILES = 20;
 /**
  * The ignored files people keep secrets in: `.env`, `.env.local`, `.envrc`,
  * keys and certificates, and credential or secret files.
@@ -14,7 +15,7 @@ const ENV_FILE = /(^|\/)(\.env(rc|\..+)?|[^/]+\.(pem|key|p12|pfx|jks|keystore)|i
 const MAX_IGNORED_WALK_ENTRIES = 5_000;
 /**
  * Ignored folders the walk does not open: dependencies, build output and
- * caches, which are large and hold no secrets of the person. `.ade` holds the
+ * caches, which can be large. `.ade` holds the
  * lanes, which are checkouts of their own.
  */
 const SKIPPED_IGNORED_DIRS = new Set([
@@ -25,24 +26,23 @@ const SKIPPED_IGNORED_DIRS = new Set([
 
 // Git collapses an ignored directory to one entry. Look inside those directories
 // for user files by name only. Don't follow links or enumerate dependency trees.
-async function scanIgnoredFiles(cwd: string, lines: string[], matches: (name: string) => boolean) {
+async function scanIgnoredFiles(cwd: string, lines: string[], matches: (name: string) => boolean, budget = MAX_IGNORED_WALK_ENTRIES) {
   const files = new Set<string>();
   const folders: string[] = [];
   let incomplete = false;
   for (const line of lines) {
     if (!line) continue;
-    // Git may list children individually when a generated folder also has tracked entries.
-    if (line.split("/").slice(0, -1).some((part) => SKIPPED_IGNORED_DIRS.has(part))) continue;
+    // Skip walking generated trees, but keep individual files Git already
+    // named (for example, a local database beside a tracked build script).
     if (line.endsWith("/")) {
       const folder = line.slice(0, -1);
-      if (!SKIPPED_IGNORED_DIRS.has(path.posix.basename(folder))) folders.push(folder);
+      if (!folder.split("/").some((part) => SKIPPED_IGNORED_DIRS.has(part))) folders.push(folder);
     } else if (matches(line)) {
       files.add(line);
     }
   }
-  let budget = MAX_IGNORED_WALK_ENTRIES;
   for (const folder of folders) {
-    if (files.size >= MAX_MATCHES || --budget < 0) {
+    if (--budget < 0) {
       incomplete = true;
       break;
     }
@@ -50,7 +50,7 @@ async function scanIgnoredFiles(cwd: string, lines: string[], matches: (name: st
     try {
       if (!(await fs.lstat(dir)).isDirectory()) continue;
       for await (const entry of await fs.opendir(dir)) {
-        if (--budget < 0 || files.size >= MAX_MATCHES) {
+        if (--budget < 0) {
           incomplete = true;
           break;
         }
@@ -65,11 +65,13 @@ async function scanIgnoredFiles(cwd: string, lines: string[], matches: (name: st
       incomplete = true;
     }
   }
-  return { files: [...files].sort().slice(0, MAX_MATCHES), incomplete: incomplete || files.size > MAX_MATCHES };
+  // Limit the displayed examples only. A newly discovered file anywhere
+  // in the bounded scan must invalidate a previous reclaim confirmation.
+  return { files: [...files].sort(), incomplete };
 }
 
 export async function findIgnoredEnvFiles(cwd: string, lines: string[]): Promise<string[]> {
-  return (await scanIgnoredFiles(cwd, lines, (name) => ENV_FILE.test(name))).files;
+  return (await scanIgnoredFiles(cwd, lines, (name) => ENV_FILE.test(name))).files.slice(0, MAX_PROJECT_ENV_FILES);
 }
 
 const LOCAL_DATA = /\.(?:db|db3|sqlite|sqlite3|duckdb|sql|dump|local\.(?:json|toml|ya?ml))$/i;
@@ -79,28 +81,34 @@ const TEMPLATE = /\.(?:example|sample|template|dist|defaults?)$/i;
 export async function reviewIgnoredLaneFiles(cwd: string) {
   const result = await runGit(
     ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
-    { cwd, timeoutMs: 8_000, maxOutputBytes: 512 * 1024 },
+    { cwd, env: GIT_PROJECT_ENV, timeoutMs: 8_000, maxOutputBytes: 4 * 1024 * 1024 },
   );
-  const paths = result.stdout.split("\0");
-  if (result.stdoutTruncated) paths.pop();
-  const scan = await scanIgnoredFiles(cwd, paths, (name) =>
-    !TEMPLATE.test(name) && (ENV_FILE.test(name) || LOCAL_DATA.test(name)));
-  const incomplete = scan.incomplete || result.exitCode !== 0 || Boolean(result.stdoutTruncated);
-  if (!scan.files.length && !incomplete) return null;
+  const unchecked = {
+    review: null,
+    title: "Some ignored files couldn’t be checked",
+    detail: "Check folder permissions or move large ignored folders out of the lane, then try again.",
+  };
+  if (result.exitCode !== 0 || result.stdoutTruncated) return unchecked;
+  // Reclaim is destructive. Allow more entries than the project summary, but
+  // never issue a confirmation from a partial scan.
+  const scan = await scanIgnoredFiles(
+    cwd, result.stdout.split("\0"),
+    (name) => !TEMPLATE.test(name) && (ENV_FILE.test(name) || LOCAL_DATA.test(name)),
+    50_000,
+  );
+  if (scan.incomplete) return unchecked;
+  if (!scan.files.length) return null;
   // A confirmation applies to these names on this lane only. No contents or
   // absolute paths cross the bridge. Batch and scheduled callers have no review.
-  const review = createHash("sha256").update(JSON.stringify([cwd, scan.files, incomplete])).digest("hex");
+  const review = createHash("sha256").update(JSON.stringify([cwd, scan.files])).digest("hex");
   const examples = scan.files.slice(0, 3).map((file) => {
     const name = file.replace(/[\p{Cc}\p{Cf}]/gu, "�");
     return name.length > 70 ? "…" + name.slice(-69) : name;
   });
   return {
     review,
-    title: examples.length ? "These local files won’t be restored" : "Some ignored files couldn’t be checked",
-    detail: [
-      examples.length ? examples.join(", ") + (scan.files.length > examples.length ? " and more." : ".") : "",
-      incomplete && examples.length ? "Some files could not be checked." : "",
-      "Copy anything you need out of this lane first. Git won’t restore ignored files.",
-    ].filter(Boolean).join(" "),
+    title: "These local files won’t be restored",
+    detail: examples.join(", ") + (scan.files.length > examples.length ? " and more." : ".")
+      + " Copy anything you need out of this lane first. Git won’t restore ignored files.",
   };
 }

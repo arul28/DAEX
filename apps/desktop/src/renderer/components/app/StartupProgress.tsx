@@ -16,10 +16,10 @@ export function StartupProgress() {
   const [step, setStep] = useState<DesktopStartupStep | null>(null);
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
-    const started = performance.now();
+    // The document clock survives hiding and remounting the splash.
     let unsubscribe: (() => void) | undefined;
     let clock: number | undefined;
-    const tick = () => setSeconds(Math.floor((performance.now() - started) / 1000));
+    const tick = () => setSeconds(Math.floor(performance.now() / 1000));
     // Coalesce fast steps and give the initial snapshot a moment to arrive.
     let pending: number | undefined;
     let latest: DesktopStartupStep | null = null;
@@ -35,7 +35,7 @@ export function StartupProgress() {
     const delay = window.setTimeout(() => {
       show(null);
       unsubscribe = window.ade?.app?.onStartupStep?.(show);
-    }, 3000);
+    }, Math.max(0, 3000 - performance.now()));
     return () => {
       window.clearTimeout(delay);
       window.clearTimeout(pending);

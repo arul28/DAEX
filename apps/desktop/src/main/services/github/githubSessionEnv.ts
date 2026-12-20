@@ -105,7 +105,7 @@ export function createGithubSessionEnv(deps: {
   /** The owner of the project's GitHub repository, or null. */
   readRepoOwner: () => Promise<string | null>;
   /** The owner Git verified for the current config, if already available. */
-  peekRepoOwner?: () => string | null;
+  peekRepoOwner?: (allowSessionHint?: boolean) => string | null;
   hasOwnGhLogin?: (env: NodeJS.ProcessEnv) => boolean;
   now?: () => number;
   /**
@@ -243,15 +243,20 @@ export function createGithubSessionEnv(deps: {
   const peekForSession = (env: NodeJS.ProcessEnv): GithubSessionEnv | null => {
     try {
       if (!needsToken(env)) return null;
-      const owner = deps.peekRepoOwner?.() ?? null;
+      let owner = deps.peekRepoOwner?.() ?? null;
       if (!owner) {
+        // A Windows standalone session has no live shim. If Git config has
+        // includes, use the last verified owner only to check a cached grant
+        // while refreshing it. Never use this hint to select a repository.
+        const hint = deps.peekRepoOwner?.(true);
         warm(env);
         const ghCopy = accountGhToken();
         if (projectKey || ghCopy || accountPatToken() || deps.peekAccountAppToken()) {
           const shim = shimFor(env, null);
           if (shim) return shim;
         }
-        return ghCopy ? frozenEnv(ghCopy) : null;
+        if (!hint) return ghCopy ? frozenEnv(ghCopy) : null;
+        owner = hint;
       }
       const token = deps.peekAccountAppToken();
       const cached = token ? deps.readGrant.peek?.(owner, "account_app", token) ?? null : null;

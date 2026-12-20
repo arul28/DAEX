@@ -3632,7 +3632,7 @@ declare global {
         ) => Promise<{ path: string }>;
         /** Browser only. Never send File or cancellation callbacks over IPC. */
         stageBrowserAttachment?: (
-          args: { file: File; filename: string; cancelled?: () => boolean },
+          args: { file: File; filename: string; cancelled?: () => boolean; canRetry?: () => boolean },
           pin: OpenProjectBinding,
         ) => Promise<{ path: string; mimeType: string; byteLength: number }>;
         getAttachmentStagingMode: (

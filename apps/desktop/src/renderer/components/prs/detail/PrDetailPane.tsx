@@ -1172,7 +1172,7 @@ function PrDetailPaneOnMachine({
     return () => {
       detailLoadSeqRef.current += 1;
     };
-  }, [applyDetailPaneWarmCache, applySnapshotHydration, pr.id]);
+  }, [applyDetailPaneWarmCache, applySnapshotHydration, pr.id, runtimePin.key]);
 
   // Read it live: on PR or machine change, and on a show the page's read gate
   // says is due (`pageReadGate.tsx`); a parked page reads nothing until then.
