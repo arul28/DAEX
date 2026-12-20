@@ -29,10 +29,13 @@ hand-brake, and protected-app gates. Agents invoke screen control via
   (like `"search {slot0}"`) are generalized into secret-free templates and
   verified against live accessibility fingerprints before replay, auto-pruning
   after 3 misses.
-- **Layer-3 bridge.** Mid-loop, the fast motor can call `ask_scout` to query the
-  Scout's memory/archive or `handoff_scout` to delegate repo, lane, PR, Linear,
-  or MCP work directly into the Scout's main chat thread. Completed Live Screen
-  runs append concise one-line `[Live Screen]` receipts to the Scout's chat.
+- **Layer-3 bridge & grouped recaps.** Mid-loop, the fast motor can call
+  `ask_scout` to query the Scout's memory/archive or `handoff_scout` to
+  delegate repo, lane, PR, Linear, or MCP work directly into the Scout's main
+  chat thread. While Live Screen is running, the Scout chat shows a pinned live
+  strip (`ScoutLiveStrip`) under its header (`Show pill` / `Mute` / `End`), and
+  when a session ends (or right before a handoff), completed screen actions
+  collapse into one tidy expandable `LiveScreenRecapCard` in the transcript.
 
 ## Native session modes (`daex screen-control`)
 

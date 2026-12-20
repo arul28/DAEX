@@ -36,6 +36,7 @@ import type { WorkToolShowSurface } from "../../../shared/types/workToolShow";
 import { ChatHostContext, usePopoutFrame } from "../popout/popoutChats";
 import { PopoutHeader } from "../popout/PopoutHeader";
 import { ScoutHeaderControls, ScoutScreenPill, useScoutBar, useScoutWindow, type ScoutWindow } from "../popout/ScoutWindowControls";
+import { ScoutLiveStrip } from "../screenControl/ScoutLiveStrip";
 import "../cto/ctoPage.css";
 
 /** What a scout's Computer tab shows when a card's Take over asks for it. */
@@ -570,6 +571,7 @@ function BotPageBody({
               </div>
             ) : null}
             {!settings && !frame ? <BotCloudLaunchStrip bot={bot} home={home} /> : null}
+            {!settings && frame?.size !== "bar" ? <ScoutLiveStrip scout={scoutWindow} /> : null}
             <div className="ade-cto-stage" hidden={settings}>
               <ToolHoldPinContext.Provider value={home.live ? projectPin : null}>
                 <ChatHostContext.Provider value={scoutWindow.host}>{stage}</ChatHostContext.Provider>

@@ -14,6 +14,7 @@
  */
 import { isHostSleepNoticeEvent } from "../../../shared/hostSleepNotice";
 import type { AgentChatEvent } from "../../../shared/types";
+import { isLiveScreenRecapNotice } from "../screenControl/liveScreenRecap";
 import type { ChatTranscriptRenderEnvelope } from "./chatTranscriptRows";
 
 export type SystemNoticeEvent = Extract<AgentChatEvent, { type: "system_notice" }>;
@@ -67,6 +68,7 @@ export function isQuietNoticeEvent(
   if (event.severity === "warning" || event.severity === "error") return false;
   if (event.status && SPECIAL_NOTICE_STATUSES.has(event.status)) return false;
   if (isHostSleepNoticeEvent(event)) return false;
+  if (isLiveScreenRecapNotice(event)) return false;
   if (event.detail && typeof event.detail === "object") {
     // Both carry actions (retry, recover) and stay cards.
     if (event.detail.kind === "continuity_recovery" || event.detail.kind === "disk_pressure") return false;

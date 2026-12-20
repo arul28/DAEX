@@ -532,6 +532,12 @@ async function defaultImagesDiffer(beforePath: string, afterPath: string, before
   }
 }
 
+type LiveSessionReceipt = {
+  utterance: string;
+  summary: string;
+  ok: boolean;
+};
+
 type LiveSessionHandle = {
   generation: number;
   botId: BotId;
@@ -546,10 +552,19 @@ type LiveSessionHandle = {
   state: LiveScreenState;
   confirmSeq: number;
   handoffResetTimer: ReturnType<typeof setTimeout> | null;
+  recapWindowStart: number;
+  receipts: LiveSessionReceipt[];
   chat: Partial<ScoutLiveScreenChatPort> | null;
   unsubscribeTakeover: () => void;
   unsubscribeForceOff: () => void;
 };
+
+function formatRecapDuration(ms: number): string {
+  const sec = Math.max(1, Math.round(ms / 1_000));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.round(sec / 60);
+  return `${mins}m`;
+}
 
 export function createScoutLiveScreenService(deps: ScoutLiveScreenDeps) {
   const instanceToken = {};
@@ -591,11 +606,42 @@ export function createScoutLiveScreenService(deps: ScoutLiveScreenDeps) {
     }
   };
 
+  const flushRecapToChat = (handle: LiveSessionHandle): void => {
+    if (handle.receipts.length === 0) return;
+    const entries = handle.receipts.splice(0, handle.receipts.length);
+    const duration = formatRecapDuration(Date.now() - handle.recapWindowStart);
+    handle.recapWindowStart = Date.now();
+    const count = entries.length;
+    const title = `Live Screen · ${count} screen ${count === 1 ? "action" : "actions"} (${duration})`;
+    const detail = entries
+      .map((entry) => `"${entry.utterance}" → ${entry.ok ? entry.summary : `Failed: ${entry.summary}`}`)
+      .join("\n");
+    if (deps.appendReceipt) {
+      deps.appendReceipt({
+        botId: handle.botId,
+        chatSessionId: handle.chatSessionId,
+        line: `${title}\n${detail}`,
+        chat: handle.chat,
+      });
+      return;
+    }
+    try {
+      handle.chat?.recordSystemNotice?.({
+        sessionId: handle.chatSessionId,
+        message: title,
+        detail,
+      });
+    } catch {
+      // Best-effort grouped transcript recap — never throw if chat is busy/unmanaged.
+    }
+  };
+
   const stopActive = (reason: string): ScreenControlState | null => {
     const current = active;
     if (!current) return null;
     active = null;
     clearHandoffTimer(current);
+    flushRecapToChat(current);
     if (activeDesktopLive?.owner === instanceToken) {
       activeDesktopLive = null;
     }
@@ -656,21 +702,12 @@ export function createScoutLiveScreenService(deps: ScoutLiveScreenDeps) {
     );
   };
 
-  const appendReceiptToChat = (args: {
+  const queueLiveAgentNote = (args: {
     botId: BotId;
     chatSessionId: string;
     line: string;
     chat: Partial<ScoutLiveScreenChatPort> | null;
   }): void => {
-    if (deps.appendReceipt) {
-      deps.appendReceipt(args);
-      return;
-    }
-    try {
-      args.chat?.recordSystemNotice?.({ sessionId: args.chatSessionId, message: args.line });
-    } catch {
-      // Best-effort transcript receipt — never throw if chat is busy/unmanaged.
-    }
     try {
       args.chat?.queueAgentNote?.({ sessionId: args.chatSessionId, note: args.line });
     } catch {
@@ -903,6 +940,7 @@ export function createScoutLiveScreenService(deps: ScoutLiveScreenDeps) {
       onHandoffScout: async ({ instruction, screenContext }) => {
         const current = handleRef;
         if (current && active === current) {
+          flushRecapToChat(current);
           updateActiveState(current, {
             phase: "handoff",
             handoffText: instruction.slice(0, 240),
@@ -946,7 +984,11 @@ export function createScoutLiveScreenService(deps: ScoutLiveScreenDeps) {
         const cleanUtterance = redactSecrets(utterance.replace(/\s+/g, " ").trim()).slice(0, 80);
         const cleanSummary = redactSecrets(summary.replace(/\s+/g, " ").trim()).slice(0, 140);
         const line = `[Live Screen] "${cleanUtterance}" → ${ok ? cleanSummary : `Failed: ${cleanSummary}`}`;
-        appendReceiptToChat({ botId, chatSessionId, line, chat });
+        queueLiveAgentNote({ botId, chatSessionId, line, chat });
+        const current = handleRef;
+        if (current && current.receipts.length < 40) {
+          current.receipts.push({ utterance: cleanUtterance, summary: cleanSummary, ok });
+        }
       },
       onStateChange: ({ pillState, sessionState, detail }) => {
         const current = handleRef;
@@ -1029,6 +1071,8 @@ export function createScoutLiveScreenService(deps: ScoutLiveScreenDeps) {
       },
       confirmSeq: 0,
       handoffResetTimer: null,
+      recapWindowStart: Date.now(),
+      receipts: [],
       chat,
       unsubscribeTakeover,
       unsubscribeForceOff,

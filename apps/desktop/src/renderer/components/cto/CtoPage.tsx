@@ -63,6 +63,7 @@ import { CtoAccountCopyView } from "./CtoAccountCopyView";
 import { useBotHome } from "../bots/botHome";
 import { ChatHostContext } from "../popout/popoutChats";
 import { ScoutHeaderControls, useScoutWindow } from "../popout/ScoutWindowControls";
+import { ScoutLiveStrip } from "../screenControl/ScoutLiveStrip";
 import "./ctoPage.css";
 import { BRAND } from "../../../shared/brand";
 import type { PopoutTarget } from "../../../shared/popout";
@@ -1222,6 +1223,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
             />
           </div>
         ) : null}
+
+        {!settingsVisible ? <ScoutLiveStrip scout={scoutWindow} /> : null}
 
         {/* Thread / welcome / waking */}
         <div className="ade-cto-stage" hidden={settingsVisible}>

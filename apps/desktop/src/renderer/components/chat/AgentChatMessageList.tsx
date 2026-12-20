@@ -19,6 +19,8 @@ import {
   resetKindSpoken,
 } from "../../../shared/usageResetCredit";
 import { sanitizeClaudeSessionQuotaCardForScout } from "../../../shared/claudeSessionQuota";
+import { LiveScreenRecapCard } from "../screenControl/LiveScreenRecapCard";
+import { isLiveScreenRecapNotice } from "../screenControl/liveScreenRecap";
 import { captureError } from "../../../shared/sentry/capture";
 import {
   CaretDown,
@@ -4406,6 +4408,9 @@ function renderEvent(
           <span className="h-px flex-1 bg-fg/[0.08]" />
         </div>
       );
+    }
+    if (isLiveScreenRecapNotice(event)) {
+      return <LiveScreenRecapCard message={event.message} detail={event.detail} />;
     }
     // Spawn notices. The "spawned" announcement is now carried by the unified,
     // navigable spawn-anchor card (SubagentSpawnCard) — do NOT render a second

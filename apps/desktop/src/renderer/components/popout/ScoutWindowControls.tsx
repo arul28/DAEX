@@ -149,33 +149,8 @@ export function ScoutScreenPill({ scout }: { scout: ScoutWindow }) {
 function screenNotice({ screen, reviewDecision, blockedReason }: ScoutWindow): PopoutNotice | null {
   const { state, pick, live } = screen;
   if (!state || blockedReason) return null;
-  if (live?.active) {
-    if (live.phase === "confirm" && live.confirm) {
-      return {
-        text: live.confirm.prompt,
-        actions: [
-          { label: "Allow", run: screen.confirmLive },
-          { label: "Cancel", run: screen.cancelLive },
-        ],
-      };
-    }
-    if (live.phase === "paused") {
-      return {
-        text: "Paused — you have the mouse",
-        actions: [
-          { label: "Resume", run: screen.resumeLive },
-          { label: "End", run: screen.stopLive },
-        ],
-      };
-    }
-    if (live.phase === "error" && live.error) {
-      return {
-        text: live.error,
-        actions: [{ label: "End", run: screen.stopLive }],
-      };
-    }
-    return null;
-  }
+  // Live Screen sessions render the unified ScoutLiveStrip directly under the header.
+  if (live?.active) return null;
   const mode = screenControlShownMode(state);
   const stop = { label: "Stop", run: () => pick("off") };
   if (state.problem) return { text: state.problem, actions: [{ label: "Try again", run: () => pick(mode) }] };
