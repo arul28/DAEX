@@ -1,5 +1,8 @@
 /* @vitest-environment jsdom */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { AgentChatApi } from "./agentChatApi";
@@ -9,7 +12,8 @@ import { holdAttachmentBytes, releaseHeldAttachments } from "./heldChatAttachmen
 import { SAVED_CHATS_MACHINE_PREFIX, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { replaceCloudConnectionTargets, replaceSavedChatLocations, withSavedChatReads } from "../../state/cloudSavedChats";
 import { deleteHeldThreadComment } from "./threadCommentsHeldOnDevice";
-import { holdThreadCommentOnDevice } from "./threadCommentsStore";
+import { createThreadCommentService } from "../../../main/services/chat/threadCommentService";
+import { countThreadCommentsReadyToSend, currentThreadComments, holdThreadCommentOnDevice } from "./threadCommentsStore";
 
 const PIN: OpenProjectBinding = { kind: "local", key: "machine-a", rootPath: "/work/widgets", displayName: "Studio" };
 
@@ -150,7 +154,7 @@ describe("prepareDeviceHeldForSend", () => {
     await expect(draftSend(true)).resolves.toMatchObject({ attachments: ready.attachments });
   });
 
-  it("routes held thread comments on a synthetic cloud-saved pin through chatSendReach and reuses the woken pin across comments", async () => {
+  it("uses the woken computer for held comments and reconciles a send before its live feed attaches", async () => {
     const sessionId = "chat-sleep-comments";
     const syntheticId = `${SAVED_CHATS_MACHINE_PREFIX}mk-synth-1`;
     const syntheticPin: OpenProjectBinding = {
@@ -190,21 +194,24 @@ describe("prepareDeviceHeldForSend", () => {
     const held2 = holdThreadCommentOnDevice(sessionId, { messageKey: "m1", messageExcerpt: "line", anchor, body: "Second comment" });
 
     const pinFor = vi.fn(async () => wokePin);
-    let seq = 0;
-    const create = vi.fn(async (args: { body: string; clientId?: string }, _pin?: OpenProjectBinding | null) => ({
-      id: `host-${++seq}`,
-      sessionId,
-      messageKey: "m1",
-      messageExcerpt: "line",
-      anchor,
-      body: args.body,
-      includeInNextSend: true,
-      clientId: args.clientId,
-      createdAt: "2026-12-03T00:00:00.000Z",
-      updatedAt: "2026-12-03T00:00:00.000Z",
-    }));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chat-wake-"));
+    // The pane is still on the saved copy and misses the live pending-list events.
+    const host = createThreadCommentService({ chatSessionsDir: dir, logger: { warn: vi.fn() }, onChanged: () => {} });
+    const create = vi.fn(async (args: Parameters<typeof host.create>[0], _pin: OpenProjectBinding) => host.create(args));
     const api = withSavedChatReads(
-      { threadComments: { create, update: vi.fn(), delete: vi.fn(), list: vi.fn() } } as unknown as AgentChatApi,
+      {
+        threadComments: {
+          create,
+          list: async (args: { sessionId: string }, pin: OpenProjectBinding) => {
+            if (pin !== wokePin) throw new Error("The saved copy has no live comment list.");
+            return host.list(args);
+          },
+        },
+        send: async () => {
+          expect(host.takeForSend(sessionId).count).toBe(2);
+          host.create({ sessionId, messageKey: "m2", messageExcerpt: "line", anchor, body: "New comment" });
+        },
+      } as unknown as AgentChatApi,
       {} as never,
       (id) => id === wokePin.targetId,
       { pinFor, reached: vi.fn() },
@@ -225,7 +232,13 @@ describe("prepareDeviceHeldForSend", () => {
       expect(pinFor).toHaveBeenCalledTimes(1);
       expect(create).toHaveBeenCalledTimes(2);
       expect(create.mock.calls.every(([, callPin]) => callPin === wokePin)).toBe(true);
+
+      expect(countThreadCommentsReadyToSend(sessionId)).toBe(2);
+      await api.send({ sessionId, text: "", includeThreadComments: true }, syntheticPin);
+      await vi.dynamicImportSettled();
+      expect(currentThreadComments(sessionId).map((comment) => comment.body)).toEqual(["New comment"]);
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
       deleteHeldThreadComment(sessionId, held1.id);
       deleteHeldThreadComment(sessionId, held2.id);
       replaceCloudConnectionTargets([]);

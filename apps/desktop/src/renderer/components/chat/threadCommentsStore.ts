@@ -500,9 +500,18 @@ export function patchThreadComment(
 }
 
 /** Loads the host's list, unless a live update lands while the call is out. */
-export function refreshThreadComments(sessionId: string, pin: OpenProjectBinding | null | undefined): Promise<void> {
-  const api = threadCommentsApi();
+export function refreshThreadComments(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  options?: { afterSend: ThreadCommentsApi },
+): Promise<void> {
+  const api = options?.afterSend ?? threadCommentsApi();
   if (!api) return Promise.resolve();
+  if (options?.afterSend) {
+    // A read started before the send can still return the comments it took.
+    writeVersion.set(sessionId, (writeVersion.get(sessionId) ?? 0) + 1);
+    if (!countThreadCommentsReadyToSend(sessionId)) return Promise.resolve();
+  }
   const startedAt = writeVersion.get(sessionId) ?? 0;
   return withChatPin(pin ?? null, (chatPin) => api.list({ sessionId }, chatPin))
     .then((list) => {

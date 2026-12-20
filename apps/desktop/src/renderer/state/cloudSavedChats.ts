@@ -938,6 +938,19 @@ export function withSavedChatReads(
       return run(wokenPin as P);
     }
   };
+  // The host takes comments before the pane may have subscribed to the woken
+  // computer. Its pending-list event is transient. Reconcile on the connection
+  // that accepted the send, even if the pane still shows the saved copy.
+  const refreshSentComments = (sessionId: string, pin: OpenProjectBinding): void => {
+    if (!isCloudPin(pin) || !api.threadComments) return;
+    void import("../components/chat/threadCommentsStore")
+      .then(({ refreshThreadComments }) => refreshThreadComments(sessionId, pin, { afterSend: api.threadComments }))
+      .catch((error: unknown) => console.warn("[cloud] comment refresh failed", error));
+  };
+  const sendDirect: AgentChatApi["send"] = (args, pin) => {
+    const sent = api.send(args, pin);
+    return args.includeThreadComments ? sent.then(() => refreshSentComments(args.sessionId, pin)) : sent;
+  };
   /**
    * A send to a chat on an ADE Cloud connection. Its computer may have gone to
    * sleep a moment ago with the link still reading connected. A send with no
@@ -958,7 +971,7 @@ export function withSavedChatReads(
     pin: Parameters<AgentChatApi["send"]>[1],
   ): Promise<Awaited<ReturnType<AgentChatApi["send"]>>> => {
     type Outcome = { ok: true; value: Awaited<ReturnType<AgentChatApi["send"]>> } | { ok: false; error: unknown };
-    const direct: Promise<Outcome> = api.send(args, pin).then(
+    const direct: Promise<Outcome> = sendDirect(args, pin).then(
       (value) => ({ ok: true as const, value }),
       (error: unknown) => ({ ok: false as const, error }),
     );
@@ -1000,7 +1013,7 @@ export function withSavedChatReads(
     // the coded sleeping sentence.
     let refused = true;
     return wakeOnRefusal(pin, args.sessionId, (callPin) => {
-      if (!refused) return api.send(args, callPin);
+      if (!refused) return sendDirect(args, callPin);
       refused = false;
       return Promise.reject(settled.error);
     });
@@ -1131,7 +1144,7 @@ export function withSavedChatReads(
         // Picks made while the chat rested reach it before this send.
         await applyDirectSendPicks(args.sessionId, location, (picks) => wakeOnRefusal(pin, args.sessionId, (callPin) => api.updateSession({ sessionId: args.sessionId, ...picks }, callPin), true));
         const target = args.clientSendId && reach?.queueSend ? cloudConnectionQueueTarget(pin, args.sessionId) : null;
-        if (!target || !reach?.queueSend) return wakeOnRefusal(pin, args.sessionId, (callPin) => api.send(args, callPin));
+        if (!target || !reach?.queueSend) return wakeOnRefusal(pin, args.sessionId, (callPin) => sendDirect(args, callPin));
         return sendToCloudComputer(target, reach.queueSend, args, pin);
       }
       // The account's queue keeps the message and wakes the computer; the
@@ -1148,8 +1161,8 @@ export function withSavedChatReads(
           ? wakeRetryOnReachedPin(location, args.sessionId, reachedPin, (callPin) => api.updateSession({ sessionId: args.sessionId, ...picks }, callPin), true)
           : api.updateSession({ sessionId: args.sessionId, ...picks }, sendPin)
       ));
-      if (!reachedPin) return api.send(args, pin);
-      const result = await wakeRetryOnReachedPin(location, args.sessionId, reachedPin, (callPin) => api.send(args, callPin), false);
+      if (!reachedPin) return sendDirect(args, pin);
+      const result = await wakeRetryOnReachedPin(location, args.sessionId, reachedPin, (callPin) => sendDirect(args, callPin), false);
       reach.reached(location);
       return result;
     }),
@@ -1179,7 +1192,11 @@ export function withSavedChatReads(
     },
     // A message typed while a turn reads running. It names the turn it may
     // join, so after the wake it goes in once or is refused, never twice.
-    steer: async (args, pin) => wakeOnRefusal(pin, args.sessionId, (callPin) => api.steer(args, callPin)),
+    steer: async (args, pin) => wakeOnRefusal(pin, args.sessionId, async (callPin) => {
+      const result = await api.steer(args, callPin);
+      if (args.includeThreadComments && result?.reason !== "queue_full") refreshSentComments(args.sessionId, callPin);
+      return result;
+    }),
     // An answer to a card in a saved copy wakes the chat's computer, which
     // kept the card. It goes once: a second answer finds no card.
     respondToInput: async (args, pin) => forSend(args.sessionId, pin, (callPin) => api.respondToInput(args, callPin), false),
