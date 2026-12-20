@@ -103010,6 +103010,11 @@ export function createAgentChatService(args: {
     }
   };
 
+  type CodexTranscriptSnapshotItem = {
+    message: AgentChatSubagentTranscriptMessage;
+    complete: boolean;
+  };
+
   /**
    * Pull the subagent's transcript directly from the Codex app-server by
    * listing the turns of the subagent thread with `itemsView: "full"`. Each
@@ -103022,12 +103027,12 @@ export function createAgentChatService(args: {
     runtime: CodexRuntime,
     threadId: string,
     signal?: AbortSignal,
-  ): Promise<AgentChatSubagentTranscriptMessage[] | null> => {
+  ): Promise<CodexTranscriptSnapshotItem[] | null> => {
     type CodexTurnsListResponse = {
-      data?: Array<{ id?: unknown; items?: unknown; startedAt?: unknown }>;
+      data?: Array<{ id?: unknown; items?: unknown; startedAt?: unknown; status?: unknown }>;
       nextCursor?: unknown;
     };
-    const collected: AgentChatSubagentTranscriptMessage[] = [];
+    const collected: CodexTranscriptSnapshotItem[] = [];
     let cursor: string | null = null;
     let pages = 0;
     const MAX_PAGES = 10;
@@ -103061,10 +103066,13 @@ export function createAgentChatService(args: {
             const itemTimestamp = coerceProviderTimestampToIso(
               itemRecord.timestamp ?? itemRecord.startedAt ?? itemRecord.createdAt,
             ) ?? turnTimestamp;
-            collected.push(
-              ...codexThreadItemToTranscriptMessages(itemRecord, threadId, turnId, idx, itemTimestamp)
-                .map((message) => transcriptMessageWithMetadata(message, metadata)),
-            );
+            // A running turn can return partial text and reasoning. Conversion
+            // drops item status, so retain completion evidence before mapping.
+            const complete = isTerminalCodexTurnStatusValue(itemRecord.status)
+              || (isTerminalCodexTurnStatusValue(turn.status) && !isCodexReconciledItemInProgress(itemRecord.status));
+            for (const message of codexThreadItemToTranscriptMessages(itemRecord, threadId, turnId, idx, itemTimestamp)) {
+              collected.push({ message: transcriptMessageWithMetadata(message, metadata), complete });
+            }
           }
         }
         cursor = typeof response?.nextCursor === "string" ? response.nextCursor : null;
@@ -103167,8 +103175,8 @@ export function createAgentChatService(args: {
   };
 
   function mergeSubagentTranscriptMessages(
-    left: AgentChatSubagentTranscriptMessage[],
-    right: AgentChatSubagentTranscriptMessage[],
+    captured: AgentChatSubagentTranscriptMessage[],
+    fetched: CodexTranscriptSnapshotItem[],
   ): AgentChatSubagentTranscriptMessage[] {
     const byKey = new Map<string, AgentChatSubagentTranscriptMessage>();
     const order: string[] = [];
@@ -103202,20 +103210,29 @@ export function createAgentChatService(args: {
     // distinct file paths within a single file-change item.
     const itemKey = (message: AgentChatSubagentTranscriptMessage): string | null => {
       const event = asRecord(message.message);
-      if (!event?.itemId || !event.type) return null;
-      return JSON.stringify([message.sessionId, event.turnId, event.itemId, event.type]);
+      const itemId = event?.type === "user_message" ? event.messageId : event?.itemId;
+      if (!itemId || !event?.type) return null;
+      return JSON.stringify([message.sessionId, event.turnId, itemId, event.type]);
     };
+    const buffered = new Set<string>();
     const completed = new Set<string>();
-    for (const message of [...left, ...right]) {
-      if (!message.uuid?.startsWith("codex-thread-item:") || messageStatus(message) === "running") continue;
+    for (const message of captured) {
       const key = itemKey(message);
-      if (key) completed.add(key);
+      if (!key) continue;
+      buffered.add(key);
+      if (message.uuid?.startsWith("codex-thread-item:") && messageStatus(message) !== "running") completed.add(key);
+    }
+    for (const { message, complete } of fetched) {
+      const key = itemKey(message);
+      if (complete && key) completed.add(key);
     }
     const add = (message: AgentChatSubagentTranscriptMessage) => {
       const item = itemKey(message);
       const live = message.uuid?.startsWith("codex-live:");
       if (live && item && completed.has(item)) return;
-      const key = !live && item ? JSON.stringify([item, asRecord(message.message)?.path]) : message.uuid || `${message.sessionId}:${message.type}:${message.text ?? JSON.stringify(message.message)}`;
+      const key = !live && item
+        ? JSON.stringify([item, asRecord(message.message)?.path])
+        : message.uuid || `${message.sessionId}:${message.type}:${message.text ?? JSON.stringify(message.message)}`;
       if (byKey.has(key)) {
         const existing = byKey.get(key)!;
         byKey.set(key, preferTranscriptMessage(existing, message) ? message : existing);
@@ -103224,8 +103241,14 @@ export function createAgentChatService(args: {
       byKey.set(key, message);
       order.push(key);
     };
-    left.forEach(add);
-    right.forEach(add);
+    captured.forEach(add);
+    for (const { message, complete } of fetched) {
+      // A partial fetch is a fallback only. Live notifications can arrive
+      // while thread/turns/list is in flight, even after it read this item.
+      const key = itemKey(message);
+      if (!complete && key && buffered.has(key)) continue;
+      add(message);
+    }
     return order.map((key) => byKey.get(key)!).filter(Boolean);
   }
 

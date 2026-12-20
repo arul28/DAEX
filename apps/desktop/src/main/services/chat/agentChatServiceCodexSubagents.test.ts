@@ -673,6 +673,15 @@ describe("createAgentChatService", () => {
         && event.event.text === "Live child output."
       )).toBe(false);
       expect(transcript!.map((message) => (message.message as { type: string }).type)).toContain("text");
+      mockState.codexResponseOverrides.set("thread/turns/list", () => ({
+        data: [{ id: "sub-turn-1", status: "inProgress", items: [
+          { type: "agentMessage", id: "sub-message-1", text: "Live child" },
+        ] }],
+        nextCursor: null,
+      }));
+      const streaming = await service.getSubagentTranscript({ sessionId: session.id, agentId: "agent-thread-live-capture" });
+      expect(streaming?.some((message) => message.text === "Live child output.")).toBe(true);
+      expect(streaming?.some((message) => message.text === "Live child")).toBe(false);
       mockState.emitCodexPayload({
         jsonrpc: "2.0",
         method: "item/completed",
