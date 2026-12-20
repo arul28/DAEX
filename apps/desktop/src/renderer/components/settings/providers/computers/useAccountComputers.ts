@@ -431,6 +431,20 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     }
   };
 
+  /**
+   * Antigravity: the person's computers that are off now. One may hold a
+   * sign-in of its own (in its Keychain, Credential Manager or keyring), which
+   * this page can't see while it is off and only that computer can end.
+   */
+  const offOwnLine = (): string | null => {
+    if (provider !== "antigravity") return null;
+    const off = computers.filter((computer) => computer.kind === "own" && !computer.online).map((computer) => computerLabel(computer));
+    if (!off.length) return null;
+    return off.length === 1
+      ? `${off[0]} is off now. A sign-in made on it stays until you sign out there.`
+      : `${off.join(", ")} are off now. A sign-in made on one of them stays until you sign out there.`;
+  };
+
   const endEverywhere = async () => {
     const bridge = window.ade?.providerLogins;
     const best = bestKey(copies, account);
@@ -454,9 +468,10 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
         });
       }
       const kept = ownOnly.filter((computer) => !ended.has(computer.id));
+      const offLine = offOwnLine();
       showToast(kept.length
         ? { tone: "warning", title: `${Who} is still signed in on ${kept.map((computer) => computerLabel(computer)).join(", ")}`, message: `${done.message} Sign out there to end it.` }
-        : { tone: "success", title: `Signed out of ${who}`, message: done.message });
+        : { tone: "success", title: `Signed out of ${who}`, message: offLine ? `${done.message} ${offLine}` : done.message });
       signIns.refresh();
     } catch (error) {
       showToast({
@@ -534,15 +549,6 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       } else if (store && !(await confirmKeyringPrompt(store, `Before signing ${who} out here, ${BRAND.NAME} reads Antigravity's sign-in from this computer's ${keyringWords(store).name} to check it's this account.`))) return;
       await run(computer, on, () => write(computer, on));
     })();
-  };
-
-  /** Computers that are off with a login of their own: ending the saved copies doesn't reach it. */
-  const offOwnLine = (): string | null => {
-    const off = computers.filter((computer) => ownUncopied(computer) && !signIns.reach(computer.id)).map((computer) => computerLabel(computer));
-    if (!off.length) return null;
-    return off.length === 1
-      ? `${off[0]} is off and keeps its own sign-in until you sign out there.`
-      : `${off.join(", ")} are off and keep their own sign-ins until you sign out on each.`;
   };
 
   const askSignOutEverywhere = () => void confirmDialog({

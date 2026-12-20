@@ -978,8 +978,8 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    sign-out here replaced is dropped (`antigravityStatusEmail.ts`). Such a
    computer shares the account's row, so unchecking it, or "Sign out
    everywhere", also signs out its own login there; only that computer does it,
-   never relayed through another, so one that is off keeps it, and the dialog
-   and the result name it. On This computer, with no copy in the DAEX account,
+   never relayed through another. A computer that is off can't be read, so
+   one there stays: the dialog and the result name the computers that are off. On This computer, with no copy in the DAEX account,
    the row has **Use on other computers**: the one click that reads the item
    (the row says "macOS asks you to allow it first") and saves it to the
    account. When agy can't name it (no pinned agy yet, an older DAEX there) the
