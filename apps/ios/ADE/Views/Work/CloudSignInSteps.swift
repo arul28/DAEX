@@ -118,6 +118,9 @@ struct CloudSignInStepDetail: View {
         if let reason = signIn.reason {
           if streamerMode, let code = signIn.userCode, !code.isEmpty {
             line(reason.replacingOccurrences(of: code, with: StreamerMode.hidden))
+          } else if streamerMode && !isKey {
+            // A start error can include provider output with no separate code.
+            line("Streamer mode hides the sign-in message.")
           } else {
             line(reason)
           }
@@ -153,7 +156,7 @@ struct CloudSignInStepDetail: View {
           codeLine
         }
         if let error {
-          line(error, tone: ADEColor.danger)
+          line(streamerMode ? "Sign-in failed. Check your details and try again." : error, tone: ADEColor.danger)
         }
         waysOut
       }
@@ -191,7 +194,7 @@ struct CloudSignInStepDetail: View {
         line(isKey ? "Saving the key…" : "Checking the code…")
       }
     case .refused(let reason):
-      line(reason, tone: ADEColor.danger)
+      line(streamerMode ? "Check the code and try again." : reason, tone: ADEColor.danger)
     case .accepted:
       line("Code accepted. Starting the chat…")
     case .sent:

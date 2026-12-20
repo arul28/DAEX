@@ -90,12 +90,12 @@ export function AnotherDeviceSignInPanel({
           <CircleNotch size={13} weight="bold" className="animate-spin" />
           Waiting for you to sign in…
         </span>
-        <button type="button" style={textButton} onClick={() => void copy(link, "link")}>
-          {isCopied("link") ? "Link copied" : "Copy link"}
+        <button type="button" style={textButton} onClick={() => void copy(link, link)}>
+          {isCopied(link) ? "Link copied" : "Copy link"}
         </button>
         {needsCode ? (
-          <button type="button" style={textButton} onClick={() => void copy(prompt.userCode, "code")}>
-            {isCopied("code") ? "Code copied" : "Copy code"}
+          <button type="button" style={textButton} onClick={() => void copy(prompt.userCode, prompt.userCode)}>
+            {isCopied(prompt.userCode) ? "Code copied" : "Copy code"}
           </button>
         ) : null}
         <button type="button" style={textButton} onClick={onCancel}>

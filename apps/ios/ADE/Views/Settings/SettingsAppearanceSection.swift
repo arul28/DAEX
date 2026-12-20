@@ -8,11 +8,23 @@ enum StreamerMode {
   // Notices and confirmations can be assembled outside a SwiftUI view.
   // Keep names and GitHub @handles distinct from email addresses.
   static func hidesAddress(_ label: String) -> Bool {
-    label.contains("@") && !label.hasPrefix("@") && UserDefaults.standard.bool(forKey: key)
+    // A leading @ can be a GitHub handle. A later one can be an address.
+    label.dropFirst().contains("@") && UserDefaults.standard.bool(forKey: key)
   }
 
   static func participant(_ label: String) -> String {
     hidesAddress(label) ? hidden : label
+  }
+
+  /// A transfer can already be running when masking starts. Cover addresses
+  /// in its stored messages at display time, including a previous owner.
+  static func notice(_ text: String) -> String {
+    guard text.contains("@"), UserDefaults.standard.bool(forKey: key) else { return text }
+    return text.replacingOccurrences(
+      of: #"[^\s@<>(),;:“”"]+@[\p{L}\p{N}._-]*[\p{L}\p{N}]"#,
+      with: hidden,
+      options: .regularExpression
+    )
   }
 
   static func homePath(_ path: String) -> String {

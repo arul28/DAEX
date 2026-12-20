@@ -1,14 +1,15 @@
 import { useState } from "react";
 import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
+import { useStreamerMode } from "../../../lib/streamerMode";
 import { extractError } from "../../../lib/format";
 import { Banner } from "../../ui/notice";
 
 /** Give a hidden device code a copy target without putting its value into a notice. */
 export function CopyHiddenCloudCode({ code }: { code: string }) {
-  const { copy, copied } = useCopyToClipboard();
+  const { copy, isCopied } = useCopyToClipboard();
   return (
-    <button type="button" className="kit-btn" data-size="sm" onClick={() => void copy(code)}>
-      {copied ? "Copied" : "Copy code"}
+    <button type="button" className="kit-btn" data-size="sm" onClick={() => void copy(code, code)}>
+      {isCopied(code) ? "Copied" : "Copy code"}
     </button>
   );
 }
@@ -38,6 +39,7 @@ export function CloudSignInCodeField({
   /** The computer took the code (the caller reads the launch again). */
   onSent?: () => void;
 }) {
+  const streamerMode = useStreamerMode();
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -106,7 +108,13 @@ export function CloudSignInCodeField({
         <Banner
           layout="inline"
           style={{ marginTop: 6 }}
-          model={{ id: `cloud-sign-in-code-${jobId}`, tone: "error", title: "The sign-in didn't go through", detail: error }}
+          model={{
+            id: `cloud-sign-in-code-${jobId}`,
+            tone: "error",
+            title: "The sign-in didn't go through",
+            // A provider can echo the submitted code in a rejection.
+            detail: streamerMode ? "Check the code and try again." : error,
+          }}
         />
       ) : null}
     </div>

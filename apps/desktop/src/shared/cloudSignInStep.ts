@@ -1,5 +1,6 @@
 import { isAdeFreeModelId } from "./adeFreeModels";
 import { BRAND } from "./brand";
+import type { ChatLaunchCloudState } from "./types/chatLaunch";
 
 /**
  * The words of a cloud start's sign-in step (a launch's `signIn`, or a queued
@@ -8,19 +9,7 @@ import { BRAND } from "./brand";
  * (`briefs/cloud-first-sign-in-phone.md`). What the wait costs and whether a
  * free model is offered are the server's answers; nothing here decides them.
  */
-export type CloudSignInStepFacts = {
-  label: string;
-  url: string | null;
-  userCode: string | null;
-  reason: string | null;
-  jobId?: string | null;
-  needsPastedCode?: boolean;
-  provider?: string | null;
-  expiresAt?: number | null;
-  freeModel?: { modelId: string; label: string } | null;
-  ownComputer?: boolean;
-  charge?: { free: boolean; sentence: string } | null;
-};
+export type CloudSignInStepFacts = NonNullable<ChatLaunchCloudState["signIn"]>;
 
 export type CloudSignInStepWords = {
   title: string;
@@ -67,7 +56,13 @@ export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number, 
         : "Open sign-in, then paste the code it shows here."
       : null;
   const rawReason = signIn.reason?.trim() || null;
-  const reason = codeHidden && signIn.userCode ? rawReason?.replaceAll(signIn.userCode, "••••••") ?? null : rawReason;
+  // Start failures can carry provider output even when no separate code
+  // arrived. Keep the instructions for API keys and desktop sign-in.
+  let reason = rawReason;
+  if (hideDeviceCode && rawReason) {
+    if (signIn.userCode) reason = rawReason.replaceAll(signIn.userCode, "••••••");
+    else if (signIn.kind !== "api_key" && signIn.kind !== "desktop") reason = "Streamer mode hides the sign-in message.";
+  }
   return {
     title: `Sign in to ${signIn.label} to start the chat`,
     instruction,

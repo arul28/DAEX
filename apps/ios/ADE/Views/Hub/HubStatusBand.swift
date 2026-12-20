@@ -192,7 +192,7 @@ struct HubSharingActionPill: View {
     let invites = store.pendingInvites
     let requests = store.pendingIncomingRequests
     if count == 1, let invite = invites.first {
-      return "\(invite.ownerDisplayName) invited you to \(invite.laneDisplayName)"
+      return "\(StreamerMode.participant(invite.ownerDisplayName)) invited you to \(invite.laneDisplayName)"
     }
     if count == 1, let request = requests.first {
       let lane = request.laneLabel?.trimmingCharacters(in: .whitespaces)

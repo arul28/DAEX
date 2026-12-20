@@ -168,7 +168,7 @@ struct WorkChatAccountNote: View {
         }
       }
       .opacity(0.85)
-      let title = streamerMode ? model.current?.anonymousName(in: resolvedRegistry?.accounts ?? []) : nil
+      let title = streamerMode ? model.current?.anonymousName : nil
       Text(title ?? model.primary)
         .font(.caption)
         .foregroundStyle(ADEColor.textSecondary)
@@ -213,7 +213,7 @@ struct WorkChatAccountNote: View {
     return ADEMenu {
       Section("Run this chat on") {
         Button {} label: {
-          Label(streamerMode ? current.anonymousName(in: resolvedRegistry?.accounts ?? []) : current.menuNameParts.title, systemImage: "checkmark")
+          Label(streamerMode ? current.anonymousName : current.menuNameParts.title, systemImage: "checkmark")
           accountMenuDetail(current, quota: quota)
         }
         .accessibilityAddTraits(.isSelected)
@@ -221,7 +221,7 @@ struct WorkChatAccountNote: View {
           Button {
             switchTo(target, onSwitch: onSwitch)
           } label: {
-            Text(streamerMode ? target.anonymousName(in: resolvedRegistry?.accounts ?? []) : target.menuNameParts.title)
+            Text(streamerMode ? target.anonymousName : target.menuNameParts.title)
             accountMenuDetail(target, quota: quota)
           }
           .disabled(busy || pendingId != nil)

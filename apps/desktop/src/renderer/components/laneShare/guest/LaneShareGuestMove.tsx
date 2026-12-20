@@ -363,7 +363,7 @@ export function LaneShareGuestMoveOut({
   React.useEffect(() => () => abortRef.current?.abort(), []);
 
   const start = async () => {
-    if (!destination || !sessionId || running) return;
+    if (!destination || !sessionId || running || !requireVisibleRecipient(ownerLabel)) return;
     const controller = new AbortController();
     abortRef.current = controller;
     setOutcome(null);

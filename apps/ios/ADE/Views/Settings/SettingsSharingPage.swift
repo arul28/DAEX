@@ -100,7 +100,7 @@ struct SettingsSharingPage: View {
       }
       Button("Cancel", role: .cancel) { pendingLeave = nil }
     } message: { entry in
-      Text("You'll lose access immediately. \(entry.ownerDisplayName) can invite you again.")
+      Text("You'll lose access immediately. \(StreamerMode.participant(entry.ownerDisplayName)) can invite you again.")
     }
     .alert(
       "Stop sharing with \(StreamerMode.participant(pendingStop?.guestLabel(fallback: "this guest") ?? "this guest"))?",
@@ -542,11 +542,11 @@ private struct SettingsSharingInviteRow: View {
 
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
-      LaneShareMonogramView(name: entry.ownerDisplayName, seed: entry.monogramSeed, size: 34, ringed: true)
+      LaneShareMonogramView(name: StreamerMode.participant(entry.ownerDisplayName), seed: entry.monogramSeed, size: 34, ringed: true)
       VStack(alignment: .leading, spacing: 9) {
         VStack(alignment: .leading, spacing: 2) {
           HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("\(entry.ownerDisplayName) invited you")
+            Text("\(StreamerMode.participant(entry.ownerDisplayName)) invited you")
               .font(.system(size: 15, weight: .semibold))
               .foregroundStyle(ADEColor.textPrimary)
               .lineLimit(1)
@@ -598,7 +598,7 @@ private struct SettingsSharingReceivedRow: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      LaneShareMonogramView(name: entry.ownerDisplayName, seed: entry.monogramSeed, size: 34, ringed: true)
+      LaneShareMonogramView(name: StreamerMode.participant(entry.ownerDisplayName), seed: entry.monogramSeed, size: 34, ringed: true)
       VStack(alignment: .leading, spacing: 2) {
         Text(entry.laneDisplayName)
           .font(.system(size: 15, weight: .semibold))
@@ -626,9 +626,9 @@ private struct SettingsSharingReceivedRow: View {
   /// "Harris · finance-app", or "From Harris".
   private var fromLine: String {
     guard let project = entry.projectLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !project.isEmpty else {
-      return "From \(entry.ownerDisplayName)"
+      return "From \(StreamerMode.participant(entry.ownerDisplayName))"
     }
-    return "\(entry.ownerDisplayName) · \(project)"
+    return "\(StreamerMode.participant(entry.ownerDisplayName)) · \(project)"
   }
 }
 
@@ -641,7 +641,7 @@ private struct SettingsSharingOutgoingRow: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      LaneShareMonogramView(name: request.ownerDisplayName, seed: (request.giverLabel ?? request.id).lowercased(), size: 34, pending: true)
+      LaneShareMonogramView(name: StreamerMode.participant(request.ownerDisplayName), seed: (request.giverLabel ?? request.id).lowercased(), size: 34, pending: true)
       VStack(alignment: .leading, spacing: 2) {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
           Text(request.laneDisplayName)
@@ -673,7 +673,7 @@ private struct SettingsSharingOutgoingRow: View {
       .buttonStyle(LaneShareTactileButtonStyle())
       .fixedSize()
       .disabled(disabled)
-      .accessibilityLabel("Withdraw your request to \(request.ownerDisplayName)")
+      .accessibilityLabel("Withdraw your request to \(StreamerMode.participant(request.ownerDisplayName))")
     }
   }
 
@@ -681,7 +681,7 @@ private struct SettingsSharingOutgoingRow: View {
     switch request.kind {
     case "upgrade": return "Requested \(request.wantedRole?.title ?? "more access")"
     case "wake": return "Requested wake"
-    default: return "Waiting for \(request.ownerDisplayName)"
+    default: return "Waiting for \(StreamerMode.participant(request.ownerDisplayName))"
     }
   }
 }

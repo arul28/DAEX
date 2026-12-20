@@ -583,7 +583,7 @@ struct CtoFallbackChainEditor: View {
           ForEach(pickable) { account in
             let rule = AgentChatFallbackAccountRule.account(instanceId: account.id)
             accountButton(row: row, rule: rule, title: account.displayName, checked: step.account == rule,
-                          takenBy: takenBy(rule), displayTitle: account.displayName(masked: streamerMode, in: providerAccounts))
+                          takenBy: takenBy(rule), displayTitle: account.displayName(masked: streamerMode))
           }
         } label: {
           Label("Account", systemImage: "person.crop.circle")

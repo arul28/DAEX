@@ -45,7 +45,8 @@ export function laneShareRequester(request: { requesterLabel: string | null; req
 // Check when the user acts, including callbacks on already visible toasts.
 // A visible name or @handle still identifies a person. A masked email does not.
 export function requireVisibleRecipient(label: string): boolean {
-  if (!label.includes("@") || label.startsWith("@") || !isStreamerModeEnabled()) return true;
+  // A leading @ can be a GitHub handle. A later one can be an address.
+  if (label.indexOf("@", 1) < 0 || !isStreamerModeEnabled()) return true;
   showToast({
     tone: "warning",
     title: "Check the email address first",

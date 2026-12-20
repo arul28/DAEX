@@ -388,7 +388,7 @@ struct LaneShareSheet: View {
             .autocorrectionDisabled()
             .submitLabel(.send)
             .focused($emailFocused)
-            .streamerFieldMask(streamerMode && typing && !model.email.hasPrefix("@"))
+            .streamerFieldMask(streamerMode && typing && (!model.email.hasPrefix("@") || StreamerMode.hidesAddress(model.email)))
             .onSubmit { model.invite(sync: syncService) }
             .disabled(controlsDisabled || model.atLimit)
             .accessibilityLabel("Email address or GitHub collaborator to invite")

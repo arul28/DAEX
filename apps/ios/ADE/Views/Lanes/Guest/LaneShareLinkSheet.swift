@@ -302,7 +302,7 @@ struct LaneShareLinkSheet: View {
       }
       .transition(passTransition)
     case .sent(let owner, let lane, let request):
-      sentContent(owner: owner, lane: lane, request: request)
+      sentContent(owner: StreamerMode.participant(owner), lane: lane, request: request)
     case .invite(let entry):
       inviteContent(entry)
     }
@@ -326,7 +326,8 @@ struct LaneShareLinkSheet: View {
   /// The pass: the owner's monogram in a ring of the role's hue, the lane as
   /// the title, whose and where in plain words, the role as a tinted pill and
   /// what it lets you do.
-  private func passCard(owner: String, lane: String, project: String?, role: LaneShareRole?, fallbackTitle: String = "Custom access") -> some View {
+  private func passCard(owner rawOwner: String, lane: String, project: String?, role: LaneShareRole?, fallbackTitle: String = "Custom access") -> some View {
+    let owner = StreamerMode.participant(rawOwner)
     let tint = passTint(role)
     let dark = colorScheme == .dark
     let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -600,7 +601,7 @@ struct LaneShareLinkSheet: View {
           .tracking(-0.3)
           .foregroundStyle(ADEColor.textPrimary)
           .multilineTextAlignment(.center)
-        Text(message)
+        Text(StreamerMode.notice(message))
           .font(.system(size: 14))
           .foregroundStyle(ADEColor.textSecondary)
           .multilineTextAlignment(.center)

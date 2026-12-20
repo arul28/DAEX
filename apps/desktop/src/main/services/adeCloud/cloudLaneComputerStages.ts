@@ -398,6 +398,7 @@ export function createCloudLaneComputerStages(
     const waiting = state === "waiting_for_sign_in" ? server.signIn ?? null : null;
     const signIn = waiting
       ? {
+        kind: waiting.kind,
         label: waiting.label,
         url: waiting.url,
         userCode: waiting.userCode,

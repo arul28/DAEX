@@ -422,7 +422,7 @@ struct ProviderAccountsInlineSection: View {
       .presentationDetents([.large])
     }
     .confirmationDialog(
-      "Remove \(removing?.displayName(masked: streamerMode, in: store.accounts) ?? "account")?",
+      "Remove \(removing?.displayName(masked: streamerMode) ?? "account")?",
       isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
       titleVisibility: .visible
     ) {
@@ -431,7 +431,7 @@ struct ProviderAccountsInlineSection: View {
         removing = nil
         Task {
           if await store.remove(id: account.id) {
-            toast = ADEToastMessage(text: "\(account.displayName(masked: streamerMode, in: store.accounts)) removed")
+            toast = ADEToastMessage(text: "\(account.displayName(masked: streamerMode)) removed")
           }
         }
       }
@@ -440,7 +440,7 @@ struct ProviderAccountsInlineSection: View {
       Text(providerAccountRemoveMessage(hostName: machineName))
     }
     .confirmationDialog(
-      "Sign out \(signingOut?.displayName(masked: streamerMode, in: store.accounts) ?? "account")?",
+      "Sign out \(signingOut?.displayName(masked: streamerMode) ?? "account")?",
       isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } }),
       titleVisibility: .visible
     ) {
@@ -449,7 +449,7 @@ struct ProviderAccountsInlineSection: View {
         signingOut = nil
         Task {
           if await store.signOut(id: account.id) {
-            toast = ADEToastMessage(text: "\(account.displayName(masked: streamerMode, in: store.accounts)) signed out")
+            toast = ADEToastMessage(text: "\(account.displayName(masked: streamerMode)) signed out")
           }
         }
       }
@@ -476,7 +476,6 @@ struct ProviderAccountsInlineSection: View {
       HStack(spacing: 10) {
         ProviderAccountRow(
           account: account,
-          accounts: store.accounts,
           ownerLabel: ownerLabel(account),
           windows: providerAccountWindows(account, snapshot: machine.quota),
           routingBadge: routingBadge(account),
@@ -524,7 +523,7 @@ struct ProviderAccountsInlineSection: View {
 
   private var smartBalanceHint: String {
     guard store.settings?.smartBalance == true else {
-      let fallback = store.accounts.first(where: \.isDefault)?.displayName(masked: streamerMode, in: store.accounts) ?? "the account marked New chats"
+      let fallback = store.accounts.first(where: \.isDefault)?.displayName(masked: streamerMode) ?? "the account marked New chats"
       return "New chats use \(fallback)."
     }
     if store.accounts.filter(\.canTakeChats).count < 2 {
@@ -533,7 +532,7 @@ struct ProviderAccountsInlineSection: View {
     guard let next = store.accounts.first(where: isBalanceNext) else {
       return ProviderAccountRoutingCopy.smartBalanceOnShort
     }
-    return "\(ProviderAccountRoutingCopy.smartBalanceOnShort) Next: \(next.displayName(masked: streamerMode, in: store.accounts))."
+    return "\(ProviderAccountRoutingCopy.smartBalanceOnShort) Next: \(next.displayName(masked: streamerMode))."
   }
 
   @ViewBuilder
@@ -579,7 +578,7 @@ struct ProviderAccountsInlineSection: View {
     Task {
       if await store.useForNewChats(id: account.id) {
         ADEHaptics.success()
-        toast = ADEToastMessage(text: "New chats use \(account.displayName(masked: streamerMode, in: store.accounts))")
+        toast = ADEToastMessage(text: "New chats use \(account.displayName(masked: streamerMode))")
       }
     }
   }
@@ -606,6 +605,6 @@ struct ProviderAccountsInlineSection: View {
 
   private func ownerLabel(_ account: ProviderAccount) -> String? {
     guard let owner = account.sameLoginAs else { return nil }
-    return store.account(id: owner)?.displayName(masked: streamerMode, in: store.accounts) ?? (streamerMode ? "another account" : owner)
+    return store.account(id: owner)?.displayName(masked: streamerMode) ?? (streamerMode ? "another account" : owner)
   }
 }

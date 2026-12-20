@@ -31,7 +31,7 @@ struct LaneShareGuestMoveSheet: View {
   private var store: LaneShareGuestStore { .shared }
   private var syncService: SyncService { syncPublishes.service }
 
-  private var ownerName: String { StreamerMode.participant(store.activeOwnerName) }
+  private var ownerName: String { store.visibleOwnerName }
 
   private var offer: LaneShareMoveView? {
     guard let move = store.activeMove, move.direction == .toGuest, move.stage == .offered else { return nil }
@@ -84,7 +84,7 @@ struct LaneShareGuestMoveSheet: View {
         }
         if let outcome = store.moveOutcomeMessage {
           Section {
-            Label(outcome, systemImage: "checkmark.circle.fill")
+            Label(StreamerMode.notice(outcome), systemImage: "checkmark.circle.fill")
               .font(.system(size: 14, weight: .medium))
               .foregroundStyle(ADEColor.successText)
               .adeSettingsListRow()
@@ -92,7 +92,7 @@ struct LaneShareGuestMoveSheet: View {
         }
         if let warning = store.moveWarningMessage {
           Section {
-            Label(warning, systemImage: "exclamationmark.triangle.fill")
+            Label(StreamerMode.notice(warning), systemImage: "exclamationmark.triangle.fill")
               .font(.system(size: 14, weight: .medium))
               .foregroundStyle(ADEColor.warningText)
               .fixedSize(horizontal: false, vertical: true)
@@ -101,7 +101,7 @@ struct LaneShareGuestMoveSheet: View {
         }
         if let error = store.moveErrorMessage ?? localErrorMessage {
           Section {
-            Label(error, systemImage: "exclamationmark.triangle.fill")
+            Label(StreamerMode.notice(error), systemImage: "exclamationmark.triangle.fill")
               .font(.system(size: 14))
               .foregroundStyle(ADEColor.warningText)
               .fixedSize(horizontal: false, vertical: true)
@@ -152,7 +152,7 @@ struct LaneShareGuestMoveSheet: View {
             .foregroundStyle(ADEColor.accent)
             .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
             .accessibilityHidden(true)
-          Text(progress.label)
+          Text(StreamerMode.notice(progress.label))
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(ADEColor.textPrimary)
         }
@@ -494,6 +494,10 @@ struct LaneShareGuestMoveSheet: View {
           destination.machine.isFocused,
           let chatId,
           chats.contains(where: { $0.id == chatId }) else { return }
+    guard !StreamerMode.hidesAddress(store.activeOwnerName) else {
+      localErrorMessage = "Stop sharing your screen and turn off Streamer mode to verify the owner."
+      return
+    }
     start {
       try await store.startMoveToOwner(destination: destination, sessionId: chatId, sync: syncService)
       ADEHaptics.success()
