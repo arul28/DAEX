@@ -412,8 +412,19 @@ final class RealInput {
         let end = path[path.count - 1]
         liftHeld(laneId: laneId, at: start)
         try posting(restore: restoreCursor) {
-            let totalSteps = max(path.count - 1, min(256, max(2, durationMs / 16)))
+            let totalSteps = max(path.count - 1, min(256, max(4, durationMs / 12)))
             let points = Geometry.polylineSteps(path, totalSteps: totalSteps)
+            // Separate hover before mouse-down so AppKit sliders, DAW faders, and HTML5 DnD register the source.
+            if let hover = CGEvent(
+                mouseEventSource: hidSource,
+                mouseType: .mouseMoved,
+                mouseCursorPosition: start,
+                mouseButton: .left
+            ) {
+                postMouse(hover)
+                RunLoopPump.wait(until: { false }, timeout: 0.020)
+                try authorize(laneId: laneId, holderId: holderId)
+            }
             guard let down = CGEvent(
                 mouseEventSource: hidSource,
                 mouseType: .leftMouseDown,
@@ -422,6 +433,7 @@ final class RealInput {
             ) else {
                 throw DriverError(code: DriverErrorCode.internalError, message: "Could not build a drag event.")
             }
+            down.setIntegerValueField(.mouseEventClickState, value: 1)
             var reached = start
             var buttonIsDown = true
             defer {
@@ -430,6 +442,8 @@ final class RealInput {
                 }
             }
             postMouse(down)
+            // Brief hold after mouse-down so drag recognizers arm before first delta.
+            RunLoopPump.wait(until: { false }, timeout: 0.030)
             let stepDelay = Double(max(1, durationMs)) / 1000.0 / Double(max(1, points.count))
             for point in points {
                 do {
@@ -448,6 +462,9 @@ final class RealInput {
                     mouseCursorPosition: point,
                     mouseButton: .left
                 ) {
+                    moved.setIntegerValueField(.mouseEventClickState, value: 1)
+                    moved.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - reached.x).rounded()))
+                    moved.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - reached.y).rounded()))
                     postMouse(moved)
                     reached = point
                 }
@@ -456,9 +473,12 @@ final class RealInput {
                 // Every request in this driver is handled on this thread.
                 RunLoopPump.wait(until: { false }, timeout: stepDelay)
             }
+            // Destination settle before mouse-up so drop zones commit cleanly.
+            RunLoopPump.wait(until: { false }, timeout: 0.040)
             reached = end
             releaseButton(at: end)
             buttonIsDown = false
+            RunLoopPump.wait(until: { false }, timeout: 0.015)
         }
     }
 
@@ -470,6 +490,7 @@ final class RealInput {
             mouseCursorPosition: point,
             mouseButton: .left
         ) else { return }
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
         postMouse(up)
     }
 
@@ -541,15 +562,36 @@ final class RealInput {
         targetPid: pid_t? = nil
     ) throws {
         try authorize(laneId: laneId, holderId: holderId)
-        guard let keyCode = KeyCodes.code(for: key) else {
+        if let mediaCode = KeyCodes.systemMediaCode(for: key), targetPid == nil {
+            for isDown in [true, false] {
+                let flags = NSEvent.ModifierFlags(rawValue: isDown ? 0x0a00 : 0x0b00)
+                let data1 = Int((mediaCode << 16) | (isDown ? 0x0a00 : 0x0b00))
+                if let event = NSEvent.otherEvent(
+                    with: .systemDefined,
+                    location: .zero,
+                    modifierFlags: flags,
+                    timestamp: 0,
+                    windowNumber: 0,
+                    context: nil,
+                    subtype: 8,
+                    data1: data1,
+                    data2: -1
+                )?.cgEvent {
+                    event.post(tap: .cghidEventTap)
+                }
+            }
+            return
+        }
+        guard let resolved = KeyCodes.resolve(key) else {
             throw DriverError(
                 code: DriverErrorCode.invalidArgument,
                 message: "\"\(key)\" is not a key this driver knows."
             )
         }
-        let flags = KeyCodes.flags(for: modifiers)
-        guard let down = CGEvent(keyboardEventSource: hidSource, virtualKey: keyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: hidSource, virtualKey: keyCode, keyDown: false)
+        var flags = KeyCodes.flags(for: modifiers)
+        if resolved.shift { flags.insert(.maskShift) }
+        guard let down = CGEvent(keyboardEventSource: hidSource, virtualKey: resolved.code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: hidSource, virtualKey: resolved.code, keyDown: false)
         else {
             throw DriverError(code: DriverErrorCode.internalError, message: "Could not build a key event.")
         }

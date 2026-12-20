@@ -363,8 +363,23 @@ final class AccessibilityDriver {
     private let log: (String) -> Void
     private var elementsByObservation: [String: [AXUIElement]] = [:]
     private var recordsByObservation: [String: [ObservedElement]] = [:]
+    private var manualAxPids: Set<pid_t> = []
     private let lock = NSRecursiveLock()
     private var sequence = 0
+
+    /// Enables Chromium/Electron/WebKit accessibility trees lazily (once per PID)
+    /// so private lane Mac desktops and Cloud Mac VMs always see full web/Electron DOMs.
+    private func enableManualAccessibilityIfNeeded(pid: pid_t) {
+        lock.lock()
+        let already = manualAxPids.contains(pid)
+        if !already { manualAxPids.insert(pid) }
+        lock.unlock()
+        guard !already, pid > 0 else { return }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
 
     init(handles: HandleRegistry, log: @escaping (String) -> Void) {
         self.handles = handles
@@ -419,6 +434,7 @@ final class AccessibilityDriver {
                 budget.noteStall(pid: window.pid, appName: window.appName)
                 continue
             }
+            enableManualAccessibilityIfNeeded(pid: window.pid)
             let cachedElements: [AXUIElement]?
             if let existing = axWindowsByPid[window.pid] {
                 cachedElements = existing
@@ -507,6 +523,26 @@ final class AccessibilityDriver {
             }
         }
 
+        // Bounded top macOS menu bar & open AXMenu dropdown discovery (25ms cap) for the
+        // frontmost observed app so agents on private Mac desktops & Cloud Macs can see and
+        // click top menu items (e.g. Format -> Make Plain Text, File -> Export).
+        if records.count < limit,
+           let leadWindow = windows.first,
+           !budget.isStalled(pid: leadWindow.pid),
+           !windowControl.stalls.isStalled(pid: leadWindow.pid),
+           budget.remaining(now: Date()) > 0.02,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == leadWindow.pid {
+            observeMenuBar(
+                for: leadWindow,
+                observationId: observationId,
+                deadline: min(budget.deadline, Date().addingTimeInterval(0.025)),
+                limit: limit,
+                records: &records,
+                elements: &elements,
+                total: &total
+            )
+        }
+
         lock.lock()
         elementsByObservation[observationId] = elements
         recordsByObservation[observationId] = records
@@ -526,6 +562,88 @@ final class AccessibilityDriver {
             stalledApps: budget.stalled.map(\.appName),
             walkMs: budget.elapsedMs(now: Date())
         )
+    }
+
+    /// Walks the frontmost app's top macOS menu bar (`kAXMenuBarAttribute`) and any
+    /// currently open `AXMenu` dropdown within a strict short deadline.
+    private func observeMenuBar(
+        for window: DesktopWindow,
+        observationId: String,
+        deadline: Date,
+        limit: Int,
+        records: inout [ObservedElement],
+        elements: inout [AXUIElement],
+        total: inout Int
+    ) {
+        let appElement = AXUIElementCreateApplication(window.pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.025)
+        var rawMenuBar: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &rawMenuBar) == .success,
+              let rawMenuBar,
+              CFGetTypeID(rawMenuBar) == AXUIElementGetTypeID()
+        else { return }
+        // swiftlint:disable:next force_cast
+        let menuBar = rawMenuBar as! AXUIElement
+        var reader = AXWalkReader(deadline: deadline)
+        guard let topItems = reader.copy(menuBar, kAXChildrenAttribute) as? [AXUIElement], !topItems.isEmpty else { return }
+
+        var topAdded = 0
+        for item in topItems {
+            if records.count >= limit || Date() >= deadline || topAdded >= 16 { break }
+            AXUIElementSetMessagingTimeout(item, 0.02)
+            var itemReader = AXWalkReader(deadline: deadline)
+            itemReader.readNode(item)
+            if itemReader.timedOut || itemReader.outOfTime { break }
+            guard let record = describe(
+                item,
+                reader: &itemReader,
+                index: records.count,
+                parentIndex: nil,
+                observationId: observationId,
+                window: window,
+                pid: window.pid
+            ) else { continue }
+            let name = (record.title ?? record.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != "Apple", record.frame.width > 1, record.frame.height > 1 else { continue }
+
+            let barItemIndex = records.count
+            total += 1
+            records.append(record)
+            AXUIElementSetMessagingTimeout(item, AXTimeouts.global)
+            elements.append(item)
+            topAdded += 1
+
+            // Walk any currently open AXMenu dropdown attached to this menu bar item.
+            let menuChildren = itemReader.children(item, role: record.role)
+            for menu in menuChildren {
+                if records.count >= limit || Date() >= deadline { break }
+                var menuReader = AXWalkReader(deadline: deadline)
+                guard menuReader.role(menu) == kAXMenuRole else { continue }
+                let entries = menuReader.copy(menu, kAXChildrenAttribute) as? [AXUIElement] ?? []
+                for entry in entries {
+                    if records.count >= limit || Date() >= deadline { break }
+                    AXUIElementSetMessagingTimeout(entry, 0.02)
+                    var entryReader = AXWalkReader(deadline: deadline)
+                    entryReader.readNode(entry)
+                    if entryReader.timedOut || entryReader.outOfTime { break }
+                    guard let entryRecord = describe(
+                        entry,
+                        reader: &entryReader,
+                        index: records.count,
+                        parentIndex: barItemIndex,
+                        observationId: observationId,
+                        window: window,
+                        pid: window.pid
+                    ) else { continue }
+                    let entryName = (entryRecord.title ?? entryRecord.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !entryName.isEmpty, entryRecord.frame.width > 1, entryRecord.frame.height > 1 else { continue }
+                    total += 1
+                    records.append(entryRecord)
+                    AXUIElementSetMessagingTimeout(entry, AXTimeouts.global)
+                    elements.append(entry)
+                }
+            }
+        }
     }
 
     func records(forObservation observationId: String) -> [ObservedElement] {
@@ -1093,13 +1211,15 @@ final class AccessibilityDriver {
 
     /// One key, by name, to one process.
     func press(pid: pid_t, key: String, modifiers: [String]) throws {
-        guard let keyCode = KeyCodes.code(for: key) else {
+        guard let resolved = KeyCodes.resolve(key) else {
             throw DriverError(
                 code: DriverErrorCode.invalidArgument,
                 message: "\"\(key)\" is not a key this driver knows. Use a name like return, tab, escape, f5, or a single character."
             )
         }
-        try postKey(pid: pid, keyCode: keyCode, modifiers: KeyCodes.flags(for: modifiers))
+        var flags = KeyCodes.flags(for: modifiers)
+        if resolved.shift { flags.insert(.maskShift) }
+        try postKey(pid: pid, keyCode: resolved.code, modifiers: flags)
     }
 
     /// Scroll, accessibility-first.
@@ -1245,32 +1365,71 @@ enum KeyCodes {
         "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
         "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
         "m": 46, ".": 47, "`": 50,
-        "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51,
-        "escape": 53, "esc": 53, "forwarddelete": 117,
+        "return": 36, "enter": 36, "tab": 48, "space": 49, " ": 49, "delete": 51, "backspace": 51,
+        "escape": 53, "esc": 53, "forwarddelete": 117, "del": 117,
         "left": 123, "right": 124, "down": 125, "up": 126,
         "arrowleft": 123, "arrowright": 124, "arrowdown": 125, "arrowup": 126,
         "control": 59, "ctrl": 59, "shift": 56, "command": 55, "cmd": 55, "meta": 55,
         "option": 58, "alt": 58, "capslock": 57,
         "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+        "minus": 27, "dash": 27, "hyphen": 27, "equal": 24, "equals": 24,
+        "comma": 43, "period": 47, "dot": 47, "slash": 44, "backslash": 42,
+        "semicolon": 41, "quote": 39, "apostrophe": 39, "backtick": 50, "grave": 50,
+        "bracketleft": 33, "leftbracket": 33, "bracketright": 30, "rightbracket": 30,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
-        "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+        "f9": 101, "f10": 109, "f11": 103, "f12": 111, "f13": 105, "f14": 107, "f15": 113,
+        "f16": 106, "f17": 64, "f18": 79, "f19": 80, "f20": 90,
     ]
 
-    static func code(for key: String) -> CGKeyCode? {
-        let normalized = key.lowercased().replacingOccurrences(of: "_", with: "")
-        if let code = table[normalized] { return code }
-        if key.count == 1, let code = table[String(key.lowercased())] { return code }
+    /// Keys that require `.maskShift` on an ANSI keyboard (symbols and `backtab`).
+    static let shiftedTable: [String: CGKeyCode] = [
+        "backtab": 48, "plus": 24, "+": 24, "underscore": 27, "_": 27,
+        "!": 18, "@": 19, "#": 20, "$": 21, "%": 23, "^": 22, "&": 26, "*": 28, "(": 25, ")": 29,
+        "{": 33, "}": 30, "|": 42, ":": 41, "\"": 39, "<": 43, ">": 47, "?": 44, "~": 50,
+    ]
+
+    /// macOS NX_KEYTYPE_* media/volume codes (posted as `.systemDefined` subtype 8).
+    static let mediaTable: [String: Int32] = [
+        "media_play": 16, "mediaplay": 16, "play_pause": 16, "playpause": 16,
+        "media_next": 17, "medianext": 17, "next_track": 17,
+        "media_prev": 18, "mediaprev": 18, "previous_track": 18,
+        "volume_up": 0, "volumeup": 0, "volume_down": 1, "volumedown": 1,
+        "volume_mute": 7, "volumemute": 7, "mute": 7,
+    ]
+
+    static func resolve(_ key: String) -> (code: CGKeyCode, shift: Bool)? {
+        if key == " " { return (49, false) }
+        if let shifted = shiftedTable[key] { return (shifted, true) }
+        let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "")
+        if let shifted = shiftedTable[normalized] { return (shifted, true) }
+        if let code = table[normalized] { return (code, false) }
+        if key.count == 1 {
+            let lower = key.lowercased()
+            if let code = table[lower] {
+                let isUpper = key != lower && key == key.uppercased()
+                return (code, isUpper)
+            }
+        }
         return nil
+    }
+
+    static func code(for key: String) -> CGKeyCode? {
+        resolve(key)?.code
+    }
+
+    static func systemMediaCode(for key: String) -> Int32? {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mediaTable[trimmed] ?? mediaTable[trimmed.replacingOccurrences(of: "_", with: "")]
     }
 
     static func flags(for modifiers: [String]) -> CGEventFlags {
         var flags: CGEventFlags = []
         for modifier in modifiers {
-            switch modifier.lowercased() {
-            case "cmd", "command", "meta": flags.insert(.maskCommand)
-            case "shift": flags.insert(.maskShift)
-            case "option", "alt": flags.insert(.maskAlternate)
-            case "control", "ctrl": flags.insert(.maskControl)
+            switch modifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "cmd", "command", "meta", "super", "⌘": flags.insert(.maskCommand)
+            case "shift", "⇧": flags.insert(.maskShift)
+            case "option", "opt", "alt", "⌥": flags.insert(.maskAlternate)
+            case "control", "ctrl", "ctl", "⌃": flags.insert(.maskControl)
             default: break
             }
         }
