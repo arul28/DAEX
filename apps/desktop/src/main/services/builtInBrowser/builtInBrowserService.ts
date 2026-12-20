@@ -10076,9 +10076,10 @@ function createBuiltInBrowserWindowService(args: {
         frameTree?: { frame?: { id?: string; url?: string }; childFrames?: Array<{ frame?: { id?: string; url?: string; name?: string } }> };
       }>(wc, "Page.getFrameTree");
       const childFrames = treeRes.frameTree?.childFrames ?? [];
-      const srcdocFrames = childFrames.filter((c) => c.frame?.id && c.frame.url === "about:srcdoc");
+      const srcdocFrames = childFrames.filter((c) => c.frame?.id && (c.frame.url === "about:srcdoc" || !c.frame.url || c.frame.url.startsWith("data:")));
       if (srcdocFrames.length > 0) {
         await sendDebuggerCommand(wc, "DOM.enable").catch(() => {});
+        await sendDebuggerCommand(wc, "DOM.getDocument", { depth: 0 }).catch(() => {});
         for (const child of srcdocFrames) {
           if (remaining() <= 0) break;
           const frameId = child.frame!.id!;
