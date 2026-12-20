@@ -12,7 +12,7 @@ import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, Pr
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
 import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
-import type { SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
+import type { ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
 import type {
@@ -1543,6 +1543,9 @@ declare global {
           bindings: OpenProjectBinding[],
         ) => Promise<{ openProjectBindings: OpenProjectBinding[] }>;
         newWindow: () => Promise<{ windowId: number | null }>;
+        listOtherWindowTabs?: () => Promise<ProjectWindowTabs[]>;
+        focusWindowTab?: (target: { windowId: number; tabId: string | null }) => Promise<boolean>;
+        onActivateProjectTab?: (cb: (tabId: string) => void) => () => void;
         openProjectInNewWindow: (
           binding: OpenProjectBinding,
         ) => Promise<{ windowId: number | null; project: ProjectInfo | null }>;

@@ -70,17 +70,12 @@ export function useProjectTabStripOverflow(
     strip.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);
-    const observer = typeof ResizeObserver === "function"
-      ? new ResizeObserver(syncEdges)
-      : null;
-    observer?.observe(strip);
     return () => {
       strip.removeEventListener("scroll", syncEdges);
       strip.removeEventListener("wheel", onWheel);
       strip.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerUp);
-      observer?.disconnect();
     };
   }, [revealActiveTab, stripRef, syncEdges]);
 
@@ -101,10 +96,9 @@ export function useProjectTabStripOverflow(
       run();
       return;
     }
-    const observer = new ResizeObserver(() => {
-      observer.disconnect();
-      run();
-    });
+    // Keep observing: the search button and other header controls can take
+    // space after a switch and clip the tab we just brought into view.
+    const observer = new ResizeObserver(run);
     observer.observe(strip);
     return () => observer.disconnect();
   }, [layoutKey, revealActiveTab, stripRef, syncEdges]);

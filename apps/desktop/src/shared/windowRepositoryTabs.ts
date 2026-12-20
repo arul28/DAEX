@@ -19,6 +19,13 @@ export type SavedRepositoryTab = {
   copy: SavedRepositoryTabCopy | null;
 };
 
+/** What another project window can show in tab search, without the bindings. */
+export type ProjectWindowTabs = {
+  windowId: number;
+  title: string;
+  tabs: Pick<SavedRepositoryTab, "id" | "displayName">[];
+};
+
 export type SavedWindowRepositoryTabs = {
   tabs: SavedRepositoryTab[];
   /** The tab in front; null for Home or a new tab. */

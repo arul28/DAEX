@@ -43,7 +43,7 @@ import {
 import { SENTRY_ENABLED_ARGV } from "../shared/sentry/config";
 import type { AgentChatEventEnvelope } from "../shared/types/chat";
 import { BRAND } from "../shared/brand";
-import { coerceSavedWindowRepositoryTabs, type SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
+import { coerceSavedWindowRepositoryTabs, type ProjectWindowTabs, type SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import { captureError, captureProblem, flushSentry } from "../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../shared/sentry/scrub";
 import { registerSentryDiagnosticAttachment, registerSentryDiagnosticContext } from "../shared/sentry/diagnostics";
@@ -13148,6 +13148,27 @@ app.whenReady().then(async () => {
     win.show();
     win.focus();
   };
+
+  // Search the live strips only. A choice made against a stale list must
+  // never reopen a closed project or interpret a tab id as a path.
+  const tabSearchHandle = createTrustedIpcHandle(getMachineMainLogger());
+  tabSearchHandle(IPC.appListOtherWindowTabs, (event): ProjectWindowTabs[] =>
+    liveProjectWindows()
+      .filter((win) => win.webContents !== event.sender)
+      .map((win) => ({
+        windowId: win.id,
+        title: win.getTitle(),
+        tabs: (windowRepositoryTabs.get(win.id)?.tabs ?? []).map(({ id, displayName }) => ({ id, displayName })),
+      })));
+  tabSearchHandle(IPC.appFocusWindowTab, (event, target: { windowId: number; tabId: string | null }) => {
+    const win = liveProjectWindows().find((entry) => entry.id === target?.windowId);
+    if (!win || win.webContents === event.sender) return false;
+    const { tabId } = target;
+    if (tabId !== null && !windowRepositoryTabs.get(win.id)?.tabs.some((tab) => tab.id === tabId)) return false;
+    foregroundAttentionWindow(win);
+    if (tabId !== null) win.webContents.send(IPC.appActivateProjectTab, tabId);
+    return true;
+  });
 
   /**
    * Bring ADE itself in front of other apps. Window show/focus alone does not

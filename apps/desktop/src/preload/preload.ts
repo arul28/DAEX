@@ -48,7 +48,7 @@ import type {
 } from "../shared/composioConnections";
 import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowserLoginCapture";
 import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
-import type { SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
+import type { ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
 import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
@@ -6690,6 +6690,9 @@ const adeBridge = {
     setWindowRepositoryTabs: async (tabs: SavedWindowRepositoryTabs): Promise<{ ok: true }> =>
       ipcRenderer.invoke(IPC.appSetWindowRepositoryTabs, { tabs }),
     newWindow: bindInvoke<{ windowId: number | null }>(IPC.appNewWindow),
+    listOtherWindowTabs: bindInvoke<ProjectWindowTabs[]>(IPC.appListOtherWindowTabs),
+    focusWindowTab: bindInvokeWithArg<{ windowId: number; tabId: string | null }, boolean>(IPC.appFocusWindowTab),
+    onActivateProjectTab: bindEvent<string>(IPC.appActivateProjectTab),
     openProjectInNewWindow: async (
       binding: OpenProjectBinding,
     ): Promise<{ windowId: number | null; project: ProjectInfo | null }> =>

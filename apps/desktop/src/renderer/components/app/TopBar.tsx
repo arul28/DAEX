@@ -177,6 +177,7 @@ import { AccountAvatar } from "../account/AccountAvatar";
 import { useAccountStatus, useAccountUserId } from "../../lib/account";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { ProjectTabSearch } from "./ProjectTabSearch";
 import { useProjectTabStripOverflow } from "./useProjectTabStripOverflow";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -1931,6 +1932,8 @@ export function TopBar({
   // strip re-checks its clipped edges and scrolls the active tab into view.
   const tabStripLayoutKey = [
     tabGroups.length,
+    laneShareTabCount,
+    sharedLaneGrantId,
     remoteBinding?.key ?? project?.rootPath ?? "",
     personalChatsRouteActive,
     browserRouteActive,
@@ -2979,6 +2982,7 @@ export function TopBar({
                       key={group.id}
                       role="button"
                       tabIndex={0}
+                      data-repository-tab-id={group.id}
                       {...{ [PROJECT_TAB_KEY_ATTR]: remoteTabKey }}
                       onPointerDown={(event) => {
                         if (!isProjectBusy) projectTabDrag.onTabPointerDown(event, remoteTabKey);
@@ -3118,6 +3122,7 @@ export function TopBar({
                     aria-disabled={
                       isRelocating || isPressBlocked ? true : undefined
                     }
+                    data-repository-tab-id={group.id}
                     {...{ [PROJECT_TAB_KEY_ATTR]: localTabKey }}
                     onPointerDown={(event) => {
                       if (canDragTab) projectTabDrag.onTabPointerDown(event, localTabKey);
@@ -3372,6 +3377,8 @@ export function TopBar({
             </>
           ) : null}
         </div>
+
+        <ProjectTabSearch stripRef={tabStripRef} />
 
         {/* Add project button */}
         <button
