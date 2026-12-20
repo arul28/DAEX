@@ -502,6 +502,7 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
     },
     updateTitle: async (args: unknown) => {
       await call("prs.updateTitle", args, undefined, false);
+      invalidatePrsReads();
     },
     updateBody: async (args: unknown) => {
       await call("prs.updateBody", args, undefined, false);

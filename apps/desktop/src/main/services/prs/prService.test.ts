@@ -3483,6 +3483,7 @@ describe("prService coordinate-based detail (unmapped PRs)", () => {
           return {
             data: makeGitHubPull({
               number: 77,
+              title: "Outside the loaded history",
               body: "Unmapped body",
               head: { ref: "fork-feature", sha: "head-sha" },
             }),
@@ -3509,6 +3510,7 @@ describe("prService coordinate-based detail (unmapped PRs)", () => {
     const coords = { repoOwner: "up-owner", repoName: "up-repo", githubPrNumber: 77 };
 
     const detail = await service.getDetailByGithub(coords);
+    expect(detail.title).toBe("Outside the loaded history");
     expect(detail.body).toBe("Unmapped body");
     // Synthetic stable id derived from coordinates.
     expect(detail.prId).toBe("gh:up-owner/up-repo#77");

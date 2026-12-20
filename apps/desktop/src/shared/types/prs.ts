@@ -1036,6 +1036,8 @@ export function parseSyntheticGithubPrId(prId: string): PrGithubCoords | null {
 /** Full PR detail fetched from GitHub API with body, labels, assignees, etc. */
 export type PrDetail = {
   prId: string;
+  /** Available on newer hosts even for a GitHub PR outside the loaded list. */
+  title?: string;
   baseBranch?: string | null;
   headBranch?: string | null;
   headSha?: string | null;
