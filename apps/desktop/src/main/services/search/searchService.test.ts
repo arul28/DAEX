@@ -1462,6 +1462,20 @@ describe("searchService PR indexing stays off GitHub", () => {
 
       expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });
 
+      // Windows can deny deletion while SQLite can still write the file.
+      // The failed upgrade must leave it incompatible for every reader.
+      const remove = fs.rmSync;
+      const lock = vi.spyOn(fs, "rmSync").mockImplementation((file, options) => {
+        if (file === first.path) throw Object.assign(new Error("locked"), { code: "EBUSY" });
+        remove(file, options);
+      });
+      try {
+        expect(() => openSearchIndexDb(cacheDir)).toThrow(expect.objectContaining({ code: "EBUSY" }));
+        expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });
+      } finally {
+        lock.mockRestore();
+      }
+
       const reopened = openSearchIndexDb(cacheDir);
       try {
         const remaining = reopened.db.prepare("SELECT count(*) as count FROM sources").get() as { count: number };

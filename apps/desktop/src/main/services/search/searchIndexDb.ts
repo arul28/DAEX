@@ -113,13 +113,11 @@ function wrapSearchIndexDb(db: DatabaseSyncType, dbPath: string): SearchIndexDb 
   };
 }
 
-function tryRemoveDbFiles(dbPath: string): void {
+function removeDbFiles(dbPath: string): void {
+  // A locked index may still be writable on Windows. Never stamp the new
+  // schema over private rows left behind by a failed removal.
   for (const suffix of ["", "-wal", "-shm"]) {
-    try {
-      fs.rmSync(`${dbPath}${suffix}`, { force: true });
-    } catch {
-      // best effort — a locked file will be handled by the next open attempt
-    }
+    fs.rmSync(`${dbPath}${suffix}`, { force: true });
   }
 }
 
@@ -245,7 +243,7 @@ export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
     db = openWithFts5();
     if (!matchesCurrentSearchSchema(db)) {
       db.close();
-      tryRemoveDbFiles(dbPath);
+      removeDbFiles(dbPath);
       db = create();
     } else {
       // Ensure tables exist even if the meta row survived a partial write.
@@ -253,11 +251,7 @@ export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
     }
   } catch (error) {
     if (error instanceof SearchIndexFts5UnavailableError) throw error;
-    try {
-      tryRemoveDbFiles(dbPath);
-    } catch {
-      // ignore
-    }
+    removeDbFiles(dbPath);
     db = create();
   }
 

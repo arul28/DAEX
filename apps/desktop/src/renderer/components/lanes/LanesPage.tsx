@@ -283,6 +283,12 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     };
   }, [location.search]);
   const refreshLanes = useAppStore((s) => s.refreshLanes);
+  // The store exposes a failed read. A relay drop after a successful edit or
+  // delete must not also reject a detached callback.
+  const refreshLaneListInBackground = useCallback(
+    () => refreshLanes({ includeStatus: false }).catch(() => {}),
+    [refreshLanes],
+  );
   const setLaneInspectorTab = useAppStore((s) => s.setLaneInspectorTab);
   const clearLaneInspectorTab = useAppStore((s) => s.clearLaneInspectorTab);
   const setWorkViewState = useAppStore((s) => s.setWorkViewState);
@@ -1594,7 +1600,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
             keepChats: options?.keepChats,
             onDeleted: () => {
               if (entry.machineId) requestCrossMachineLanesForMachine(entry.machineId);
-              else void refreshLanes({ includeStatus: false });
+              else void refreshLaneListInBackground();
             },
           });
         }
@@ -2432,7 +2438,6 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     onClose: closeManageDialog,
   });
 
-  const refreshLaneAppearance = useCallback(() => refreshLanes({ includeStatus: false }).catch(() => {}), [refreshLanes]);
   const clearMultiSelection = useCallback(() => setMultiSelectedLaneIds(EMPTY_LANE_ID_SET), []);
   const closeContextMenu = useCallback(() => setLaneContextMenu(null), []);
   // Row keys across machines; batch manage splits them per machine.
@@ -2751,7 +2756,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
           onClose={closeContextMenu}
           onManage={openManageDialog}
           selectLane={selectDetailLane}
-          onAppearanceChanged={refreshLaneAppearance}
+          onAppearanceChanged={refreshLaneListInBackground}
           onStartChatInLane={startChatInLane}
           onOpenHistory={(id) => navigate(historyCommitsPath(id))}
         />
@@ -2789,7 +2794,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
         laneActionKind={laneActionKind}
         onArchive={() => archiveManagedLanes().catch(() => false)}
         onDelete={(options) => { deleteManagedLanes(options).catch(() => {}); }}
-        onAppearanceChanged={refreshLaneAppearance}
+        onAppearanceChanged={refreshLaneListInBackground}
         initialTab={manageInitialTab}
         runtimePin={tabLanePin}
         cloudLaneIds={managedCloudLaneIds}

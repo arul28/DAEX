@@ -57,6 +57,11 @@ describe("readChatEventsAfterSequence", () => {
       expect(snapshot.transcriptSize).toBe(Buffer.byteLength(oversized));
       expect(snapshot.tailStartOffset).toBe(0);
     }
+    fs.writeFileSync(file, oversized.slice(text(1).length));
+    for (const chatLogV2 of [false, true]) {
+      const empty = await readFileBackedChatSnapshot({ ...args, chatLogV2, logger: { warn: () => {} }, logPrefix: "test" });
+      expect(empty).toMatchObject({ events: [], tailStartOffset: 0, truncated: false, hasOlderHistory: false });
+    }
   });
 
   it("returns every persisted event after the client's last sequence, in order, skipping unsequenced rows", async () => {

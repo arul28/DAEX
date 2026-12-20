@@ -243,7 +243,7 @@ export async function readTurnAlignedTranscriptTail(args: {
     (index) => (offsets[index + 1] ?? size) - offsets[index]!,
   );
   const windowEvents = events.slice(start);
-  const tailStartOffset = start < events.length ? offsets[start]! : size;
+  const tailStartOffset = offsets[start] ?? beforeOffset;
   const inWindow = new Set(windowEvents);
   const pinnedEvents = start > 0
     ? unresolvedApprovalRequestEnvelopes(events).filter((envelope) => !inWindow.has(envelope))

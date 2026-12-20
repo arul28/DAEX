@@ -2425,10 +2425,8 @@ struct WorkTurnHealthCardView: View {
     // its actions no longer apply; a failure still says why.
     if !isResume {
       guard !card.recoveryTurnEnded, hostProvider == provider else { return false }
-      // A truncated snapshot can omit the start. Only the host can fill that gap.
-      if let hostTurnId {
-        guard hostTurnId == card.recoveryTurnId else { return false }
-      } else if !card.recoveryTurnStarted { return false }
+      // A current start beats an older summary. The host fills a missing start.
+      guard card.recoveryTurnStarted || (hostTurnId != nil && hostTurnId == card.recoveryTurnId) else { return false }
     }
     return card.recoveryOptions.contains(action)
   }

@@ -212,16 +212,14 @@ export async function readFileBackedChatSnapshot(args: {
       maxBytes,
       ...(signal ? { signal } : {}),
     });
-    if (page.envelopes.length > 0) {
-      return {
-        events: page.envelopes,
-        pinnedEvents: [],
-        transcriptSize: tail.transcriptSize,
-        truncated: page.startOffset > 0,
-        tailStartOffset: page.startOffset,
-        hasOlderHistory: page.startOffset > 0,
-      };
-    }
+    return {
+      events: page.envelopes,
+      pinnedEvents: [],
+      transcriptSize: tail.transcriptSize,
+      truncated: page.hasMore,
+      tailStartOffset: page.startOffset,
+      hasOlderHistory: page.hasMore,
+    };
   }
   return { ...tail, pinnedEvents: [], hasOlderHistory: tail.tailStartOffset > 0 };
 }

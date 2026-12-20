@@ -42,6 +42,11 @@ const liveTurns = new WeakMap<readonly AgentChatEventEnvelope[], { value: string
 /** Health events can name other chats' turns. A terminal edge beats a stale summary.
  * If the window excludes the start, use the live host id or the one retained on trim. */
 export function liveTranscriptTurnId(events: AgentChatEventEnvelope[], hostTurnId?: string | null): string | null {
+  const edge = liveTurnEdge(events);
+  return edge === undefined ? hostTurnId ?? null : edge;
+}
+
+function liveTurnEdge(events: AgentChatEventEnvelope[]): string | null | undefined {
   const latest = (start: number, previous: string | null | undefined) => {
     for (let index = events.length - 1; index >= start; index--) {
       const event = events[index]!.event;
@@ -50,12 +55,19 @@ export function liveTranscriptTurnId(events: AgentChatEventEnvelope[], hostTurnI
     }
     return previous;
   };
-  const edge = foldedOverAppends(
+  return foldedOverAppends(
     liveTurns, events,
-    (before, append) => append.replacedIndexes.length ? null : { value: latest(append.appendedFrom, before) },
+    (before, append) => {
+      // A resent tool call replaces an older row, not the trimmed start.
+      for (const index of append.replacedIndexes) {
+        const prior = append.base[index]?.event.type;
+        const next = events[index]?.event.type;
+        if (prior === "status" || prior === "done" || next === "status" || next === "done") return null;
+      }
+      return { value: latest(append.appendedFrom, before) };
+    },
     () => latest(0, undefined),
   );
-  return edge === undefined ? hostTurnId ?? null : edge;
 }
 
 const chatEventResidentSizeCache = new WeakMap<AgentChatEventEnvelope, number>();
@@ -247,8 +259,7 @@ export function trimChatEventHistory(
   if (start <= 0) return events;
   const sliced = events.slice(start);
   const result = retainUnresolvedApprovalRequests(events, sliced);
-  liveTranscriptTurnId(events);
-  liveTurns.set(result, liveTurns.get(events)!);
+  liveTurns.set(result, { value: liveTurnEdge(events) });
   // Seed the resident byte cache for the trimmed list so the next flush or
   // view-cache write does not re-walk the entire kept window.
   if (Number.isFinite(maxBytes)) {
@@ -1412,7 +1423,7 @@ function filterChatDisplayEvents(events: AgentChatEventEnvelope[]): ChatDisplayF
  */
 export function chatDisplayEvents(events: AgentChatEventEnvelope[]): AgentChatEventEnvelope[] {
   events = parentChatEvents(events);
-  return foldedOverAppends(
+  const displayEvents = foldedOverAppends(
     chatDisplayFilterByEvents,
     events,
     (before, append) => {
@@ -1442,4 +1453,9 @@ export function chatDisplayEvents(events: AgentChatEventEnvelope[]): AgentChatEv
     },
     () => filterChatDisplayEvents(events),
   ).display;
+  // Hiding queue notices or lifecycle twins must not forget a trimmed start.
+  if (displayEvents !== events && !liveTurns.has(displayEvents)) {
+    liveTurns.set(displayEvents, { value: liveTurnEdge(events) });
+  }
+  return displayEvents;
 }
