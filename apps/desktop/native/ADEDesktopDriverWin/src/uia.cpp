@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <set>
 #include <wrl/implements.h>
 
 using Microsoft::WRL::ComPtr;
@@ -222,7 +223,10 @@ bool Uia::init(std::string* error) {
                               UIA_IsExpandCollapsePatternAvailablePropertyId,
                               UIA_IsScrollPatternAvailablePropertyId,
                               UIA_ValueValuePropertyId,
-                              UIA_ValueIsReadOnlyPropertyId};
+                              UIA_ValueIsReadOnlyPropertyId,
+                              UIA_IsPasswordPropertyId,
+                              UIA_WindowWindowInteractionStatePropertyId,
+                              UIA_WindowIsModalPropertyId};
   for (PROPERTYID p : props) cache_->AddProperty(p);
   cache_->put_TreeScope(TreeScope_Subtree);
   ComPtr<IUIAutomationCondition> control;
@@ -233,7 +237,7 @@ bool Uia::init(std::string* error) {
 }
 
 void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObservation& obs, int limit,
-               int64_t deadline, int depth, const std::string& needle) {
+               int64_t deadline, int depth, const std::string& needle, bool modalBlocked) {
   if (depth > 60) return;
   if (nowMs() > deadline) {
     obs.truncated = true;
@@ -246,16 +250,18 @@ void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObserva
   el.title = cachedString(e, UIA_NamePropertyId);
   el.label = cachedString(e, UIA_HelpTextPropertyId);
   el.identifier = cachedString(e, UIA_AutomationIdPropertyId);
-  el.enabled = cachedBool(e, UIA_IsEnabledPropertyId);
-  el.focused = cachedBool(e, UIA_HasKeyboardFocusPropertyId);
-  el.hasInvoke = cachedBool(e, UIA_IsInvokePatternAvailablePropertyId);
-  el.hasToggle = cachedBool(e, UIA_IsTogglePatternAvailablePropertyId);
-  el.hasValue = cachedBool(e, UIA_IsValuePatternAvailablePropertyId);
-  el.hasSelect = cachedBool(e, UIA_IsSelectionItemPatternAvailablePropertyId);
-  el.hasExpand = cachedBool(e, UIA_IsExpandCollapsePatternAvailablePropertyId);
-  el.hasScroll = cachedBool(e, UIA_IsScrollPatternAvailablePropertyId);
+  el.modalBlocked = modalBlocked;
+  el.enabled = !modalBlocked && cachedBool(e, UIA_IsEnabledPropertyId);
+  el.focused = !modalBlocked && cachedBool(e, UIA_HasKeyboardFocusPropertyId);
+  el.hasInvoke = !modalBlocked && cachedBool(e, UIA_IsInvokePatternAvailablePropertyId);
+  el.hasToggle = !modalBlocked && cachedBool(e, UIA_IsTogglePatternAvailablePropertyId);
+  el.hasValue = !modalBlocked && cachedBool(e, UIA_IsValuePatternAvailablePropertyId);
+  el.hasSelect = !modalBlocked && cachedBool(e, UIA_IsSelectionItemPatternAvailablePropertyId);
+  el.hasExpand = !modalBlocked && cachedBool(e, UIA_IsExpandCollapsePatternAvailablePropertyId);
+  el.hasScroll = !modalBlocked && cachedBool(e, UIA_IsScrollPatternAvailablePropertyId);
+  const bool isPassword = cachedBool(e, UIA_IsPasswordPropertyId);
   if (el.hasValue) {
-    el.value = cachedString(e, UIA_ValueValuePropertyId);
+    if (!isPassword) el.value = cachedString(e, UIA_ValueValuePropertyId);
     el.valueReadOnly = cachedBool(e, UIA_ValueIsReadOnlyPropertyId);
   }
   if (el.hasInvoke) el.actions.push_back("Invoke");
@@ -292,11 +298,34 @@ void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObserva
   if (FAILED(e->GetCachedChildren(&children)) || !children) return;
   int count = 0;
   children->get_Length(&count);
+  // Long lists (>100 items): walk on-screen children before off-screen ones so
+  // element limits and time budgets are spent on visible rows first.
+  if (count > 100) {
+    std::vector<ComPtr<IUIAutomationElement>> visibleChildren;
+    std::vector<ComPtr<IUIAutomationElement>> offscreenChildren;
+    visibleChildren.reserve(64);
+    for (int i = 0; i < count; ++i) {
+      ComPtr<IUIAutomationElement> child;
+      if (SUCCEEDED(children->GetElement(i, &child)) && child) {
+        if (!cachedBool(child.Get(), UIA_IsOffscreenPropertyId)) visibleChildren.push_back(child);
+        else offscreenChildren.push_back(child);
+      }
+    }
+    for (const auto& child : visibleChildren) {
+      if (obs.truncatedReason == "timeout") break;
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked);
+    }
+    for (const auto& child : offscreenChildren) {
+      if (obs.truncatedReason == "timeout") break;
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked);
+    }
+    return;
+  }
   for (int i = 0; i < count; ++i) {
     if (obs.truncatedReason == "timeout") break;
     ComPtr<IUIAutomationElement> child;
     if (SUCCEEDED(children->GetElement(i, &child)) && child) {
-      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle);
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle, modalBlocked);
     }
   }
 }
@@ -309,6 +338,14 @@ UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int 
   obs.id = id;
   int64_t start = nowMs();
   int64_t deadline = start + budgetMs;
+  struct CachedWindow {
+    const WinInfo* info = nullptr;
+    ComPtr<IUIAutomationElement> cached;
+    bool isModal = false;
+    bool interactionBlocked = false;
+  };
+  std::vector<CachedWindow> ready;
+  std::set<DWORD> modalPids;
   for (const auto& w : windows) {
     if (w.minimized) continue;
     if (nowMs() > deadline) {
@@ -328,7 +365,27 @@ UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int 
       continue;
     }
     if (nowMs() - before > 3000) obs.stalledApps.push_back(narrow(w.appName));
-    walk(cached.Get(), -1, w.hwnd, obs, limit, deadline, 0, needle);
+    const bool isModal = cachedBool(cached.Get(), UIA_WindowIsModalPropertyId);
+    const int interactionState = cachedInt(cached.Get(), UIA_WindowWindowInteractionStatePropertyId);
+    const bool interactionBlocked = interactionState == WindowInteractionState_BlockedByModalWindow;
+    if (isModal && w.pid != 0) modalPids.insert(w.pid);
+    ready.push_back({&w, cached, isModal, interactionBlocked});
+  }
+  for (const auto& entry : ready) {
+    if (nowMs() > deadline) {
+      obs.truncated = true;
+      obs.truncatedReason = "timeout";
+      break;
+    }
+    const WinInfo& w = *entry.info;
+    // Windows controls under a modal dialog still report UIA IsEnabled=true
+    // unless we check Win32 IsWindowEnabled + UIA BlockedByModalWindow (e2e #2818).
+    const bool modalBlocked = !entry.isModal && (
+      entry.interactionBlocked ||
+      !IsWindowEnabled(w.hwnd) ||
+      (w.pid != 0 && modalPids.count(w.pid) > 0)
+    );
+    walk(entry.cached.Get(), -1, w.hwnd, obs, limit, deadline, 0, needle, modalBlocked);
   }
   obs.walkMs = static_cast<int>(nowMs() - start);
   return obs;
@@ -436,7 +493,7 @@ static HRESULT settled(HRESULT hr) {
 }
 
 bool Uia::invoke(const UiaElement& e) {
-  if (!e.element) return false;
+  if (!e.element || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return false;
   ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
   if (e.hasInvoke) {
     ComPtr<IUIAutomationInvokePattern> p;
@@ -472,7 +529,7 @@ bool Uia::invoke(const UiaElement& e) {
 }
 
 bool Uia::setValue(const UiaElement& e, const std::wstring& value) {
-  if (!e.element || !e.hasValue) return false;
+  if (!e.element || !e.hasValue || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return false;
   ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
   ComPtr<IUIAutomationValuePattern> p;
   if (FAILED(e.element->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&p))) || !p) return false;
@@ -484,7 +541,7 @@ bool Uia::setValue(const UiaElement& e, const std::wstring& value) {
 }
 
 bool Uia::appendValue(const UiaElement& e, const std::wstring& text, bool clear) {
-  if (!e.element || !e.hasValue) return false;
+  if (!e.element || !e.hasValue || e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) return false;
   ForegroundShield shield(shieldForeground_ ? e.window : nullptr);
   ComPtr<IUIAutomationValuePattern> p;
   if (FAILED(e.element->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&p))) || !p) return false;

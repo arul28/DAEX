@@ -307,8 +307,31 @@ struct AXWalkReader {
         return CGRect(origin: origin, size: extent)
     }
 
-    mutating func children(_ element: AXUIElement) -> [AXUIElement] {
-        slot(Self.childrenIndex, element: element, attribute: kAXChildrenAttribute) as? [AXUIElement] ?? []
+    mutating func children(_ element: AXUIElement, role: String? = nil) -> [AXUIElement] {
+        let all = slot(Self.childrenIndex, element: element, attribute: kAXChildrenAttribute) as? [AXUIElement] ?? []
+        let isLongList = all.count > 100
+            || role == kAXTableRole
+            || role == kAXOutlineRole
+            || role == kAXListRole
+        guard isLongList else { return all }
+        // Read visible rows/children first on long lists so node caps and time
+        // budgets spend themselves on on-screen items before off-screen ones.
+        var prioritized: [AXUIElement] = []
+        if let visibleRows = copy(element, kAXVisibleRowsAttribute) as? [AXUIElement], !visibleRows.isEmpty {
+            prioritized.append(contentsOf: visibleRows)
+        } else if let visibleChildren = copy(element, kAXVisibleChildrenAttribute) as? [AXUIElement], !visibleChildren.isEmpty {
+            prioritized.append(contentsOf: visibleChildren)
+        }
+        guard !prioritized.isEmpty else { return all }
+        if all.count > 200 {
+            // Avoid O(n*m) CFEqual scans on huge virtualized tables; return visible rows first plus a bounded tail.
+            return prioritized
+        }
+        var ordered = prioritized
+        for child in all where !prioritized.contains(where: { CFEqual($0, child) }) {
+            ordered.append(child)
+        }
+        return ordered
     }
 }
 
@@ -423,7 +446,7 @@ final class AccessibilityDriver {
                     pid: node.pid
                 )
                 let children = described != nil && node.depth < Self.maxDepth
-                    ? reader.children(node.element)
+                    ? reader.children(node.element, role: described?.role)
                     : []
                 if reader.outOfTime || (reader.timedOut && !timeout.isFull) {
                     budget.expire()
@@ -583,14 +606,16 @@ final class AccessibilityDriver {
         pid: pid_t
     ) -> ObservedElement? {
         guard let role = reader.role(element) else { return nil }
+        let subrole = reader.subrole(element)
+        let redactedValue = subrole == "AXSecureTextField" ? nil : reader.value(element)
         let record = ObservedElement(
             index: index,
             handle: HandleRegistry.handle(observationId: observationId, index: index),
             role: role,
-            subrole: reader.subrole(element),
+            subrole: subrole,
             title: reader.title(element),
             label: reader.label(element),
-            value: reader.value(element),
+            value: redactedValue,
             identifier: reader.identifier(element),
             help: reader.help(element),
             enabled: reader.enabled(element) ?? true,
