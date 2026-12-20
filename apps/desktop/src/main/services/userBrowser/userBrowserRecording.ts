@@ -14,6 +14,7 @@ import { isRecord, stringOrNull } from "../../../shared/agentObservationNormaliz
 import {
   DEMO_RAW_FILE_EXTENSION,
   type DemoEngine,
+  type DemoTrackEventKind,
 } from "../../../shared/demoVideo/demoContract";
 import { demoProofSentence, recordingStopSentence } from "../../../shared/demoVideo/demoProofText";
 import {
@@ -92,6 +93,8 @@ type ActiveRecording = {
   maxDurationMs: number;
   page: CdpCommandChannel;
   unsubscribeFrame: () => void;
+  unsubscribeLoadStart: () => void;
+  unsubscribeLoadEnd: () => void;
   stopLimitWatch: () => void;
   capTimer: ReturnType<typeof setTimeout> | null;
   finishing: Promise<FinishedRecording> | null;
@@ -163,8 +166,10 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
   });
 
   const activeByChat = new Map<string, ActiveRecording>();
-  const startingByChat = new Set<string>();
+  const startingByChat = new Map<string, { aborted: boolean }>();
+  const stoppingByChat = new Map<string, Promise<FinishedRecording>>();
   const uncollectedByChat = new Map<string, FinishedRecording>();
+  let disposed = false;
 
   const pushJpegFrame = (
     trackKey: string,
@@ -213,6 +218,8 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
     }
     entry.stopLimitWatch();
     entry.unsubscribeFrame();
+    entry.unsubscribeLoadStart();
+    entry.unsubscribeLoadEnd();
   };
 
   const finishRecording = (
@@ -236,20 +243,31 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
         throw error;
       }
 
+      if (stopped.firstFrameAtMs != null) {
+        demoTrackRegistry.markFirstFrame(entry.trackKey, stopped.firstFrameAtMs);
+      }
       const track = demoTrackRegistry.end(entry.trackKey, {
         durationSeconds: Math.max(0, stopped.durationMs / 1000),
       });
 
+      const rawFilePath = stopped.rawPath ?? stopped.filePath;
       const plain = plainOverride ?? entry.plain;
-      const produced = await produceDemoVideo({
-        rawPath: stopped.rawPath ?? stopped.filePath,
-        outputPath: entry.finalPath,
-        track,
-        plain,
-        engines: engineSet.engines(),
-        missingEngineReason: engineSet.missingEngineReason?.() ?? null,
-        logger: deps.logger,
-      });
+      let produced;
+      try {
+        produced = await produceDemoVideo({
+          rawPath: rawFilePath,
+          outputPath: entry.finalPath,
+          track,
+          plain,
+          engines: engineSet.engines(),
+          missingEngineReason: engineSet.missingEngineReason?.() ?? null,
+          logger: deps.logger,
+        });
+      } catch (error) {
+        // `.aderaw` cannot be played directly; never leave an orphaned raw file on disk.
+        await fs.promises.rm(rawFilePath, { force: true }).catch(() => {});
+        throw error;
+      }
 
       const lengths = demoLengths(produced.metadata);
       const durationMs = lengths.durationMs > 0 ? lengths.durationMs : stopped.durationMs;
@@ -325,6 +343,13 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
       return finished;
     })();
     entry.finishing = run;
+    stoppingByChat.set(entry.chatSessionId, run);
+    const forget = (): void => {
+      if (stoppingByChat.get(entry.chatSessionId) === run) {
+        stoppingByChat.delete(entry.chatSessionId);
+      }
+    };
+    run.then(forget, forget);
     return run;
   };
 
@@ -332,6 +357,9 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
     target: UserBrowserRecordingTarget,
     input: BuiltInBrowserStartRecordingArgs & { keepIdle?: boolean | null; maxSeconds?: number | null; laneId?: string | null } = {},
   ): Promise<BuiltInBrowserStartRecordingResult> => {
+    if (disposed) {
+      throw new Error("The browser recording controller has been disposed.");
+    }
     if (activeByChat.has(target.chatSessionId) || startingByChat.has(target.chatSessionId)) {
       throw new Error(`Browser tab ${target.targetId} is already recording. Stop the current recording first.`);
     }
@@ -343,8 +371,13 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
       ? Math.min(recordingCapMsFor(requestedMaxSeconds), BUILT_IN_BROWSER_MAX_RECORDING_MS)
       : BUILT_IN_BROWSER_MAX_RECORDING_MS;
 
-    startingByChat.add(target.chatSessionId);
-    uncollectedByChat.delete(target.chatSessionId);
+    const startToken = { aborted: false };
+    startingByChat.set(target.chatSessionId, startToken);
+    const checkAborted = (): void => {
+      if (startToken.aborted || disposed) {
+        throw new Error(`Browser recording for tab ${target.targetId} was cancelled while starting.`);
+      }
+    };
 
     const recordingId = `rec-${Date.now()}-${randomUUID()}`;
     const trackKey = userBrowserRecordingKey(target.chatSessionId, recordingId);
@@ -356,9 +389,13 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
     }
 
     let unsubscribeFrame: (() => void) | null = null;
+    let unsubscribeLoadStart: (() => void) | null = null;
+    let unsubscribeLoadEnd: (() => void) | null = null;
     let recorderStarted = false;
     try {
+      checkAborted();
       await target.ensurePageEnabled();
+      checkAborted();
       demoTrackRegistry.begin(trackKey, {
         surface: "browser",
         chatSessionId: target.chatSessionId,
@@ -367,6 +404,7 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
       await fs.promises.mkdir(path.dirname(rawPath), { recursive: true });
       const started = await recorder.start({ key: trackKey, filePath: rawPath, fps, keepIdle: true });
       recorderStarted = true;
+      checkAborted();
       engineSet.prepare?.();
 
       unsubscribeFrame = target.page.on("Page.screencastFrame", (params) => {
@@ -380,17 +418,25 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
         const meta = isRecord(params.metadata) ? params.metadata : undefined;
         pushJpegFrame(trackKey, target, data, meta as { deviceWidth?: number; deviceHeight?: number; pageScaleFactor?: number; timestamp?: number });
       });
+      unsubscribeLoadStart = target.page.on("Page.frameStartedLoading", () => {
+        demoTrackRegistry.noteLoad(trackKey, "start");
+      });
+      unsubscribeLoadEnd = target.page.on("Page.frameStoppedLoading", () => {
+        demoTrackRegistry.noteLoad(trackKey, "end");
+      });
 
       // Seed the first frame immediately so static pages never end with 0 frames.
       const seed = await withTimeout(
         target.page.send<{ data?: string }>("Page.captureScreenshot", { format: "jpeg", quality: SCREENCAST_PARAMS.quality }).catch(() => null),
         5_000,
       ).catch(() => null);
+      checkAborted();
       if (seed && typeof seed.data === "string" && seed.data.length > 0) {
         pushJpegFrame(trackKey, target, seed.data);
       }
 
       await target.page.send("Page.startScreencast", SCREENCAST_PARAMS);
+      checkAborted();
 
       const startedAt = nowIso();
       const entry: ActiveRecording = {
@@ -408,6 +454,8 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
         maxDurationMs,
         page: target.page,
         unsubscribeFrame,
+        unsubscribeLoadStart,
+        unsubscribeLoadEnd,
         stopLimitWatch: () => {},
         capTimer: null,
         finishing: null,
@@ -439,6 +487,7 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
       }, maxDurationMs);
       entry.capTimer.unref?.();
 
+      uncollectedByChat.delete(target.chatSessionId);
       activeByChat.set(target.chatSessionId, entry);
       const recording = { startedAt, fps };
       return {
@@ -448,12 +497,16 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
       };
     } catch (error) {
       unsubscribeFrame?.();
+      unsubscribeLoadStart?.();
+      unsubscribeLoadEnd?.();
       if (recorderStarted) recorder.cancel?.(trackKey);
       demoTrackRegistry.discard(trackKey);
       void target.page.send("Page.stopScreencast").catch(() => {});
       throw error;
     } finally {
-      startingByChat.delete(target.chatSessionId);
+      if (startingByChat.get(target.chatSessionId) === startToken) {
+        startingByChat.delete(target.chatSessionId);
+      }
     }
   };
 
@@ -463,6 +516,15 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
   ): Promise<BuiltInBrowserStopRecordingResult> => {
     const entry = activeByChat.get(target.chatSessionId);
     if (!entry) {
+      const inFlight = stoppingByChat.get(target.chatSessionId);
+      if (inFlight) {
+        const finished = await inFlight;
+        uncollectedByChat.delete(target.chatSessionId);
+        return {
+          ...finished,
+          status: buildAttachedBrowserStatus(target, deps.projectRoot, null),
+        };
+      }
       const uncollected = uncollectedByChat.get(target.chatSessionId);
       if (uncollected) {
         uncollectedByChat.delete(target.chatSessionId);
@@ -484,7 +546,30 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
     };
   };
 
+  const noteAction = (chatSessionId: string, method: string): void => {
+    const entry = activeByChat.get(chatSessionId);
+    if (!entry) return;
+    const kindMap: Record<string, DemoTrackEventKind> = {
+      click: "click",
+      hover: "hover",
+      typeText: "type",
+      fill: "type",
+      clear: "type",
+      dispatchKey: "key",
+      scroll: "scroll",
+      navigate: "navigate",
+      reload: "navigate",
+      goBack: "navigate",
+      goForward: "navigate",
+    };
+    const kind = kindMap[method];
+    if (!kind) return;
+    demoTrackRegistry.note(entry.trackKey, { kind, by: "agent" });
+  };
+
   const abortForChat = (chatSessionId: string): void => {
+    const starting = startingByChat.get(chatSessionId);
+    if (starting) starting.aborted = true;
     uncollectedByChat.delete(chatSessionId);
     const entry = activeByChat.get(chatSessionId);
     if (!entry) return;
@@ -498,6 +583,10 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
   };
 
   const dispose = (): void => {
+    disposed = true;
+    for (const token of startingByChat.values()) {
+      token.aborted = true;
+    }
     for (const chatSessionId of [...activeByChat.keys()]) {
       abortForChat(chatSessionId);
     }
@@ -508,6 +597,7 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
   return {
     startRecording,
     stopRecording,
+    noteAction,
     abortForChat,
     isRecording: (chatSessionId: string): boolean => activeByChat.has(chatSessionId),
     dispose,

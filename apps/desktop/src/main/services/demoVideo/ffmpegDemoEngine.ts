@@ -56,6 +56,7 @@ import {
   DEMO_ANALYSIS_THUMBNAIL_LONG_SIDE,
   DEMO_POINTER_POLYGON,
   DEMO_RAW_FILE_EXTENSION,
+  DEMO_RAW_KIND_JPEG,
   RECORDING_MAX_MS,
 } from "../../../shared/demoVideo/demoContract";
 import type { Logger } from "../logging/logger";
@@ -67,6 +68,7 @@ import { getPinnedToolStatus, resolvePinnedTool } from "../../../../../ade-cli/s
 import { pinnedToolDownload } from "../../../../../ade-cli/src/services/tools/onDemand";
 import { ffmpegContactSheet } from "./ffmpegContactSheet";
 import { isStuckMediaProcessError, stopMediaChild } from "./demoChildStop";
+import { createDemoRawWriter } from "./demoRawFormat";
 import { findDemoRawRecordIndexAtTime, inspectDemoRaw, readDemoRawPayload, type DemoRawInspection } from "./demoRawReader";
 import { BRAND } from "../../../shared/brand";
 
@@ -357,38 +359,36 @@ export function createFfmpegDemoEngine(deps: FfmpegDemoEngineDeps): DemoEngine {
         const plan = request.plan;
         const fps = plan.output.fps;
         const isRaw = path.extname(request.input).toLowerCase() === DEMO_RAW_FILE_EXTENSION;
-        const raw = isRaw ? await inspectDemoRaw(request.input) : null;
+        let raw = isRaw ? await inspectDemoRaw(request.input) : null;
+        let rawFilePath = request.input;
+        if (raw?.kind === "h264") {
+          // Decode Annex-B access units to a scratch JPEG `.aderaw` carrying
+          // each access unit's exact `.aderaw` timestamp so VFR source timing
+          // is preserved identically to `analyze` and `plan.segments`.
+          const decodedPath = path.join(scratch, "decoded-h264.aderaw");
+          await transcodeH264DemoRawToTimedJpeg({
+            ffmpegPath: tools.ffmpegPath,
+            inputPath: request.input,
+            raw,
+            outputPath: decodedPath,
+            timeoutMs: renderTimeoutMs(plan),
+            signal: options?.signal,
+            logger,
+          });
+          rawFilePath = decodedPath;
+          raw = await inspectDemoRaw(decodedPath);
+        }
         const isPreSegmentedJpeg = raw?.kind === "jpeg";
 
         let inputArgs: string[];
         let onStdin: ((stdin: Writable) => Promise<void>) | undefined;
         if (isPreSegmentedJpeg && raw) {
+          const jpegRaw = raw;
+          const jpegPath = rawFilePath;
           inputArgs = ["-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", String(fps), "-i", "pipe:0"];
           onStdin = async (stdin) => {
-            await streamSegmentedDemoRawJpeg(request.input, raw, plan, stdin, options?.signal);
+            await streamSegmentedDemoRawJpeg(jpegPath, jpegRaw, plan, stdin, options?.signal);
           };
-        } else if (raw?.kind === "h264") {
-          const remuxed = path.join(scratch, "source-h264.mp4");
-          const avgFps = raw.durationSeconds > 0 && raw.frameCount > 1
-            ? Math.max(1, Math.min(120, raw.frameCount / raw.durationSeconds))
-            : Math.max(1, fps);
-          await runFfmpeg({
-            binaryPath: tools.ffmpegPath,
-            args: [
-              "-hide_banner", "-loglevel", "error", "-y",
-              "-f", "h264", "-framerate", n(avgFps), "-i", "pipe:0",
-              "-c:v", "copy",
-              remuxed,
-            ],
-            timeoutMs: renderTimeoutMs(plan),
-            signal: options?.signal,
-            logger,
-            label: "remux-h264",
-            onStdin: async (stdin) => {
-              await streamAllDemoRawRecords(request.input, raw, stdin, options?.signal);
-            },
-          });
-          inputArgs = ["-nostdin", "-i", remuxed];
         } else {
           inputArgs = ["-nostdin", "-i", request.input];
         }
@@ -1056,6 +1056,71 @@ async function streamAllDemoRawRecords(
     }
   } finally {
     await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Decodes an H.264 Annex-B `.aderaw` into a scratch JPEG `.aderaw` pairing
+ * each decoded picture 1-to-1 with its original `.aderaw` timestamp so VFR
+ * timing is preserved exactly for segmented rendering.
+ */
+async function transcodeH264DemoRawToTimedJpeg(args: {
+  ffmpegPath: string;
+  inputPath: string;
+  raw: DemoRawInspection;
+  outputPath: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  logger: Logger | null;
+}): Promise<void> {
+  const writer = await createDemoRawWriter(args.outputPath);
+  let pending: Buffer = Buffer.alloc(0);
+  let frameIndex = 0;
+  const emitJpeg = (jpeg: Buffer): void => {
+    const t = frameIndex < args.raw.records.length
+      ? args.raw.records[frameIndex]!.t
+      : args.raw.durationSeconds;
+    frameIndex += 1;
+    writer.append(DEMO_RAW_KIND_JPEG, t, jpeg);
+  };
+  try {
+    await runFfmpeg({
+      binaryPath: args.ffmpegPath,
+      args: [
+        "-hide_banner", "-loglevel", "error",
+        "-f", "h264", "-i", "pipe:0",
+        "-an",
+        "-fps_mode", "passthrough",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1",
+      ],
+      timeoutMs: args.timeoutMs,
+      signal: args.signal,
+      logger: args.logger,
+      label: "decode-h264",
+      onStdin: async (stdin) => {
+        await streamAllDemoRawRecords(args.inputPath, args.raw, stdin, args.signal);
+      },
+      onStdout: (chunk) => {
+        pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+        // Split concatenated JPEG frames on SOI (FF D8) .. EOI (FF D9).
+        while (pending.length >= 4) {
+          const soi = pending.indexOf(Buffer.from([0xff, 0xd8]));
+          if (soi < 0) {
+            pending = Buffer.alloc(0);
+            break;
+          }
+          if (soi > 0) pending = pending.subarray(soi);
+          const eoi = pending.indexOf(Buffer.from([0xff, 0xd9]), 2);
+          if (eoi < 0) break;
+          emitJpeg(Buffer.from(pending.subarray(0, eoi + 2)));
+          pending = pending.subarray(eoi + 2);
+        }
+      },
+    });
+    await writer.close();
+  } catch (error) {
+    await writer.discard();
+    throw error;
   }
 }
 

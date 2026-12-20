@@ -550,6 +550,9 @@ export function createHeadlessScenePreviewer(deps: HeadlessScenePreviewDeps): He
   };
 
   const renderWithHardDeadline = async (request: ScenePreviewRequest): Promise<ScenePreviewResult> => {
+    if (disposed) {
+      throw new Error("The headless scene previewer has been disposed.");
+    }
     const hardDeadlineMs = deps.hardDeadlineMs ?? PREVIEW_HARD_DEADLINE_MS;
     const holder: { child: ChildProcess | null; client: CdpClient | null; aborted: boolean } = {
       child: null,

@@ -1006,6 +1006,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       if (held) throw new UserBrowserAttachError(held);
     }
     try {
+      recordingController.noteAction(attachment.chatSessionId, method);
       const result = await handler(attachment, engineArgs(record), record);
       rememberPage(attachment, result);
       return isRecord(result) ? { ...result, userBrowserTarget: target } : result;
