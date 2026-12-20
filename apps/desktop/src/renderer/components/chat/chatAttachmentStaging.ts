@@ -24,13 +24,10 @@ export type AttachmentStagingPlan =
 /**
  * How ONE file is staged, given what the destination machine supports.
  *
- * The machine-level answer (`mode`) is necessary but not sufficient: a host may
- * accept a 50 MB streamed upload while this particular file has no path to
- * stream. Three things force the bytes path even on a capable machine:
+ * A native copy or stream needs a disk path. A web host that accepts
+ * chunks can stage a File directly. Other cases use the bytes path:
  *
- * - **No source path.** A clipboard paste is bytes in memory and nothing else.
- *   So is every file in the hosted web client, where `webUtils` does not exist
- *   and `getDroppedPath` returns "". There is no file on disk to point at.
+ * - **No source path or chunk support.** Clipboard bytes or a legacy browser upload.
  * - **Conversion.** A HEIC photo is decoded to JPEG in the renderer first, so
  *   what gets staged is a buffer this process produced, not the file the user
  *   picked.

@@ -3975,13 +3975,12 @@ function AgentChatComposerImpl({
     && draft.trim().length > 0;
 
   // ── Voice dictation ──────────────────────────────────────────────────────
-  const voiceInputEnabled = useAppStore((s) => s.voiceInputEnabled);
+  const webVoice = isWebClientMode();
+  const voiceInputEnabled = useAppStore((s) => s.voiceInputEnabled) && !webVoice;
   const voiceModelInstalled = useVoiceModelInstalled(voiceInputEnabled);
   const [voiceError, setVoiceError] = useState<string | null>(null);
-  // Codex voice: a voice layer on any chat, carried by the user's Codex
-  // (ChatGPT) sign-in. Shown when enabled in Settings and Codex is signed in;
-  // the full composer only, not grid tiles or parallel launches. Desktop only
-  // for now: the web client has no path to the brain's voice host.
+  // Web calls use managed voice on a compatible pinned host. The desktop
+  // also supports Codex and personal Gemini keys.
   const codexVoicePreferences = useAppStore((s) => s.codexVoice);
   // Voice runs on the chat machine's brain and Codex sign-in, not this window's.
   // The chat-scope pin is null when the chat is on the tab's machine, which
@@ -3997,7 +3996,6 @@ function AgentChatComposerImpl({
   chatRuntimePinRef.current = chatRuntimePin;
   const chatRuntimePinKey = chatRuntimePin?.key ?? null;
   const voicePin = projectChatPane ? chatRuntimePin : chatPaneScope?.agentChat.codex.voiceSettingsPin;
-  const webVoice = isWebClientMode();
   const managedHost = !webVoice || Boolean(projectChatPane && voicePin && [
     "chat.startGeminiVoice", "chat.executeGeminiVoiceTool", "chat.syncGeminiVoiceState", "chat.stopGeminiVoice",
   ].every((action) => checkWebHostActionSupport(action, voicePin).supported === true));

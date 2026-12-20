@@ -2865,6 +2865,16 @@ function subtractSentDraftItems<T>(
   return { next, changed };
 }
 
+function cloudAttachmentLimitMessage(files: readonly AgentChatFileRef[]): string | null {
+  for (const file of files) {
+    const source = draftAttachmentSource(file.path);
+    if (source?.kind === "browser" && source.file.size > CLOUD_LAUNCH_MAX_FILE_BYTES) {
+      return `Remove "${source.filename}" before starting ${BRAND.CLOUD_NAME}. Each file must be 25 MiB or smaller.`;
+    }
+  }
+  return null;
+}
+
 function subtractSentDraftAttachments(
   current: readonly AgentChatFileRef[],
   currentDraftIds: readonly string[],
@@ -17814,12 +17824,10 @@ function AgentChatPaneContent({
       return false;
     }
     const prepared = prepareDraftLaunch(snapshot);
-    for (const file of prepared.selectedAttachments) {
-      const source = draftAttachmentSource(file.path);
-      if (source?.kind === "browser" && source.file.size > CLOUD_LAUNCH_MAX_FILE_BYTES) {
-        setError({ message: `Remove "${source.filename}" before starting ${BRAND.CLOUD_NAME}. Each file must be 25 MiB or smaller.`, kind: "status" });
-        return false;
-      }
+    const sizeWarning = cloudAttachmentLimitMessage(prepared.selectedAttachments);
+    if (sizeWarning) {
+      setError({ message: sizeWarning, kind: "status" });
+      return false;
     }
     // DAEX Web keeps held attachments only in memory: catch evicted held files before clearing the composer.
     const missingHeld = prepared.selectedAttachments.find(
@@ -24594,6 +24602,8 @@ function AgentChatPaneContent({
       ? detachedLiveEventsBySessionRef.current[selectedSessionId] ?? EMPTY_CHAT_EVENTS
       : selectedEvents);
   }, [selectedSessionId, renderedSessionId, selectedEvents, selectedDetachedFromTail, detachedHandBackVersion]);
+  const cloudSizeWarning = !selectedSessionId && adeCloudMode
+    ? cloudAttachmentLimitMessage(attachments) : null;
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
@@ -24603,7 +24613,7 @@ function AgentChatPaneContent({
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
-    if (!handBackHold && !cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote) return providerSignInSlot;
+    if (!cloudSizeWarning && !handBackHold && !cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote) return providerSignInSlot;
     return (
       <>
         {providerSignInSlot}
@@ -24612,12 +24622,13 @@ function AgentChatPaneContent({
         ) : null}
         {tierRequests}
         {cloudTray}
+        {cloudSizeWarning ? <div role="alert" className="px-3 py-2 text-xs text-fg">{cloudSizeWarning}</div> : null}
         {laneStatus}
         {freeModelsNote}
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
+  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same
