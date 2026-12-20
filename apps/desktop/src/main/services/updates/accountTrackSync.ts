@@ -1,5 +1,9 @@
 import { BRAND } from "../../../shared/brand";
-import { captureError } from "../../../shared/sentry/capture";
+import {
+  classifyRemoteUpdateTransportFailure,
+  describeFetchTransportFailure,
+} from "../../../shared/fetchTransportFailure";
+import { captureError, sendSentryLog } from "../../../shared/sentry/capture";
 import {
   setTrafficCopAccountTrack,
   type TrafficCopAuthContext,
@@ -142,11 +146,21 @@ export async function switchDesktopUpdateTrack(args: {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       args.logger.warn("autoUpdate.account_track_update_failed", { track: target, error: message });
-      captureError(error, {
-        level: "warning",
-        tags: { area: "auto_update", step: "account_track_switch" },
-        fingerprint: ["auto_update", "account_track_switch_failed"],
-      });
+      const transportKind = classifyRemoteUpdateTransportFailure(error, accountContext.baseUrl);
+      if (transportKind) {
+        sendSentryLog("warn", "auto_update.remote_transport_failure", {
+          area: "auto_update",
+          step: "account_track_switch",
+          kind: transportKind,
+          code: describeFetchTransportFailure(error) ?? transportKind,
+        });
+      } else {
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "account_track_switch" },
+          fingerprint: ["auto_update", "account_track_switch_failed"],
+        });
+      }
       return {
         ok: false,
         target,

@@ -2,8 +2,12 @@ import os from "node:os";
 
 import { readDesktopUpdateInstallMode } from "../../../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { checkTrackSwitch } from "../../../../desktop/src/main/services/updates/trackSwitchGuard";
+import {
+  classifyRemoteUpdateTransportFailure,
+  describeFetchTransportFailure,
+} from "../../../../desktop/src/shared/fetchTransportFailure";
 import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
-import { captureError } from "../../../../desktop/src/shared/sentry/capture";
+import { captureError, sendSentryLog } from "../../../../desktop/src/shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../../desktop/src/shared/sentry/scrub";
 import {
   fetchTrafficCopFeedManifestJson,
@@ -479,12 +483,22 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       deps.logger?.warn("brainQuietAutoUpdate.policy_fetch_failed", {
         error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
       });
-      captureError(error, {
-        handled: true,
-        level: "warning",
-        tags: { area: "auto_update", step: "brain_quiet_policy_fetch" },
-        fingerprint: ["auto_update", "brain_quiet_policy_fetch_failed"],
-      });
+      const transportKind = classifyRemoteUpdateTransportFailure(error, baseUrl);
+      if (transportKind) {
+        sendSentryLog("warn", "auto_update.remote_transport_failure", {
+          area: "auto_update",
+          step: "brain_quiet_policy_fetch",
+          kind: transportKind,
+          code: describeFetchTransportFailure(error) ?? transportKind,
+        });
+      } else {
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          tags: { area: "auto_update", step: "brain_quiet_policy_fetch" },
+          fingerprint: ["auto_update", "brain_quiet_policy_fetch_failed"],
+        });
+      }
       return { policy: null, auth, baseUrl, effectiveTrack: localSelected, crossTrackPendingPersist: false };
     }
   };
@@ -510,12 +524,22 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
             track: args.track,
             error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
           });
-          captureError(error, {
-            handled: true,
-            level: "warning",
-            tags: { area: "auto_update", step: "brain_quiet_traffic_cop_fallback" },
-            fingerprint: ["auto_update", "brain_quiet_traffic_cop_fallback"],
-          });
+          const transportKind = classifyRemoteUpdateTransportFailure(error, args.baseUrl);
+          if (transportKind) {
+            sendSentryLog("warn", "auto_update.remote_transport_failure", {
+              area: "auto_update",
+              step: "brain_quiet_traffic_cop_fallback",
+              kind: transportKind,
+              code: describeFetchTransportFailure(error) ?? transportKind,
+            });
+          } else {
+            captureError(error, {
+              handled: true,
+              level: "warning",
+              tags: { area: "auto_update", step: "brain_quiet_traffic_cop_fallback" },
+              fingerprint: ["auto_update", "brain_quiet_traffic_cop_fallback"],
+            });
+          }
         },
       });
       if (resolved.kind === "halted") return { kind: "blocked", reason: "halted" };
@@ -829,12 +853,22 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       quietFirstSeen = null;
       const reason = scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200);
       deps.logger?.warn("brainQuietAutoUpdate.apply_threw", { version: manifest.version, error: reason });
-      captureError(error, {
-        handled: true,
-        level: "warning",
-        tags: { area: "auto_update", step: "brain_quiet_auto_update" },
-        fingerprint: ["auto_update", "brain_quiet_auto_update_threw"],
-      });
+      const transportKind = classifyRemoteUpdateTransportFailure(error, null);
+      if (transportKind) {
+        sendSentryLog("warn", "auto_update.remote_transport_failure", {
+          area: "auto_update",
+          step: "brain_quiet_auto_update",
+          kind: transportKind,
+          code: describeFetchTransportFailure(error) ?? transportKind,
+        });
+      } else {
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          tags: { area: "auto_update", step: "brain_quiet_auto_update" },
+          fingerprint: ["auto_update", "brain_quiet_auto_update_threw"],
+        });
+      }
       emitAnalytics("failed");
       return { status: "failed", version: manifest.version, reason };
     }

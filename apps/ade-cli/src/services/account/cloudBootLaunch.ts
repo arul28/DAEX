@@ -62,7 +62,10 @@ import type { CloudProvider } from "../../../../desktop/src/main/services/adeClo
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "../cloudChats/cloudAttachmentFiles";
-import { readCloudLaunchFileIntents } from "../../../../desktop/src/shared/cloudLaneLaunch";
+import {
+  readCloudLaunchFileIntents,
+  readCloudLaunchUploadedFiles,
+} from "../../../../desktop/src/shared/cloudLaneLaunch";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type {
@@ -747,7 +750,10 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       : null;
     try {
       const fallbackIntents = readCloudLaunchFileIntents(request.launch);
-      const launchFiles = (request.chat?.attachments ?? []).map((file, index) => (
+      const rawLaunchFiles = request.chat?.attachments?.length
+        ? request.chat.attachments
+        : readCloudLaunchUploadedFiles(request.launch);
+      const launchFiles = rawLaunchFiles.map((file, index) => (
         file.intent === "user_prompt" || fallbackIntents[index] !== "user_prompt"
           ? file
           : { ...file, intent: "user_prompt" as const }

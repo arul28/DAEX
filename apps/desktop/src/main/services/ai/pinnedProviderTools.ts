@@ -19,6 +19,9 @@
 import {
   pinnedToolDownload,
   pinnedToolFetchAllowed,
+  pinnedToolFetchInFlight,
+  pinnedToolFetchProgress,
+  pinnedToolLastFailure,
   registerDeletedPinFallback,
   retryPinnedToolDownload,
   warnPinnedToolFetch,
@@ -30,7 +33,11 @@ import {
   type PinnedToolState,
   type PinnedToolStatus,
 } from "../../../../../ade-cli/src/services/tools/pinnedTool";
-import type { ToolErrorKind } from "../../../../../ade-cli/src/services/tools/errors";
+import {
+  findToolTargetPin,
+  isToolError,
+  loadToolsManifest,
+} from "../../../../../ade-cli/src/services/tools";
 import { markExpected } from "../../../shared/expectedError";
 import { ACP_PROVIDER_IDS, ACP_PROVIDER_METADATA, type AcpProviderId } from "../../../shared/acpProviderMetadata";
 import type { MuseBinaryStatus } from "../../../shared/museBinary";
@@ -119,6 +126,8 @@ function capitalized(label: string): string {
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
+type ToolErrorKind = NonNullable<PinnedToolStatus["errorKind"]>;
+
 const ERROR_KIND_WORDS: Readonly<Partial<Record<ToolErrorKind, string>>> = {
   network: "the download failed",
   integrity: `the download did not match ${BRAND.NAME}'s checksum`,
@@ -194,6 +203,62 @@ export function pinnedToolState(tool: string, label: string): { state: PinnedToo
 }
 
 /**
+ * Non-ready pinned-tool status when the caller's executable resolver already
+ * checked the tools cache and missed. Avoids a duplicate `resolvePinnedTool`
+ * pass on every CLI during auth detection.
+ */
+function missingPinnedToolStatus(tool: string): PinnedToolStatus {
+  const base: PinnedToolStatus = {
+    tool,
+    state: "missing",
+    version: null,
+    runningVersion: null,
+    entryPath: null,
+    files: {},
+    downloading: false,
+    receivedBytes: null,
+    totalBytes: null,
+    errorKind: null,
+    error: null,
+    fetchAllowed: false,
+  };
+  let version: string;
+  try {
+    const target = hostTarget() as Parameters<typeof findToolTargetPin>[2];
+    version = findToolTargetPin(loadToolsManifest(), tool, target).version;
+  } catch (error) {
+    return {
+      ...base,
+      state: "unavailable",
+      errorKind: isToolError(error) ? error.kind : "manifest",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const downloading = pinnedToolFetchInFlight(tool);
+  const progress = pinnedToolFetchProgress(tool);
+  const withPin: PinnedToolStatus = {
+    ...base,
+    version,
+    downloading,
+    receivedBytes: progress?.receivedBytes ?? null,
+    totalBytes: progress?.totalBytes ?? null,
+    fetchAllowed: pinnedToolFetchAllowed(tool),
+  };
+  if (downloading) return { ...withPin, state: "downloading" };
+  const failure = pinnedToolLastFailure(tool);
+  if (failure) {
+    return {
+      ...withPin,
+      state: "failed",
+      errorKind: failure.kind,
+      error: failure.message,
+      ...(failure.lockHolderLive !== undefined ? { lockHolderLive: failure.lockHolderLive } : {}),
+    };
+  }
+  return withPin;
+}
+
+/**
  * Presence of a provider's runtime for a status row: installed when its
  * resolver found ADE's copy (`resolvedPath`), else the tools cache's reason.
  * The resolver is the authority because it also knows the dev/test override
@@ -205,10 +270,9 @@ export function pinnedToolPresence(
   resolvedPath: string | null,
 ): { installed: boolean; path: string | null; state: PinnedToolState; blocker: string | null; fetchAllowed: boolean } {
   if (resolvedPath) return { installed: true, path: resolvedPath, state: "ready", blocker: null, fetchAllowed: true };
-  const { state, blocker, status } = pinnedToolState(tool, label);
-  // The cache can hold a copy the resolver refused (e.g. not executable);
-  // that is not a ready runtime.
-  return { installed: false, path: null, state: state === "ready" ? "missing" : state, blocker, fetchAllowed: status.fetchAllowed };
+  const status = missingPinnedToolStatus(tool);
+  const blocker = pinnedToolBlocker(label, status);
+  return { installed: false, path: null, state: status.state, blocker, fetchAllowed: status.fetchAllowed };
 }
 
 /**

@@ -142,7 +142,17 @@ export function restoreCopiedComposerAttachments(args: {
     : null;
   for (const ref of args.refs) {
     const entry = copiedComposerAttachments.get(ref.id);
-    if (!entry) continue;
+    if (!entry) {
+      // Cache miss (cross-window paste, post-reload, or >32-entry LRU eviction):
+      // report it as dropped and strip the dead `[File #k: ...]` placeholder so
+      // the caller warns the user instead of silently sending a broken token.
+      const parsed = parseAttachmentTokens(ref.token)[0];
+      const fallbackType: AgentChatFileRef["type"] = parsed?.kind === "image" ? "image" : "file";
+      const fallbackName = parsed?.name?.trim() || (fallbackType === "image" ? "image" : "attachment");
+      dropped.push({ type: fallbackType, path: fallbackName });
+      removedTokens.add(ref.token);
+      continue;
+    }
     // Refresh LRU order on read so actively pasted attachments evict last.
     copiedComposerAttachments.delete(ref.id);
     copiedComposerAttachments.set(ref.id, entry);

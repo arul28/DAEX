@@ -1,8 +1,8 @@
 import fs from "node:fs";
+import { promises as fsp } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
-import { fileIdentity } from "../projects/fileIdentity";
 import { publicAccountProjectFields } from "../projects/publicProjectRecord";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
@@ -36,6 +36,8 @@ import {
   hasTable,
   openReadOnlyDatabase,
 } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
+import { assertStorageAnswering } from "../../../../desktop/src/main/services/state/unansweringRoots";
+import { readRosterDbOffThread } from "./rosterDiskReaderWorker";
 import type { SyncForeignChatTranscriptResolver } from "./syncHostService";
 
 // The roster opens each project's `.ade/ade.db` read-only with `node:sqlite`
@@ -400,19 +402,107 @@ const emptyDiskProject = (): DiskProjectData => ({ lanes: [], chats: [], prWaiti
 
 /**
  * Last successful disk read per project database, keyed by the database and
- * WAL file identities. Every SQLite write changes one of them (WAL append,
- * checkpoint, or a rollback-journal write to the main file), so an unchanged
- * signature means the rows are unchanged. The roster is rebuilt every few
- * seconds while agents work; without this every recent project paid a fresh
- * connection and a full schema parse (~450 tables) each time, blocking the
- * brain's event loop, even when nothing in it had moved.
+ * WAL file identities plus SQLite's header change-counter/schema-cookie and
+ * WAL salt/tail bytes. Every SQLite write changes one of them (WAL append,
+ * WAL reset from offset 0, checkpoint, or a rollback-journal write to the main
+ * file), so an unchanged signature means the rows are unchanged. The roster is
+ * rebuilt every few seconds while agents work; without this every recent
+ * project paid a fresh connection and a full schema parse (~450 tables) each
+ * time, blocking the brain's event loop, even when nothing in it had moved.
  */
-const diskProjectCache = new Map<string, { signature: string; at: number; data: DiskProjectData }>();
+const diskProjectCache = new Map<string, { signature: string; at: number; expiresAt: number; data: DiskProjectData }>();
 /**
- * Bounds how long a signature alone is trusted. A WAL rewritten from offset 0
- * at the same size inside one mtime tick (coarse timestamps) looks unchanged.
+ * Upper bound on trusting a freshness signature alone (5 minutes), plus up to
+ * 60 s of deterministic per-project jitter so N unbooted projects never expire
+ * simultaneously in a thundering herd (ADE-BRAIN-A0).
  */
-const DISK_PROJECT_CACHE_MAX_AGE_MS = 30_000;
+const DISK_PROJECT_CACHE_MAX_AGE_MS = 5 * 60_000;
+const DISK_PROJECT_CACHE_JITTER_MS = 60_000;
+
+function diskProjectCacheTtlMs(dbPath: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < dbPath.length; i += 1) {
+    hash ^= dbPath.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return DISK_PROJECT_CACHE_MAX_AGE_MS + ((hash >>> 0) % DISK_PROJECT_CACHE_JITTER_MS);
+}
+
+/**
+ * Cheap async SQLite DB + WAL freshness signature without opening `DatabaseSync`:
+ * combines `ino:size:mtimeMs` with SQLite's 4-byte file-change counter (offset
+ * 24) & schema cookie (offset 40) from the DB header, plus WAL header (salt-1,
+ * salt-2, checksum) & tail bytes so even a same-size WAL rewrite inside one
+ * coarse mtime tick invalidates immediately. File handles close in `finally`
+ * so Windows file delete/move is never blocked.
+ */
+async function readSqliteFreshnessSignature(dbPath: string): Promise<{ dbInode: string; signature: string } | null> {
+  let dbStat: fs.Stats;
+  try {
+    dbStat = await fsp.stat(dbPath);
+  } catch {
+    return null;
+  }
+  const dbInode = String(dbStat.ino);
+  const dbIdentity = `${dbStat.ino}:${dbStat.size}:${Math.trunc(dbStat.mtimeMs)}`;
+  let dbHeaderSig = "0:0";
+  if (dbStat.size >= 44) {
+    let fh: fsp.FileHandle | null = null;
+    try {
+      fh = await fsp.open(dbPath, "r");
+      const header = Buffer.allocUnsafe(44);
+      const { bytesRead } = await fh.read(header, 0, 44, 0);
+      if (bytesRead >= 44) {
+        dbHeaderSig = `${header.readUInt32BE(24)}:${header.readUInt32BE(40)}`;
+      }
+    } catch {
+      // Unreadable header: fall back to stat identity alone.
+    } finally {
+      await fh?.close().catch(() => undefined);
+    }
+  }
+
+  const walPath = `${dbPath}-wal`;
+  let walSig = "-";
+  try {
+    const walStat = await fsp.stat(walPath);
+    // A 0-byte WAL carries no frames and can be created by a read-only open of
+    // a cleanly-checkpointed WAL database; treat it identically to absent WAL
+    // so the very next scan hits the freshness cache.
+    if (walStat.size > 0) {
+      const walIdentity = `${walStat.ino}:${walStat.size}:${Math.trunc(walStat.mtimeMs)}`;
+      let walBytesSig = "";
+      if (walStat.size >= 32) {
+        let walFh: fsp.FileHandle | null = null;
+        try {
+          walFh = await fsp.open(walPath, "r");
+          const walHeader = Buffer.allocUnsafe(32);
+          const { bytesRead } = await walFh.read(walHeader, 0, 32, 0);
+          if (bytesRead >= 32) {
+            // Bytes 16..31 contain salt-1, salt-2, and header checksum.
+            walBytesSig = walHeader.subarray(16, 32).toString("hex");
+          }
+          if (walStat.size > 32) {
+            const tail = Buffer.allocUnsafe(8);
+            const tailRead = await walFh.read(tail, 0, 8, walStat.size - 8);
+            if (tailRead.bytesRead > 0) {
+              walBytesSig += `:${tail.subarray(0, tailRead.bytesRead).toString("hex")}`;
+            }
+          }
+        } catch {
+          // Best-effort WAL header/tail read.
+        } finally {
+          await walFh?.close().catch(() => undefined);
+        }
+      }
+      walSig = walBytesSig ? `${walIdentity}:${walBytesSig}` : walIdentity;
+    }
+  } catch {
+    // No WAL file present.
+  }
+
+  return { dbInode, signature: `${dbIdentity}:${dbHeaderSig}|${walSig}` };
+}
 
 function isTransientSqliteBusyError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -436,27 +526,31 @@ type DiskProjectReadResult =
  * throws: a missing, locked, or schema-shifted DB yields empty lanes/chats so
  * the project still appears in the roster (just without rows).
  */
-function readProjectFromDisk(projectRoot: string, logger?: Pick<Logger, "warn"> | null): DiskProjectData {
+async function readProjectFromDisk(projectRoot: string, logger?: Pick<Logger, "warn"> | null): Promise<DiskProjectData> {
   const dbPath = resolveAdeLayout(projectRoot).dbPath;
-  const dbIdentity = fileIdentity(dbPath);
-  if (dbIdentity === null) {
+  const freshness = await readSqliteFreshnessSignature(dbPath);
+  if (freshness === null) {
     diskProjectCache.delete(dbPath);
     diskDbSchemaCache.delete(dbPath);
     return emptyDiskProject();
   }
-  const dbInode = dbIdentity.split(":")[0] ?? "";
-  const signature = `${dbIdentity}|${fileIdentity(`${dbPath}-wal`) ?? "-"}`;
+  const { dbInode, signature } = freshness;
   const now = Date.now();
   const cached = diskProjectCache.get(dbPath);
-  if (cached && cached.signature === signature && now - cached.at < DISK_PROJECT_CACHE_MAX_AGE_MS) return cached.data;
-  const readResult = readProjectFromDiskUncached(dbPath, dbInode, projectRoot, logger);
+  if (cached && cached.signature === signature && now < cached.expiresAt) return cached.data;
+  const readResult = await readProjectFromDiskUncached(dbPath, dbInode, projectRoot, logger);
   if (readResult.kind === "ok") {
-    diskProjectCache.set(dbPath, { signature, at: now, data: readResult.data });
+    diskProjectCache.set(dbPath, {
+      signature,
+      at: now,
+      expiresAt: now + diskProjectCacheTtlMs(dbPath),
+      data: readResult.data,
+    });
     return readResult.data;
   }
   // Only preserve a non-expired cached snapshot on transient SQLITE_BUSY /
   // SQLITE_LOCKED contention; corrupt or unreadable DBs must evict stale rows.
-  if (readResult.kind === "busy" && cached && now - cached.at < DISK_PROJECT_CACHE_MAX_AGE_MS) {
+  if (readResult.kind === "busy" && cached && now < cached.expiresAt) {
     return cached.data;
   }
   diskProjectCache.delete(dbPath);
@@ -619,8 +713,79 @@ function readProjectFromLiveDb(db: RosterLiveDb, logger?: Pick<Logger, "warn"> |
   }
 }
 
-/** Reads project rows off disk; distinguishes transient lock contention from permanent errors. */
-function readProjectFromDiskUncached(
+function buildPrWaitingReasonMap(rows: readonly PullRequestRow[]): Map<string, "ci" | "review"> {
+  const prWaitingReasonByLaneId = new Map<string, "ci" | "review">();
+  const prsByLaneId = new Map<string, Array<{
+    state: string;
+    checksStatus: string | null;
+    reviewStatus: string | null;
+  }>>();
+  for (const row of rows) {
+    const list = prsByLaneId.get(row.lane_id) ?? [];
+    list.push({
+      state: row.state,
+      checksStatus: row.checks_status,
+      reviewStatus: row.review_status,
+    });
+    prsByLaneId.set(row.lane_id, list);
+  }
+  for (const [laneId, prs] of prsByLaneId) {
+    const reason = lanePrWaitingReason(prs);
+    if (reason) prWaitingReasonByLaneId.set(laneId, reason);
+  }
+  return prWaitingReasonByLaneId;
+}
+
+/** Reads project rows off disk; offloads SQLite open + ~450-table schema parse to a worker thread when available. */
+async function readProjectFromDiskUncached(
+  dbPath: string,
+  dbInode: string,
+  projectRoot: string,
+  logger?: Pick<Logger, "warn"> | null,
+): Promise<DiskProjectReadResult> {
+  try {
+    assertStorageAnswering(dbPath);
+  } catch (error) {
+    diskDbSchemaCache.delete(dbPath);
+    logger?.warn?.("sync_host.roster_project_read_failed", {
+      projectRoot,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { kind: isTransientSqliteBusyError(error) ? "busy" : "error" };
+  }
+
+  const cachedEntry = diskDbSchemaCache.get(dbPath);
+  const workerSchemaHint = cachedEntry && cachedEntry.inode === dbInode
+    ? { schemaVersion: cachedEntry.schemaVersion, schema: cachedEntry.schema }
+    : null;
+  const workerResult = await readRosterDbOffThread({
+    dbPath,
+    busyTimeoutMs: ROSTER_DISK_READ_BUSY_TIMEOUT_MS,
+    cachedSchema: workerSchemaHint,
+  });
+  if (workerResult) {
+    if (workerResult.ok) {
+      if (workerResult.schemaVersion !== null) {
+        rememberDiskDbSchema(dbPath, dbInode, workerResult.schemaVersion, workerResult.schema);
+      }
+      const lanes = workerResult.lanes as LaneRow[];
+      const chats = workerResult.chats as TerminalSessionRow[];
+      const prWaitingReasonByLaneId = buildPrWaitingReasonMap(workerResult.pullRequests as PullRequestRow[]);
+      return { kind: "ok", data: { lanes, chats, prWaitingReasonByLaneId } };
+    }
+    diskDbSchemaCache.delete(dbPath);
+    logger?.warn?.("sync_host.roster_project_read_failed", {
+      projectRoot,
+      error: workerResult.error.message,
+    });
+    return { kind: isTransientSqliteBusyError(workerResult.error) ? "busy" : "error" };
+  }
+
+  return readProjectFromDiskUncachedSync(dbPath, dbInode, projectRoot, logger);
+}
+
+/** Synchronous fallback when worker threads are unavailable. */
+function readProjectFromDiskUncachedSync(
   dbPath: string,
   dbInode: string,
   projectRoot: string,
@@ -1150,7 +1315,7 @@ async function buildRosterProject(
   const liveDb = refused ? null : scope?.runtime.db ?? null;
   const disk = refused
     ? emptyDiskProject()
-    : (liveDb ? readProjectFromLiveDb(liveDb, logger) : null) ?? readProjectFromDisk(record.rootPath, logger);
+    : (liveDb ? readProjectFromLiveDb(liveDb, logger) : null) ?? await readProjectFromDisk(record.rootPath, logger);
   const chatSessionsDir = resolveAdeLayout(record.rootPath).chatSessionsDir;
   // The link is part of the key: a sign-out must drop it from a memoized row.
   const recordKey = rosterRecordKey(record, account);
@@ -1530,38 +1695,42 @@ export async function buildRosterSnapshot(args: BuildRosterSnapshotArgs): Promis
     if (accountUserId === undefined) accountUserId = args.accountUserId?.() ?? null;
     return accountUserId;
   };
-  const projects = await Promise.all(
-    records.map((record) => {
-      const account = publicAccountProjectFields(record, readAccountUserId);
-      return buildRosterProject(record, args.scopeRegistry, args.logger, account).catch((error) => {
-        args.logger?.warn?.("sync_host.roster_project_build_failed", {
-          projectId: record.projectId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        const fallback: SyncRosterProject = {
-          projectId: record.projectId,
-          rootPath: record.rootPath,
-          displayName: record.displayName,
-          repoOriginUrl: rosterRepoOriginUrl(record),
-          ...account,
-          lastOpenedAt: record.lastOpenedAt > 0 ? new Date(record.lastOpenedAt).toISOString() : null,
-          booted: false,
-          runningCount: 0,
-          attentionCount: 0,
-          lanes: [],
-          chats: [],
-        };
-        return fallback;
+  // Yield between projects so even a cold scan over many unbooted projects
+  // never starves Brain RPCs or heartbeat timers in one event-loop turn.
+  const projects: SyncRosterProject[] = [];
+  for (let index = 0; index < records.length; index += 1) {
+    if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const record = records[index]!;
+    const account = publicAccountProjectFields(record, readAccountUserId);
+    const project = await buildRosterProject(record, args.scopeRegistry, args.logger, account).catch((error) => {
+      args.logger?.warn?.("sync_host.roster_project_build_failed", {
+        projectId: record.projectId,
+        error: error instanceof Error ? error.message : String(error),
       });
-    }),
-  );
+      const fallback: SyncRosterProject = {
+        projectId: record.projectId,
+        rootPath: record.rootPath,
+        displayName: record.displayName,
+        repoOriginUrl: rosterRepoOriginUrl(record),
+        ...account,
+        lastOpenedAt: record.lastOpenedAt > 0 ? new Date(record.lastOpenedAt).toISOString() : null,
+        booted: false,
+        runningCount: 0,
+        attentionCount: 0,
+        lanes: [],
+        chats: [],
+      };
+      return fallback;
+    });
+    projects.push(project);
+  }
   // Prune cache entries for projects no longer in the roster (or expired)
   // without evicting entries that belong to the current roster scan.
   if (diskProjectCache.size > records.length || diskDbSchemaCache.size > records.length) {
     const activeDbPaths = new Set(records.map((record) => resolveAdeLayout(record.rootPath).dbPath));
     const pruneNow = Date.now();
     for (const [dbPath, entry] of diskProjectCache) {
-      if (!activeDbPaths.has(dbPath) || pruneNow - entry.at >= DISK_PROJECT_CACHE_MAX_AGE_MS) {
+      if (!activeDbPaths.has(dbPath) || pruneNow >= entry.expiresAt) {
         diskProjectCache.delete(dbPath);
       }
     }

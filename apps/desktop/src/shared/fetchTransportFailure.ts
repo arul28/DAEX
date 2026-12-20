@@ -77,3 +77,127 @@ export function isFetchTransportFailure(error: unknown): boolean {
   if (error instanceof TypeError && error.message === "fetch failed") return true;
   return fetchTransportFailureCode(error) !== null;
 }
+
+export type RemoteUpdateTransportFailureKind = "transient_network" | "tls_verification";
+
+const REMOTE_TLS_VERIFICATION_CODES = new Set([
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "ERR_TLS_CERT_SIGNATURE_ALGORITHM_UNSUPPORTED",
+]);
+
+const REMOTE_TLS_VERIFICATION_MESSAGE =
+  /\b(?:ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|CERT_HAS_EXPIRED|CERT_NOT_YET_VALID|ERR_CERT_COMMON_NAME_INVALID|ERR_CERT_AUTHORITY_INVALID|ERR_CERT_DATE_INVALID)\b|Hostname\/IP does not match certificate's altnames/i;
+
+const REMOTE_TRANSIENT_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ECONNREFUSED",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "EPIPE",
+  "ECONNABORTED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+const REMOTE_TRANSIENT_NETWORK_MESSAGE =
+  /\b(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EPIPE|ECONNABORTED|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|ERR_NETWORK_CHANGED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_CONNECTION_CLOSED|ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_ADDRESS_UNREACHABLE|ERR_SOCKET_NOT_CONNECTED|ERR_CONNECTION_ABORTED)\b/;
+
+const LOOPBACK_IN_MESSAGE = /(?:https?:\/\/|\s|^)(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::\d+)?(?:\/|\s|$)/i;
+
+function isLoopbackUrl(targetUrl: string | null | undefined): boolean {
+  if (!targetUrl || typeof targetUrl !== "string") return false;
+  const trimmed = targetUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const hostname = new URL(trimmed).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return hostname === "127.0.0.1"
+      || hostname === "::1"
+      || hostname === "0.0.0.0"
+      || hostname === "localhost"
+      || hostname.endsWith(".localhost");
+  } catch {
+    return LOOPBACK_IN_MESSAGE.test(trimmed);
+  }
+}
+
+/**
+ * Classifies remote auto-update transport/TLS proxy failures so periodic update
+ * polls log them as warnings instead of flooding Sentry error capture.
+ *
+ * Returns `null` for loopback targets (local test/proxy errors must still
+ * alert), HTTP 5xx responses, malformed manifests, and non-transport bugs.
+ */
+export function classifyRemoteUpdateTransportFailure(
+  error: unknown,
+  targetUrl?: string | null,
+): RemoteUpdateTransportFailureKind | null {
+  if (isLoopbackUrl(targetUrl)) return null;
+
+  const seen = new Set<unknown>();
+  const pending: unknown[] = [error];
+  let matchedTransientNetwork = false;
+
+  while (pending.length > 0 && seen.size < MAX_CAUSE_DEPTH) {
+    const next = pending.shift();
+    if (next == null || seen.has(next)) continue;
+
+    if (typeof next === "string") {
+      seen.add(next);
+      if (!targetUrl && LOOPBACK_IN_MESSAGE.test(next)) return null;
+      if (REMOTE_TLS_VERIFICATION_MESSAGE.test(next)) return "tls_verification";
+      if (TLS_HANDSHAKE_CUT.test(next) || REMOTE_TRANSIENT_NETWORK_MESSAGE.test(next)) {
+        matchedTransientNetwork = true;
+      }
+      continue;
+    }
+
+    if (typeof next !== "object") continue;
+    seen.add(next);
+
+    const record = next as {
+      code?: unknown;
+      name?: unknown;
+      message?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+    const rawCode = typeof record.code === "string" ? record.code.trim() : "";
+    const message = typeof record.message === "string" ? record.message : "";
+    const name = typeof record.name === "string" ? record.name : "";
+
+    if (!targetUrl && message && LOOPBACK_IN_MESSAGE.test(message)) return null;
+
+    if (
+      (rawCode && REMOTE_TLS_VERIFICATION_CODES.has(rawCode))
+      || (message && REMOTE_TLS_VERIFICATION_MESSAGE.test(message))
+    ) {
+      return "tls_verification";
+    }
+
+    if (
+      (rawCode && REMOTE_TRANSIENT_NETWORK_CODES.has(rawCode))
+      || name === "AbortError"
+      || name === "TimeoutError"
+      || (message && (TLS_HANDSHAKE_CUT.test(message) || REMOTE_TRANSIENT_NETWORK_MESSAGE.test(message)))
+    ) {
+      matchedTransientNetwork = true;
+    }
+
+    if (record.cause !== undefined) pending.push(record.cause);
+    if (Array.isArray(record.errors)) pending.push(...record.errors.slice(0, MAX_CAUSE_DEPTH));
+  }
+
+  return matchedTransientNetwork ? "transient_network" : null;
+}

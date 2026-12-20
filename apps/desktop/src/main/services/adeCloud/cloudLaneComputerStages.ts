@@ -205,7 +205,7 @@ export function createCloudLaneComputerStages(
    * (`record.serverFiles`): a resumed or retried start names the same ones.
    */
   const uploadFiles = async (record: CloudLaneLaunchRecord, api: ReturnType<typeof launcher>): Promise<CloudLaunchAttachment[]> => {
-    const local = (record.launch.chat?.message.attachments ?? []).filter((file) => file.type !== "image-url");
+    const local = (record.launch.chat?.message.attachments ?? record.launch.attachments ?? []).filter((file) => file.type !== "image-url");
     if (!local.length) return [];
     const sent = (record.serverFiles ??= {});
     const out: CloudLaunchAttachment[] = [];
@@ -248,7 +248,7 @@ export function createCloudLaneComputerStages(
     const kind = snapshot.kind;
     const madeByChat = record.madeByChat ?? null;
     const madeByAgent = record.madeByAgent ?? (madeByChat ? "chat" : null);
-    const appArgs = cloudLaunchAppArgs(launch);
+    const appArgs = cloudLaunchAppArgs(launch, kind === "cli" ? files : undefined);
     // Started from the facts alone, the chat would lose its issue or run looser than the pick.
     if (!appArgs) {
       logger.warn("cloud_lane_launch.app_args_too_big", { launchId: snapshot.launchId });
