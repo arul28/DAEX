@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { CLOUD_LAUNCH_MAX_ARGS_BYTES } from "../../../account-directory/src/cloud/contract";
-import { cloudLaunchAppArgs, readCloudLaunchFileIntents } from "./cloudLaneLaunch";
+import {
+  cloudLaunchAppArgs,
+  readCloudLaunchFileIntents,
+  readCloudLaunchUploadedFiles,
+} from "./cloudLaneLaunch";
 import type { ChatLaunchArgs } from "./types/chatLaunch";
 
 type AppLaunch = Omit<ChatLaunchArgs, "cloud" | "priorStages">;
@@ -67,5 +71,44 @@ describe("cloudLaunchAppArgs", () => {
 
     // Ordinary launches without folded pastes omit `cloudFileIntents` entirely.
     expect(readCloudLaunchFileIntents(cloudLaunchAppArgs(chatLaunch()))).toEqual([]);
+  });
+
+  it("carries uploaded file descriptors with cross-platform basenames for CLI cloud launches", () => {
+    const cliLaunch: AppLaunch = {
+      kind: "cli",
+      mode: "foreground",
+      launchId: "launch-cli-1",
+      provider: "claude",
+      prompt: "Inspect [File #1: notes.txt]",
+      attachments: [
+        { path: "C:\\Users\\me\\docs\\notes.txt", type: "file", intent: "user_prompt" },
+        LINK,
+      ],
+      laneConfig: { mode: "new" },
+    };
+    const uploaded = [
+      {
+        fileId: "f0-launch-c",
+        name: "C:\\Users\\me\\docs\\notes.txt",
+        contentType: "text/plain",
+        sizeBytes: 42,
+        intent: "user_prompt" as const,
+      },
+    ];
+    const args = cloudLaunchAppArgs(cliLaunch, uploaded);
+    expect(args).not.toBeNull();
+    const serialized = JSON.stringify(args);
+    expect(serialized).not.toContain("C:\\\\Users");
+    expect((args as { attachments: unknown[] }).attachments).toEqual([LINK]);
+    expect(readCloudLaunchFileIntents(args)).toEqual(["user_prompt"]);
+    expect(readCloudLaunchUploadedFiles(args)).toEqual([
+      {
+        fileId: "f0-launch-c",
+        name: "notes.txt",
+        contentType: "text/plain",
+        sizeBytes: 42,
+        intent: "user_prompt",
+      },
+    ]);
   });
 });
