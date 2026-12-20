@@ -1,4 +1,5 @@
 import { memo, useCallback, useMemo, useState } from "react";
+import { captureError } from "../../../../shared/sentry/capture";
 import { usePrRuntimePin } from "../state/prMachines";
 
 import type { DeleteLaneArgs, LaneSummary } from "../../../../shared/types";
@@ -38,7 +39,9 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
   const dialogLanes = ownerLanes ?? lanes;
   const refreshOwnerLanes = useCallback(() => {
     if (runtimePin) requestCrossMachineLanesForMachine(unionSlotIdForBinding(runtimePin));
-    else void refreshLanes({ includeStatus: false });
+    else void refreshLanes({ includeStatus: false }).catch((error: unknown) => {
+      captureError(error, { fingerprint: ["pr", "refresh-owner-lanes"] });
+    });
   }, [refreshLanes, runtimePin]);
 
   const [deleteSelection, setDeleteSelection] = useState<LaneDeleteSelection>(EMPTY_LANE_DELETE_SELECTION);

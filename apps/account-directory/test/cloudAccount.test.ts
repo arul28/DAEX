@@ -15030,11 +15030,15 @@ describe("Pricing v3's ad price", () => {
     /** NoMac's reads of the session, and the boot jobs asked for (their idempotency keys). */
     let reads = 0;
     let bootKeys: string[] = [];
+    let extensions: unknown[];
+    let extendStatus: number;
 
     beforeEach(() => {
       reads = 0;
       bootKeys = [];
-      Object.assign(session, { state: "ready", ready_at: new Date(t0 - MINUTE).toISOString(), created_at: new Date(t0 - 2 * MINUTE).toISOString(), shutdown_at: null });
+      extensions = [];
+      extendStatus = 200;
+      Object.assign(session, { activity: null, state: "ready", ready_at: new Date(t0 - MINUTE).toISOString(), created_at: new Date(t0 - 2 * MINUTE).toISOString(), shutdown_at: null });
       Object.assign(harness.env, { NOMAC_API_KEY: "nmk_test", MAC_COMPUTERS: "all" });
       setting("mac_computers", "all");
       // NoMac's Mac API: the one session, read and listed. Anything else (the drive upkeep) is refused.
@@ -15048,6 +15052,17 @@ describe("Pricing v3's ad price", () => {
           return new Response(JSON.stringify({ session }), { status: 200 });
         }
         const key = new Headers(init?.headers).get("idempotency-key") ?? "";
+        if (call === "POST /mac/sessions/ses_mac/extend") {
+          const body = JSON.parse(String(init?.body));
+          extensions.push(body);
+          if (extendStatus !== 200) {
+            const code = extendStatus === 409 ? "session_not_running" : extendStatus === 400 ? "invalid_request" : "unavailable";
+            return Response.json({ error: { code } }, { status: extendStatus });
+          }
+          const deadline = (session.activity as { hard_deadline_at: number }).hard_deadline_at;
+          session.activity = { hard_deadline_at: deadline + body.minutes * MINUTE };
+          return Response.json({ session });
+        }
         if (call.startsWith("POST /mac/sessions/ses_mac/jobs?") && key.startsWith("ade-mac-boot-")) {
           bootKeys.push(key);
           return new Response(JSON.stringify({ job: { id: "job_boot", state: "exited", exit_code: 0 } }), { status: 200 });
@@ -15089,6 +15104,41 @@ describe("Pricing v3's ad price", () => {
       const v1 = createHmac("sha256", "whsec_test").update(`${t}.${raw}`).digest("hex");
       return handleNomacWebhook(new Request("https://directory.test/cloud/nomac/webhook", { method: "POST", headers: { "nomac-signature": `t=${t},v1=${v1}` }, body: raw }), harness.env, clock);
     };
+
+    it.each([
+      { creditMinutes: 500, additional: 240 },
+      { creditMinutes: 17, additional: 7 },
+      { creditMinutes: 10, additional: 0 },
+      { creditMinutes: 0, additional: 0 },
+    ])("extends only beyond time already bought with $creditMinutes Mac minutes left", async ({ creditMinutes, additional }) => {
+      seedMac({ mac_hard_deadline_at: t0 + 60 * MINUTE });
+      const deadline = t0 + 10 * MINUTE;
+      session.activity = { hard_deadline_at: deadline };
+      harness.exec("update cloud_accounts set used_milli = included_milli - ? where user_id = ?", creditMinutes * MAC_MILLI_PER_MINUTE, OWNER);
+      await tickAt(t0);
+      expect(extensions).toEqual(additional ? [{ minutes: additional }] : []);
+      if (creditMinutes > 0) {
+        expect(computer(harness, MAC).mac_hard_deadline_at).toBe(deadline + additional * MINUTE);
+        await tickAt(t0 + 2 * MINUTE);
+        expect(extensions).toHaveLength(additional ? 1 : 0);
+      }
+    });
+
+    it.each([400, 409, 401, 503])("never repeats a Mac extension after HTTP %i for the same deadline", async (status) => {
+      const deadline = t0 + 10 * MINUTE;
+      seedMac({ mac_hard_deadline_at: deadline });
+      extendStatus = status;
+      session.activity = { hard_deadline_at: new Date(deadline).toISOString() };
+      await tickAt(t0);
+      await tickAt(t0 + 2 * MINUTE);
+      expect(extensions).toHaveLength(1);
+      expect(computer(harness, MAC)).toMatchObject({ mac_hard_deadline_at: deadline, mac_state: "running" });
+      // A later GET can confirm a lost response. Only a new deadline permits another purchase.
+      session.activity = { hard_deadline_at: t0 + 21 * MINUTE };
+      extendStatus = 200;
+      await tickAt(t0 + 4 * MINUTE);
+      expect(extensions).toHaveLength(2);
+    });
 
     // A Mac takes minutes to start, longer than a command waits: a command never starts one, so nothing is billed for it.
     it("a command for a stopped Mac starts nothing and says nothing ran", async () => {

@@ -1380,6 +1380,8 @@ describe("browser sync connection and client", () => {
     script.sockets[0]?.close(4501, "host offline");
 
     await expect(outcome).resolves.toMatchObject({
+      adeExpected: "network",
+      code: "relay_host_offline",
       message: expect.stringContaining("Studio Mac"),
     });
     expect(script.sockets[0]?.sent).toEqual([]);
@@ -1557,7 +1559,7 @@ describe("browser sync connection and client", () => {
 
     await expect(firstOutcome).resolves.toMatchObject({
       ok: false,
-      error: { message: "Sync connection attempt was superseded." },
+      error: { adeExpected: "network", message: "Sync connection attempt was superseded." },
     });
     expect(script.sockets).toHaveLength(2);
     expect(connection.getStatus()).toMatchObject({
@@ -2430,6 +2432,7 @@ describe("browser sync connection and client", () => {
       expect(result).toMatchObject({
         status: "rejected",
         reason: {
+          adeExpected: "network",
           code: "connection_lost_outcome_unknown",
           details: { closeCode: 4505, reason: "superseded" },
         },

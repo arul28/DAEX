@@ -696,6 +696,13 @@ describe("ADE Cloud agent actions: approvals", () => {
       }
     });
 
+    it("refuses an already assigned lane before approval or a second launch", async () => {
+      const { actions, starts, cards } = setup({ boxState: "asleep" });
+      await expect(actions.lane_start!({ lane: "Fix login", approval: agent } as never)).rejects.toMatchObject({ adeExpected: "user" });
+      expect(starts).toHaveLength(0);
+      expect(cards).toHaveLength(0);
+    });
+
     it("cloud.wake checks approval, always-allow rules, limits, Mac rules, and skips cards when already running", async () => {
       // Normal chat waking a sleeping Linux box asks on a card, saves always-allow, and skips the next wake.
       const normal = setup({ level: "ask", answer: "always_all", boxState: "asleep" });

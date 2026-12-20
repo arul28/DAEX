@@ -78,6 +78,7 @@ import {
   type WebClientStorage,
 } from "./envStore";
 import { randomHex, uuid } from "./ids";
+import { markExpected } from "../../../shared/expectedError";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { decodeChatLaunchEventPayload } from "./chatLaunchEvents";
 import {
@@ -1503,10 +1504,10 @@ export class AdeSyncClient {
   }
 
   private beginRestoration(payload: SyncHelloOkPayload): void {
-    this.rejectAllPending(new AdeSyncError(
+    this.rejectAllPending(markExpected(new AdeSyncError(
       "Connection changed before the request completed.",
       "connection_lost_outcome_unknown",
-    ));
+    ), "network"));
     const generation = ++this.clientGeneration;
     this.readiness = "restoring";
     this.readinessError = null;
@@ -2370,14 +2371,15 @@ export class AdeSyncClient {
     this.readiness = "disconnected";
     this.readinessError = null;
     this.restorationPromise = null;
-    this.rejectAllPending(error);
+    // Only local disconnects invalidate a generation. Remote command errors keep their own classification.
+    this.rejectAllPending(markExpected(error, "network"));
     if (options.preserveTerminalInputs) this.pauseTerminalInputQueue();
     else this.rejectTerminalInputQueue(error);
   }
 
   private requireReadyGeneration(): number {
     if (this.readiness !== "ready" || !this.connection.isConnected()) {
-      throw new AdeSyncError("Reconnecting to this computer. Try again when connected.", "not_connected");
+      throw markExpected(new AdeSyncError("Reconnecting to this computer. Try again when connected.", "not_connected"), "network");
     }
     return this.clientGeneration;
   }
