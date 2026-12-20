@@ -175,42 +175,53 @@ describe("openXlsx", () => {
   });
 
   it("formats dates, datetimes, times and percents from styles", async () => {
-    const workbook = await openXlsx(xlsxZip({
-      "xl/workbook.xml": workbookXml({ sheets: [{ name: "S", rid: "rId1" }] }),
-      "xl/_rels/workbook.xml.rels": workbookRels([{ rid: "rId1", target: "worksheets/sheet1.xml" }]),
-      "xl/styles.xml": `<?xml version="1.0"?><styleSheet>
-        <numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy/mm/dd"/></numFmts>
-        <cellXfs count="6">
-          <xf numFmtId="0"/>
-          <xf numFmtId="14"/>
-          <xf numFmtId="22"/>
-          <xf numFmtId="20"/>
-          <xf numFmtId="164"/>
-          <xf numFmtId="10"/>
-        </cellXfs>
-      </styleSheet>`,
-      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData>
-        <row r="1">
-          <c r="A1" s="1"><v>45292</v></c>
-          <c r="B1" s="2"><v>45292.5</v></c>
-          <c r="C1" s="3"><v>0.25</v></c>
-          <c r="D1" s="4"><v>45292</v></c>
-          <c r="E1" s="1"><v>59</v></c>
-          <c r="F1" s="5"><v>0.125</v></c>
-        </row>
-      </sheetData></worksheet>`,
-    }));
+    const firstRow = async (cells: string, date1904 = false) => {
+      const workbook = await openXlsx(xlsxZip({
+        "xl/workbook.xml": workbookXml({ sheets: [{ name: "S", rid: "rId1" }], date1904 }),
+        "xl/_rels/workbook.xml.rels": workbookRels([{ rid: "rId1", target: "worksheets/sheet1.xml" }]),
+        "xl/styles.xml": `<?xml version="1.0"?><styleSheet>
+          <numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy/mm/dd"/></numFmts>
+          <cellXfs count="6">
+            <xf numFmtId="0"/>
+            <xf numFmtId="14"/>
+            <xf numFmtId="22"/>
+            <xf numFmtId="20"/>
+            <xf numFmtId="164"/>
+            <xf numFmtId="10"/>
+          </cellXfs>
+        </styleSheet>`,
+        "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1">${cells}</row></sheetData></worksheet>`,
+      }));
+      return (await workbook.readSheet(0)).rows[0]!;
+    };
 
-    const window = await workbook.readSheet(0);
-    // 45292 is 2024-01-01 in the 1900 system.
-    expect(window.rows[0]![0]).toBe("2024-01-01");
-    expect(window.rows[0]![1]).toBe("2024-01-01 12:00");
-    expect(window.rows[0]![2]).toBe("06:00");
-    expect(window.rows[0]![3]).toBe("2024-01-01");
-    // Serial 59 is 1900-02-28: the shifted epoch must not move early dates.
-    expect(window.rows[0]![4]).toBe("1900-02-28");
-    // A builtin percent format renders the value as a percentage.
-    expect(window.rows[0]![5]).toBe("12.5%");
+    expect(await firstRow(`
+      <c r="A1" s="1"><v>45292</v></c>
+      <c r="B1" s="2"><v>45292.5</v></c>
+      <c r="C1" s="3"><v>0.25</v></c>
+      <c r="D1" s="4"><v>45292</v></c>
+      <c r="E1" s="1"><v>59</v></c>
+      <c r="F1" s="5"><v>0.125</v></c>
+      <c r="G1" s="1"><v>60</v></c>
+      <c r="H1" s="1"><v>61</v></c>
+      <c r="I1" s="2"><v>45292.500011574074</v></c>`)).toEqual([
+      // 45292 is 2024-01-01 in the 1900 system.
+      "2024-01-01",
+      "2024-01-01 12:00",
+      "06:00",
+      "2024-01-01",
+      // Excel's phantom 1900-02-29 (serial 60): days before it and after it
+      // must both land on real dates.
+      "1900-02-28",
+      // A builtin percent format renders the value as a percentage.
+      "12.5%",
+      "1900-02-28",
+      "1900-03-01",
+      // Seconds show only when the value has them.
+      "2024-01-01 12:00:01",
+    ]);
+    // Old Mac workbooks count from 1904-01-01, serial 0.
+    expect(await firstRow(`<c r="A1" s="1"><v>0</v></c><c r="B1" s="3"><v>0.25</v></c>`, true)).toEqual(["1904-01-01", "06:00"]);
   });
 
   it("keeps the sheet's own row numbers when the used range is sparse", async () => {
