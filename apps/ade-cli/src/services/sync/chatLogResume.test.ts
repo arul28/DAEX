@@ -57,6 +57,21 @@ describe("readChatEventsAfterSequence", () => {
       expect(snapshot.transcriptSize).toBe(Buffer.byteLength(oversized));
       expect(snapshot.tailStartOffset).toBe(0);
     }
+    // A private suffix longer than a request can scan still yields a usable
+    // byte cursor. Following it must reach the parent without leaking a row.
+    const deep = text(1) + oversized.slice(text(1).length).repeat(4);
+    fs.writeFileSync(file, deep);
+    let cursor = Buffer.byteLength(deep);
+    const visible: number[] = [];
+    for (let step = 0; step < 5 && cursor > 0; step++) {
+      const page = await readSubscribedTranscriptHistoryPage({ ...args, beforeOffset: cursor, beforeSequence: null });
+      if (!step) expect(page).toMatchObject({ events: [], hasMore: true });
+      expect(page.startOffset).toBeLessThan(cursor);
+      cursor = page.startOffset;
+      visible.push(...page.events.map((event) => event.sequence!));
+    }
+    expect(visible).toEqual([1]);
+
     fs.writeFileSync(file, oversized.slice(text(1).length));
     for (const chatLogV2 of [false, true]) {
       const empty = await readFileBackedChatSnapshot({ ...args, chatLogV2, logger: { warn: () => {} }, logPrefix: "test" });

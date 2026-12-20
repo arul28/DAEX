@@ -102825,7 +102825,7 @@ export function createAgentChatService(args: {
 
     const mapCommandStatusLocal = (value: unknown): "running" | "completed" | "failed" => {
       const status = typeof value === "string" ? value.toLowerCase() : "";
-      if (status === "failed" || status === "error") return "failed";
+      if (status === "failed" || status === "error" || status === "declined") return "failed";
       if (status === "inprogress" || status === "running" || status === "in_progress") return "running";
       return "completed";
     };
@@ -103069,6 +103069,7 @@ export function createAgentChatService(args: {
             // A running turn can return partial text and reasoning. Conversion
             // drops item status, so retain completion evidence before mapping.
             const complete = isTerminalCodexTurnStatusValue(itemRecord.status)
+              || itemRecord.status === "declined" || itemRecord.status === "error"
               || (isTerminalCodexTurnStatusValue(turn.status) && !isCodexReconciledItemInProgress(itemRecord.status));
             for (const message of codexThreadItemToTranscriptMessages(itemRecord, threadId, turnId, idx, itemTimestamp)) {
               collected.push({ message: transcriptMessageWithMetadata(message, metadata), complete });

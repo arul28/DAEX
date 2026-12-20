@@ -10528,12 +10528,12 @@ function AgentChatComposerImpl({
                     tone: "error",
                     title,
                     actions: [
-                      {
+                      ...(!attachmentTransferPending ? [{
                         label: "Try again",
                         onClick: () => {
                           for (const attachment of failedPendingImageAttachments) retryPendingImageAttachment(attachment.id);
                         },
-                      },
+                      }] : []),
                       {
                         label: "Remove",
                         onClick: () => {
@@ -10656,7 +10656,7 @@ function AgentChatComposerImpl({
                 }
               }}
               onRemovePendingImageAttachment={removePendingImageAttachment}
-              onRetryPendingImageAttachment={retryPendingImageAttachment}
+              onRetryPendingImageAttachment={attachmentTransferPending ? undefined : retryPendingImageAttachment}
               onFocusPrompt={focusComposerInput}
               highlightedPath={hoveredAttachmentPath}
               onHoverAttachment={setHoveredAttachmentPath}
@@ -10908,6 +10908,7 @@ function AgentChatComposerImpl({
                   aria-label={answer ? "Answer" : composerInputAccessibleLabel}
                   suppressContentEditableWarning
                   className={cn(
+                    attachmentTransferPending && "[&_[data-composer-pending-retry]]:hidden",
                     // `text-start` is load-bearing: without it the contenteditable
                     // inherits `text-align: center` from centered empty-state
                     // ancestors, so pasting a URL (which swaps textarea → rich

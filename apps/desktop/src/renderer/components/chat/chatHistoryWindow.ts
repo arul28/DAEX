@@ -234,6 +234,8 @@ export function trimChatEventHistory(
   maxBytes = Number.POSITIVE_INFINITY,
 ): AgentChatEventEnvelope[] {
   events = parentChatEvents(events);
+  // Every append inherits from its immediate base, even between trims.
+  const turnEdge = liveTurnEdge(events);
   const overCount = events.length > maxEvents;
   const totalBytes = Number.isFinite(maxBytes) ? residentChatEventBytes(events) : 0;
   const overBytes = Number.isFinite(maxBytes) && totalBytes > maxBytes;
@@ -258,11 +260,14 @@ export function trimChatEventHistory(
   const start = Math.max(countStart, byteStart);
   if (start <= 0) return events;
   const sliced = events.slice(start);
-  const result = retainUnresolvedApprovalRequests(events, sliced);
-  liveTurns.set(result, { value: liveTurnEdge(events) });
+  const retained = retainUnresolvedApprovalRequests(events, sliced);
+  // A slice loses the live merge's deduplication marker. Restore it so the
+  // first append after a trim also records its base and inherits the turn.
+  const result = foldRepeatedAgentChatToolCalls(retained);
+  liveTurns.set(result, { value: turnEdge });
   // Seed the resident byte cache for the trimmed list so the next flush or
   // view-cache write does not re-walk the entire kept window.
-  if (Number.isFinite(maxBytes)) {
+  if (Number.isFinite(maxBytes) && result === retained) {
     const extraPinned = result.length - sliced.length;
     let resultBytes: number | null = null;
     if (overBytes && start === byteStart) {

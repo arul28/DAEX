@@ -2126,6 +2126,12 @@ export function createSearchService(deps: SearchServiceDeps) {
         backfillComplete = false;
         backfillStarted = false;
         startBackfill();
+      }).catch((error: unknown) => {
+        // A locked stale database must stay closed, but a later drain or
+        // rebuild must be able to open it after the lock is released.
+        logger?.warn("search.rebuild_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
       });
       return { started: true };
     },

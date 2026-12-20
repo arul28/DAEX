@@ -113,6 +113,51 @@ describe("searchService", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it.each([
+    ["ddlHash", "stale-ddl-hash"],
+    ["schemaVersion", "5"], // Indexed private subagent messages alongside the parent.
+  ])("rejects a stale %s for read-only search and rebuilds it on write", async (key, value) => {
+    const cacheDir = path.join(root, "cache");
+    const first = openSearchIndexDb(cacheDir);
+    first.db.prepare(
+      "INSERT INTO sources (source_id, kind, cursor, doc_seq) VALUES ('src:1', 'chat', 1, 1)",
+    ).run();
+    first.db.prepare("UPDATE meta SET value = ? WHERE key = ?").run(value, key);
+    first.close();
+
+    expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });
+
+    // Windows can deny deletion while SQLite can still write the file.
+    // The failed upgrade must leave it incompatible for every reader.
+    const remove = fs.rmSync;
+    const lock = vi.spyOn(fs, "rmSync").mockImplementation((file, options) => {
+      if (file === first.path) throw Object.assign(new Error("locked"), { code: "EBUSY" });
+      remove(file, options);
+    });
+    try {
+      expect(() => openSearchIndexDb(cacheDir)).toThrow(expect.objectContaining({ code: "EBUSY" }));
+      service.rebuildIndex();
+      await service.processPendingNow();
+      expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });
+    } finally {
+      lock.mockRestore();
+    }
+
+    // Retry on the same queue. A writable reopen here could hide a failed rebuild.
+    service.rebuildIndex();
+    await service.processPendingNow();
+    const recovered = openSearchIndexDbReadOnly(cacheDir);
+    expect(recovered.status).toBe("open");
+    if (recovered.status === "open") {
+      try {
+        const row = recovered.index.db.prepare("SELECT count(*) as count FROM sources").get() as { count: number };
+        expect(row.count).toBe(0);
+      } finally {
+        recovered.index.close();
+      }
+    }
+  });
+
   it("indexes appended chat messages and finds them immediately after processing", async () => {
     const session = makeSession({ id: "chat-1", title: "Fix login flow" });
     sessions.push(session);
@@ -1444,50 +1489,5 @@ describe("searchService PR indexing stays off GitHub", () => {
 
     service.dispose();
     fs.rmSync(root, { recursive: true, force: true });
-  });
-
-  it.each([
-    ["ddlHash", "stale-ddl-hash"],
-    ["schemaVersion", "5"], // Indexed private subagent messages alongside the parent.
-  ])("rejects a stale %s for read-only search and rebuilds it on write", (key, value) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-ddl-hash-"));
-    try {
-      const cacheDir = path.join(root, "cache");
-      const first = openSearchIndexDb(cacheDir);
-      first.db.prepare(
-        "INSERT INTO sources (source_id, kind, cursor, doc_seq) VALUES ('src:1', 'chat', 1, 1)",
-      ).run();
-      first.db.prepare("UPDATE meta SET value = ? WHERE key = ?").run(value, key);
-      first.close();
-
-      expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });
-
-      // Windows can deny deletion while SQLite can still write the file.
-      // The failed upgrade must leave it incompatible for every reader.
-      const remove = fs.rmSync;
-      const lock = vi.spyOn(fs, "rmSync").mockImplementation((file, options) => {
-        if (file === first.path) throw Object.assign(new Error("locked"), { code: "EBUSY" });
-        remove(file, options);
-      });
-      try {
-        expect(() => openSearchIndexDb(cacheDir)).toThrow(expect.objectContaining({ code: "EBUSY" }));
-        expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });
-      } finally {
-        lock.mockRestore();
-      }
-
-      const reopened = openSearchIndexDb(cacheDir);
-      try {
-        const remaining = reopened.db.prepare("SELECT count(*) as count FROM sources").get() as { count: number };
-        expect(remaining.count).toBe(0);
-      } finally {
-        reopened.close();
-      }
-      const ro = openSearchIndexDbReadOnly(cacheDir);
-      expect(ro.status).toBe("open");
-      if (ro.status === "open") ro.index.close();
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
   });
 });
