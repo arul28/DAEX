@@ -1385,7 +1385,7 @@ export function loadLaunchAgent(
   const load = run("launchctl", ["load", "-w", servicePath], { encoding: "utf8" });
   const domain = isLaunchAgentRegistered(label, run);
   const loadText = serviceManagerResultText(load);
-  if (domain && (domain !== previous || (load.status === 0 && !loadText))) return { ok: true, domain };
+  if (domain && (domain !== previous || !registered)) return { ok: true, domain };
   return {
     ok: false,
     detail: loadText ? `${bootstrapText} launchctl load: ${loadText}` : bootstrapText,

@@ -22486,6 +22486,7 @@ const WORK_TOOL_SHOW_SURFACE_ALIASES: Record<string, WorkToolShowSurface> = {
   proof: "proof",
   "proof-drawer": "proof",
   "mac-desktop": "mac-desktop",
+  screen: "mac-desktop",
   mac: "mac-desktop",
   desk: "mac-desktop",
   "floating-mac-desktop": "floating-mac-desktop",
@@ -26073,6 +26074,16 @@ function buildMcpServersPlan(args: string[]): CliPlan {
   throw new CliUsageError(`Unknown 'daex mcp servers' command "${sub}". Use list, add or remove.`);
 }
 
+function stdinIsRegularFile(): boolean {
+  try {
+    return fs.fstatSync(0).isFile();
+  } catch (error) {
+    // A caller can explicitly close fd 0. There is no input to forward.
+    if ((error as NodeJS.ErrnoException).code === "EBADF") return false;
+    throw error;
+  }
+}
+
 function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote: false }): CliPlan {
   // The command after `--` first: its own flags (`--help` included) are its own.
   const execTail = args[0] === "exec" || args[0] === "run" ? takeArgsAfterTerminator(args) : null;
@@ -26096,7 +26107,7 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
     // `--raw`: print only the command's own stdout (masked as always), its
     // stderr to stderr, and exit with its code: no JSON or status line to unwrap.
     const rawOutput = readFlag(args, ["--raw", "--stdout-only"]);
-    const fromStdin = readFlag(args, ["--stdin"]) || execTail.includes("-");
+    const fromStdin = readFlag(args, ["--stdin"]);
     // Anything else before `--` is refused: a typo such as `--only NAME` was
     // skipped and the command got every secret.
     const leftover = args.find((arg) => arg !== "--" && !ANYWHERE_OUTPUT_SWITCHES.has(arg));
@@ -26107,16 +26118,23 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
           : `secrets exec: unexpected "${leftover}" before \`--\`. Pick secrets with --env NAME; the command goes after \`--\`.`,
       );
     }
-    if (target.remote) throw new CliUsageError("Run secrets exec locally on the computer that holds the secrets.");
-    if (fromStdin && process.stdin.isTTY) {
-      throw new CliUsageError("secrets exec needs piped or redirected input for --stdin or a standalone -.");
-    }
-    const stdin = fromStdin || fs.fstatSync(0).isFile()
+    if (fromStdin && process.stdin.isTTY) throw new CliUsageError("secrets exec --stdin needs piped or redirected input.");
+    const dash = execTail.includes("-");
+    const forwardStdin = fromStdin || (!process.stdin.isTTY && (dash || stdinIsRegularFile()));
+    if (forwardStdin && target.remote) throw new CliUsageError("Run secrets exec with stdin locally on the computer that holds the secrets.");
+    const stdin = forwardStdin
       ? readAllStdinSync({ maxBytes: 1_000_000, label: "secrets exec stdin" })
       : undefined;
     const askedTimeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : 10 * 60_000;
     // The brain caps a run at 60 minutes; say so rather than stop the command early in silence.
     const timeoutMs = Math.min(askedTimeoutMs, SECRETS_EXEC_MAX_TIMEOUT_MS);
+    const notices = [];
+    if (dash && process.stdin.isTTY) {
+      notices.push("secrets exec passes no terminal input. If - reads stdin, pipe or redirect the input.");
+    }
+    if (askedTimeoutMs > timeoutMs) {
+      notices.push(`secrets exec: --timeout ${timeoutValue} is over the 60-minute limit; the command stops after 60 minutes.`);
+    }
     return {
       kind: "execute",
       label: "secrets exec",
@@ -26130,9 +26148,7 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
       })],
       ...(rawOutput ? { rawOutput: secretsExecRawOutput } : {}),
       minTimeoutMs: timeoutMs + 30_000,
-      ...(askedTimeoutMs > timeoutMs
-        ? { progressNotice: `secrets exec: --timeout ${timeoutValue} is over the 60-minute limit; the command stops after 60 minutes.` }
-        : {}),
+      ...(notices.length ? { progressNotice: notices.join("\n") } : {}),
       // The command's own exit code, in --json and --text alike (124 timed out, 128+n signal).
       exitCodeFromResult: secretsExecExitCode,
     };

@@ -98679,15 +98679,18 @@ export function createAgentChatService(args: {
     if (managed.runtime?.kind === "cursor") {
       managed.runtime.interrupted = true;
       cancelQueuedSteers(managed, managed.runtime, "disposed");
+      // A deleting lane retires the worker after closing its chats. Never
+      // wait indefinitely for a wedged worker to acknowledge cancellation.
+      const runtime = managed.runtime;
       try {
-        await managed.runtime.sdk.cancel();
-      } catch {
-        // ignore
+        await withTimeout(runtime.sdk.cancel(), CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS, "Cursor cancel timed out");
+      } catch (error) {
+        logger.warn("agent_chat.cursor_dispose_cancel_failed", { sessionId, error: getErrorMessage(error) });
       }
-      for (const [, waiter] of managed.runtime.permissionWaiters) {
+      for (const [, waiter] of runtime.permissionWaiters) {
         cancelCursorPermissionWaiter(waiter, "Cursor tool approval was cancelled because the session was disposed.");
       }
-      managed.runtime.permissionWaiters.clear();
+      runtime.permissionWaiters.clear();
     }
 
     if (managed.runtime?.kind === "droid") {

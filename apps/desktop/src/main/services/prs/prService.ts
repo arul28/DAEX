@@ -2803,7 +2803,7 @@ export function createPrService({
       throw new AdeExpectedError("invalid_argument: prId is required.", "user");
     }
     const id = prId.trim();
-    if (!parseSyntheticGithubPrId(id) && !/^#?\d+$/.test(id) && !/^https?:\/\//i.test(id)) return id;
+    if (!parseSyntheticGithubPrId(id) && !/^#?\d+$/.test(id) && !/^[a-z][\w+.-]*:\/\//i.test(id)) return id;
     const coords = await projectPrCoords(id);
     if (!coords) throw new AdeExpectedError("Cannot verify this PR against the project's GitHub repository.", "user");
     return syntheticGithubPrId(coords);
@@ -12086,7 +12086,10 @@ export function createPrService({
   const getPrHealth = async (prId: string): Promise<PrHealth> => {
     const { row, coords } = await resolveReadPrTarget(prId);
     const status = row ? await computeStatus(rowToSummary(row)) : await getStatusByCoords(coords);
-    const analysis = row ? await getConflictAnalysis(row.id).catch(() => null) : null;
+    const analysis = row ? await getConflictAnalysis(row.id).catch((error) => {
+      logger.warn("prs.health_conflict_analysis_failed", { prId: row.id, error: getErrorMessage(error) });
+      return null;
+    }) : null;
     return {
       prId: status.prId,
       laneId: row?.lane_id ?? "",
@@ -13728,19 +13731,28 @@ export function createPrService({
 
     async removeLabels(args: SetPrLabelsArgs): Promise<void> {
       const labels = requirePrLabels(args.labels);
+      // URL parsers normalize dot segments, potentially deleting every label.
+      if (labels.some((label) => label === "." || label === "..")) {
+        throw new AdeExpectedError("Cannot remove a dot path segment as a label.", "user");
+      }
       const target = await resolvePrTarget(args.prId);
       const { repo, prNumber } = target;
-      for (const label of labels) {
-        try {
-          await githubService.apiRequest({
-            method: "DELETE",
-            path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/labels/${encodeURIComponent(label)}`,
-          });
-        } catch (error) {
-          if ((error as { status?: number } | null)?.status !== 404) throw error;
+      // Each DELETE is independent. A later failure must not leave
+      // earlier removals hidden behind the cached snapshot.
+      try {
+        for (const label of labels) {
+          try {
+            await githubService.apiRequest({
+              method: "DELETE",
+              path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/labels/${encodeURIComponent(label)}`,
+            });
+          } catch (error) {
+            if ((error as { status?: number } | null)?.status !== 404) throw error;
+          }
         }
+      } finally {
+        await afterLabelWrite(target);
       }
-      await afterLabelWrite(target);
     },
 
     async requestReviewers(args: RequestPrReviewersArgs): Promise<void> {

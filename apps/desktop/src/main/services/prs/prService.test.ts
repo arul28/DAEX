@@ -5923,6 +5923,7 @@ describe("prService destructive paths on a PR with no local row", () => {
     const foreign = "https://github.com/elsewhere/other/pull/404";
     await expect(service.getDetail(foreign)).rejects.toThrow(/repository/i);
     await expect(service.getComments("gh:elsewhere/other#404")).rejects.toThrow(/repository/i);
+    await expect(service.removeLabels({ prId: url, labels: ["bug", "."] })).rejects.toThrow(/dot path/);
     await expect(service.removeLabels({ prId: foreign, labels: ["bug"] })).rejects.toThrow(/repository/i);
     expect(apiRequest).not.toHaveBeenCalled();
     for (const id of ["404", "#404", SYNTHETIC, url]) {
