@@ -833,6 +833,19 @@ function(inputArg) {
           }
         }
       }
+      // Bare-div forms stacked inside a shared parent (e.g. <div>Full name</div><input/>):
+      // when the input has no accessible name at all, read a short preceding label element.
+      const prev = node.previousElementSibling;
+      if (
+        prev && !ariaLabel && !labelledByText(node) && !node.getAttribute("placeholder")
+        && !/^(input|textarea|select|button|a|form|table|ul|ol)$/i.test(prev.tagName || "")
+        && (prev.childElementCount ?? 0) <= 1
+      ) {
+        const prevText = ctx ? visibleOwnText(prev, ctx) : normalizeText(prev.innerText || prev.textContent);
+        if (prevText && prevText.length <= 60) {
+          return prevText.slice(0, 300);
+        }
+      }
     }
     const pseudo = ctx && !textEditor ? pseudoContentFor(node, ctx) : "";
     return normalizeText(

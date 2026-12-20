@@ -242,6 +242,8 @@ import {
 } from "./builtInBrowserTabCapabilities";
 import { ensurePageEnabledInTab, evaluateInTab, resetRuntimeEnabledForWebContents } from "./builtInBrowserCdp";
 import {
+  attachAllCrossSiteIframeTargets,
+  attachCrossSiteIframeTarget,
   createBrowserFocusedFrameInput,
   createBrowserPointFrameInput,
   createBrowserFrameInspector,
@@ -465,7 +467,7 @@ type ScrollProbeAnswer = {
  */
 function scrollProbeSource(
   phase: "begin" | "check" | "script" | "end",
-  args: { id: string; x: number; y: number; dx: number; dy: number },
+  args: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
 ): string {
   return `(() => {
   const a = ${JSON.stringify({ phase, ...args })};
@@ -475,7 +477,7 @@ function scrollProbeSource(
   const answer = (found, el) => {
     const p = probes.get(a.id);
     const label = !el ? null : el === root ? "document"
-      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/)[0] : "");
+      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\\s+/)[0] : "");
     return { found, label, movedX: el && p ? el.scrollLeft - p.left : 0, movedY: el && p ? el.scrollTop - p.top : 0 };
   };
   if (a.phase === "begin") {
@@ -490,11 +492,13 @@ function scrollProbeSource(
         || (/(auto|scroll|overlay)/.test(s.overflowX) && roomX(el, el.clientWidth));
     };
     let target = null;
-    let hit = document.elementFromPoint(a.x, a.y);
+    const probeX = a.untargeted ? Math.round(innerWidth / 2) : a.x;
+    const probeY = a.untargeted ? Math.round(innerHeight / 2) : a.y;
+    let hit = document.elementFromPoint(probeX, probeY);
     // The document answers with the shadow host; the panel under the point
     // may be inside its (open) shadow root, or one nested in it.
     for (let depth = 0; hit && hit.shadowRoot && depth < 32; depth += 1) {
-      const inner = hit.shadowRoot.elementFromPoint(a.x, a.y);
+      const inner = hit.shadowRoot.elementFromPoint(probeX, probeY);
       if (!inner || inner === hit) break;
       hit = inner;
     }
@@ -510,6 +514,22 @@ function scrollProbeSource(
       n = n.assignedSlot || n.parentElement || (rootNode && rootNode.host) || null;
     }
     if (!target && canScroll(root)) target = root;
+    // Untargeted scroll when the outer document has no room (e.g. fixed-viewport
+    // apps, virtualized tables, split panes): pick the largest visible scrollable
+    // container in the viewport that has room in the requested direction.
+    if (!target && a.untargeted) {
+      let bestArea = 0;
+      const all = document.querySelectorAll("*");
+      const maxScan = Math.min(all.length, 1500);
+      for (let i = 0; i < maxScan; i += 1) {
+        const el = all[i];
+        if (el === root || el === document.body || !canScroll(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 40 || r.height < 40 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
+        const area = r.width * r.height;
+        if (area > bestArea) { bestArea = area; target = el; }
+      }
+    }
     if (target) probes.set(a.id, { el: target, top: target.scrollTop, left: target.scrollLeft });
     else probes.delete(a.id);
     return answer(Boolean(target), target);
@@ -8904,11 +8924,17 @@ function createBuiltInBrowserWindowService(args: {
       } else {
         await captureActionBaseline(tab, input);
       }
-      const point = { x: normalizeDimension(scrollX), y: normalizeDimension(scrollY) };
+      const untargeted = scrollX == null && scrollY == null;
+      const defaultRect = tab.lastPanelRect && tab.lastPanelRect.width > 0 && tab.lastPanelRect.height > 0
+        ? tab.lastPanelRect
+        : { width: 960, height: 600 };
+      const point = untargeted
+        ? { x: Math.round(defaultRect.width / 2), y: Math.round(defaultRect.height / 2) }
+        : { x: normalizeDimension(scrollX), y: normalizeDimension(scrollY) };
       await noteDemoAction(tab, input, "scroll", {
         point: scrollX != null && scrollY != null ? point : null,
       });
-      const probeArgs = { id: randomUUID(), ...point, dx: deltaX, dy: deltaY };
+      const probeArgs = { id: randomUUID(), ...point, dx: deltaX, dy: deltaY, ...(untargeted ? { untargeted: true } : {}) };
       try {
         await scrollWithProbe(tab, point, probeArgs);
       } finally {
@@ -8923,7 +8949,7 @@ function createBuiltInBrowserWindowService(args: {
   const scrollWithProbe = async (
     tab: BrowserTabState,
     point: { x: number; y: number },
-    probeArgs: { id: string; x: number; y: number; dx: number; dy: number },
+    probeArgs: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
   ): Promise<void> => {
     const deltaX = probeArgs.dx;
     const deltaY = probeArgs.dy;
@@ -8971,7 +8997,7 @@ function createBuiltInBrowserWindowService(args: {
   const runScrollProbe = async (
     tab: BrowserTabState,
     phase: "begin" | "check" | "script" | "end",
-    args: { id: string; x: number; y: number; dx: number; dy: number },
+    args: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
   ): Promise<ScrollProbeAnswer | null> => {
     if (tab.webContents.isDestroyed()) return null;
     try {
@@ -10343,66 +10369,77 @@ function createBuiltInBrowserWindowService(args: {
         };
         walk(docRes.root, false, 0);
         // Probe OOPIF / sandboxed opaque-origin child targets (e.g. sandboxed srcdoc payment fields).
-        for (const frameInfo of oopifFrames) {
-          if (remaining() <= 0) break;
-          let childSessionId: string | undefined;
+        if (oopifFrames.length > 0 && remaining() > 0) {
+          const autoAttached = await attachAllCrossSiteIframeTargets(sendDebuggerCommand, wc);
+          const extraDetaches: string[] = [];
           try {
-            const box = await sendDebuggerCommand<CdpBoxModelResponse>(wc, "DOM.getBoxModel", {
-              backendNodeId: frameInfo.backendNodeId,
-            });
-            const rawTransform = frameTransformFromBox(box);
-            const viewportTransform = {
-              ...rawTransform,
-              originX: rawTransform.originX - pageX,
-              originY: rawTransform.originY - pageY,
-            };
-            const attached = await sendDebuggerCommand<{ sessionId?: string }>(wc, "Target.attachToTarget", {
-              targetId: frameInfo.frameId,
-              flatten: true,
-            });
-            childSessionId = attached.sessionId;
-            if (!childSessionId) continue;
-            const evalRes = await sendDebuggerCommand<{ result?: { value?: unknown } }>(
-              wc,
-              "Runtime.evaluate",
-              {
-                expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${JSON.stringify({ maxElements: remaining() })})`,
-                returnByValue: true,
-                silent: true,
-              },
-              childSessionId,
-            );
-            const rec = isRecord(evalRes.result?.value) ? evalRes.result.value : null;
-            const snap = rec ? normalizeDomWithContext(rec.snapshot) : null;
-            if (!snap) continue;
-            for (const el of snap.elements) {
+            for (const frameInfo of oopifFrames) {
               if (remaining() <= 0) break;
-              const mappedFrame = frameToParentRect(el.frame, viewportTransform);
-              const mappedCenter = frameToParentPoint(el.center, viewportTransform);
-              if (
-                mappedFrame.x + mappedFrame.width < 0
-                || mappedFrame.y + mappedFrame.height < 0
-                || mappedFrame.x > viewportW
-                || mappedFrame.y > viewportH
-              ) continue;
-              const dup = [...baseSnapshot.elements, ...extras].some((b) =>
-                b.tagName === el.tagName
-                && Math.abs(b.center.x - mappedCenter.x) < 4
-                && Math.abs(b.center.y - mappedCenter.y) < 4);
-              if (dup) continue;
-              extras.push({
-                ...el,
-                index: baseSnapshot.elements.length + extras.length + 1,
-                cdpFrameId: frameInfo.frameId,
-                frame: mappedFrame,
-                center: mappedCenter,
-              });
+              try {
+                const box = await sendDebuggerCommand<CdpBoxModelResponse>(wc, "DOM.getBoxModel", {
+                  backendNodeId: frameInfo.backendNodeId,
+                });
+                const rawTransform = frameTransformFromBox(box);
+                const viewportTransform = {
+                  ...rawTransform,
+                  originX: rawTransform.originX - pageX,
+                  originY: rawTransform.originY - pageY,
+                };
+                let childSessionId = autoAttached.get(frameInfo.frameId);
+                if (!childSessionId) {
+                  const direct = await attachCrossSiteIframeTarget(sendDebuggerCommand, wc, frameInfo.frameId);
+                  if (direct) {
+                    childSessionId = direct;
+                    extraDetaches.push(direct);
+                  }
+                }
+                if (!childSessionId) continue;
+                const evalRes = await sendDebuggerCommand<{ result?: { value?: unknown } }>(
+                  wc,
+                  "Runtime.evaluate",
+                  {
+                    expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${JSON.stringify({ maxElements: remaining() })})`,
+                    returnByValue: true,
+                    silent: true,
+                  },
+                  childSessionId,
+                );
+                const rec = isRecord(evalRes.result?.value) ? evalRes.result.value : null;
+                const snap = rec ? normalizeDomWithContext(rec.snapshot) : null;
+                if (!snap) continue;
+                for (const el of snap.elements) {
+                  if (remaining() <= 0) break;
+                  const mappedFrame = frameToParentRect(el.frame, viewportTransform);
+                  const mappedCenter = frameToParentPoint(el.center, viewportTransform);
+                  if (
+                    mappedFrame.x + mappedFrame.width < 0
+                    || mappedFrame.y + mappedFrame.height < 0
+                    || mappedFrame.x > viewportW
+                    || mappedFrame.y > viewportH
+                  ) continue;
+                  const dup = [...baseSnapshot.elements, ...extras].some((b) =>
+                    b.tagName === el.tagName
+                    && Math.abs(b.center.x - mappedCenter.x) < 4
+                    && Math.abs(b.center.y - mappedCenter.y) < 4);
+                  if (dup) continue;
+                  extras.push({
+                    ...el,
+                    index: baseSnapshot.elements.length + extras.length + 1,
+                    cdpFrameId: frameInfo.frameId,
+                    frame: mappedFrame,
+                    center: mappedCenter,
+                  });
+                }
+              } catch (err) {
+                logger()?.debug("built_in_browser.oopif_observe_failed", {
+                  frameId: frameInfo.frameId,
+                  err: err instanceof Error ? err.message : String(err),
+                });
+              }
             }
-          } catch {
-            // Skip unreachable OOPIF targets without failing main observation.
           } finally {
-            if (childSessionId) {
-              await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: childSessionId }).catch(() => {});
+            for (const sid of [...autoAttached.values(), ...extraDetaches]) {
+              await sendDebuggerCommand(wc, "Target.detachFromTarget", { sessionId: sid }).catch(() => {});
             }
           }
         }
