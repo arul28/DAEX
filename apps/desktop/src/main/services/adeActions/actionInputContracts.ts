@@ -1584,7 +1584,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run ios_simulator.getStatus --json",
     },
     plan: {
-      publicKeys: ["intent", ask", path", laneId", planId", timeoutMs", change"],
+      publicKeys: ["intent", "ask", "path", "laneId", "planId", "timeoutMs", "change"],
       description: "Deterministic Apple / mobile capability resolver (`daex apple plan <preview|my-iphone|share|ship|test> [--ask]`). Inspects host readiness, peer Macs, Cloud iPhone eligibility, app stack/capabilities, App Store Connect, saved preferences, physical iPhone hook, and spend consent; with `ask: true` posts a user-only non-technical question card when a decision or credit spend is needed.",
       input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean }",
       example: "daex apple plan preview --ask --json",
@@ -1595,25 +1595,25 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run ios_simulator.getPlanPreferences --json",
     },
     setPlanPreference: {
-      publicKeys: ["slot", value", laneId", label", writer"],
+      publicKeys: ["slot", "value", "laneId", "label", "writer"],
       description: "Save a synced Apple routing preference (user-only: desktop device picker or human question card; refused to agents).",
       input: "object { slot: string, value: string, laneId?: string, label?: string, writer?: 'device-picker' | 'question-card' | 'plan-ask-card' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     clearPlanPreference: {
-      publicKeys: ["slot", laneId"],
+      publicKeys: ["slot", "laneId"],
       description: "Clear a synced Apple routing preference (user-only; refused to agents).",
       input: "object { slot: string, laneId?: string }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     setSpendConsent: {
-      publicKeys: ["resource", capMinutesPerDay", expiresAt", laneId"],
+      publicKeys: ["resource", "capMinutesPerDay", "expiresAt", "laneId"],
       description: "Grant a capped, expiring Cloud spend consent for Apple targets (user-only; refused to agents).",
       input: "object { resource: 'cloud_iphone' | 'cloud_mac', capMinutesPerDay?: number, expiresAt?: string, laneId?: string }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     clearSpendConsent: {
-      publicKeys: ["resource", laneId"],
+      publicKeys: ["resource", "laneId"],
       description: "Revoke a saved Cloud spend consent for Apple targets (user-only; refused to agents).",
       input: "object { resource: 'cloud_iphone' | 'cloud_mac', laneId?: string }",
       example: "Desktop/Web UI only (refused to agents).",
