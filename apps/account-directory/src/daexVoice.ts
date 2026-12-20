@@ -570,7 +570,11 @@ export async function handleDaexVoiceRequest(
   if (signedOut) return finish(signedOut, "machine_signed_out");
 
   const apiKey = env.GEMINI_API_KEY?.trim() ?? "";
-  const apiBase = apiBaseOf(env);
+  // Browser signaling has one fixed credential destination. Never mint for
+  // another backend and then present that token to Google (or vice versa).
+  const configuredBase = apiBaseOf(env);
+  const browserRoute = request.headers.has("origin") || pathname === WEBRTC_PATH;
+  const apiBase = browserRoute && configuredBase !== DEFAULT_GEMINI_API_BASE ? null : configuredBase;
   const day = utcDayKey(nowMs);
   const caps = capsOf(env);
 
@@ -625,6 +629,7 @@ export async function handleDaexVoiceRequest(
   }
 
   if (pathname === WEBRTC_PATH) {
+    if (!apiBase) return finish(json({ error: DAEX_VOICE_ERRORS.notConfigured }, 503), "not_configured");
     const input = await readBoundedJson(request, 132_000);
     const { interactionId, authToken, offerSdp } = input ?? {};
     if (!input || Object.keys(input).length !== 3

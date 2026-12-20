@@ -3761,7 +3761,7 @@ declare global {
         revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => Promise<void>;
         reportUsage: (args: import("../shared/types/chat").DaexVoiceUsageReportArgs) => Promise<void>;
         sample: (voice: string) => Promise<import("../shared/types/chat").DaexVoiceSampleResult>;
-        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void) => () => void;
+        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void, pin?: OpenProjectBinding | null) => () => void;
       };
       /**
        * Agent-authored scenes. Local-only; see `shared/chatScene.ts`.

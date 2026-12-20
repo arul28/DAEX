@@ -1,3 +1,5 @@
+import { Record } from "@phosphor-icons/react";
+import { checkWebHostActionSupport } from "../../webclient/adapter/hostCapabilities";
 import { useEffect, useRef, useState, type ReactNode, useCallback } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
@@ -459,6 +461,54 @@ type CloudIphonePanelProps = {
   hidden?: boolean;
 };
 
+function usePhoneRecording(control: CloudPhoneControl, sessionId: string | null, laneId: string | null) {
+  const { phone, model, pinRef, setError } = control;
+  const [pending, setPending] = useState(false);
+  const [recordingSince, setRecordingSince] = useState<number | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  const owner = JSON.stringify([pinRef.current?.key, phone?.id]);
+  const currentOwner = useRef(owner);
+  useEffect(() => {
+    currentOwner.current = owner;
+    setRecordingSince(null);
+    setPending(false);
+  }, [owner]);
+
+  // The recording pill's clock, only while a recording runs (shared ticker, paused when hidden).
+  useEffect(() => {
+    if (recordingSince == null) return undefined;
+    return subscribeToTicker(1_000, () => setNowTick(Date.now()));
+  }, [recordingSince]);
+
+  const toggleRecording = () => {
+    if (pending) return;
+    const action = recordingSince == null ? "start" : "stop";
+    setPending(true);
+    void window.ade.cloudPhone.record({ action, chatSessionId: sessionId, laneId }, pinRef.current)
+      .then((result) => {
+        if (currentOwner.current !== owner) return;
+        if (result.failed) throw new Error(result.text || `Could not ${action} recording.`);
+        if (action === "start") {
+          setRecordingSince(Date.now());
+          setNowTick(Date.now());
+          return;
+        }
+        setRecordingSince(null);
+        showToast({
+          id: "cloud-iphone-recording",
+          tone: "success",
+          title: result.artifactId ? "Recording filed to the proof drawer" : "Recording stopped",
+          message: `${BRAND.CLOUD_NAME} iPhone · ${model.label}`,
+        });
+      })
+      .catch((caught: unknown) => { if (currentOwner.current === owner) setError(caught); })
+      .finally(() => { if (currentOwner.current === owner) setPending(false); });
+  };
+
+  return { recordingSince, nowTick, pending, toggleRecording };
+}
+
 /**
  * The same pane as a Mac's simulator (`AppleDevicePane`): the notice strip on
  * top, the device on the tools grid's page in 3D or flat, and the rail on the
@@ -482,8 +532,7 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
   const [threeDisabledReason, setThreeDisabledReason] = useState<string | null>(null);
   const [viewNonce, setViewNonce] = useState(0);
   const [screenshotPending, setScreenshotPending] = useState(false);
-  const [recordingSince, setRecordingSince] = useState<number | null>(null);
-  const [nowTick, setNowTick] = useState(() => Date.now());
+  const { recordingSince, nowTick, toggleRecording } = usePhoneRecording(control, sessionId, laneId);
   const [confirmSwitch, setConfirmSwitch] = useState(false);
   const [bodyWidth, setBodyWidth] = useState(720);
 
@@ -503,12 +552,6 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
   useEffect(() => {
     if (frameState === "ended" || frameState === "error") void refresh();
   }, [frameState, refresh]);
-
-  // The recording pill's clock, only while a recording runs (shared ticker, paused when hidden).
-  useEffect(() => {
-    if (recordingSince == null) return undefined;
-    return subscribeToTicker(1_000, () => setNowTick(Date.now()));
-  }, [recordingSince]);
 
   const effectiveMode: AppleViewMode = canUse3d ? mode : "flat";
   const setMode = (next: AppleViewMode) => {
@@ -534,36 +577,6 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
       }))
       .catch((caught: unknown) => setError(caught))
       .finally(() => setScreenshotPending(false));
-  };
-
-  const toggleRecording = () => {
-    const action = recordingSince == null ? "start" : "stop";
-    if (action === "start") {
-      setRecordingSince(Date.now());
-      setNowTick(Date.now());
-    } else {
-      setRecordingSince(null);
-    }
-    void window.ade.cloudPhone.record({ action, chatSessionId: sessionId, laneId }, pinRef.current)
-      .then((result) => {
-        if (result.failed) {
-          if (action === "start") setRecordingSince(null);
-          setError(new Error(result.text || "The recording did not start."));
-          return;
-        }
-        if (action === "stop") {
-          showToast({
-            id: "cloud-iphone-recording",
-            tone: "success",
-            title: "Recording filed to the proof drawer",
-            message: `${BRAND.CLOUD_NAME} iPhone · ${model.label}`,
-          });
-        }
-      })
-      .catch((caught: unknown) => {
-        if (action === "start") setRecordingSince(null);
-        setError(caught);
-      });
   };
 
   const live = ready && Boolean(link) && frames.state === "live";
@@ -678,15 +691,16 @@ function cloudPhoneEmbedUrl(url: string): string {
 
 /**
  * ADE Web's pane: the same strip, off state and Start as the desktop, with
- * NoMac's own view in an iframe where the 3D body would be. No rail: Home,
- * Screenshot and Record need the desktop's offscreen view. The phone's screen
- * keeps its aspect and is centred in the tools pane.
+ * NoMac's view in an iframe. The connected brain can record the phone
+ * independently of the desktop's offscreen view.
  */
-function CloudIphoneFlat({ pin, hidden: hiddenProp = false }: CloudIphonePanelProps) {
+function CloudIphoneFlat({ pin, sessionId, laneId, hidden: hiddenProp = false }: CloudIphonePanelProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const offScreen = usePaneOffScreen(rootRef, { parked: true });
   const control = useCloudPhoneControl(pin, hiddenProp || offScreen);
   const { ready, link, model, off } = control;
+  const { recordingSince, nowTick, pending, toggleRecording } = usePhoneRecording(control, sessionId, laneId);
+  const canRecord = checkWebHostActionSupport("cloudPhone.record", pin).supported === true;
   const live = ready && Boolean(link);
   const [frameBox, setFrameBox] = useState<{ width: number; height: number } | null>(null);
   const sizerRef = useRef<HTMLDivElement | null>(null);
@@ -742,6 +756,20 @@ function CloudIphoneFlat({ pin, hidden: hiddenProp = false }: CloudIphonePanelPr
       <div className="relative flex min-h-0 min-w-0 flex-1">
         <div className="ade-tool-picker-static relative flex min-h-0 min-w-0 flex-1 flex-col">
           {viewport}
+          {live && canRecord && (recordingSince == null || pending ? (
+            <div className="absolute right-3 top-3">
+              <Button variant="outline" size="sm" casing="sentence" disabled={pending} onClick={toggleRecording}>
+                <Record size={16} />
+                {pending ? recordingSince == null ? "Starting…" : "Saving…" : "Record"}
+              </Button>
+            </div>
+          ) : (
+            <RecordingPill
+              marker={{ "data-apple-recording-pill": "" }}
+              elapsedMs={Math.max(0, nowTick - recordingSince)}
+              onStop={toggleRecording}
+            />
+          ))}
         </div>
       </div>
     </div>

@@ -20,9 +20,10 @@ export function browserAttachmentUploader(infra: AdapterInfra): StageFile {
   return async ({ file, filename, cancelled }, pin) => {
     const { client, commands } = infra;
     const projectId = infra.state.getProjectId();
+    const environment = client.getStatus().selectedEnvId;
     const check = () => {
       assertWebRuntimePinRoutable("agentChat.stageBrowserAttachment", pin, infra);
-      if (!projectId || projectId !== infra.state.getProjectId() || cancelled?.()) {
+      if (environment !== client.getStatus().selectedEnvId || !projectId || projectId !== infra.state.getProjectId() || cancelled?.()) {
         throw new Error("Attachment upload cancelled.");
       }
     };
@@ -56,7 +57,9 @@ export function browserAttachmentUploader(infra: AdapterInfra): StageFile {
       return result;
     } catch (error) {
       // Keep the original project even if the user has already switched tabs.
-      void client.sendCommand(actions[3], { uploadId }, { projectId }).catch(() => {});
+      if (environment === client.getStatus().selectedEnvId) {
+        void client.sendCommand(actions[3], { uploadId }, { projectId }).catch(() => {});
+      }
       throw error;
     }
   };

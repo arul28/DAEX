@@ -8013,7 +8013,10 @@ function registerCloudPhoneRemoteCommands({ args, register }: RemoteCommandRegis
     viewerAllowed: false, controllerAllowed: true, queueable: false, budgetMs: DEMO_RECORDING_STOP_TIMEOUT_MS,
   }, async ({ action, laneId, chatSessionId }) => {
     if (action !== "start" && action !== "stop") throw new Error("Invalid recording action.");
-    return call("record", { action, laneId: asTrimmedString(laneId), chatSessionId: asTrimmedString(chatSessionId) });
+    const result = await call("record", {
+      action, laneId: asTrimmedString(laneId), chatSessionId: asTrimmedString(chatSessionId),
+    }) as { failed: boolean; text: string; artifactId?: string | null };
+    return { failed: result.failed, text: result.text, artifactId: result.artifactId ?? null };
   });
 }
 

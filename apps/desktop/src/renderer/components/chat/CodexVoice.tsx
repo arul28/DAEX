@@ -636,7 +636,7 @@ export function useCodexVoice({
     connectionRef.current = connection;
     attachConnectionUi(connection);
 
-    const cancelMint = isWebClientMode() ? registerPendingVoiceAttempt(() => revokeMinted()) : undefined;
+    if (isWebClientMode()) connection.cancelPendingMint = revokeMinted;
     let handle: Awaited<ReturnType<typeof connectGeminiVoiceWebRTC>>;
     try {
       handle = await connectGeminiVoiceWebRTC({
@@ -755,7 +755,7 @@ export function useCodexVoice({
       if (connectionRef.current === connection) connectionRef.current = null;
       return { ok: false, reason: cleanError(error), allowFallback: true };
     } finally {
-      cancelMint?.();
+      connection.cancelPendingMint = undefined;
     }
 
     if (attemptRef.current !== attempt || connectionRef.current !== connection) {
@@ -810,7 +810,7 @@ export function useCodexVoice({
       if (attemptRef.current === attempt) {
         teardownRef.current(true, "system_sleep", null, false);
       }
-    });
+    }, runtimePinRef.current);
 
     const ensureAccess = isWebClientMode() ? undefined : window.ade?.transcription?.requestMicAccess;
     if (ensureAccess) {

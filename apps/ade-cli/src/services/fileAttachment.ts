@@ -7,6 +7,7 @@ import {
   attachmentTooLargeMessage,
 } from "../../../desktop/src/shared/chatAttachmentLimits";
 import {
+  commitStagedAttachmentPart,
   pastedTextStagedName,
   projectAttachmentsDir,
   resolveStagedAttachmentExtension,
@@ -402,9 +403,23 @@ export function createChunkedAttachmentStagingRegistry(options?: {
               await handle.close();
             }
           }
-          // Publish atomically without overwriting a pasted name claimed by another process.
-          await fs.promises.link(entry.partPath, entry.destPath);
-          await unlinkStagedAttachmentQuietly(entry.partPath);
+          if (pastedTextStagedName(path.basename(entry.destPath))) {
+            // Publish atomically without overwriting a pasted name claimed by another process.
+            try {
+              await fs.promises.link(entry.partPath, entry.destPath);
+              await unlinkStagedAttachmentQuietly(entry.partPath);
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (!code || !["EPERM", "EACCES", "EBUSY", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV"].includes(code)) throw error;
+              // A filesystem without hard links can safely publish under a fresh UUID.
+              entry.destPath = stagedAttachmentDestPath(
+                path.dirname(entry.destPath), resolveStagedAttachmentExtension(entry.filename, null),
+              );
+              await commitStagedAttachmentPart(entry.partPath, entry.destPath);
+            }
+          } else {
+            await commitStagedAttachmentPart(entry.partPath, entry.destPath);
+          }
         } catch (error) {
           await unlinkStagedAttachmentQuietly(entry.partPath);
           throw error instanceof Error ? error : new Error("Unable to store the attachment.");

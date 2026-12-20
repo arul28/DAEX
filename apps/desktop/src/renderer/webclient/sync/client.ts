@@ -1493,6 +1493,7 @@ export class AdeSyncClient {
     this.disconnect();
     if (this.ownProjectReassertTimer != null) clearTimeout(this.ownProjectReassertTimer);
     this.ownProjectReassertTimer = null;
+    this.showListeners.clear();
     this.connection.dispose();
     // A disposed client must not keep answering for the recovery store — but
     // only if it is the one bound. Disposing a background session must leave
@@ -1643,7 +1644,8 @@ export class AdeSyncClient {
         const event = envelope.payload as SyncWorkToolShowPayload;
         const listener = this.showListeners.get(event?.subscriptionId);
         const req = event?.request;
-        if (!listener || event.projectId !== listener.projectId || !req || req.byPerson !== undefined
+        if (!listener || event.projectId !== listener.projectId
+          || (envelope.projectId != null && envelope.projectId !== listener.projectId) || !req || req.byPerson !== undefined
           || !isWorkToolShowSurface(req.surface) || typeof req.auto !== "boolean"
           || typeof req.requestId !== "string" || !req.requestId.trim() || req.requestId.length > 128
           || typeof req.chatSessionId !== "string" || !req.chatSessionId.trim()

@@ -130,6 +130,8 @@ describe("DAEX Voice account-directory routes", () => {
     const { interactionId, authToken } = await (await callVoice(env, "/voice/session")).json() as Record<string, string>;
     const body = { interactionId, authToken, offerSdp: "v=0" };
     const route = "/voice/webrtc";
+    const custom = { ...env, GEMINI_API_BASE_URL: "https://other.example.com" };
+    expect((await callVoice(custom, route, { body })).status).toBe(503);
     expect((await callVoice(env, route, { sub: "user_2", body })).status).toBe(404);
     expect((await callVoice(env, route, { nowMs: NOW + 31 * 60_000, body })).status).toBe(404);
     expect((await callVoice(env, route, { body: { ...body, url: "https://example.com" } })).status).toBe(400);

@@ -72,6 +72,89 @@ describe("createAdeWebAdapter", () => {
     vi.unstubAllGlobals();
   });
 
+  it("settles a pinned call with its issuing bearer when a different adapter observes sign-out first", async () => {
+    const clear = new Set<() => void>();
+    let signedIn = true;
+    const account = {
+      getDirectoryBaseUrl: () => "https://directory.example",
+      getAccessToken: async () => signedIn ? "original" : null,
+      captureSessionLease: () => signedIn ? { userId: "first", generation: 1 } : null,
+      isSessionLeaseCurrent: () => signedIn,
+      onSessionCleared(listener: () => void) {
+        clear.add(listener);
+        return () => clear.delete(listener);
+      },
+    } as unknown as BrowserAccountClient;
+    const requests: Request[] = [];
+    vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+      requests.push(new Request(url, options));
+      return Response.json({ interactionId: "call", authToken: "ephemeral" });
+    });
+    const displayed = createAdeWebAdapter(fake.asClient(), undefined, account);
+    const pinned = createAdeWebAdapter(new FakeAdeSyncClient().asClient(), undefined, account);
+    const voice = pinned.ade.voice!;
+    expect((await voice.mintSession({ voice: "Aoede", tools: [], systemInstruction: "test" })).ok).toBe(true);
+    voice.onSystemSuspend(() => {
+      void voice.revokeToken({ interactionId: "call", source: "daex", authToken: "ephemeral" });
+      void voice.reportUsage({
+        interactionId: "call", source: "daex", engine: "daex", durationSeconds: 4,
+        lookupCount: 0, handoffCount: 0, inputAudioTokens: 0, inputVideoTokens: 0, inputTextTokens: 0,
+        cachedInputTokens: 0, outputAudioTokens: 0, outputTextTokens: 0,
+      });
+    });
+    signedIn = false;
+    for (const listener of clear) listener();
+    expect(requests.map((request) => new URL(request.url).pathname)).toEqual(["/voice/session", "/voice/revoke", "/voice/usage"]);
+    for (const request of requests.slice(1)) {
+      expect(request.headers.get("authorization")).toBe("Bearer original");
+      expect(request.credentials).toBe("omit");
+      expect(request.keepalive).toBe(true);
+    }
+    pinned.dispose();
+    displayed.dispose();
+  });
+
+  it("aborts a lost append acknowledgement without replay and starts a fresh upload on retry", async () => {
+    const begin = "chat.beginTempFileAttachment";
+    const append = "chat.appendTempFileAttachmentChunk";
+    const finish = "chat.finishTempFileAttachment";
+    const abort = "chat.abortTempFileAttachment";
+    fake.descriptors = descriptors([begin, append, finish]);
+    const adapter = createAdeWebAdapter(fake.asClient());
+    adapter.bindProject(project, "project-1");
+    const chat = adapter.ade.agentChat;
+    expect((await chat.getAttachmentStagingMode(TEST_PIN)).mode).toBe("base64");
+    fake.descriptors = descriptors([begin, append, finish, abort]);
+    expect(await chat.getAttachmentStagingMode(TEST_PIN)).toEqual({ mode: "chunked", maxBytes: 52_428_800 });
+    const file = new File([new Uint8Array(524_289)], "clip.mov");
+    const stage = () => chat.stageBrowserAttachment!({ file, filename: file.name }, TEST_PIN);
+    const chunks: number[] = [];
+    let attempts = 0;
+    let receivedBytes = 0;
+    let aborted = "";
+    vi.spyOn(fake, "sendCommand").mockImplementation(async (action, args) => {
+      if (action === begin) {
+        receivedBytes = 0;
+        return { uploadId: String(++attempts), chunkBytes: 524_288, maxBytes: 52_428_800 };
+      }
+      if (action === abort) aborted = String(args.uploadId);
+      if (action === append) {
+        const size = atob(String(args.base64)).length;
+        chunks.push(size);
+        receivedBytes += size;
+        if (attempts === 1) throw new Error("timeout");
+        return { uploadId: args.uploadId, receivedBytes };
+      }
+      if (action === finish) return { path: "/clip.mov", byteLength: receivedBytes, mimeType: "video/quicktime" };
+      return null;
+    });
+    await expect(stage()).rejects.toThrow("timeout");
+    expect(aborted).toBe("1");
+    await expect(stage()).resolves.toMatchObject({ byteLength: file.size });
+    expect(chunks).toEqual([524_288, 524_288, 1]);
+    adapter.dispose();
+  });
+
   it("does not fall back to a stale active project while a bound project is unresolved", () => {
     fake.activeProjectId = "project-old";
     const state = createProjectState(fake.asClient());

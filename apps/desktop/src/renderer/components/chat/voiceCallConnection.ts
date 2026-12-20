@@ -97,6 +97,7 @@ export type VoiceConnection = {
   startedAt: number;
   /** True once setup succeeded and the call went live (prevents cancelled setups from recording completed calls). */
   wentLive: boolean;
+  cancelPendingMint?: () => void;
   media: VoiceMedia | null;
   remote?: BroadcastChannel;
   lastMediaAt?: number;
@@ -214,15 +215,12 @@ const pendingStartupCancels = new Set<() => void>();
 /** Deferred DAEX usage/revoke settlements waiting on the 400ms completion drain; flushed synchronously on `pagehide`. */
 const pendingDeferredSettlements = new Set<() => void>();
 
-let subscribedVoice: Window["ade"]["voice"];
 let offSuspend: (() => void) | undefined;
-export function registerPendingVoiceAttempt(cancel: () => void): () => void {
-  // The hosted adapter can be installed or replaced after module evaluation.
-  if (subscribedVoice !== window.ade?.voice) {
-    offSuspend?.();
-    subscribedVoice = window.ade?.voice;
-    offSuspend = subscribedVoice?.onSystemSuspend?.(suspendVoice);
-  }
+export function registerPendingVoiceAttempt(cancel: () => void, pin?: OpenProjectBinding | null): () => void {
+  // Refresh even when the federated proxy is unchanged. The previous call
+  // might have belonged to a different computer.
+  offSuspend?.();
+  offSuspend = window.ade?.voice?.onSystemSuspend?.(suspendVoice, pin);
   pendingStartupCancels.add(cancel);
   return () => {
     pendingStartupCancels.delete(cancel);
@@ -350,6 +348,8 @@ export function closeConnection(
 ): void {
   if (connection.closed) return;
   connection.closed = true;
+  connection.cancelPendingMint?.();
+  connection.cancelPendingMint = undefined;
   activeConnections.delete(connection);
   const key = retainedKey(connection.sessionId, connection.machine);
   if (retainedInWindowCalls.get(key) === connection) {
@@ -559,6 +559,10 @@ export function startConnectionLoops(connection: VoiceConnection): void {
         connection.onUiUpdate?.({ working: state.working });
       }
     } catch (error) {
+      if (isWebClientMode()) {
+        closeConnection(connection, true, "error", "Lost connection to the voice session.");
+        return;
+      }
       if (!connection.syncErrorReported) {
         connection.syncErrorReported = true;
         reportVoiceIpcFailure("state_sync", error, connection.engine);
@@ -725,7 +729,9 @@ if (typeof window !== "undefined") {
 
 function suspendVoice(): void {
   cancelAllPendingAttempts();
-  for (const flush of [...pendingDeferredSettlements]) flush();
+  for (const flush of [...pendingDeferredSettlements]) {
+    try { flush(); } catch { /* A failed settlement must not leave another microphone running. */ }
+  }
   for (const conn of [...activeConnections, ...retainedInWindowCalls.values()]) {
     closeConnection(conn, true, "system_sleep", null, false, isWebClientMode());
   }

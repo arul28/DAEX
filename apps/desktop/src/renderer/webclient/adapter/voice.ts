@@ -25,7 +25,12 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
   infra.addDispose(account.onSessionCleared?.(() => {
     samples.clear();
     stop();
-    sessions.clear();
+    // All pinned adapters must get a chance to flush keepalive requests first.
+    queueMicrotask(() => {
+      for (const [id, auth] of sessions) {
+        if (!account.isSessionLeaseCurrent(auth.lease)) sessions.delete(id);
+      }
+    });
   }) ?? (() => {}));
   infra.addDispose(() => {
     stop();

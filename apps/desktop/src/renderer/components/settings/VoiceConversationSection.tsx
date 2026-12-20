@@ -1,3 +1,4 @@
+import { BRAND } from "../../../shared/brand";
 import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, Check, SpinnerGap } from "@phosphor-icons/react";
@@ -263,9 +264,9 @@ export function VoiceConversationSection() {
 
   // Quietly warm the disk/memory cache for the active Gemini voice when ready.
   useEffect(() => {
-    if (!preferences.enabled || preferences.engine !== "daex" || !canUseDaexSample) return;
+    if (web || !preferences.enabled || preferences.engine !== "daex" || !canUseDaexSample) return;
     void window.ade?.voice?.sample(preferences.geminiVoice).catch(() => {});
-  }, [canUseDaexSample, preferences.enabled, preferences.engine, preferences.geminiVoice]);
+  }, [web, canUseDaexSample, preferences.enabled, preferences.engine, preferences.geminiVoice]);
 
   const handleSaveByoKey = useCallback(async () => {
     const trimmed = byoDraft.trim();
@@ -530,7 +531,7 @@ export function VoiceConversationSection() {
                   ) : null}
                 </span>
               )}
-              control={web ? <span>DAEX Voice</span> : (
+              control={web ? <span>{BRAND.NAME} Voice</span> : (
                 <SegRadio
                   ariaLabel="Voice call engine"
                   value={preferences.engine}
