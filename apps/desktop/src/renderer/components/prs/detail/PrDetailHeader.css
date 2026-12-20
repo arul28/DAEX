@@ -52,8 +52,30 @@
   gap: 6px;
 }
 
+/* Let a long login yield space to the review and actions before wrapping. */
+.ade-pr-detail-header-meta[data-own-approval] .ade-pr-detail-header-author {
+  flex: 1 1 0;
+  min-width: 64px;
+  max-width: max-content;
+}
+
 .ade-pr-detail-header-badge {
   display: inline-flex;
+}
+
+.ade-pr-detail-header-review {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Prefer the outstanding requirement to timestamps when space runs short. */
+@container pr-detail-header (max-width: 890px) {
+  .ade-pr-detail-header-meta[data-own-approval] .ade-pr-detail-header-age {
+    display: none;
+  }
 }
 
 .ade-pr-detail-header-identity {
@@ -260,6 +282,14 @@
 
 .ade-pr-detail-header-ready:hover:not(:disabled) {
   background: color-mix(in srgb, var(--color-success) 26%, transparent);
+}
+
+/* Keep the switcher and Open as lane on the first line. */
+@container pr-detail-header (max-width: 650px) {
+  .ade-pr-detail-header-review {
+    order: 1;
+    flex-basis: 100%;
+  }
 }
 
 /* Narrow (tools panel): the state badge and tab words go first. */

@@ -71,6 +71,7 @@ function seed(db: AdeDb, root: string, options: { status?: "active" | "archived"
 function installGitStub(args: {
   dirty?: boolean;
   statusOutputs?: string[];
+  ignoredPaths?: string[];
   onRemove?: () => Promise<void> | void;
   /**
    * Fires at the first worktree-mutating call of a run. Platforms that can
@@ -97,6 +98,9 @@ function installGitStub(args: {
     if (command[0] === "rev-parse" && command.includes("--show-toplevel")) {
       if (!options?.cwd || !fs.existsSync(options.cwd)) return gitResult(1, "", "missing");
       return gitResult(0, `${options?.cwd ?? ""}\n`);
+    }
+    if (command[0] === "ls-files" && command.includes("--ignored")) {
+      return gitResult(0, (args.ignoredPaths ?? []).join("\0"));
     }
     if (command[0] === "status") {
       const configured = args.statusOutputs;
@@ -281,6 +285,24 @@ describe("lane storage lifecycle", () => {
     expect(fs.existsSync(worktreePath)).toBe(true);
     expect(db.get<{ id: string }>("select id from lanes where id = ?", ["12345678-lane"])?.id)
       .toBe("12345678-lane");
+    db.close();
+  });
+
+  it("keeps a database added during teardown beyond the ignored file preview", async () => {
+    const { db, service, worktreePath } = await fixture();
+    const laneId = "12345678-lane";
+    const data = path.join(worktreePath, "data");
+    fs.mkdirSync(data, { recursive: true });
+    for (let i = 0; i < 21; i++) fs.writeFileSync(path.join(data, i + ".db"), "");
+    installGitStub({ ignoredPaths: ["data/"] });
+    const { ignoredFilesReview } = await service.getReclaimRisk({ laneId });
+    expect(ignoredFilesReview).toBeTruthy();
+
+    const late = path.join(data, "z.db");
+    await expect(service.archiveAndReclaim({
+      laneId, confirmation: "RECLAIM", ignoredFilesReview, forceDirty: true,
+    }, { teardownEnv: async () => { fs.writeFileSync(late, "local data"); } })).rejects.toThrow(/ignored files/i);
+    expect(fs.readFileSync(late, "utf8")).toBe("local data");
     db.close();
   });
 

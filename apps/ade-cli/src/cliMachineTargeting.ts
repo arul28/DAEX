@@ -974,6 +974,7 @@ export async function createMachineRemoteConnection(
   };
 
   /** The other machine's answer, and its display name when the brain says it. */
+  let targetName = machine;
   const callRemoteAnswer = async (method: string, params?: JsonObject): Promise<{ result: unknown; machineName: string | null }> => {
     // A verb that runs long there too (an iOS build, a Gradle install, a test
     // run): this brain waits that verb's own budget for it, so this end
@@ -998,6 +999,7 @@ export async function createMachineRemoteConnection(
         ...(wake !== undefined ? { wake } : {}),
       }, { timeoutMs: Math.max(options.timeoutMs, outerMs) });
       const machineName = isRecord(answer) && isRecord(answer.machine) ? asString(answer.machine.name) : null;
+      if (machineName) targetName = machineName;
       const projectThere = isRecord(answer) && isRecord(answer.project) ? asString(answer.project.projectId) : null;
       if (asFolder && scope.kind === "anyProject" && projectThere) {
         folderRoute = projectThere;
@@ -1720,6 +1722,7 @@ export async function createMachineRemoteConnection(
 
   return {
     mode: "runtime-socket",
+    get targetMachineName() { return targetName; },
     projectRoot: roots.projectRoot,
     workspaceRoot: roots.workspaceRoot,
     socketPath,
@@ -2366,7 +2369,9 @@ async function executePlanOnMachines(
       const result = await executePlan(plan, { ...options, machine });
       return { machine, sessionId: sessionIdFromCreateChatValue(result) ?? null, result };
     } catch (error) {
-      return { machine, sessionId: null, error: failureCause(error) };
+      const details = error instanceof CliExecutionError ? error.details : null;
+      const next = details && asString(details.nextAction);
+      return { machine, sessionId: details ? asString(details.sessionId) : null, error: [failureCause(error), next].filter(Boolean).join(" ") };
     }
   }));
   return { machineFanOut: rows };

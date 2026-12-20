@@ -3287,6 +3287,7 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
           laneId,
           confirmation: "RECLAIM",
           ...(args.forceDirty === true ? { forceDirty: true } : {}),
+          ...(typeof args.ignoredFilesReview === "string" ? { ignoredFilesReview: args.ignoredFilesReview } : {}),
         },
         {
           onArchived: () => releaseLaneRuntimeResources(runtime, laneId),
@@ -7052,6 +7053,23 @@ function lazyDomainServices(
   return services;
 }
 
+/** Both git_push and git.push report the push even if GitHub is behind or unreachable. */
+export async function pushAndRefreshPulls(runtime: AdeRuntime, args: Parameters<AdeRuntime["gitService"]["push"]>[0]) {
+  const result = await runtime.gitService.push(args);
+  const prs = runtime.prService;
+  if (!prs || !result.pushed?.length) return result;
+  const notes = await Promise.all(result.pushed.map(async ({ repo, branch, sha }) => {
+    if (!repo) return null;
+    try {
+      return await prs.refreshAfterPush(repo, branch, sha);
+    } catch {
+      return "Push succeeded. GitHub PR freshness could not be verified.";
+    }
+  }));
+  const note = notes.filter(Boolean).join("\n");
+  return note ? { ...result, note } : result;
+}
+
 export function getAdeActionDomainServices(
   runtime: AdeRuntime,
 ): Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> {
@@ -7076,7 +7094,7 @@ export function getAdeActionDomainServices(
     lane_share: () => toService(buildLaneShareDomainService(runtime)),
     lane: () => toService(buildLaneDomainService(runtime)),
     proxy: () => toService(buildProxyDomainService(runtime)),
-    git: () => toService(runtime.gitService),
+    git: () => toService({ ...runtime.gitService, push: (args: Parameters<AdeRuntime["gitService"]["push"]>[0]) => pushAndRefreshPulls(runtime, args) }),
     diff: () => toService(runtime.diffService),
     conflicts: () => toService(runtime.conflictService),
     pr: () => toService(buildPrDomainService(runtime)),

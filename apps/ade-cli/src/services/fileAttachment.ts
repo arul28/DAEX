@@ -193,6 +193,11 @@ export function createChunkedAttachmentStagingRegistry(options?: {
   const ttlMs = Math.max(1_000, options?.ttlMs ?? ATTACHMENT_UPLOAD_SESSION_TTL_MS);
   const maxBytes = Math.max(1, options?.maxBytes ?? MAX_CHAT_ATTACHMENT_BYTES);
   const pending = new Map<string, PendingUpload>();
+  // A finish reply can get lost after publication. Retain the promise (never
+  // the bytes) so the same uploader can recover even an in-flight finish.
+  const finishes = new Map<string, {
+    owner?: string; expires: number; result: Promise<AttachmentUploadFinishResult>;
+  }>();
   let lastSweep: Promise<void> = Promise.resolve();
 
   /**
@@ -229,6 +234,9 @@ export function createChunkedAttachmentStagingRegistry(options?: {
 
   const prune = () => {
     const cutoff = now() - ttlMs;
+    for (const [key, entry] of finishes) {
+      if (entry.expires <= now()) finishes.delete(key);
+    }
     for (const [key, entry] of pending) {
       if (entry.touchedAtMs <= cutoff) {
         pending.delete(key);
@@ -373,8 +381,11 @@ export function createChunkedAttachmentStagingRegistry(options?: {
     },
 
     async finish({ uploadId, owner }): Promise<AttachmentUploadFinishResult> {
-      const entry = requireUpload(uploadId, owner);
-      return runExclusive(entry, async () => {
+      const id = requireString(uploadId, "Missing attachment upload id.");
+      const previous = finishes.get(id);
+      if (previous && previous.owner === owner && previous.expires > now()) return previous.result;
+      const entry = requireUpload(id, owner);
+      const result = runExclusive(entry, async () => {
         requireLive(entry);
         pending.delete(entry.uploadId);
         // A 0-byte file is rejected rather than staged: it reaches the agent as a
@@ -430,6 +441,14 @@ export function createChunkedAttachmentStagingRegistry(options?: {
           byteLength: entry.received,
         };
       });
+      if (finishes.size >= MAX_PENDING_SESSIONS * 4) finishes.delete(finishes.keys().next().value!);
+      finishes.set(id, { owner, expires: now() + ttlMs, result });
+      try {
+        return await result;
+      } catch (error) {
+        finishes.delete(id);
+        throw error;
+      }
     },
 
     async abort({ uploadId, owner }): Promise<{ aborted: boolean }> {

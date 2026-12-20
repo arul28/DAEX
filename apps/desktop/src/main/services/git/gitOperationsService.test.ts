@@ -877,6 +877,7 @@ describe("gitOperationsService repository operations", () => {
     // A hook can export an absolute GIT_INDEX_FILE. Keep every Git child on the fixture's index and config.
     process.env = {
       ...Object.fromEntries(Object.entries(originalEnv).filter(([key]) => !/^GIT_/i.test(key))),
+      GIT_CEILING_DIRECTORIES: path.dirname(tmpDir),
       GIT_CONFIG_GLOBAL: path.join(tmpDir, "empty.gitconfig"),
       GIT_CONFIG_NOSYSTEM: "1",
       ADE_DISABLE_OFF_THREAD_SPAWN: "1", // An existing Windows worker retains its original environment.

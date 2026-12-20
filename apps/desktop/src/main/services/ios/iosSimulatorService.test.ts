@@ -720,6 +720,10 @@ describe("iosSimulatorService lane-correct build root", () => {
       });
       expect(JSON.stringify(preview)).not.toContain("private");
       createTestDirectoryLink(projectRoot, path.join(lane, "outside"));
+      for (const escaped of ["../../", "../outside"]) {
+        await expect(service.installApp({ ...scope, appBundlePath: escaped })).rejects.toThrow(/workspace root/i);
+        await expect(service.launch({ ...scope, projectPath: escaped })).rejects.toThrow(/workspace root/i);
+      }
       for (const projectRoot of ["..", "outside", "..\\outside"]) {
         await expect(service.expoSkillsSync({ ...scope, projectRoot })).rejects.toThrow();
         await expect(service.shareApp({ ...scope, projectRoot, dryRun: true })).rejects.toThrow();
@@ -2094,6 +2098,10 @@ describe("expo skills for an agent naming a folder", () => {
     const project = path.join(base, "project");
     const ownLane = path.join(project, ".ade", "worktrees", "lane-own");
     const otherLane = path.join(project, ".ade", "worktrees", "lane-other");
+    // Some test runners put TEMP inside a real DAEX worktree. End ancestor
+    // discovery at the fixture boundary, preserving every path within it.
+    const dirname = path.dirname;
+    const boundary = vi.spyOn(path, "dirname").mockImplementation((p) => p === base ? base : dirname(p));
     const standalone = path.join(base, "standalone-app");
     for (const dir of [ownLane, otherLane, standalone]) fs.mkdirSync(dir, { recursive: true });
     const service = createIosSimulatorService({
@@ -2110,6 +2118,7 @@ describe("expo skills for an agent naming a folder", () => {
       await expect(service.expoSkillsSync({ agentCaller: true, laneId: "lane-own", projectRoot: ownLane }))
         .rejects.toThrow(new RegExp(`No Expo app in ${ownLane.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
     } finally {
+      boundary.mockRestore();
       await service.dispose?.();
       fs.rmSync(base, { recursive: true, force: true });
     }

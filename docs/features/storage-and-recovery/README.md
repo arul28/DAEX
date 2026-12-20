@@ -435,6 +435,18 @@ last result shows as "Last run".
 
 ### Archive & Reclaim removal
 
+The existing RECLAIM dialog flags likely local data that Git ignores, such as
+a SQLite database or private configuration. It lists up to three examples.
+Copy what you need elsewhere first. Restoring the lane cannot restore ignored
+files. This is a bounded scan of names, skipping common dependency, cache and
+build folders. If the scan can't finish, reclaim stops. Check permissions or
+move large ignored folders out of the lane before trying again.
+
+The host rechecks before teardown and before removal. Bulk and scheduled
+reclaim skip flagged lanes. For the CLI, inspect `daex lanes reclaim-preview`
+and pass `--arg ignoredFilesReview=<value>` from the reviewed preview to
+`archive-and-reclaim` when present, alongside `--confirm RECLAIM`.
+
 Lane folders compare with `shared/sameFolder`. On Windows DAEX never runs `git
 worktree remove`: it renames the folder to a `.ade-deleting-` name (only possible
 once nothing holds a file; 20 s of retries), prunes the worktree and deletes in

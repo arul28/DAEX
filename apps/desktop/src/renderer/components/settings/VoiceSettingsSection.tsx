@@ -94,7 +94,8 @@ function DesktopVoiceSettings() {
   const voice = useAppStore((s) => s.codexVoice);
   const daexStatus = useDaexVoiceStatus(true);
   const voiceInputEnabled = useAppStore((s) => s.voiceInputEnabled);
-  const install = useVoiceModelInstall(voiceInputEnabled);
+  // Even with the mic off, a downloaded model can still be removed.
+  const install = useVoiceModelInstall();
 
   const callsStatus: CardStatus = (() => {
     if (!voice.enabled) return { tag: "Off", tone: "off", detail: "Talk live with any chat" };
@@ -109,6 +110,7 @@ function DesktopVoiceSettings() {
 
   const dictationStatus: CardStatus = (() => {
     if (!voiceInputEnabled) return { tag: "Off", tone: "off", detail: "On-device, into any composer" };
+    if (install.phase === "removing") return { tag: "Removing", tone: "warn", detail: "Removing speech model" };
     if (install.phase === "downloading") {
       const pct = install.totalBytes ? Math.min(100, Math.round((install.receivedBytes / install.totalBytes) * 100)) : null;
       return { tag: install.warmingUp ? "Setting up" : pct != null ? `${pct}%` : "Starting", tone: "warn", detail: "Downloading speech model" };

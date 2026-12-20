@@ -221,6 +221,7 @@ import {
   type TriageProviderName,
 } from "./commands/triage";
 import { redactDiagnosticText } from "./services/diagnostics/diagnosticReport";
+import { sanitizeAgentFailureText } from "../../desktop/src/shared/chatErrorPresentation";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../desktop/src/shared/chatLaunch";
 import { blockingSetupDone } from "../../desktop/src/shared/laneSetupBackground";
@@ -1706,6 +1707,7 @@ export type CliPlan =
   | { kind: "account-machine-connect"; machine: string };
 
 export type CliConnection = {
+  readonly targetMachineName?: string;
   mode: "desktop-socket" | "runtime-socket" | "headless";
   projectRoot: string;
   workspaceRoot: string;
@@ -3100,6 +3102,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     Restore the worktree to the lane's recorded branch (refuses if dirty)
     $ daex lane drift resolve --lane <lane> --keep-head
                                                     Re-point the lane (and its name) at the live HEAD branch
+    $ daex chat list --lane <lane> --text            Inspect active work before adding --acknowledge-active-work
+    For drift resolve, --expected-head takes the observed branch name from lane drift.
     $ daex lanes templates list --text               List this project's lane templates
     $ daex lanes templates show <id>                 Show one lane template
     $ daex lanes templates save --json '<...>'       Save a LaneTemplate JSON object
@@ -4541,6 +4545,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex screen observe --text                    Numbered elements, add --screenshot for pixels
     $ daex screen click <handle> --text             Click what you observed
     $ daex screen click --x 400 --y 300 --text      Click a point (Mac: background; add --real for real pointer)
+    $ daex screen move -120.5,300 --text           Move or hover at x,y (signed decimals, accepts --local)
     $ daex screen hover --x 400 --y 300 --text      Move the real pointer to a point (alias: move; add --local for display-local coords)
     $ daex screen type "hello" --submit --text      Type, then press Return
     $ daex screen press s --ctrl --text             One key, with modifiers
@@ -5482,11 +5487,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Scenes
 
   Render a \`\`\`scene the way a chat will, before you put it in a reply: the
-  same document, SDK, policy and sandbox, in a hidden window of the ${BRAND.NAME}
-  desktop app. Prints the path of a PNG of the drawn scene (read it to check
+  same document, SDK, policy and sandbox. Prints the path of a PNG of the drawn scene (read it to check
   the layout) and every problem found: script errors, blocked requests, a
   scene that never settles, and source mistakes the policy turns into blanks.
-  Needs the ${BRAND.NAME} desktop app on this machine.
+  Needs a live ${BRAND.NAME} brain. Without the desktop app, the brain uses
+  headless Chromium. Set DAEX_CHROMIUM_PATH on the brain host to select it.
 
     $ daex scene guide                                 The short rules for writing a scene (read this first)
     $ daex scene preview /tmp/chart.html --text        Preview a scene file
@@ -5790,6 +5795,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   \`--\` is refused. --timeout 10m (at most 60m). --cwd <dir> runs it there
   (inside this project or a lane only). --raw prints just its masked stdout
   (stderr to stderr), no JSON.
+  The command inherits the brain's environment and reconstructed PATH.
+  Caller shell exports stay local. Set non-secret overrides in a wrapper,
+  for example daex secrets exec -- sh -c 'MODE=preview npm run deploy'.
   It exits with the command's own exit code (124 if it timed out).
 
     $ daex secrets list --text                      List secret names and metadata
@@ -11479,6 +11487,20 @@ function buildGitPlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "git push",
+      formatText: (value) => {
+        const action = isRecord(value) && isRecord(value.action) ? value.action : value;
+        if (!isRecord(action)) return String(value);
+        const local = asString(action.postHeadSha) ?? asString(action.preHeadSha);
+        const lines = [businessExitCode(action) ? "Push failed" : "Push succeeded"];
+        const updates = Array.isArray(action.pushed) ? action.pushed.filter(isRecord) : [];
+        for (const update of updates) {
+          const repo = isRecord(update.repo) ? `${update.repo.owner}/${update.repo.name} ` : "";
+          lines.push(`Pushed ${repo}${update.branch}  ${update.sha ?? "revision unconfirmed"}`);
+        }
+        if (local && (!updates.length || updates.some((update) => update.sha !== local))) lines.push(`Local HEAD  ${local}`);
+        if (asString(action.note)) lines.push(String(action.note));
+        return lines.join("\n");
+      },
       steps: [
         actionCallStep(
           "result",
@@ -28814,6 +28836,16 @@ function versionOutput(): string {
 
 type CliPlanOptions = Pick<GlobalOptions, "socketPath" | "projectRoot"> & Partial<Pick<GlobalOptions, "json" | "machine" | "machineProject" | "machineWorkCopy">>;
 
+/** Only the action's own result determines failure. Nested checks and list rows are data. */
+function businessExitCode(value: unknown): number {
+  if (isRecord(value) && (value.ok === false || value.success === false)) return 1;
+  if (isMachineFanOutResult(value)) return value.machineFanOut.some((row) => row.error || businessExitCode(row.result)) ? 1 : 0;
+  const result = unwrapActionEnvelope(value);
+  if (isRecord(result) && result.laneId && isRecord(result.action) && businessExitCode(result.action)) return 1;
+  if (isRecord(result) && result.session && (businessExitCode(result.kickoff) || businessExitCode(result.attach))) return 1;
+  return isRecord(result) && (result.ok === false || result.success === false) ? 1 : 0;
+}
+
 /**
  * The plan for `command`. When that fails with a usage error and a value flag
  * hid the verb, the plan of the verb-first argv if it only reads; a command
@@ -28825,19 +28857,25 @@ function buildCliPlan(
   options: CliPlanOptions = { socketPath: null, projectRoot: null },
 ): CliPlan {
   try {
-    return buildCliPlanAsTyped(command, options);
+    return withResultExitCode(buildCliPlanAsTyped(command, options));
   } catch (error) {
     const repair = error instanceof CliUsageError ? flagValueVerbRepair(command) : null;
     if (!repair) throw error;
     const typedError = new CliUsageError(`${(error as CliUsageError).message} ${repair.hint}`);
     if (!repair.reads) throw typedError;
     try {
-      return buildCliPlanAsTyped(repair.command, options);
+      return withResultExitCode(buildCliPlanAsTyped(repair.command, options));
     } catch (repairedError) {
       // The verb-first build's own error would describe an argv nobody typed.
       throw repairedError instanceof CliUsageError ? typedError : repairedError;
     }
   }
+}
+
+function withResultExitCode(plan: CliPlan): CliPlan {
+  if (plan.kind !== "execute") return plan;
+  const specific = plan.exitCodeFromResult;
+  return { ...plan, exitCodeFromResult: specific ? (value) => specific.call(plan, value) || businessExitCode(value) : businessExitCode };
 }
 
 function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPlan {
@@ -40573,7 +40611,7 @@ async function runServe(
   if (!embedded) {
     /**
      * Open, one at a time, the projects in which the brain before this one
-     * had a chat or CLI turn running when it stopped: unplanned (a crash), or
+     * had a running chat, CLI turn or active watch when it stopped: unplanned (a crash), or
      * planned (a restart, an update, a reboot) no more than 6 h ago. Opening a
      * project is what runs its CLI reopen and chat continue, so they
      * continue within seconds instead of when a window or phone next opens
@@ -44904,6 +44942,8 @@ function formatLaneDrift(value: unknown): string {
   return renderKeyValues(`${BRAND.NAME} lane branch drift`, [
     ["expected branch", record.expectedBranchRef],
     ["head branch", headBranchRef],
+    ["check active work", "daex chat list --lane <lane> --text before --acknowledge-active-work"],
+    ["--expected-head", `${headBranchRef} (observed branch name)`],
     [
       "resolve with",
       "daex lane drift resolve --lane <id> --switch-back | --keep-head",
@@ -47344,7 +47384,7 @@ function formatTextOutput(
         Object.entries(
           firstRecord(value, ["pr", "detail"]) ??
             (isRecord(value) ? value : {}),
-        ).slice(0, 16),
+        ).sort(([a], [b]) => Number(b === "state") - Number(a === "state")).slice(0, 16),
       );
     case "pr-checks":
       return formatPrChecks(value);
@@ -49708,6 +49748,32 @@ async function sessionLinkOn(
   });
 }
 
+function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, machine: string | null, hostName: string): CliExecutionError {
+  const details = isRecord(error) && isRecord(error.details) ? error.details : {};
+  const source = isRecord(details.error) ? details.error : details;
+  const code = source.code ?? source.status ?? details.code ?? (isRecord(error) ? error.code : null);
+  const message = error instanceof Error ? error.message : String(error);
+  const cause = sanitizeAgentFailureText([...new Set([message, asString(source.message), asString(source.cause)])].filter(Boolean).join(" "))
+    .replace(/(api[ _-]?key|token|password|secret)\s*[:=]\s*["\x27]?[^\s"\x27,]+/gi, "$1 [redacted]")
+    .replace(/https?:\/\/\S+|\S+@\S+/gi, "[redacted]").slice(0, 600);
+  const reason = ([code, source.status, source.type, cause].filter(Boolean).join(" ")).toLowerCase().replace(/[_-]/g, " ").trim();
+  const settings = `Settings → AI Providers → ${usageLimitResumeProviderLabel(provider)} on ${hostName}`;
+  const advice = /quota|insufficient credits|billing|usage limit/.test(reason) ? `Check the quota and billing in ${settings}`
+    : /\b429\b|rate limit|too many requests/.test(reason) ? "Wait for the provider's rate limit to reset"
+    : /model unsupported|unsupported model|invalid model|unknown model|model (?:not found|.*unavailable|.*not supported|.*does not exist)/.test(reason) ? `Select a supported model for this chat on ${hostName}`
+    : /policy|safety|content filter|refusal/.test(reason) ? "Review the provider policy and revise the request"
+    : /\b401\b|invalid grant|forbidden.*(?:token|key)|unauthori[sz]ed|unauthenticated|auth(?:entication)? (?:error|fail|required|invalid)|api key|credentials?|sign in|log in|invalid token|token expired/.test(reason)
+      ? `Check credentials and sign in again in ${settings}`
+    : /(?:^| )32601\b|rpc method not found|method not found.*chat\.messagesession|unsupported (?:chat |rpc )method|(?:incompatible|unsupported) (?:runtime )?protocol|protocol version mismatch/.test(reason)
+      ? `Update and restart ${BRAND.NAME} on ${hostName}`
+    : `Check the reported error on ${hostName}`;
+  const target = machine ? ` --machine '${machine.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'` : "";
+  return new CliExecutionError(
+    `${BRAND.NAME} created chat ${sessionId}, but the connected brain could not start its first turn.`,
+    { cause, sessionId, hostName, nextAction: `${advice}, then retry with \`daex chat message ${sessionId} --kind auto${target} --text "<prompt>"\`.` },
+  );
+}
+
 async function executePlan(
   plan: CliPlan & { kind: "execute" },
   options: GlobalOptions,
@@ -49801,6 +49867,7 @@ async function executePlan(
   }
   try {
     const values: JsonObject = {};
+    let createdProvider: string | null = null;
     for (const step of plan.steps) {
       if (step.skipWhen?.(values)) continue;
       try {
@@ -49816,6 +49883,9 @@ async function executePlan(
               },
             }
           : resolvedParams;
+        if (step.key === "session" && isRecord(params?.arguments) && isRecord(params.arguments.args)) {
+          createdProvider = asString(params.arguments.args.provider);
+        }
         const stopLaneSetupProgress = step.reportLaneSetupProgress ? watchLaneSetupProgress(connection) : null;
         try {
           const answer = waitThroughBrowserApproval(async () => {
@@ -49851,24 +49921,11 @@ async function executePlan(
               ...(deleted ? {} : { sessionId: madeChatId, nextAction: `Delete the empty chat: \`daex chat delete ${madeChatId}\`.` }),
             });
           }
-          const createdSessionId = (
-            plan.label === "new chat" || plan.label === "chat create"
-          )
-            ? sessionIdFromCreateChatValue(values.session)
-            : null;
+          const createdSessionId = madeChatId;
           if (createdSessionId && step.key === "result") {
-            const cause = error instanceof Error ? error.message : String(error);
-            throw new CliExecutionError(
-              `${BRAND.NAME} created chat ${createdSessionId}, but the connected brain could not start its first turn.`,
-              {
-                cause,
-                sessionId: createdSessionId,
-                hostName: os.hostname(),
-                nextAction:
-                  `Update and restart ${BRAND.NAME} on ${os.hostname()}, then retry with `
-                  + `\`daex chat message ${createdSessionId} --kind auto --text \"<prompt>\"\`.`,
-              },
-            );
+            const machine = options.machine?.trim() || null;
+            const host = connection.targetMachineName ?? machine ?? os.hostname();
+            throw firstTurnFailure(error, createdSessionId, createdProvider, machine, host);
           }
           if (plan.proofFiling) {
             const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
@@ -51311,7 +51368,7 @@ async function runParsedCli(
           },
         };
         const result = await executePlan(shellPlan, remoteOptions);
-        const exitCode = shellPlan.exitCodeFromResult ? shellPlan.exitCodeFromResult(result) : 0;
+        const exitCode = (shellPlan.exitCodeFromResult ?? businessExitCode)(result);
         return { output: "", exitCode };
       }
       const { runAscCli } = await import("./cliAsc");
@@ -51433,6 +51490,7 @@ async function runParsedCli(
       result = await executePlan(plan, parsed.options);
     }
     if (plan.followResult) result = await followPlanResult(plan.followResult, result, parsed.options);
+    const exitCode = (plan.exitCodeFromResult ?? businessExitCode)(result);
     if (plan.writeResultPath) {
       const payload = JSON.stringify(
         result,
@@ -51447,7 +51505,7 @@ async function runParsedCli(
       };
       return {
         output: formatOutput(saved, parsed.options, undefined),
-        exitCode: 0,
+        exitCode,
       };
     }
     if (plan.saveScreenshot && (plan.saveScreenshot.outPath || parsed.options.text)) {
@@ -51462,16 +51520,16 @@ async function runParsedCli(
             ["bytes", saved.bytes],
           ])}\n${saved.warning ? `warning: ${saved.warning}\n` : ""}`
           : formatOutput(saved, parsed.options, undefined),
-        exitCode: 0,
+        exitCode,
       };
     }
-    if (plan.followShell && isRecord(result) && result.detached === true) return { output: "", exitCode: 0 };
+    if (plan.followShell && isRecord(result) && result.detached === true) return { output: "", exitCode };
     if (plan.rawOutput && !isMachineFanOutResult(result)) {
       const streams = plan.rawOutput(result);
       if (streams.stderr) process.stderr.write(streams.stderr);
       return {
         output: streams.stdout,
-        exitCode: plan.exitCodeFromResult ? plan.exitCodeFromResult(result) : 0,
+        exitCode,
       };
     }
     const formatter = inferFormatter(plan);
@@ -51490,9 +51548,7 @@ async function runParsedCli(
         output,
         flagEffects.outputSuffix,
       ),
-      exitCode:
-        flagEffects.exitCode ??
-        (plan.exitCodeFromResult ? plan.exitCodeFromResult(result) : 0),
+      exitCode: flagEffects.exitCode ?? exitCode,
     };
   } finally {
     console.log = originalConsole.log;
@@ -51629,11 +51685,9 @@ async function main(): Promise<void> {
       const [
         { formatGitCredentialMissingMessage, runGitCredentialHelper },
         { getSignedInAccountAccessToken },
-        { peekGithubRepoOwnerFromGitConfig },
       ] = await Promise.all([
         import("./services/github/gitCredentialHelper"),
         import("./services/account/accountAuthService"),
-        import("../../desktop/src/main/services/github/gitConfigOrigin"),
       ]);
       const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
       if (configureOutboundProxyFromEnv(process.env, quiet)) {
@@ -51654,16 +51708,17 @@ async function main(): Promise<void> {
           }
         },
       });
-      const resolveOwner = (pathOwner: string | null): string | null =>
-        pathOwner ?? peekGithubRepoOwnerFromGitConfig(process.cwd());
+      let resolvedOwner: string | null = null;
       process.exitCode = await runGitCredentialHelper(process.argv[4], {
-        readToken: async ({ owner }) =>
-          await githubService.getGitTransportTokenOrThrowAsync({ owner: resolveOwner(owner) }),
+        readToken: async ({ owner }) => {
+          resolvedOwner = owner ?? (await githubService.detectRepo())?.owner ?? null;
+          return await githubService.getGitTransportTokenOrThrowAsync({ owner: resolvedOwner });
+        },
         describeFailure: ({ owner, error }) => {
           // Only attach cached App state when lookup genuinely found no credential;
           // vault, store, or network errors keep their own failure code.
           if ((error as { code?: unknown } | null)?.code !== "GITHUB_AUTH_MISSING") return null;
-          const reason = githubService.diagnoseGitTransportFailure(resolveOwner(owner));
+          const reason = githubService.diagnoseGitTransportFailure(owner ?? resolvedOwner);
           return reason ? formatGitCredentialMissingMessage(reason) : null;
         },
       });

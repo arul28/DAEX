@@ -12,6 +12,19 @@
  */
 export const GIT_READ_ENV = { GIT_OPTIONAL_LOCKS: "0" } as const;
 
+/** A project-scoped read must use its cwd, even when launched from a Git hook.
+ * Keep Git's configuration overrides, including legitimate URL rewrites. */
+export const GIT_PROJECT_ENV = {
+  GIT_DIR: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_INDEX_FILE: undefined,
+  GIT_OBJECT_DIRECTORY: undefined,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+  GIT_NAMESPACE: undefined,
+  GIT_PREFIX: undefined,
+} as const;
+
 /**
  * Env for a git command whose messages ADE parses. It makes git print English
  * on any locale and leaves the rest of the user's locale alone: `LC_ALL=C`

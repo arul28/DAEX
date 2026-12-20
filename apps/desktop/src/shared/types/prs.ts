@@ -189,6 +189,8 @@ export type PrStatus = {
   mergeStateStatus?: MergeStateStatus | null;
   /** GitHub GraphQL `reviewDecision`. */
   reviewDecision?: PrReviewDecision;
+  /** Standing approvals while GitHub still requires review. These are not a count of qualifying votes. */
+  pendingReviewApprovers?: string[];
   /** Approving reviews counted, and required count, when GitHub exposes them (for "0 of 1"). */
   approvalsCount?: number | null;
   requiredApprovals?: number | null;
@@ -1036,6 +1038,8 @@ export function parseSyntheticGithubPrId(prId: string): PrGithubCoords | null {
 /** Full PR detail fetched from GitHub API with body, labels, assignees, etc. */
 export type PrDetail = {
   prId: string;
+  /** Absent on older hosts. */
+  state?: PrState;
   /** Available on newer hosts even for a GitHub PR outside the loaded list. */
   title?: string;
   baseBranch?: string | null;

@@ -853,6 +853,12 @@ as "Installed" once it is `ready` or `parked`.
 
 ## Applying an update is one transaction
 
+After three seconds on the desktop startup screen, a single line names the
+current step. Restoring several projects shows the current project number.
+Longer waits show elapsed time from eight seconds, without an estimated finish
+time. The splash subscribes to launch events only while waiting for the first
+window session. It never waits for a progress report to open the workspace.
+
 Replacing the app bundle does not restart the background service, so the
 relaunch after an update runs one transaction: `swap` → `service` → `restart`
 → `health` (`runUpdateTransaction`, `updateTransaction.ts`; pure, dependencies

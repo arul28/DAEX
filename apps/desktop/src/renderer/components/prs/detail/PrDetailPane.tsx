@@ -650,6 +650,15 @@ function PrDetailPaneOnMachine({
   const reviews = liveDetailReady ? liveReviews : (hasSnapshotDetail ? snapshotReviews : liveReviews);
   const comments = liveDetailReady ? liveComments : (hasSnapshotDetail ? snapshotComments : liveComments);
 
+  // Match the account used to submit reviews. An explicit null is different
+  // from an older host without a separate write identity. A foreign pane
+  // cannot attribute its machine’s reviews to this window’s GitHub account.
+  const reviewerLogin = (writeViewerLogin === undefined ? viewerLogin : writeViewerLogin)?.trim().toLowerCase();
+  const showOwnApproval = !provisional && !hasForeignRuntimePin && pr.state === "open"
+    && status?.prId === pr.id && status.state === "open" && status.reviewStatus === "requested"
+    && !(pr.headSha && status.headSha && status.headSha !== pr.headSha)
+    && Boolean(reviewerLogin && status.pendingReviewApprovers?.some((login) => login.toLowerCase() === reviewerLogin));
+
   // One unified check set for the tab header, the CI rollup, and the adaptive
   // refresh cadence below.
   const headerChecks = React.useMemo(() => buildUnifiedChecks(checks, actionRuns), [checks, actionRuns]);
@@ -1163,7 +1172,7 @@ function PrDetailPaneOnMachine({
     return () => {
       detailLoadSeqRef.current += 1;
     };
-  }, [applyDetailPaneWarmCache, applySnapshotHydration, pr.id]);
+  }, [applyDetailPaneWarmCache, applySnapshotHydration, pr.id, runtimePin.key]);
 
   // Read it live: on PR or machine change, and on a show the page's read gate
   // says is due (`pageReadGate.tsx`); a parked page reads nothing until then.
@@ -1936,6 +1945,7 @@ function PrDetailPaneOnMachine({
         filesCount={files.length}
         changeSummary={changeSummary}
         checksNote={checksNote}
+        showOwnApproval={showOwnApproval}
         author={detail?.author ?? null}
         lane={laneForPr}
         laneMachineChip={laneMachineChip}

@@ -3,8 +3,6 @@ import { randomUUID } from "node:crypto";
 import { createGithubIssueOps } from "../../desktop/src/main/services/github/githubIssueOps";
 import { markExpectedGithubFailure } from "../../desktop/src/main/services/github/githubExpectedFailure";
 import { createRepeatedFailureGate } from "../../desktop/src/main/services/logging/repeatedFailure";
-import { resolveGithubRepoRef } from "../../desktop/src/main/services/github/githubSshAlias";
-import { resolveGitDirViaFs } from "../../desktop/src/main/services/git/gitHeadFs";
 import { gitPushError } from "../../desktop/src/main/services/git/gitPushFailure";
 import { githubRepoRefFromRemoteUrl } from "../../desktop/src/shared/githubRemote";
 import { STEER_NO_LONGER_QUEUED_MESSAGE } from "../../desktop/src/shared/steerOrder";
@@ -13,7 +11,7 @@ import { createGithubAccountAppCredential } from "../../desktop/src/main/service
 import { ACCOUNT_SCOPE_ALL } from "../../desktop/src/shared/accountSettingsScope";
 import { GITHUB_CONNECT_MODE_SETTING_KEY } from "../../desktop/src/shared/githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "../../desktop/src/main/services/github/githubSessionEnv";
-import { peekGithubRepoOwnerFromGitConfig, readOriginUrlFromGitConfig } from "../../desktop/src/main/services/github/gitConfigOrigin";
+import { createGithubOriginReader } from "../../desktop/src/main/services/github/gitConfigOrigin";
 import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../../desktop/src/main/services/logging/logger";
@@ -98,6 +96,7 @@ import {
   classifyGitHubAuthFailure,
   classifyGitHubGraphqlCredentialFailure,
   GitHubRateLimitError,
+  fetchGithubWithConnectionRetry,
   githubRateLimitErrorMessage,
   githubRateLimitResourceForPath,
   githubRateLimitRetryAtMs,
@@ -112,7 +111,7 @@ import type { HeadlessLinearCredentialService } from "./services/linear/headless
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { ghConfigDir } from "./services/credentials/ghConfigDir";
 import { createExpiringPromiseCache } from "../../desktop/src/shared/expiringPromiseCache";
-import { gitCommonDirFor, knownGitCommonDir, runGitRepoCached } from "../../desktop/src/main/services/git/git";
+import { knownGitCommonDir } from "../../desktop/src/main/services/git/git";
 import { invalidateGitRepoCache, isRefAffectingGitCommand } from "../../desktop/src/main/services/git/gitRepoCache";
 import { runReapedCommand } from "../../desktop/src/main/services/shared/runReapedCommand";
 import { createFailureBackoff } from "../../desktop/src/shared/failureBackoff";
@@ -632,115 +631,6 @@ const ghAuthTokenCache = createExpiringPromiseCache<GhAuthTokenResult>({
  * `git remote get-url` each time. Without a readable config file it keeps the
  * short window.
  */
-async function readGitOriginAsync(projectRoot: string, logger?: Pick<Logger, "warn">): Promise<string | null> {
-  return (await readGitOriginStateAsync(projectRoot, logger)).url;
-}
-
-/**
- * The origin git last named for each project folder. A git that failed or
- * timed out says nothing about the remote, so this stands until git answers
- * again.
- */
-const lastKnownOriginByRepo = new Map<string, string>();
-const LAST_KNOWN_ORIGINS_MAX = 64;
-const originReadFailureWarned = new Set<string>();
-
-/**
- * Where the origin URL came from:
- * - `known`: git answered (with an origin, or saying there is none), or it
- *   could not and the config file or the last answer named a GitHub URL.
- * - not `known`: git could not answer and neither names one; `url` is then
- *   whatever the config file says (an `insteadOf` alias, say), or null.
- */
-type GitOriginRead = { url: string | null; known: boolean };
-
-/** Git answered "no origin" (rather than failing): the repository really has none. */
-function gitSaysNoOrigin(result: { exitCode: number; stderr: string; timedOut?: boolean }): boolean {
-  return !result.timedOut && /no such remote|not a git repository/i.test(result.stderr);
-}
-
-/**
- * 1. `git remote get-url origin`, through the repo-scoped git cache (keyed on
- *    the config file, so a status read does not start git each time). Git's
- *    answer is the authority: it applies `url.*.insteadOf` rules, includes and
- *    the user's global config, which the config file alone cannot show (a
- *    rule mapping `upstream/` to `my-fork/` makes git use the fork).
- * 2. When git cannot answer (a timeout on a loaded machine, any failure other
- *    than "no such remote"): the GitHub URL the config file names, then the
- *    last origin git named for the project, then "unknown". A timeout never
- *    turns into "no repository".
- */
-async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger, "warn">): Promise<GitOriginRead> {
-  // The project's own folder, not its common git dir: finding that can start
-  // git, which is what may be timing out.
-  const repoKey = path.resolve(projectRoot);
-  const configKey = await repoConfigFileKey(projectRoot);
-  const result = await runGitRepoCached(
-    ["remote", "get-url", "origin"],
-    { cwd: projectRoot, timeoutMs: 2_000, maxOutputBytes: 64 * 1024 },
-    // The folder is in the key: linked worktrees share the common git dir, and
-    // with `extensions.worktreeConfig` each can name its own origin.
-    configKey
-      ? {
-        key: `remote-url:origin:${repoKey}:${configKey}`,
-        cacheClass: "stable",
-        // A remote add changes configKey. Keep other failures on the short TTL.
-        isKnownAnswer: (answer) => !answer.timedOut && /no such remote/i.test(answer.stderr),
-      }
-      : { key: `remote-url:origin:${repoKey}`, cacheClass: "volatile" },
-  );
-  if (result.exitCode === 0 || gitSaysNoOrigin(result)) {
-    const remote = result.exitCode === 0 ? result.stdout.trim() : "";
-    if (remote) {
-      lastKnownOriginByRepo.delete(repoKey);
-      lastKnownOriginByRepo.set(repoKey, remote);
-      if (lastKnownOriginByRepo.size > LAST_KNOWN_ORIGINS_MAX) {
-        lastKnownOriginByRepo.delete(lastKnownOriginByRepo.keys().next().value!);
-      }
-    } else {
-      lastKnownOriginByRepo.delete(repoKey);
-    }
-    originReadFailureWarned.delete(repoKey);
-    return { url: remote || null, known: true };
-  }
-  const configUrl = readOriginUrlFromGitConfig(projectRoot);
-  const fromConfig = configUrl && githubRepoRefFromRemoteUrl(configUrl) ? configUrl : null;
-  const kept = fromConfig ?? lastKnownOriginByRepo.get(repoKey) ?? null;
-  if (!originReadFailureWarned.has(repoKey)) {
-    originReadFailureWarned.add(repoKey);
-    // No path or URL: only what happened to git.
-    logger?.warn("github.origin_read_failed", {
-      exitCode: result.exitCode,
-      timedOut: result.timedOut === true,
-      kept: fromConfig ? "config" : kept ? "last_known" : "none",
-    });
-  }
-  return kept ? { url: kept, known: true } : { url: configUrl, known: false };
-}
-
-async function repoConfigFileKey(projectRoot: string): Promise<string | null> {
-  const commonGitDir = await gitCommonDirFor(projectRoot);
-  if (!commonGitDir) return null;
-  const gitDir = await resolveGitDirViaFs(projectRoot);
-  if (!gitDir) return null;
-  const stamp = async (file: string) => {
-    const stat = await fs.promises.stat(file, { bigint: true });
-    return `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
-  };
-  try {
-    // A linked checkout may add its first origin in config.worktree alone.
-    // Key absence too, so creation and deletion both invalidate the result.
-    const common = await stamp(path.join(commonGitDir, "config"));
-    const local = await stamp(path.join(gitDir, "config.worktree")).catch((error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
-      throw error;
-    });
-    return `${common}:${local}`;
-  } catch {
-    return null;
-  }
-}
-
 async function runGitHeadlessAsync(
   projectRoot: string,
   args: string[],
@@ -788,12 +678,6 @@ function repoIdentityFromGitHubResponse(
     name,
     fullName: fullName || (owner ? `${owner}/${name}` : name),
   };
-}
-
-async function detectGitHubRepoAsync(
-  projectRoot: string,
-): Promise<{ owner: string; name: string } | null> {
-  return await resolveGithubRepoRef(await readGitOriginAsync(projectRoot) ?? "");
 }
 
 function parseNextGitHubLink(linkHeader: string | null): string | null {
@@ -896,6 +780,7 @@ async function fetchGitHub(
   init: RequestInit,
   fetchImpl: typeof fetch = fetch,
   accounting?: GithubRequestAccountingContext,
+  beforeRetry?: () => void,
 ): Promise<Response> {
   // A read stops when the caller waiting on it has gone (`callerScope.ts`).
   // Waiting for a slot happens before the timeout starts: the timeout is for
@@ -913,7 +798,16 @@ async function fetchGitHub(
   const timer = setTimeout(() => controller.abort(), GITHUB_API_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetchImpl(input, { ...init, signal: controller.signal });
+    response = await fetchGithubWithConnectionRetry(
+      () => fetchImpl(input, { ...init, signal: controller.signal }),
+      init,
+      controller.signal,
+      (failure, retry) => {
+        getBrainRequestAccountingLogger().warn("github.connection_failure", { ...failure, retry });
+        if (retry) recordGithubRequestTransportFailure({ url: input, context: accounting });
+      },
+      beforeRetry,
+    );
     admission.answered(response.status);
     recordGithubRequestResponse({
       url: input,
@@ -961,6 +855,8 @@ export function createHeadlessGitHubService(
     getAccountDirectoryBaseUrl?: (() => string | null | undefined) | null;
   } = {},
 ): HeadlessGitHubService {
+  const originReader = createGithubOriginReader(projectRoot, logger, 2_000);
+  const detectRepo = async () => (await originReader.read()).repo;
   const cliOnly = options.getAccountSetting
     ? () => options.getAccountSetting?.(ACCOUNT_SCOPE_ALL, GITHUB_CONNECT_MODE_SETTING_KEY) === "cli_only"
     : githubCliOnlyFromCache(resolveMachineAdeDir(), options.getAccountUserId);
@@ -969,7 +865,8 @@ export function createHeadlessGitHubService(
     input: string | URL,
     init: RequestInit,
     accounting?: GithubRequestAccountingContext,
-  ): Promise<Response> => fetchGitHub(input, init, options.fetchImpl, accounting);
+    beforeRetry?: () => void,
+  ): Promise<Response> => fetchGitHub(input, init, options.fetchImpl, accounting, beforeRetry);
   const credentialStore = new EncryptedFileCredentialStore();
   const appUserAuth = createGitHubAppUserAuthService({
     credentialStore,
@@ -1547,11 +1444,10 @@ export function createHeadlessGitHubService(
   const verifyStoredPat = async (
     status?: HeadlessGitHubStatus,
   ): Promise<GitHubCredentialVerification> => {
-    const [origin, inventory] = await Promise.all([
-      readGitOriginAsync(projectRoot),
+    const [repo, inventory] = await Promise.all([
+      detectRepo(),
       readCredentialInventoryAsync(),
     ]);
-    const repo = await resolveGithubRepoRef(origin ?? "");
     const candidate = inventory.candidates.find((entry) => entry.source === "pat") ?? null;
     return await verifyGithubCredentialSource({
       source: "pat",
@@ -1754,6 +1650,10 @@ export function createHeadlessGitHubService(
             body: args.body == null ? undefined : JSON.stringify(args.body),
           },
           { tokenSource: candidate.source },
+          args.token ? undefined : () => {
+            const cooling = githubCredentialCooldown(candidate, Date.now(), { resource: rateLimitResource });
+            if (cooling) throw new Error(cooling.failure.message);
+          },
         );
       } catch (error) {
         recordTransportFailure(error);
@@ -2050,11 +1950,8 @@ export function createHeadlessGitHubService(
     // Saved PAT fallback for PR proof uploads (`use=upload`).
     peekAccountPatToken: () => (cliOnly() ? null : readCredentialWithState(credentialStore, tokenKey).value),
     readGrant: readAppIssueGrant,
-    readRepoOwner: async () => (await detectGitHubRepoAsync(projectRoot).catch(() => null))?.owner ?? null,
-    // A chat's environment is built synchronously. Without this, the first
-    // chat after the brain starts (on a cloud computer, usually its only one)
-    // gets no `gh` shim, because the owner is not known yet.
-    peekRepoOwner: () => peekGithubRepoOwnerFromGitConfig(projectRoot),
+    readRepoOwner: async () => (await detectRepo().catch(() => null))?.owner ?? null,
+    peekRepoOwner: originReader.peekOwner,
   });
 
   const getIssue: HeadlessGitHubService["getIssue"] = async (
@@ -2302,14 +2199,10 @@ export function createHeadlessGitHubService(
     generation: number,
   ): Promise<HeadlessGitHubStatus> => {
     const [originRead, inventory] = await Promise.all([
-      readGitOriginStateAsync(projectRoot, logger),
+      originReader.read(forceRefresh),
       readCredentialInventoryAsync(),
     ]);
-    const origin = originRead.url;
-    const repo = await resolveGithubRepoRef(origin ?? "");
-    const hasOrigin = Boolean(origin);
-    // Git could not say just now: a PR list keeps what it read last.
-    const originUnknown = !originRead.known && !repo;
+    const { repo, hasOrigin, originUnknown } = originRead;
     const inventoryFailuresBySource = new Map(
       inventory.failures.map((failure) => [failure.source, failure] as const),
     );
@@ -2687,17 +2580,9 @@ export function createHeadlessGitHubService(
       return githubRequestBudget();
     },
     async getRemoteStatus(): Promise<GitHubRemoteStatus> {
-      const origin = await readGitOriginAsync(projectRoot);
-      return {
-        repo: await resolveGithubRepoRef(origin ?? ""),
-        hasOrigin: Boolean(origin),
-        // Names the project it describes. See GitHubRemoteStatus.
-        projectRoot,
-      };
+      return { ...(await originReader.read()), projectRoot };
     },
-    async detectRepo() {
-      return detectGitHubRepoAsync(projectRoot);
-    },
+    detectRepo,
     /** `GH_TOKEN` for a process about to start, from the account App, or null. */
     sessionGithubEnv: (env: NodeJS.ProcessEnv) => sessionGithubEnv.forSession(env),
     /** The same from cached values only (a synchronous environment build). */
@@ -2728,7 +2613,7 @@ export function createHeadlessGitHubService(
     async getAppInstallationStatus(args = {}) {
       const owner = args.owner?.trim();
       const name = args.name?.trim();
-      const repo = owner && name ? { owner, name } : await detectGitHubRepoAsync(projectRoot);
+      const repo = owner && name ? { owner, name } : await detectRepo();
       return await fetchAppInstallationStatusForRepo({
         repo,
         // This machine's own App sign-in first; the account's when it has none.
@@ -2769,14 +2654,7 @@ export function createHeadlessGitHubService(
       accountApp.retireLegacyToken(previousToken);
       return status;
     },
-    async getRepoOrThrow() {
-      const repo = await detectGitHubRepoAsync(projectRoot);
-      if (!repo)
-        throw new Error(
-          "Unable to detect GitHub repo from git remote 'origin'.",
-        );
-      return repo;
-    },
+    getRepoOrThrow: originReader.getRepoOrThrow,
     getTokenOrThrow() {
       const token = getToken();
       if (!token)

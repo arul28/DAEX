@@ -37,13 +37,21 @@ describe("chunked attachment staging", () => {
 
   it("reassembles a multi-chunk upload into one staged file", async () => {
     const projectRoot = tempProjectRoot();
-    const registry = createChunkedAttachmentStagingRegistry();
-    const begun = registry.begin({ projectRoot, filename: "clip.mov" });
+    let now = 0;
+    const registry = createChunkedAttachmentStagingRegistry({ now: () => now, ttlMs: 1000 });
+    const owner = "project/device";
+    const begun = registry.begin({ projectRoot, owner, filename: "clip.mov" });
     const body = Buffer.from("0123456789".repeat(64));
 
-    await registry.append({ uploadId: begun.uploadId, base64: body.subarray(0, 300).toString("base64") });
-    await registry.append({ uploadId: begun.uploadId, base64: body.subarray(300).toString("base64") });
-    const finished = await registry.finish({ uploadId: begun.uploadId });
+    const request = { owner, uploadId: begun.uploadId };
+    await registry.append({ ...request, base64: body.subarray(0, 300).toString("base64") });
+    await registry.append({ ...request, base64: body.subarray(300).toString("base64") });
+    const [finished, concurrent] = await Promise.all([registry.finish(request), registry.finish(request)]);
+    expect(concurrent).toEqual(finished);
+    await expect(registry.finish(request)).resolves.toEqual(finished);
+    await expect(registry.finish({ ...request, owner: "other" })).rejects.toThrow();
+    now += 1001;
+    await expect(registry.finish(request)).rejects.toThrow();
 
     expect(finished.mimeType).toBe("video/quicktime");
     expect(finished.byteLength).toBe(body.byteLength);

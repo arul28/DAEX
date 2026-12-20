@@ -675,7 +675,7 @@ export type GitHubStatus = {
   hasOrigin: boolean;
   /**
    * True when `repo` is null only because the origin could not be read just
-   * now (git failed or timed out, with nothing known before). The repository
+   * now (git failed or timed out). The repository
    * may well be on GitHub: a PR list must keep what it read last, not blank.
    * Optional: older runtimes never send it.
    */

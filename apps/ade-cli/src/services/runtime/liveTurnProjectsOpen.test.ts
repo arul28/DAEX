@@ -8,6 +8,7 @@ import {
   closeLiveTurnProjectsRecord,
   enableLiveTurnProjectsRecord,
   noteLiveTurn,
+  noteProjectWatch,
   recordPlannedBrainStop,
   takeLiveTurnProjectsFromStoppedBrains,
 } from "../../../../desktop/src/main/services/runtime/liveTurnProjects";
@@ -36,6 +37,19 @@ describe("a brain start after an update stopped a scout mid-turn", () => {
   afterEach(() => {
     closeLiveTurnProjectsRecord();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each(["pr", "terminal"] as const)("reopens an idle project for a %s watch without continuing the chat", async (kind) => {
+    enableLiveTurnProjectsRecord({ runtimeDir, socketPath });
+    noteLiveTurn(projectRoot, "chat:idle", true);
+    noteProjectWatch(projectRoot, "pr", true);
+    noteProjectWatch(projectRoot, "terminal", true);
+    noteLiveTurn(projectRoot, "chat:idle", false);
+    noteProjectWatch(projectRoot, kind === "pr" ? "terminal" : "pr", false);
+    expect(recordPlannedBrainStop({ runtimeDir, socketPath })).toMatchObject({ projects: 1, chats: 0 });
+    const roots = takeLiveTurnProjectsFromStoppedBrains({ runtimeDir, socketPath });
+    expect(roots).toEqual([projectRoot]);
+    expect(takeCliSessionsToReopen(projectRoot, SIX_HOURS_MS)).toEqual([]);
   });
 
   it("opens the bots scope (no registered project) and its chat service finds the scout's chat to continue", async () => {

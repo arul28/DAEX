@@ -5501,6 +5501,7 @@ export async function createAdeRuntime(args: {
     teardown.push(() => settledLaneRelease.dispose());
 
     // PR Watch / Ship: wakes a chat on this brain when its watched PR changes.
+    const { noteProjectWatch } = await import("../../desktop/src/main/services/runtime/liveTurnProjects");
     const chatForPrWatch = agentChatService;
     const prWatchService = chatForPrWatch
       ? createPrWatchService({
@@ -5509,6 +5510,8 @@ export async function createAdeRuntime(args: {
         sessionService,
         messageSession: (args) => chatForPrWatch.messageSession(args),
         getChatLiveness: chatLivenessReader(chatForPrWatch),
+        isChatMovedAway: (sessionId) => Boolean(chatForPrWatch.getCrossMachineMoveLock?.(sessionId, "pr_watch")),
+        onPresence: (active) => noteProjectWatch(projectRoot, "pr", active),
         emitPrEvent,
         getGithubBackgroundPauseUntilMs: () =>
           headlessLinearServices.githubService.getBackgroundRequestPauseUntilMs(),
@@ -5525,6 +5528,7 @@ export async function createAdeRuntime(args: {
         sessionService,
         messageSession: (args) => chatForTerminalWatch.messageSession(args),
         getChatLiveness: chatLivenessReader(chatForTerminalWatch),
+        onPresence: (active) => noteProjectWatch(projectRoot, "terminal", active),
         // The headless chat stand-in (no agent chat runtime) has no move locks.
         isChatMovedAway: (sessionId) => Boolean(chatForTerminalWatch.getCrossMachineMoveLock?.(sessionId, "terminal_watch")),
       })

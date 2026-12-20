@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createTerminalWatchService } from "../pty/terminalWatchService";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { recordCliSessionsToReopen, takeCliSessionsToReopen } from "../pty/cliReopenAfterRestart";
 import {
@@ -10,6 +11,7 @@ import {
   enableLiveTurnProjectsRecord,
   noteBrainStopIntent,
   noteLiveTurn,
+  noteProjectWatch,
   plannedStopRecordedFor,
   recordPlannedBrainStop,
   registerPlannedStopCliSource,
@@ -55,6 +57,48 @@ describe("a brain stop someone asked for", () => {
     unregister = null;
     closeLiveTurnProjectsRecord();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("keeps only local terminal watches eligible for project recovery as chats move", async () => {
+    let changed!: (event: { sessionId: string; reason: "meta-updated" }) => void;
+    const moved = new Set(["away"]);
+    const transitions: boolean[] = [];
+    enableLiveTurnProjectsRecord({ runtimeDir, socketPath });
+    const messageSession = vi.fn();
+    const service = createTerminalWatchService({
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      ptyService: {
+        readTerminal: async () => ({ terminalId: "shell", data: "", nextSince: 0 }),
+        hasLivePty: () => true,
+        onData: () => () => {},
+        onExit: () => () => {},
+      },
+      sessionService: {
+        get: (id) => ({ toolType: id === "shell" ? "shell" : "claude-chat" }),
+        onChanged: (listener) => { changed = listener; return () => {}; },
+      },
+      messageSession,
+      isChatMovedAway: (id) => moved.has(id),
+      onPresence: (active) => {
+        transitions.push(active);
+        noteProjectWatch(chatProject, "terminal", active);
+      },
+    });
+    try {
+      await service.watch({ terminalId: "shell", chatSessionId: "away" });
+      await service.watch({ terminalId: "shell", chatSessionId: "here" });
+      moved.add("here");
+      changed({ sessionId: "here", reason: "meta-updated" });
+      moved.delete("away");
+      changed({ sessionId: "away", reason: "meta-updated" });
+      service.unwatch({ chatSessionId: "away", terminalId: "shell" });
+      expect(transitions).toEqual([true, false, true, false]);
+      expect(recordPlannedBrainStop({ runtimeDir, socketPath })).toMatchObject({ projects: 0, chats: 0 });
+      expect(takeLiveTurnProjectsFromStoppedBrains({ runtimeDir, socketPath })).toEqual([]);
+      expect(messageSession).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
   });
 
   /** A brain with a chat turn running in one project and two open CLIs (one mid-turn) in another, then stopped. */

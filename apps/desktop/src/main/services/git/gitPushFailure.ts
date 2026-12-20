@@ -179,7 +179,7 @@ function isUserFixablePushFailure(failure: GitPushFailure, detail: string): bool
 export async function runGitPushOrThrow(
   args: string[],
   opts: GitRunOptions & { branch?: string | null },
-): Promise<void> {
+): Promise<string> {
   const { branch, ...runOpts } = opts;
   const res = await runGitWithGithubAuthFallback(args, runOpts);
   // Same as runGitOrThrow: a stop or a timeout is not a refusal by the remote.
@@ -190,6 +190,6 @@ export async function runGitPushOrThrow(
       res.stalled === true,
     );
   }
-  if (res.exitCode === 0) return;
+  if (res.exitCode === 0) return res.stdout;
   throw gitPushError(res.stderr.trim() || res.stdout.trim() || `git ${args.join(" ")} failed`, { branch });
 }
