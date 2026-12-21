@@ -62,7 +62,7 @@ import { readVoiceCatalog, startCodexVoiceHost, type CodexVoiceHost } from "./co
 import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
 import { codexServerSupportsAccountVoiceSettings, type CodexAppServerVersion } from "./codexAppServerFeatures";
 import { BRAND } from "../../../shared/brand";
-import { userMessageTextWithReview } from "../../../shared/threadComments";
+import { scrubVoiceFileContent, scrubVoiceUserMessage } from "./voiceLiveTrace";
 import { markExpected } from "../../../shared/expectedError";
 
 const ANSWER_TIMEOUT_MS = 20_000;
@@ -758,7 +758,10 @@ export function createCodexVoiceSessions<
     const history = chat.recentConversationEntries
       .slice(-HISTORY_ENTRIES)
       .map((entry) => {
-        const text = (entry.role === "user" ? userMessageTextWithReview(entry, HISTORY_ENTRY_CHARS) : entry.text).trim();
+        // Scrubbed before the cut: this leaves for the voice provider, which may not be the chat's own.
+        const text = (entry.role === "user"
+          ? scrubVoiceUserMessage(entry, HISTORY_ENTRY_CHARS)
+          : scrubVoiceFileContent(entry.text, Number.POSITIVE_INFINITY)).trim();
         return {
           role: entry.role,
           text: text.length > HISTORY_ENTRY_CHARS ? `${text.slice(0, HISTORY_ENTRY_CHARS)}…` : text,
