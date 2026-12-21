@@ -1,0 +1,47 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1440px;height:900px;overflow:hidden;font-family:-apple-system,"SF Pro Text",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+body{background:radial-gradient(60% 70% at 15% 85%,#ff7ab8 0%,rgba(255,122,184,0) 60%),radial-gradient(70% 80% at 85% 20%,#5b4bff 0%,rgba(91,75,255,0) 65%),radial-gradient(80% 90% at 60% 90%,#a142f5,rgba(161,66,245,0) 70%),linear-gradient(160deg,#2a1a6e,#4b1f8f 50%,#c04a9a)}
+.menubar{height:30px;background:rgba(20,10,40,.28);backdrop-filter:blur(20px);color:#fff;display:flex;align-items:center;gap:22px;padding:0 18px;font-size:14px;font-weight:500}
+.menubar b{font-weight:700}.menubar .r{margin-left:auto;display:flex;gap:16px;opacity:.95}
+.win{position:absolute;border-radius:14px;overflow:hidden;box-shadow:0 30px 80px rgba(10,0,40,.55),0 0 0 .5px rgba(0,0,0,.4)}
+.tb{height:44px;display:flex;align-items:center;gap:8px;padding:0 16px}
+.dot{width:12px;height:12px;border-radius:6px}
+.safari{left:90px;top:80px;width:860px;height:640px;background:#fbfaf8}
+.safari .tb{background:#efedf0;border-bottom:1px solid #dedbe2}
+.url{margin-left:120px;width:380px;height:28px;border-radius:8px;background:#fff;color:#55505e;font-size:13px;display:flex;align-items:center;justify-content:center;gap:6px}
+.store{padding:26px 40px;display:grid;grid-template-columns:1.1fr 1fr;gap:36px;color:#16141a}
+.nav{grid-column:1/3;display:flex;justify-content:space-between;align-items:center;font-size:14px;color:#55505e}
+.nav b{color:#16141a;letter-spacing:.16em;font-size:15px}
+.hero{height:440px;border-radius:24px;background:radial-gradient(120% 90% at 30% 20%,#efe6ff,#d9c9ff 55%,#c3aefc);position:relative}
+.bottle{position:absolute;left:50%;top:70px;transform:translateX(-50%);width:110px;height:270px}
+.cap{position:absolute;left:26px;top:0;width:58px;height:42px;border-radius:12px 12px 6px 6px;background:linear-gradient(90deg,#2a2438,#4a3f63 45%,#2a2438)}
+.neck{position:absolute;left:32px;top:38px;width:46px;height:14px;background:#cfc7dc}
+.body{position:absolute;left:0;top:50px;width:110px;height:220px;border-radius:32px;background:linear-gradient(90deg,#5b3fd1,#8b6cf6 40%,#a98bff 55%,#6a4be0)}
+.body:after{content:"";position:absolute;left:16px;top:22px;width:12px;height:160px;border-radius:6px;background:rgba(255,255,255,.35)}
+h1{font-size:40px;letter-spacing:-.02em;margin-top:40px}
+p{color:#6d6878;font-size:17px;margin-top:10px;line-height:1.45}
+.btn{margin-top:30px;height:54px;border-radius:27px;background:#16141a;color:#fff;font-weight:700;display:grid;place-items:center;font-size:17px}
+.term{left:700px;top:430px;width:640px;height:380px;background:rgba(22,18,32,.94)}
+.term .tb{background:rgba(40,34,56,.95);color:#bdb6cc;font-size:13px}
+.term .tb span{margin-left:auto;margin-right:auto;transform:translateX(-30px)}
+pre{font:14px/1.7 "SF Mono",Menlo,monospace;color:#d9d3e6;padding:16px 20px}
+.g{color:#4ade80}.v{color:#b79cff}.m{color:#8a839a}
+</style></head><body>
+<div class="menubar"><span></span><b>Safari</b><span>File</span><span>Edit</span><span>View</span><span>History</span><span>Window</span><div class="r"><span>⌁</span><span>Tue 9:41</span></div></div>
+<div class="win safari"><div class="tb"><i class="dot" style="background:#ff5f57"></i><i class="dot" style="background:#febc2e"></i><i class="dot" style="background:#28c840"></i><div class="url">🔒 acme-shop.test</div></div>
+<div class="store"><div class="nav"><b>ACME</b><span>Shop · Journal · Bag</span></div>
+<div class="hero"><div class="bottle"><div class="cap"></div><div class="neck"></div><div class="body"></div></div></div>
+<div><h1>Summit Bottle</h1><p>Insulated steel that keeps it cold all day. Fits every cup holder.</p><div class="btn">Add to bag</div></div></div></div>
+<div class="win term"><div class="tb"><i class="dot" style="background:#ff5f57"></i><i class="dot" style="background:#febc2e"></i><i class="dot" style="background:#28c840"></i><span>acme-shop · zsh</span></div>
+<pre><span class="v">~/acme-shop</span> <span class="m">on</span> checkout-fix
+<span class="m">$</span> npm test -- checkout
+
+ <span class="g">✓</span> total rounds once, at the end
+ <span class="g">✓</span> discounts apply before tax
+ <span class="g">✓</span> tax follows the store currency
+ <span class="g">✓</span> empty bag shows the empty state
+
+ <span class="g">All checkout tests passed</span>
+<span class="v">~/acme-shop</span> <span class="m">$</span> <span style="background:#d9d3e6">&nbsp;</span></pre></div>
+</body></html>

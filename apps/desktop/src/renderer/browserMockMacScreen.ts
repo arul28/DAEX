@@ -7,12 +7,15 @@ import { mockParam } from "./browserMockAndroidUtil";
  * `&mockHostPlatform=darwin`). The picture is drawn here. Take over, Return to
  * agent, Record and Stop work. `=empty` has no app open, so Stop asks nothing.
  * `=windows-private` and `=windows-shared` are a Windows PC's two screens, with
- * `&mockHostPlatform=win32`.
+ * `&mockHostPlatform=win32`. With `&mockHostPlatform=linux` it is a Linux
+ * machine's screen ("Linux Desktop").
  */
 export function createMockMacScreen(base: Record<string, unknown>): Record<string, unknown> | null {
   const mode = mockParam("mockMacScreen");
   if (mode === null) return null;
   const seatMode = mode === "windows-private" ? "private" : mode === "windows-shared" ? "shared" : null;
+  // Read once: the app's own navigation later drops the preview's query string.
+  const linuxHost = mockParam("mockHostPlatform") === "linux";
   const windowsDesktop: WindowsDesktopStatus | null = seatMode && {
     state: "ready", locked: false, childSessionsEnabled: true, remoteDesktopAllowed: true, passwordSaved: true,
     consoleSessionId: 1, driverSessionId: 2, hostIsConsoleSession: true, childSessionId: seatMode === "private" ? 2 : null,
@@ -34,7 +37,7 @@ export function createMockMacScreen(base: Record<string, unknown>): Record<strin
   const recording = () => ({ running: recordingSince != null, startedAt: recordingSince, filePath: null, caption: null });
   const status = (laneId: string | null | undefined): MacDesktopStatus => ({
     ...base,
-    platform: seatMode ? "win32" : "darwin",
+    platform: seatMode ? "win32" : linuxHost ? "linux" : "darwin",
     ...(windowsDesktop ? { windowsDesktop } : {}),
     supported: true,
     unsupportedReason: null,

@@ -81,7 +81,9 @@ const running = new Map<string, Array<() => void>>();
 export function playDemoReply(sessionId: string, text: string, hooks: DemoReplyHooks): void {
   for (const cancel of running.get(sessionId) ?? []) cancel();
   const turnId = `demo-turn-${Date.now().toString(36)}`;
-  const steps = withPreparedNote(scriptFor(sessionId, text, turnId, hooks));
+  // The website demo ends each reply with a line saying it is prepared; a film capture (manual clock) leaves it out.
+  const script = scriptFor(sessionId, text, turnId, hooks);
+  const steps = manualClock ? script : withPreparedNote(script);
   const cancels: Array<() => void> = [];
   let at = 0;
   for (const step of steps) {
@@ -115,6 +117,7 @@ function scriptFor(sessionId: string, raw: string, turnId: string, hooks: DemoRe
   const text = raw.toLowerCase();
   if (/\b(subagent|agents|parallel|team|split|orchestrat)/.test(text)) return subagentScript(turnId);
   if (/\b(browser|page|site|web|localhost|click|ui)\b/.test(text)) return browserScript(turnId);
+  if (/\bxcode\b/.test(text) && /\bcloud mac\b/.test(text)) return cloudMacScript(turnId);
   if (/\b(ios|iphone|simulator|sim|mobile|app store)\b/.test(text)) return simulatorScript(turnId);
   if (/\b(scene|chart|graph|visual|show me|diagram)\b/.test(text)) return sceneScript(turnId);
   return answerScript(turnId);
@@ -182,6 +185,20 @@ function simulatorScript(turnId: string): Step[] {
     ...shell(turnId, "t2", "daex apple tap-element --label Checkout && daex apple tap-element --label Pay", "Tap through checkout", "hit: Button \"Pay\"\neffect: observed (Receipt screen)"),
     ...shell(turnId, "t3", "daex apple record-stop --keep --text", "Save the run as a video", "kept recording 0:14 · filed to the proof drawer"),
     ...say(turnId, "m2", "It works on iPhone. Checkout goes straight to the receipt, the total is **$48.00**, and the receipt no longer re-fetches while the timer runs. I recorded a 14-second video of the run."),
+    ...finish(turnId),
+  ];
+}
+
+/** Xcode on a DAEX Cloud Mac: build, run on the iPhone simulator, tap through the app (the macOS VM video). */
+function cloudMacScript(turnId: string): Step[] {
+  return [
+    ...start(turnId, "Open the iOS project in Xcode on the cloud Mac, run it on the iPhone 18 Pro simulator, and tap through every tab."),
+    ...say(turnId, "m1", "On it. Your cloud Mac is awake, so I'm opening the project in Xcode."),
+    ...shell(turnId, "t1", "daex screen open Xcode ios/ADE.xcodeproj --machine cloud-mac --text", "Open the project in Xcode on the cloud Mac", "opened: Xcode — ADE.xcodeproj\nscheme ADE · iPhone 18 Pro (iOS 27.2)"),
+    ...shell(turnId, "t2", "daex screen click --label Run --machine cloud-mac --text", "Build and run from Xcode", "** BUILD SUCCEEDED ** (38s)\nlaunched ADE on iPhone 18 Pro", 1500),
+    ...shell(turnId, "t3", "daex apple tap-element --label Lanes && daex apple tap-element --label PRs && daex apple tap-element --label Scouts", "Tap through the tabs", "hit: Tab \"Scouts\"\neffect: observed (Scouts screen)"),
+    ...shell(turnId, "t4", "daex screen record stop --machine cloud-mac --caption \"iPhone run\" --text", "Save the run as a video", "kept recording 0:51 · filed to the proof drawer"),
+    ...say(turnId, "m2", "Done. The app builds clean in Xcode on your cloud Mac and runs on the iPhone 18 Pro simulator. I tapped through Lanes, PRs and Scouts and every screen loads. The 51-second run is in the proof drawer."),
     ...finish(turnId),
   ];
 }

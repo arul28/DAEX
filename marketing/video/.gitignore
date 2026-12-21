@@ -1,0 +1,6 @@
+node_modules/
+# Captured frames are regenerated with `node capture/run.mjs <script>`; their JSON is kept.
+public/captures/*/
+.review/
+.scratch/
+out/

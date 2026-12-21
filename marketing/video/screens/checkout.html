@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- The demo shop's web checkout, opened in Chromium on a DAEX Cloud Linux machine for the launch ad. -->
+<html><head><meta charset="utf-8"><title>Checkout · acme-shop</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{font-family:"Liberation Sans",Inter,system-ui,sans-serif;background:#f6f4f1;color:#16131c;height:100vh;display:flex;flex-direction:column}
+header{display:flex;justify-content:space-between;align-items:center;padding:26px 48px;border-bottom:1px solid #e7e2dc}
+.logo{letter-spacing:.32em;font-weight:700;font-size:18px}
+nav{color:#6b6672;font-size:15px}
+main{flex:1;display:grid;grid-template-columns:1.1fr .9fr;gap:40px;padding:44px 48px}
+h1{font-size:38px;letter-spacing:-.02em;margin-bottom:22px}
+.item{display:flex;align-items:center;gap:18px;background:#fff;border-radius:18px;padding:16px 20px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.thumb{width:62px;height:62px;border-radius:14px;display:grid;place-items:center}
+.thumb i{display:block;width:16px;height:38px;border-radius:7px}
+.v{background:linear-gradient(160deg,#ede7ff,#c9b8ff)} .v i{background:#6d4ff0}
+.s{background:linear-gradient(160deg,#e3f3ff,#a9d8f7)} .s i{background:#2c8ccf}
+.name{font-weight:700;font-size:18px} .sub{color:#77717f;font-size:14px;margin-top:3px}
+.price{margin-left:auto;font-weight:700;font-size:18px}
+.card{background:#fff;border-radius:22px;padding:28px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+label{display:block;color:#77717f;font-size:13px;margin:0 0 8px}
+.field{border:1.5px solid #e2ddd6;border-radius:12px;padding:14px 16px;font-size:17px;margin-bottom:18px;font-family:"Liberation Mono",monospace;min-height:52px}
+.row{display:flex;justify-content:space-between;font-size:16px;color:#5f5967;margin:10px 0}
+.total{font-size:22px;color:#16131c;font-weight:700;border-top:1px solid #eee8e1;padding-top:16px;margin-top:16px}
+button{margin-top:22px;width:100%;border:0;border-radius:999px;background:#16131c;color:#fff;font-size:19px;font-weight:700;padding:18px;cursor:pointer}
+#receipt{display:none;flex:1;align-items:center;justify-content:center;flex-direction:column;gap:14px}
+.check{width:120px;height:120px;border-radius:50%;background:#1fa257;display:grid;place-items:center;box-shadow:0 18px 50px rgba(31,162,87,.35)}
+.check svg{width:58px}
+#receipt h2{font-size:40px;letter-spacing:-.02em} #receipt p{color:#6b6672;font-size:18px}
+.paid{font-size:28px;font-weight:700;margin-top:8px}
+</style></head><body>
+<header><div class="logo">ACME</div><nav>Shop · Journal · Bag (2)</nav></header>
+<main id="checkout">
+  <section><h1>Checkout</h1>
+    <div class="item"><div class="thumb v"><i></i></div><div><div class="name">Summit Bottle</div><div class="sub">Violet · Insulated</div></div><div class="price">$32.00</div></div>
+    <div class="item"><div class="thumb s"><i></i></div><div><div class="name">Trail Flask</div><div class="sub">Sky · Collapsible</div></div><div class="price">$16.00</div></div>
+  </section>
+  <section class="card">
+    <label>Card number</label><div class="field" id="card"></div>
+    <label>Name on card</label><div class="field">Sam Rivera</div>
+    <div class="row"><span>Subtotal</span><span>$48.00</span></div>
+    <div class="row"><span>Shipping</span><span>Free</span></div>
+    <div class="row total"><span>Total</span><span>$48.00</span></div>
+    <button id="pay">Pay $48.00</button>
+  </section>
+</main>
+<div id="receipt"><div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div><h2>Order placed</h2><p>It ships tomorrow. We will send updates.</p><div class="paid">Paid $48.00</div></div>
+<script>
+const card=document.getElementById("card");const digits="4242 4242 4242 4242";let i=0;
+setTimeout(function t(){if(i<digits.length){card.textContent=digits.slice(0,++i);setTimeout(t,45)}},900);
+document.getElementById("pay").onclick=()=>{document.getElementById("checkout").style.display="none";document.getElementById("receipt").style.display="flex";document.title="Receipt · acme-shop"};
+</script></body></html>
