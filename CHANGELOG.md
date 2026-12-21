@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.150] - 2026-12-21
+
+Global Cmd K search across projects and windows, Streamer mode for demos, a unified Providers page across computers, a native Windows daex.exe launcher, broad performance improvements, and iPhone crash fixes.
+
+### Desktop and web
+
+- Search, Streamer mode, settings and PRs: global Cmd K search across projects and windows, local Streamer mode for demos, one Settings > Providers page across all your computers, shared machine settings, Cloud Android setup from Web, pasting GitHub PR links into PR search, and per-project default simulator picks (#3575, #3581, #3584, #3585, #3593, #3601, #3608).
+- Web app, Free Models and headless media: 50 MiB web attachments, tools pane, managed voice and Cloud iPhone video recording on Web; UK and Australia availability for DAEX Free Models with sign-up-first ad CTAs; native ffmpeg recording and sandboxed scene previewer (#3557, #3577, #3587, #3591).
+- Windows and updates: native Windows daex.exe Terminal launcher and percentage rollouts for fast layers on the stable track (#3565, #3568).
+- Performance: reduced IPC, SQLite, streaming, sidebar, relay, web cold-boot and diff/search/usage scan overhead, plus bundled pure-JS brain deps (#3564, #3570, #3571, #3572, #3595).
+- Reliability and docs: fixed brain freezes, CSV viewer hangs, Scout tool delivery, cross-provider switching, expiring gh tokens, Mac paste caret placement, PR Watch duplicate wakes, Cloud disk growth and lockouts, file save retries, CUA drivers and CLI recovery; rewrote user docs into task-based pages (#3546, #3556, #3559, #3566, #3569, #3574, #3576, #3578, #3579, #3580, #3582, #3583, #3586, #3592, #3594, #3596, #3597, #3598, #3599, #3600, #3602, #3604, #3605, #3606, #3607, #3358).
+
+### iOS
+
+- Fixed a main-thread stack crash when opening chats and allowed phones restored from a backup to reconnect (#3610).
+- Stopped session replay in the background to prevent SwiftUI crashes, removed floating menu drag lag and per-frame stream re-renders, cut MainActor stalls and SQLite churn, and upgraded Stream it here and install-link cards (#3567, #3573, #3603, #3607).
+
 ## [1.2.149] - 2026-12-18
 
 Main checkout sharing and shared lanes on iPhone, the Mac simulator streamed to your phone, a more reliable built-in browser, and refreshed What's New pages.
@@ -3176,6 +3193,7 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 - Initial public release.
 
 [Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.149...HEAD
+[1.2.150]: https://github.com/arul28/DAEX/compare/v1.2.149...v1.2.150
 [1.2.149]: https://github.com/arul28/DAEX/compare/v1.2.148...v1.2.149
 [1.2.148]: https://github.com/arul28/DAEX/compare/v1.2.147...v1.2.148
 [1.2.147]: https://github.com/arul28/DAEX/compare/v1.2.146...v1.2.147
