@@ -772,6 +772,7 @@ export class PersonalChatScope {
         const sessionId = readSessionId(args);
         await this.requirePersonalSession(service, sessionId);
         result = await service.getChatEventHistory(sessionId, {
+          ...(args.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
           ...(typeof args.maxEvents === "number" ? { maxEvents: args.maxEvents } : {}),
           ...(typeof args.maxBytes === "number" ? { maxBytes: args.maxBytes } : {}),
           ...(signal ? { signal } : {}),

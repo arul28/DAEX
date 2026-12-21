@@ -28,6 +28,8 @@ import {
 } from "./agentChatService.testHarness";
 import { describe, expect, it, test, vi } from "vitest";
 import { symlinksSupported } from "../../../test/symlinks";
+import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/chatTranscriptRows";
+import { transcriptEntriesFromEnvelopes } from "./chatTranscriptEntries";
 
 describe("createAgentChatService", () => {
   // --------------------------------------------------------------------------
@@ -1807,6 +1809,32 @@ describe("createAgentChatService", () => {
       vi.mocked(parseAgentChatTranscript).mockReturnValue(envelopes);
       return envelopes;
     };
+
+    it("opens the complete streamed reply across a command and preserves standalone Markdown line breaks", async () => {
+      const { service } = createService();
+      const { id } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const rows = seedTurnFixture(id);
+      const final = { type: "text", turnId: "turn-2", itemId: "answer", phase: "final_answer" } as const;
+      rows[2]!.event = { ...final, messageId: "before", phase: "commentary", text: "Working" };
+      rows[3]!.event = { ...final, messageId: "before", text: "- One" };
+      rows[4]!.event = { type: "command", command: "pwd", cwd: "/repo", output: "/repo", status: "completed", itemId: "other", turnId: "turn-2" };
+      rows[5]!.event = { ...final, messageId: "after", text: "\n" };
+      rows[6]!.event = { ...final, messageId: "after", text: "- Two" };
+      rows[7]!.event = { ...final, messageId: "after", text: "." };
+      const options = { maxEvents: 2, maxBytes: 8192, separatePinnedEvents: true };
+      const exact = await service.getChatEventHistory(id, options);
+      expect(exact.events.map((row) => row.sequence)).toEqual([7, 8]);
+      // The count cut can land on text or on the intervening command itself.
+      for (const maxEvents of [2, 4]) {
+        const opened = await service.getChatEventHistory(id, { ...options, maxEvents, includeLeadingMessage: true });
+        expect(opened.events.map((row) => row.sequence)).toEqual([4, 5, 6, 7, 8]);
+        const replies = collapseChatTranscriptEvents(opened.events).flatMap(({ event }) => event.type === "text" ? [event.text] : []);
+        expect(replies).toEqual(["- One\n- Two."]);
+        expect(transcriptEntriesFromEnvelopes(id, opened.events).map(({ text }) => text)).toEqual(replies);
+        expect(opened.pinnedEvents?.map((row) => row.sequence)).toEqual([1]);
+        expect(opened.hasOlderHistory).toBe(true);
+      }
+    });
 
     it("cuts a byte-capped snapshot at the turn boundary and reports old approvals separately", async () => {
       const { service } = createService();

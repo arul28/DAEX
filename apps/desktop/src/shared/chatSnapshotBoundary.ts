@@ -1,4 +1,51 @@
-import type { AgentChatEventEnvelope } from "./types";
+import type { AgentChatEvent, AgentChatEventEnvelope } from "./types";
+
+type TextFragment = Pick<Extract<AgentChatEvent, { type: "text" }>, "turnId" | "itemId" | "phase">;
+
+/** A command can rotate DAEX's local message id while Codex is still
+ * streaming a single provider item. Never stitch across phases or turns. */
+export function samePhasedTextItem(a: TextFragment, b: TextFragment): boolean {
+  return !!a.phase && a.phase === b.phase && !!a.turnId && a.turnId === b.turnId
+    && !!a.itemId && a.itemId === b.itemId;
+}
+
+function canInterruptReply(event: AgentChatEvent): boolean {
+  return event.type === "activity" || event.type === "command"
+    || event.type === "approval_request" || event.type === "pending_input_resolved"
+    || event.type === "interrupt_receipt";
+}
+
+/** A count limit can land on a delta or on a tool or approval between
+ * deltas. Use the first visible text as the anchor. Extend the bounded
+ * window only if earlier text actually belongs to that same message. */
+export function messageAlignedSnapshotStart(
+  events: readonly AgentChatEventEnvelope[],
+  start: number,
+  maxExtraBytes: number,
+  sizeOf: (index: number) => number,
+): number {
+  let anchor = start;
+  while (anchor < events.length && canInterruptReply(events[anchor]!.event)) anchor++;
+  const first = events[anchor]?.event;
+  if (first?.type !== "text" || (!first.messageId && !first.itemId)) return start;
+  let result = start;
+  for (let index = start - 1; index >= 0; index--) {
+    const candidate = events[index]!.event;
+    if (candidate.type === "text") {
+      if (candidate.turnId !== first.turnId || candidate.phase !== first.phase) break;
+      const sameId = first.messageId
+        ? candidate.messageId === first.messageId
+        : !candidate.messageId && candidate.itemId === first.itemId;
+      if (!sameId && !samePhasedTextItem(candidate, first)) break;
+    } else if (!canInterruptReply(candidate)) {
+      break;
+    }
+    maxExtraBytes -= sizeOf(index);
+    if (maxExtraBytes < 0) break;
+    if (candidate.type === "text") result = index;
+  }
+  return result;
+}
 
 /**
  * Turn-boundary alignment for byte-capped chat snapshots (`chatLogV2`).

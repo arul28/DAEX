@@ -3686,6 +3686,7 @@ declare global {
         getEventHistory: (
           args: {
             sessionId: string;
+            includeLeadingMessage?: boolean;
             maxEvents?: number;
             maxBytes?: number;
           },

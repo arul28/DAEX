@@ -849,6 +849,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         return await chat.getChatTranscript({ sessionId, ...(limit ? { limit } : {}) });
       case "getEventHistory":
         return await chat.getChatEventHistory(sessionId, {
+          ...(args.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
           ...(typeof args.maxEvents === "number" ? { maxEvents: args.maxEvents } : {}),
           ...(typeof args.maxBytes === "number" ? { maxBytes: args.maxBytes } : {}),
         });
@@ -1154,6 +1155,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       if (!sessionId) return null;
       if (method === "chat.getEventHistory") {
         return await chat.getChatEventHistory(sessionId, {
+          ...(args.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
           ...(typeof args.maxEvents === "number" ? { maxEvents: args.maxEvents } : {}),
           ...(typeof args.maxBytes === "number" ? { maxBytes: args.maxBytes } : {}),
         });

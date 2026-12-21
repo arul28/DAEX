@@ -1275,7 +1275,7 @@ import {
   ORPHAN_SUBAGENT_CHAT_ENDED_SUMMARY,
   ORPHAN_SUBAGENT_NO_REPORT_SUMMARY,
 } from "../../../shared/chatOrphanRunReconcile";
-import { turnAlignedSnapshotStart } from "../../../shared/chatSnapshotBoundary";
+import { messageAlignedSnapshotStart, samePhasedTextItem, turnAlignedSnapshotStart } from "../../../shared/chatSnapshotBoundary";
 import { defaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import {
   accountBalanceModelWeight,
@@ -5623,26 +5623,27 @@ function discardBufferedAssistantText(managed: ManagedChatSession): void {
     clearTimeout(buffered.timer);
   }
   managed.bufferedText = null;
-  managed.activeAssistantMessageId = null;
+  resetAssistantMessageStream(managed);
 }
 
-function resetAssistantMessageStream(managed: ManagedChatSession): void {
+function resetAssistantMessageStream(managed: ManagedChatSession, keepPhasedItem = false): void {
   managed.activeAssistantMessageId = null;
+  if (!keepPhasedItem) managed.lastPhasedText = undefined;
 }
 
 function ensureAssistantMessageId(
   managed: ManagedChatSession,
   event: Extract<AgentChatEvent, { type: "text" }>,
 ): Extract<AgentChatEvent, { type: "text" }> {
-  const explicitMessageId = event.messageId?.trim() || null;
-  if (explicitMessageId) {
-    managed.activeAssistantMessageId = explicitMessageId;
-    return explicitMessageId === event.messageId ? event : { ...event, messageId: explicitMessageId };
+  const previous = managed.lastPhasedText;
+  const continuedId = previous && samePhasedTextItem(previous, event) ? previous.messageId : null;
+  const messageId = event.messageId?.trim() || continuedId || managed.activeAssistantMessageId || randomUUID();
+  managed.activeAssistantMessageId = messageId;
+  if (continuedId !== messageId) {
+    const { turnId, itemId, phase } = event;
+    managed.lastPhasedText = turnId && itemId && phase ? { turnId, itemId, phase, messageId } : undefined;
   }
-
-  const activeMessageId = managed.activeAssistantMessageId ?? randomUUID();
-  managed.activeAssistantMessageId = activeMessageId;
-  return { ...event, messageId: activeMessageId };
+  return event.messageId === messageId ? event : { ...event, messageId };
 }
 
 function ensureLogicalItemId<T extends { itemId: string; logicalItemId?: string }>(event: T): T {
@@ -7405,6 +7406,8 @@ type ManagedChatSession = {
   lastPersonMessageSequence?: number;
   summaryInFlight: boolean;
   activeAssistantMessageId: string | null;
+  /** The provider can continue this item after a command flushes our text buffer. */
+  lastPhasedText?: Pick<Extract<AgentChatEvent, { type: "text" }>, "itemId" | "phase" | "turnId"> & { messageId: string };
   lastActivitySignature: string | null;
   /**
    * Reads the turn's tool calls into a Work-row activity (see
@@ -21655,6 +21658,8 @@ export function createAgentChatService(args: {
     responseMaxChars: number;
     /** Move the cut back to the nearest turn boundary (≤ 1× budget extra). */
     turnBoundaryAligned?: boolean;
+    /** Allow the event count cut to move to the start of a streamed reply. */
+    includeLeadingMessage?: boolean;
     /** Report re-admitted approvals in `pinnedEvents` instead of `events`. */
     separatePinnedEvents?: boolean;
     /** Receives the window before approvals are re-admitted ahead of it. */
@@ -21687,12 +21692,13 @@ export function createAgentChatService(args: {
     let budgeted = requestedMaxBytes == null
       ? trimEnvelopesToByteBudget(countWindowed, responseMaxChars)
       : keepNewestWithinCharBudget(countWindowed, responseMaxChars, estimateEnvelopeBytes);
-    if (args.turnBoundaryAligned && budgeted.length > 0 && budgeted.length < parentVisibleLength) {
+    if ((args.turnBoundaryAligned || args.includeLeadingMessage) && budgeted.length > 0 && budgeted.length < parentVisibleLength) {
       // `budgeted` is a suffix of `parentVisibleMerged`; extend it back to the
       // turn that its first event belongs to, within one more budget.
       const sizeOf = requestedMaxBytes == null ? estimateEnvelopeChars : estimateEnvelopeBytes;
       const naturalStart = parentVisibleLength - budgeted.length;
-      const alignedStart = turnAlignedSnapshotStart(
+      const align = args.turnBoundaryAligned ? turnAlignedSnapshotStart : messageAlignedSnapshotStart;
+      const alignedStart = align(
         parentVisibleMerged,
         naturalStart,
         responseMaxChars,
@@ -21804,6 +21810,8 @@ export function createAgentChatService(args: {
        * `status: started`), reading up to one extra budget to find it.
        */
       turnBoundaryAligned?: boolean;
+      /** Allow the event count cut to move to the start of a streamed reply. */
+      includeLeadingMessage?: boolean;
       /** Report unresolved approvals older than the window in `pinnedEvents`. */
       separatePinnedEvents?: boolean;
       /**
@@ -21846,6 +21854,7 @@ export function createAgentChatService(args: {
       requestedMaxBytes,
       responseMaxChars,
       turnBoundaryAligned: options?.turnBoundaryAligned === true,
+      includeLeadingMessage: options?.includeLeadingMessage === true,
       separatePinnedEvents: options?.separatePinnedEvents === true,
       windowOut: window,
       transcriptHistory,
@@ -33965,7 +33974,7 @@ export function createAgentChatService(args: {
     flushBufferedReasoning(managed);
     if (shouldFlushBufferedAssistantTextForEvent(normalizedEvent)) {
       flushBufferedText(managed, "interleave");
-      resetAssistantMessageStream(managed);
+      resetAssistantMessageStream(managed, normalizedEvent.type === "command");
     }
 
     if (

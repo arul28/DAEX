@@ -10897,7 +10897,7 @@ export function registerIpc({
 
   handle(IPC.agentChatGetEventHistory, async (
     _event,
-    arg: { sessionId?: string; maxEvents?: number; maxBytes?: number; afterOffset?: number; historyGeneration?: number },
+    arg: { sessionId?: string; maxEvents?: number; maxBytes?: number; includeLeadingMessage?: boolean; afterOffset?: number; historyGeneration?: number },
   ): Promise<AgentChatEventHistorySnapshot> => {
     const ctx = getCtx();
     const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
@@ -10926,6 +10926,7 @@ export function registerIpc({
     const historyGeneration = Number.isSafeInteger(arg?.historyGeneration) ? arg.historyGeneration : undefined;
     const options = maxEvents != null || maxBytes != null || afterOffset != null
       ? {
+          ...(arg?.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
           ...(maxEvents != null ? { maxEvents } : {}),
           ...(maxBytes != null ? { maxBytes } : {}),
           ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),

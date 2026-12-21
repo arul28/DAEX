@@ -53,6 +53,16 @@ so chats survive restarts.
   runtime death (`planApprovals: "preserve-cards"`).
 - **Claude idle turns close on the SDK's `session_state_changed` idle event,
   never a timer.** Do not add a time-based idle watchdog.
+- **Open a reply from its beginning.** Desktop and web ask for
+  `includeLeadingMessage`. When the event count cuts through a streamed
+  message, the host includes its earlier fragments in the bounded tail,
+  up to one extra byte budget. Older history still pages from the first
+  returned fragment. Raw requests keep their count limit by default.
+- A command can finish between fragments of one Codex item. Keep the
+  message ID across that command only for the same turn, item and phase.
+  Desktop and web also join older transcripts where the ID changed. A
+  fragment containing only whitespace can separate words or Markdown
+  rows. Preserve it when it continues an existing message.
 - **A failed history read is not a missing chat:** `unavailable: true`, never
   `sessionFound: false`.
 - **`tailStartOffset > 0` does not mean older history.** Gate on
@@ -98,8 +108,10 @@ fragments and canonical text (iOS, web) reconcile them, so:
 > Canonical text is byte-identical to what a renderer draws from the same
 > envelopes. DAEX never invents a character.
 
-- Entries group on `messageId` (else the turn), as every renderer keys. Never
-  split finer (e.g. on Codex's per-message `itemId`), or clients concatenate.
+- Entries group on `messageId`, falling back to item and then turn. In older
+  logs a command can change the local message ID mid-reply. Desktop, web and
+  transcript reads keep the text together when the same Codex turn, item and
+  phase continue across that command.
 - Identified fragments concatenate verbatim, whatever interleaves. Only
   fragments with no provider message fall back to inferring boundaries.
 - `isTranscriptContentEvent` is an allowlist of content types: ephemeral chrome
