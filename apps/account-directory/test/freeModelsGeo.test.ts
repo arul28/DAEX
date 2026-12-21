@@ -5,6 +5,12 @@ import { handleCloudRequest } from "../src/cloud/routes";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 import { sqliteD1 } from "./sqliteD1";
 
+const sentryMessage = vi.hoisted(() => vi.fn());
+vi.mock("@sentry/cloudflare", () => ({
+  captureMessage: sentryMessage,
+  captureException: vi.fn(),
+}));
+
 const NOW = Date.UTC(2026, 11, 16, 14, 0, 0);
 const OWNER = "user_free_geo";
 const PERSON_IP = "198.51.100.42";
@@ -25,13 +31,14 @@ const openRouterStream = () => new Response([
   "",
 ].join("\n\n"), { status: 200, headers: { "content-type": "text/event-stream" } });
 
-describe("DAEX Free Models UK (GB) and Australia (AU) geo routing", () => {
+describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
   let db: ReturnType<typeof sqliteD1>;
   let env: GravityEnv;
   let token: string;
   let inferenceCalls: Array<Record<string, unknown>>;
   let openRouterCalls: Array<Record<string, unknown>>;
   let adCalls: Array<Record<string, unknown>>;
+  let gravity: () => Response;
 
   const setSetting = (key: string, value: string) =>
     db.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", key, value, NOW);
@@ -73,12 +80,13 @@ describe("DAEX Free Models UK (GB) and Australia (AU) geo routing", () => {
     inferenceCalls = [];
     openRouterCalls = [];
     adCalls = [];
+    gravity = () => new Response("{}", { status: 403 });
     const innerFetch = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
       if (url.startsWith("https://inference.trygravity.ai/")) {
         inferenceCalls.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-        return new Response("{}", { status: 403 });
+        return gravity();
       }
       if (url.startsWith("https://openrouter.ai/")) {
         openRouterCalls.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
@@ -119,6 +127,42 @@ describe("DAEX Free Models UK (GB) and Australia (AU) geo routing", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("Gravity down three calls in a row: for a minute every chat goes to OpenRouter without waiting on Gravity, and Sentry hears of the outage once", async () => {
+    sentryMessage.mockClear();
+    db.exec(
+      "insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, terms_version) values (?, 'granted', ?, ?, 'US', ?)",
+      OWNER, "e".repeat(64), NOW, CLOUD_FREE_MODELS_TERMS_VERSION,
+    );
+    db.exec(
+      "insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, country, seen_at) values (?, ?, ?, 'ADE/1', 'desktop', 'macos', 'US', ?)",
+      OWNER, "chat-geo-1", PERSON_IP, NOW,
+    );
+    /** One call that many seconds in, from a chat with no stretch of its own on OpenRouter: how many calls each had by then. */
+    const at = async (second: number) => {
+      vi.mocked(Date.now).mockReturnValue(NOW + second * 1000);
+      db.exec("update cloud_free_model_viewers set seen_at = ?", NOW + second * 1000);
+      db.exec("update cloud_free_model_chats set fallback_since = null");
+      const res = await chat();
+      await res.text();
+      return [res.status, inferenceCalls.length, openRouterCalls.length];
+    };
+    gravity = () => new Response("{}", { status: 502 });
+    expect([await at(0), await at(1), await at(2)]).toEqual([[200, 1, 1], [200, 2, 2], [200, 3, 3]]);
+    expect([await at(3), await at(50)]).toEqual([[200, 3, 4], [200, 3, 5]]);
+    // Still down after the minute: one call finds out, and the pause starts again.
+    expect([await at(63), await at(64)]).toEqual([[200, 4, 6], [200, 4, 7]]);
+    expect(sentryMessage).not.toHaveBeenCalled();
+    // Back up: an answer ends the streak, so two later failures pause nothing.
+    gravity = openRouterStream;
+    expect(await at(124)).toEqual([200, 5, 7]);
+    gravity = () => new Response("{}", { status: 502 });
+    expect([await at(125), await at(126)]).toEqual([[200, 6, 8], [200, 7, 9]]);
+    // Five failures within five minutes are an outage; the sixth is the same one.
+    expect(sentryMessage.mock.calls).toEqual([["cloud.free_models.gravity_refused", expect.objectContaining({
+      tags: expect.objectContaining({ failure_code: "http_502", provider: "gravity" }),
+    })]]);
   });
 
   it("unlocks all 5 DAEX Free Models for GB and AU strictly via OpenRouter and serves Gravity ads to reset the meter", async () => {

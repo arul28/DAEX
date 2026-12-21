@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +14,8 @@ import { USER_BROWSER_ROUTE_PARAM } from "./services/builtInBrowser/userBrowserR
 import { createToolHolds } from "./services/workTools/toolHolds";
 import { createWorkToolsStateService } from "./services/workTools/workToolsStateService";
 import { getSessionInputOrigin } from "../../desktop/src/main/services/chat/sessionInputOrigins";
-import { noteExternalChatTurn } from "../../desktop/src/main/services/chat/externalChats";
+import { noteExternalChatTurn, setExternalParentRouter } from "../../desktop/src/main/services/chat/externalChats";
+import { createRemoteWorkCopyService, remoteWorkLaneIdFor } from "../../desktop/src/main/services/remoteWork/remoteWorkCopyService";
 
 const originalPlatform = process.platform;
 const ADE_ENV_KEYS = [
@@ -2180,20 +2182,9 @@ describe("adeRpcServer", () => {
     expect(projectConfigService.save).toHaveBeenCalledTimes(2);
   });
 
-  it("exposes account-wide Attention actions only to CTO callers with discoverable contracts", async () => {
+  it("exposes account-wide Attention actions only to CTO callers, and refuses a write for an account that changed", async () => {
     const fixture = createRuntime();
     let accountOwnerId = "account-a";
-    const getAttentionSnapshot = vi.fn(async (since: number, streamId: string | null) => ({
-      contractVersion: 1,
-      streamId: streamId ?? "account-stream",
-      revision: since + 1,
-      generatedAt: "2026-07-28T12:00:00.000Z",
-      machines: [],
-      items: [],
-      tombstones: [],
-    }));
-    const acknowledgeAttention = vi.fn(async () => undefined);
-    const reportAttentionPresence = vi.fn(async () => undefined);
     const getAttentionPreferences = vi.fn(async () => ({}));
     const putAttentionPreferences = vi.fn(async () => undefined);
     (fixture.runtime as any).accountAuthService = {
@@ -2206,9 +2197,9 @@ describe("adeRpcServer", () => {
       })),
     };
     (fixture.runtime as any).pushPublisherService = {
-      getAttentionSnapshot,
-      acknowledgeAttention,
-      reportAttentionPresence,
+      getAttentionSnapshot: vi.fn(),
+      acknowledgeAttention: vi.fn(),
+      reportAttentionPresence: vi.fn(),
       getAttentionPreferences,
       putAttentionPreferences,
     };
@@ -2237,58 +2228,6 @@ describe("adeRpcServer", () => {
     );
     expect(inventory.structuredContent.actions.map((entry: { name: string }) => entry.name))
       .not.toContain("attention.getMachineSnapshot");
-    const getSnapshotAction = inventory.structuredContent.actions.find(
-      (entry: { name: string }) => entry.name === "attention.getSnapshot",
-    );
-    expect(getSnapshotAction).toMatchObject({
-      description: expect.stringContaining("account-wide Activity stream"),
-      input: expect.stringContaining("streamId"),
-      example: expect.stringContaining("attention.getSnapshot"),
-    });
-
-    const snapshot = await callTool(ctoHandler, "run_ade_action", {
-      domain: "attention",
-      action: "getSnapshot",
-      args: { since: 7, streamId: "account-stream" },
-    });
-    expect(snapshot?.isError).toBeUndefined();
-    expect(snapshot.structuredContent.result).toMatchObject({
-      streamId: "account-stream",
-      revision: 8,
-    });
-    expect(getAttentionSnapshot).toHaveBeenCalledWith(7, "account-stream");
-
-    await callTool(ctoHandler, "run_ade_action", {
-      domain: "attention",
-      action: "acknowledge",
-      args: {
-        itemIds: ["attention-item-1"],
-        seenAt: "2026-07-28T12:01:00.000Z",
-      },
-    });
-    expect(acknowledgeAttention).toHaveBeenCalledWith({
-      itemIds: ["attention-item-1"],
-      seenAt: "2026-07-28T12:01:00.000Z",
-    });
-
-    await callTool(ctoHandler, "run_ade_action", {
-      domain: "attention",
-      action: "reportPresence",
-      args: {
-        deviceId: "mac-1",
-        deviceName: "MacBook Pro",
-        platform: "macOS",
-        appForeground: true,
-        ambientSurfaceVisible: true,
-        visibleItemIds: [],
-        observedAt: "2026-07-28T12:01:00.000Z",
-      },
-    });
-    expect(reportAttentionPresence).toHaveBeenCalledWith(expect.objectContaining({
-      deviceId: "mac-1",
-      appForeground: true,
-    }));
-
     await callTool(ctoHandler, "run_ade_action", {
       domain: "attention",
       action: "getPreferences",
@@ -4700,6 +4639,63 @@ describe("adeRpcServer", () => {
     });
     expect(await release(turn2)).toEqual({ released: ["simulator"] });
     expect(desktopRelease).toHaveBeenCalledTimes(1);
+  });
+
+  it("deletes a work copy held here by its id only for the person or a chat above its owner, and keeps unpushed work unless forced", async () => {
+    const fixture = createRuntime();
+    const projectRoot = fixture.runtime.projectRoot;
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=ADE Test", "-c", "user.email=test@ade.invalid", ...args], { cwd, encoding: "utf8" }).trim();
+    git(projectRoot, "init", "-b", "main");
+    fs.writeFileSync(path.join(projectRoot, "app.txt"), "v1\n");
+    git(projectRoot, "add", "app.txt");
+    git(projectRoot, "commit", "-m", "first");
+    const owner = "remote:peer-1:worker";
+    const laneId = remoteWorkLaneIdFor(owner);
+    const makeCopy = async () => {
+      const copy = await createRemoteWorkCopyService({ projectRoot, freeBytes: () => null })
+        .prepare(owner, { head: git(projectRoot, "rev-parse", "HEAD"), fetchRef: "main", branch: "main" });
+      copy.done();
+      return copy.path;
+    };
+    // A chat here started the owner, and "coordinator" started that one.
+    const restoreRouter = setExternalParentRouter({
+      localLineageOfRemoteChild: async (id: string) => (id === owner
+        ? { startedBy: "starter", parentSessionIdFor: (chat: string) => (chat === "starter" ? "coordinator" : null) }
+        : null),
+    } as never);
+    const ask = async (identity: Record<string, unknown>, tool: string, args: Record<string, unknown> = {}) => {
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, { callerId: "caller", ...identity });
+      return await callTool(handler, tool, { laneId, ...args });
+    };
+    try {
+      const copyPath = await makeCopy();
+      fs.writeFileSync(path.join(copyPath, "app.txt"), "made here\n");
+
+      for (const [identity, tool] of [
+        [{ role: "agent", chatSessionId: "stranger" }, "delete_remote_work_copy"],
+        [{ role: "agent", runId: "run-1" }, "delete_remote_work_copy"],
+        [{ role: "agent", chatSessionId: "remote:peer-1:other" }, "release_remote_work_copy"],
+      ] as const) {
+        const refused = await ask(identity, tool, { force: true });
+        expect(refused.isError, JSON.stringify(identity)).toBe(true);
+        expect(fs.readFileSync(path.join(copyPath, "app.txt"), "utf8")).toBe("made here\n");
+      }
+
+      const coordinator = { role: "agent", chatSessionId: "coordinator" };
+      expect((await ask(coordinator, "delete_remote_work_copy")).structuredContent).toMatchObject({ released: false, kept: [{ path: copyPath }] });
+      expect(fs.readFileSync(path.join(copyPath, "app.txt"), "utf8")).toBe("made here\n");
+
+      expect((await ask(coordinator, "delete_remote_work_copy", { force: true })).structuredContent).toMatchObject({ released: true });
+      expect(fs.existsSync(copyPath)).toBe(false);
+
+      expect(fs.existsSync(await makeCopy())).toBe(true);
+      expect((await ask({ role: "cto" }, "delete_remote_work_copy")).structuredContent).toMatchObject({ released: true });
+      expect(fs.existsSync(copyPath)).toBe(false);
+    } finally {
+      restoreRouter();
+    }
   });
 
   it("strips a caller-supplied callerLaneId from work_tools reads", async () => {

@@ -49,13 +49,15 @@ const TRANSIENT_PROVIDER_CODES: ReadonlySet<string> = new Set([...PROVIDER_BUSY_
 
 /**
  * Whether a provider call failed for a reason a later retry can fix: busy or
- * unreachable, rate limited, timed out, or a 5xx. Never a refusal (4xx) or an
- * answer ADE could not read (`bad_response`).
+ * unreachable, rate limited, timed out, or a 5xx. Never a refusal (another
+ * 4xx), an answer ADE could not read (`bad_response`), or a key this server
+ * was never given (`no_provider_key`, `createComputerProvider`).
  */
 export function isTransientProviderError(error: unknown): boolean {
   if (!(error instanceof CloudProviderError)) return false;
   if (TRANSIENT_PROVIDER_CODES.has(error.code)) return true;
-  return error.code !== "bad_response" && error.status >= 500;
+  if (error.code === "bad_response" || error.code === "no_provider_key") return false;
+  return error.status >= 500 || error.status === 429;
 }
 
 /**

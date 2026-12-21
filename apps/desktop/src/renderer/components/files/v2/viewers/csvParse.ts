@@ -1,4 +1,5 @@
 import { captureError } from "../../../../../shared/sentry/capture";
+import { attachWorkerErrorHandlers } from "../../../../lib/workerErrors";
 import { parseCsvRows, type CsvParseRequest, type CsvParseResponse, type CsvParseResult } from "./csvRows";
 
 export type { CsvParseResult } from "./csvRows";
@@ -67,15 +68,14 @@ async function parseInWorker(request: CsvParseRequest, signal: AbortSignal): Pro
       if ("error" in message) reject(new Error(message.error));
       else resolve(message);
     };
-    worker.onerror = (event: ErrorEvent) => {
-      event.preventDefault();
+    attachWorkerErrorHandlers(worker, "The CSV worker", (error, kind) => {
       finish();
-      reject(event.error ?? new Error(event.message || "The CSV worker failed to start."));
-    };
-    worker.onmessageerror = () => {
-      finish();
-      reject(new Error("The CSV worker's reply could not be read."));
-    };
+      reject(
+        kind === "messageerror"
+          ? new Error("The CSV worker's reply could not be read.")
+          : error,
+      );
+    });
     try {
       worker.postMessage(request);
     } catch (error) {

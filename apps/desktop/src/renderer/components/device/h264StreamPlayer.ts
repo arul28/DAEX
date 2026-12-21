@@ -144,7 +144,8 @@ export type H264StreamPlayerOptions = {
   /**
    * Prefixed to the error reported once the decoder has failed
    * `DECODE_FAILURE_LIMIT` times inside the window, so a caller can map it to
-   * its own sentence (the Apple viewer's "Video stopped." with a Reconnect).
+   * its own sentence (the Apple viewer says the video could not be decoded,
+   * with a Reconnect).
    */
   streamGoneCode?: string;
   onStatus?: (status: H264StreamStatus, error: string | null) => void;
@@ -493,7 +494,7 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
     failures.push(now);
     if (failures.length >= DECODE_FAILURE_LIMIT) {
       // Not one bad frame: something is actually wrong. Say the sentence the
-      // caller maps to "Video stopped." with a Reconnect, never the generic
+      // caller maps to its decoding error with a Reconnect, never the generic
       // "something went wrong".
       const code = options.streamGoneCode;
       report("error", code ? `${code}: ${decodeError.message}` : decodeError.message);

@@ -46,7 +46,7 @@ reads use it as it is.
 | `--code as-is` | send nothing: run on whatever commit the copy is on (often older), not your files; stderr warns when it is not your HEAD |
 | `--code fresh` | throw away changes made there first |
 | `--clone` | the repository is missing there: clone it first |
-| `--no-code` | `daex shell` only: an empty folder for a command that needs no code |
+| `--no-code` | `daex shell` only: an empty folder for a command that needs no code (`-- <command>`, or `-c "<line>"` for shell syntax) |
 
 To use one of that machine's own lanes instead, `daex apple` and `daex android`
 take `--lane <lane there>`; `daex screen` and `daex app-control` refuse it.
@@ -64,6 +64,13 @@ Turn it off with `daex apple stop` or `daex android stop` (add `--machine
 `daex shell clean --machine <name>` deletes your code there and everything it
 held: its simulator session, emulator, screen and app. It names each folder it
 deleted (in every checkout of the repository there), or says nothing was there.
+
+A chat you started and that is done can leave code there too. Delete it by its
+id (`workCopy.laneId` in that chat's `--machine` answers):
+`daex shell clean remote-work-<id> --machine <name>`. Only that chat, a chat
+above it, or the person may. Work nobody pushed and a copy where a command still
+runs stay, each named with the reason, and the command exits 1. `--force`
+deletes unpushed work too.
 
 ## Limits
 

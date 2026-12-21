@@ -13,6 +13,7 @@ import {
   summarizeXcodebuildTestLog,
   testRunFailureReason,
 } from "./appleTestRun";
+import { parseXcresultTestSummary } from "./xcresultTestSummary";
 import { formatAppleTests } from "../../../../../ade-cli/src/cliAppleFormat";
 
 // `apple test` exits 1 exactly when this returns a reason: an agent reads the
@@ -188,5 +189,98 @@ describe("apple test pass/fail verdict", () => {
 
     // Completed runs (including `◇ Test run started.` headers) report null lastActiveTest.
     expect(parseLastActiveTest(`${stalledSwiftTestingLog}\n✔ Test "awaits StoreKit dialog" passed after 0.050 seconds.\n✔ Test run with 3 tests in 1 suite passed after 0.090 seconds.\n`)).toBeNull();
+  });
+
+  // Xcode 27.2 output, cut down. The restart line names no test, the last
+  // totals count nothing, and the bundle also blames `two(x:)`, which finished,
+  // recorded its place under other words, and ran again after the restart.
+  it("counts every crashed test as a failure and names it, from the bundle or from the log alone", () => {
+    const restart = "\nRestarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.\n";
+    const failsTwo = [
+      "◇ Test two(x:) started.",
+      "◇ Test case passing 1 argument x → 2 to two(x:) started.",
+      "✘ Test two(x:) recorded an issue with 1 argument x → 2 at GammaTests.swift:4:22: Expectation failed: x != 2",
+      "✘ Test two(x:) with 3 test cases failed after 0.003 seconds with 1 issue.",
+    ];
+    const log = [
+      "Test Suite 'All tests' started at 2026-12-20 21:05:07.792.",
+      "Test Case '-[AppTests.AlphaTests testPasses]' started.",
+      "Test Case '-[AppTests.AlphaTests testPasses]' passed (0.003 seconds).",
+      "Test Case '-[AppTests.AlphaTests testCrashes]' started.",
+      "AppTests/AlphaTests.swift:4: Fatal error: boom",
+      "2026-12-20 21:05:07.801459-0500 xctest[67920:58856431] AppTests/AlphaTests.swift:4: Fatal error: boom",
+      restart,
+      "Test Suite 'Selected tests' passed at 2026-12-20 21:05:21.548.",
+      "\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.002) seconds",
+      ...failsTwo,
+      '◇ Test "named crash" started.',
+      "AppTests/GammaTests.swift:5: Fatal error: boom 3",
+      restart,
+      ...failsTwo,
+      "Test Suite 'Selected tests' passed at 2026-12-20 21:05:24.848.",
+      "\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds",
+      "✔ Test run with 0 tests in 0 suites passed after 0.002 seconds.",
+      "Failing tests:",
+      "\tAlphaTests.testCrashes()",
+      "\t-[GammaTests two(x:)]",
+      "\tGammaTests.three()",
+      "\n** TEST FAILED **\n",
+    ].join("\n");
+    const failure = (id: string, testName: string, failureText: string, url = id) => ({
+      testName, targetName: "AppTests", failureText, testIdentifierString: id, testIdentifierURL: `test://com.apple.xcode/App/AppTests/${url}`,
+    });
+    const bundle = parseXcresultTestSummary(JSON.stringify({
+      result: "Failed", totalTestCount: 4, passedTests: 1, failedTests: 3, skippedTests: 0, expectedFailures: 0,
+      testFailures: [
+        failure("AlphaTests/testCrashes()", "testCrashes()", "Crash: xctest at static xctest.main()", "AlphaTests/testCrashes"),
+        failure("GammaTests/three()", "named crash", "Crash: xctest at specialized static Runner"),
+        failure("GammaTests/two(x:)", "two(x:)", "Crash: xctest at specialized static Runner"),
+      ],
+    }));
+    const run = { timedOut: false, timeoutMs: 60_000 };
+    const fromBundle = summarizeXcodebuildTestLog(log, run, bundle);
+    const fromLog = summarizeXcodebuildTestLog(log, run);
+    for (const result of [fromBundle, fromLog]) {
+      expect(result).toMatchObject({ testsExecuted: 4, testsFailed: 3, testsCrashed: 2, lastActiveTest: null });
+      expect(result.failures).toHaveLength(3);
+      expect(result.failures).toContainEqual(expect.objectContaining({ file: "GammaTests.swift", line: 4 }));
+      expect(testRunFailureReason(log, { ...run, ...result, exitCode: 65, buildOnly: false, onlyTesting: [] })).toBe("3 tests failed (2 crashed).");
+      expect(formatAppleTests({ passed: false, ...result })).toContain("4 run, 3 failed (2 crashed), 0 skipped");
+    }
+    expect(fromBundle.crashedTests).toEqual(["AppTests/AlphaTests/testCrashes", "AppTests/GammaTests/three()"]);
+    expect(fromLog.crashedTests).toEqual(["AppTests/AlphaTests/testCrashes", "named crash"]);
+
+    // xcodebuild can repeat a framework's line under its own name: still one test.
+    const repeated = `${log}\nTest case 'AlphaTests/testPasses()' passed on 'iPhone 17' (0.003 seconds)`;
+    expect(summarizeXcodebuildTestLog(repeated, run).testsExecuted).toBe(4);
+
+    // Two suites can share a test name, and Xcode can print no restart line:
+    // the one that passed does not hide the other one's crash.
+    const twins = ["◇ Test loads() started.", "✔ Test loads() passed after 0.001 seconds.", "◇ Test loads() started.", "AppTests/B.swift:3: Fatal error: boom"].join("\n");
+    const twinBundle = parseXcresultTestSummary(JSON.stringify({
+      result: "Failed", totalTestCount: 2, failedTests: 1, skippedTests: 0,
+      testFailures: [failure("B/loads()", "loads()", "Crash: xctest at boom")],
+    }));
+    expect(summarizeXcodebuildTestLog(twins, run, twinBundle).crashedTests).toEqual(["AppTests/B/loads()"]);
+
+    // Without a bundle, only what comes after the crash can say that the test finished.
+    const logOnly = (...lines: string[]) => summarizeXcodebuildTestLog(lines.join("\n"), run);
+    const [started, passed, , boom] = twins.split("\n") as [string, string, string, string];
+    const crashedOnce = { testsExecuted: 2, testsFailed: 1, crashedTests: ["loads()"] };
+    expect(logOnly(started, passed, started, boom, restart)).toMatchObject(crashedOnce);
+    expect(logOnly(started, boom, restart, started, passed, "Failing tests:", "\tA.loads()")).toMatchObject(crashedOnce);
+    expect(logOnly(started, boom, restart, "Test case 'A/loads()' passed on 'iPhone 17' (0.003 seconds)"))
+      .toMatchObject({ testsExecuted: 1, testsFailed: 0, crashedTests: [] });
+    // A test that crashed and then failed is one test with one failure.
+    const retried = logOnly(
+      "Test Case '-[AppTests.A testLoads]' started.", boom, restart,
+      "Test Case '-[AppTests.A testLoads]' started.", "/x/A.swift:9: error: -[AppTests.A testLoads] : no product",
+      "Test Case '-[AppTests.A testLoads]' failed (0.003 seconds).",
+    );
+    expect(retried).toMatchObject({ testsExecuted: 1, testsFailed: 1, crashedTests: ["AppTests/A/testLoads"] });
+    expect(retried.failures).toEqual([expect.objectContaining({ line: 9, message: `no product\n${boom}` })]);
+
+    // A build that failed leaves a bundle with no test in it: the log decides.
+    expect(parseXcresultTestSummary(JSON.stringify({ result: "unknown", totalTestCount: 0, failedTests: 0, testFailures: [] }))).toBeNull();
   });
 });

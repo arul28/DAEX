@@ -4068,8 +4068,9 @@ export type AgentChatRuntimeOwnerRef = {
 
 /**
  * Another machine this chat ran commands on (`ade shell start --machine`):
- * the project there and the shells it started. Live only, kept by the chat's
- * own brain; a restart forgets it.
+ * the project there and the shells it started. Kept by the chat's own brain
+ * and saved with the chat, so a restart still knows it; an agent CLI in a
+ * terminal has no saved chat, and its record is live only.
  */
 export type AgentChatRemoteWorkUse = {
   machineKey: string;
@@ -7177,6 +7178,14 @@ export const CHAT_REACTION_EMOJIS: readonly ChatReactionEmoji[] = [
 /** The CTO's set: the 7 original tapbacks (excluding 👎 and extra user-only emojis). */
 export const CTO_REACTION_EMOJIS = ["👍", "👀", "✅", "🎉", "❤️", "😂", "😢"] as const;
 export type CtoReactionEmoji = (typeof CTO_REACTION_EMOJIS)[number];
+
+/**
+ * 👀 promises an answer, so the turn goes on: what the look finds may follow
+ * in words. Every other reaction is the whole answer.
+ */
+export function ctoReactionEndsTurn(emoji: CtoReactionEmoji): boolean {
+  return emoji !== "👀";
+}
 
 export const CTO_REACTION_MEANINGS = Object.fromEntries(
   CTO_REACTION_EMOJIS.map((emoji) => [emoji, CHAT_REACTION_MEANINGS[emoji]]),

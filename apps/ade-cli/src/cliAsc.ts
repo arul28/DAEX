@@ -22,8 +22,10 @@ import {
   ascChildEnvWithLocalLogin,
   ascIsolationEnv,
   ascLocalLoginEnv,
+  ascWebSessionFailureHelp,
   readAllowLocalAscLogin,
   readAppStoreConnectCredentialHere,
+  readLocalAscWebSessionStatus,
   reclaimStaleAscTempDirs,
   stripAscEnvVars,
   terminateAndWaitChild,
@@ -438,6 +440,14 @@ export async function runAscCli(
       process.stderr.write(
         `${BRAND.NAME}: Local asc login is turned off on this computer (strict isolation). To let \`${BRAND.CLI} asc web\` use your ${hostWord} local asc login / Apple web session, enable "Use this ${hostWord} local asc login" in ${BRAND.NAME} Settings › Integrations › App Store Connect.\n`,
       );
+    }
+    // `asc web auth …` reports on its own sign-in; every other `web` command needs one.
+    const [, webSubcommand] = forwardedArgs.filter((arg) => !arg.startsWith("-"));
+    const needsWebSession = ascArgsUseWebSession(forwardedArgs) && webSubcommand !== "auth";
+    if (needsWebSession && allowLocalAscLogin && result.exitCode !== 0 && !interrupted) {
+      const status = await readLocalAscWebSessionStatus({ binaryPath, signal: skillsAbort.signal });
+      const help = ascWebSessionFailureHelp(status, { hasApiKey: here?.state === "ready" });
+      if (help) process.stderr.write(`${BRAND.NAME}: ${help}\n`);
     }
     return result;
   } finally {

@@ -103,7 +103,12 @@ product analytics and never goes to PostHog. The pieces:
   link pages (`/open`, `/pair`, `/invite`, `/device`).
 - **The web app** (`webclient/preConnectAnalytics.ts`): keeps `?daex_gr=` (or
   Gravity's raw parameters, for an ad that lands there) under its own consent
-  plus GPC and sends it as `unsafe_metadata.daex_gr` with the Clerk sign-up.
+  plus GPC and sends it as `unsafe_metadata.daex_gr` with the Clerk sign-up,
+  or in `signupOrigin` of a one-step GitHub sign-up, whose account the server
+  makes with the same metadata. Inside another app's browser, "Open in Chrome"
+  and "Copy link" carry the kept click (or `?daex_gm=0`, when this browser may
+  not measure), since the real browser has its own storage
+  (`webBrowserHandoffHref`); that browser applies its own consent and region.
 - **The account server** (`apps/account-directory/src/cloud/gravityAdvertiser.ts`):
   the Clerk webhook keeps a valid click in `ad_attributions` and reports
   `CompleteRegistration`; the first paid plan (`billing.ts` `applyAndAnnounce`)
@@ -236,6 +241,10 @@ them in PostHog and update this list in the same branch.
   for `is_internal` people, so DAEX's own accounts are never recorded. Its only
   use; do not repurpose it. The site's per-browser opt-out is
   `?ade_no_replay=1`.
+- **Feature flag `session-replay-ios-disabled`** (not created): the kill switch
+  for replay on iOS only (`SessionReplay.swift`). Create it as true to stop iOS
+  recording and leave desktop, web and site replay on. See
+  `docs/logging.md` › Session replay for when a phone reads it.
 - **Feature flag `surveys-real-users`**: false for `is_internal` people, so
   DAEX's own accounts never see an in-app survey (`surveyService.ts`). Its only
   use. It reads the person property, which the `Analytics reconcile` workflow

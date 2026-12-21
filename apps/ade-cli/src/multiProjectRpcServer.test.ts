@@ -1629,6 +1629,7 @@ describe("calls from another machine's agents", () => {
     peerDeviceId: string | null;
     initialize?: Record<string, unknown>;
     crossScopeChats?: Parameters<typeof createMultiProjectRpcRequestHandler>[0]["crossScopeChats"];
+    bridgeCall?: ReturnType<typeof vi.fn>;
   }) {
     const { projectRoot, registry } = createRegistry();
     const project = registry.add(projectRoot);
@@ -1644,8 +1645,10 @@ describe("calls from another machine's agents", () => {
         truncated: false,
       })),
     };
+    const scope = async () => ({ registryProjectId: project.projectId, record: project, runtime, dispose: vi.fn() });
     const scopeRegistry = {
-      get: vi.fn(async () => ({ registryProjectId: project.projectId, record: project, runtime, dispose: vi.fn() })),
+      get: vi.fn(scope),
+      getIfBooted: vi.fn(scope),
       dispose: vi.fn(),
       disposeAll: vi.fn(),
     } as unknown as ProjectScopeRegistry;
@@ -1654,7 +1657,7 @@ describe("calls from another machine's agents", () => {
       projectRegistry: registry,
       scopeRegistry,
       peerDeviceId: options.peerDeviceId,
-      agentMachineBridge: { call: vi.fn(), listMachines: vi.fn() },
+      agentMachineBridge: { call: (options.bridgeCall ?? vi.fn()) as never, listMachines: vi.fn() },
       crossScopeChats: options.crossScopeChats ?? null,
       getAccountUserId: () => "user-1",
     });
@@ -1776,6 +1779,61 @@ describe("calls from another machine's agents", () => {
     await expect(local.readTranscript("chat-1", 1)).rejects.toThrow(/must arrive over a paired connection/);
     expect(local.runtime.agentChatService.getChatTranscript).not.toHaveBeenCalled();
     local.handler.dispose();
+  });
+
+  it("deletes a chat's code on another machine by its id as that chat, and only for it, a chat above it, or the person", async () => {
+    const laneId = "remote-work-0a1b2c3d4e5f";
+    const parents: Record<string, string> = { below: "child", child: "middle", middle: "coordinator" };
+    const bridgeCall = vi.fn(async (_input: Record<string, unknown>) => ({ machine: { machineKey: "m-2", name: "Mac mini" }, project: null, result: null }));
+    const ask = async (identity: Record<string, unknown>, args: Record<string, unknown>) => {
+      const home = makeTarget({ peerDeviceId: null, initialize: { clientName: "ade-cli:1", identity }, bridgeCall });
+      home.runtime.agentChatService.findRemoteWorkCopyOwner = vi.fn(async (id: string) =>
+        id === laneId ? { sessionId: "child", machineKey: "m-2", machineName: "Mac mini" } : null);
+      home.runtime.agentChatService.getChatParentSessionId = vi.fn((id: string) => parents[id] ?? null);
+      home.runtime.agentChatService.permissionLevelOf = vi.fn(() => null);
+      home.runtime.agentChatService.remoteTurnIdOf = vi.fn(() => null);
+      await home.init;
+      try {
+        await home.handler({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "machines.call",
+          params: {
+            machine: "Mac mini",
+            scope: { kind: "anyProject" },
+            request: { method: "ade/actions/call", params: { name: "delete_remote_work_copy", arguments: args } },
+          },
+        });
+      } finally {
+        home.handler.dispose();
+      }
+    };
+
+    for (const identity of [
+      { role: "agent", chatSessionId: "child" },
+      { role: "agent", chatSessionId: "coordinator" },
+      { role: "cto" },
+    ]) {
+      bridgeCall.mockClear();
+      await ask(identity, { laneId });
+      // Sent as the owner's own release, so an older machine there deletes that chat's copy and no other.
+      expect(bridgeCall.mock.calls[0]?.[0]).toMatchObject({
+        caller: { chatSessionId: "child" },
+        params: { name: "release_remote_work_copy", arguments: { laneId, keepUnsynced: true } },
+      });
+    }
+
+    bridgeCall.mockClear();
+    for (const identity of [
+      { role: "agent", chatSessionId: "stranger" },
+      { role: "agent", chatSessionId: "below" },
+      { role: "agent", runId: "run-1" },
+    ]) {
+      await expect(ask(identity, { laneId, force: true })).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    }
+    // An id no chat here owns is never passed on: the machine there would delete the asker's own copy.
+    await expect(ask({ role: "agent", chatSessionId: "coordinator" }, { laneId: "remote-work-ffffffffffff" })).rejects.toThrow(/No chat open on this computer/);
+    expect(bridgeCall).not.toHaveBeenCalled();
   });
 
   it("does not relay a request that came from another machine on to a third", async () => {

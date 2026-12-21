@@ -29,7 +29,7 @@ jobs:
   build-and-test:
     concurrency:
       group: ios-main-build
-      cancel-in-progress: true
+      cancel-in-progress: false
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:
@@ -50,8 +50,7 @@ jobs:
 
   report:
     needs: [build-and-test]
-    # A run that did not build (gate said no, or it was cancelled) changes
-    # nothing in the issue.
+    # A run that was cancelled changes nothing in the issue.
     if: >-
       always() && github.ref == 'refs/heads/main'
       && (needs.build-and-test.result == 'success' || needs.build-and-test.result == 'failure')

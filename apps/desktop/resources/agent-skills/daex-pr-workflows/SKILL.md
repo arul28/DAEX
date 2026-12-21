@@ -188,6 +188,13 @@ daex prs reply <pr> --thread <id> --body "Fixed in <sha>. <what changed>"
 daex prs resolve-thread <pr> --thread <id>
 ```
 
+Every `daex prs` command that posts text takes `--body "<text>"` or
+`--body-file <path>` (`-` reads stdin), never both: `create`, `body`,
+`update-description`, `comment`, `comment-edit`, `reply`, `review-comment` and
+`review`. Use the
+file for more than one line, and always on Windows, where `daex.cmd` cuts an
+argument at its first line break.
+
 `prs comments` lists outdated open threads too (state `open (outdated)`):
 GitHub still counts them against "all conversations resolved", so resolve
 them as well. If it prints `REVIEW THREADS NOT READ`, GitHub refused the read

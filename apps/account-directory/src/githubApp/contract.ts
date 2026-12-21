@@ -161,6 +161,10 @@ export type GithubAppSignupMeta = {
   utmCampaign?: string | null;
   promoCode?: string | null;
   anonId?: string | null;
+  /** The kept Gravity ad click (`?daex_gr=` form), sent only under the web app's consent, GPC and region checks. */
+  gravity?: string | null;
+  /** The web app may report this sign-up to Gravity without a click (`daex_gm: "1"`), under the same checks. */
+  gravityMeasure?: boolean | null;
 };
 
 export type GithubAppAccountAuthStartRequest = {

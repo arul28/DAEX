@@ -44,6 +44,11 @@ daex browser open localhost:3000/login --isolated --text       # profile "defaul
 
 - Profiles are scoped per chat; repeat `--profile <name>` or pass `--tab <id>` to keep using that sign-in (`sign-in:` prints which profile a tab uses).
 - Close isolated tabs when done. Never use a headless or outside browser to get a separate sign-in.
+- **Cloud lanes (no DAEX Desktop on that machine):** an isolated tab still opens in the DAEX browser where the user sits. If that computer does not answer, the command is refused and is **not** moved to the lane's screen the way a normal `open` is. The lane screen has its own browser, already apart from the user's sign-ins, so use it for a test account:
+  ```bash
+  daex screen open http://localhost:3000/login --text    # then daex screen observe / click / type
+  ```
+  It has one sign-in per lane, not one per `--profile`: for a second account there, sign out first.
 
 ## 4. User's own browser (`attach` / `detach` — only on request)
 

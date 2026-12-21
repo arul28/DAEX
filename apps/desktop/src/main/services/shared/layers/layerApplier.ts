@@ -452,6 +452,24 @@ class LayerDownloadError extends Error {
   }
 }
 
+function isDownloadTimeoutError(error: unknown, signal: AbortSignal, depth = 0): boolean {
+  if (signal.aborted) return true;
+  if (depth >= 8) return false;
+  const rec = asRecord(error);
+  if (!rec) return false;
+  if (rec.name === "TimeoutError" || rec.name === "AbortError") return true;
+  if (
+    rec.code === "UND_ERR_CONNECT_TIMEOUT"
+    || rec.code === "UND_ERR_HEADERS_TIMEOUT"
+    || rec.code === "UND_ERR_BODY_TIMEOUT"
+    || rec.code === "ETIMEDOUT"
+  ) {
+    return true;
+  }
+  if (rec.cause && rec.cause !== error) return isDownloadTimeoutError(rec.cause, signal, depth + 1);
+  return false;
+}
+
 /**
  * Downloads `url` with a hard byte cap and timeout. Never sends credentials:
  * no auth headers, `credentials: "omit"`. Integrity comes from the caller's
@@ -462,6 +480,7 @@ async function fetchBoundedBytes(
   url: string,
   options: { maxBytes: number; timeoutMs: number; onBytes?: (delta: number) => void },
 ): Promise<Buffer> {
+  const timeoutSignal = AbortSignal.timeout(options.timeoutMs);
   let response: Response;
   try {
     response = await fetchImpl(url, {
@@ -470,10 +489,11 @@ async function fetchBoundedBytes(
       credentials: "omit",
       cache: "no-store",
       redirect: "follow",
-      signal: AbortSignal.timeout(options.timeoutMs),
+      signal: timeoutSignal,
     });
   } catch (error) {
-    throw new LayerDownloadError("network", error instanceof Error ? error.message : String(error));
+    const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+    throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
@@ -485,7 +505,13 @@ async function fetchBoundedBytes(
     throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
   }
   if (!response.body) {
-    const buffer = Buffer.from(await response.arrayBuffer());
+    let buffer: Buffer;
+    try {
+      buffer = Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+      throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
+    }
     if (buffer.length > options.maxBytes) throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
     options.onBytes?.(buffer.length);
     return buffer;
@@ -508,7 +534,8 @@ async function fetchBoundedBytes(
     }
   } catch (error) {
     if (error instanceof LayerDownloadError) throw error;
-    throw new LayerDownloadError("network", error instanceof Error ? error.message : String(error));
+    const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+    throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
   }
   return Buffer.concat(chunks, total);
 }

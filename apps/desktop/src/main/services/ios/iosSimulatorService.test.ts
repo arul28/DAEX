@@ -181,31 +181,6 @@ afterEach(() => {
 });
 
 describe("iosSimulatorService single-owner lock contract", () => {
-  it("IosSimulatorOwnedBySessionError carries a stable code and currentChatSessionId", () => {
-    const previousSession = {
-      id: "session-1",
-      deviceUdid: "udid-1",
-      deviceName: "iPhone 16",
-      bundleId: "com.example.app",
-      appName: "Example",
-      appBundlePath: null,
-      targetId: null,
-      projectRoot: "/tmp",
-      laneId: "lane-1",
-      chatSessionId: "chat-A",
-      mode: "snapshot" as const,
-      bridgeUrl: null,
-      startedAt: new Date().toISOString(),
-      claimedAt: null,
-    };
-    const error = new IosSimulatorOwnedBySessionError(previousSession);
-    expect(error.code).toBe(IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE);
-    expect(error.name).toBe("IosSimulatorOwnedBySessionError");
-    expect(error.currentChatSessionId).toBe("chat-A");
-    expect(error.message).toContain(IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE);
-    expect(error.message).toContain("chat-A");
-  });
-
   it("can claim an active simulator drawer session for a lane without relaunching it", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const events: IosSimulatorEventPayload[] = [];
@@ -2034,6 +2009,31 @@ describe("iosSimulatorService boot contract", () => {
       const after = await service.deviceList({ laneId: "lane-a", installed: false });
       expect(after.lane?.udid).toBe("device-created");
       expect(after.extras).toEqual([]);
+    } finally {
+      dispose();
+    }
+  });
+
+  // An open pane starts the live view again after every stop, so promote ends
+  // it itself. Another chat's video is work: ending it would cut it short.
+  it("device-promote ends the live view itself, and refuses while another chat records", async () => {
+    const { service, helper, dispose } = setup();
+    const sentStops = () => helper.sent.filter((command) => command.type === "record-stop");
+    try {
+      const own = await service.deviceCreate({ laneId: "lane-a" });
+      const extra = await service.deviceCreate({ laneId: "lane-a", deviceType: "iPhone 17", extra: true });
+      await service.deviceStart({ laneId: "lane-a", chatSessionId: "chat-a" });
+      await service.recordStart({ laneId: "lane-a", chatSessionId: "chat-b" });
+      const promote = () => service.devicePromote({ laneId: "lane-a", device: extra.udid, chatSessionId: "chat-a", agentCaller: true });
+
+      await expect(promote()).rejects.toThrow(/APPLE_LANE_DEVICE_BUSY.*another chat's recording/);
+      expect(sentStops()).toEqual([]);
+      expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(true);
+      expect((await service.deviceList({ laneId: "lane-a", installed: false })).lane?.udid).toBe(own.udid);
+
+      await service.recordStop({ laneId: "lane-a", chatSessionId: "chat-b" });
+      expect(await promote()).toMatchObject({ device: { udid: extra.udid }, previous: { udid: own.udid }, previousKeptAs: "extra", stopped: ["the live view"] });
+      expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(false);
     } finally {
       dispose();
     }

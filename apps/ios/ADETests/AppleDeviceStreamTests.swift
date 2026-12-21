@@ -1,3 +1,4 @@
+import OSLog
 import XCTest
 @testable import ADE
 
@@ -294,6 +295,54 @@ final class AppleDeviceStreamTests: XCTestCase {
     health.tick(now: start.addingTimeInterval(600))
     XCTAssertEqual(health.phase, .idle)
     XCTAssertNil(health.statusMessage)
+  }
+
+  @MainActor
+  func testStreamSessionPublishesOnlyOnVisibleHealthOrSizeChanges() {
+    let session = AppleStreamSession(
+      log: Logger(subsystem: "com.ade.ios.tests", category: "apple-stream"),
+      undecodableMessage: "undecodable",
+      watchesFrameStalls: true,
+      logsTapToFrame: false
+    )
+    var publishes = 0
+    session.onWillChange = { publishes += 1 }
+
+    let start = Date()
+    session.health.connecting()
+    XCTAssertEqual(publishes, 1)
+
+    // Opening the socket keeps `.connecting` and `sawFrame == false`.
+    session.health.socketOpened(at: start)
+    XCTAssertEqual(publishes, 1)
+
+    // First decoded frame flips `.connecting` -> `.streaming` (`sawFrame: true`).
+    session.health.frameDecoded(at: start.addingTimeInterval(0.016))
+    XCTAssertEqual(publishes, 2)
+
+    // Steady-state 60 fps decoding and 1 Hz watchdog ticks must emit zero
+    // viewer invalidations while phase and sawFrame stay unchanged.
+    for frame in 2...120 {
+      let now = start.addingTimeInterval(Double(frame) * (1.0 / 60.0))
+      session.health.frameDecoded(at: now)
+      _ = session.tickHealth(now: now)
+    }
+    XCTAssertEqual(publishes, 2)
+
+    // A real stall transition still notifies immediately.
+    let stalledAt = start.addingTimeInterval(2.0 + AppleStreamHealth.frameWatchdog + 0.5)
+    _ = session.tickHealth(now: stalledAt)
+    XCTAssertEqual(session.health.phase, .stalled)
+    XCTAssertEqual(publishes, 3)
+
+    // Identical pixel size does not publish; a changed size publishes once.
+    let initial = session.contentPixelSize
+    session.contentPixelSize = initial
+    XCTAssertEqual(publishes, 3)
+    session.contentPixelSize = CGSize(width: 1206, height: 2622)
+    XCTAssertEqual(publishes, 4)
+    session.contentPixelSize = CGSize(width: 1206, height: 2622)
+    XCTAssertEqual(publishes, 4)
   }
 
   // MARK: - Ticket URL resolution

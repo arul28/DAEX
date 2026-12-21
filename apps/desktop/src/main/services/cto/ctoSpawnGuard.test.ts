@@ -185,6 +185,7 @@ describe("CTO stall judge unattended circuit breaker", () => {
     const idle = new Date(Date.now() - 10 * 60_000).toISOString();
     const seeded = { sessionId: "worker", orchestrationParentSessionId: CTO, spawnKind: "subagent" } as AgentChatSessionSummary;
     let current = { ...seeded, spawnKind: "peer" } as AgentChatSessionSummary;
+    let runsElsewhere = false;
     const wakes: string[] = [];
     const host = createCtoStallJudgeHost({
       db, logger: { info() {}, warn() {} },
@@ -194,7 +195,7 @@ describe("CTO stall judge unattended circuit breaker", () => {
       sessionRow: () => ({ lastActivityAt: idle, startedAt: idle }) as ReturnType<CtoStallJudgeHostDeps["sessionRow"]>,
       summary: async () => current,
       prForLane: () => null, childReportDelivered: () => false,
-      ownedByAnotherBrain: () => false, ctoBusy: () => false,
+      idleStateUnknownHere: (id) => runsElsewhere && id === "worker", ctoBusy: () => false,
       defaultTitle: () => "Worker",
       wakeCto: async (id) => { wakes.push(id); },
     });
@@ -203,7 +204,12 @@ describe("CTO stall judge unattended circuit breaker", () => {
       current = { ...seeded, orchestrationParentSessionId: "other" };
       await host.judge.checkNow();
       expect(wakes).toEqual([]);
+      // Another brain runs the worker, or it moved: its idle time here says nothing.
       current = seeded;
+      runsElsewhere = true;
+      await host.judge.checkNow();
+      expect(wakes).toEqual([]);
+      runsElsewhere = false;
       await host.judge.checkNow();
       expect(wakes).toEqual([CTO]);
     } finally {

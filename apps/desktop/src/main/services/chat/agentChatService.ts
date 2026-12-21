@@ -382,6 +382,7 @@ import {
   MovedAwayChatError,
   type CrossMachineMoveLock,
 } from "../../../shared/crossMachineMoveLock";
+import { chatIdleStateUnknownHere } from "../../../shared/chatWait";
 import { isUserOnlyConsentCard, USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
 import { CONNECT_METHOD_QUESTION_ID, connectMethod, connectProviderSpec, isSelfRunConnectMethod, readIntegrationConnectRequestCard } from "../../../shared/integrationConnect";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
@@ -559,6 +560,7 @@ import { foldsCase } from "../../../shared/pathCase";
 import { createParentWakeBatcher } from "./parentWakeBatcher";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
 import { createPersistedRateWindow } from "../shared/persistedRateWindow";
+import { withDeadline } from "../shared/withTimeout";
 import { uncachedInputTokens } from "../usage/tokenSplit";
 import { setBounded } from "../../../shared/boundedMap";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
@@ -1168,6 +1170,7 @@ import {
   CLAUDE_ROOT_FULL_ACCESS_NOTICE_STATUS,
   CTO_INTERIM_REPLY_ID_PREFIX,
   CTO_REACTION_EMOJIS,
+  ctoReactionEndsTurn,
   CHAT_REACTION_EMOJIS,
   isCtoReactionEmoji,
   normalizeChatReactionEmoji,
@@ -8253,6 +8256,16 @@ const CODEX_STALL_RECONCILE_TIMEOUT_MS = 10_000;
 const CODEX_INTERRUPT_REQUEST_TIMEOUT_MS = 2_500;
 const CODEX_SUBAGENT_INTERRUPT_FALLBACK_MS = 1_000;
 const CODEX_ARCHIVE_REQUEST_TIMEOUT_MS = 3_000;
+/** The longest a chat delete waits for one of its steps (`awaitDeleteStep`). */
+const DELETE_STEP_TIMEOUT_MS = 10_000;
+/** How long Claude gets to confirm it dropped a schedule (its CronDelete). */
+const CLAUDE_SCHEDULE_CANCEL_CONFIRM_MS = 30_000;
+/** That, plus the wake that asks for it. */
+const DELETE_SCHEDULE_CANCEL_TIMEOUT_MS = CLAUDE_SCHEDULE_CANCEL_CONFIRM_MS + 15_000;
+/** Past the sum of a provider's own interrupt, archive and close limits. */
+const DELETE_DISPOSE_TIMEOUT_MS = 60_000;
+/** Long: the transcript is the chat's history, and only a disk that stopped answering takes this. */
+const DELETE_TRANSCRIPT_FLUSH_TIMEOUT_MS = 30_000;
 /** OpenCode session ids carry the `ses_` prefix its identifier scheme assigns. */
 const OPENCODE_SESSION_ID_PATTERN = /^ses_[A-Za-z0-9]+$/;
 
@@ -84125,9 +84138,7 @@ export function createAgentChatService(args: {
       emoji: args.emoji,
       ...(turn.turnId ? { turnId: turn.turnId } : {}),
     });
-    // 👀 promises an answer, so the turn goes on: what the look finds may
-    // follow in words. Every other reaction is the whole answer.
-    if (args.emoji !== "👀") endCtoTurnWithoutText(turn.managed, turn.turnId);
+    if (ctoReactionEndsTurn(args.emoji)) endCtoTurnWithoutText(turn.managed, turn.turnId);
     return { reacted: true };
   };
 
@@ -91308,6 +91319,11 @@ export function createAgentChatService(args: {
   /** Another live brain runs the chat; a CLI's terminal is claimed by the runtime that runs its PTY, not by a chat runtime claim. */
   const chatOwnedByAnotherBrain = (sessionId: string): boolean =>
     liveForeignChatRuntimeOwner(sessionId) != null || agentCliOwnedByAnotherRuntime(sessionId);
+  /** `chatIdleStateUnknownHere` by id, without building the chat's summary. */
+  const idleStateUnknownHere = (sessionId: string): boolean => chatIdleStateUnknownHere({
+    ownedElsewhere: chatOwnedByAnotherBrain(sessionId) ? true : null,
+    crossMachineHandoff: readCrossMachineMove(sessionId)?.record,
+  });
   const chatWaitRegistry = createChatWaitRegistry({
     logger,
     db: db ?? null,
@@ -91529,7 +91545,7 @@ export function createAgentChatService(args: {
       listChats: () => listSessions(undefined, { includeIdentity: false, includeArchived: false }),
       // This scout's threads only, newest first (`listBotSessions`).
       listCtoChats: () => listBotSessions(key || null),
-      ownedByAnotherBrain: (sessionId) => chatOwnedByAnotherBrain(sessionId),
+      idleStateUnknownHere: (sessionId) => idleStateUnknownHere(sessionId),
       prForLane: (laneId) => prService?.getForLane(laneId) ?? null,
       childReportDelivered: ctoChildReportDeliveredHere,
       isChildReportHeld: (ctoSessionId, childSessionId) =>
@@ -91560,7 +91576,7 @@ export function createAgentChatService(args: {
       laneOfChat: (sessionId) => managedSessions.get(sessionId)?.session.laneId,
       isCtoSession: isAnyScoutThread,
       ctoBusy: ctoThreadBusy,
-      ownedByAnotherBrain: (sessionId) => chatOwnedByAnotherBrain(sessionId),
+      idleStateUnknownHere: (sessionId) => idleStateUnknownHere(sessionId),
       wakeCto: async (ctoSessionId, text) => {
         await messageSession({
           sessionId: ctoSessionId,
@@ -93383,7 +93399,7 @@ export function createAgentChatService(args: {
       };
     }
 
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + CLAUDE_SCHEDULE_CANCEL_CONFIRM_MS;
     while (Date.now() < deadline) {
       const providerCurrent = currentRecords(confirmedOwnerSchedules);
       if (providerCurrent.every((schedule) => schedule.status === "cancelled")) {
@@ -98831,13 +98847,35 @@ export function createAgentChatService(args: {
     logger,
   });
 
+  /**
+   * One wait of a chat delete, bounded: a provider, store or disk that never
+   * answers must not leave the delete, and whoever asked for it, waiting
+   * forever. The step goes on by itself and the delete goes on without it. A
+   * step that fails still throws.
+   */
+  const awaitDeleteStep = async <T,>(
+    sessionId: string,
+    step: string,
+    work: Promise<T>,
+    timeoutMs: number = DELETE_STEP_TIMEOUT_MS,
+  ): Promise<{ finished: true; value: T } | { finished: false }> => {
+    const timedOut = new Error(`The ${step} step did not finish within ${timeoutMs}ms.`);
+    try {
+      return { finished: true, value: await withDeadline(work, timeoutMs, () => timedOut) };
+    } catch (error) {
+      if (error !== timedOut) throw error;
+      logger.warn("agent_chat.delete_step_timed_out", { sessionId, step, timeoutMs });
+      return { finished: false };
+    }
+  };
+
   /** Scheduled work aimed at a session that is going away goes with it. */
   const cancelScheduledWorkFor = async (sessionId: string): Promise<void> => {
-    await scheduledWorkReady;
+    await awaitDeleteStep(sessionId, "scheduled_work_ready", scheduledWorkReady);
     if (!scheduledWorkScheduler) return;
-    await Promise.all(
+    await awaitDeleteStep(sessionId, "scheduled_work_cancel", Promise.all(
       scheduledWorkScheduler.list(sessionId).map((schedule) => scheduledWorkScheduler!.cancel(schedule.id)),
-    ).catch((error: unknown) => {
+    )).catch((error: unknown) => {
       logger.warn("agent_chat.scheduled_work_cancel_failed", { sessionId, error: getErrorMessage(error) });
     });
   };
@@ -98976,9 +99014,11 @@ export function createAgentChatService(args: {
       }
     }
     clearMirroredChildCardsOnDelete(trimmedSessionId, deletedChat.parentSessionId);
-    const automationRunId = managedSessions.get(trimmedSessionId)?.session.automationRunId
-      ?? (await getSessionSummary(trimmedSessionId))?.automationRunId
-      ?? null;
+    let automationRunId = managedSessions.get(trimmedSessionId)?.session.automationRunId ?? null;
+    if (!automationRunId) {
+      const summary = await awaitDeleteStep(trimmedSessionId, "summary", getSessionSummary(trimmedSessionId));
+      automationRunId = summary.finished ? summary.value?.automationRunId ?? null : null;
+    }
     try {
       getAutomationService?.()?.cancelRunForDeletedChat({
         sessionId: trimmedSessionId,
@@ -99005,14 +99045,21 @@ export function createAgentChatService(args: {
       crossMachineSource.writeMove(trimmedSessionId, null);
     }
 
-    await scheduledWorkReady;
+    await awaitDeleteStep(trimmedSessionId, "scheduled_work_ready", scheduledWorkReady);
     if (scheduledWorkScheduler) {
       const providerSchedules = scheduledWorkScheduler.list(trimmedSessionId).filter((schedule) =>
         schedule.provider === "claude"
         && schedule.status !== "done"
         && schedule.status !== "cancelled");
       try {
-        await requestClaudeScheduledWorkCancellation(providerSchedules, { awaitConfirmation: true });
+        // The wake that asks Claude can wait on a turn start that never settles.
+        // Left behind, it finds no chat to send to once the row is gone.
+        await awaitDeleteStep(
+          trimmedSessionId,
+          "provider_schedule_cancel",
+          requestClaudeScheduledWorkCancellation(providerSchedules, { awaitConfirmation: true }),
+          DELETE_SCHEDULE_CANCEL_TIMEOUT_MS,
+        );
       } catch (error) {
         logger.warn("agent_chat.scheduled_work_cancel_before_delete_failed", {
           sessionId: trimmedSessionId,
@@ -99024,6 +99071,7 @@ export function createAgentChatService(args: {
     // A side chat goes with its main chat, and a main chat stops pointing at a
     // side chat that is deleted.
     const sideLineage = sideChatLineageOf(trimmedSessionId);
+    // This same delete, so each of its waits is bounded too.
     await deleteSideChatOf(trimmedSessionId);
     forgetSideChatForwardedTurnsOf(trimmedSessionId);
     const sideParentId = sideLineage?.sideChatParentSessionId?.trim();
@@ -99076,15 +99124,11 @@ export function createAgentChatService(args: {
       tombstoned.deleted = true;
     }
 
-    if (scheduledWorkScheduler) {
-      await Promise.all(
-        scheduledWorkScheduler.list(trimmedSessionId).map((schedule) =>
-          scheduledWorkScheduler!.cancel(schedule.id)),
-      );
-    }
+    await cancelScheduledWorkFor(trimmedSessionId);
 
     if (existing.status === "running") {
-      await dispose({ sessionId: trimmedSessionId });
+      // Past the limit, `teardownRuntime` below stops what is still running.
+      await awaitDeleteStep(trimmedSessionId, "dispose", dispose({ sessionId: trimmedSessionId }), DELETE_DISPOSE_TIMEOUT_MS);
     }
 
     const current = sessionService.get(trimmedSessionId);
@@ -99093,6 +99137,8 @@ export function createAgentChatService(args: {
     rejectActiveSessionTurnCollector(trimmedSessionId, `Chat session '${trimmedSessionId}' was deleted.`);
 
     const managed = managedSessions.get(trimmedSessionId);
+    /** The write of its last lines, when it outlasted the wait. */
+    let lateTranscriptFlush: Promise<void> | null = null;
     if (managed) {
       // Resolve any outstanding input waiters (plan approvals, questions, etc.)
       // so callers awaiting them unblock with a cancellation instead of hanging
@@ -99105,7 +99151,9 @@ export function createAgentChatService(args: {
       managed.closed = true;
       managed.endedNotified = true;
       clearSubagentSnapshots(trimmedSessionId);
-      await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${trimmedSessionId}.jsonl`));
+      const transcriptFlush = flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${trimmedSessionId}.jsonl`));
+      const flushed = await awaitDeleteStep(trimmedSessionId, "transcript_flush", transcriptFlush, DELETE_TRANSCRIPT_FLUSH_TIMEOUT_MS);
+      if (!flushed.finished) lateTranscriptFlush = transcriptFlush;
       teardownRuntime(managed, "ended_session");
       managedSessions.delete(trimmedSessionId);
       clearAcceptedStartWatch(trimmedSessionId);
@@ -99137,19 +99185,6 @@ export function createAgentChatService(args: {
 
     const persistedMetadataPath = metadataPathFor(trimmedSessionId);
     const recoverable = rememberDeletedChat(current, deletedManaged ?? null, persistedMetadataPath, deleteOptions.remember === true);
-    let keepFailed = false;
-    if (recoverable) {
-      // Recently deleted lists it: DAEX's record and transcript, the chat's
-      // only full history, move to the kept folder so a reopen shows it as it
-      // was. A failed move (a full disk) leaves them where they are, as a
-      // lane delete does: removing them below would lose that history.
-      try {
-        keepDeletedChatFiles(layout, trimmedSessionId);
-      } catch (error) {
-        keepFailed = true;
-        logger.warn("agent_chat.deleted_chat_files_keep_failed", { sessionId: trimmedSessionId, error: getErrorMessage(error) });
-      }
-    }
     const dedicatedTranscriptPath = path.join(chatTranscriptsDir, `${trimmedSessionId}.jsonl`);
     const transcriptPaths = new Set<string>([
       persistedMetadataPath,
@@ -99158,10 +99193,29 @@ export function createAgentChatService(args: {
       current.transcriptPath,
     ]);
     forgetPersistedStateCaches(persistedMetadataPath);
-    if (!keepFailed) {
-      for (const filePath of transcriptPaths) {
-        deletePersistedChatFile(filePath);
+    const keepOrRemoveFiles = (): void => {
+      // Recently deleted lists it: DAEX's record and transcript, the chat's
+      // only full history, move to the kept folder so a reopen shows it as it
+      // was. A failed move (a full disk) leaves them where they are, as a
+      // lane delete does: removing them below would lose that history.
+      if (recoverable) {
+        try {
+          keepDeletedChatFiles(layout, trimmedSessionId);
+        } catch (error) {
+          logger.warn("agent_chat.deleted_chat_files_keep_failed", { sessionId: trimmedSessionId, error: getErrorMessage(error) });
+          return;
+        }
       }
+      for (const filePath of transcriptPaths) deletePersistedChatFile(filePath);
+    };
+    // A late write still adds the last lines: a history to keep moves once it
+    // has them, and one to remove is removed again after the write remade it.
+    if (!lateTranscriptFlush || !recoverable) keepOrRemoveFiles();
+    if (lateTranscriptFlush) {
+      const finish = (): void => {
+        if (!sessionService.get(trimmedSessionId)) keepOrRemoveFiles();
+      };
+      void lateTranscriptFlush.then(finish, finish);
     }
     mcpApps.deleteSession(trimmedSessionId);
     generatedMedia.deleteSession(trimmedSessionId);
@@ -108143,6 +108197,36 @@ ${schedule.prompt}`
   };
 
   /**
+   * The chat (or agent CLI) of this project whose code another machine keeps
+   * under `laneId` (`remote-work-…`), by the id that machine gave with its
+   * answers. Records in memory first, then each saved chat, newest first, in
+   * steps: a project can have thousands of chats, and the brain answers others
+   * meanwhile. Null when none of them has it (never used, or already deleted).
+   */
+  const findRemoteWorkCopyOwner = async (laneId: string): Promise<{ sessionId: string; machineName: string } | null> => {
+    const wanted = laneId.trim();
+    if (!wanted) return null;
+    const checked = new Set<string>();
+    const check = (sessionId: string) => {
+      if (checked.has(sessionId)) return null;
+      checked.add(sessionId);
+      const use = remoteWorkUsesFor(sessionId).find((entry) => entry.workCopyLaneId === wanted);
+      return use ? { sessionId, machineName: use.machineName } : null;
+    };
+    for (const sessionId of [...remoteWorkBySession.keys()]) {
+      const found = check(sessionId);
+      if (found) return found;
+    }
+    const rows = sessionService.list({ limit: null, toolTypes: CHAT_SESSION_TOOL_TYPES });
+    for (const [index, row] of rows.entries()) {
+      if (index > 0 && index % 25 === 0) await new Promise<void>((resolve) => { setImmediate(resolve); });
+      const found = check(row.id);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  /**
    * This chat was archived or deleted: ask each machine it worked on, now, to
    * remove what it added there (`onRemoteWorkChatEnded`, never awaited). One
    * request per machine: the release there covers every checkout. Either way
@@ -108883,6 +108967,7 @@ ${schedule.prompt}`
     unarchiveSession,
     noteRemoteWork,
     noteRemoteWorkCleaned,
+    findRemoteWorkCopyOwner,
     releaseRemoteWorkForLane,
     publishToolUse,
     toolCallerIsAmbiguous,

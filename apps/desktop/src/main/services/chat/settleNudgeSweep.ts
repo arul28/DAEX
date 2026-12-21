@@ -1,3 +1,4 @@
+import { chatIdleStateUnknownHere } from "../../../shared/chatWait";
 import type { AgentChatSessionSummary, AgentChatTranscriptEntry } from "../../../shared/types/chat";
 import type { JevService } from "../jev/jevService";
 import type { TerminalSessionSummary } from "../../../shared/types/sessions";
@@ -117,7 +118,7 @@ function chatCanBeJudged(chat: AgentChatSessionSummary): boolean {
     && (chat.activeBackgroundTaskCount ?? 0) <= 0
     && totalBackgroundWork(chat.backgroundWork) === 0
     && !chat.activePrWatch
-    && chat.runtimeOwnedElsewhere == null;
+    && !chatIdleStateUnknownHere(chat);
 }
 
 export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
@@ -203,8 +204,9 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
       const turnId = showableVerdictTurnId(session);
       if (!turnId) continue;
       try {
-        // The setting is this machine's: a chat another machine runs keeps
-        // the verdict that machine wrote.
+        // The setting is this machine's: a chat another brain runs keeps the
+        // verdict that brain wrote. A moved chat's copy here has no other
+        // writer (the chat there is a new row), so its verdict is hidden too.
         const chat = await deps.agentChatService.getSessionSummary(session.id);
         if (!chat || chat.runtimeOwnedElsewhere != null) continue;
         deps.sessionService.setSettleNudgeVerdict({

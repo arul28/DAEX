@@ -33,10 +33,23 @@ function str(value: unknown): string | null {
  * The chat continues on another machine, or is being moved there: this copy's
  * status stopped at the move and says nothing about where the chat is now.
  */
-function movingOrMovedAway(summary: SummaryLike): boolean {
+function movingOrMovedAway(summary: { crossMachineHandoff?: unknown }): boolean {
   const record = summary.crossMachineHandoff;
   if (!record || typeof record !== "object") return false;
   return crossMachineMoveHoldsDelivery(record as AgentChatCrossMachineHandoffRecord);
+}
+
+/**
+ * This brain cannot tell whether the chat is idle. Another live brain runs it
+ * (`runtimeOwnedElsewhere` on a chat summary, `ownedElsewhere` on a turn
+ * status), so a working chat reads "idle" here; or it moved to another machine
+ * (or is moving now), so its copy here froze at the move. The one check for
+ * what acts by itself on an idle chat: a wait, and the stall and settle nudges.
+ */
+export function chatIdleStateUnknownHere(
+  summary: { runtimeOwnedElsewhere?: unknown; ownedElsewhere?: unknown; crossMachineHandoff?: unknown },
+): boolean {
+  return summary.runtimeOwnedElsewhere != null || summary.ownedElsewhere != null || movingOrMovedAway(summary);
 }
 
 export function chatWaitTargetMatches(summary: SummaryLike, waitFor: ChatWaitTarget): boolean {
@@ -47,12 +60,9 @@ export function chatWaitTargetMatches(summary: SummaryLike, waitFor: ChatWaitTar
     ? summary.cliSession as SummaryLike
     : null;
   const cliStatus = str(cliSession?.status);
-  // Another live brain runs this chat, and the answering brain cannot see its
-  // turn: its "idle" is a guess, and acting on it is how a caller sent into a
-  // running chat. Only the shared row's end is a fact here. A chat moved to
-  // another machine is the same: its frozen copy here read as "idle" while
-  // the chat kept working there.
-  if (summary.runtimeOwnedElsewhere != null || summary.ownedElsewhere != null || movingOrMovedAway(summary)) {
+  // Its "idle" would be a guess, and acting on it is how a caller sent into a
+  // running chat. Only the shared row's end is a fact here.
+  if (chatIdleStateUnknownHere(summary)) {
     return waitFor === "terminal" && summary.endedAt != null;
   }
   if (waitFor === "idle") return status === "idle" || phase === "idle";
