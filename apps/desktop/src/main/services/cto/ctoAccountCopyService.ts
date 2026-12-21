@@ -397,6 +397,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   const carriedRoutinesPath = path.join(ctoDir, "carried-routines.json");
   /** The last copy from another machine this one took: its owner and when it was saved. */
   const takenCopyPath = path.join(ctoDir, "account-copy-taken.json");
+  type RecoveryProgress = { savedAt: string; owner: string; completed: string[] };
   const recoveryPath = path.join(ctoDir, "account-copy-recovery.json");
   let recoveryHeld = false;
   let reportedHold = false;
@@ -600,7 +601,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
    * Clearing notes, rules or work in the editor writes an empty file. Losing
    * the files is different. Never replace surviving edits with an older copy.
    */
-  const memoryLoss = (copy: CtoAccountCopy, local: CtoAccountCopy): "empty" | "partial" | "conversation" | null => {
+  const memoryLoss = (copy: CtoAccountCopy, local: CtoAccountCopy): "empty" | "partial" | "resume" | null => {
     const expected: Array<[string, boolean]> = [
       ["MEMORY.md", Boolean(copy.projectNotes.trim() && !local.projectNotes.trim())],
       ["RULES.md", Boolean(copy.rules?.trim() && !local.rules?.trim())],
@@ -611,9 +612,9 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     ];
     const present = (name: string) => fs.statSync(path.join(ctoDir, name), { throwIfNoEntry: false }) != null;
     if (fs.statSync(recoveryPath, { throwIfNoEntry: false })) {
-      const pending = readJson<{ savedAt: string; owner: string; conversation?: boolean }>(recoveryPath);
-      return pending?.conversation && pending.savedAt === copy.savedAt && pending.owner === copy.ownerDeviceId
-        ? "conversation" : "partial";
+      const pending = readJson<RecoveryProgress>(recoveryPath);
+      return Array.isArray(pending?.completed) && pending.savedAt === copy.savedAt && pending.owner === copy.ownerDeviceId
+        ? "resume" : "partial";
     }
     // A read error can also present as empty text. An intentional clear
     // writes an empty file, whereas an unreadable file must hold the save.
@@ -689,13 +690,11 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
           || current.copy?.savedAt !== existing.copy.savedAt || current.copy.ownerDeviceId !== existing.copy.ownerDeviceId) return;
         // A failed restore can leave files behind. Keep saves blocked across
         // restarts until the whole restore succeeds, including the conversation.
-        if (loss === "conversation") {
-          // Retry only the import. Local notes may have changed since the first attempt.
-          if (!(await finishRestore(existing.copy, home))) return hold("interrupted");
-        } else {
-          writeJson(recoveryPath, { savedAt: existing.copy.savedAt, owner: self });
-          if (!(await restore(existing.copy, home, null, true))) return hold("interrupted");
-        }
+        const progress = loss === "resume" ? readJson<RecoveryProgress>(recoveryPath)
+          : { savedAt: existing.copy.savedAt, owner: existing.copy.ownerDeviceId, completed: [] };
+        if (!progress || progress.owner !== existing.copy.ownerDeviceId || progress.savedAt !== existing.copy.savedAt) return hold("partial");
+        if (loss === "empty") writeJson(recoveryPath, progress);
+        if (!(await restore(existing.copy, home, null, progress))) return hold("interrupted");
         fs.rmSync(recoveryPath, { force: true });
         recoveryHeld = reportedHold = false;
         args.onRecovery?.("completed");
@@ -902,8 +901,17 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     copy: CtoAccountCopy,
     home: CtoHomeMachineRecord | null,
     fromHome?: CtoAdoptFromHomeHint | null,
-    recovering = false,
+    progress?: RecoveryProgress,
   ): Promise<CtoConversationImportResult | null> => {
+    // A reset may be interrupted between any two file writes. Resume only
+    // missing steps so an edit made during the interruption survives.
+    const done = (step: string) => progress?.completed.includes(step);
+    const markDone = (step: string) => {
+      if (!progress) return;
+      progress.completed.push(step);
+      writeJson(recoveryPath, progress);
+    };
+    if (done("memory")) return finishRestore(copy, home, fromHome);
     // The backups travel as the CTO chat's fallback chain; a copy from an
     // older build carries its backup list instead, which becomes that chain.
     const { fallbackModels: legacyBackups, ...portable } = copy.identity;
@@ -916,9 +924,10 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     if (identity.modelPreferences && localPrefs?.instanceId && localPrefs.provider === identity.modelPreferences.provider) {
       identity.modelPreferences = { ...identity.modelPreferences, instanceId: localPrefs.instanceId };
     }
-    if (Object.keys(identity).length) {
+    if (Object.keys(identity).length && !done("identity")) {
       try {
         args.ctoState.updateIdentity(identity);
+        markDone("identity");
       } catch (error) {
         logger.warn("cto.account_copy_identity_failed", { error: error instanceof Error ? error.message : String(error) });
         // Not taken without its main model: the staged chain is checked
@@ -928,9 +937,10 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     }
     // The chain is staged only once the main model it is checked against is
     // saved: an adoption between the two would read the old main model.
-    if (carriedChain) {
+    if (carriedChain && !done("chain")) {
       try {
         args.ctoState.setPendingFallbackChain(carriedChain);
+        markDone("chain");
       } catch (error) {
         logger.warn("cto.account_copy_fallback_chain_failed", { error: error instanceof Error ? error.message : String(error) });
         // Not taken without its chain: the next try restores the same copy.
@@ -952,11 +962,15 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       ["rules", () => { if (copy.rules !== undefined) args.ctoMemory.writeNotes("rules", copy.rules); }],
       ["skills", () => {
         if (!copy.skills || !skillsTravel()) return;
-        const keep = new Set(copy.skills.map((skill) => skill.name));
-        for (const local of args.ctoMemory.listSkills()) {
-          if (!keep.has(local.name)) args.ctoMemory.deleteSkillAsPerson(local.name);
+        const local = args.ctoMemory.listSkills();
+        if (!progress) {
+          const keep = new Set(copy.skills.map((skill) => skill.name));
+          for (const skill of local) if (!keep.has(skill.name)) args.ctoMemory.deleteSkillAsPerson(skill.name);
         }
-        for (const skill of copy.skills) args.ctoMemory.writeSkillText({ name: skill.name, text: skill.text });
+        for (const skill of copy.skills) {
+          if (progress && local.some((item) => item.name === skill.name)) continue;
+          args.ctoMemory.writeSkillText({ name: skill.name, text: skill.text });
+        }
       }],
       // After the rules and skills: writing those forgives undone entries
       // they match, and the copy's list is the one that holds.
@@ -967,10 +981,17 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       // after a restore without it would put this machine's story in the account.
       ["story", () => args.ctoMemory.writeStory?.(storyAfterMove(copy, new Date(now()).toISOString()))],
     ];
+    const files: Record<string, string> = {
+      project_notes: "MEMORY.md", open_work: "open-work.json", rules: "RULES.md",
+      story: "story.json", undone: "learning/undone.json",
+    };
     let complete = true;
     for (const [step, run] of steps) {
+      if (done(step)) continue;
       try {
-        run();
+        // A write could have landed just before the marker update failed.
+        if (!progress || !files[step] || !fs.statSync(path.join(ctoDir, files[step]), { throwIfNoEntry: false })) run();
+        markDone(step);
       } catch (error) {
         complete = false;
         logger.warn("cto.account_copy_restore_step_failed", { step, error: error instanceof Error ? error.message : String(error) });
@@ -988,7 +1009,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       tail: copy.tail,
     });
     writeJson(carriedRoutinesPath, { routines: copy.routines });
-    if (recovering) writeJson(recoveryPath, { savedAt: copy.savedAt, owner: copy.ownerDeviceId, conversation: true });
+    markDone("memory");
     return finishRestore(copy, home, fromHome);
   };
 

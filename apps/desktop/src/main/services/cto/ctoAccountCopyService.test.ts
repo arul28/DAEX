@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CTO_ACCOUNT_COPY_VAULT_KIND, CTO_ACCOUNT_COPY_VAULT_KEY } from "../../../shared/ctoAccountCopy";
 import { CTO_HOME_SETTING_KEY, type CtoHomeMachineRecord } from "../../../shared/ctoHomeMachine";
 import { ACCOUNT_VAULT_NO_REVISION } from "../../../shared/types/accountVault";
@@ -149,6 +149,7 @@ describe("ctoAccountCopyService across machines", () => {
     const original = createMachine("device-a", account);
     account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, homeOn(original.deviceId));
     original.memory.writeNotes("project", "- Original note");
+    original.memory.trackWork("Restore the list");
     original.sources.sourceChat = { sessionId: "old" };
     original.sources.tail = "Original tail";
     await original.service.save("turn_ended");
@@ -171,10 +172,13 @@ describe("ctoAccountCopyService across machines", () => {
       },
       onRecovery: (outcome) => { outcomes.push(outcome); },
     });
+    vi.spyOn(rebuilt.memory, "replaceOpenWorkText").mockImplementationOnce(() => { throw new Error("file locked"); });
     await rebuilt.service.save("session_ready");
     expect(rebuilt.service.isTakenForCurrentHome()).toBe(false);
+    expect(rebuilt.memory.readOpenWorkText()).toBeNull();
     rebuilt.memory.writeNotes("project", "- Edited during outage");
     await rebuilt.service.save("turn_ended");
+    expect(rebuilt.memory.readOpenWorkText()).toContain("Restore the list");
     expect(account.copy()).toEqual(saved);
     ready = true;
     await rebuilt.service.save("turn_ended");
