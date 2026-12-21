@@ -646,7 +646,10 @@ struct WorkPendingSettingsChip: View {
 struct WorkModelUpgradeStrip: View {
   let upgrade: WorkModelUpgrade
   var isBusy = false
-  var losesFast = false
+  /// The composer has Fast on now.
+  var fastOn = false
+  /// The chat's provider, for the Fast lookups.
+  var provider = ""
   let onSwitch: () -> Void
   let onDismiss: () -> Void
 
@@ -654,6 +657,12 @@ struct WorkModelUpgradeStrip: View {
   static let height: CGFloat = 34
 
   private var tint: Color { providerTint(upgrade.brand) }
+
+  private var losesFast: Bool {
+    fastOn
+      && workComposerSupportsFastMode(modelId: upgrade.fromModelId, provider: provider)
+      && !workComposerSupportsFastMode(modelId: upgrade.toModelId, provider: provider)
+  }
 
   var body: some View {
     HStack(spacing: 8) {
@@ -671,7 +680,7 @@ struct WorkModelUpgradeStrip: View {
           Text(upgrade.toName).fontWeight(.semibold).foregroundStyle(ADEColor.textPrimary)
           Text(losesFast ? ", without Fast." : ".").foregroundStyle(ADEColor.textSecondary)
         }
-        Text("\(upgrade.toName) is out")
+        Text("\(upgrade.toName) is out\(losesFast ? ", without Fast" : "")")
           .foregroundStyle(ADEColor.textSecondary)
           .truncationMode(.tail)
       }

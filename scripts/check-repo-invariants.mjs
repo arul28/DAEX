@@ -960,7 +960,10 @@ export function checkClaudeSdkVersionFallback(root = DEFAULT_ROOT) {
   const pin = JSON.parse(fs.readFileSync(pkgPath, "utf8")).dependencies?.["@anthropic-ai/claude-agent-sdk"];
   const body = fs.readFileSync(srcPath, "utf8").split("function resolveClaudeAgentSdkVersion(")[1]?.split("\n}")[0] ?? "";
   const fallback = body.match(/return "([^"]+)";/)?.[1];
-  if (!pin || !fallback || fallback === pin) return [];
+  if (!fallback) {
+    return [`${CLAUDE_SDK_VERSION_FALLBACK_REL}: \`resolveClaudeAgentSdkVersion\` no longer returns a written-out version; update \`checkClaudeSdkVersionFallback\`.`];
+  }
+  if (!pin || fallback === pin) return [];
   return [`${CLAUDE_SDK_VERSION_FALLBACK_REL}: \`resolveClaudeAgentSdkVersion\` falls back to "${fallback}", but apps/desktop pins @anthropic-ai/claude-agent-sdk ${pin}.`];
 }
 

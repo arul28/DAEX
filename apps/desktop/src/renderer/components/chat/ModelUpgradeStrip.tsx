@@ -42,7 +42,7 @@ export const ModelUpgradeStrip = memo(function ModelUpgradeStrip({
         />
       )}
       long={{ lead: "A newer version is out: ", strong: nextName, end: losesFast ? ", without Fast." : "." }}
-      short={`${nextName} is out`}
+      short={`${nextName} is out${losesFast ? ", without Fast" : ""}`}
       title={losesFast
         ? `${nextName} is the newer version of ${currentName}. It has no Fast mode, so switching turns Fast off.`
         : `${nextName} is the newer version of ${currentName}.`}

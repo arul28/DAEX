@@ -3821,9 +3821,8 @@ struct WorkChatSessionView: View, Equatable {
             WorkModelUpgradeStrip(
               upgrade: upgrade,
               isBusy: modelUpdateInFlight,
-              losesFast: chatSummaryContext.effectiveFastMode
-                && chatSummaryContext.fastModeSupported
-                && !workComposerSupportsFastMode(modelId: upgrade.toModelId, provider: chatSummaryContext.provider),
+              fastOn: chatSummaryContext.effectiveFastMode,
+              provider: chatSummaryContext.provider,
               onSwitch: switchToNewerModelVersion,
               onDismiss: dismissModelUpgradeOffer
             )

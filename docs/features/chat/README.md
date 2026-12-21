@@ -2574,7 +2574,7 @@ its own permission and AskUser elicitations; Pi's MCP client (`pi-mcp` 1.8.0)
 has no `elicitation/create` handler; Muse 1.4.28 has no elicitation API;
 OpenCode 2.4.x forms carry its `question` tool, not MCP elicitation.
 
-### Fallback models follow the chat
+### The chat follows Claude's fallback model
 
 When Claude Code retries a refused turn on its fallback model with session scope
 (`system/model_refusal_fallback`), DAEX writes the fallback model to the session
