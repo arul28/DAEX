@@ -5,13 +5,37 @@ import path from "node:path";
 import { DaexError } from "./errors.js";
 
 /**
- * POSIX `sun_path` is 104 bytes on macOS/BSD and 108 on Linux. A unix socket
- * path over the limit fails at `bind()` with ENAMETOOLONG, and an app that puts
- * its DAEX home under a deep Application Support path hits this easily — so the
- * derivation falls back to a short hashed path in the temp dir instead of
- * handing the runtime a path it cannot bind.
+ * POSIX `sun_path` is 104 bytes including NUL (103 UTF-8 bytes) on macOS/BSD
+ * and 108 bytes including NUL (107 UTF-8 bytes) on Linux. A unix socket path
+ * over the limit fails at `bind()` with EINVAL/ENAMETOOLONG, and an app that
+ * puts its DAEX home under a deep Application Support path (or runs with a long
+ * sandboxed TMPDIR) hits this easily — so derivation checks byte length and
+ * falls back to a short private directory under `/tmp` instead of handing the
+ * runtime a path it cannot bind.
  */
-export const MAX_UNIX_SOCKET_PATH_BYTES = 100;
+export const MAX_UNIX_SOCKET_PATH_BYTES = 103;
+export const MAX_LINUX_UNIX_SOCKET_PATH_BYTES = 107;
+
+export function maxUnixSocketPathBytes(platform: NodeJS.Platform = process.platform): number | null {
+  if (platform === "win32") return null;
+  return platform === "linux" ? MAX_LINUX_UNIX_SOCKET_PATH_BYTES : MAX_UNIX_SOCKET_PATH_BYTES;
+}
+
+export function assertUnixSocketPathWithinLimit(
+  socketPath: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  const limit = maxUnixSocketPathBytes(platform);
+  if (limit === null || isNamedPipePath(socketPath)) return;
+  const bytes = Buffer.byteLength(socketPath, "utf8");
+  if (bytes > limit) {
+    throw new DaexError(
+      "invalid_option",
+      `Unix socket path is ${bytes} UTF-8 bytes, exceeding the ${platform} sun_path limit of ${limit} bytes: ${socketPath}. ` +
+        `Pass a shorter home or socketPath, or set TMPDIR to a shorter directory such as /tmp.`,
+    );
+  }
+}
 
 const WINDOWS_PIPE_PREFIX = "\\\\.\\pipe\\";
 
@@ -97,41 +121,106 @@ export function resolveRuntimeSocketPath(
   if (platform === "win32") {
     return `${WINDOWS_PIPE_PREFIX}ade-sdk-${id}`;
   }
+  const limit = maxUnixSocketPathBytes(platform)!;
   const preferred = path.join(path.resolve(home), "sock", "ade.sock");
-  if (Buffer.byteLength(preferred, "utf8") <= MAX_UNIX_SOCKET_PATH_BYTES) {
+  if (Buffer.byteLength(preferred, "utf8") <= limit) {
     return preferred;
   }
-  return path.join(tempDir, `ade-sdk-${sanitizeIdentitySegment(identity)}`, `${id}.sock`);
+  const dirSegment = `ade-sdk-${sanitizeIdentitySegment(identity)}`;
+  const tempCandidate = path.join(tempDir, dirSegment, `${id}.sock`);
+  if (Buffer.byteLength(tempCandidate, "utf8") <= limit) {
+    return tempCandidate;
+  }
+  const shortCandidate = path.join("/tmp", dirSegment, `${id}.sock`);
+  assertUnixSocketPathWithinLimit(shortCandidate, platform);
+  return shortCandidate;
 }
 
 /**
  * Creates the directory a unix socket will be bound in, 0700, and refuses to
- * hand it back if it is not this user's.
+ * hand it back if it is a symlink, not a directory, or not owned by this user.
  *
  * The refusal matters only for the shared-tmpdir case, but is applied to every
- * POSIX socket directory: an attacker who can pre-create the directory can
- * pre-create the socket inside it, and the sidecar would then "connect to the
- * runtime" and hand its RPC session to a stranger. A mode that grants group or
- * other access is tightened rather than rejected — we own it, so we can fix it.
+ * POSIX socket directory: an attacker who can pre-create the directory (or swap
+ * in a symlink) can pre-create the socket inside it, and the sidecar would then
+ * "connect to the runtime" and hand its RPC session to a stranger. A mode that
+ * grants group or other access is tightened via the open directory handle
+ * rather than rejected — we own it, so we can fix it safely without following a
+ * symlink.
  */
 export async function ensurePrivateSocketDirectory(
   directory: string,
   platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
-  await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
-  if (platform === "win32") return;
-  const uid = process.getuid?.();
-  if (typeof uid !== "number") return;
-  const stat = await fs.promises.lstat(directory);
-  if (stat.uid !== uid) {
+  if (platform === "win32") {
+    await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+    return;
+  }
+  try {
+    await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw error;
+  }
+  const lstat = await fs.promises.lstat(directory);
+  if (lstat.isSymbolicLink()) {
     throw new DaexError(
       "connect_failed",
-      `The socket directory ${directory} is owned by uid ${stat.uid}, not by this user (uid ${uid}). ` +
+      `The socket directory ${directory} is a symbolic link. ` +
+        `Refusing to bind a DAEX runtime socket through a symlink.`,
+    );
+  }
+  if (!lstat.isDirectory()) {
+    throw new DaexError(
+      "connect_failed",
+      `The socket directory path ${directory} exists and is not a directory.`,
+    );
+  }
+  const uid = process.getuid?.();
+  if (typeof uid === "number" && lstat.uid !== uid) {
+    throw new DaexError(
+      "connect_failed",
+      `The socket directory ${directory} is owned by uid ${lstat.uid}, not by this user (uid ${uid}). ` +
         `Refusing to bind a DAEX runtime socket in a directory somebody else controls.`,
     );
   }
-  if ((stat.mode & 0o077) !== 0) {
-    await fs.promises.chmod(directory, 0o700);
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_DIRECTORY ?? 0) |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(directory, openFlags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP" || code === "ENOTDIR") {
+      throw new DaexError(
+        "connect_failed",
+        `The socket directory ${directory} is not a real directory (${code}).`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isDirectory()) {
+      throw new DaexError(
+        "connect_failed",
+        `The socket directory path ${directory} is not a directory.`,
+      );
+    }
+    if (typeof uid === "number" && stat.uid !== uid) {
+      throw new DaexError(
+        "connect_failed",
+        `The socket directory ${directory} is owned by uid ${stat.uid}, not by this user (uid ${uid}). ` +
+          `Refusing to bind a DAEX runtime socket in a directory somebody else controls.`,
+      );
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      await handle.chmod(0o700);
+    }
+  } finally {
+    await handle.close();
   }
 }
 

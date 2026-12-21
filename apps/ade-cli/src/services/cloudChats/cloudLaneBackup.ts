@@ -203,24 +203,37 @@ async function refuseWorkOutsideTheFiles(cwd: string, workingTree: string, tipTr
 /** `head` and the exclusions, for `rev-list --stdin`. */
 const revsNotOnGithub = (head: string, base: GithubBase): string => `${[head, ...base.shas.map((sha) => `^${sha}`)].join("\n")}\n`;
 
+async function precheckBackupUntrackedSize(cwd: string): Promise<void> {
+  try {
+    await precheckUntrackedSize(cwd);
+  } catch (error) {
+    if (error instanceof Error && error.message === HANDOFF_GIT_BUNDLE_TOO_LARGE_MESSAGE) {
+      throw new LaneBackupRefused(CLOUD_BACKUP_TOO_LARGE_SENTENCE, "too_large");
+    }
+    throw error;
+  }
+}
+
 /**
  * The lane's state for the backup: HEAD, the tree its working tree would
  * commit as (ignored files out), and the commits GitHub has in no branch
  * (`base`, from `readGithubBase`). `clean` when nothing of it is off GitHub.
- * Throws when git can't read it.
+ * Throws when git can't read it, or `LaneBackupRefused` (`too_large`) before
+ * hashing when untracked files already exceed the precheck ceiling.
  */
 export async function readLaneWork(worktreePath: string, base?: GithubBase): Promise<LaneWorkRead> {
   const cwd = await git(worktreePath, ["rev-parse", "--show-toplevel"]);
   const githubBase = base ?? await readGithubBase(cwd);
   const tip = await resolveCommit(cwd, "HEAD");
   if (!tip) throw new LaneBackupRefused(CLOUD_BACKUP_NO_COMMIT_SENTENCE, "failed");
-  const branchRead = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, timeoutMs: 15_000, env: READ_ENV });
-  const branch = branchRead.exitCode === 0 ? branchRead.stdout.trim() || null : null;
-  const [workingTree, tipTree, aheadText] = await Promise.all([
-    readHandoffWorkingTreeSha({ worktreePath: cwd }),
+  const [branchRead, tipTree, aheadText] = await Promise.all([
+    runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, timeoutMs: 15_000, env: READ_ENV }),
     git(cwd, ["rev-parse", `${tip}^{tree}`]),
     git(cwd, ["rev-list", "--count", "--stdin"], undefined, undefined, revsNotOnGithub(tip, githubBase)),
+    precheckBackupUntrackedSize(cwd),
   ]);
+  const branch = branchRead.exitCode === 0 ? branchRead.stdout.trim() || null : null;
+  const workingTree = await readHandoffWorkingTreeSha({ worktreePath: cwd });
   const ahead = Number.parseInt(aheadText, 10);
   if (!Number.isSafeInteger(ahead) || ahead < 0) throw new Error(`${BRAND.NAME} couldn't count this lane's commits.`);
   await refuseWorkOutsideTheFiles(cwd, workingTree, tipTree);
@@ -237,12 +250,6 @@ export type LaneBackupPack = { bundle: Buffer; patch: Buffer; facts: CloudLaneBa
  */
 export async function packLaneBackup(lane: BackupLane, read: LaneWorkRead): Promise<LaneBackupPack> {
   const { cwd, tip } = read;
-  try {
-    await precheckUntrackedSize(cwd);
-  } catch (error) {
-    if (error instanceof Error && error.message === HANDOFF_GIT_BUNDLE_TOO_LARGE_MESSAGE) throw new LaneBackupRefused(CLOUD_BACKUP_TOO_LARGE_SENTENCE, "too_large");
-    throw error;
-  }
   const snapshot = read.workingTree === read.tipTree
     ? null
     : await git(cwd, ["commit-tree", read.workingTree, "-p", tip, "-m", SNAPSHOT_MESSAGE], SNAPSHOT_IDENTITY);

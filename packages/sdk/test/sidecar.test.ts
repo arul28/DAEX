@@ -8,7 +8,8 @@ import type { AdeChatClient } from "../src/client.js";
 import { resolveBinary } from "../src/binary.js";
 import { createHash } from "node:crypto";
 import { downloadRuntime, resolveRuntimeTarget, runtimePaths } from "../src/download.js";
-import { writeRuntimePidfile } from "../src/runtimePidfile.js";
+import { reclaimStaleRuntime, writeRuntimePidfile } from "../src/runtimePidfile.js";
+import { waitForExit } from "../src/sidecar.js";
 import { resolveRuntimeSocketPath } from "../src/socketPath.js";
 import type { DownloadRequest } from "../src/download.js";
 
@@ -180,7 +181,7 @@ describe("sidecar lifecycle", () => {
     expect(record.argv.slice(0, 2)).toEqual(["runtime", "run"]);
     expect(record.profile).toBe("embedded");
     expect(record.adeHome).toBe(home);
-    expect(record.argv).toContain(path.join(home, "sock", "ade.sock"));
+    expect(record.argv).toContain(resolveRuntimeSocketPath(home));
   });
 
   it("dispose() kills the child process", async () => {
@@ -518,5 +519,64 @@ describe("cached runtime is channel-aware", () => {
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+});
+
+describe("await timer reference lifecycle", () => {
+  const refdTimeouts = () =>
+    process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length;
+
+  it("keeps waitForExit timer referenced while pending and clears it immediately on settle", async () => {
+    const baseline = refdTimeouts();
+    let resolveExit!: () => void;
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve;
+    });
+
+    const pending = waitForExit(exitPromise, 60_000);
+    // Referenced while awaited so a short-lived Node CLI never exits early with code 13.
+    expect(refdTimeouts()).toBe(baseline + 1);
+
+    resolveExit();
+    expect(await pending).toBe(true);
+    // Cleared in finally so the 60s timer never keeps the event loop alive after shutdown.
+    expect(refdTimeouts()).toBe(baseline);
+  });
+
+  it("keeps reclaimStaleRuntime default wait timer referenced while awaiting and leaves no handles after exit", async () => {
+    const home = makeHome();
+    const socketPath = resolveRuntimeSocketPath(home);
+    await writeRuntimePidfile(home, {
+      pid: 999_999,
+      socketPath,
+      parentPid: 999_998,
+      startedAt: new Date().toISOString(),
+    });
+
+    const baseline = refdTimeouts();
+    let aliveChecks = 0;
+    let sawRefdTimerDuringSleep = false;
+
+    const outcome = await reclaimStaleRuntime({
+      home,
+      socketPath,
+      terminateGraceMs: 500,
+      kill: () => {},
+      processStartedAt: async () => new Date(),
+      isAlive: () => {
+        aliveChecks += 1;
+        if (aliveChecks === 2) {
+          // Schedule a microtask after the loop enters `defaultSleep(50)` to verify the timer is ref'd.
+          queueMicrotask(() => {
+            if (refdTimeouts() > baseline) sawRefdTimerDuringSleep = true;
+          });
+        }
+        return aliveChecks <= 2;
+      },
+    });
+
+    expect(outcome).toEqual({ action: "killed", pid: 999_999 });
+    expect(sawRefdTimerDuringSleep).toBe(true);
+    expect(refdTimeouts()).toBe(baseline);
   });
 });

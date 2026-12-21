@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const sentryCaptureMessageMock = vi.hoisted(() => vi.fn());
+vi.mock("@sentry/cloudflare", async (o) => ({ ...(await o<typeof import("@sentry/cloudflare")>()), captureMessage: sentryCaptureMessageMock }));
 import { handleAccountLanesRequest } from "../src/accountLanes/routes";
 import { handleCloudBillingPublicRequest, reportExtraHours } from "../src/cloud/billing";
 import { enforcePhoneAllowance, handleNomacWebhook, runPhoneChecks } from "../src/cloud/phones";
@@ -4049,11 +4051,11 @@ describe("ADE Cloud idle cleanup", () => {
   ])("not deleted: %s", async (_label, row, arrange, held) => {
     seedIdle(3 * DAY + HOUR, { ...dueRow, ...row });
     await arrange();
-
+    sentryCaptureMessageMock.mockClear();
     await run();
-
     expect(deletes()).toEqual([]);
     expect(computer(harness).deleted_at).toBeNull();
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalled();
     // Kept as it is: never started, nothing run on it.
     expect([wakes(), execs()]).toEqual([[], []]);
     expect([harness.net.instances.get(INSTANCE)?.status, computer(harness).status]).toEqual(["sleeping", "sleeping"]);

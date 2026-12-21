@@ -63,12 +63,18 @@ export async function signInWithCodexOnThisDevice(options: CodexDeviceSignInOpti
     // Inside the try, so a refused option still closes the listener.
     const { url, pending } = await startCodexSignIn({ ...options, redirectUri: `http://127.0.0.1:${port}/auth/callback` });
     const callback = await new Promise<URL>((resolve, reject) => {
-      const timeout = setTimeout(
-        () => reject(new ConnectError("sign_in_failed", "The sign-in timed out.", { provider: "codex" })),
-        options.timeoutMs ?? 10 * 60 * 1000,
-      );
-      timeout.unref?.();
-      const onAbort = () => reject(cancelled());
+      const cleanup = () => {
+        clearTimeout(timeout);
+        options.signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(cancelled());
+      };
+      const timeout = setTimeout(() => {
+        cleanup();
+        reject(new ConnectError("sign_in_failed", "The sign-in timed out.", { provider: "codex" }));
+      }, options.timeoutMs ?? 10 * 60 * 1000);
       options.signal?.addEventListener("abort", onAbort, { once: true });
       server.on("request", (req, res) => {
         let requestUrl: URL;
@@ -89,11 +95,16 @@ export async function signInWithCodexOnThisDevice(options: CodexDeviceSignInOpti
         }
         const ok = !requestUrl.searchParams.get("error") && requestUrl.searchParams.get("code");
         res.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8" }).end(ok ? DONE_PAGE : FAILED_PAGE);
-        clearTimeout(timeout);
-        options.signal?.removeEventListener("abort", onAbort);
+        cleanup();
         resolve(requestUrl);
       });
-      options.onUrl?.(url);
+      try {
+        options.onUrl?.(url);
+      } catch (error) {
+        cleanup();
+        reject(error);
+        return;
+      }
       if (options.openBrowser) {
         void Promise.resolve(options.openBrowser(url)).catch(() => {
           // The link still reached the host through onUrl.
