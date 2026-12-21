@@ -846,7 +846,9 @@ install (channel, packaged or not, hardware), machine health
 (`apps/ade-cli/src/services/diagnostics/machineHealth.ts`: memory, swap, load,
 DAEX processes, recent resource-pressure episodes), the last wedge if under
 seven days old, and trimmed log tails in which a line repeated five or more
-times keeps only its newest copy. The upload sends `machineId` beside
+times keeps only its newest copy. `redactDiagnosticText` removes every secret
+that `scrubDiagnosticText` removes from a Sentry log tail, and also home paths,
+names, emails and addresses. The upload sends `machineId` beside
 `installId`, so a report can be found from a Sentry event or a PostHog machine.
 
 ## Consent and kill switches

@@ -298,17 +298,17 @@ export function scrubValue(value: unknown, depth = 0, key?: string): unknown {
  * text), because those files exist to show what the process was doing. Keys
  * that name a secret are still dropped and secret shapes still redacted.
  */
-export function scrubSecretsValue(value: unknown, depth = 0, key?: string): unknown {
+export function scrubSecretsValue(value: unknown, depth = 0, key?: string, maxLength = MAX_STRING_LENGTH): unknown {
   if (key !== undefined && SECRET_KEY.test(key) && (typeof value === "string" || (typeof value === "object" && value !== null))) {
     return REDACTED;
   }
-  if (typeof value === "string") return scrubString(value);
+  if (typeof value === "string") return scrubString(value, { maxLength });
   if (value == null || typeof value !== "object") return value;
   if (depth >= MAX_DEPTH) return "[depth limit]";
-  if (Array.isArray(value)) return value.slice(0, MAX_ARRAY_ITEMS).map((item) => scrubSecretsValue(item, depth + 1));
+  if (Array.isArray(value)) return value.slice(0, MAX_ARRAY_ITEMS).map((item) => scrubSecretsValue(item, depth + 1, undefined, maxLength));
   const output: Record<string, unknown> = {};
   for (const [entryKey, entryValue] of Object.entries(value as Record<string, unknown>)) {
-    output[entryKey] = scrubSecretsValue(entryValue, depth + 1, entryKey);
+    output[entryKey] = scrubSecretsValue(entryValue, depth + 1, entryKey, maxLength);
   }
   return output;
 }
@@ -323,25 +323,28 @@ function redactSecretKeysInJsonText(line: string): string {
 
 /**
  * Remove secrets from a diagnostic file line by line. A JSON line is scrubbed
- * by key (`accessToken`, `pushToken`, `secret`) as well as by shape. A JSON
- * line cut short keeps that for its string values; any other line is scrubbed
- * by shape only.
+ * by key (`accessToken`, `pushToken`, `secret`) as well as by shape. Any other
+ * line (JSON cut short, JSON after a prefix, one row of indented JSON) keeps
+ * that for its `"key": "value"` strings. `maxValueLength` bounds each string
+ * inside a JSON line, `maxLineLength` every other line.
  */
-export function scrubDiagnosticText(text: string, maxLineLength = MAX_STRING_LENGTH): string {
+export function scrubDiagnosticText(
+  text: string,
+  maxLineLength = MAX_STRING_LENGTH,
+  maxValueLength = MAX_STRING_LENGTH,
+): string {
   if (!text) return text;
   return text.split("\n").map((line) => {
     const trimmed = line.trim();
     if (trimmed.startsWith("{")) {
       try {
-        return JSON.stringify(scrubSecretsValue(JSON.parse(trimmed)));
+        return JSON.stringify(scrubSecretsValue(JSON.parse(trimmed), 0, undefined, maxValueLength));
       } catch {
         // A JSON line cut short or torn (a process died during the write and
-        // the next one appended to it). It cannot be read by key as JSON, so
-        // its string values under a secret key are taken out as text first.
-        return scrubString(redactSecretKeysInJsonText(line), { maxLength: maxLineLength });
+        // the next one appended to it): scrubbed as text below.
       }
     }
-    return scrubString(line, { maxLength: maxLineLength });
+    return scrubString(redactSecretKeysInJsonText(line), { maxLength: maxLineLength });
   }).join("\n");
 }
 
