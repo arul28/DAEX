@@ -19,7 +19,7 @@ import {
   type CloudRepoSnapshotList,
 } from "../src/cloud/contract";
 import { runCloudJobs, type CloudJobDeps } from "../src/cloud/jobs";
-import { createCloudProvider, type CloudSnapshotTemplate } from "../src/cloud/provider";
+import { CloudProviderError, createCloudProvider, type CloudSnapshotTemplate } from "../src/cloud/provider";
 import {
   SNAPSHOT_MAX_PER_ACCOUNT,
   SNAPSHOT_STALE_MS,
@@ -858,6 +858,24 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(killedPids).toEqual(["400", "401"]);
     },
   );
+
+  it("an outage of the provider reaches Sentry at the third failed tick in a row, not at each one", async () => {
+    const h = await setupHarness();
+    const sweep = (minute: number, listInstances: () => Promise<CloudInstance[]>) =>
+      sweepRepoSnapshots(h.env, { ...h.provider, listInstances }, NOW + minute * 60_000);
+    const down = (status: number) => async () => { throw new CloudProviderError("Agent 37 is down.", "provider_error", status); };
+    // Two failed ticks, one that works, two more: nothing. The third in a row is the outage.
+    await sweep(0, down(503));
+    await sweep(10, down(429));
+    await sweep(20, async () => []);
+    await sweep(30, down(502));
+    await sweep(40, down(500));
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalled();
+    await sweep(50, down(503));
+    expect(sentryCaptureMessageMock.mock.calls).toEqual([["cloud.repo_snapshot_provider_orphan_scan_failed", expect.objectContaining({
+      tags: expect.objectContaining({ failure_code: "provider_error", provider: "agent37" }),
+    })]]);
+  });
 
   it("alerts Sentry via reportCloudFailure on scrub gate & fork delete failures, stays quiet on user-deleted cancel, and tags ade_cloud_action with cloud_snapshot", async () => {
     const h = await setupHarness();

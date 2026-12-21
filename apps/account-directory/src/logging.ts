@@ -430,6 +430,10 @@ export function logGithubApp(args: {
     | "github_app.sign_in_started"
     | "github_app.sign_in_completed"
     | "github_app.sign_in_failed"
+    /** The person pressed Cancel, at GitHub or on the confirm page. An answer, not a failure: never a Sentry event. */
+    | "github_app.sign_in_cancelled"
+    /** GitHub limited the code exchange: the person got a page to try again. */
+    | "github_app.sign_in_waits_for_github"
     | "github_app.sign_in_refused"
     | "github_app.token_served"
     | "github_app.refreshed"

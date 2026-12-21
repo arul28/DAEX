@@ -51,6 +51,7 @@ import {
   nameMachineAfterComputerStatement,
   planIdOf,
   reportCloudFailure,
+  readForTick,
   readSetting,
   readTimeSetting,
   restartStretchStatements,
@@ -151,11 +152,8 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     return;
   }
 
-  let instances: CloudInstance[];
-  try {
-    instances = await provider.listInstances();
-  } catch (error) {
-    reportCloudFailure("cloud.tick_list_failed", { code: error instanceof CloudProviderError ? error.code : "unknown" });
+  const instances = await readForTick(env, "cloud.tick_list_failed", now, () => provider.listInstances());
+  if (!instances) {
     // The list only moves statuses and finds gone computers; the zero stop and the warnings read the rows. So an
     // unreadable list (Agent 37 down or its key missing, or the Mac's key missing) never lets a computer of either
     // kind run past 0 credits unwarned: each stop goes to its own provider, and one that fails is reported.
@@ -618,13 +616,8 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
   for (const computer of computers) if (isMeteredStatus(computer.status)) awakeByUser.set(computer.user_id, (awakeByUser.get(computer.user_id) ?? 0) + 1);
   const pastCap = [...awakeByUser].filter(([, count]) => count > AWAKE_COMPUTER_CAP);
   for (const [userId, count] of pastCap) reportCloudFailure("cloud.awake_cap_passed", { userId, awake: count, cap: AWAKE_COMPUTER_CAP });
-  let billing;
-  try {
-    billing = await provider.billing();
-  } catch (error) {
-    reportCloudFailure("cloud.billing_read_failed", { code: error instanceof CloudProviderError ? error.code : "unknown" });
-    return;
-  }
+  const billing = await readForTick(env, "cloud.billing_read_failed", now, () => provider.billing());
+  if (!billing) return;
   const alerts: string[] = [];
   // The wallet is the provider key's, shared by any server that holds it: production alone tells the owner about it.
   if (isProductionCloud(env)) {

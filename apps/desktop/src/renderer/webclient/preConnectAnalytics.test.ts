@@ -302,9 +302,15 @@ describe("preConnectAnalytics sign-up attribution", () => {
 
     const us = await land(click, "1");
     expect(us.webGravityAttribution()).toEqual(expect.any(String));
+    // "Open in Chrome" and "Copy link" from an in-app browser: the click goes along only where it may be kept, and a "no" goes instead.
+    const handoff = (mod: typeof us) => new URL(mod.webBrowserHandoffHref()).searchParams;
+    expect([handoff(us).get("daex_gr"), handoff(us).has("daex_gm")]).toEqual([us.webGravityAttribution(), false]);
+    window.sessionStorage.setItem("ade:web-gravity-measure-region", "0");
+    expect([...handoff(us).keys()].filter((key) => key.startsWith("daex_"))).toEqual([]);
     // daex.dev's "no" (website analytics off or GPC) drops the kept click and stops measuring.
     const off = await land("daex_gm=0", "1", false);
     expect([off.webGravityAttribution(), off.webGravityMeasure(), window.localStorage.getItem("ade:web-gravity-attribution")]).toEqual([null, false, null]);
+    expect([handoff(off).get("daex_gr"), handoff(off).get("daex_gm")]).toEqual([null, "0"]);
     // A link daex.dev made before that "no" (saved, reopened) keeps it; one made after (analytics back on there) lifts it.
     const carried = encodeGravityAttribution({ click: { grclid: "9a1b2c3d-0000-4000-8000-000000000001" }, capturedAt: Date.now() - 120_000 });
     const old = await land(`daex_gr=${carried}&daex_gt=${Date.now() - 60_000}`, "1", false);
