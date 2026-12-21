@@ -49,7 +49,7 @@ export function laneBusyReasons(facts: LaneBusyFacts, chatSessionId: string | nu
     });
   }
   if (facts.installing) {
-    reasons.push({ kind: "install", reason: "installing a build", nextAction: "Wait for the daex apple install to end", passive: false });
+    reasons.push({ kind: "install", reason: "held by an install in this lane", nextAction: "Wait for the daex apple install to end", passive: false });
   }
   if (facts.lease) {
     reasons.push({

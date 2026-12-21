@@ -22,6 +22,9 @@ export type XcresultTestSummary = {
   failures: Array<{
     /** `Target/Class/test`, the form `-only-testing` takes. */
     test: string;
+    target: string;
+    /** `Class/test`. */
+    id: string;
     /** The name a Swift Testing test has in the log: its display name, or `name()`. */
     displayName: string;
     message: string;
@@ -48,15 +51,17 @@ export function parseXcresultTestSummary(json: string): XcresultTestSummary | nu
     failed,
     skipped: count(root.skippedTests) ?? 0,
     failures: entries.map((entry) => {
-      const id = text(entry.testIdentifierString) || text(entry.testName);
+      const identifier = text(entry.testIdentifierString) || text(entry.testName);
       // An XCTest's URL has no parentheses; a Swift Testing function keeps
       // them, and `-only-testing` needs them there.
       const url = text(entry.testIdentifierURL);
-      const name = url && !url.endsWith("()") ? id.replace(/\(\)$/u, "") : id;
+      const id = url && !url.endsWith("()") ? identifier.replace(/\(\)$/u, "") : identifier;
       const target = text(entry.targetName);
       const message = text(entry.failureText).trim();
       return {
-        test: target ? `${target}/${name}` : name,
+        test: target ? `${target}/${id}` : id,
+        target,
+        id,
         displayName: text(entry.testName),
         message: message || "failed",
         died: DIED_RE.test(message),

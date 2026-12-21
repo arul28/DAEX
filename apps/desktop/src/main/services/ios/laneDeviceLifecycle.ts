@@ -303,6 +303,7 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
           throw new AdeExpectedError(
             `${APPLE_LANE_DEVICE_BUSY_CODE}: the lane's device ${current.name} is in use, so it cannot hand over to ${extra.name} now. `
             + conflicts.map((entry) => `It is ${entry.reason}. ${entry.nextAction}. `).join("")
+            + (stopped.length ? `Already stopped: ${stopped.join(" and ")}. ` : "")
             + "Then run device-promote again.",
             "user",
           );

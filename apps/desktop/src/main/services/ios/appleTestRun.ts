@@ -3,6 +3,7 @@ import path from "node:path";
 import type { spawn } from "node:child_process";
 import type { AppleRunTestsArgs, AppleTestFailure } from "../../../shared/types/iosSimulator";
 import type { AppleTestRunOutcome } from "../../../shared/types/appleDeviceStatus";
+import type { Logger } from "../logging/logger";
 import { signalChildProcessTree } from "../shared/utils";
 import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTestSummary";
 
@@ -113,14 +114,20 @@ function formatXctestCaseName(objc: string): string {
   return match ? `${match[1]!.replace(/\./gu, "/")}/${match[2]}` : objc.trim();
 }
 
-function unquoteSwiftTestName(name: string): string {
-  return name.trim().replace(/^"(.*)"$/u, "$1");
+/** `"loads products" with 3 test cases` -> `loads products`: a parameterized test's completion line counts its cases. */
+function formatSwiftTestName(name: string): string {
+  return name.trim().replace(/ with \d+ test cases?$/u, "").replace(/^"(.*)"$/u, "$1");
 }
 
-/** xcodebuild's own form, `AlphaTests.testB()`, as a path: `AlphaTests/testB()`. */
+/** xcodebuild's own forms, `AlphaTests.testB()` and `-[ParamTests fails(x:)]`, as a path: `AlphaTests/testB()`. */
 function formatXcodebuildTestName(name: string): string {
+  if (name.trim().startsWith("-[")) return formatXctestCaseName(name);
   const [test = "", ...params] = name.trim().split("(");
   return [test.replace(/\./gu, "/"), ...params].join("(");
+}
+
+function testNameKey(name: string): string {
+  return name.replace(/\(\)$/u, "").replace(/[^\p{L}\p{N}_/]/gu, "_");
 }
 
 /**
@@ -129,47 +136,56 @@ function formatXcodebuildTestName(name: string): string {
  * xcodebuild's and Swift Testing's have neither.
  */
 function sameTest(a: string, b: string): boolean {
-  const [x, y] = [a, b].map((name) => name.replace(/\(\)$/u, "").replace(/[^\p{L}\p{N}_/]/gu, "_")) as [string, string];
+  const x = testNameKey(a);
+  const y = testNameKey(b);
   return x === y || x.endsWith(`/${y}`) || y.endsWith(`/${x}`);
+}
+
+/** `sameTest` against each name of a list, without a pass over a list as long as the run. */
+function testNameLookup(names: Iterable<string>): (name: string) => boolean {
+  const endings = (key: string) => key.split("/").map((_, at, segments) => segments.slice(at).join("/"));
+  const keys = new Set([...names].map(testNameKey));
+  const keyEndings = new Set([...keys].flatMap(endings));
+  return (name) => keyEndings.has(testNameKey(name)) || endings(testNameKey(name)).some((ending) => keys.has(ending));
 }
 
 /** Why a test's process died, in its own line: a Swift trap, an exception nobody caught, or a test timeout. */
 const CRASH_LINE_RE = /Fatal error: |\*\*\* Terminating app due to uncaught exception|' exceeded execution time allowance/u;
 const RESTART_RE = /^Restarting after unexpected exit, crash, or test timeout(?: in (.+?))?(?:;|$)/u;
 
-/**
- * Follows each XCTest or Swift Testing case from its start line to its
- * completion line (`passed`, `failed`, or `skipped`).
- *
- * - `lastActive`: the last test with no completion line, unless its process
- *   died and xcodebuild started another one.
- * - `crashed`: each test that was running when a process died and never
- *   completed later, with the crash's own line when it printed one. Xcode 27
- *   prints the restart line without the test's name, and a restarted run's
- *   totals leave these tests out ("Executed 0 tests, with 0 failures").
- */
-function followTestCases(output: string): {
+type FollowedTests = {
+  /** The last test with no completion line, unless its process died and xcodebuild started another one. */
   lastActive: string | null;
-  crashed: Map<string, string | null>;
-  completed: Set<string>;
+  /**
+   * Each test that ran when a process died, with the crash's own line when it
+   * printed one. Xcode 27 prints the restart line without the test's name.
+   */
+  interrupted: Map<string, string | null>;
+  completed: Map<string, "passed" | "failed" | "skipped">;
+  /** A process died, so the totals in the log are not the run's: they can say "Executed 0 tests, with 0 failures". */
   restarted: boolean;
+  /** A process died with no test running, for example in a class teardown. Only the bundle can say whom Xcode blames. */
+  diedBetweenTests: boolean;
   /** The crash line that nothing followed: the last test's. */
   lastCrashLine: string | null;
-} {
+};
+
+/** Follows each XCTest or Swift Testing case from its start line to its completion line. */
+function followTestCases(output: string): FollowedTests {
   const active: string[] = [];
-  const crashed = new Map<string, string | null>();
-  const completed = new Set<string>();
+  const interrupted: FollowedTests["interrupted"] = new Map();
+  const completed: FollowedTests["completed"] = new Map();
   let crashLine: string | null = null;
   let restarted = false;
+  let diedBetweenTests = false;
   const markStarted = (name: string) => {
     const idx = active.indexOf(name);
     if (idx >= 0) active.splice(idx, 1);
     active.push(name);
     crashLine = null;
   };
-  const markFinished = (name: string) => {
-    completed.add(name);
-    crashed.delete(name);
+  const markFinished = (name: string, result: string) => {
+    completed.set(name, result as "passed" | "failed" | "skipped");
     crashLine = null;
     const idx = active.indexOf(name);
     if (idx >= 0) {
@@ -188,10 +204,11 @@ function followTestCases(output: string): {
     if (match) {
       restarted = true;
       const named = match[1] ? formatXcodebuildTestName(match[1]) : null;
-      if (named && !active.some((name) => sameTest(name, named)) && ![...completed].some((name) => sameTest(name, named))) {
+      if (named && !active.some((name) => sameTest(name, named)) && ![...completed.keys()].some((name) => sameTest(name, named))) {
         active.push(named);
       }
-      for (const name of active) crashed.set(name, crashLine ?? crashed.get(name) ?? null);
+      if (!active.length) diedBetweenTests = true;
+      for (const name of active) interrupted.set(name, crashLine ?? interrupted.get(name) ?? null);
       active.length = 0;
       crashLine = null;
       continue;
@@ -206,9 +223,9 @@ function followTestCases(output: string): {
       markStarted(formatXctestCaseName(match[1]!));
       continue;
     }
-    match = /Test Case '([^']+)' (?:passed|failed|skipped) \(/u.exec(line);
+    match = /Test Case '([^']+)' (passed|failed|skipped) \(/u.exec(line);
     if (match) {
-      markFinished(formatXctestCaseName(match[1]!));
+      markFinished(formatXctestCaseName(match[1]!), match[2]!);
       continue;
     }
     match = /Test case '([^']+)' started on /u.exec(line);
@@ -216,27 +233,27 @@ function followTestCases(output: string): {
       markStarted(match[1]!.trim());
       continue;
     }
-    match = /Test case '([^']+)' (?:passed|failed|skipped) on /u.exec(line);
+    match = /Test case '([^']+)' (passed|failed|skipped) on /u.exec(line);
     if (match) {
-      markFinished(match[1]!.trim());
+      markFinished(match[1]!.trim(), match[2]!);
       continue;
     }
-    match = /Test (?!run\s+started\.$)(?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) started\.$/u.exec(line);
+    match = /Test (?!run\s+started\.$)(?!run with\b)(?!Suite\b)(?!Case ')(?!case (?:'|passing\b))(.+?) started\.$/u.exec(line);
     if (match) {
-      markStarted(unquoteSwiftTestName(match[1]!));
+      markStarted(formatSwiftTestName(match[1]!));
       continue;
     }
-    match = /Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) (?:passed|failed) after [\d.]+ seconds?/u.exec(line);
+    match = /Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) (passed|failed) after [\d.]+ seconds?/u.exec(line);
     if (match) {
-      markFinished(unquoteSwiftTestName(match[1]!));
+      markFinished(formatSwiftTestName(match[1]!), match[2]!);
       continue;
     }
     match = /Test (?!run with\b)(?!Suite\b)(?!Case ')(?!case ')(.+?) skipped(?:[:.]|$)/u.exec(line);
     if (match) {
-      markFinished(unquoteSwiftTestName(match[1]!));
+      markFinished(formatSwiftTestName(match[1]!), "skipped");
     }
   }
-  return { lastActive: active.at(-1) ?? null, crashed, completed, restarted, lastCrashLine: crashLine };
+  return { lastActive: active.at(-1) ?? null, interrupted, completed, restarted, diedBetweenTests, lastCrashLine: crashLine };
 }
 
 /**
@@ -254,6 +271,9 @@ function failingTestsBlock(output: string): string[] {
   return [...new Set(block.split(/\r?\n/).map((line) => formatXcodebuildTestName(line)).filter(Boolean))];
 }
 
+const PROCESS_ENDED = "Its process ended before the test finished.";
+const BLAMED_FOR_ANOTHER = "Xcode blames this test for the crash of another one. The log shows that it finished.";
+
 type TestCounts = { executed: number; failed: number; skipped: number };
 type TestFailures = { failures: AppleTestFailure[]; crashedTests: string[] };
 
@@ -261,57 +281,94 @@ type TestFailures = { failures: AppleTestFailure[]; crashedTests: string[] };
  * The bundle's failures, each with the file, line and message the log has.
  *
  * Xcode blames the wrong test at times: when a Swift Testing test takes the
- * process down, the bundle says "Crash" for the one that failed just before it
- * too. A test that printed its own completion line did not crash.
+ * process down, the bundle also says "Crash" for tests before it that recorded
+ * an issue. A test that printed its own completion line did not crash, unless
+ * a process died with no test running.
+ *
+ * The log names a Swift Testing test without its suite. When two suites have a
+ * failing `example()`, a failure line in the log can belong to either, so its
+ * message has to agree with the bundle's.
  */
-function failuresFromBundle(bundle: XcresultTestSummary, log: ReturnType<typeof followTestCases>, logged: AppleTestFailure[]): TestFailures {
+function failuresFromBundle(bundle: XcresultTestSummary, log: FollowedTests, logged: AppleTestFailure[]): TestFailures {
+  const names = [...log.completed.keys(), ...log.interrupted.keys()];
+  const modules = new Set(names.map((name) => testNameKey(name.split("/")[0]!)));
+  const hasCompleted = testNameLookup(log.completed.keys());
   const crashedTests: string[] = [];
   const failures: AppleTestFailure[] = [];
   for (const entry of bundle.failures) {
-    const isEntry = (name: string) => name === entry.displayName || sameTest(name, entry.test);
-    const inLog = [...log.crashed].find(([name]) => isEntry(name));
-    const crashed = Boolean(inLog) || (entry.died && ![...log.completed].some(isEntry));
+    // A target can build a module of another name; the log then never says the target's.
+    const id = modules.has(testNameKey(entry.target)) ? entry.test : entry.id;
+    const isEntry = (name: string) => name === entry.displayName || sameTest(name, id);
+    const crash = [...log.interrupted].find(([name]) => isEntry(name));
+    // Under a shared name, the test that finished can be the other one: the last start decides.
+    const finished = (log.completed.has(entry.displayName) || hasCompleted(id)) && !(log.lastActive && isEntry(log.lastActive));
+    const crashed = entry.died
+      ? Boolean(crash) || !finished || log.diedBetweenTests
+      : Boolean(crash) && !finished;
     if (crashed) crashedTests.push(entry.test);
     if (failures.length >= MAX_FAILURES) continue;
-    // Two Swift suites can each have a `two()`, and the log does not say
-    // which failed: the message has to agree.
-    const own = logged.find((each) => isEntry(each.test) && (entry.died || each.message.includes(entry.message.split("\n")[0]!)));
-    const messages = [own?.message, crashed || !own ? inLog?.[1] ?? entry.message : null];
-    failures.push({ test: entry.test, file: own?.file ?? null, line: own?.line ?? null, message: messages.filter(Boolean).join("\n") });
+
+    const hasTwin = bundle.failures.some((other) => other !== entry && other.displayName === entry.displayName);
+    const own = logged.find((each) => isEntry(each.test)
+      && (each.test.includes("/") || !hasTwin || each.message.includes(entry.message.split("\n")[0]!)));
+    let message = own?.message ?? (entry.died ? BLAMED_FOR_ANOTHER : entry.message);
+    if (crashed) {
+      const crashLine = crash?.[1] ?? (entry.died ? entry.message : PROCESS_ENDED);
+      message = own ? `${own.message}\n${crashLine}` : crashLine;
+    }
+    failures.push({ test: entry.test, file: own?.file ?? null, line: own?.line ?? null, message });
   }
   return { failures, crashedTests };
 }
 
-/** The failures and the counts of a run that left no readable bundle. */
-function resultsFromLog(output: string, log: ReturnType<typeof followTestCases>, logged: AppleTestFailure[]): TestFailures & { total: TestCounts | null } {
-  const xctest = log.restarted ? countCompletedXctestCases(output) : xcodebuildTestTotal(output);
-  const swiftTesting = log.restarted ? countCompletedSwiftTests(output) : swiftTestingTotal(output);
-  const sum = xctest || swiftTesting
-    ? {
-      executed: (xctest?.executed ?? 0) + (swiftTesting?.executed ?? 0),
-      failed: (xctest?.failed ?? 0) + (swiftTesting?.failed ?? 0),
-      skipped: (xctest?.skipped ?? 0) + (swiftTesting?.skipped ?? 0),
-    }
-    : null;
-  const byCase = !sum || (log.restarted && sum.executed === 0) ? countLowercaseXcodebuildTestCases(output) : null;
-  const total = byCase?.executed ? byCase : sum;
+/** Each test counted once: xcodebuild runs some tests again after a restart. */
+function countCompletedTests(log: FollowedTests): TestCounts {
+  const results = [...log.completed.values()];
+  return {
+    executed: results.length,
+    failed: results.filter((result) => result === "failed").length,
+    skipped: results.filter((result) => result === "skipped").length,
+  };
+}
 
-  const crashed = new Map(log.crashed);
+/** What the totals in a log say, when no process died in the run. */
+function countsFromTotals(output: string): TestCounts | null {
+  const xctest = xcodebuildTestTotal(output);
+  const swiftTesting = swiftTestingTotal(output);
+  if (!xctest && !swiftTesting) {
+    const byCase = countLowercaseXcodebuildTestCases(output);
+    return byCase.executed > 0 ? byCase : null;
+  }
+  return {
+    executed: (xctest?.executed ?? 0) + (swiftTesting?.executed ?? 0),
+    failed: (xctest?.failed ?? 0) + (swiftTesting?.failed ?? 0),
+    skipped: (xctest?.skipped ?? 0) + (swiftTesting?.skipped ?? 0),
+  };
+}
+
+/** The failures and the counts of a run that left no readable bundle. */
+function resultsFromLog(output: string, log: FollowedTests, logged: AppleTestFailure[]): TestFailures & { total: TestCounts | null } {
+  const total = log.restarted ? countCompletedTests(log) : countsFromTotals(output);
+  // A test that ran again and finished did not crash; its process did.
+  const crashed = new Map([...log.interrupted].filter(([name]) => !log.completed.has(name)));
   // The closing block can name a failed test that no line above it shows: its
-  // process died, and the restart line is missing or was not recognized.
+  // process died, and the restart line is missing or was not recognized. A
+  // Swift test with a display name has another name there, so each name of
+  // ours that the block does not have accounts for one of its own.
   const block = failingTestsBlock(output);
-  const missing = block.length - Math.max(logged.length, total?.failed ?? 0) - crashed.size;
-  if (missing > 0) {
-    const named = [...logged.map((entry) => entry.test), ...crashed.keys()];
-    for (const name of block.filter((each) => !named.some((known) => sameTest(known, each))).slice(-missing)) {
-      crashed.set(log.lastActive && sameTest(log.lastActive, name) ? log.lastActive : name, log.lastCrashLine);
-    }
+  const ours = [...logged.map((entry) => entry.test), ...crashed.keys()];
+  const inBlock = testNameLookup(block);
+  const renamed = ours.filter((name) => !inBlock(name)).length;
+  const isKnown = testNameLookup([...ours, ...log.completed.keys()]);
+  const unseen = block.filter((name) => !isKnown(name));
+  for (const name of unseen.slice(renamed)) {
+    crashed.set(log.lastActive && sameTest(log.lastActive, name) ? log.lastActive : name, log.lastCrashLine);
   }
   if (!crashed.size) return { failures: logged, crashedTests: [], total };
   const failures = [...logged];
   for (const [test, line] of crashed) {
     const own = failures.find((entry) => entry.test === test);
-    const message = line ?? "Its process ended before the test finished.";
+    const message = line ?? PROCESS_ENDED;
     if (own) own.message = `${own.message}\n${message}`;
     else if (failures.length < MAX_FAILURES) failures.push({ test, file: null, line: null, message });
   }
@@ -505,7 +562,7 @@ function xcodebuildTestFailures(output: string): AppleTestFailure[] {
     }
   };
   const xctestName = formatXctestCaseName;
-  const unquote = unquoteSwiftTestName;
+  const unquote = formatSwiftTestName;
   for (const raw of output.split(/\r?\n/)) {
     const line = raw.trim();
     let match = /^(.+?):(\d+): error: (-\[[^\]]+\]) : (.*)$/u.exec(line);
@@ -518,7 +575,7 @@ function xcodebuildTestFailures(output: string): AppleTestFailure[] {
       add(xctestName(match[1]!), { file: null, line: null, message: "failed" });
       continue;
     }
-    match = /Test (?!run with)(.+?) recorded an issue at (.+?):(\d+)(?::\d+)?: (.*)$/u.exec(line);
+    match = /Test (?!run with)(.+?) recorded an issue(?: with \d+ arguments? .+?)? at (.+?):(\d+)(?::\d+)?: (.*)$/u.exec(line);
     if (match) {
       add(unquote(match[1]!), { file: match[2]!, line: Number(match[3]), message: match[4]!.trim() });
       continue;
@@ -658,6 +715,7 @@ export async function runXcodebuildTests(input: {
   derivedDataPath: string;
   testArgs: Pick<AppleRunTestsArgs, "testPlan" | "onlyTesting" | "skipTesting" | "buildOnly" | "timeoutMs">;
   spawnProcess: typeof spawn;
+  logger?: Pick<Logger, "warn">;
   platform?: NodeJS.Platform;
 }): Promise<AppleTestRunOutcome> {
   const cacheRoot = path.dirname(input.derivedDataPath);
@@ -752,6 +810,10 @@ export async function runXcodebuildTests(input: {
   const savedBundlePath = fs.existsSync(resultBundlePath) ? resultBundlePath : null;
   const bundle = savedBundlePath && input.testArgs.buildOnly !== true ? await readXcresultTestSummary(savedBundlePath) : null;
   const summary = summarizeXcodebuildTestLog(output, { timedOut, timeoutMs }, bundle);
+  // A stopped run leaves an incomplete bundle, and a failed build leaves one with no test.
+  if (savedBundlePath && !bundle && !timedOut && summary.testsExecuted) {
+    input.logger?.warn("apple.tests.result_bundle_unreadable", { resultBundlePath: savedBundlePath, exitCode });
+  }
   const reason = testRunFailureReason(output, {
     exitCode,
     timedOut,

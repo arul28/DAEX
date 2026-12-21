@@ -81,7 +81,9 @@ enum SessionReplay {
     guard sdk.getDistinctId() != distinctId else { return }
     sdk.stopSessionRecording()
     // An identified SDK keeps its id through `identify`; reset first.
+    // The reset also drops the flags, so an earlier answer cannot start replay.
     sdk.reset()
+    answer = nil
     sdk.identify(distinctId)
     startIfFlagAllows()
   }

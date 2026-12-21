@@ -3960,16 +3960,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     udid: string | null,
     chatSessionId: string | null,
     watchedBeforeStop = false,
-  ): AppleLaneBusyReason[] => laneBusyReasons({
-    streaming: runtime.streamStatus.running && (!udid || runtime.streamStatus.deviceUdid === udid),
-    watched: watchedBeforeStop || (runtime.streamStatus.running && laneIsWatched(runtime)),
-    recording: recordings.active({ laneId: runtime.key }),
-    // The claim comes before the device boot, and the udid only after it.
-    testing: testRunInFlight?.laneKey === runtime.key || Boolean(udid && activeTestUdids.has(udid)),
-    launching: Boolean(runtime.activeLaunchId),
-    installing: laneAppInstalls.has(runtime.key),
-    lease: othersLease(appleDeviceLeaseKey(runtime.key, null), chatSessionId),
-  }, chatSessionId);
+  ): AppleLaneBusyReason[] => {
+    // One recording for each lane, which can be on one of its extra devices.
+    const recording = recordings.active({ laneId: runtime.key });
+    return laneBusyReasons({
+      streaming: runtime.streamStatus.running && (!udid || runtime.streamStatus.deviceUdid === udid),
+      watched: watchedBeforeStop || (runtime.streamStatus.running && laneIsWatched(runtime)),
+      recording: recording && (!udid || recording.udid === udid) ? recording : null,
+      // The claim comes before the device boot, and the udid only after it.
+      testing: testRunInFlight?.laneKey === runtime.key || Boolean(udid && activeTestUdids.has(udid)),
+      launching: Boolean(runtime.activeLaunchId),
+      installing: laneAppInstalls.has(runtime.key),
+      lease: othersLease(appleDeviceLeaseKey(runtime.key, null), chatSessionId),
+    }, chatSessionId);
+  };
 
   /** Detach, delete, takeover and the picker's delete, over the registry above. */
   const lifecycle = createLaneDeviceLifecycle<LaneRuntime>({
@@ -9788,7 +9792,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // xcodebuild installs the app under test; on an attached device it is
       // ADE's to remove later only when it was not there before.
       result = await installTracked(target.udid, bundleId, () => (
-        runXcodebuildTests({ projectRoot, projectPath, scheme, device: target, derivedDataPath, testArgs, spawnProcess })
+        runXcodebuildTests({ projectRoot, projectPath, scheme, device: target, derivedDataPath, testArgs, spawnProcess, logger: args.logger })
       ));
     } finally {
       releaseBuildPath();
