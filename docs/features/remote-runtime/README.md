@@ -394,7 +394,11 @@ directory; nothing re-pairs on its own. Account adoption keeps its own classifie
   was too busy to answer" or "macOS is asking on Studio's screen…" instead of a
   network error. See
   [storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt).
-- **Recent freezes.** The freeze toast says it once and goes; the Connection
+- **Recent freezes.** The toast says when the machine recovered and how long
+  it paused. Desktop and web show the Cloud lane when the account's local
+  index matches the reporting machine. A restart or CPU overload keeps a
+  warning with details. An unexplained pause gets a brief information notice.
+  The Connection
   Doctor keeps the last five of each machine from the past 24 hours in this
   window (`renderer/lib/hostStallToast.ts` `recordHostStall` /
   `recentHostStalls`) and lists them under **Recent freezes**, one row each:

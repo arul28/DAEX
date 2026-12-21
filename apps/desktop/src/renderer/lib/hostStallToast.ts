@@ -1,7 +1,7 @@
 import { READABLE_TOAST_DURATION_MS, showToast } from "../components/app/toast/toastStore";
-import { describeHostStall, describeHostStorageWait, hostStallShortCause } from "../../shared/connectionDiagnosis";
+import { describeHostRecovery, describeHostStorageWait, hostStallShortCause } from "../../shared/connectionDiagnosis";
 import type { RemoteRuntimeHostStall, RemoteRuntimeHostStorageWait } from "../../shared/types";
-import { machineLabelForMachine } from "../state/adeCloudLaneIndex";
+import { adeCloudLaneComputerForMachine, machineLabelForMachine } from "../state/adeCloudLaneIndex";
 
 /** Older than this, a freeze no longer explains the reconnect just seen. */
 const ANNOUNCE_WINDOW_MS = 5 * 60_000;
@@ -75,7 +75,7 @@ function resolveHostToastMachineName(args: {
 }
 
 /**
- * "Studio froze for 12s. Its CPU is overloaded (load 21 on 8 cores)." once per
+ * "Studio recovered after 12s" once per
  * freeze, when a machine is reached again and says it froze. Without it the
  * reconnect read as this device's network failing.
  *
@@ -102,13 +102,18 @@ export function announceHostStall(args: {
   if (announced.has(key)) return;
   announced.add(key);
   if (announced.size > 64) announced.delete(announced.values().next().value as string);
-  const summary = describeHostStall(stall, resolveHostToastMachineName(args));
+  const summary = describeHostRecovery(stall, resolveHostToastMachineName(args));
+  // A different project can be open when the report arrives. Only name a
+  // lane matched to this host, in a chip masked by the replay policy.
+  const lane = adeCloudLaneComputerForMachine(args)?.laneName.trim();
   showToast({
     id: `host-stall:${args.machineKey}`,
-    tone: "warning",
+    tone: summary.detail ? "warning" : "info",
     title: summary.title,
     message: summary.detail,
-    durationMs: READABLE_TOAST_DURATION_MS,
+    chips: lane ? [{ label: lane }] : undefined,
+    replayMask: { title: true, message: true },
+    durationMs: summary.detail ? READABLE_TOAST_DURATION_MS : undefined,
   });
 }
 

@@ -42,6 +42,8 @@ export type HostStallSummary = {
   detail: string;
 };
 
+type HostStallFacts = Pick<SyncHostStall, "durationMs" | "loadAverage1m" | "cpuCount" | "restarted" | "blockedPath">;
+
 /**
  * Explain a freeze the host reported after it recovered.
  *
@@ -50,7 +52,7 @@ export type HostStallSummary = {
  * honest answer is only that ADE there was too busy to answer.
  */
 export function describeHostStall(
-  stall: Pick<SyncHostStall, "durationMs" | "loadAverage1m" | "cpuCount" | "restarted" | "blockedPath"> & { agoMs?: number },
+  stall: HostStallFacts & { agoMs?: number },
   machineName: string | null | undefined,
 ): HostStallSummary {
   const machine = machineLabel(machineName);
@@ -70,6 +72,19 @@ export function describeHostStall(
       ? `Its CPU is overloaded (load ${overload.load} on ${overload.cores} cores).`
       : `${BRAND.NAME} on ${machine} was too busy to answer.`,
   };
+}
+
+/** A reconnect reports a past pause, even if the connection has since changed again. */
+export function describeHostRecovery(
+  stall: HostStallFacts,
+  machineName: string | null | undefined,
+): { title: string; detail?: string } {
+  const title = `${machineLabel(machineName)} recovered after ${formatSeconds(stall.durationMs)}`;
+  if (stall.restarted) return { title, detail: describeHostStall(stall, machineName).detail };
+  const overload = hostStallOverload(stall);
+  return overload
+    ? { title, detail: `Its CPU was overloaded (load ${overload.load} on ${overload.cores} cores).` }
+    : { title };
 }
 
 /** The load and cores of a freeze whose CPU was overloaded (load above the core count), else null. */
