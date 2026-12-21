@@ -87,6 +87,17 @@ Each tab is a root screen, a `+Actions` extension and helper modules.
 `-adePreviewScreen <name>` (DEBUG, `WorkPreviews.swift` and the `*Previews.swift`
 files) draws one fixture screen with no pairing, brain or network.
 
+**Main-thread stack.** A phone's main thread has 1008 KB of stack; the simulator's
+has 8 MB, so a screen that needs more crashes only on phones. The cost is in
+large views: each closure that captures `self` copies the whole struct, and a
+long modifier chain keeps all those copies on the stack at once. Split such a
+view into small non-generic views that SwiftUI builds one after another
+(`WorkSessionDestinationContent.body`). Two guards: `scripts/ci/ios-main-stack.sh`
+measures the largest fixture screens and stops both TestFlight scripts when one
+needs more than 640 KB, and a phone that needs more than 800 KB
+(`MainStackMonitor.nearLimitBytes`) reports `MainStackNearLimitError` to Sentry
+once per launch.
+
 ## Connect your phone
 
 The phone connects to a **machine**, named by its account custom name, else its
@@ -503,6 +514,14 @@ the last 12 s; otherwise the phone probes liveness (ping, then 5–12 s by path)
   (`connection-token.<machineKey>`). **A failed read changes nothing**: only
   `errSecItemNotFound` means absent; any other error (before first unlock) must
   not re-key, rewrite or mint. The device id is provisional until Keychain reads.
+- **Copied device id.** Setting up an iPhone from another one copies the device
+  id but never the DPoP key, so a computer that knows the id with the other
+  phone's key refuses it. An account pairing refused that way takes a new id and
+  tries once more (`replaceRefusedDeviceId`). Only an answer to the hello counts,
+  never one to the identity challenge. Saved pairings keep the id they
+  were made with, in the hello (`syncPeerMetadata`) and in commands that name the
+  phone (`activeHostDeviceId`). The phone matches the host's text
+  (`syncDeviceKeyRefusalMarker`): do not reword it in `syncDpop.ts`.
 - **PIN pairing.** QR payload v3 (`PairingQrPayload.parse`, never a code);
   `pinConfigured: false` steers to generating a PIN; the live
   `pairing_result` (`invalid_pin`, `pin_not_set`, `pairing_failed`) wins. The

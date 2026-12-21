@@ -921,6 +921,31 @@ export function checkSyncFileBlobFields(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const DEVICE_KEY_REFUSAL_IOS_REL = "apps/ios/ADE/Services/SyncService.swift";
+const DEVICE_KEY_REFUSAL_HOST_REL = "apps/ade-cli/src/services/sync/syncDpop.ts";
+// Fixed here, not read from the app: installed phones keep matching this text.
+const DEVICE_KEY_REFUSAL_MARKER = "security key this machine has on record";
+
+/**
+ * The iPhone tells a security key mismatch from other refusals by the host's
+ * text (the code is the shared `auth_failed`), then takes a new device id. If
+ * the text drifts, a phone set up from another one can never connect again.
+ */
+export function checkDeviceKeyRefusalText(root = DEFAULT_ROOT) {
+  const read = (rel) => {
+    const full = path.join(root, rel);
+    return fs.existsSync(full) ? fs.readFileSync(full, "utf8") : "";
+  };
+  const errors = [];
+  if (!read(DEVICE_KEY_REFUSAL_IOS_REL).includes(`let syncDeviceKeyRefusalMarker = "${DEVICE_KEY_REFUSAL_MARKER}"`)) {
+    errors.push(`${DEVICE_KEY_REFUSAL_IOS_REL}: \`syncDeviceKeyRefusalMarker\` is no longer "${DEVICE_KEY_REFUSAL_MARKER}", the text every host sends.`);
+  }
+  if (!read(DEVICE_KEY_REFUSAL_HOST_REL).split("function syncDpopFailureMessage(")[1]?.includes(DEVICE_KEY_REFUSAL_MARKER)) {
+    errors.push(`${DEVICE_KEY_REFUSAL_HOST_REL}: \`syncDpopFailureMessage\` no longer says "${DEVICE_KEY_REFUSAL_MARKER}". Installed phones match that text, so keep it.`);
+  }
+  return errors;
+}
+
 const KV_DB_SCHEMA_FINGERPRINT_BUILD_REL = "scripts/build/kvDbSchemaFingerprint.ts";
 const KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL = "apps/desktop/src/main/services/state/kvDbSchemaFingerprint.ts";
 const KV_DB_DDL_IMPORT_RE = /\b(?:create\s+(?:unique\s+|virtual\s+|temp(?:orary)?\s+)?(?:table|index|view|trigger)|alter\s+table|drop\s+(?:table|index|view|trigger))\b/i;
@@ -1055,6 +1080,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),
     ...checkSyncFileBlobFields(root),
+    ...checkDeviceKeyRefusalText(root),
     ...checkApplePlanWriterPublicKeys(root),
   ];
 }

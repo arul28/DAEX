@@ -803,11 +803,39 @@ struct WorkSessionDestinationView: View {
   #endif
 }
 
+/// Keeps a large value on the heap, so a copy of the struct that holds it copies
+/// one pointer. `WorkSessionDestinationContent` is captured whole by dozens of
+/// closures, and each capture is a copy on the 1 MB main-thread stack.
+@propertyWrapper
+final class WorkHeapBoxed<Value> {
+  let wrappedValue: Value
+  init(wrappedValue: Value) { self.wrappedValue = wrappedValue }
+}
+
+/// `@State` for a large optional value, kept on the heap: the screen is copied
+/// whole into every closure that reads it, and a chat summary alone is 1.6 KB of
+/// each copy. Setting nil over nil changes nothing, like `@State`.
+@propertyWrapper
+struct WorkBoxedState<Value>: DynamicProperty {
+  @State private var box: WorkHeapBoxed<Value>?
+
+  var wrappedValue: Value? {
+    get { box?.wrappedValue }
+    nonmutating set { box = newValue.map { WorkHeapBoxed(wrappedValue: $0) } }
+  }
+
+  var projectedValue: Binding<Value?> {
+    Binding(get: { wrappedValue }, set: { wrappedValue = $0 })
+  }
+}
+
 struct WorkSessionDestinationContent: View {
   /// Non-observed reference: `WorkSessionDestinationView` owns the subscription
   /// and gates re-evaluation through `syncInputs` + `.equatable()`.
   let syncService: SyncService
-  let syncInputs: WorkSessionDestinationSyncInputs
+  /// Boxed, like the two `initial…` rows below: together they are 8 KB of every
+  /// copy of this view.
+  @WorkHeapBoxed var syncInputs: WorkSessionDestinationSyncInputs
   /// Observed so a mute toggled anywhere (Work-list row menu, settings) flows
   /// into `headerMenuModel` and re-renders the equatable-gated header menu.
   @ObservedObject private var pushNotificationService = PushNotificationService.shared
@@ -873,8 +901,8 @@ struct WorkSessionDestinationContent: View {
   var initialOpeningPromptDispatchHandled = false
   var initialOpeningDeliveryState: String? = nil
   var initialOpeningAttachments: [AgentChatFileRef] = []
-  let initialSession: TerminalSessionSummary?
-  let initialChatSummary: AgentChatSessionSummary?
+  @WorkHeapBoxed var initialSession: TerminalSessionSummary?
+  @WorkHeapBoxed var initialChatSummary: AgentChatSessionSummary?
   let transitionNamespace: Namespace.ID?
   let isLive: Bool
   let navigationChrome: WorkSessionNavigationChrome
@@ -965,7 +993,7 @@ struct WorkSessionDestinationContent: View {
     onDuoBack: (() -> Void)?
   ) {
     self.syncService = syncService
-    self.syncInputs = syncInputs
+    _syncInputs = WorkHeapBoxed(wrappedValue: syncInputs)
     _followedCloudChat = followedCloudChat
     self.followedCloudChatSnapshot = followedCloudChatSnapshot
     _observedLaneId = observedLaneId
@@ -975,8 +1003,8 @@ struct WorkSessionDestinationContent: View {
     self.initialOpeningPromptDispatchHandled = initialOpeningPromptDispatchHandled
     self.initialOpeningDeliveryState = initialOpeningDeliveryState
     self.initialOpeningAttachments = initialOpeningAttachments
-    self.initialSession = initialSession
-    self.initialChatSummary = initialChatSummary
+    _initialSession = WorkHeapBoxed(wrappedValue: initialSession)
+    _initialChatSummary = WorkHeapBoxed(wrappedValue: initialChatSummary)
     self.transitionNamespace = transitionNamespace
     self.isLive = isLive
     self.navigationChrome = navigationChrome
@@ -3016,12 +3044,22 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
-  /// The chat column is type-erased in two places on purpose
-  /// (`chatColumnBody`, `chatColumnPresentations`). Written as one chain, its
-  /// ~40 modifiers are a single nested generic type, and the Swift runtime
-  /// builds its metadata on the main thread the first time a chat opens:
-  /// seconds on a phone (Sentry ADE-IOS-R/S). `AnyView` breaks the chain into
-  /// small types; the identity of each piece is stable.
+  /// The chat column is built in three separate view updates on purpose
+  /// (`WorkChatColumnPresentationsPart`, `WorkChatColumnRootPart`). Written as
+  /// one chain, it broke phones in two ways:
+  /// - Its ~40 modifiers are a single nested generic type, and the Swift runtime
+  ///   builds its metadata on the main thread the first time a chat opens:
+  ///   seconds on a phone (Sentry ADE-IOS-R/S).
+  /// - Every step holds copies of this view and of the chat view on the stack at
+  ///   once. Together they passed the main thread's 1 MB, and the app crashed
+  ///   when a chat opened (Sentry ADE-IOS-3W/3X). The simulator's main thread
+  ///   has 8 MB, so this never shows there.
+  /// Each part is a small non-generic view that SwiftUI builds after its parent
+  /// has returned, so neither the types nor the stack frames add up.
+  ///
+  /// A part must not be the only reader of an observed value. When it runs alone
+  /// it still gets this view as it was at the last `body`, so read the value in
+  /// `body` too (here `threadFrameRevision` does that).
   var body: some View {
     Group {
       if let duoPane {
@@ -3099,8 +3137,8 @@ struct WorkSessionDestinationContent: View {
   /// The chat as it has always been: header chrome, transcript, composer, and
   /// the sheets those surfaces present. A wide display only changes where it
   /// sits, never what it is.
-  private var chatColumnPresentations: some View {
-    sessionDestinationRoot
+  fileprivate var chatColumnPresentations: some View {
+    WorkChatColumnRootPart(column: { self })
       .modifier(chatColumnCloudAndStateModifier)
       .workSessionNavigationChrome(
         // The wide column's chrome is the rail around the split (`body`).
@@ -3273,252 +3311,287 @@ struct WorkSessionDestinationContent: View {
     )
   }
 
-  /// Non-generic `ViewModifier` boundary (replaces the old `AnyView` chain break
-  /// without re-introducing Sentry ADE-IOS-R/S 40-deep generic metadata chains).
+  /// Boxed once, so the lifecycle closures share one heap copy of this view
+  /// instead of each copying it onto the stack (see `body`).
   private var chatColumnBody: some View {
-    let activeLaneId = session?.laneId ?? initialSession?.laneId ?? ""
-    let settledHydrationKey = "\(sessionId)|\((session ?? initialSession)?.laneId ?? "")|\((session ?? initialSession)?.settledSubagentCount ?? 0)|\(chatInfoPresented || duoPaneOpen)"
-    return chatColumnPresentations
-      .modifier(WorkSessionDestinationLifecycleModifier(
-        syncService: syncService,
-        sessionId: sessionId,
-        isCrossProject: isCrossProject,
-        threadFrameRevision: threadModel?.frame?.revision,
-        threadOverlayInputs: threadOverlayInputs,
-        effectiveTranscriptStatus: workChatTranscriptPreferenceStatus(
-          sessionStatus: normalizedWorkChatSessionStatus(session: session, summary: chatSummary),
-          liveTurnActiveHint: liveTurnActiveHint
+    let column = WorkHeapBoxed(wrappedValue: self)
+    return WorkChatColumnPresentationsPart(column: { column.wrappedValue })
+      .modifier(Self.makeLifecycleModifier(column: column))
+  }
+
+  private static func makeLifecycleModifier(
+    column: WorkHeapBoxed<WorkSessionDestinationContent>
+  ) -> WorkSessionDestinationLifecycleModifier {
+    WorkSessionDestinationLifecycleModifier(
+      syncService: column.wrappedValue.syncService,
+      sessionId: column.wrappedValue.sessionId,
+      isCrossProject: column.wrappedValue.isCrossProject,
+      threadFrameRevision: column.wrappedValue.threadModel?.frame?.revision,
+      threadOverlayInputs: column.wrappedValue.threadOverlayInputs,
+      effectiveTranscriptStatus: workChatTranscriptPreferenceStatus(
+        sessionStatus: normalizedWorkChatSessionStatus(
+          session: column.wrappedValue.session,
+          summary: column.wrappedValue.chatSummary
         ),
-        activeLaneId: activeLaneId,
-        chatLaneShareLaneId: chatLaneShareLaneId,
-        sponsoredHeldPhoneTaskKey: sponsoredHeldPhoneTaskKey,
-        headerMenuPrLookupKey: headerMenuPrLookupKey,
-        pollingKey: pollingKey,
-        threadCommentsRefreshKey: threadCommentsRefreshKey,
-        cursorCloudMirrorWatchKey: cursorCloudMirrorWatchKey,
-        chatSummary: chatSummary,
-        hostPendingInputItemId: hostPendingInputItemId,
-        chatInfoPresented: chatInfoPresented,
-        chatChildRoster: chatChildRoster,
-        hydratedLaneSubagentSessions: hydratedLaneSubagentSessions,
-        settledHydrationKey: settledHydrationKey,
-        remoteRosterTitlePublisher: remoteRosterTitlePublisher,
-        remoteRosterRowWait: RemoteRosterRowWait(
-          sessionId: sessionId,
-          machineKey: remoteRosterRowMachineKey,
-          waiting: session == nil
-        ),
-        onAppear: {
-          ChatOpenCloseTiming.destinationAppeared(sessionId: sessionId)
-          chatDestinationVisible = true
-          syncService.noteChatDestinationAppeared(sessionId: sessionId)
-          registerChatCommandScope()
-          attachThreadModel()
-          syncThreadOverlays()
-          openThreadSubscriptionIfNeeded()
-          let openedSessionId = sessionId
-          Task { await PushNotificationService.shared.removeDeliveredNotifications(sessionId: openedSessionId) }
-        },
-        onCrossProjectChange: { wasForeign, isForeign in
-          switch hubChatActivationScopeTransition(wasForeign: wasForeign, isForeign: isForeign) {
-          case .rebindToActive:
-            hubActivationRebindTask?.cancel()
-            syncService.clearCrossProjectChatScope(sessionId: sessionId)
-            hubActivationRebindTask = Task { await rebindChatAfterHubActivation() }
-          case .restoreForeign:
-            hubActivationRebindTask?.cancel()
-            if let announcedLaneId {
-              syncService.releaseLaneOpen(laneId: announcedLaneId)
-              self.announcedLaneId = nil
-            }
-            registerChatCommandScope()
-            hubActivationRebindTask = Task { await restoreForeignChatScopeAfterActivationRollback() }
-          case .none:
-            break
+        liveTurnActiveHint: column.wrappedValue.liveTurnActiveHint
+      ),
+      activeLaneId: (column.wrappedValue.session ?? column.wrappedValue.initialSession)?.laneId ?? "",
+      chatLaneShareLaneId: column.wrappedValue.chatLaneShareLaneId,
+      sponsoredHeldPhoneTaskKey: column.wrappedValue.sponsoredHeldPhoneTaskKey,
+      headerMenuPrLookupKey: column.wrappedValue.headerMenuPrLookupKey,
+      pollingKey: column.wrappedValue.pollingKey,
+      threadCommentsRefreshKey: column.wrappedValue.threadCommentsRefreshKey,
+      cursorCloudMirrorWatchKey: column.wrappedValue.cursorCloudMirrorWatchKey,
+      chatSummary: column.wrappedValue.chatSummary,
+      hostPendingInputItemId: column.wrappedValue.hostPendingInputItemId,
+      chatInfoPresented: column.wrappedValue.chatInfoPresented,
+      chatChildRoster: column.wrappedValue.chatChildRoster,
+      hydratedLaneSubagentSessions: column.wrappedValue.hydratedLaneSubagentSessions,
+      settledHydrationKey: column.wrappedValue.settledHydrationKey,
+      remoteRosterTitlePublisher: column.wrappedValue.remoteRosterTitlePublisher,
+      remoteRosterRowWait: RemoteRosterRowWait(
+        sessionId: column.wrappedValue.sessionId,
+        machineKey: column.wrappedValue.remoteRosterRowMachineKey,
+        waiting: column.wrappedValue.session == nil
+      ),
+      onAppear: { column.wrappedValue.enterChatDestination() },
+      onCrossProjectChange: { wasForeign, isForeign in
+        switch hubChatActivationScopeTransition(wasForeign: wasForeign, isForeign: isForeign) {
+        case .rebindToActive:
+          column.wrappedValue.hubActivationRebindTask?.cancel()
+          column.wrappedValue.syncService.clearCrossProjectChatScope(sessionId: column.wrappedValue.sessionId)
+          column.wrappedValue.hubActivationRebindTask = Task { await column.wrappedValue.rebindChatAfterHubActivation() }
+        case .restoreForeign:
+          column.wrappedValue.hubActivationRebindTask?.cancel()
+          if let announcedLaneId = column.wrappedValue.announcedLaneId {
+            column.wrappedValue.syncService.releaseLaneOpen(laneId: announcedLaneId)
+            column.wrappedValue.announcedLaneId = nil
           }
-        },
-        onInitialTask: {
-          registerChatCommandScope()
-          if session == nil {
-            session = initialSession
-          }
-          if chatSummary == nil {
-            chatSummary = initialChatSummary
-            appliedLiveModelChangeStamp = syncService.chatLiveModelChanges[sessionId]?.stamp ?? 0
-          }
-          if lastKnownChatSummary == nil {
-            lastKnownChatSummary = initialChatSummary
-          }
-          if initialOpeningPromptNeedsManualRetry, let initialOpeningPrompt {
-            composerDraftRestore = WorkChatComposerDraftRestore(text: initialOpeningPrompt)
-            openingDeliveryWarning = SyncRequestTimeout.chatSendMessage
-          }
-          stageInitialOpeningPromptEchoIfNeeded()
-          let wasLiveBeforeLoad = isLiveAndReachable
-          await load()
-          initialLoadCompleted = true
-          if !wasLiveBeforeLoad, session == nil {
-            await loadMissingSessionWhenLive()
-          }
-          await sendInitialOpeningPromptIfNeeded()
-          refreshChatInfoSnapshots()
-          if !isRemoteOnlyChat {
-            await refreshRemoteSubagentSnapshots()
-          }
-        },
-        onThreadFrameApplied: { handleThreadFrameApplied() },
-        onSyncThreadOverlays: { syncThreadOverlays() },
-        onTurnStatusChanged: { previous, current in
-          guard previous == "active", current != "active" else { return }
-          sponsoredTurnsEnded += 1
-          Task { await reconcileOptimisticSteersAfterTurnEnd() }
-        },
-        onWorkProjectionTick: {
-          guard !isRemoteOnlyChat else { return }
-          guard shouldRefreshSessionRowFromLocalStore() else { return }
-          Task { await refreshSessionRowFromLocalStore() }
-        },
-        onProofProjectionTick: {
-          guard !isRemoteOnlyChat else { return }
-          Task { await refreshArtifacts(force: false) }
-        },
-        onLaneIdChanged: { newLaneId in
-          if observedLaneId != newLaneId {
-            observedLaneId = newLaneId
-          }
-        },
-        onSyncLanePresence: { await syncLanePresence() },
-        onSyncSponsoredHeldPhone: { await syncSponsoredHeldPhone() },
-        onHeaderMenuPrLookup: {
-          guard !personalChat, !isRemoteOnlyChat || isRemoteMachineChat else { return }
-          guard resolvesLanePr else { return }
-          await resolveLaneOpenPr(for: headerMenuLaneId)
-          if sharesActiveProjectRepo {
-            await loadPrCreateCapabilitiesIfNeeded()
-          }
-        },
-        onLaneGithubPrItemsChanged: { newItems in
-          guard sharesActiveProjectRepo, resolvesLanePr else { return }
-          let trimmed = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
-          guard !trimmed.isEmpty, let lane = lanes.first(where: { $0.id == trimmed }) else { return }
-          let resolvedTag = selectLaneTabPrTag(
-            lane: lane,
-            pullRequests: laneOpenPr.map { [$0] } ?? [],
-            githubPrs: newItems
-          )
-          if let resolvedTag {
-            if lanePrTag != resolvedTag {
-              lanePrTag = resolvedTag
-            }
-            if let existingSummary = lanePrSummary,
-               existingSummary.githubPrNumber != resolvedTag.githubPrNumber || existingSummary.state != resolvedTag.state {
-              lanePrSummary = nil
-            }
-          } else if lanePrSummary == nil && laneOpenPr == nil {
-            if lanePrTag != nil { lanePrTag = nil }
-          } else if let existingSummary = lanePrSummary {
-            let summaryTag = workChatLanePrTag(from: existingSummary)
-            if lanePrTag != summaryTag { lanePrTag = summaryTag }
-          }
-        },
-        onPollIfNeeded: { await pollIfNeeded() },
-        onRunEmptyThreadProbe: { await runEmptyThreadProbe() },
-        onRefreshThreadComments: {
-          guard isLiveAndReachable, syncService.supportsThreadComments(sessionId: sessionId) else { return }
-          try? await syncService.refreshThreadComments(sessionId: sessionId)
-        },
-        onCursorCloudMirrorWatch: {
-          let watchId = sessionId
-          let agentId = composerChatSummary?.cursorCloudAgentId?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-          guard scenePhase == .active, !agentId.isEmpty else { return }
-          await syncService.watchCursorCloudMirror(sessionId: watchId, watching: true)
-          await withTaskCancellationHandler {
-            while !Task.isCancelled {
-              do {
-                try await Task.sleep(nanoseconds: 3_600_000_000_000)
-              } catch {
-                break
-              }
-            }
-          } onCancel: {
-            Task {
-              await syncService.watchCursorCloudMirror(sessionId: watchId, watching: false)
-            }
-          }
-        },
-        onChatSummaryChanged: { newValue in
-          if let newValue {
-            lastKnownChatSummary = newValue
-          }
-          refreshScheduledWorkSnapshots()
-        },
-        onPendingInputChanged: { refreshSubagentSnapshots() },
-        onChatInfoPresentationChanged: { presented in handleChatInfoPresentationChange(presented) },
-        onChildRosterChanged: {
-          rebuildMergedChatChildRoster()
-          refreshSubagentSnapshots()
-        },
-        onSettledSubagentsTask: {
-          let activeRow = session ?? initialSession
-          let settledCount = activeRow?.settledSubagentCount ?? 0
-          guard !isRemoteOnlyChat,
-                settledCount > 0,
-                let laneId = activeRow?.laneId,
-                !laneId.isEmpty,
-                !isWorkRemoteLaneId(laneId)
-          else {
-            if !hydratedLaneSubagentSessions.isEmpty {
-              hydratedLaneSubagentSessions = []
-            }
-            return
-          }
-          guard chatInfoPresented || duoPaneOpen else { return }
-          let fetched = await syncService.fetchLaneSessionsForSubagents(laneId: laneId)
-          guard !Task.isCancelled else { return }
-          hydratedLaneSubagentSessions = fetched
-        },
-        onRemoteRosterTitle: { title in followRemoteRosterTitle(title) },
-        onLiveModelChangeHeard: {
-          reconcileChatSummaryModeFromCacheIfNeeded()
-          Task { await refreshChatSummaryFromHost() }
-        },
-        onAdoptRemoteRosterRow: { await adoptRemoteRosterRowWhenListed() },
-        onDisappear: {
-          finishTrackingOffRecovery(shouldSend: false)
-          chatDestinationVisible = false
-          syncService.noteChatDestinationDisappeared(sessionId: sessionId)
-          detachThreadModel()
-          threadSubscriptionOpened = false
-          ChatThreadSignposts.cancelOpen(sessionId: sessionId)
-          hubActivationRebindTask?.cancel()
-          hubActivationRebindTask = nil
-          if let announcedLaneId {
-            syncService.releaseLaneOpen(laneId: announcedLaneId)
-            self.announcedLaneId = nil
-          }
-          cleanupLoadedArtifactContent()
-          postSendRefreshTask?.cancel()
-          postSendRefreshTask = nil
-          let wasCrossProject = isCrossProject
-          let wasPersonalChat = personalChat
-          if wasCrossProject || wasPersonalChat {
-            Task { @MainActor in
-              guard !syncService.chatDestinationIsVisible(sessionId: sessionId) else { return }
-              try? await syncService.unsubscribeFromChatEvents(sessionId: sessionId)
-              if wasCrossProject {
-                syncService.clearCrossProjectChatScope(sessionId: sessionId)
-              } else {
-                syncService.clearPersonalChatScope(sessionId: sessionId)
-              }
-            }
-          } else if let currentSession = session ?? initialSession,
-                    isChatSession(currentSession),
-                    !syncService.chatDestinationIsVisible(sessionId: sessionId) {
-            syncService.scheduleChatEventUnsubscribe(sessionId: sessionId)
-          }
+          column.wrappedValue.registerChatCommandScope()
+          column.wrappedValue.hubActivationRebindTask = Task { await column.wrappedValue.restoreForeignChatScopeAfterActivationRollback() }
+        case .none:
+          break
         }
-      ))
+      },
+      onInitialTask: { await column.wrappedValue.runInitialTask() },
+      onThreadFrameApplied: { column.wrappedValue.handleThreadFrameApplied() },
+      onSyncThreadOverlays: { column.wrappedValue.syncThreadOverlays() },
+      onTurnStatusChanged: { previous, current in
+        guard previous == "active", current != "active" else { return }
+        column.wrappedValue.sponsoredTurnsEnded += 1
+        Task { await column.wrappedValue.reconcileOptimisticSteersAfterTurnEnd() }
+      },
+      onWorkProjectionTick: {
+        guard !column.wrappedValue.isRemoteOnlyChat else { return }
+        guard column.wrappedValue.shouldRefreshSessionRowFromLocalStore() else { return }
+        Task { await column.wrappedValue.refreshSessionRowFromLocalStore() }
+      },
+      onProofProjectionTick: {
+        guard !column.wrappedValue.isRemoteOnlyChat else { return }
+        Task { await column.wrappedValue.refreshArtifacts(force: false) }
+      },
+      onLaneIdChanged: { newLaneId in
+        if column.wrappedValue.observedLaneId != newLaneId {
+          column.wrappedValue.observedLaneId = newLaneId
+        }
+      },
+      onSyncLanePresence: { await column.wrappedValue.syncLanePresence() },
+      onSyncSponsoredHeldPhone: { await column.wrappedValue.syncSponsoredHeldPhone() },
+      onHeaderMenuPrLookup: { await column.wrappedValue.lookUpHeaderMenuPr() },
+      onLaneGithubPrItemsChanged: { newItems in column.wrappedValue.applyLaneGithubPrItems(newItems) },
+      onPollIfNeeded: { await column.wrappedValue.pollIfNeeded() },
+      onRunEmptyThreadProbe: { await column.wrappedValue.runEmptyThreadProbe() },
+      onRefreshThreadComments: {
+        guard column.wrappedValue.isLiveAndReachable,
+              column.wrappedValue.syncService.supportsThreadComments(sessionId: column.wrappedValue.sessionId)
+        else { return }
+        try? await column.wrappedValue.syncService.refreshThreadComments(sessionId: column.wrappedValue.sessionId)
+      },
+      onCursorCloudMirrorWatch: { await column.wrappedValue.watchCursorCloudMirror() },
+      onChatSummaryChanged: { newValue in
+        if let newValue {
+          column.wrappedValue.lastKnownChatSummary = newValue
+        }
+        column.wrappedValue.refreshScheduledWorkSnapshots()
+      },
+      onPendingInputChanged: { column.wrappedValue.refreshSubagentSnapshots() },
+      onChatInfoPresentationChanged: { presented in column.wrappedValue.handleChatInfoPresentationChange(presented) },
+      onChildRosterChanged: {
+        column.wrappedValue.rebuildMergedChatChildRoster()
+        column.wrappedValue.refreshSubagentSnapshots()
+      },
+      onSettledSubagentsTask: { await column.wrappedValue.hydrateSettledSubagents() },
+      onRemoteRosterTitle: { title in column.wrappedValue.followRemoteRosterTitle(title) },
+      onLiveModelChangeHeard: {
+        column.wrappedValue.reconcileChatSummaryModeFromCacheIfNeeded()
+        Task { await column.wrappedValue.refreshChatSummaryFromHost() }
+      },
+      onAdoptRemoteRosterRow: { await column.wrappedValue.adoptRemoteRosterRowWhenListed() },
+      onDisappear: { column.wrappedValue.leaveChatDestination() }
+    )
+  }
+
+  private var settledHydrationKey: String {
+    let row = session ?? initialSession
+    return "\(sessionId)|\(row?.laneId ?? "")|\(row?.settledSubagentCount ?? 0)|\(chatInfoPresented || duoPaneOpen)"
+  }
+
+  private func enterChatDestination() {
+    ChatOpenCloseTiming.destinationAppeared(sessionId: sessionId)
+    chatDestinationVisible = true
+    syncService.noteChatDestinationAppeared(sessionId: sessionId)
+    registerChatCommandScope()
+    attachThreadModel()
+    syncThreadOverlays()
+    openThreadSubscriptionIfNeeded()
+    let openedSessionId = sessionId
+    Task { await PushNotificationService.shared.removeDeliveredNotifications(sessionId: openedSessionId) }
+  }
+
+  private func runInitialTask() async {
+    registerChatCommandScope()
+    if session == nil {
+      session = initialSession
+    }
+    if chatSummary == nil {
+      chatSummary = initialChatSummary
+      appliedLiveModelChangeStamp = syncService.chatLiveModelChanges[sessionId]?.stamp ?? 0
+    }
+    if lastKnownChatSummary == nil {
+      lastKnownChatSummary = initialChatSummary
+    }
+    if initialOpeningPromptNeedsManualRetry, let initialOpeningPrompt {
+      composerDraftRestore = WorkChatComposerDraftRestore(text: initialOpeningPrompt)
+      openingDeliveryWarning = SyncRequestTimeout.chatSendMessage
+    }
+    stageInitialOpeningPromptEchoIfNeeded()
+    let wasLiveBeforeLoad = isLiveAndReachable
+    await load()
+    initialLoadCompleted = true
+    if !wasLiveBeforeLoad, session == nil {
+      await loadMissingSessionWhenLive()
+    }
+    await sendInitialOpeningPromptIfNeeded()
+    refreshChatInfoSnapshots()
+    if !isRemoteOnlyChat {
+      await refreshRemoteSubagentSnapshots()
+    }
+  }
+
+  private func lookUpHeaderMenuPr() async {
+    guard !personalChat,
+          !isRemoteOnlyChat || isRemoteMachineChat
+    else { return }
+    guard resolvesLanePr else { return }
+    await resolveLaneOpenPr(for: headerMenuLaneId)
+    if sharesActiveProjectRepo {
+      await loadPrCreateCapabilitiesIfNeeded()
+    }
+  }
+
+  private func applyLaneGithubPrItems(_ newItems: [GitHubPrListItem]) {
+    guard sharesActiveProjectRepo, resolvesLanePr else { return }
+    let trimmed = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, let lane = lanes.first(where: { $0.id == trimmed }) else { return }
+    let resolvedTag = selectLaneTabPrTag(
+      lane: lane,
+      pullRequests: laneOpenPr.map { [$0] } ?? [],
+      githubPrs: newItems
+    )
+    if let resolvedTag {
+      if lanePrTag != resolvedTag {
+        lanePrTag = resolvedTag
+      }
+      if let existingSummary = lanePrSummary,
+         existingSummary.githubPrNumber != resolvedTag.githubPrNumber || existingSummary.state != resolvedTag.state {
+        lanePrSummary = nil
+      }
+    } else if lanePrSummary == nil && laneOpenPr == nil {
+      if lanePrTag != nil { lanePrTag = nil }
+    } else if let existingSummary = lanePrSummary {
+      let summaryTag = workChatLanePrTag(from: existingSummary)
+      if lanePrTag != summaryTag { lanePrTag = summaryTag }
+    }
+  }
+
+  private func watchCursorCloudMirror() async {
+    let watchId = sessionId
+    let syncService = self.syncService
+    let agentId = composerChatSummary?.cursorCloudAgentId?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard scenePhase == .active, !agentId.isEmpty else { return }
+    await syncService.watchCursorCloudMirror(sessionId: watchId, watching: true)
+    await withTaskCancellationHandler {
+      while !Task.isCancelled {
+        do {
+          try await Task.sleep(nanoseconds: 3_600_000_000_000)
+        } catch {
+          break
+        }
+      }
+    } onCancel: {
+      Task {
+        await syncService.watchCursorCloudMirror(sessionId: watchId, watching: false)
+      }
+    }
+  }
+
+  private func hydrateSettledSubagents() async {
+    let activeRow = session ?? initialSession
+    let settledCount = activeRow?.settledSubagentCount ?? 0
+    guard !isRemoteOnlyChat,
+          settledCount > 0,
+          let laneId = activeRow?.laneId,
+          !laneId.isEmpty,
+          !isWorkRemoteLaneId(laneId)
+    else {
+      if !hydratedLaneSubagentSessions.isEmpty {
+        hydratedLaneSubagentSessions = []
+      }
+      return
+    }
+    guard chatInfoPresented || duoPaneOpen else { return }
+    let fetched = await syncService.fetchLaneSessionsForSubagents(laneId: laneId)
+    guard !Task.isCancelled else { return }
+    hydratedLaneSubagentSessions = fetched
+  }
+
+  private func leaveChatDestination() {
+    // The unsubscribe task below outlives this view: it holds these, not the view.
+    let syncService = self.syncService
+    let sessionId = self.sessionId
+    finishTrackingOffRecovery(shouldSend: false)
+    chatDestinationVisible = false
+    syncService.noteChatDestinationDisappeared(sessionId: sessionId)
+    detachThreadModel()
+    threadSubscriptionOpened = false
+    ChatThreadSignposts.cancelOpen(sessionId: sessionId)
+    hubActivationRebindTask?.cancel()
+    hubActivationRebindTask = nil
+    if let announcedLaneId {
+      syncService.releaseLaneOpen(laneId: announcedLaneId)
+      self.announcedLaneId = nil
+    }
+    cleanupLoadedArtifactContent()
+    postSendRefreshTask?.cancel()
+    postSendRefreshTask = nil
+    let wasCrossProject = isCrossProject
+    let wasPersonalChat = personalChat
+    if wasCrossProject || wasPersonalChat {
+      Task { @MainActor in
+        guard !syncService.chatDestinationIsVisible(sessionId: sessionId) else { return }
+        try? await syncService.unsubscribeFromChatEvents(sessionId: sessionId)
+        if wasCrossProject {
+          syncService.clearCrossProjectChatScope(sessionId: sessionId)
+        } else {
+          syncService.clearPersonalChatScope(sessionId: sessionId)
+        }
+      }
+    } else if let currentSession = session ?? initialSession,
+              isChatSession(currentSession),
+              !syncService.chatDestinationIsVisible(sessionId: sessionId) {
+      syncService.scheduleChatEventUnsubscribe(sessionId: sessionId)
+    }
   }
 
   /// Foreign Hub open → owning project committed. The switch tears the socket
@@ -5761,6 +5834,20 @@ func workCrossMachineBatchApprovalCardsSignature(
     parts.append("\(card.id):\(card.isTerminal ? 1 : 0)")
   }
   return (parts.joined(separator: ","), hasLiveCard)
+}
+
+/// The transcript, composer and empty states, built in their own view update.
+/// See `WorkSessionDestinationContent.body`.
+private struct WorkChatColumnRootPart: View {
+  let column: () -> WorkSessionDestinationContent
+  var body: some View { column().sessionDestinationRoot }
+}
+
+/// The header and the sheets around the root part, built in their own view
+/// update. See `WorkSessionDestinationContent.body`.
+private struct WorkChatColumnPresentationsPart: View {
+  let column: () -> WorkSessionDestinationContent
+  var body: some View { column().chatColumnPresentations }
 }
 
 extension WorkSessionDestinationContent: Equatable {

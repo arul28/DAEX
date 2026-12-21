@@ -992,10 +992,10 @@ final class AccountService: ObservableObject {
     deviceOwnershipStore.state
   }
 
-  /// Stable identity used for every account Attention device endpoint. It
-  /// intentionally matches the machine-registration device identity whenever
-  /// SyncService is available so registration, prefs, activities, and sign-out
-  /// all target the same relay row.
+  /// Stable identity used for every account Attention device endpoint, so
+  /// registration, prefs, activities, and sign-out all target the same relay row.
+  /// A paired computer may know this phone by an older id
+  /// (`SyncService.activeHostDeviceId`); the relay matches those by push token.
   var attentionDeviceId: String {
     SyncService.shared?.deviceId
       ?? UIDevice.current.identifierForVendor?.uuidString.lowercased()
@@ -1193,6 +1193,7 @@ final class AccountService: ObservableObject {
       // A live signed-in owner has committed the account boundary, including
       // non-interactive Clerk session restoration.
       isEndingAccountOwnership = false
+      ADEAnalyticsReviewContext.noteKnownPerson()
       if identity?.userId != nextIdentity.userId {
         invalidatePairingAuthorization()
         clearAttentionSnapshot()
