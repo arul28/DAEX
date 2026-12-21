@@ -1118,7 +1118,9 @@ describe("laneService delete outside .daex/worktrees", () => {
     /** Captures the service's operational lines; the rename-aside sweep only reports through them. */
     logger?: ReturnType<typeof createLogger>;
   }) {
-    const repoRoot = makeTempRepoRoot(opts.prefix);
+    const fixtureRoot = makeTempRepoRoot(opts.prefix);
+    const repoRoot = path.join(fixtureRoot, "repo");
+    fs.mkdirSync(repoRoot);
     const worktreesDir = path.join(repoRoot, ".daex", "worktrees");
     const db = await openFreshKvDb(path.join(repoRoot, "kv.sqlite"), createLogger());
     db.run(
@@ -1127,8 +1129,7 @@ describe("laneService delete outside .daex/worktrees", () => {
     );
     db.run(INSERT_LANE, ["lane-main", opts.projectId, "Main", null, "primary", "main", "main", repoRoot, null, 1, null, null, null, null, "active", NOW, null]);
     // A sibling of the repo, i.e. a worktree the user created outside ADE.
-    const worktreePath = (opts.makeWorktreePath
-      ?? ((root: string) => path.resolve(root, "..", `${path.basename(root)}-external`)))(repoRoot);
+    const worktreePath = opts.makeWorktreePath?.(repoRoot) ?? path.join(fixtureRoot, "external");
     if (opts.createDirectory !== false) fs.mkdirSync(worktreePath, { recursive: true });
     db.run(INSERT_LANE, [
       "lane-external", opts.projectId, "External", null, opts.laneType ?? "worktree", "main", "feature/external",
@@ -1255,14 +1256,13 @@ describe("laneService delete outside .daex/worktrees", () => {
   });
 
   it("drops an unregistered external symlink without following it", async () => {
-    const { db, service, repoRoot, worktreePath, events } = await setup({
+    const { db, service, worktreePath, events } = await setup({
       projectId: "proj-delete-symlink",
       prefix: "ade-lane-delete-symlink-",
       createDirectory: false,
     });
-    const realDirectory = path.resolve(repoRoot, "..", `${path.basename(repoRoot)}-real-external`);
+    const realDirectory = makeTempRepoRoot("ade-lane-delete-real-");
     try {
-      fs.mkdirSync(realDirectory, { recursive: true });
       fs.writeFileSync(path.join(realDirectory, "work.txt"), "user work\n", "utf8");
       fs.symlinkSync(realDirectory, worktreePath, DIRECTORY_LINK_TYPE);
       stubGitForDelete({ worktreePath });

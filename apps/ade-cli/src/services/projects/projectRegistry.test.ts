@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -31,6 +32,25 @@ afterEach(async () => {
     await removeTestTree(root);
   }
   tempRoots.clear();
+});
+
+it("refuses recursive fixture cleanup outside owned roots, including through a linked parent", async () => {
+  // Even with the guard removed both targets are disposable empty directories.
+  const sibling = path.join(os.tmpdir(), `unowned-${randomUUID()}`);
+  const child = path.join(sibling, "child");
+  const link = path.join(makeTempRoot(), "linked");
+  fs.mkdirSync(sibling);
+  try {
+    fs.mkdirSync(child);
+    createTestDirectoryLink(sibling, link);
+    await expect(fs.promises.rm(path.join(link, "child"), { recursive: true, force: true }))
+      .rejects.toThrow("Refusing recursive test removal");
+    expect(() => fs.rmSync(child, { recursive: true, force: true })).toThrow("Refusing recursive test removal");
+    expect(fs.existsSync(child)).toBe(true);
+  } finally {
+    if (fs.existsSync(child)) fs.rmdirSync(child);
+    fs.rmdirSync(sibling);
+  }
 });
 
 describe("ProjectRegistry", () => {

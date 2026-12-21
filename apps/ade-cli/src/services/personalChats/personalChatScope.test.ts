@@ -272,7 +272,8 @@ describe("PersonalChatScope", () => {
   it("validates a host cwd, creates it, and forwards it to the chat service", async () => {
     const { service, createRuntime } = fixture();
     const scope = new PersonalChatScope({ createRuntime });
-    const hostCwd = path.join(os.tmpdir(), `ade-host-cwd-${process.pid}-${Date.now()}`, "Music");
+    const hostRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-host-cwd-"));
+    const hostCwd = path.join(hostRoot, "Music");
 
     await scope.call("create", {
       provider: "claude",
@@ -293,7 +294,7 @@ describe("PersonalChatScope", () => {
     if (process.platform !== "win32") {
       expect(fs.statSync(hostCwd).mode & 0o777).toBe(0o755);
     }
-    fs.rmSync(path.dirname(hostCwd), { recursive: true, force: true });
+    fs.rmSync(hostRoot, { recursive: true, force: true });
     await scope.dispose();
   });
 

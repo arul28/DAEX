@@ -1459,14 +1459,10 @@ describe("ADE CLI", () => {
         () => runCli(["--socket", "browser", "screenshot", "--tab", "t1", "--text"]),
       );
       expect(textResult.exitCode).toBe(0);
-      const savedMatch = /saved\s+(\S+)/.exec(textResult.output);
+      const savedMatch = /saved\s+(.+?screenshot\.png)/.exec(textResult.output);
       expect(savedMatch).toBeTruthy();
-      const tempPath = savedMatch![1]!;
-      try {
-        expect(fs.readFileSync(tempPath)).toEqual(image);
-      } finally {
-        fs.rmSync(path.dirname(tempPath), { recursive: true, force: true });
-      }
+      // The test harness cleans the mkdtemp directory. Never delete a path parsed from output.
+      expect(fs.readFileSync(savedMatch![1]!)).toEqual(image);
     } finally {
       stopDesktop?.();
       stopRuntime?.();

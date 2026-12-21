@@ -1,3 +1,4 @@
+import "../../scripts/check-test-temp.mjs";
 import path from "node:path";
 import { defineConfig } from "vitest/config";
 import { BaseSequencer } from "vitest/node";
