@@ -4068,8 +4068,9 @@ export type AgentChatRuntimeOwnerRef = {
 
 /**
  * Another machine this chat ran commands on (`ade shell start --machine`):
- * the project there and the shells it started. Live only, kept by the chat's
- * own brain; a restart forgets it.
+ * the project there and the shells it started. Kept by the chat's own brain
+ * and saved with the chat, so a restart still knows it; an agent CLI in a
+ * terminal has no saved chat, and its record is live only.
  */
 export type AgentChatRemoteWorkUse = {
   machineKey: string;

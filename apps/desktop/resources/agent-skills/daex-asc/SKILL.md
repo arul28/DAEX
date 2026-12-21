@@ -105,7 +105,19 @@ Integrations › App Store Connect or directly inside the `daex integrations
 connect appstore` card. Once enabled, `daex integrations status appstore --text`
 also surfaces the local Apple web-session status and upcoming expiry so
 scheduled review checks can spot re-login needs in advance. Guide the person
-through `asc web auth login` in their own terminal and keep passwords out of chat.
+through `daex asc web auth login` in their own terminal and keep passwords out of chat.
+
+**When a `daex asc web …` command fails, read the `DAEX:` lines under its error.**
+They say when the Apple web session expired (Apple ends one on its own, so a
+scheduled lookup can fail with no change on your side). Then:
+
+1. Do not retry, and do not report the lookup as empty: it did not run.
+2. Do the part that needs no web session with the API key. `daex asc bundle-ids
+   capabilities list --bundle <BUNDLE_ID>` reads what a bundle ID has enabled; apps,
+   builds, testflight, signing, metadata, iap, reviews, status, validate and publish
+   work too. Only capabilities managed by Apple's web portal have to wait.
+3. Ask the person to run `daex asc web auth login` in their own terminal on that
+   computer, then run the command again.
 
 - For `daex asc web auth login --provider-id`, use the numeric App Store Connect provider ID. The ten-character Apple Team ID is for signing.
 - If `daex asc web bundle-ids capabilities enable` reports a verification error, check `daex asc web bundle-ids view --bundle-id <RESOURCE_ID>` and `daex asc bundle-ids capabilities list --bundle <BUNDLE_ID>` before retrying. The change may have succeeded.

@@ -63,6 +63,7 @@ export const ANTIGRAVITY_CTO_INSTRUCTIONS = [
   "All remaining DAEX operator tools (including extension packs) are listed under `Lazy:` on this same server:",
   "read `<toolName>.json` in this server's MCP schema directory for arguments and invoke them with",
   "`call_mcp_tool({ ServerName: \"daex-cto\", ToolName: \"<toolName>\", Arguments: { ... } })`.",
+  "After `noReply` or `react` ends the turn, end with only \".\" (not shown): an empty final message is an error here.",
 ].join("\n");
 
 /**

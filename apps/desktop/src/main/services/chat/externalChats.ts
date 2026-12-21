@@ -911,6 +911,12 @@ export type ExternalParentRouter = {
    * was deleted before finishing, so a held `askBot` does not stay wedged.
    */
   noteExternalChildSettled?(args: { parentSessionId: string; childSessionId: string }): void;
+  /**
+   * The chat on this machine that started `foreignSessionId`, a chat on
+   * another machine as it is named here (`remote:<device>:<chat>`). Null when
+   * no chat here started it.
+   */
+  localParentOfRemoteChild?(foreignSessionId: string): string | null;
 };
 
 /**

@@ -379,6 +379,36 @@ cd apps/desktop && npx vitest run <file>
 
 Fix until passing before moving to the next.
 
+### 3e. Run the CLI against a throwaway project
+
+An agent shell carries its own project, lane and chat (`ADE_PROJECT_ROOT`,
+`ADE_WORKSPACE_ROOT`, `ADE_LANE_ID`, `ADE_CHAT_SESSION_ID`) and the installed
+brain's socket. A `daex` run in a fixture folder uses those, not the fixture, and
+writes to the real project (it says so once on stderr). Clear them, and give the
+fixture its own home, project and socket:
+
+```bash
+F="$(git rev-parse --show-toplevel)/.ade/tmp/fixture"
+S=/tmp/ade-fixture-<lane>.sock            # Windows: S=//./pipe/ade-fixture-<lane>
+mkdir -p "$F/home" "$F/project" && git -C "$F/project" init -q
+fx() {
+  env -u ADE_PROJECT_ROOT -u ADE_WORKSPACE_ROOT -u ADE_LANE_ID -u ADE_CHAT_SESSION_ID \
+    -u ADE_RPC_SOCKET_PATH -u ADE_RPC_URL ADE_HOME="$F/home" \
+    node apps/ade-cli/dist/cli.cjs "$@"   # this lane's build, not the installed daex
+}
+fx --role cto serve --no-sync --socket "$S" > "$F/brain.log" 2>&1 &   # the brain, in the background
+fx --socket "$S" --project-root "$F/project" projects add "$F/project" --text
+fx --socket "$S" --project-root "$F/project" lanes list --text
+```
+
+- `--socket`, `--role` and `--project-root` go before the command.
+- When done, stop that brain by its own PID (check its command line names your
+  socket first), then delete `$F`. Never stop a `daex` you did not start.
+- **Keep scratch files in the lane:** `<lane>/.ade/tmp/` is git-ignored, goes away
+  with the lane, and has one path for every tool. On Windows, Git Bash's `/tmp` is
+  another folder for Node, Read and PowerShell. Never use the primary checkout's
+  `.ade/`.
+
 ---
 
 ## Parity Passes (4–8)

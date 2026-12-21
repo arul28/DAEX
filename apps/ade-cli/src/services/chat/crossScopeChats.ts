@@ -1167,6 +1167,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   const router: ExternalParentRouter = {
+    localParentOfRemoteChild(foreignSessionId) {
+      const childSessionId = parseForeignCallerSessionId(foreignSessionId)?.chatSessionId;
+      const machineKey = externalChatContext(foreignSessionId)?.machineKey;
+      if (!childSessionId || !machineKey) return null;
+      return remoteChildren.find((entry) => entry.childSessionId === childSessionId && entry.machineKey === machineKey)
+        ?.parentChatSessionId ?? null;
+    },
     route(wake, options) {
       const durable = options?.durable === true;
       const key = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);

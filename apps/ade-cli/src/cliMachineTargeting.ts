@@ -59,6 +59,8 @@ import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main
 import { pathIsWithinRoot, samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
 import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
 import { PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
+import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
+import { remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
 import { MAC_DESKTOP_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/macDesktop";
 import { APP_CONTROL_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/appControl";
 import { remoteMachineLongCallBudgetMs } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
@@ -591,7 +593,12 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     if (!usesWorkCopy) throw new CliUsageError("--no-code runs in an empty folder there, not a lane: leave out --lane.");
     if (codeChosen) throw new CliUsageError(`--no-code has no code to ready: leave out ${codeChosen}.`);
     if (machineClone) throw new CliUsageError("--no-code needs no repository there: leave out --clone.");
-    if (!terminatorArgs?.length) throw new CliUsageError("--no-code runs one command: daex shell start --machine <name> --no-code [--wait] -- <command>.");
+    if (!terminatorArgs?.length && !commandFlags.has("-c") && !commandFlags.has("--command")) {
+      throw new CliUsageError(
+        "--no-code runs one command: daex shell start --machine <name> --no-code [--wait] -- <command>. "
+          + 'For a line with shell syntax use -c "<line>" in place of --: that machine\'s own shell runs it (PowerShell on Windows).',
+      );
+    }
   }
   if (machineProject && !machine && !allMachines) throw new CliUsageError("--machine-project needs --machine <name>.");
   const cloudLane = isCloudLaneMachineSelector(machine);
@@ -617,7 +624,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     throw new CliUsageError("--machine cloud makes one new computer for one lane: don't list other machines with it.");
   }
   if (!machine && primary === "shell") {
-    if (subcommand === "clean") {
+    // An id names a copy this computer may hold itself (`remoteWorkCopyDelete.ts`).
+    if (subcommand === "clean" && !kept.some((token) => isRemoteWorkLaneId(token.replace(/^--lane(?:-id)?=/, "")))) {
       throw new CliUsageError("daex shell clean deletes your code on another machine: add --machine <name>.");
     }
     if (commandFlags.has("--wait")) {
@@ -669,8 +677,10 @@ function machineCallScopeFor(
   if (method.startsWith("projects.")) return { kind: "machine" };
   const selector = options.machineProject?.trim();
   if (selector) return { kind: "project", selector };
-  if (isMachineWideAction(method, params) || isScratchShell(method, params) || isScratchShellFollow(method, params, options)) {
+  if (isMachineWideAction(method, params) || isScratchShell(method, params) || isScratchShellFollow(method, params, options)
+    || remoteWorkCopyDeleteRequest(method, params ?? {})) {
     // A scratch command needs no code, so any project there can run it.
+    // Code named by its id is deleted in whichever project there holds it.
     // The machine's quota is the same from every project there, so a machine
     // without this repository can still answer. Sent as a `repo` scope that
     // allows any project: a brain older than `anyProject` still reads the repo

@@ -56,6 +56,8 @@ export const MUTATION_ADE_TOOLS: ReadonlySet<string> = new Set([
   "setNeed",
   // A chat on another machine deleting its own work copy here.
   "release_remote_work_copy",
+  // Deleting one chat's work copy by its id (`remote-work-…`): that chat, one above it, or the person.
+  "delete_remote_work_copy",
   // A chat on another machine whose turn ended letting go of the devices it holds here.
   "release_remote_work_devices",
   // A chat on another machine copying a file into or out of its own work copy here.
@@ -117,8 +119,13 @@ export function isAdeToolWrite(name: string): boolean {
 }
 
 /**
- * Tool writes a chat on another machine sends on its own when its turn ends
- * (it lets go of its work copy or devices here): cleanup, not use, so they
- * never keep a computer awake. The freeze before a sleep still refuses them.
+ * Tool writes that only let go of a work copy or devices here (a chat on
+ * another machine sends them when its turn ends or it is done): cleanup, not
+ * use, so they never keep a computer awake. The freeze before a sleep still
+ * refuses them.
  */
-export const CLEANUP_ADE_TOOLS: ReadonlySet<string> = new Set(["release_remote_work_copy", "release_remote_work_devices"]);
+export const CLEANUP_ADE_TOOLS: ReadonlySet<string> = new Set([
+  "release_remote_work_copy",
+  "delete_remote_work_copy",
+  "release_remote_work_devices",
+]);

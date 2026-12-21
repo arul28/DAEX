@@ -73,7 +73,7 @@ still names one of the lane's simulators or emulators.
 | `--code as-is` | Use the copy as it is (was `--no-sync`): whatever commit it is on, not your files. Prints that commit and your HEAD; warns on stderr when they differ. |
 | `--code fresh` | Discard changes made there first (was `--discard`). |
 | `--clone` | Clone the repository there first. |
-| `--no-code` | No code needed: an empty folder, removed after (was `--scratch`). Shells only. |
+| `--no-code` | No code needed: an empty folder, removed after (was `--scratch`). Shells only; `-- <command>` or `-c "<line>"`. |
 
 `daex shell clean --machine <name>` deletes your code there (every checkout that
 holds the chat's copy) with its simulator session, emulator, screen and app, and

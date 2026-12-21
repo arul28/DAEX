@@ -131,8 +131,12 @@ export type CtoStallJudgeHostDeps = {
    * `loadedChat` likewise reports another scout's thread as no CTO.
    */
   listCtoChats: () => Promise<AgentChatSessionSummary[]>;
-  /** Another live brain runs this chat. */
-  ownedByAnotherBrain: (sessionId: string) => boolean;
+  /**
+   * `chatIdleStateUnknownHere` by id: another live brain runs the chat, or it
+   * moved to another machine. Not read off a summary, which names no other
+   * brain while this one still holds an old runtime of the chat.
+   */
+  idleStateUnknownHere: (sessionId: string) => boolean;
   prForLane: (laneId: string) => PrSummary | null;
   /**
    * The child (a subagent) completed its last finished turn and its report for
@@ -291,7 +295,8 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
     const awaitingInput = Boolean(summary.awaitingInput || summary.pendingInputItemId);
     const card = awaitingInput ? loadedCard(sessionId) : null;
     const savedKey = summary.pendingInputItemId?.trim();
-    const pendingKey: string | null | undefined = !awaitingInput ? null
+    // A chat this brain cannot judge may wait on a card only its own brain sees.
+    const pendingKey: string | null | undefined = !awaitingInput ? (deps.idleStateUnknownHere(sessionId) ? undefined : null)
       : savedKey ? savedKey
         : card === undefined ? undefined : (card?.key ?? null);
     const loaded = deps.loadedChat(sessionId);
@@ -329,6 +334,8 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
     // The seed list outlives takeovers and reparenting. Lineage alone
     // does not mean this Scout is still supervising the chat.
     if (!summary || summary.spawnKind === "peer" || summary.orchestrationParentSessionId?.trim() !== ctoSessionId) return null;
+    // Its idle here is a guess, so it is never a stall: the brain that runs it reports for it.
+    if (deps.idleStateUnknownHere(childSessionId)) return null;
     const basics = childBasics(childSessionId, row, summary);
     const snoozedUntilMs = row.snoozedUntil ? Date.parse(row.snoozedUntil) : Number.NaN;
     const pr = deps.prForLane(summary.laneId);
@@ -426,8 +433,8 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
   const judge = createCtoStallJudge({
     logger: deps.logger,
     db,
-    // A CTO another live brain runs is that brain's to nudge, or both would.
-    listCtoSessionIds: async () => (await ctoIds()).filter((sessionId) => !deps.ownedByAnotherBrain(sessionId)),
+    // A CTO that runs elsewhere is that brain's to nudge, or both would.
+    listCtoSessionIds: async () => (await ctoIds()).filter((sessionId) => !deps.idleStateUnknownHere(sessionId)),
     readChildren: async (ctoSessionId) => {
       const nowMs = Date.now();
       const facts: CtoChildFacts[] = [];

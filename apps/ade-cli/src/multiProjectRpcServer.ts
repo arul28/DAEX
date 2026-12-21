@@ -221,6 +221,7 @@ import {
   parseForeignCallerSessionId,
 } from "../../desktop/src/shared/runtimeClientNames";
 import type { AgentMachineBridge } from "./services/account/agentMachineBridge";
+import { mayDeleteRemoteWorkCopy, REMOTE_WORK_COPY_NOT_YOURS, remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
 import type { CrossScopeChats } from "./services/chat/crossScopeChats";
 import {
   externalChatContext,
@@ -5430,6 +5431,54 @@ export function createMultiProjectRpcRequestHandler(
         }
         return null;
       };
+      /** Every runtime open here that holds chats: projects, personal chats, scouts. Never boots one. */
+      const openRuntimes = async (): Promise<AdeRuntime[]> => {
+        const projects = await Promise.all(projectRegistry.list().map(async (record) => {
+          const booted = scopeRegistry.getIfBooted(record.projectId);
+          return booted ? (await booted.catch(() => null))?.runtime ?? null : null;
+        }));
+        const others = await Promise.all([
+          options.personalChatScope?.bootedRuntime?.() ?? null,
+          options.botsScopeRuntime?.bootedRuntime() ?? null,
+        ].map(async (pending) => await Promise.resolve(pending).catch(() => null)));
+        return [...projects, ...others].filter((runtime): runtime is AdeRuntime => runtime != null);
+      };
+      /**
+       * The chat here whose work copy on another machine `laneId` names, once
+       * `requester` may delete it: that chat, one above it, or the person.
+       */
+      const deletableCopyOwner = async (laneId: string, requester: string | null): Promise<string> => {
+        const runtimes = laneId ? await openRuntimes() : [];
+        for (const runtime of runtimes) {
+          const owner = await runtime.agentChatService?.findRemoteWorkCopyOwner(laneId) ?? null;
+          if (!owner) continue;
+          const identity = callerIdentity();
+          const parentSessionIdFor = (sessionId: string): string | null => {
+            for (const candidate of runtimes) {
+              const parent = candidate.agentChatService?.getChatParentSessionId(sessionId)
+                ?? candidate.sessionService.get(sessionId)?.orchestrationParentSessionId
+                ?? null;
+              if (parent) return parent;
+            }
+            return null;
+          };
+          if (mayDeleteRemoteWorkCopy({
+            // A terminal with no chat, run or connected app behind it is the person's (`botsPersonCaller`).
+            person: !callerIdentityIsAgent(identity) && !identity?.remoteMcpConnectionId,
+            callerChatSessionId: requester,
+            ownerChatSessionId: owner.sessionId,
+            parentSessionIdFor,
+          })) return owner.sessionId;
+          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
+        }
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          laneId
+            ? `No chat open on this computer has code with the id ${laneId} on another one. It may already be deleted; if not, delete it on the computer that holds it, or in Settings › Machines.`
+            : "Name the code to delete by its id: remote-work-<id>.",
+          { code: "copy_not_found" },
+        );
+      };
       const bridge = options.agentMachineBridge ?? null;
       if (!bridge) {
         throw new JsonRpcError(
@@ -5471,11 +5520,22 @@ export function createMultiProjectRpcRequestHandler(
       }
       // The caller's chat is this connection's own claim, exactly the trust
       // every local `ade` call already carries; never a request field.
-      const callerChat = callerChatSessionId();
+      const requester = callerChatSessionId();
+      let forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
+      // Deleting a copy by its id goes there as its owner's own release, so
+      // that machine needs no say in who is above whom here, and its record
+      // of the copy is the one cleared after.
+      const copyDelete = remoteWorkCopyDeleteRequest(forwardMethod, forwardParams);
+      const callerChat = copyDelete ? await deletableCopyOwner(copyDelete.laneId, requester) : requester;
+      if (copyDelete) {
+        forwardParams = {
+          name: "release_remote_work_copy",
+          arguments: { laneId: copyDelete.laneId, keepUnsynced: !copyDelete.force },
+        };
+      }
       const located = callerChat
         ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
         : null;
-      let forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
       // Take over / hand back: a tool the person holds is refused to the
       // chat's agent on another machine too, before the call leaves here.
       const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
@@ -5601,8 +5661,9 @@ export function createMultiProjectRpcRequestHandler(
         // `ade shell clean --machine`: the copy (and its lane, shells and
         // devices) is gone there, so the chat's record drops them; the
         // machine entry stays.
-        if (callerChat && forwardMethod === "ade/actions/call" && forwardParams.name === "release_remote_work_copy"
-          && remoteActionResult(answer.result)?.released === true) {
+        const released = forwardParams.name === "release_remote_work_copy" ? remoteActionResult(answer.result) : null;
+        const allReleased = released?.released === true && !(Array.isArray(released.kept) && released.kept.length > 0);
+        if (callerChat && forwardMethod === "ade/actions/call" && allReleased) {
           try {
             located?.runtime.agentChatService?.noteRemoteWorkCleaned({ sessionId: callerChat, machineKey: answer.machine.machineKey });
           } catch (error) {

@@ -54,6 +54,7 @@ import {
   isRemoteWorkSyncMode,
   createRemoteWorkCopyService,
   findRemoteWorkCopyForLane,
+  listMachineRemoteWorkCopies,
   releaseChatRemoteWork,
   remoteWorkCopiesInRepo,
   remoteWorkLaneIdFor,
@@ -83,7 +84,8 @@ import {
 import { remoteRunOnceShellLaunch } from "../../desktop/src/main/services/pty/ptyService";
 import { windowsCommandLineOverLimitMessage } from "../../desktop/src/main/services/shared/processExecution";
 import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
-import { externalChatContext, externalChatLatestTurn } from "../../desktop/src/main/services/chat/externalChats";
+import { externalChatContext, externalChatLatestTurn, getExternalParentRouter } from "../../desktop/src/main/services/chat/externalChats";
+import { DELETE_REMOTE_WORK_COPY_TOOL, mayDeleteRemoteWorkCopy, REMOTE_WORK_COPY_NOT_YOURS } from "./services/account/remoteWorkCopyDelete";
 import path from "node:path";
 import { EXTERNAL_SESSION_PROVIDERS } from "../../desktop/src/shared/types/externalSessions";
 import {
@@ -10433,16 +10435,77 @@ async function runTool(args: {
     // so at once (the hourly sweep is the fallback); its shells in each
     // copy's project stop first. `keepUnsynced`: a copy holding work nobody
     // pushed stays.
+    // `laneId`: the copy was named by its id, so it must be this chat's own.
     const ended = toolArgs.ended === true;
     const keepUnsynced = toolArgs.keepUnsynced === true;
+    const laneId = asOptionalTrimmedString(toolArgs.laneId);
+    if (laneId && laneId !== remoteWorkLaneIdFor(owner)) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
+    }
     try {
       const { removed, kept } = await releaseChatRemoteWork({
         projectRoot: runtime.projectRoot,
         owner,
         ended,
         keepUnsynced,
+        byLaneId: Boolean(laneId),
         logger: runtime.logger,
         sameRepository: remoteWorkSameRepository(runtime.logger),
+      });
+      return { released: removed.length > 0, removed, ...(kept.length ? { kept } : {}) };
+    } catch (error) {
+      if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error.message, { code: error.code });
+      throw error;
+    }
+  }
+
+  if (name === DELETE_REMOTE_WORK_COPY_TOOL) {
+    // `daex shell clean remote-work-…` on the machine that holds the copy.
+    // One sent with `--machine` arrives as the owner's own release above.
+    const laneId = assertNonEmptyString(toolArgs.laneId, "laneId");
+    const callerChat = asOptionalTrimmedString(session.identity.chatSessionId) ?? null;
+    if (callerChat && parseForeignCallerSessionId(callerChat)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidRequest,
+        `The computer you ask from runs a ${BRAND.NAME} too old to delete code here by its id: update it there, then try again.`,
+      );
+    }
+    const copies = listMachineRemoteWorkCopies(undefined, runtime.logger).filter((copy) => remoteWorkLaneIdFor(copy.owner) === laneId);
+    const copy = copies[0];
+    if (!copy) {
+      if (findRemoteWorkCopyForLane(runtime.projectRoot, laneId)) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          "That id is a copy of an app folder from another computer. It is deleted by itself after a week with no use.",
+          { code: "folder_copy" },
+        );
+      }
+      const elsewhere = await runtime.agentChatService?.findRemoteWorkCopyOwner?.(laneId) ?? null;
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidRequest,
+        elsewhere
+          ? `That code is on ${elsewhere.machineName}, not on this computer: ${BRAND.CLI} shell clean ${laneId} --machine "${elsewhere.machineName}".`
+          : `This computer holds no code with the id ${laneId}. It may already be deleted; if it is on another computer, add --machine <name>.`,
+        { code: elsewhere ? "copy_elsewhere" : "copy_not_found" },
+      );
+    }
+    if (!mayDeleteRemoteWorkCopy({
+      person: activityCaller(session) === "person",
+      callerChatSessionId: callerChat,
+      // The owner runs on another machine: a chat here is above it only when it started that chat.
+      ownerChatSessionId: getExternalParentRouter()?.localParentOfRemoteChild?.(copy.owner) ?? null,
+      parentSessionIdFor: (sessionId) => directParentSessionId(runtime, sessionId),
+    })) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
+    }
+    try {
+      const { removed, kept } = await releaseChatRemoteWork({
+        projectRoot: copy.projectRoot,
+        owner: copy.owner,
+        ended: false,
+        keepUnsynced: toolArgs.force !== true,
+        byLaneId: true,
+        logger: runtime.logger,
       });
       return { released: removed.length > 0, removed, ...(kept.length ? { kept } : {}) };
     } catch (error) {

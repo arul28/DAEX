@@ -503,6 +503,14 @@ export type CtoBotToolDeps = {
 };
 
 /** The optional `machine` argument shared by every tool that can reach another machine. */
+/**
+ * Told when a tool ended the turn. agy refuses a final message with no text and
+ * no tool call as an error, so a model there needs one character to write:
+ * DAEX drops everything written after a quiet end (`stepCtoQuietTurn`).
+ */
+const QUIET_END_NOTE =
+  "The turn is over: write nothing more. If your harness refuses an empty final message, write only \".\"; it is not shown.";
+
 const machineArgSchema = z
   .string()
   .trim()
@@ -4828,7 +4836,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       try {
         // A refusal means the turn still needs a reply: not a success.
         const result = await deps.endTurnQuietly();
-        return result.quiet ? { success: true, quiet: true } : { success: false, error: result.note ?? "Not done." };
+        return result.quiet ? { success: true, quiet: true, note: QUIET_END_NOTE } : { success: false, error: result.note ?? "Not done." };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }
@@ -4844,7 +4852,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       if (!deps.reactToMessage) return { success: false, error: "Reactions are not available on this runtime." };
       try {
         const result = await deps.reactToMessage({ emoji });
-        return result.reacted ? { success: true, reacted: true } : { success: false, error: result.note ?? "Not done." };
+        if (!result.reacted) return { success: false, error: result.note ?? "Not done." };
+        // 👀 promises an answer, so that turn goes on in words.
+        return { success: true, reacted: true, ...(emoji === "👀" ? {} : { note: QUIET_END_NOTE }) };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }

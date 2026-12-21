@@ -540,9 +540,16 @@ Pull requests
     $ daex prs link --lane <lane> --url <pr-url>    Point a lane at an existing GitHub PR
     $ daex prs checks <pr> --text                   Show the CI rollup + per-check rows ("not run" = nothing verified the commit)
     $ daex prs comments <pr> [--full] --text        Show unresolved review work (--full prints untruncated bodies + replies)
+    $ daex prs comment <pr> --body-file <temp>/reply.md
+                                                    Comment on the PR
     $ daex prs reply <pr> --thread <id> --body "..." Reply to one review thread
     $ daex prs comment-edit <pr> --comment <id> --body "..."
                                                     Edit an issue or review comment
+    $ daex prs review submit <pr> --event approve|comment|request_changes [--body "..."]
+                                                    Submit a review
+                                                    Every command that posts text takes --body "<text>" or
+                                                    --body-file <path|-> (- reads stdin), never both. Use the file for
+                                                    more than one line: on Windows an argument ends at its first newline.
     $ daex prs comment-react <pr> --comment <id> --content +1
                                                     React to a PR comment (GraphQL node id or REST database id)
     $ daex prs github-snapshot --include-external-closed --history-page-limit 4
@@ -598,8 +605,14 @@ Shell sessions
     $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
     $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first
     $ daex shell clean --machine <name>              Delete your code there and everything it held
+    $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
+                                                    Unpushed work stays (exit 1) unless --force. The id
+                                                    is workCopy.laneId in that chat's --machine answers.
     $ daex shell start --machine <name> --clone --wait -- npm test  Clone this repo there first if it is missing (GitHub)
     $ daex shell start --machine <name> --no-code --wait -- nvidia-smi  No code needed: an empty folder there, removed after
+    $ daex shell start --machine <name> --no-code --wait -c "df -h | tail -1"
+                                                    -c takes one line with shell syntax; that machine's own shell
+                                                    runs it (PowerShell on Windows). It works with your code too.
   --code synced (the default) makes your code there match this checkout before
   the command runs. Each call opens a new shell there and syncs again, so put
   all the steps in one call: --wait -- sh -c "npm ci && npm test", or one script.
@@ -1185,7 +1198,7 @@ Linear workflows
     $ daex linear picker-data --text                Workflow states and users (for set-state and assign)
     $ daex linear inbox [--all] --text              Your Linear notifications (unread unless --all)
     $ daex linear comment "Pushed a fix, running CI" Comment on the attached issue (or pass an id first)
-    $ daex linear comment ENG-431 "Done"            Comment on a specific issue
+    $ daex linear comment ENG-431 "Done"            Comment on a specific issue (--body-file <path|-> for longer text)
       An issue synced to GitHub mirrors comments there (`linear issue` shows
       `github sync`): comment and comment-edit refuse unless --allow-public.
     $ daex linear set-state ENG-431 "In Progress"   Move an issue to a state (name in the issue's team, or id)
@@ -1301,7 +1314,7 @@ Automations
                                                      What arrived and why it ran or was skipped
     $ daex automations webhook delivery <whd-id> [--text]
                                                      One delivery: the prompt the agent got, headers, body
-    $ daex automations webhook test <wh-id> [--body <json>]
+    $ daex automations webhook test <wh-id> [--body <json> | --body-file <path|->]
                                                      Ring the URL like the real service (signed)
     $ daex automations webhook replay <whd-id>       Run a logged delivery again
     $ daex automations webhook url|rotate|retire <wh-id>
@@ -1526,6 +1539,7 @@ Proof and computer use
     $ daex proof capture --real-screen --caption "Done"  Capture the whole real screen
     $ daex proof attach "$TMPDIR/proof.png" --caption "Done" [--reuse] Attach an existing image/video (--reuse returns existing authorized cite on duplicate)
     $ daex proof publish --pr 12 <id> <id>          Post chosen proof to a PR as one comment (gh 2.99+)
+                                                    --note "…" or --note-file <path|-> adds text above it
     $ daex proof publish --pr 12 --replace <id>     Same, and delete your earlier DAEX proof comments on it
     $ daex proof publish --pr 12 --in-body          Upload the proof the PR text cites, in place (gh 2.99+)
     $ daex proof step "Open the settings page"      Caption the next part of every recording running on this lane (60 chars max)
@@ -1570,7 +1584,9 @@ Proof and computer use
   filed and, with --text, end with a line like
   `Attached 1 artifact to lane <id> / chat <id> (<title>)`. Anything else is a
   failure: they exit non-zero and print `daex: proof attach failed — <reason>`.
-  Pass --no-verify to skip the re-read.
+  Pass --no-verify to skip the re-read. With --json, cite is one string (the
+  first citation, or null) and cites lists them all; a --reuse and a
+  PROOF_DUPLICATE answer carry the same two fields.
 
   Attaching a file that is already proof
 
