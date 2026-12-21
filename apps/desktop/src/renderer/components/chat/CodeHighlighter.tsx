@@ -7,6 +7,7 @@ import type { ShikiThemeData } from "../../theme/codeTheme";
 import { codeThemeFingerprint, shikiThemeData, shikiThemeName, usesStockChatCodeColors } from "../../theme/codeTheme";
 import { useActiveResolvedTheme } from "../../theme/useActiveTheme";
 import { captureError } from "../../../shared/sentry/capture";
+import { attachWorkerErrorHandlers } from "../../lib/workerErrors";
 import { createShikiHighlightEngine } from "./codeHighlighterEngine";
 import type { CodeHighlightWorkerRequest, CodeHighlightWorkerResponse } from "./codeHighlighter.worker";
 import { LRUCache } from "./lruCache";
@@ -133,13 +134,9 @@ function acquireHighlightWorker(): Promise<Worker | null> {
           }
           if (pendingWorkerRequests.size === 0) scheduleWorkerIdleTerminate();
         };
-        worker.onerror = (event: ErrorEvent) => {
-          event.preventDefault();
-          failHighlightWorker(event.error ?? new Error(event.message || "Code highlighter worker failed"));
-        };
-        worker.onmessageerror = () => {
-          failHighlightWorker(new Error("Code highlighter worker message could not be deserialized"));
-        };
+        attachWorkerErrorHandlers(worker, "Code highlighter worker", (error) => {
+          failHighlightWorker(error);
+        });
         workerInstance = worker;
         return worker;
       })

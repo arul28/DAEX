@@ -30,6 +30,8 @@ concurrency:
 jobs:
   warm:
     runs-on: xcode-27
+    # Build-only warm (`run-tests: false`): cold compile is ~13 min on xcode-27
+    # (the 35-60 min budget on test jobs covers simulator boot + ADETests).
     timeout-minutes: 40
     permissions:
       contents: read
@@ -43,6 +45,6 @@ jobs:
       - name: Build and warm caches
         uses: ./.github/actions/ios-build-test
         with:
-          save-caches: "true"
+          save-caches: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
           run-tests: "false"
           github-token: ${{ github.token }}

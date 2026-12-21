@@ -14,8 +14,7 @@ vi.mock("../../../shared/sentry/capture", () => ({
 import {
   captureLayerFailure,
   checkAndStageFastLayer,
-  resetIncompatibleOfferCacheForTests,
-  resetTransientLayerFailureStateForTests,
+  resetFastLayerStateForTests,
 } from "./fastLayerUpdate";
 import {
   reportLayerTelemetryToAnalytics,
@@ -36,8 +35,7 @@ const tempDirs: string[] = [];
 
 afterEach(() => {
   sentryCaptureMock.mockReset();
-  resetIncompatibleOfferCacheForTests();
-  resetTransientLayerFailureStateForTests();
+  resetFastLayerStateForTests();
   resetLayerTelemetryDedupeForTests();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;

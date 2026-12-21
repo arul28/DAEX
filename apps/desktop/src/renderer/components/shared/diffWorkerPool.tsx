@@ -7,6 +7,7 @@ import {
 } from "@pierre/diffs/worker";
 import PierreDiffWorker from "@pierre/diffs/worker/worker.js?worker";
 import { captureError } from "../../../shared/sentry/capture";
+import { attachWorkerErrorHandlers } from "../../lib/workerErrors";
 
 export const DIFF_THEMES = {
   dark: "pierre-dark",
@@ -91,16 +92,9 @@ function createDiffWorker(): Worker {
     disableWorkerPool(error);
     throw error;
   }
-  const onWorkerError = (event: ErrorEvent) => {
-    event.preventDefault();
-    disableWorkerPool(event.error ?? new Error(event.message || "Diff highlighter worker failed"));
-  };
-  const onWorkerMessageError = () => {
-    disableWorkerPool(new Error("Diff highlighter worker message could not be deserialized"));
-  };
-  worker.addEventListener("error", onWorkerError);
-  worker.addEventListener("messageerror", onWorkerMessageError);
-  return worker;
+  return attachWorkerErrorHandlers(worker, "Diff highlighter worker", (error) => {
+    disableWorkerPool(error);
+  });
 }
 
 function acquireWorkerPool(): WorkerPoolManager | undefined {

@@ -452,22 +452,21 @@ class LayerDownloadError extends Error {
   }
 }
 
-function isDownloadTimeoutError(error: unknown, signal: AbortSignal): boolean {
+function isDownloadTimeoutError(error: unknown, signal: AbortSignal, depth = 0): boolean {
   if (signal.aborted) return true;
-  if (!error || typeof error !== "object") return false;
-  const name = (error as { name?: unknown }).name;
-  if (name === "TimeoutError" || name === "AbortError") return true;
-  const code = (error as { code?: unknown }).code;
+  if (depth >= 8) return false;
+  const rec = asRecord(error);
+  if (!rec) return false;
+  if (rec.name === "TimeoutError" || rec.name === "AbortError") return true;
   if (
-    code === "UND_ERR_CONNECT_TIMEOUT"
-    || code === "UND_ERR_HEADERS_TIMEOUT"
-    || code === "UND_ERR_BODY_TIMEOUT"
-    || code === "ETIMEDOUT"
+    rec.code === "UND_ERR_CONNECT_TIMEOUT"
+    || rec.code === "UND_ERR_HEADERS_TIMEOUT"
+    || rec.code === "UND_ERR_BODY_TIMEOUT"
+    || rec.code === "ETIMEDOUT"
   ) {
     return true;
   }
-  const cause = (error as { cause?: unknown }).cause;
-  if (cause && cause !== error) return isDownloadTimeoutError(cause, signal);
+  if (rec.cause && rec.cause !== error) return isDownloadTimeoutError(rec.cause, signal, depth + 1);
   return false;
 }
 
@@ -506,7 +505,13 @@ async function fetchBoundedBytes(
     throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
   }
   if (!response.body) {
-    const buffer = Buffer.from(await response.arrayBuffer());
+    let buffer: Buffer;
+    try {
+      buffer = Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+      throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
+    }
     if (buffer.length > options.maxBytes) throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
     options.onBytes?.(buffer.length);
     return buffer;

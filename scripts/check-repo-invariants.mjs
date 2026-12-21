@@ -751,8 +751,11 @@ const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
 const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
 const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
 const PAPAPARSE_WORKER_RE = /["']?\bworker["']?\s*:\s*true\b/;
-const RENDERER_WORKER_CREATION_RE = /["'][^"'\n]+\?worker(?:&[^"'\n]*)?["']|\bnew\s+(?:Shared)?Worker\s*\(/;
+const WORKER_ERRORS_HELPER_REL = "apps/desktop/src/renderer/lib/workerErrors.ts";
+const RENDERER_WORKER_CREATION_RE = /["'][^"'\n]+\?(?:shared)?worker(?:&[^"'\n]*)?["']|\bnew\s+(?:(?:window|globalThis)\.)?(?:Shared)?Worker\s*\(/;
+const WORKER_ERROR_HELPER_CALL_RE = /\battachWorkerErrorHandlers\s*\(/;
 const WORKER_ERROR_LISTENER_RE = /\.onerror\s*=|\.addEventListener\(\s*["']error["']/;
+const WORKER_MESSAGE_ERROR_LISTENER_RE = /\.onmessageerror\s*=|\.addEventListener\(\s*["']messageerror["']/;
 const WORKER_PREVENT_DEFAULT_RE = /\.preventDefault\(\s*\)/;
 
 /**
@@ -855,24 +858,36 @@ export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
 
 /**
  * Every renderer module that instantiates a Web Worker (`?worker` or `new Worker`)
- * must wire an `error` listener (`onerror =` or `addEventListener("error", ...)`)
- * and call `event.preventDefault()` so handled worker failures never bubble to
- * `window.onerror` as opaque uncaught Sentry errors (ADE-DESKTOP-KJ).
+ * must wire it through `attachWorkerErrorHandlers` (`renderer/lib/workerErrors.ts`),
+ * which attaches `error` (with `event.preventDefault()`) and `messageerror`
+ * listeners so handled worker failures never bubble to `window.onerror` as
+ * opaque uncaught Sentry errors (ADE-DESKTOP-KJ).
  */
 export function checkRendererWorkerErrorHandlers(root = DEFAULT_ROOT) {
   const srcDir = path.join(root, RENDERER_SRC_REL);
   if (!fs.existsSync(srcDir)) return [];
   const errors = [];
+  const helperPath = path.join(root, WORKER_ERRORS_HELPER_REL);
+  if (!fs.existsSync(helperPath)) {
+    errors.push(`${WORKER_ERRORS_HELPER_REL}: missing canonical \`attachWorkerErrorHandlers\` helper.`);
+  } else {
+    const helperCode = withoutComments(fs.readFileSync(helperPath, "utf8"));
+    if (
+      !WORKER_ERROR_LISTENER_RE.test(helperCode)
+      || !WORKER_MESSAGE_ERROR_LISTENER_RE.test(helperCode)
+      || !WORKER_PREVENT_DEFAULT_RE.test(helperCode)
+    ) {
+      errors.push(`${WORKER_ERRORS_HELPER_REL}: \`attachWorkerErrorHandlers\` must wire \`error\` (with \`event.preventDefault()\`) and \`messageerror\`.`);
+    }
+  }
   for (const { file, text } of readRendererSources(srcDir)) {
     if (/(?:\.worker\.tsx?|\.d\.ts)$/.test(file)) continue;
+    const rel = path.relative(root, file).replace(/\\/g, "/");
+    if (rel === WORKER_ERRORS_HELPER_REL) continue;
     const code = withoutComments(text);
     if (!RENDERER_WORKER_CREATION_RE.test(code)) continue;
-    const rel = path.relative(root, file).replace(/\\/g, "/");
-    if (!WORKER_ERROR_LISTENER_RE.test(code)) {
-      errors.push(`${rel}: Web Worker creation must attach an \`onerror\` or \`addEventListener("error", ...)\` handler.`);
-    }
-    if (!WORKER_PREVENT_DEFAULT_RE.test(code)) {
-      errors.push(`${rel}: Web Worker error handler must call \`event.preventDefault()\` so handled failures do not bubble to \`window.onerror\`.`);
+    if (!WORKER_ERROR_HELPER_CALL_RE.test(code)) {
+      errors.push(`${rel}: Web Worker creation must wire error handling through \`attachWorkerErrorHandlers\` from renderer/lib/workerErrors.ts.`);
     }
   }
   return errors;

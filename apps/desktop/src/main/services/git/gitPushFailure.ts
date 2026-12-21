@@ -91,10 +91,17 @@ export function classifyGitPushFailure(
       message: `The remote branch ${branch} has commits this lane does not have. Pull or rebase this lane, then push again.`,
     };
   }
-  if (/src refspec \S+ does not match any/i.test(text)) {
+  const missingRefspec = text.match(/src refspec (\S+) does not match any/i)?.[1]?.replace(/^refs\/heads\//, "") ?? null;
+  if (missingRefspec) {
+    const normalizedBranch = (options.branch ?? "").replace(/^refs\/heads\//, "").trim();
+    const mismatchedCustomRef = Boolean(
+      normalizedBranch && missingRefspec !== "HEAD" && missingRefspec !== normalizedBranch,
+    );
     return {
       kind: "unborn_branch",
-      message: "This branch has no commits yet. Commit first, then push.",
+      message: mismatchedCustomRef
+        ? `The local ref "${missingRefspec}" does not exist or has no commits yet. Check the branch or push refspec, then push again.`
+        : "This branch has no commits yet. Commit first, then push.",
     };
   }
   if (remoteRejectedLower.includes("hook declined")) {

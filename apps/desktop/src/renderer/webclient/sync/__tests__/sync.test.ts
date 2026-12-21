@@ -47,7 +47,7 @@ import { randomHex } from "../ids";
 import {
   availableBrowserSyncApplicationCompressionCodecs,
   assembleProjectCatalogChunks,
-  BrowserSyncProtocolVersionMismatchError,
+  type BrowserSyncProtocolVersionMismatchError,
   createEnvelopeChunkAssembler,
   decodeEnvelopeText,
   encodeEnvelopeFrames,

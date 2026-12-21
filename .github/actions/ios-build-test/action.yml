@@ -1,11 +1,12 @@
 name: Build and test the iOS app
 description: >-
   The one definition of the iOS build and test steps. ci.yml's test-ios job
-  (pull requests and dispatches) and ios-main.yml (pushes to main) both run
-  it, after actions/checkout on a hosted xcode-27 runner. It restores the
-  Swift packages and the build folder from main, builds the ADE scheme for
-  testing and runs ADETests. With save-caches (ios-main.yml on main only),
-  it also saves both caches and deletes the entries they replace.
+  (opt-in pull requests and dispatches), ios-label.yml (PRs labeled ios-ci),
+  ios-main.yml (manual dispatch), and ios-cache-warm.yml (main cache warmer)
+  all run it after actions/checkout on a hosted xcode-27 runner. It restores
+  the Swift packages and the build folder from main, builds the ADE scheme for
+  testing, saves caches when save-caches is true (main only), and runs
+  ADETests when run-tests is true.
 
 inputs:
   save-caches:
@@ -126,9 +127,9 @@ runs:
     # build incremental: Xcode recompiles only the Swift files that changed and
     # the files that depend on them. See "Prepare the incremental build".
     # Each main run restores the newest entry and saves the next one, so the
-    # chain starts fresh only when the Xcode build changes. Bump v1 (in "Name
-    # the build-folder entry") to force one cold build, or dispatch
-    # ios-main.yml with cold.
+    # chain starts fresh only when the Xcode build changes. Bump the ios-dd-v2
+    # prefix (in "Name the build-folder entry") to force one cold build, or
+    # dispatch ios-main.yml with cold.
     - name: Restore the build folder
       id: dd_cache
       if: inputs.cold != 'true'
@@ -330,12 +331,14 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         KEY: ${{ steps.dd_check.outputs.retry }}
+        RUN_TESTS: ${{ inputs.run-tests }}
       run: |
         if K="$KEY" gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$KEY&ref=$GITHUB_REF" \
           --jq '[.actions_caches[] | select(.key == env.K)] | length > 0' 2>/dev/null | grep -qx true; then
           echo "Build folder saved as $KEY."
         else
           echo "::error::The build folder was not saved twice; later iOS builds restore an older folder and compile more. Check the repository's cache space (Settings > Actions > Caches)."
+          if [[ "$RUN_TESTS" != "true" ]]; then exit 1; fi
         fi
 
     # The repository's cache space is 10 GB and these are its biggest

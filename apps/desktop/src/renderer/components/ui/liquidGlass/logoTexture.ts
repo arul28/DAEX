@@ -2,6 +2,7 @@
  * Logo → texture + signed distance field
  * ------------------------------------------------------------------ */
 import { captureError } from "../../../../shared/sentry/capture";
+import { attachWorkerErrorHandlers } from "../../../lib/workerErrors";
 import { sdfFromRgba } from "./logoSdf";
 import LogoSdfWorker from "./logoSdf.worker?worker";
 import type { LogoSdfRequest, LogoSdfResponse } from "./logoSdf.worker";
@@ -161,15 +162,10 @@ function sdfInWorker(rgba: Uint8ClampedArray): Promise<Float32Array | null> {
       const sdf = event.data?.sdf;
       finish(sdf instanceof Float32Array && sdf.length === TEX * TEX ? sdf : null);
     };
-    worker.onerror = (event) => {
-      event.preventDefault();
-      reportWorkerFailure("worker_error", new Error(event.message || "GlassIconReveal: the SDF worker failed"));
+    attachWorkerErrorHandlers(worker, "GlassIconReveal SDF worker", (error) => {
+      reportWorkerFailure("worker_error", error);
       finish(null);
-    };
-    worker.onmessageerror = () => {
-      reportWorkerFailure("worker_error", new Error("GlassIconReveal: the SDF worker answer could not be read"));
-      finish(null);
-    };
+    });
     try {
       const request: LogoSdfRequest = { rgba, size: TEX };
       worker.postMessage(request, [rgba.buffer]);

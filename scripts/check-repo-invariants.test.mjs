@@ -325,7 +325,7 @@ describe("check-repo-invariants", () => {
     }
   });
 
-  it("enforces renderer Web Worker error handlers and event.preventDefault()", () => {
+  it("enforces renderer Web Worker error handling through attachWorkerErrorHandlers", () => {
     const dir = makeTempDir();
     try {
       const write = (rel, content) => {
@@ -334,22 +334,26 @@ describe("check-repo-invariants", () => {
         fs.writeFileSync(full, content);
       };
       write(
+        "apps/desktop/src/renderer/lib/workerErrors.ts",
+        'export function attachWorkerErrorHandlers(w: Worker) { w.addEventListener("error", (e) => { e.preventDefault(); }); w.addEventListener("messageerror", () => {}); return w; }\n',
+      );
+      write(
         "apps/desktop/src/renderer/good.ts",
-        'import MyWorker from "./foo.worker?worker";\nconst w = new MyWorker();\nw.onerror = (e) => { e.preventDefault(); };\n',
+        'import MyWorker from "./foo.worker?worker";\nimport { attachWorkerErrorHandlers } from "./lib/workerErrors";\nattachWorkerErrorHandlers(new MyWorker());\n',
       );
       write(
-        "apps/desktop/src/renderer/missing-handler.ts",
-        'const w = new Worker(new URL("./bar.ts", import.meta.url));\nvoid w;\n',
+        "apps/desktop/src/renderer/missing-helper.ts",
+        'const w = new Worker(new URL("./bar.ts", import.meta.url));\nw.onerror = () => {};\ndocument.addEventListener("keydown", (e) => e.preventDefault());\n',
       );
       write(
-        "apps/desktop/src/renderer/missing-prevent.ts",
-        'import BadWorker from "./baz.worker?worker";\nconst w = new BadWorker();\nw.addEventListener("error", () => {});\n',
+        "apps/desktop/src/renderer/window-worker.ts",
+        'const w = new window.Worker(new URL("./baz.ts", import.meta.url));\nvoid w;\n',
       );
 
       const errors = checkRendererWorkerErrorHandlers(dir);
-      assert.equal(errors.length, 3);
-      assert.match(errors.join("\n"), /missing-handler\.ts.*onerror/);
-      assert.match(errors.join("\n"), /missing-prevent\.ts.*preventDefault/);
+      assert.equal(errors.length, 2);
+      assert.match(errors.join("\n"), /missing-helper\.ts.*attachWorkerErrorHandlers/);
+      assert.match(errors.join("\n"), /window-worker\.ts.*attachWorkerErrorHandlers/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type * as GitModule from "./git";
 import type { GitRunResult } from "./git";
 
 const runGitMock = vi.hoisted(() => vi.fn());
 
 // git is the process boundary: every run is answered by `respond` below.
 vi.mock("./git", async () => {
-  const actual = await vi.importActual<typeof import("./git")>("./git");
+  const actual = await vi.importActual<typeof GitModule>("./git");
   return {
     ...actual,
     runGit: runGitMock,

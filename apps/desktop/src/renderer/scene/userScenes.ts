@@ -17,6 +17,8 @@
 import { readScreenPixels, screenCopySize, type ScreenPixels } from "./sceneLibrary";
 import type { SceneCopyRequest, SceneCopyResponse } from "./sceneCopy.worker";
 import { BRAND } from "../../shared/brand";
+import { captureError } from "../../shared/sentry/capture";
+import { attachWorkerErrorHandlers } from "../lib/workerErrors";
 
 const DB_NAME = "ade-scenes";
 const STORE = "images";
@@ -217,6 +219,19 @@ async function deleteCopy(key: string): Promise<void> {
   urlCache.delete(key);
 }
 
+let reportedSceneCopyWorkerError = false;
+
+function reportSceneCopyWorkerError(error: unknown): void {
+  if (reportedSceneCopyWorkerError) return;
+  reportedSceneCopyWorkerError = true;
+  captureError(error, {
+    fingerprint: ["user_scenes", "copy_worker"],
+    tags: { area: "user_scenes" },
+    level: "warning",
+    handled: true,
+  });
+}
+
 /** Null when there is no worker here or it fails: the caller shows the picture itself. */
 async function makeCopyInWorker(request: SceneCopyRequest): Promise<Blob | null> {
   if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined") return null;
@@ -224,7 +239,8 @@ async function makeCopyInWorker(request: SceneCopyRequest): Promise<Blob | null>
   try {
     const { default: SceneCopyWorker } = await import("./sceneCopy.worker?worker");
     worker = new SceneCopyWorker();
-  } catch {
+  } catch (error) {
+    reportSceneCopyWorkerError(error);
     return null;
   }
   return new Promise<Blob | null>((resolve) => {
@@ -240,14 +256,14 @@ async function makeCopyInWorker(request: SceneCopyRequest): Promise<Blob | null>
     };
     const timer = setTimeout(() => finish(null), COPY_TIMEOUT_MS);
     worker.onmessage = (event: MessageEvent<SceneCopyResponse>) => finish("blob" in event.data ? event.data.blob : null);
-    worker.onerror = (event: ErrorEvent) => {
-      event.preventDefault();
+    attachWorkerErrorHandlers(worker, "Scene copy worker", (error) => {
+      reportSceneCopyWorkerError(error);
       finish(null);
-    };
-    worker.onmessageerror = () => finish(null);
+    });
     try {
       worker.postMessage(request);
-    } catch {
+    } catch (error) {
+      reportSceneCopyWorkerError(error);
       finish(null);
     }
   });

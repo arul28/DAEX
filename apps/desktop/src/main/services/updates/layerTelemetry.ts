@@ -1,3 +1,4 @@
+import type { LayerGateFailure } from "../shared/layers/layerApplier";
 import type { LayerTelemetryEvent } from "../shared/layers/types";
 import { addSentryBreadcrumb, captureError, sendSentryLog } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
@@ -13,12 +14,11 @@ const CLOSED_LAYER_REASON_RE = /^[a-z0-9_]{1,64}$/;
 /** Expected post-shell-upgrade retirement, not an actual boot failure. */
 const NON_FAILURE_LAYER_REASONS = new Set(["layer_not_newer_than_shell"]);
 /**
- * Verifier declines that are expected safety/compatibility gates doing their
- * job (anti-downgrade floor or a layer built for a newer/different shell).
- * The layer is still refused; it is a Sentry log and breadcrumb, never an issue.
+ * Shell-compatibility gates that permanently disqualify a specific offer/layer
+ * for the currently installed shell binary. Shared across `layerTelemetry.ts`
+ * and `fastLayerUpdate.ts` so expected declines stay identical everywhere.
  */
-const EXPECTED_VERIFICATION_REASONS = new Set([
-  "seq_below_floor",
+export const SHELL_INCOMPATIBLE_GATE_REASONS: ReadonlySet<string> = new Set<LayerGateFailure>([
   "shell_too_old",
   "shell_too_new",
   "shell_native_hash_mismatch",
@@ -28,19 +28,22 @@ const EXPECTED_VERIFICATION_REASONS = new Set([
   "sync_protocol_incompatible",
 ]);
 /**
+ * Verifier declines that are expected safety/compatibility gates doing their
+ * job (anti-downgrade floor or a layer built for a newer/different shell).
+ * The layer is still refused; it is a Sentry log and breadcrumb, never an issue.
+ */
+const EXPECTED_VERIFICATION_REASONS: ReadonlySet<string> = new Set([
+  "seq_below_floor",
+  ...SHELL_INCOMPATIBLE_GATE_REASONS,
+]);
+/**
  * Boot fallbacks that self-heal cleanly (e.g. a previously staged layer folder
  * was pruned/missing on disk or targets a newer shell): still recorded in
  * PostHog analytics and structured Sentry logs, never a Sentry error issue.
  */
-const EXPECTED_BOOT_FALLBACK_REASONS = new Set([
+const EXPECTED_BOOT_FALLBACK_REASONS: ReadonlySet<string> = new Set([
   "manifest_missing",
-  "shell_too_old",
-  "shell_too_new",
-  "shell_native_hash_mismatch",
-  "abi_hash_mismatch",
-  "schema_changed",
-  "db_compat_changed",
-  "sync_protocol_incompatible",
+  ...SHELL_INCOMPATIBLE_GATE_REASONS,
 ]);
 const MAX_REPORTED_SENTRY_KEYS = 256;
 const reportedSentryKeys = new Set<string>();
@@ -49,7 +52,7 @@ export function resetLayerTelemetryDedupeForTests(): void {
   reportedSentryKeys.clear();
 }
 
-function safeTagReason(reason: string): string {
+export function safeLayerReason(reason: string): string {
   const normalized = reason.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
   return normalized && CLOSED_LAYER_REASON_RE.test(normalized) ? normalized : "unknown";
 }
@@ -61,7 +64,7 @@ function mapLayerFallbackOutcome(event: LayerTelemetryEvent): string {
 }
 
 function mapLayerQuarantineOutcome(event: LayerTelemetryEvent): string {
-  switch (safeTagReason(event.reason)) {
+  switch (safeLayerReason(event.reason)) {
     case "pre_window_boot_failure":
       return "pre_window_boot_failure";
     case "layer_compile_error":
@@ -75,7 +78,7 @@ function mapLayerQuarantineOutcome(event: LayerTelemetryEvent): string {
 }
 
 export function reportLayerTelemetryToSentry(event: LayerTelemetryEvent): void {
-  const reason = safeTagReason(event.reason);
+  const reason = safeLayerReason(event.reason);
   if (NON_FAILURE_LAYER_REASONS.has(reason)) return;
   const component = event.component;
   if (event.kind === "verification_failed" && EXPECTED_VERIFICATION_REASONS.has(reason)) {
@@ -141,7 +144,7 @@ export function reportLayerTelemetryToAnalytics(
   event: LayerTelemetryEvent,
   surface: "desktop" | "cli" = "desktop",
 ): void {
-  if (NON_FAILURE_LAYER_REASONS.has(safeTagReason(event.reason))) return;
+  if (NON_FAILURE_LAYER_REASONS.has(safeLayerReason(event.reason))) return;
   if (event.kind === "layer_boot_fallback" || event.kind === "shim_relaunch") {
     const outcome = mapLayerFallbackOutcome(event);
     analytics.captureInternal({
@@ -153,7 +156,7 @@ export function reportLayerTelemetryToAnalytics(
         outcome,
         mode: "automatic",
       },
-      dedupeKey: `updates:layer_boot_fallback:${event.component}:${outcome}:${safeTagReason(event.reason)}`,
+      dedupeKey: `updates:layer_boot_fallback:${event.component}:${outcome}:${safeLayerReason(event.reason)}`,
       minimumIntervalMs: 60 * 60_000,
     });
     return;

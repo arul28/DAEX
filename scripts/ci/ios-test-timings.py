@@ -16,13 +16,19 @@ from pathlib import Path
 from typing import Any
 
 
+def is_duration_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def collect_nodes(
-    nodes: list[dict[str, Any]],
+    nodes: list[Any],
     suite_stack: list[str],
     cases: list[tuple[float, str, str]],
     suites: list[tuple[float, str, str]],
 ) -> None:
     for node in nodes:
+        if not isinstance(node, dict):
+            continue
         node_type = node.get("nodeType")
         name = str(node.get("name") or "")
         identifier = str(node.get("nodeIdentifier") or "")
@@ -31,14 +37,14 @@ def collect_nodes(
         children = node.get("children") or []
 
         if node_type == "Test Case":
-            if isinstance(duration, (int, float)):
+            if is_duration_number(duration):
                 label = identifier or ("/".join([*suite_stack, name]) if suite_stack else name)
                 cases.append((float(duration), label, result))
             continue
 
         next_stack = suite_stack
         if node_type == "Test Suite" and name:
-            if isinstance(duration, (int, float)):
+            if is_duration_number(duration):
                 suites.append((float(duration), identifier or name, result))
             next_stack = [*suite_stack, name]
 
@@ -58,12 +64,16 @@ def load_test_results(path: Path, is_json_file: bool) -> dict[str, Any] | None:
         print(f"::warning::No xcresult bundle found at {path}; skipping test timing breakdown.", file=sys.stderr)
         return None
 
-    proc = subprocess.run(
-        ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", str(path), "--compact"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", str(path), "--compact"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        print(f"::warning::Could not invoke xcrun xcresulttool: {exc}", file=sys.stderr)
+        return None
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip().splitlines()[:3]
         print(

@@ -2,11 +2,12 @@ import type * as Monaco from "monaco-editor";
 import { captureError } from "../../shared/sentry/capture";
 import { isInParkedSurface, observeSurfaceUnparked } from "./parkedSurface";
 import { retryableLoad } from "./retryableLoad";
+import { attachWorkerErrorHandlers } from "./workerErrors";
 
 const reportedMonacoWorkerErrors = new Set<string>();
 
 function attachMonacoWorkerErrorHandlers(worker: Worker, label: string): Worker {
-  const reportOnce = (error: unknown) => {
+  return attachWorkerErrorHandlers(worker, `Monaco ${label} worker`, (error) => {
     if (reportedMonacoWorkerErrors.has(label)) return;
     reportedMonacoWorkerErrors.add(label);
     captureError(error, {
@@ -15,15 +16,7 @@ function attachMonacoWorkerErrorHandlers(worker: Worker, label: string): Worker 
       level: "warning",
       handled: true,
     });
-  };
-  worker.addEventListener("error", (event: ErrorEvent) => {
-    event.preventDefault();
-    reportOnce(event.error ?? new Error(event.message || `Monaco ${label} worker failed`));
   });
-  worker.addEventListener("messageerror", () => {
-    reportOnce(new Error(`Monaco ${label} worker message could not be deserialized`));
-  });
-  return worker;
 }
 
 /**

@@ -18,12 +18,16 @@ import {
   type LayerApplierEvent,
   type LayerApplierStage,
   type LayerFetch,
+  type LayerOffer,
   type LayerUpdateKind,
   type StagedLayerRelease,
 } from "../shared/layers/layerApplier";
 import type { ResolvedLayerRuntime } from "../shared/layers/layerRuntimeConfig";
 import { compareLayerSemver } from "../shared/layers/layerVerifier";
+import type { BuiltinShellCompat } from "../shared/layers/shellCompatFile";
 import type { LayerComponent } from "../shared/layers/types";
+import { pathKey } from "../shared/pathCompare";
+import { safeLayerReason, SHELL_INCOMPATIBLE_GATE_REASONS } from "./layerTelemetry";
 
 /**
  * Host-agnostic fast-layer update client shared by Desktop
@@ -91,22 +95,6 @@ const ANALYTICS_DEDUPE_MS = 60 * 60_000;
 const EXPECTED_GATE_REASONS = new Set(["not_newer", "skipped_version", "quarantined", "revoked", "seq_below_floor"]);
 
 /**
- * Shell-compatibility gates that permanently disqualify a specific offer for
- * the currently installed shell binary (e.g. a Windows shell with a different
- * native addon hash). The safety gate stays intact, the caller falls back to
- * the full installer, and the same offer is cached so subsequent checks do not
- * re-download or spam Sentry.
- */
-const SHELL_INCOMPATIBLE_GATE_REASONS = new Set([
-  "shell_too_old",
-  "shell_too_new",
-  "shell_native_hash_mismatch",
-  "abi_hash_mismatch",
-  "schema_changed",
-  "db_compat_changed",
-  "sync_protocol_incompatible",
-]);
-/**
  * Expected patch-cache misses on first fast-layer stage or after skipping
  * releases outside the patch-base window. Still logged at info level, never
  * sent to Sentry as an error (real patch failures like `patch_failed` or
@@ -119,12 +107,8 @@ const consecutiveTransientFailures = new Map<string, number>();
 const MAX_INCOMPATIBLE_OFFER_CACHE = 64;
 const incompatibleOfferCache = new Map<string, string>();
 
-export function resetIncompatibleOfferCacheForTests(): void {
+export function resetFastLayerStateForTests(): void {
   incompatibleOfferCache.clear();
-  consecutiveTransientFailures.clear();
-}
-
-export function resetTransientLayerFailureStateForTests(): void {
   consecutiveTransientFailures.clear();
 }
 
@@ -149,28 +133,22 @@ function recordTransientLayerFailure(key: string): number {
   return next;
 }
 
-function clearTransientLayerFailuresForRoot(layersRootDir: string, surface: FastLayerSurface): void {
-  const prefix = `${layersRootDir}\n${surface}\n`;
+function clearTransientLayerFailuresForRoot(layersRootKey: string, surface: FastLayerSurface): void {
+  const prefix = `${layersRootKey}\n${surface}\n`;
   for (const key of consecutiveTransientFailures.keys()) {
     if (key.startsWith(prefix)) consecutiveTransientFailures.delete(key);
   }
 }
 
 function incompatibleOfferCacheKey(
-  layersRootDir: string,
+  layersRootKey: string,
   baseUrl: string,
   shellVersion: string,
-  builtin: {
-    shellNativeHash: string;
-    abiHash: string;
-    schemaFingerprint: string;
-    dbCompat: number;
-    syncProtocol: { version: number; minSupported: number };
-  },
-  offer: { version: string; seq: number; releaseUrl: string },
+  builtin: Pick<BuiltinShellCompat, "shellNativeHash" | "abiHash" | "schemaFingerprint" | "dbCompat" | "syncProtocol">,
+  offer: Pick<LayerOffer, "version" | "seq" | "releaseUrl">,
 ): string {
   return [
-    layersRootDir,
+    layersRootKey,
     baseUrl,
     shellVersion,
     builtin.shellNativeHash,
@@ -202,11 +180,6 @@ function fallbackOutcomeForStage(stage: LayerApplierStage): LayerFallbackOutcome
   return "stage_failed";
 }
 
-function safeReason(reason: string): string {
-  const normalized = reason.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
-  return /^[a-z0-9_]{1,64}$/.test(normalized) ? normalized : "unknown";
-}
-
 export function captureLayerAnalytics(
   capture: ((input: ProductAnalyticsCapture) => void) | undefined,
   surface: FastLayerSurface,
@@ -232,7 +205,7 @@ export function captureLayerFailure(
   platform: NodeJS.Platform = process.platform,
   layerKey?: string,
 ): void {
-  const tagReason = safeReason(reason);
+  const tagReason = safeLayerReason(reason);
   // Safety-gate and shell-compatibility declines are expected across EVERY
   // fast-layer step (offer, verify, stage, apply) — not only offer_rejected.
   // Keep `layer_revoked_revert` (`revoked`/`halted`) reporting so emergency
@@ -365,8 +338,9 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
     return { kind: "no_offer" };
   }
 
+  const layersRootKey = pathKey(deps.layersRootDir, deps.platform);
   const offerCacheKey = incompatibleOfferCacheKey(
-    deps.layersRootDir,
+    layersRootKey,
     baseUrl,
     deps.layerRuntime.runtimeEnv.shellVersion,
     deps.layerRuntime.builtinShellCompat,
@@ -425,7 +399,7 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   }
   if (!result.ok) {
     const outcome = fallbackOutcomeForStage(result.stage);
-    const transientLayerKey = `${deps.layersRootDir}\n${deps.surface}\n${offer.version}\n${offer.seq}`;
+    const transientLayerKey = `${layersRootKey}\n${deps.surface}\n${offer.version}\n${offer.seq}`;
     deps.logger?.warn("fastLayer.fallback_to_full", { stage: result.stage, reason: result.reason, kind: offer.kind, platform: deps.platform });
     captureLayerFailure(
       stepForStage(result.stage),
@@ -438,7 +412,7 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
     captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_fallback_to_full", outcome);
     return { kind: "fallback", stage: result.stage, reason: result.reason };
   }
-  clearTransientLayerFailuresForRoot(deps.layersRootDir, deps.surface);
+  clearTransientLayerFailuresForRoot(layersRootKey, deps.surface);
   deps.logger?.info("fastLayer.staged", {
     kind: result.staged.kind,
     version: result.staged.version,

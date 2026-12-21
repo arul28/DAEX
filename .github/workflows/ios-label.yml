@@ -44,6 +44,8 @@ jobs:
 
       - name: Decide whether iOS inputs changed
         id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           scripts/ci/ios-gate.sh >> "$GITHUB_OUTPUT"
