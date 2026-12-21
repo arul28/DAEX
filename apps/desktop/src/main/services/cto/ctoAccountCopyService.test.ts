@@ -12,6 +12,7 @@ import {
   createCtoAccountCopyService,
   decodeCtoAccountCopy,
   type CtoAccountCopySettings,
+  type CtoAccountCopySources,
   type CtoAccountCopyVault,
 } from "./ctoAccountCopyService";
 import { decodeCtoArchiveCopyIndex } from "./ctoArchiveCopy";
@@ -72,6 +73,7 @@ function createMachine(deviceId: string, account: ReturnType<typeof createAccoun
   const reach = { synced: "ready" as "ready" | "unavailable" };
   // The CTO chat's fallback chain here, and the one a move brought.
   const chain: { here: AgentChatFallbackChainInput | null; brought: AgentChatFallbackChainInput | null } = { here: null, brought: null };
+  const sources: CtoAccountCopySources = { tail: "", routines: [], fallbackChain: null };
   const service = createCtoAccountCopyService({
     adeDir,
     repoScope: () => SCOPE,
@@ -85,13 +87,13 @@ function createMachine(deviceId: string, account: ReturnType<typeof createAccoun
       setPendingFallbackChain: (next) => { chain.brought = next; },
     },
     ctoMemory: memory,
-    readSources: async () => ({ tail: "", routines: [], fallbackChain: chain.here }),
-    replaceRoutines: async () => true,
+    readSources: async () => ({ ...sources, fallbackChain: chain.here }),
+    replaceRoutines: async (routines) => { sources.routines = routines; return true; },
     threadIsBusy: async () => false,
     logger: silent,
     now: () => clock,
   });
-  return { deviceId, adeDir, memory, service, reach, chain };
+  return { deviceId, adeDir, memory, service, reach, chain, sources };
 }
 
 const homeOn = (deviceId: string): CtoHomeMachineRecord => ({
@@ -103,6 +105,93 @@ const homeOn = (deviceId: string): CtoHomeMachineRecord => ({
 });
 
 describe("ctoAccountCopyService across machines", () => {
+  it("a fresh project on the same device recovers memory before an intro can replace the account copy", async () => {
+    const account = createAccount();
+    const original = createMachine("device-a", account);
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, homeOn(original.deviceId));
+    original.sources.sourceChat = { sessionId: "old" };
+    original.sources.tail = "Last conversation";
+    original.sources.routines = [{ title: "Check", prompt: "Check builds", cron: "0 9 * * *" }];
+    original.memory.writeNotes("project", "- Important note");
+    original.memory.writeNotes("rules", "- Wait for approval");
+    original.memory.trackWork("Fix the release");
+    original.memory.recordStoryFacts([{ kind: "fact", text: "Original fact", sourceAt: null, sourceLabel: null, sourceSessionId: null }]);
+    await original.service.save("turn_ended");
+    const saved = account.copy();
+    const rebuilt = createMachine(original.deviceId, account);
+    rebuilt.sources.sourceChat = { sessionId: "new" };
+    rebuilt.sources.tail = "Introduction";
+    tick();
+    await rebuilt.service.save("session_ready");
+    expect(account.copy()).toEqual(saved);
+    expect(rebuilt.memory.readNotes("project")).toContain("Important note");
+    expect(rebuilt.memory.readRules()).toContain("Wait for approval");
+    expect(rebuilt.memory.readOpenWorkText()).toContain("Fix the release");
+    expect(rebuilt.service.carriedTail()?.tail).toBe(original.sources.tail);
+    expect(rebuilt.sources.routines).toEqual(original.sources.routines);
+    expect(rebuilt.memory.searchArchive({}).entries.map((entry) => entry.text)).toContain("Original fact");
+    // The recovery guard must still let an intentional clear reach the account.
+    rebuilt.memory.writeNotes("project", "");
+    await rebuilt.service.save("turn_ended");
+    expect(account.copy()?.projectNotes.trim()).toBe("");
+    expect(decodeCtoArchiveCopyIndex(account.value("archive"))?.rows).toBeGreaterThan(0);
+  });
+
+  it("an archive rebuilt on its own cannot retire a missing chunk even after the settle window", async () => {
+    const account = createAccount();
+    const original = createMachine("device-b", account);
+    original.memory.recordStoryFacts([{ kind: "fact", text: "Keep me", sourceAt: null, sourceLabel: null, sourceSessionId: null }]);
+    await original.service.save("turn_ended");
+    const index = account.value("archive");
+    const key = decodeCtoArchiveCopyIndex(index)!.chunks[0]!;
+    const value = account.value(key)!;
+    const vault = account.vaultFor({ synced: "ready" });
+    const revision = () => vault.list(SCOPE).find((row) => row.key === key)!.revision;
+    vault.tryRemove!(SCOPE, CTO_ACCOUNT_COPY_VAULT_KIND, key, { expectedRevision: revision() });
+    clock += 60 * 60_000;
+    const rebuilt = createMachine(original.deviceId, account);
+    await rebuilt.service.save("session_ready");
+    expect(account.value("archive")).toBe(index);
+    vault.trySet(SCOPE, CTO_ACCOUNT_COPY_VAULT_KIND, key, value, { expectedRevision: revision() });
+    // Repacking with a new local row must leave the old database's chunk
+    // alive, even when the new row has a label too large for the relay.
+    rebuilt.memory.recordStoryFacts([{
+      kind: "fact", text: "New fact", sourceAt: null, sourceLabel: crypto.randomBytes(48_000).toString("base64"), sourceSessionId: null,
+    }]);
+    await rebuilt.service.save("turn_ended");
+    expect(rebuilt.memory.searchArchive({}).entries.map((entry) => entry.text)).toContain("Keep me");
+    expect(decodeCtoArchiveCopyIndex(account.value("archive"))?.rows).toBe(2);
+    expect(account.value(key)).toBe(value);
+  });
+
+  it("an older archive keeps an edited recall, and its note heat survives a rebuild with no chunks", async () => {
+    const account = createAccount();
+    const original = createMachine("device-b", account);
+    const fact = { kind: "fact" as const, text: "Old release policy", sourceAt: null, sourceLabel: null, sourceSessionId: null };
+    original.memory.recordStoryFacts([fact]);
+    await original.service.save("turn_ended");
+    const originalChunk = decodeCtoArchiveCopyIndex(account.value("archive"))!.chunks[0]!;
+
+    // As on upgrade, the database contains the fact but no copy-index marker.
+    const upgraded = createMachine(original.deviceId, account);
+    upgraded.memory.recordStoryFacts([fact]);
+    const entry = upgraded.memory.searchArchive({}).entries[0]!;
+    expect(upgraded.memory.recallArchived({ id: entry.id }).ok).toBe(true);
+    upgraded.memory.writeNotes("project", "- Revised release policy");
+    const heat = upgraded.memory.exportArchiveForCopy()!.heat.map((row) => ({ ...row, at: "2024-01-01T00:00:00.000Z" }));
+    expect(heat).toHaveLength(1);
+    upgraded.memory.importArchiveFromCopy([], heat);
+    await upgraded.service.save("turn_ended");
+    expect(upgraded.memory.searchArchive({}).entries).toHaveLength(0);
+    expect(decodeCtoArchiveCopyIndex(account.value("archive"))).toMatchObject({ chunks: [], heat });
+    expect(account.liveKeys()).toContain(originalChunk);
+
+    const rebuilt = createMachine(original.deviceId, account);
+    rebuilt.memory.writeNotes("project", "- Revised release policy");
+    await rebuilt.service.save("session_ready");
+    expect(rebuilt.memory.exportArchiveForCopy()?.heat).toEqual(heat);
+  });
+
   it("hands the CTO to a new home, and no other machine writes over it", async () => {
     const account = createAccount();
     const a = createMachine("device-a", account);

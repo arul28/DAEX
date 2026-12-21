@@ -246,6 +246,9 @@ function portableIdentity(identity: CtoIdentity): Record<string, unknown> {
   };
 }
 
+// Apply the same ceiling in both directions, even for highly repetitive input.
+const MAX_COPY_BYTES = 2_000_000;
+
 /**
  * The copy as one vault value, under the relay's ceiling; null when even the
  * memory alone does not fit. `skillsLeftOut`: the skills did not fit and the
@@ -258,8 +261,9 @@ export function encodeCtoAccountCopy(copy: CtoAccountCopy): { value: string; ski
   // fits. The story (at most 12k) goes only when no tail is left to cut, and
   // the skills last.
   for (let attempt = 0; attempt < 16; attempt += 1) {
-    const encoded = `${ENCODED_PREFIX}${gzipSync(Buffer.from(JSON.stringify(candidate), "utf8")).toString("base64")}`;
-    if (encoded.length <= CTO_ACCOUNT_COPY_MAX_CHARS) {
+    const bytes = Buffer.from(JSON.stringify(candidate), "utf8");
+    const encoded = bytes.length <= MAX_COPY_BYTES ? `${ENCODED_PREFIX}${gzipSync(bytes).toString("base64")}` : null;
+    if (encoded && encoded.length <= CTO_ACCOUNT_COPY_MAX_CHARS) {
       return { value: encoded, skillsLeftOut: Boolean(copy.skills?.length) && candidate.skills === undefined };
     }
     if (candidate.tail) {
@@ -284,7 +288,7 @@ export function encodeCtoAccountCopy(copy: CtoAccountCopy): { value: string; ski
 export function decodeCtoAccountCopy(value: string | null | undefined): CtoAccountCopy | null {
   if (!value || !value.startsWith(ENCODED_PREFIX)) return null;
   try {
-    const parsed = JSON.parse(gunzipSync(Buffer.from(value.slice(ENCODED_PREFIX.length), "base64")).toString("utf8")) as Partial<CtoAccountCopy>;
+    const parsed = JSON.parse(gunzipSync(Buffer.from(value.slice(ENCODED_PREFIX.length), "base64"), { maxOutputLength: MAX_COPY_BYTES }).toString("utf8")) as Partial<CtoAccountCopy>;
     if (parsed?.v !== 1 || typeof parsed.ownerDeviceId !== "string" || !parsed.ownerDeviceId.trim()) return null;
     const fallbackChain = parseFallbackChainInput(parsed.fallbackChain);
     return {
@@ -391,6 +395,8 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   const carriedRoutinesPath = path.join(ctoDir, "carried-routines.json");
   /** The last copy from another machine this one took: its owner and when it was saved. */
   const takenCopyPath = path.join(ctoDir, "account-copy-taken.json");
+  const recoveryPath = path.join(ctoDir, "account-copy-recovery.json");
+  let recoveryHeld = false;
   let lastWrittenHash: string | null = null;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let saving: Promise<void> | null = null;
@@ -448,7 +454,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
    * the old one), and the revision of the row at the current address, which
    * a write there must name.
    */
-  const readCopyRow = (): { copy: CtoAccountCopy | null; revision: string | null } => {
+  const readCopyRow = (): { copy: CtoAccountCopy | null; revision: string | null; unreadable?: boolean } => {
     const scope = args.repoScope();
     if (!scope || !args.vault) return { copy: null, revision: null };
     const vault = args.vault;
@@ -463,12 +469,13 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         if (candidate === scope) revision = row?.revision ?? null;
         const value = row && !row.deleted ? vault.get(candidate, CTO_ACCOUNT_COPY_VAULT_KIND, key) : null;
         const found = decodeCtoAccountCopy(value);
+        if (row && !row.deleted && !found) return { copy: null, revision, unreadable: true };
         if (found && (!copy || found.savedAt > copy.savedAt)) copy = found;
       }
       return { copy, revision };
     } catch (error) {
       logger.warn("cto.account_copy_read_failed", { error: error instanceof Error ? error.message : String(error) });
-      return { copy: null, revision: null };
+      return { copy: null, revision: null, unreadable: true };
     }
   };
 
@@ -548,7 +555,13 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
 
   const readRulesForCopy = (): string | undefined => {
     const rulesPath = path.join(ctoDir, "RULES.md");
-    return readableOrMissing(rulesPath, () => fs.readFileSync(rulesPath)) ? args.ctoMemory.readRules() : undefined;
+    try {
+      return fs.readFileSync(rulesPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return args.ctoMemory.readRules();
+      logger.warn("cto.account_copy_unreadable", { part: "RULES.md" });
+      return undefined;
+    }
   };
 
   const readAllSkills = (): Array<{ name: string; text: string }> | undefined => {
@@ -566,6 +579,40 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     return skills;
   };
 
+  /**
+   * A reset can leave this device as home with a brand new cto directory.
+   * Clearing notes, rules or work in the editor writes an empty file. Losing
+   * the files is different. Never replace surviving edits with an older copy.
+   */
+  const memoryLoss = (copy: CtoAccountCopy, local: CtoAccountCopy): "empty" | "partial" | "conversation" | null => {
+    const expected: Array<[string, boolean]> = [
+      ["MEMORY.md", Boolean(copy.projectNotes.trim() && !local.projectNotes.trim())],
+      ["RULES.md", Boolean(copy.rules?.trim() && !local.rules?.trim())],
+      ["open-work.json", Boolean(copy.openWork && !local.openWork)],
+      ["story.json", Boolean(copy.story && !local.story)],
+      ["learning/undone.json", Boolean(copy.undone?.length && !local.undone?.length)],
+      ["skills", skillsTravel() && Boolean(copy.skills?.length && !local.skills?.length)],
+    ];
+    const present = (name: string) => fs.statSync(path.join(ctoDir, name), { throwIfNoEntry: false }) != null;
+    if (fs.statSync(recoveryPath, { throwIfNoEntry: false })) {
+      const pending = readJson<{ savedAt: string; owner: string; conversation?: boolean }>(recoveryPath);
+      return pending?.conversation && pending.savedAt === copy.savedAt && pending.owner === copy.ownerDeviceId
+        ? "conversation" : "partial";
+    }
+    // A read error can also present as empty text. An intentional clear
+    // writes an empty file, whereas an unreadable file must hold the save.
+    if (copy.rules && local.rules === undefined) return "partial";
+    if (copy.openWork && !local.openWork && present("open-work.json")) return "partial";
+    if (copy.projectNotes && !local.projectNotes && present("MEMORY.md")
+      && fs.statSync(path.join(ctoDir, "MEMORY.md")).size > 0) return "partial";
+    const missing = expected.some(([name, required]) => required && !present(name));
+    const newChat = copy.sourceChat && copy.sourceChat.sessionId !== local.sourceChat?.sessionId;
+    if (!missing && !(newChat && (copy.tail || copy.routines.length))) return null;
+    if (expected.some(([name]) => present(name))) return missing ? "partial" : null;
+    if (!present(".") || local.routines.length || (copy.sourceChat && !newChat)) return "partial";
+    return "empty";
+  };
+
   const saveNow = async (reason: string): Promise<void> => {
     const scope = args.repoScope();
     const self = me();
@@ -573,6 +620,11 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     const home = readHome();
     if (!homeIsHere(home)) return;
     const existing = readCopyRow();
+    if (existing.unreadable) {
+      recoveryHeld = true;
+      logger.warn("cto.account_copy_unreadable", { reason });
+      return;
+    }
     if (existing.copy && !sameDevice(existing.copy.ownerDeviceId, self)) {
       // With no home chosen yet, two machines could each think they are it:
       // write only over our own copy, never over another machine's.
@@ -592,7 +644,37 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         lastWrittenHash = null;
       }
     }
-    if (!(await writeCopyIfChanged(scope, existing, reason))) return;
+    const local = await build();
+    if (!local || disposed || !homeIsHere(readHome()) || me() !== self || args.repoScope() !== scope) return;
+    recoveryHeld = false;
+    if (existing.copy && sameDevice(existing.copy.ownerDeviceId, self)) {
+      const loss = memoryLoss(existing.copy, local);
+      if (loss) {
+        recoveryHeld = true;
+        if (loss === "partial" || await args.threadIsBusy?.().catch(() => true)
+          || disposed || !homeIsHere(readHome()) || me() !== self || args.repoScope() !== scope
+          || memoryLoss(existing.copy, local) !== loss || readCopyRow().copy?.savedAt !== existing.copy.savedAt) {
+          logger.warn("cto.account_copy_recovery_held", { reason, loss });
+          return;
+        }
+        // A failed restore can leave files behind. Keep saves blocked across
+        // restarts until the whole restore succeeds, including the conversation.
+        if (loss === "conversation") {
+          // Retry only the import. Local notes may have changed since the first attempt.
+          if (!(await finishRestore(existing.copy, home))) return;
+        } else {
+          writeJson(recoveryPath, { savedAt: existing.copy.savedAt, owner: self });
+          if (!(await restore(existing.copy, home, null, true))) return;
+        }
+        fs.rmSync(recoveryPath, { force: true });
+        recoveryHeld = false;
+        lastWrittenHash = null;
+        archiveSync.save(scope, self, home, reason);
+        logger.info?.("cto.account_copy_recovered", { reason, savedAt: existing.copy.savedAt });
+        return;
+      }
+    }
+    if (!writeCopyIfChanged(scope, existing, local, reason)) return;
     archiveSync.save(scope, self, home, reason);
   };
 
@@ -601,13 +683,13 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
    * account holds another machine's. False when it couldn't be written: the
    * archive then waits for the next save.
    */
-  const writeCopyIfChanged = async (
+  const writeCopyIfChanged = (
     scope: string,
     existing: { copy: CtoAccountCopy | null; revision: string | null },
+    copy: CtoAccountCopy,
     reason: string,
-  ): Promise<boolean> => {
-    const copy = await build();
-    if (!copy || !args.vault) return false;
+  ): boolean => {
+    if (!args.vault) return false;
     const { savedAt: _savedAt, ...stable } = copy;
     const hash = createHash("sha256").update(JSON.stringify(stable)).digest("hex");
     if (hash === lastWrittenHash && existing.copy && sameDevice(existing.copy.ownerDeviceId, copy.ownerDeviceId)) return true;
@@ -781,6 +863,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     copy: CtoAccountCopy,
     home: CtoHomeMachineRecord | null,
     fromHome?: CtoAdoptFromHomeHint | null,
+    recovering = false,
   ): Promise<CtoConversationImportResult | null> => {
     // The backups travel as the CTO chat's fallback chain; a copy from an
     // older build carries its backup list instead, which becomes that chain.
@@ -866,6 +949,15 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       tail: copy.tail,
     });
     writeJson(carriedRoutinesPath, { routines: copy.routines });
+    if (recovering) writeJson(recoveryPath, { savedAt: copy.savedAt, owner: copy.ownerDeviceId, conversation: true });
+    return finishRestore(copy, home, fromHome);
+  };
+
+  const finishRestore = async (
+    copy: CtoAccountCopy,
+    home: CtoHomeMachineRecord | null,
+    fromHome?: CtoAdoptFromHomeHint | null,
+  ): Promise<CtoConversationImportResult | null> => {
     let imported: CtoConversationImportResult = { outcome: "none", imported: 0, totalEvents: 0 };
     if (args.importConversation) {
       try {
@@ -963,7 +1055,8 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       : null;
     // The copy the old home wrote last, not this machine's cached one.
     const synced = await withTimeout(args.vault.sync(), SYNC_TIMEOUT_MS);
-    if (synced !== "ready") {
+    const { copy, unreadable } = readCopyRow();
+    if (synced !== "ready" || unreadable) {
       // Writing now could replace the CTO the old home left in the account
       // with this machine's older one. The first save after the account
       // answers takes that copy instead (`saveNow`); CTO turns and routines
@@ -978,7 +1071,6 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     moveInPendingFor = null;
     const effectiveFromHome = input.fromHome ?? matchingPendingHint;
     pendingAdoptFromHome = null;
-    const { copy } = readCopyRow();
     if (!copy || sameDevice(copy.ownerDeviceId, self)) {
       // Even when no vault copy from another machine exists yet (for example a
       // move right after the first cloud turn before the vault synced), pull
@@ -1044,6 +1136,12 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         }
       }
       await save("adopt");
+      if (recoveryHeld) {
+        moveInPendingFor = currentChosenAt;
+        if (!input.fromRetryTimer) retryAdoptLater();
+        args.onMoveLanded?.("failed");
+        return { restored: false, fromName: null, savedAt: null };
+      }
       args.onMoveLanded?.(imported && imported.imported > 0 ? "completed" : "kept");
       return {
         restored: Boolean(imported && imported.imported > 0),
@@ -1135,7 +1233,8 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     if (synced !== "ready" || disposed) return false;
     await save("adopt_retry");
     const home = readHome();
-    const { copy } = readCopyRow();
+    const { copy, unreadable } = readCopyRow();
+    if (unreadable || recoveryHeld) return false;
     // Landed, the move moved on (another home), or there is nothing left to take.
     if (!home || home.chosenAt !== moveInPendingFor || !copy || sameDevice(copy.ownerDeviceId, me()) || takenForMove(home)) {
       moveInPendingFor = null;
