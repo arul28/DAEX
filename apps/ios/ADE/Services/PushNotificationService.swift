@@ -328,6 +328,28 @@ final class PushNotificationService: ObservableObject {
             diag.lastError = nil
         }
         Task { await registerDevice() }
+        sendMachineRemovals()
+    }
+
+    /// Computers removed from this phone stop alerting it. See
+    /// `MachineAlertRemovals`.
+    func machineRemoved(machineKeys: [String]) {
+        MachineAlertRemovals.shared.noteRemoved(machineKeys: machineKeys)
+        sendMachineRemovals()
+    }
+
+    /// Also run on launch and foreground: a removal made without a network
+    /// stays pending until the relay confirms it.
+    func sendMachineRemovals() {
+        guard MachineAlertRemovals.shared.hasPending else { return }
+        guard let apnsTokenHex else {
+            // Not a prompt: iOS hands back this installation's token, and its
+            // callback above continues here. Needed when no computer and no
+            // account is left to ask for one.
+            UIApplication.shared.registerForRemoteNotifications()
+            return
+        }
+        MachineAlertRemovals.shared.sendPending(apnsToken: apnsTokenHex)
     }
 
     func didFailToRegisterForRemoteNotifications(error: Error) {
@@ -458,8 +480,19 @@ final class PushNotificationService: ObservableObject {
                     args["pushToStartToken"] = token
                 }
 
+                let machineKey = sync.focusedMachineKey
+                let sentAt = Date()
                 do {
-                    _ = try await sync.sendPushCommand(action: "push.registerDevice", args: args)
+                    let status = try await sync.sendPushCommand(action: "push.registerDevice", args: args)
+                    if let machineKey,
+                       let relayMachineKey = status["relayMachineKey"] as? String,
+                       await MachineAlertRemovals.shared.noteRegistered(
+                           machineKey: machineKey,
+                           relayMachineKey: relayMachineKey,
+                           since: sentAt
+                       ) {
+                        registerPending = true
+                    }
                     completeLiveActivityTokenClearIfSatisfied(
                         clearRequested: mutation.clear,
                         accountSatisfied: !accountRouteRequired || accountRegistered,

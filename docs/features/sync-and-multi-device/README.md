@@ -695,6 +695,17 @@ the confirm and toast helpers); iOS mirrors it in `AccountMachineActionCopy`
 - iOS keeps **Unpair from this phone…** only for a pairing with no account
   row (the phone's own list is its only list). It drops the pairing and hides
   it with `HiddenMachineStore`; nothing changes on the account.
+- A computer that leaves the phone, by any of these or a sign-out, stops
+  sending it alerts of its own, even while it is off. `push.registerDevice`
+  answers with that computer's key on the push relay (`relayMachineKey`);
+  `MachineAlertRemovals` keeps it and calls `POST /machines/:key/leave` on the
+  relay, again on each launch and foreground until it is confirmed. A computer
+  on an older version sends no key, so the phone asks it with
+  `push.unregisterDevice` while still connected. The computer drops the phone
+  from its own list when the relay answers `not_registered`, and drops the
+  alerts of any phone whose pairing it revokes (`onSyncPairingsRevoked`).
+  Alerts that reach the phone through the account are the account's: Unpair
+  does not change them.
 
 The forgotten state. A heartbeat from a forgotten key answers `200` with the
 echoed record plus `forgotten: true, forgottenAt` and writes nothing; a

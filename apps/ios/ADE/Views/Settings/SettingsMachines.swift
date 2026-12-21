@@ -588,12 +588,14 @@ final class SettingsMachineController: ObservableObject {
   /// machines get the account-wide Forget instead (`forgetOnAccount`).
   func forget(_ machine: SettingsMachine) {
     guard let syncService else { return }
-    syncService.forgetMachineOnThisPhone(
-      machineKey: machine.machineKey,
-      hiddenIdentity: machine.hiddenIdentity
-    )
-    toast = ADEToastMessage(text: "Unpaired \(machine.name) from this phone")
-    ADEHaptics.light()
+    Task {
+      await syncService.forgetMachineOnThisPhone(
+        machineKey: machine.machineKey,
+        hiddenIdentity: machine.hiddenIdentity
+      )
+      toast = ADEToastMessage(text: "Unpaired \(machine.name) from this phone")
+      ADEHaptics.light()
+    }
   }
 
   /// "Remove from account": the server signs that computer out of DAEX and
@@ -613,7 +615,7 @@ final class SettingsMachineController: ObservableObject {
         return false
       }
       ProductAnalytics.shared.captureMachineAction(.removedFromAccount, outcome: .completed)
-      self.syncService?.forgetMachineOnThisPhone(
+      await self.syncService?.forgetMachineOnThisPhone(
         machineKey: machine.machineKey,
         hiddenIdentity: machine.hiddenIdentity
       )
@@ -638,7 +640,7 @@ final class SettingsMachineController: ObservableObject {
         )
         return false
       }
-      self.syncService?.forgetMachineOnThisPhone(
+      await self.syncService?.forgetMachineOnThisPhone(
         machineKey: machine.machineKey,
         hiddenIdentity: machine.hiddenIdentity
       )
@@ -664,7 +666,7 @@ final class SettingsMachineController: ObservableObject {
         return false
       }
       ProductAnalytics.shared.captureMachineAction(.forgotten, outcome: .completed)
-      self.syncService?.forgetMachineOnThisPhone(
+      await self.syncService?.forgetMachineOnThisPhone(
         machineKey: machine.machineKey,
         hiddenIdentity: machine.hiddenIdentity,
         hide: false

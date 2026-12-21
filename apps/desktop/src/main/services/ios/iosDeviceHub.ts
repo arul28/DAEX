@@ -1337,11 +1337,17 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           return dx <= 8 && dy <= 8 && Math.abs(h.frame.width - el.frame.width) <= 24 && Math.abs(h.frame.height - el.frame.height) <= 24;
         });
       };
+      // A point no element claims (a text field over a scroll view, say) hits
+      // the app's own full-screen container. That covers nothing, and a scroll
+      // for it moves the user's list without a reason.
+      const hitIsScreenContainer = (hits: IosScreenElement[]): boolean =>
+        hits.some((h) => h.frame.height >= screenH * 0.6 && h.frame.width >= (snapshot.screen?.width ?? 0) * 0.9);
+      let scrolledClear = false;
       if (holdMs === null && deps.readElementAt && deps.scroll && inStickyEdgeZone(point.y)) {
         const durableRef = match.ref && !match.ref.startsWith("pos:") ? match.ref : null;
         for (let nudge = 0; nudge < 2 && inStickyEdgeZone(point.y); nudge += 1) {
           const hits = await deps.readElementAt(snapshot.deviceUdid, point.x, point.y).catch(() => null);
-          if (!hits || hits.length === 0 || hitMatchesTarget(hits, match.element)) break;
+          if (!hits || hits.length === 0 || hitMatchesTarget(hits, match.element) || hitIsScreenContainer(hits)) break;
           const scale = snapshot.screen.scale > 0 ? snapshot.screen.scale : 1;
           const nudgeDir = point.y >= screenH * 0.72 ? "down" : "up";
           await deps.scroll({
@@ -1350,6 +1356,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
             amount: Math.round(160 * scale),
             noRecord: args.noRecord,
           });
+          scrolledClear = true;
           await pause(AUTO_SCROLL_SETTLE_MS);
           let next = durableRef
             ? await findMatch({ ...args, query: { ref: durableRef } }, { labelPrefix: true })
@@ -1410,7 +1417,11 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         action: "tap",
         match,
         matchCount: match.matchCount,
-        message: [match.note, choice].filter(Boolean).join(" ") || null,
+        message: [
+          match.note,
+          choice,
+          scrolledClear ? "Scrolled first: another element covered its center." : null,
+        ].filter(Boolean).join(" ") || null,
         waitedMs: null,
         effect,
       };

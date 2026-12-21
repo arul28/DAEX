@@ -5140,6 +5140,66 @@ describe("account Attention contract", () => {
     }
   });
 
+  it("lets only the phone's own token take it off a machine that is off, and keeps every other route", async () => {
+    const database = new SqliteD1Database();
+    const kept = "b".repeat(32);
+    try {
+      for (const machineKey of [MACHINE_KEY, kept]) {
+        claimMachineForAccount(database, null, machineKey);
+        seedLegacyMachineDelivery(database, { deviceId: "phone-1", machineKey });
+      }
+      database.native.prepare(`
+        insert into device_registrations(
+          machine_key, device_id, apns_token, bundle_id, aps_environment, registered_at, updated_at
+        ) values (?, 'phone-2', ?, 'com.ade.ios', 'sandbox', ?, ?)
+      `).run(MACHINE_KEY, "12".repeat(32), "2026-07-28T08:00:00.000Z", "2026-07-28T08:00:00.000Z");
+      const env = makeLegacyRelayEnv(database, { APNS_KEY: await generateTestP8() });
+      const leave = (apnsToken: string) => handleRequest(
+        new Request(`https://push.example/machines/${MACHINE_KEY}/leave`, {
+          method: "POST",
+          body: JSON.stringify({ apnsToken }),
+        }),
+        env,
+      );
+      const routes = () => rows(database, `
+        select machine_key, device_id from device_registrations order by machine_key, device_id
+      `);
+      const everyRoute = [
+        { machine_key: MACHINE_KEY, device_id: "phone-1" },
+        { machine_key: MACHINE_KEY, device_id: "phone-2" },
+        { machine_key: kept, device_id: "phone-1" },
+      ];
+
+      // A caller without the phone's token changes nothing and learns nothing.
+      const guess = await leave("99".repeat(32));
+      expect(guess.status).toBe(200);
+      expect(await guess.json()).toEqual({ ok: true });
+      expect((await leave("not a token")).status).toBe(400);
+      expect(routes()).toEqual(everyRoute);
+
+      expect(await (await leave("ab".repeat(32))).json()).toEqual({ ok: true });
+      expect(routes()).toEqual(everyRoute.slice(1));
+      expect(rows(database, "select machine_key from live_activity_tokens")).toEqual([{ machine_key: kept }]);
+
+      // The machine never heard. It still names the phone, and gets one answer
+      // for each phone it named, so the phone after it does not look failed.
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 200 })));
+      const published = await legacyRelayRequest(env, "POST", `/machines/${MACHINE_KEY}/publish`, {
+        notifications: ["phone-1", "phone-2"].map((deviceId) => ({ title: "Done", deviceIds: [deviceId] })),
+      });
+      expect(await published.json()).toMatchObject({
+        delivered: 1,
+        failed: 0,
+        outcomes: [
+          { deviceId: "phone-1", delivered: false, suppressed: true, skipped: "not_registered" },
+          { deviceId: "phone-2", delivered: true },
+        ],
+      });
+    } finally {
+      database.close();
+    }
+  });
+
   it("imports legacy routes once without reclaiming a phone that changed accounts", async () => {
     const database = new SqliteD1Database();
     const env = makeAttentionEnv(database);

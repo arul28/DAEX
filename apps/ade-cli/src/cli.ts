@@ -35174,6 +35174,7 @@ async function runServe(
     { setSyncRuntimeRpcHandlerFactory },
     { buildProjectlessSyncSnapshot },
     { resolveBrainMachineSyncStores, createProjectlessSyncControls },
+    { onSyncPairingsRevoked },
     { createMachineUpdateControls, runMachineUpdateAndRestart },
     { resolveContinueAfterRestart },
     { joinOrStartMachineUpdate },
@@ -35192,6 +35193,7 @@ async function runServe(
     import("./services/sync/syncPairedChannelService"),
     import("./services/sync/projectlessSyncSnapshot"),
     import("./services/sync/brainMachineSyncStores"),
+    import("./services/sync/syncPairingStore"),
     import("./services/runtime/machineUpdateAndRestart"),
     import("./services/runtime/continueAfterRestartStore"),
     import("./services/runtime/machineUpdateInFlight"),
@@ -37112,6 +37114,24 @@ async function runServe(
   // handler verifies PINs against these and the RPC surface below mutates the
   // same instances, so both see the same in-memory state.
   const brainMachineSyncStores = resolveBrainMachineSyncStores(layout.secretsDir);
+  // A phone whose pairing is dropped here gets no more alerts from here.
+  onSyncPairingsRevoked((deviceIds) => {
+    void Promise.all([
+      import("./services/push/pushPublisherService"),
+      import("./services/push/pushRegistrationStore"),
+    ]).then(async ([{ peekSharedPushPublisherService, resolvePushRelayStateFile }, { createPushRegistrationStore }]) => {
+      const filePath = resolvePushRelayStateFile(layout.secretsDir);
+      const publisher = peekSharedPushPublisherService(filePath);
+      for (const deviceId of deviceIds) {
+        if (publisher) await publisher.handleUnregister(deviceId);
+        else createPushRegistrationStore({ filePath, logger: headlessProjectLogger }).removeDevice(deviceId);
+      }
+    }).catch((error: unknown) => {
+      headlessProjectLogger.warn("push.unregister_revoked_device_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  });
   /** Told when a pairing is dropped for a wiped computer (`onPublished` below). */
   const droppedDeviceListeners = new Set<(deviceId: string) => void>();
   // Same file the per-scope sync services read; another store instance is fine

@@ -159,6 +159,7 @@ struct ADEApp: App {
           Task { await DpopKeyService.shared.warmKey() }
           lastActivationSyncAt = Date()
           await PushNotificationService.shared.clearAppBadge()
+          PushNotificationService.shared.sendMachineRemovals()
           // App Clip → full app handoff: adopt clip-scanned pairing
           // credentials before the first connect so a fresh install lands
           // already paired.
@@ -221,6 +222,7 @@ struct ADEApp: App {
           // Clear the badge on every foreground, independent of the sync
           // throttle below — a lingering count after re-entry reads as stale.
           Task { await PushNotificationService.shared.clearAppBadge() }
+          PushNotificationService.shared.sendMachineRemovals()
           // Chats muted on another device since the app was last open.
           Task { await PushNotificationService.shared.refreshAccountMutedSessions() }
           Task { await accountService.updateAttentionAppForeground(true) }

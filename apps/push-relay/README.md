@@ -23,6 +23,9 @@ ingress). It uses one D1 database, one service binding
 - A machine claims an unguessable `machineKey` (32–64 hex characters) with
   `POST /machines/:machineKey/claim { secret }`. The first writer wins. A
   claim again with the same secret is idempotent.
+- `POST /machines/:machineKey/leave` has no signature. A phone unpaired from a
+  computer that is off has nobody to sign for it, so its APNs token is the
+  proof, and it can only delete that phone's own registration.
 - Every other machine call is HMAC-signed with that secret:
   - `x-ade-push-timestamp`: unix seconds (±5 min skew).
   - `x-ade-push-signature`:
@@ -76,6 +79,7 @@ None of these routes returns a secret value.
 | POST | `/machines/:key/claim` | Claim a machine key with a relay secret. |
 | PUT, DELETE | `/machines/:key/devices/:deviceId` | Upsert or remove a device registration (`apnsToken`, `pushToStartToken`, `bundleId`, `apsEnvironment`, `platform`, `deviceName`). An omitted `pushToStartToken` stays; `clearPushToStartToken: true` removes it. |
 | GET | `/machines/:key/devices` | List registrations (diagnostics). |
+| POST | `/machines/:key/leave` | A phone takes itself off this machine's alerts (`{ apnsToken }`, no signature). The answer is the same when nothing matched. |
 | POST | `/machines/:key/live-activity-tokens` | Upsert or remove one activity's update token (an empty token removes it). |
 | POST | `/machines/:key/publish` | Publish alert `notifications` and `liveActivity` events. |
 | POST | `/machines/:key/attention` | Publish the machine's Activity items (HMAC and Clerk bearer). |

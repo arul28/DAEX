@@ -562,7 +562,13 @@ function readOutcomeCount(result: Record<string, unknown> | null | undefined, ke
   return Number.isFinite(value) ? value : 0;
 }
 
-type RelayAlertOutcome = { deviceId: string; delivered: boolean; suppressed: boolean };
+type RelayAlertOutcome = {
+  deviceId: string;
+  delivered: boolean;
+  suppressed: boolean;
+  /** The relay holds no reachable route from this machine to the phone. */
+  notRegistered: boolean;
+};
 
 type AlertDeliveryAttempt = {
   alert: PendingAlert | null;
@@ -585,6 +591,7 @@ function readAlertOutcomes(result: Record<string, unknown> | null | undefined): 
       deviceId: entry.deviceId as string,
       delivered: entry.delivered === true,
       suppressed: entry.suppressed === true,
+      notRegistered: entry.skipped === "not_registered",
     }));
 }
 
@@ -2187,6 +2194,16 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
           lastSentBadgeByDevice.set(attempt.deviceId, badgeCount);
         }
       }
+      // A phone that unpaired while this computer was off told the relay, not
+      // this computer. Stop naming it. One that registered again since this
+      // publish began keeps its new registration.
+      for (const outcome of alertOutcomes ?? []) {
+        if (!outcome.notRegistered) continue;
+        const published = devices.find((device) => device.deviceId === outcome.deviceId);
+        if (!published || deps.store.getDevice(outcome.deviceId)?.updatedAt !== published.updatedAt) continue;
+        deps.store.removeDevice(outcome.deviceId);
+        lastSentBadgeByDevice.delete(outcome.deviceId);
+      }
       const failureMessages = [
         ...(failedAlertCount > 0
           ? [`relay failed ${failedAlertCount} alert target${failedAlertCount === 1 ? "" : "s"}`]
@@ -2795,12 +2812,28 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     }
   };
 
+  /**
+   * One phone's relay writes in the order they were asked for: an unregister
+   * must not land after the registration that followed it.
+   */
+  const deviceWrites = new Map<string, Promise<unknown>>();
+  const inDeviceOrder = async <T>(deviceId: string, write: () => Promise<T>): Promise<T> => {
+    const next = (deviceWrites.get(deviceId) ?? Promise.resolve()).then(write, write);
+    deviceWrites.set(deviceId, next);
+    try {
+      return await next;
+    } finally {
+      if (deviceWrites.get(deviceId) === next) deviceWrites.delete(deviceId);
+    }
+  };
+
   const buildDeliveryStatus = async (deviceId: string | null): Promise<PushDeliveryStatus> => {
     const snapshot = deps.store.getStatusSnapshot();
     const device = deviceId ? deps.store.getDevice(deviceId) : null;
     return {
       publisherEnabled: snapshot.enabled,
       relayUrl: deps.relayClient.baseUrl,
+      relayMachineKey: deps.store.getOrCreateIdentity().machineKey,
       relayApnsConfigured: await relayApnsConfigured(),
       deviceRegistered: Boolean(device && (device.apnsToken || device.pushToStartToken)),
       registeredDeviceCount: snapshot.registeredDeviceCount,
@@ -3101,9 +3134,11 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     },
 
     async handleDeviceRegistered(registration: PushDeviceRegistration): Promise<PushDeliveryStatus> {
-      await latchRevocation(() => deps.relayClient.claim());
-      await latchRevocation(() => deps.relayClient.registerDevice(registration));
-      deps.store.upsertDevice(registration);
+      await inDeviceOrder(registration.deviceId, async () => {
+        await latchRevocation(() => deps.relayClient.claim());
+        await latchRevocation(() => deps.relayClient.registerDevice(registration));
+        deps.store.upsertDevice(registration);
+      });
       deps.store.recordRelayContact(new Date().toISOString());
       // A freshly registered device should pick up any live run immediately.
       this.poke();
@@ -3124,13 +3159,17 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     },
 
     async handleUnregister(deviceId: string): Promise<void> {
-      try {
-        await deps.relayClient.unregisterDevice(deviceId);
-      } catch (error) {
-        logWarn("push.unregister_failed", error);
-      }
-      deps.store.removeDevice(deviceId);
-      lastSentBadgeByDevice.delete(deviceId);
+      await inDeviceOrder(deviceId, async () => {
+        // First here: this computer sends only to phones it still lists, so the
+        // alerts stop now even when the relay cannot be reached.
+        deps.store.removeDevice(deviceId);
+        lastSentBadgeByDevice.delete(deviceId);
+        try {
+          await deps.relayClient.unregisterDevice(deviceId);
+        } catch (error) {
+          logWarn("push.unregister_failed", error);
+        }
+      });
     },
 
     setPrefs(deviceId: string, prefs: PushNotificationPrefs): boolean {
