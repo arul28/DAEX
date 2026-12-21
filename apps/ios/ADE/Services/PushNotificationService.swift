@@ -490,7 +490,12 @@ final class PushNotificationService: ObservableObject {
                 do {
                     let status = try await sync.sendPushCommand(action: "push.registerDevice", args: args)
                     if let machineKey {
-                        if await removalOvertookRegistration(status, machineKey: machineKey, sentAt: sentAt) {
+                        if await removalOvertookRegistration(
+                            status,
+                            machineKey: machineKey,
+                            sentAt: sentAt,
+                            sentPushToken: args["apnsToken"] != nil
+                        ) {
                             registerPending = true
                         } else if sync.focusedMachineKey == machineKey {
                             registeredMachineKeys.insert(machineKey)
@@ -1066,7 +1071,8 @@ final class PushNotificationService: ObservableObject {
     private func removalOvertookRegistration(
         _ status: [String: Any],
         machineKey: String,
-        sentAt: Date
+        sentAt: Date,
+        sentPushToken: Bool
     ) async -> Bool {
         guard let relayMachineKey = status["relayMachineKey"] as? String,
               let relayURL = (status["relayUrl"] as? String).flatMap(URL.init(string:)) else { return false }
@@ -1074,7 +1080,8 @@ final class PushNotificationService: ObservableObject {
             machineKey: machineKey,
             relayMachineKey: relayMachineKey,
             relayURL: relayURL,
-            since: sentAt
+            since: sentAt,
+            sentPushToken: sentPushToken
         )
         sendMachineRemovals()
         return overtaken

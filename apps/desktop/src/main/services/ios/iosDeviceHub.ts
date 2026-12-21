@@ -225,6 +225,9 @@ function isSameSwitch(target: IosScreenElement, read: IosScreenElement): boolean
 // No live frame comparison is available for older helpers and long presses.
 const APPLE_ACTION_EFFECT = notCheckedEffect(IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON);
 const NOTHING_SENT_EFFECT = notCheckedEffect("nothing was sent");
+/** An action that stopped before its tap or typing, but may have scrolled first. */
+const unsentEffect = (scrolled: boolean) =>
+  scrolled ? notCheckedEffect("the screen was scrolled, and nothing else was sent") : NOTHING_SENT_EFFECT;
 const READ_ONLY_EFFECT = notCheckedEffect("this command reads the screen; it does not act");
 
 export type IosDeviceHubDeps = {
@@ -1384,7 +1387,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           matchCount: positioned.match?.matchCount ?? 0,
           message: positioned.message,
           waitedMs: null,
-          effect: NOTHING_SENT_EFFECT,
+          effect: unsentEffect(positioned.scrolledSteps > 0),
         };
       }
       let { match, choice, snapshot } = positioned;
@@ -1402,7 +1405,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           matchCount: match.matchCount,
           message: `${describeElement(match.element)} has no usable frame to tap.`,
           waitedMs: null,
-          effect: NOTHING_SENT_EFFECT,
+          effect: unsentEffect(scrolledSteps > 0),
         };
       }
       // Sticky-chrome occlusion guard: when the target lands near the top or
@@ -1456,7 +1459,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
               matchCount: 0,
               message: next.reason ?? `${describeElement(match.element)} disappeared after scrolling clear of sticky chrome.`,
               waitedMs: null,
-              effect: NOTHING_SENT_EFFECT,
+              effect: unsentEffect(true),
             };
           }
           const nextPoint = aim(next.match.element, next.snapshot.screen);
@@ -1468,7 +1471,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
               matchCount: next.match.matchCount,
               message: `${describeElement(next.match.element)} has no usable frame to tap after scrolling.`,
               waitedMs: null,
-              effect: NOTHING_SENT_EFFECT,
+              effect: unsentEffect(true),
             };
           }
           const moved = Math.abs(nextPoint.y - point.y) >= 4;
@@ -1557,7 +1560,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           matchCount: positioned.match?.matchCount ?? 0,
           message: positioned.message,
           waitedMs: null,
-          effect: NOTHING_SENT_EFFECT,
+          effect: unsentEffect(positioned.scrolledSteps > 0),
         };
       }
       const { match, choice, snapshot } = positioned;
@@ -1571,7 +1574,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
             matchCount: match.matchCount,
             message: `${describeElement(match.element)} has no usable frame to focus.`,
             waitedMs: null,
-            effect: NOTHING_SENT_EFFECT,
+            effect: unsentEffect(positioned.scrolledSteps > 0),
           };
         }
         await deps.tap({ deviceUdid: args.deviceUdid ?? null, x: point.x, y: point.y, noRecord: args.noRecord });

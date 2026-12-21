@@ -223,23 +223,21 @@ function waitForExit(child: ChildProcess | null, timeoutMs = 2_000): Promise<voi
   });
 }
 
-type LaunchedChromium = {
-  child: ChildProcess;
-  wsUrl: string;
-};
-
+/** Resolves to the browser's DevTools WebSocket URL. */
 function spawnHeadlessChromium(
   binaryPath: string,
   userDataDir: string,
   width: number,
   noSandbox: boolean,
-): Promise<LaunchedChromium> {
-  return new Promise<LaunchedChromium>((resolve, reject) => {
+  onSpawn: (child: ChildProcess) => void,
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
     const child = spawn(binaryPath, buildChromiumArgs(userDataDir, width, noSandbox), {
       detached: process.platform !== "win32",
       stdio: ["ignore", "ignore", "pipe"],
       windowsHide: true,
     });
+    onSpawn(child);
     let settled = false;
     let stderr = "";
     const finish = (error: Error | null, wsUrl?: string): void => {
@@ -254,7 +252,7 @@ function spawnHeadlessChromium(
         reject(error ?? new Error("Headless Chromium did not report a DevTools WebSocket URL."));
         return;
       }
-      resolve({ child, wsUrl });
+      resolve(wsUrl);
     };
     const timer = setTimeout(() => {
       finish(new Error(`Headless Chromium did not start within ${STARTUP_TIMEOUT_MS / 1000}s.${stderr ? ` (${stderr.trim().slice(-300)})` : ""}`));
@@ -284,15 +282,16 @@ async function launchHeadlessChromiumWithSandboxRetry(
   binaryPath: string,
   userDataDir: string,
   width: number,
+  onSpawn: (child: ChildProcess) => void,
   logger?: Logger | null,
-): Promise<LaunchedChromium> {
+): Promise<string> {
   try {
-    return await spawnHeadlessChromium(binaryPath, userDataDir, width, false);
+    return await spawnHeadlessChromium(binaryPath, userDataDir, width, false, onSpawn);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (process.platform === "linux" && LINUX_SANDBOX_ERROR_PATTERN.test(message)) {
       logger?.warn("scene_preview.headless_linux_no_sandbox_retry", { reason: message.slice(0, 300) });
-      return await spawnHeadlessChromium(binaryPath, userDataDir, width, true);
+      return await spawnHeadlessChromium(binaryPath, userDataDir, width, true, onSpawn);
     }
     throw error;
   }
@@ -383,15 +382,20 @@ export function createHeadlessScenePreviewer(deps: HeadlessScenePreviewDeps): He
     };
 
     try {
-      const launched = await launchHeadlessChromiumWithSandboxRetry(binaryPath, userDataDir, width, deps.logger);
-      child = launched.child;
-      holder.child = child;
-      activeChild = child;
+      if (holder.aborted || disposed) {
+        throw new Error("Headless scene preview was cancelled.");
+      }
+      // Kept from the spawn on, so the hard deadline can stop a slow start too.
+      const wsUrl = await launchHeadlessChromiumWithSandboxRetry(binaryPath, userDataDir, width, (spawned) => {
+        child = spawned;
+        holder.child = spawned;
+        activeChild = spawned;
+      }, deps.logger);
       if (holder.aborted || disposed) {
         throw new Error("Headless scene preview was cancelled.");
       }
 
-      client = await CdpClient.connect(launched.wsUrl, { timeoutMs: STARTUP_TIMEOUT_MS });
+      client = await CdpClient.connect(wsUrl, { timeoutMs: STARTUP_TIMEOUT_MS });
       holder.client = client;
 
       const targets = await client.send<{ targetInfos?: Array<{ targetId: string; type: string }> }>("Target.getTargets");

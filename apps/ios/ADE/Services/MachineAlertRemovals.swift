@@ -57,7 +57,8 @@ final class MachineAlertRemovals {
   var hasPending: Bool { !state.pending.isEmpty }
 
   /// Whether this phone can leave the computer without its help. False for a
-  /// computer on a version that does not report its relay key.
+  /// computer on a version that does not report its relay key, and for one that
+  /// never got this phone's push token, which is the proof the relay asks for.
   func canLeave(machineKey: String) -> Bool { state.registered[machineKey] != nil }
 
   /// This phone is about to ask the computer to register it. Noted before the
@@ -69,7 +70,13 @@ final class MachineAlertRemovals {
   /// The computer took this phone's registration, which was sent at `start`.
   /// Returns true when a removal overtook it: register once more, with the
   /// computers this phone has now.
-  func noteRegistered(machineKey: String, relayMachineKey: String, relayURL: URL, since start: Date) async -> Bool {
+  func noteRegistered(
+    machineKey: String,
+    relayMachineKey: String,
+    relayURL: URL,
+    since start: Date,
+    sentPushToken: Bool
+  ) async -> Bool {
     if let removed = removedAt[machineKey], removed >= start {
       state.pending[relayMachineKey] = Removal(
         relayURL: relayURL,
@@ -79,8 +86,12 @@ final class MachineAlertRemovals {
       return true
     }
     var next = state
+    // The relay keeps a token it already has when a registration carries none.
+    let relayHasPushToken = sentPushToken || next.pending[relayMachineKey] != nil
+      || next.registered.values.contains { $0.relayMachineKey == relayMachineKey }
     next.registered = next.registered.filter { $0.value.relayMachineKey != relayMachineKey }
-    next.registered[machineKey] = Registration(relayMachineKey: relayMachineKey, relayURL: relayURL, sentAt: start)
+    next.registered[machineKey] = relayHasPushToken
+      ? Registration(relayMachineKey: relayMachineKey, relayURL: relayURL, sentAt: start) : nil
     next.pending[relayMachineKey] = nil
     state = next
     await sending[relayMachineKey]?.value
