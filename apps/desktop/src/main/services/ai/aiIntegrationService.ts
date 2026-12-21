@@ -1249,6 +1249,11 @@ export function createAiIntegrationService(args: {
     // Local model discovery is handled by OpenCode via probeOpenCodeProviderInventory
     // which populates dynamic OpenCode descriptors (including local providers).
 
+    // A provider switched off lists nothing, so its list is not read either:
+    // no process starts and no request goes out for it.
+    const disabledProviders = disabledProviderSet(projectConfigService.get().effective.ai);
+    const mayDiscover = (provider: string): boolean => !disabledProviders.has(provider) && !isProviderOffHere(provider);
+
     const copilotExecutable = resolveCopilotSdkRuntime({ auth, env: process.env });
     // A Copilot sign-in since the last list may be another account (or the
     // first one): read the list again now, past any failure backoff. A
@@ -1296,7 +1301,7 @@ export function createAiIntegrationService(args: {
     }
     let available = getAvailableModels(auth);
     if (copilotExecutable.source !== "fallback-command") {
-      if (!isCopilotModelCatalogCacheFresh(copilotModelsCache, COPILOT_MODELS_TTL_MS)) {
+      if (mayDiscover("copilot") && !isCopilotModelCatalogCacheFresh(copilotModelsCache, COPILOT_MODELS_TTL_MS)) {
         if (!copilotModelsRequest && Date.now() - copilotModelsFailedAt >= COPILOT_MODELS_FAILURE_BACKOFF_MS) {
           const genAtStart = copilotModelsLoginGeneration;
           const loginAtStart = copilotLogin;
@@ -1379,7 +1384,7 @@ export function createAiIntegrationService(args: {
       // it in the background when it is missing or old, so this read never
       // blocks on a subprocess. A signed-in provider still waiting for its
       // first-use download lists curated rows (the warm skips it).
-      if (hasAuth) warmAcpModelCatalog(provider, { logger });
+      if (hasAuth && mayDiscover(provider)) warmAcpModelCatalog(provider, { logger });
       available.push(...listAcpModelDescriptorsForProvider(provider, {
         ...(provider === "qwen" && qwenSettings.models.length
           ? { configuredModelIds: qwenSettings.models.map((model) => model.id) }
@@ -1393,7 +1398,7 @@ export function createAiIntegrationService(args: {
     const cursorDiscoveryMode = options?.discoverCliModels === true ? "probe" : "cached-or-fallback";
 
     const cursorApiKey = getCursorApiKeyFromAuth(auth);
-    if (cursorApiKey) {
+    if (cursorApiKey && mayDiscover("cursor")) {
       let cursorModels: Awaited<ReturnType<typeof discoverCursorSdkModelDescriptors>> = [];
       try {
         cursorModels = await discoverCursorSdkModelDescriptors(cursorApiKey, { mode: cursorDiscoveryMode });
@@ -1419,7 +1424,7 @@ export function createAiIntegrationService(args: {
         && entry.authenticated !== false,
     );
     const hasDroidApiKey = Boolean(process.env.FACTORY_API_KEY?.trim());
-    if (hasDroidCliAuth || hasDroidApiKey) {
+    if (mayDiscover("droid") && (hasDroidCliAuth || hasDroidApiKey)) {
       // Discovery runs ADE's pinned Droid; until it is downloaded there is no list.
       const droidExecutable = resolveDroidExecutable();
       try {

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { readToolUsage, toolUsageRootFor } from "../../../../../ade-cli/src/services/tools/usage";
+import { noteToolUse, readToolUsage, toolUsageRootFor } from "../../../../../ade-cli/src/services/tools/usage";
 import { ENV_KEY_MAP } from "../ai/authDetector";
 import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import { resolveMuseConfigDir } from "../ai/museAuth";
@@ -238,4 +238,42 @@ export function selectDemandedAgentTools(pinned: readonly string[], args: Demand
     fetch: pinned.filter((tool) => wanted.has(tool)),
     skip: pinned.filter((tool) => !wanted.has(tool)),
   };
+}
+
+/**
+ * The use record for a Grok sign-in that another agent runs on through the
+ * proxy. Not a tool's name, so it never makes DAEX download Grok's CLI.
+ */
+const GROK_LENT_LOGIN = "grok-login";
+
+/** A launch runs on this machine's sign-in to `provider`, through the proxy. */
+export function noteLentLoginUse(provider: string): void {
+  if (provider === "grok") noteToolUse(GROK_LENT_LOGIN, toolUsageRootFor({}));
+}
+
+/**
+ * Whether DAEX may contact `provider` when nobody asked it to: a quota poll, a
+ * model list that got old, a rebuild of the whole model catalog.
+ *
+ * A sign-in on disk is not use. Grok's own CLI, or a sign-in copied from
+ * another computer, leaves one on a machine whose DAEX never runs Grok, and
+ * DAEX then called xAI every few minutes for as long as it was open.
+ *
+ * Grok waits for a recent use here: a chat, a terminal, a one-shot task or a
+ * sign-in made in DAEX (`noteToolUse`), or another agent on its sign-in
+ * (`noteLentLoginUse`). Reads and checks never record one, so a background
+ * request cannot keep itself alive. No record means no request, also where tool
+ * downloads are off (`ADE_DISABLE_TOOLS_FETCH=1`) and a run of the CLI leaves
+ * none. What a person asks for (Grok's page in the model picker, a Refresh of
+ * the limits) does not come through here. Limits that are on screen do: pages
+ * show them by themselves.
+ *
+ * Only Grok, on purpose. Another provider joins once its use is recorded the
+ * same way and its lists and meters are right without the background read.
+ */
+export function mayAskProviderInBackground(provider: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (provider !== "grok") return true;
+  const usage = readToolUsage(toolUsageRootFor({ env }));
+  const usedAt = Math.max(usage.grok ?? 0, usage[GROK_LENT_LOGIN] ?? 0);
+  return Date.now() - usedAt < RECENT_TOOL_USE_MS;
 }

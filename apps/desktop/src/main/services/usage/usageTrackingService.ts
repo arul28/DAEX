@@ -234,6 +234,8 @@ import {
 import { createMuseQuotaStore, type MuseQuotaStore } from "./museLiveQuota";
 import { createAntigravityQuotaReader, type AntigravityQuotaReader } from "./antigravityLiveQuota";
 import { onProviderLoginChanged } from "../ai/providerLoginChanged";
+import { isProviderOffHere } from "../ai/providerOffHere";
+import { mayAskProviderInBackground } from "../tools/agentToolDemand";
 import { PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { localDayKey, localDayOffset, localDayStart } from "./localDay";
 import {
@@ -4558,6 +4560,8 @@ export type UsageTrackingProjectScopeInput = {
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
   /** Receives every snapshot the shared tracker publishes. */
   onUpdate?: (snapshot: UsageSnapshot) => void;
+  /** The providers this project has switched off in Settings, read at each poll. */
+  disabledProviders?: () => ReadonlySet<string>;
 };
 
 /** Who this machine is, for the account directory. */
@@ -4853,6 +4857,12 @@ function defaultTranscriptRoots(
 
 type PollOptions = {
   reason?: UsageRefreshReason;
+  /**
+   * A person pressed Refresh. Only then may the poll ask a Grok that this
+   * computer does not use: limits that are on screen are not enough, because
+   * the home page and the phone's new-chat page show them by themselves.
+   */
+  personAsked?: boolean;
 };
 
 function providerBackoffMs(result: UsageProviderPollResult, failureCount: number): number {
@@ -4879,6 +4889,7 @@ export function createUsageTrackingService({
   dependencies,
   projectRoot,
   db,
+  disabledProviders,
   museQuota = createMuseQuotaStore(),
 }: {
   logger: Logger;
@@ -4887,6 +4898,8 @@ export function createUsageTrackingService({
   dependencies?: UsageTrackingDependencies;
   projectRoot?: string | null;
   db?: AdeDb | null;
+  /** The switched-off providers, for a host that attaches no project scope. */
+  disabledProviders?: () => ReadonlySet<string>;
   /** The process's Muse quota store (the chat service records into it). Absent gets a private one. */
   museQuota?: MuseQuotaStore;
 }) {
@@ -4997,6 +5010,7 @@ export function createUsageTrackingService({
   let pollingEnabled = false;
   let inFlightPoll: Promise<UsageSnapshot> | null = null;
   let inFlightPollReason: UsageRefreshReason | null = null;
+  let inFlightPersonAsked = false;
   let inFlightHistoryRefresh: Promise<UsageSnapshot> | null = null;
   let demandLeaseUntilMs = 0;
   let lastDemandAtMs = Date.now();
@@ -5095,6 +5109,7 @@ export function createUsageTrackingService({
     logger: Logger;
     captureAnalytics?: (input: ProductAnalyticsCapture) => void;
     onUpdate?: (snapshot: UsageSnapshot) => void;
+    disabledProviders?: () => ReadonlySet<string>;
     rollupStore: AccountUsageRollupStore;
   };
 
@@ -5108,6 +5123,7 @@ export function createUsageTrackingService({
       logger: scopeLogger,
       captureAnalytics: input.captureAnalytics,
       onUpdate: input.onUpdate,
+      disabledProviders: input.disabledProviders,
       rollupStore: dependencies?.accountRollupStore
         ?? createAccountUsageRollupStore({ db: scopeDb, logger: scopeLogger }),
     };
@@ -5125,9 +5141,30 @@ export function createUsageTrackingService({
     logger,
     captureAnalytics: dependencies?.captureAnalytics,
     onUpdate,
+    disabledProviders,
   });
   const attachedScopes = new Map<string, AttachedScope>();
   const allScopes = (): AttachedScope[] => [defaultScope, ...attachedScopes.values()];
+  /**
+   * The providers this machine's poll leaves out. One poll serves every
+   * project, so a provider switched off in Settings counts only when each open
+   * project that can answer has it off. A list that cannot be read turns
+   * nothing off.
+   */
+  const providersOff = (): ReadonlySet<UsageProvider> => {
+    const disabledByScope = allScopes().flatMap((scope) => {
+      if (!scope.disabledProviders) return [];
+      try {
+        return [scope.disabledProviders()];
+      } catch (error) {
+        scope.logger.warn("usage.poll.disabled_providers_unreadable", { error: getErrorMessage(error) });
+        return [new Set<string>()];
+      }
+    });
+    return new Set(providerStrategies.map((strategy) => strategy.provider).filter((provider) =>
+      isProviderOffHere(provider)
+      || (disabledByScope.length > 0 && disabledByScope.every((disabled) => disabled.has(provider)))));
+  };
   const scopeProjectRoots = (): string[] => {
     const seen = new Set<string>();
     const roots: string[] = [];
@@ -6462,8 +6499,9 @@ export function createUsageTrackingService({
 
   async function poll(options: PollOptions = {}): Promise<UsageSnapshot> {
     const reason = options.reason ?? "automatic";
+    const personAsked = options.personAsked === true;
     while (inFlightPoll) {
-      if (reason === "automatic" || inFlightPollReason === "user") {
+      if (reason === "automatic" || (inFlightPollReason === "user" && (inFlightPersonAsked || !personAsked))) {
         return await inFlightPoll;
       }
       await inFlightPoll.catch(() => null);
@@ -6471,13 +6509,26 @@ export function createUsageTrackingService({
 
     let currentPoll!: Promise<UsageSnapshot>;
     inFlightPollReason = reason;
+    inFlightPersonAsked = personAsked;
     currentPoll = Promise.resolve().then(async () => {
       const errors: string[] = [];
       let allWindows: UsageWindow[] = [];
       const refreshStartedAt = Date.now();
 
       try {
+        const off = providersOff();
+        const onScreen = demandLeaseUntilMs > refreshStartedAt;
+        const grokLocalOnly = !personAsked && !mayAskProviderInBackground("grok");
         const providerTasks = providerStrategies.map(async (strategy) => {
+          if (off.has(strategy.provider)) {
+            return {
+              provider: strategy.provider,
+              skipped: true as const,
+              backoffSkipped: false,
+              absent: true,
+              result: { windows: [], errors: [] } satisfies UsageProviderPollResult,
+            };
+          }
           const previousStatus = lastSnapshot.providerStatus?.[strategy.provider] ?? null;
           const nextRetryMs = providerNextRetryAtMs[strategy.provider] ?? 0;
           const shouldHonorBackoff = reason === "automatic" || previousStatus?.errorKind === "rate_limited";
@@ -6501,7 +6552,8 @@ export function createUsageTrackingService({
             const result = await strategy.poll({
               reason,
               previousSnapshot: lastSnapshot,
-              onScreen: demandLeaseUntilMs > Date.now(),
+              onScreen,
+              ...(strategy.provider === "grok" && grokLocalOnly ? { localOnly: true } : {}),
             });
             if (result.disposition === "preserve_previous" || result.disposition === "not_signed_in") {
               if (result.disposition === "not_signed_in") {
@@ -6682,7 +6734,10 @@ export function createUsageTrackingService({
         const pacingByProvider = calculatePacingByProvider(allWindows);
         const extraUsage: ExtraUsage[] = [];
         if (claudeResult.extraUsage) extraUsage.push(claudeResult.extraUsage);
-        else if (claudePollEntry?.skipped || providerStatus.claude?.state === "stale" || providerStatus.claude?.state === "unauthed") {
+        else if (
+          !off.has("claude")
+          && (claudePollEntry?.skipped || providerStatus.claude?.state === "stale" || providerStatus.claude?.state === "unauthed")
+        ) {
           const previousClaudeExtra = lastSnapshot.extraUsage.find((extra) => extra.provider === "claude");
           if (previousClaudeExtra) extraUsage.push(previousClaudeExtra);
         }
@@ -6706,7 +6761,7 @@ export function createUsageTrackingService({
           ...(antigravityResult?.providerMessages ?? []),
         ];
         let spendControlReached = codexResult.spendControlReached;
-        if (typeof spendControlReached !== "boolean" && (codexPollEntry?.skipped || codexResult.windows.length === 0)) {
+        if (typeof spendControlReached !== "boolean" && !off.has("codex") && (codexPollEntry?.skipped || codexResult.windows.length === 0)) {
           // Codex wasn't polled this round — retain the last known spend-control state.
           spendControlReached = lastSnapshot.spendControlReached;
         }
@@ -6730,12 +6785,12 @@ export function createUsageTrackingService({
         // because a Refresh that does not refresh is a lie. Neither throws: a
         // machine without Codex or without a readable Claude login has none.
         await Promise.all([
-          ...readQuotaInstances("codex").map((instance) => probeCodexResetCredits({
+          ...(off.has("codex") ? [] : readQuotaInstances("codex")).map((instance) => probeCodexResetCredits({
             logger,
             ...(scopedConfigHome("codex", instance) ? { configHome: scopedConfigHome("codex", instance)! } : {}),
             force: reason === "user",
           })),
-          ...readQuotaInstances("claude")
+          ...(off.has("claude") ? [] : readQuotaInstances("claude"))
             .filter((instance) => {
               const id = usageAccountId({ provider: "claude", instanceId: instance.id });
               return !rejectedClaudeTokens.has(id) && accountLogins.get(id) !== "signed_out";
@@ -7012,9 +7067,13 @@ export function createUsageTrackingService({
   const accountQuotaReads = {
     getUsageSnapshot,
     noteProviderTurnActivity,
-    async forceRefresh(options: { allowInteractiveAuth?: boolean } = {}): Promise<UsageSnapshot> {
+    /** A person's Refresh, unless `unattended` says DAEX refreshes by itself. */
+    async forceRefresh(options: { allowInteractiveAuth?: boolean; unattended?: boolean } = {}): Promise<UsageSnapshot> {
       peerQuota.refresh({ force: true });
-      return quotaForDisplay(await forceRefresh(options));
+      return quotaForDisplay(await forceRefresh({
+        allowInteractiveAuth: options.allowInteractiveAuth,
+        personAsked: options.unattended !== true,
+      }));
     },
     async refreshHistory(options: { reason?: UsageRefreshReason } = {}): Promise<UsageSnapshot> {
       return quotaForDisplay(await refreshHistory(options));
@@ -7029,7 +7088,7 @@ export function createUsageTrackingService({
   };
 
   async function forceRefresh(
-    options: { allowInteractiveAuth?: boolean } = {},
+    options: { allowInteractiveAuth?: boolean; personAsked?: boolean } = {},
   ): Promise<UsageSnapshot> {
     lastDemandAtMs = Date.now();
     const reason: UsageRefreshReason = options.allowInteractiveAuth === false ? "remote" : "user";
@@ -7043,7 +7102,7 @@ export function createUsageTrackingService({
       }, QUOTA_REFRESH_RESPONSE_TIMEOUT_MS).unref?.();
     });
     try {
-      return await Promise.race([poll({ reason }), timeoutSnapshot]);
+      return await Promise.race([poll({ reason, personAsked: options.personAsked }), timeoutSnapshot]);
     } finally {
       if (timeout) clearTimeout(timeout);
     }

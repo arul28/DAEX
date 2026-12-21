@@ -1507,6 +1507,7 @@ import {
 } from "../../../shared/modelCatalog";
 import { detectAllAuth, detectCliAuthStatuses } from "../ai/authDetector";
 import { probeAcpProviderAuth } from "../ai/acpAuthProbe";
+import { mayAskProviderInBackground } from "../tools/agentToolDemand";
 import { loadQwenUserSettings } from "../ai/qwenUserSettings";
 import type {
   AskUserToolInput,
@@ -98469,8 +98470,14 @@ export function createAgentChatService(args: {
     const latestProviderModelReads = providerModelReads.models;
 
     const activateAllDynamic = mode === "force" && !refreshProvider;
+    // A rebuild of every provider follows a stale catalog, not a person asking
+    // for one of them: it leaves out a provider this computer does not use,
+    // which then lists its saved or curated rows until someone opens its page.
+    const leaveGrokOut = activateAllDynamic && !mayAskProviderInBackground("grok");
     const shouldRefreshProvider = (provider: AgentChatModelCatalogRefreshProvider): boolean =>
-      mode !== "cached" && (activateAllDynamic || refreshProvider === provider);
+      mode !== "cached"
+      && (activateAllDynamic || refreshProvider === provider)
+      && !(leaveGrokOut && provider === "grok");
     const shouldRefreshOpenCode =
       shouldRefreshProvider("opencode")
       || shouldRefreshProvider("lmstudio")
@@ -98859,7 +98866,7 @@ export function createAgentChatService(args: {
     // would silence later provider-rail refreshes for the full TTL.
     const providersToMark: readonly AgentChatModelCatalogRefreshProvider[] = refreshProvider
       ? (mode !== "cached" ? [refreshProvider] : [])
-      : (activateAllDynamic ? MODEL_CATALOG_REFRESH_PROVIDERS : []);
+      : (activateAllDynamic ? MODEL_CATALOG_REFRESH_PROVIDERS.filter(shouldRefreshProvider) : []);
     if (providersToMark.length > 0) {
       const refreshedAt = Date.now();
       for (const provider of providersToMark) {

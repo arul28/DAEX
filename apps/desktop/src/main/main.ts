@@ -490,6 +490,7 @@ import {
   type AccountRollupFetcher,
 } from "./services/usage/usageTrackingService";
 import { PENDING_FOLLOW_UP_MS } from "./services/usage/peerLiveQuota";
+import { readDisabledProvidersHere } from "./services/ai/disabledProvidersHere";
 import { chatStartedMarkerFile, noteChatStarted, setChatStartedMarkerFile } from "./services/usage/chatStartedMarker";
 import { bootedUsageScopeRoot } from "./services/usage/bootedUsageScope";
 import { createMuseQuotaStore } from "./services/usage/museLiveQuota";
@@ -9319,6 +9320,7 @@ app.whenReady().then(async () => {
           broadcast(IPC.usageEvent, snapshot);
         },
         projectRoot: normalizedRoot || null,
+        disabledProviders: () => readDisabledProvidersHere(resolveMachineAdeDir()),
         dependencies: {
           captureInternalAnalytics: (input) => productAnalyticsService.captureInternal(input),
         },
