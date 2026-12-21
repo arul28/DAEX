@@ -777,7 +777,7 @@ import { createCodexVoiceSessions } from "./codexVoiceSession";
 import { createGeminiVoiceSessions } from "./geminiVoiceSession";
 import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import type { VoiceActionServicesMap } from "./geminiVoiceTools";
-import { createVoiceLiveTraceStore } from "./voiceLiveTrace";
+import { createVoiceLiveTraceStore, scrubVoiceFileContent, scrubVoiceUserMessage } from "./voiceLiveTrace";
 import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { reportCtoLearning } from "../analytics/ctoLearningProductAnalytics";
 import { parseStructuredOutput, withTimeout } from "../ai/utils";
@@ -34264,7 +34264,7 @@ export function createAgentChatService(args: {
       const entries = await readTranscript(targetSessionId, clamped);
       return entries.slice(-clamped).map((entry) => ({
         role: entry.role,
-        text: entry.role === "user" ? userMessageTextWithReview(entry, 1_000) : (entry.text ?? "").slice(0, 1_000),
+        text: entry.role === "user" ? scrubVoiceUserMessage(entry, 1_000) : scrubVoiceFileContent(entry.text ?? "", 1_000),
       }));
     },
     messageOtherChat: async (targetSessionId, text) => {
@@ -71346,9 +71346,12 @@ export function createAgentChatService(args: {
       // machine it left forwards the rest (its own children, and reports
       // other machines still send it), as after any move. Its PR watches and
       // held messages come home with it. So does the Workstream Group it was
-      // last in, or that it left its group; an older source says neither.
-      if (capsule.source.workGroup !== undefined) {
-        sessionService.setWorkGroup(returned.session.id, normalizeSessionWorkGroup(capsule.source.workGroup));
+      // last in, or that it left its group; an older source says neither. Once:
+      // a repeated request must not undo a regrouping made here since.
+      if (capsule.source.workGroup !== undefined && priorRecord?.state !== "complete") {
+        const group = normalizeSessionWorkGroup(capsule.source.workGroup);
+        // Clearing marks the chat as ungrouped by hand, so only when it has one.
+        if (group || sessionService.get(returned.session.id)?.workGroup) sessionService.setWorkGroup(returned.session.id, group);
       }
       const finished = await finishCrossMachineArrival(
         capsule,

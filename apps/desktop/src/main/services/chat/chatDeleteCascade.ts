@@ -91,9 +91,12 @@ export function createChatDeleteCascade(deps: ChatDeleteCascadeDeps) {
     for (let pass = 0; pass < MAX_PASSES; pass += 1) {
       const ids = subagentIdsOf(parentSessionId).filter((id) => !tried.has(id) && Boolean(tried.add(id)));
       if (!ids.length) return;
+      // All of them now: one still waiting its turn must not get a new parent
+      // when the delete above stops waiting and its parent goes first.
+      for (const id of ids) goingWithParent.add(id);
       await runWithConcurrency(ids, SUBAGENTS_AT_ONCE, async (id) => {
-        goingWithParent.add(id);
         try {
+          if (!isSubagentOf(id, parentSessionId)) return;
           deps.onSubagentGoing(id);
           await stopFirst(id);
           await deleteSubagentsBelow(id, tried);
