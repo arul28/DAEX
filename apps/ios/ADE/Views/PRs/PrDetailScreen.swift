@@ -719,16 +719,15 @@ struct PrDetailView: View {
       .presentationDragIndicator(.hidden)
       .presentationBackground(.clear)
     }
-    .confirmationDialog(closeConfirmationTitle, isPresented: $closeConfirmationPresented, titleVisibility: .visible) {
+    .alert(closeConfirmationTitle, isPresented: $closeConfirmationPresented) {
       Button("Close pull request", role: .destructive) { closeCurrentPr() }
       Button("Cancel", role: .cancel) {}
     } message: {
       Text(closeConfirmationMessage)
     }
-    .confirmationDialog(
+    .alert(
       cleanupChoice == .archive ? "Archive this lane?" : "Delete the lane and its branch?",
-      isPresented: $cleanupConfirmationPresented,
-      titleVisibility: .visible
+      isPresented: $cleanupConfirmationPresented
     ) {
       Button(cleanupChoice == .archive ? "Archive lane" : "Delete lane and branch", role: .destructive) {
         Task { await performCleanup() }
@@ -739,10 +738,9 @@ struct PrDetailView: View {
         ? "The lane leaves the Lanes list. Its chats stay in history."
         : "Deletes the lane's worktree, its local branch and \(currentPr.headBranch.isEmpty ? "the remote branch" : currentPr.headBranch) on GitHub.")
     }
-    .confirmationDialog(
+    .alert(
       stackMergeCount > 1 ? "Merge \(stackMergeCount) stacked PRs?" : "Merge this stacked PR?",
-      isPresented: $stackMergeConfirmationPresented,
-      titleVisibility: .visible
+      isPresented: $stackMergeConfirmationPresented
     ) {
       ForEach(PrMergeMethodOption.allCases) { method in
         Button(method.title) {
@@ -756,7 +754,7 @@ struct PrDetailView: View {
         ? "GitHub merges the \(stackMergeCount) open PRs up to #\(currentPr.githubPrNumber) together, or none of them. It checks the branch rules during the merge."
         : "This is the bottom open PR of the stack. GitHub checks the branch rules during the merge.")
     }
-    .confirmationDialog("Merge anyway?", isPresented: $mergeAnywayConfirmationPresented, titleVisibility: .visible) {
+    .alert("Merge anyway?", isPresented: $mergeAnywayConfirmationPresented) {
       ForEach(PrMergeMethodOption.allCases) { method in
         Button(nextStep.mergeAnyway.bypass ? "\(method.title), bypassing rules" : method.title, role: .destructive) {
           mergeMethod = method

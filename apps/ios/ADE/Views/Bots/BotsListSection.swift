@@ -570,10 +570,9 @@ extension View {
   /// puts the tombstone first, then the record with its delete time.
   func botDeleteConfirmation(bot: Binding<BotSummary?>, store: BotsStore, error: Binding<String?>, onDeleted: (() -> Void)? = nil) -> some View {
     self
-      .confirmationDialog(
+      .alert(
         bot.wrappedValue.map { "Delete \($0.name)?" } ?? "",
         isPresented: Binding(get: { bot.wrappedValue != nil }, set: { if !$0 { bot.wrappedValue = nil } }),
-        titleVisibility: .visible,
         presenting: bot.wrappedValue
       ) { target in
         Button("Delete", role: .destructive) {
@@ -595,7 +594,7 @@ extension View {
         Button("Keep it", role: .cancel) {}
       } message: { target in
         Text(target.kind == .cto
-          ? "Its chat, memory, routines and local triggers go for good on every computer. You can set up a new \(Brand.botNoun) for this project anytime."
+          ? "Its chat, memory, routines and local triggers go for good on every computer."
           : "Its chat, memory, routines and local triggers go for good, on every computer.")
       }
       .alert(

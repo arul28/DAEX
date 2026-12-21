@@ -268,10 +268,9 @@ struct CloudLaneAtRestScreen: View {
         )
       }
     }
-    .confirmationDialog(
+    .alert(
       "Open the lane's copy?",
       isPresented: Binding(get: { changedFileAsk != nil }, set: { if !$0 { changedFileAsk = nil } }),
-      titleVisibility: .visible,
       presenting: changedFileAsk
     ) { _ in
       Button(onMac ? "Start and open" : "Wake and open") { Task { await wake() } }
@@ -841,10 +840,9 @@ struct CloudLaneFolderScreen: View {
     .navigationDestination(item: $gitHubCopyPath) { filePath in
       CloudGitHubFileScreen(repo: repo, branch: branch, path: filePath, changed: changedByPath[filePath])
     }
-    .confirmationDialog(
+    .alert(
       "Open the lane's copy?",
       isPresented: Binding(get: { changedFileAsk != nil }, set: { if !$0 { changedFileAsk = nil } }),
-      titleVisibility: .visible,
       presenting: changedFileAsk
     ) { file in
       Button("Wake and open") { Task { await wake() } }

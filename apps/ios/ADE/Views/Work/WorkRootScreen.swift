@@ -2947,8 +2947,6 @@ struct WorkRootListScreen: View, Equatable {
           let title = renameText
           Task { await submitRename(target: target, title: title) }
         }
-      } message: {
-        Text("Give this session a clearer title for search, pinning, and activity tracking.")
       }
       .alert("Stop runtime?", isPresented: stopRuntimePresentedBinding, presenting: stopRuntimeTarget) { session in
         Button("Cancel", role: .cancel) {
@@ -3141,13 +3139,12 @@ struct WorkRootListScreen: View, Equatable {
           saveWorkGroupEditor(target, group: group)
         }
       }
-      .confirmationDialog(
+      .alert(
         workGroupDissolveTarget.map { "Dissolve “\($0.group.name)”?" } ?? "Dissolve this group?",
         isPresented: Binding(
           get: { workGroupDissolveTarget != nil },
           set: { if !$0 { workGroupDissolveTarget = nil } }
-        ),
-        titleVisibility: .visible
+        )
       ) {
         if let target = workGroupDissolveTarget {
           Button("Dissolve group", role: .destructive) {

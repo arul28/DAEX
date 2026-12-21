@@ -39,17 +39,16 @@ struct AccountConnectionsSection: View {
     .sheet(isPresented: $signInPresented) {
       AccountSignInView(onConnect: onConnectMachine)
     }
-    .confirmationDialog(
+    .alert(
       "Sign out of \(Brand.name)?",
-      isPresented: $confirmSignOut,
-      titleVisibility: .visible
+      isPresented: $confirmSignOut
     ) {
       Button("Sign out", role: .destructive) {
         Task { await account.signOut() }
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("Signing out removes this iPhone's access to your account and forgets every computer it connects to, including ones paired with a code. Sign in again to connect your account's computers.")
+      Text("This \(UIDevice.current.model) forgets every computer, including ones paired with a code.")
     }
   }
 }

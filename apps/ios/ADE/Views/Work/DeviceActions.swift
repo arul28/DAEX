@@ -426,17 +426,17 @@ private struct DeviceActionDialogs: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .confirmationDialog(
+      .alert(
         "Build and run",
         isPresented: Binding(
           get: { !actions.launchChoices.isEmpty },
           set: { if !$0 { actions.launchChoices = [] } }
-        ),
-        titleVisibility: .visible
+        )
       ) {
         ForEach(actions.launchChoices) { target in
           Button(target.name) { actions.build(target) }
         }
+        Button("Cancel", role: .cancel) {}
       }
       .alert(
         actions.failure?.title ?? "",

@@ -421,10 +421,9 @@ struct ProviderAccountsInlineSection: View {
       }
       .presentationDetents([.large])
     }
-    .confirmationDialog(
+    .alert(
       "Remove \(removing?.displayName(masked: streamerMode) ?? "account")?",
-      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-      titleVisibility: .visible
+      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })
     ) {
       Button("Remove", role: .destructive) {
         guard let account = removing else { return }
@@ -439,10 +438,9 @@ struct ProviderAccountsInlineSection: View {
     } message: {
       Text(providerAccountRemoveMessage(hostName: machineName))
     }
-    .confirmationDialog(
+    .alert(
       "Sign out \(signingOut?.displayName(masked: streamerMode) ?? "account")?",
-      isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } }),
-      titleVisibility: .visible
+      isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } })
     ) {
       Button("Sign out", role: .destructive) {
         guard let account = signingOut else { return }

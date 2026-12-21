@@ -34,8 +34,7 @@ extension LanesTabView {
 /// the Lanes tab's Archived filter (`.flat`: lanes only, with the chats that
 /// went with them, under one header). The conversation sheet hangs off the
 /// List (`recentlyDeletedPresentations`), so a row scrolled out of view never
-/// takes it along. Each confirm sits on its row, so the popover on a wide
-/// screen points at that row.
+/// takes it along.
 struct RecentlyDeletedSections: View {
   let store: RecentlyDeletedStore
   let syncService: SyncService
@@ -197,10 +196,9 @@ struct RecentlyDeletedSections: View {
       onRestore: { Task { await store.restore(entry, sync: syncService, onRestored: onRestored) } },
       onOpenChat: { store.open(entry.chatEntry($0)) }
     )
-    .confirmationDialog(
+    .alert(
       "Drop this lane’s saved work?",
-      isPresented: pendingBinding(store, \.pendingDrop, id: entry.id),
-      titleVisibility: .visible
+      isPresented: pendingBinding(store, \.pendingDrop, id: entry.id)
     ) {
       Button("Drop", role: .destructive) {
         Task { await store.drop(entry, sync: syncService) }
@@ -251,10 +249,9 @@ struct RecentlyDeletedSections: View {
         }
       }
     )
-    .confirmationDialog(
+    .alert(
       "Remove from Recently deleted?",
-      isPresented: pendingBinding(store, \.pendingRemove, id: entry.id),
-      titleVisibility: .visible
+      isPresented: pendingBinding(store, \.pendingRemove, id: entry.id)
     ) {
       Button("Remove", role: .destructive) {
         Task { await store.remove(entry, sync: syncService) }

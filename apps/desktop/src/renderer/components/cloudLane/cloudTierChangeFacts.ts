@@ -116,3 +116,14 @@ export function tierChangeAndroidNote(input: {
     sentence: `Android needs about ${need} free for its first start, and this lane's computer could have only about ${roundGb(Math.max(0, freeGb))} GB free.${way}`,
   };
 }
+
+/**
+ * What a disk-only grow does: the size change's job saves the chats, grows the
+ * disk and starts the computer (a sleeping one too: the person's click wakes it).
+ * The iPhone says the same (`cloudDiskGrowBody`, `CloudMachineFacts.swift`).
+ */
+export function tierChangeDiskOnlyWait(resting: boolean): string {
+  return resting
+    ? "It starts and uses credits while it is on. A disk can't shrink later."
+    : "It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later.";
+}

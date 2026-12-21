@@ -115,16 +115,16 @@ struct SettingsMachinePage: View {
               }
           }
         }
-        .confirmationDialog(AccountMachineActionCopy.localRemoveConfirmTitle(machine.name), isPresented: $confirmForget, titleVisibility: .visible) {
-          Button("Remove", role: .destructive) {
+        .alert(AccountMachineActionCopy.unpairConfirmTitle(machine.spokenName), isPresented: $confirmForget) {
+          Button("Unpair", role: .destructive) {
             controller.forget(machine)
             finishRemoval()
           }
           Button("Cancel", role: .cancel) {}
         } message: {
-          Text(AccountMachineActionCopy.localRemoveConfirmBody(machine.name))
+          Text(AccountMachineActionCopy.unpairConfirmBody)
         }
-        .confirmationDialog(AccountMachineActionCopy.removeConfirmTitle(machine.name), isPresented: $confirmRemove, titleVisibility: .visible) {
+        .alert(AccountMachineActionCopy.removeConfirmTitle(machine.spokenName), isPresented: $confirmRemove) {
           Button(AccountMachineActionCopy.removeConfirmLabel, role: .destructive) {
             let targetId = machine.id
             controller.removeFromAccount(machine) {
@@ -133,14 +133,14 @@ struct SettingsMachinePage: View {
           }
           Button("Cancel", role: .cancel) {}
         } message: {
-          let base = AccountMachineActionCopy.removeConfirmBody(machine.name, online: machine.online)
+          let base = AccountMachineActionCopy.removeConfirmBody
           if let scoutWarning = bots.scoutsLivingOnDeviceWarning(machine.account?.deviceId) {
             Text("\(base) \(scoutWarning)")
           } else {
             Text(base)
           }
         }
-        .confirmationDialog(AccountMachineActionCopy.forgetConfirmTitle(machine.name), isPresented: $confirmForgetOnAccount, titleVisibility: .visible) {
+        .alert(AccountMachineActionCopy.forgetConfirmTitle(machine.spokenName), isPresented: $confirmForgetOnAccount) {
           Button(AccountMachineActionCopy.forgetConfirmLabel) {
             let targetId = machine.id
             controller.forgetOnAccount(machine) {
@@ -149,18 +149,15 @@ struct SettingsMachinePage: View {
           }
           Button("Cancel", role: .cancel) {}
         } message: {
-          Text(AccountMachineActionCopy.forgetConfirmBody(machine.name))
+          Text(AccountMachineActionCopy.forgetConfirmBody)
         }
-        .confirmationDialog("Sign out and wipe \(machine.name)?", isPresented: $confirmWipe, titleVisibility: .visible) {
-          Button("Sign out and wipe", role: .destructive) {
+        .sheet(isPresented: $confirmWipe) {
+          SettingsMachineWipeSheet(machine: machine) {
             let targetId = machine.id
             controller.wipeFromAccount(machine) {
               finishRemovalIfActive(machineId: targetId)
             }
           }
-          Button("Cancel", role: .cancel) {}
-        } message: {
-          Text(settingsMachineWipeMessage(machine.name))
         }
       } else {
         ADEEmptyStateView(symbol: "desktopcomputer", title: "Computer gone", message: "This computer is no longer on your list.")
@@ -258,16 +255,106 @@ struct SettingsMachinePage: View {
   }
 }
 
-/// What "Sign out and wipe" erases and keeps. The same lists as the desktop's
-/// `MACHINE_WIPE_REMOVES` / `MACHINE_WIPE_KEEPS` (`apps/desktop/src/shared/machineWipe.ts`).
-func settingsMachineWipeMessage(_ name: String) -> String {
-  """
-  \(name) is taken off your account now: it can no longer rejoin, reach your other computers or publish Activity, even if it never comes back online. The next time it is online, \(Brand.name) signs it out and erases the API keys it saved, provider sign-ins it copied in from your account, pairing secrets and \(Brand.name)'s keychain items (those another \(Brand.name) install on it shares stay), \(Brand.name) chats, sessions, CTO memory, logs and caches in each project's \(Brand.name) folder, personal chats including their workspace folders, and the in-app browser's sign-ins.
+/// The ask before "Sign out and wipe": a sheet, because what goes and what
+/// stays is a list. The lists match desktop's `MACHINE_WIPE_REMOVES` and
+/// `MACHINE_WIPE_KEEPS` (`apps/desktop/src/shared/machineWipe.ts`);
+/// `check-repo-invariants.mjs` checks that they stay equal.
+struct SettingsMachineWipeSheet: View {
+  let machine: SettingsMachine
+  let onConfirm: () -> Void
 
-  Left in place: your repositories, source files, git history, lane worktrees and remote work copies (they can hold unpushed commits), anything your projects commit, a project's \(Brand.name) folder kept elsewhere through a link (not followed; reported), and provider sign-ins made on that computer outside \(Brand.name) (~/.claude, ~/.codex and the like).
+  @Environment(\.dismiss) private var dismiss
+  @State private var contentHeight: CGFloat = 440
+  @State private var footerHeight: CGFloat = 130
 
-  Anything it cannot remove is listed here afterwards.
-  """
+  static let removes = [
+    "\(Brand.name) sign-in, API keys and pairing",
+    "Chats, CTO memory, logs and caches",
+    "Personal chats and their folders",
+    "Extra AI accounts and copied sign-ins",
+    "In-app browser sign-ins",
+  ]
+
+  static let keeps = [
+    "Repos, lane folders and unpushed commits",
+    "Templates, skills and workflows",
+    "Each AI tool's main sign-in",
+    "The \(Brand.name) app",
+  ]
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Sign out and wipe?")
+            .font(.title2.weight(.bold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .accessibilityAddTraits(.isHeader)
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: machine.symbol).accessibilityHidden(true)
+            Text(machine.spokenName)
+          }
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          Text(machine.isLive || (machine.online && !machine.isAsleep)
+            ? "It leaves your account now, then wipes itself."
+            : "It leaves your account now and wipes itself when it’s next online.")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        group("Erased", lines: Self.removes, symbol: "xmark.circle.fill", tint: ADEColor.danger)
+        group("Stays", lines: Self.keeps, symbol: "checkmark.circle.fill", tint: ADEColor.success)
+        Text("Anything it can’t remove shows in your computer list.")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textMuted)
+      }
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+      .frame(maxWidth: .infinity)
+      .padding(.horizontal, 20)
+      .padding(.top, 30)
+      .padding(.bottom, 12)
+      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+    }
+    .scrollBounceBehavior(.basedOnSize)
+    // The answer stays on screen at any text size; only the lists scroll.
+    .safeAreaInset(edge: .bottom, spacing: 0) {
+      VStack(spacing: 10) {
+        Button("Sign out and wipe") {
+          dismiss()
+          onConfirm()
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.danger))
+        .accessibilityIdentifier("machine-wipe-confirm-button")
+        Button("Cancel") { dismiss() }
+          .buttonStyle(ADEKitButtonStyle(wide: true))
+      }
+      .frame(maxWidth: ADESettingsPageLayout.readingWidth)
+      .frame(maxWidth: .infinity)
+      .padding(.horizontal, 20)
+      .padding(.vertical, 12)
+      .background(ADEColor.pageBackground)
+      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .presentationDetents([.height(contentHeight + footerHeight), .large])
+    .presentationDragIndicator(.visible)
+  }
+
+  private func group(_ title: String, lines: [String], symbol: String, tint: Color) -> some View {
+    VStack(alignment: .leading, spacing: 9) {
+      ADEFlatSectionHeader(title)
+      ForEach(lines, id: \.self) { line in
+        Label {
+          Text(line).foregroundStyle(ADEColor.textPrimary)
+        } icon: {
+          Image(systemName: symbol).foregroundStyle(tint)
+        }
+        .font(.subheadline)
+      }
+    }
+    .accessibilityElement(children: .contain)
+  }
 }
 
 struct SettingsMachinePageActions {
@@ -675,7 +762,9 @@ struct SettingsMachinePageContent<Screens: View>: View {
       if let install = account.installLabel {
         facts.append(Fact(label: "Install", value: install))
       }
-      if let power = accountMachinePowerClause(account.power) {
+      // A computer that has been away for hours no longer knows it is plugged in.
+      if syncMachinePowerReadingIsFresh(directoryOnline: machine.online, lastSeenAt: machine.lastSeenAt),
+         let power = accountMachinePowerClause(account.power) {
         facts.append(Fact(label: "Power", value: power.prefix(1).uppercased() + power.dropFirst()))
       }
       let endpoints = account.reachableEndpoints
@@ -687,13 +776,14 @@ struct SettingsMachinePageContent<Screens: View>: View {
     } else if machine.platform != .unknown {
       facts.append(Fact(label: "Platform", value: machine.platform.label))
     }
-    facts.append(Fact(
-      label: "Last seen",
-      value: machine.isLive
-        ? "Now"
-        : machineReachabilityText(isConnected: false, directoryOnline: false, lastSeenAt: machine.lastSeenAt)
-          .replacingOccurrences(of: "Last seen ", with: "")
-    ))
+    // The status line already says "Live", "Online" or "Last seen 3h ago",
+    // unless it shows an error or "Connecting…" in its place.
+    if !machine.isLive, !machine.online {
+      let lastSeen = machineReachabilityText(isConnected: false, directoryOnline: false, lastSeenAt: machine.lastSeenAt)
+      if error != nil || busy || !machine.subtitle.contains(lastSeen) {
+        facts.append(Fact(label: "Last seen", value: lastSeen.replacingOccurrences(of: "Last seen ", with: "")))
+      }
+    }
     facts.append(Fact(label: "Paired on this phone", value: machine.isPaired ? "Yes" : "No"))
     return facts
   }
@@ -707,7 +797,7 @@ struct SettingsMachinePageContent<Screens: View>: View {
       return "Make sure \(Brand.name) is open on \(machine.title), then tap Retry."
     }
     if !machine.online, machine.account != nil {
-      return "Open \(Brand.name) on \(machine.title). Away from home, use Tailscale or the \(Brand.name) relay."
+      return "Open \(Brand.name) on \(machine.title) to connect."
     }
     return nil
   }

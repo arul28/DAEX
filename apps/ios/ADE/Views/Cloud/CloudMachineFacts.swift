@@ -245,22 +245,21 @@ struct CloudDiskParts: View {
           growMenu(busy: busy)
         }
       }
-      .confirmationDialog(CloudComputerActionWords.clearTitle(machine.displayName), isPresented: $confirmClear, titleVisibility: .visible) {
+      .alert(CloudComputerActionWords.clearTitle(machine.displayName), isPresented: $confirmClear) {
         Button("Clear caches") { Task { await store.clearCaches(machine) } }
         Button("Cancel", role: .cancel) {}
       } message: {
         Text(CloudComputerActionWords.clearBody(awake: machine.isAwake))
       }
-      .confirmationDialog(
+      .alert(
         "Grow the disk of \(machine.displayName)",
         isPresented: Binding(get: { growTo != nil }, set: { if !$0 { growTo = nil } }),
-        titleVisibility: .visible,
         presenting: growTo
       ) { size in
         Button("Grow to \(size) GB") { Task { await store.growDisk(machine, toGb: size) } }
         Button("Cancel", role: .cancel) {}
       } message: { size in
-        Text("\(cloudGbText(machine.resources?.diskGb ?? 0)) GB now. Grow it to \(size) GB. \(cloudDiskGrowBody(awake: machine.isAwake))")
+        Text("\(cloudGbText(machine.resources?.diskGb ?? 0)) GB now. \(cloudDiskGrowBody(awake: machine.isAwake))")
       }
     }
   }
@@ -284,11 +283,12 @@ struct CloudDiskParts: View {
   }
 }
 
-/// What a disk grow does, in desktop's words (`CloudTierChangeCard`).
+/// What a disk grow does, in desktop's words (`tierChangeDiskOnlyWait`,
+/// `cloudTierChangeFacts.ts`). Change both together.
 func cloudDiskGrowBody(awake: Bool) -> String {
   awake
-    ? "A few minutes: \(Brand.name) saves the chats, grows the disk and starts again. Chats and agent CLIs that were working continue after it; a command running in a terminal stops. A disk can't shrink later."
-    : "A few minutes: \(Brand.name) wakes the computer, grows the disk and starts it again, and it uses credits while it is on. A disk can't shrink later."
+    ? "It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later."
+    : "It starts and uses credits while it is on. A disk can't shrink later."
 }
 
 /// The disk sizes a computer can grow to: each step above `currentGb` up to

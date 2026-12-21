@@ -105,7 +105,7 @@ struct MacDesktopCard: View {
                   }
                 }
               }
-              .confirmationDialog("Close this window?", isPresented: $confirmingClose, titleVisibility: .visible) {
+              .alert("Close this window?", isPresented: $confirmingClose) {
                 Button("Close window", role: .destructive) {
                   if let window = closingWindow {
                     Task {
