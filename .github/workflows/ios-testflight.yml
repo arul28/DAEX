@@ -285,7 +285,7 @@ jobs:
             exit 0
           fi
           echo "::warning::The TestFlight build for $LABEL did not finish ($OUTCOME). The desktop beta is not affected."
-          body="$(printf 'Run: %s\nFor: %s\nCommit: %s\nStep outcome: %s\n\nThe desktop beta is not affected. The step log names the failing stage (archive, export, upload, processing or groups).\n' \
+          body="$(printf 'Run: %s\nFor: %s\nCommit: %s\nStep outcome: %s\n\nThe desktop beta is not affected. The step log names the failing stage (main-thread stack, archive, export, upload, processing or groups).\n' \
             "$RUN_URL" "$LABEL" "$SHA" "$OUTCOME")"
           if [ -n "$issue" ]; then
             gh issue comment "$issue" --body "$body"

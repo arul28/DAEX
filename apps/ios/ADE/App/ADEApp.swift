@@ -73,6 +73,9 @@ struct ADEApp: App {
     ProductAnalytics.shared.configure()
     // Then crash reporting, so a crash later in launch is still captured.
     CrashReporting.start()
+    #if DEBUG
+    MainStackMonitor.printPeakIfAsked()
+    #endif
     // The launch update gate's cover: from the first scene on, a phone below
     // its minimum shows only "Update ADE to keep working".
     PhoneUpdateGateWindows.shared.start()
@@ -196,6 +199,7 @@ struct ADEApp: App {
             machineFleet.setAppActive(false)
             accountService.stopAttentionPolling()
             ClientUpdateGateStore.shared.appEnteredBackground()
+            MainStackMonitor.checkSoon()
             ProductAnalytics.shared.flush()
             // Reclaim draft-attachment directories no live key names. Preview
             // copies are NOT dropped here: backgrounding does not dismiss a

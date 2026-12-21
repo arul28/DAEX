@@ -475,7 +475,7 @@ struct WorkRootListScreen: View, Equatable {
   let dictationController: DictationController
   @Namespace var sessionTransitionNamespace
   let isTabActive: Bool
-  let inputs: WorkRootSyncInputs
+  @WorkHeapBoxed var inputs: WorkRootSyncInputs
   @Binding var path: NavigationPath
   /// The phone's pushed page is an ADE Cloud launch page (`openCloudLaunch`).
   @Binding var cloudLaunchPageOpen: Bool
@@ -546,7 +546,7 @@ struct WorkRootListScreen: View, Equatable {
     self.syncService = syncService
     self.dictationController = dictationController
     self.isTabActive = isTabActive
-    self.inputs = inputs
+    _inputs = WorkHeapBoxed(wrappedValue: inputs)
     self._path = path
     self._cloudLaunchPageOpen = cloudLaunchPageOpen
   }
@@ -613,21 +613,21 @@ struct WorkRootListScreen: View, Equatable {
   @State var searchText = ""
   @State var selectedLaneId = "all"
   @State private var selectedStatusRawValue = WorkSessionStatusFilter.all.rawValue
-  @State var renameTarget: TerminalSessionSummary?
+  @WorkBoxedState var renameTarget: TerminalSessionSummary?
   @State var renameText = ""
-  @State var stopRuntimeTarget: TerminalSessionSummary?
+  @WorkBoxedState var stopRuntimeTarget: TerminalSessionSummary?
   /// Session-menu sheets and prompts added for desktop parity.
-  @State var tagTarget: TerminalSessionSummary?
+  @WorkBoxedState var tagTarget: TerminalSessionSummary?
   @State var tagText = ""
-  @State var restartStopTurnTarget: TerminalSessionSummary?
-  @State var localHandoffSubject: WorkSessionHandoffSubject?
-  @State var autoHandoffSubject: WorkSessionHandoffSubject?
-  @State var crossMachineHandoffTarget: WorkCrossMachineHandoffTarget?
+  @WorkBoxedState var restartStopTurnTarget: TerminalSessionSummary?
+  @WorkBoxedState var localHandoffSubject: WorkSessionHandoffSubject?
+  @WorkBoxedState var autoHandoffSubject: WorkSessionHandoffSubject?
+  @WorkBoxedState var crossMachineHandoffTarget: WorkCrossMachineHandoffTarget?
   /// A chat whose ADE Cloud computer sleeps or was deleted, for Hand off.
-  @State var cloudRestingMoveTarget: WorkCloudRestingMoveTarget?
+  @WorkBoxedState var cloudRestingMoveTarget: WorkCloudRestingMoveTarget?
   /// The saved copy of an ADE Cloud CLI or shell session, opened read-only.
-  @State var cloudSessionCopyRow: CloudSessionRow?
-  @State var pendingSyncPromptTarget: TerminalSessionSummary?
+  @WorkBoxedState var cloudSessionCopyRow: CloudSessionRow?
+  @WorkBoxedState var pendingSyncPromptTarget: TerminalSessionSummary?
   /// Auto-handoff rule ids scoped to each chat, read once per list load so the
   /// menu can say "Edit auto handoff…" / "Remove auto handoff" without
   /// waiting on the host when it opens. Absent key = unknown.
@@ -676,23 +676,23 @@ struct WorkRootListScreen: View, Equatable {
   /// Persisted base hidden beneath the current deeplink framing. User edits
   /// restore it first so changing one filter cannot save unrelated deeplink
   /// resets for grouping or collapsed sections.
-  @State var workViewStateBeforeDeeplink: WorkProjectViewState?
+  @WorkBoxedState var workViewStateBeforeDeeplink: WorkProjectViewState?
   @State var filterPanelOpen = false
   /// Lane the row menu's "Manage lane" is opening, plus the sibling snapshots
   /// the Lanes tab's manage sheet needs to resolve parents and colour reuse.
   /// Both are transient: fetched when the item is tapped, cleared on dismiss.
-  @State var manageLaneTarget: LaneListSnapshot?
+  @WorkBoxedState var manageLaneTarget: LaneListSnapshot?
   @State var manageLaneSnapshots: [LaneListSnapshot] = []
   /// The Workstream Group editor sheet (create from a row, or edit a group).
-  @State var workGroupEditorTarget: WorkStreamGroupEditorTarget?
+  @WorkBoxedState var workGroupEditorTarget: WorkStreamGroupEditorTarget?
   /// A group waiting on the dissolve confirmation, with its chats.
-  @State var workGroupDissolveTarget: WorkStreamGroupDissolveTarget?
+  @WorkBoxedState var workGroupDissolveTarget: WorkStreamGroupDissolveTarget?
   @State var workGroupErrorMessage: String?
 
   // Wide-only layout state. Every property here is inert on a phone-sized
   // display, where the chat is pushed exactly as it always was.
   /// The chat the wide detail column is showing. Nil means the empty column.
-  @State var duoSelectedRoute: WorkSessionRoute?
+  @WorkBoxedState var duoSelectedRoute: WorkSessionRoute?
   /// The new-chat page the wide detail column is showing, beside the list.
   /// Wins over the selected chat while it is up; Cancel returns to it.
   @State var duoComposeRoute: WorkNewChatRoute?
@@ -1237,7 +1237,7 @@ struct WorkRootListScreen: View, Equatable {
     let _ = ScrollDiagnostics.shared.count(.workListBody)
     return NavigationStack(path: $path) {
       ScrollViewReader { proxy in
-        workList(proxy: proxy)
+        WorkRootListSessionMenuPart(screen: { self }, proxy: proxy, duoColumn: false)
           .onScrollPhaseChange { _, phase in
             if phase.isScrolling {
               ScrollDiagnostics.shared.scrollBegan("work-list")
@@ -1483,7 +1483,7 @@ struct WorkRootListScreen: View, Equatable {
   private var duoSessionsColumn: some View {
     NavigationStack {
       ScrollViewReader { proxy in
-        workList(proxy: proxy, duoColumn: true)
+        WorkRootListSessionMenuPart(screen: { self }, proxy: proxy, duoColumn: true)
           .duoLeadingColumnContent()
       }
     }
@@ -2438,11 +2438,14 @@ struct WorkRootListScreen: View, Equatable {
     .listRowSeparator(.hidden)
   }
 
-  private func workList(proxy: ScrollViewProxy, duoColumn: Bool = false) -> some View {
+  // The list and what surrounds it, from the inside out. Each function is the
+  // body of its own part: see `WorkRootListRowsPart`.
+
+  fileprivate func workListRows(duoColumn: Bool) -> some View {
     let launches = listedCloudLaunchEntries
     let listEmpty = displaySessions.isEmpty && launches.isEmpty
     let hydrationNotice = workHydrationNotice(listEmpty: listEmpty)
-    let rows = List {
+    return List {
         if isLoadingSkeleton && sessions.isEmpty && optimisticSessions.isEmpty {
           ForEach(0..<3, id: \.self) { _ in
             ADECardSkeleton(rows: 3)
@@ -2556,9 +2559,12 @@ struct WorkRootListScreen: View, Equatable {
       // showed beside them as a seam (under the outer display's rail most).
       .adeScreenBackground()
       .adeNavigationGlass()
+  }
+
+  fileprivate func workListChromeContainer(duoColumn: Bool) -> some View {
     // The filter panel drops from under the header (search and its filter
     // chip), not over it: on the rows, whose safe area the header insets.
-    let rowsWithFilters = rows
+    let rowsWithFilters = WorkRootListRowsPart(screen: { self }, duoColumn: duoColumn)
       // A failed wake of an ADE Cloud computer (a CLI row opened from here)
       // says so at the top. A wake in progress shows only inside its chat.
       .safeAreaInset(edge: .top, spacing: 0) {
@@ -2588,7 +2594,7 @@ struct WorkRootListScreen: View, Equatable {
         }
       }
       .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: filterPanelOpen)
-    let list = workListChrome(rowsWithFilters, duoColumn: duoColumn)
+    return workListChrome(rowsWithFilters, duoColumn: duoColumn)
       .safeAreaInset(edge: .bottom, spacing: 0) {
         if isSelecting {
           WorkSelectionActionBar(
@@ -2607,6 +2613,14 @@ struct WorkRootListScreen: View, Equatable {
           .transition(.move(edge: .bottom).combined(with: .opacity))
         }
       }
+      .refreshable {
+        await refreshFromPullGesture()
+      }
+      .sensoryFeedback(.success, trigger: refreshFeedbackToken)
+  }
+
+  fileprivate func workListScope(duoColumn: Bool) -> some View {
+    WorkRootListChromePart(screen: { self }, duoColumn: duoColumn)
       .onChange(of: path.count) { _, newCount in
         // The launch page is only ever the one page on the stack; anything
         // else on it (a chat pushed on top, the compose page after a fold)
@@ -2625,51 +2639,6 @@ struct WorkRootListScreen: View, Equatable {
           syncService.clearOpenWorkSessionRoute()
         }
       }
-      // The export file holds chat titles and summaries: it goes once the
-      // share sheet has handed it on.
-      .sheet(item: $bulkExportShare, onDismiss: { SyncService.removeSessionExports() }) { share in
-        WorkActivityViewController(items: share.items)
-      }
-      .sheet(item: $manageLaneTarget) { snapshot in
-        LaneManageSheet(
-          snapshot: snapshot,
-          allLaneSnapshots: manageLaneSnapshots,
-          onDeleted: {
-            manageLaneTarget = nil
-            await reload(refreshRemote: true)
-          },
-          onRenamed: {
-            await reload(refreshRemote: true)
-          },
-          onComplete: {
-            manageLaneTarget = nil
-            await reload(refreshRemote: true)
-          }
-        )
-      }
-      .alert("Delete \(bulkSelectedDeletableCount) chat\(bulkSelectedDeletableCount == 1 ? "" : "s")?",
-             isPresented: $bulkDeleteConfirmPresented) {
-        Button("Cancel", role: .cancel) {}
-        Button("Delete", role: .destructive) {
-          Task { await performBulkDelete() }
-        }
-      } message: {
-        Text("This permanently removes the saved chat history from \(Brand.name).")
-      }
-      .alert("Action failed",
-             isPresented: Binding(
-               get: { actionErrorMessage != nil },
-               set: { if !$0 { actionErrorMessage = nil } }
-             ),
-             presenting: actionErrorMessage) { _ in
-        Button("OK", role: .cancel) { actionErrorMessage = nil }
-      } message: { message in
-        Text(message)
-      }
-      .refreshable {
-        await refreshFromPullGesture()
-      }
-      .sensoryFeedback(.success, trigger: refreshFeedbackToken)
       .onChange(of: WorkProjectScope(inputs)) { previous, scope in
         guard previous.projectId != scope.projectId else { return }
         #if DEBUG
@@ -2715,6 +2684,10 @@ struct WorkRootListScreen: View, Equatable {
         onFiltersOpened: restoreWorkViewStateAfterDeeplink,
         persist: persistWorkViewState
       ))
+  }
+
+  fileprivate func workListTasks(proxy: ScrollViewProxy, duoColumn: Bool) -> some View {
+    WorkRootListScopePart(screen: { self }, duoColumn: duoColumn)
       // Keep both integration entry points honest when the active project or
       // paired host changes. Cursor is stricter than Linear here: its toolbar
       // button is rendered only after this host-owned credential probe passes.
@@ -2792,6 +2765,51 @@ struct WorkRootListScreen: View, Equatable {
       .navigationDestination(for: WorkNewChatRoute.self) { route in
         newChatDestination(route)
       }
+  }
+
+  fileprivate func workListAlerts(proxy: ScrollViewProxy, duoColumn: Bool) -> some View {
+    WorkRootListTasksPart(screen: { self }, proxy: proxy, duoColumn: duoColumn)
+      // The export file holds chat titles and summaries: it goes once the
+      // share sheet has handed it on.
+      .sheet(item: $bulkExportShare, onDismiss: { SyncService.removeSessionExports() }) { share in
+        WorkActivityViewController(items: share.items)
+      }
+      .sheet(item: $manageLaneTarget) { snapshot in
+        LaneManageSheet(
+          snapshot: snapshot,
+          allLaneSnapshots: manageLaneSnapshots,
+          onDeleted: {
+            manageLaneTarget = nil
+            await reload(refreshRemote: true)
+          },
+          onRenamed: {
+            await reload(refreshRemote: true)
+          },
+          onComplete: {
+            manageLaneTarget = nil
+            await reload(refreshRemote: true)
+          }
+        )
+      }
+      .alert("Delete \(bulkSelectedDeletableCount) chat\(bulkSelectedDeletableCount == 1 ? "" : "s")?",
+             isPresented: $bulkDeleteConfirmPresented) {
+        Button("Cancel", role: .cancel) {}
+        Button("Delete", role: .destructive) {
+          Task { await performBulkDelete() }
+        }
+      } message: {
+        Text("This permanently removes the saved chat history from \(Brand.name).")
+      }
+      .alert("Action failed",
+             isPresented: Binding(
+               get: { actionErrorMessage != nil },
+               set: { if !$0 { actionErrorMessage = nil } }
+             ),
+             presenting: actionErrorMessage) { _ in
+        Button("OK", role: .cancel) { actionErrorMessage = nil }
+      } message: { message in
+        Text(message)
+      }
       .alert("Rename session", isPresented: renamePresentedBinding) {
         TextField("Title", text: $renameText)
         Button("Cancel", role: .cancel) {
@@ -2805,7 +2823,6 @@ struct WorkRootListScreen: View, Equatable {
       } message: {
         Text("Give this session a clearer title for search, pinning, and activity tracking.")
       }
-    return sessionMenuPresentations(list)
       .alert("Stop runtime?", isPresented: stopRuntimePresentedBinding, presenting: stopRuntimeTarget) { session in
         Button("Cancel", role: .cancel) {
           stopRuntimeTarget = nil
@@ -2813,7 +2830,7 @@ struct WorkRootListScreen: View, Equatable {
         Button("Stop", role: .destructive) {
           Task { await stopRuntime(session) }
         }
-      } message: { session in
+      } message: { _ in
         Text("\(Brand.name) will stop the running process. The saved session stays available unless you delete it.")
       }
   }
@@ -2902,12 +2919,66 @@ struct WorkRootListScreen: View, Equatable {
     }
   }
 
-  /// The session menu's own alerts and sheets (tag, restart, the three
-  /// handoff sheets and the auto-handoff rule refresh). Kept out of
-  /// `workList`'s modifier chain: with them inline, Swift could not
-  /// type-check that expression in reasonable time (CI test-ios).
-  private func sessionMenuPresentations<Content: View>(_ content: Content) -> some View {
-    content
+  /// The session menu's handoff, cloud copy and pending sync sheets.
+  fileprivate func workListHandoffSheets(proxy: ScrollViewProxy, duoColumn: Bool) -> some View {
+    WorkRootListAlertsPart(screen: { self }, proxy: proxy, duoColumn: duoColumn)
+      .sheet(item: $localHandoffSubject) { subject in
+        WorkLocalHandoffSheet(subject: subject)
+          .environmentObject(syncService)
+      }
+      .sheet(item: $autoHandoffSubject) { subject in
+        WorkAutoHandoffSheet(
+          subject: subject,
+          lanes: lanes,
+          onChanged: { rules in autoHandoffRuleIdsBySession[subject.sessionId] = rules.map(\.id) }
+        )
+        .environmentObject(syncService)
+      }
+      .sheet(item: $crossMachineHandoffTarget) { target in
+        WorkCrossMachineHandoffSheet(target: target)
+          .environmentObject(syncService)
+      }
+      .sheet(item: $cloudRestingMoveTarget) { target in
+        WorkCloudRestingMoveSheet(
+          target: target,
+          onAwake: {
+            // Up now: the usual move sheet, from the chat's live row.
+            if let session = mergedSessions.first(where: { $0.id == target.sessionId }) {
+              handleSessionHandoff(session, intent: .remote)
+            }
+          },
+          onOpenChat: {
+            if let session = mergedSessions.first(where: { $0.id == target.sessionId }) {
+              openSession(session)
+            }
+          }
+        )
+      }
+      .sheet(item: $cloudSessionCopyRow) { row in
+        CloudSessionCopyScreen(row: row, fleetKey: syncService.cloudFleetKey(accountMachineKey: row.machineKey))
+      }
+      .sheet(item: $pendingSyncPromptTarget) { session in
+        let commandId = workPendingChatCreationCommandId(session)
+        let creation = syncService.pendingChatCreations.first(where: { $0.id == commandId })
+        WorkPendingSyncPromptSheet(
+          promptText: creation?.name ?? session.title,
+          laneName: laneById[session.laneId]?.displayName
+            ?? workSanitizedOrphanLaneLabel(session.laneName, fallback: session.laneId),
+          provider: creation?.provider ?? session.toolType ?? "",
+          model: creation?.model,
+          queuedAt: creation?.queuedAt ?? session.startedAt,
+          onDiscard: {
+            syncService.cancelPendingChatCreation(id: commandId)
+            pendingSyncPromptTarget = nil
+          }
+        )
+      }
+  }
+
+  /// The session menu's alerts, the Workstream Group editor and confirmation,
+  /// and the auto-handoff rule refresh.
+  fileprivate func workListSessionMenu(proxy: ScrollViewProxy, duoColumn: Bool) -> some View {
+    WorkRootListHandoffSheetsPart(screen: { self }, proxy: proxy, duoColumn: duoColumn)
       .alert("Set tag", isPresented: Binding(
         get: { tagTarget != nil },
         set: { if !$0 { tagTarget = nil } }
@@ -2968,57 +3039,6 @@ struct WorkRootListScreen: View, Equatable {
         Button("OK", role: .cancel) { workGroupErrorMessage = nil }
       } message: {
         Text(workGroupErrorMessage ?? "")
-      }
-      .sheet(item: $localHandoffSubject) { subject in
-        WorkLocalHandoffSheet(subject: subject)
-          .environmentObject(syncService)
-      }
-      .sheet(item: $autoHandoffSubject) { subject in
-        WorkAutoHandoffSheet(
-          subject: subject,
-          lanes: lanes,
-          onChanged: { rules in autoHandoffRuleIdsBySession[subject.sessionId] = rules.map(\.id) }
-        )
-        .environmentObject(syncService)
-      }
-      .sheet(item: $crossMachineHandoffTarget) { target in
-        WorkCrossMachineHandoffSheet(target: target)
-          .environmentObject(syncService)
-      }
-      .sheet(item: $cloudRestingMoveTarget) { target in
-        WorkCloudRestingMoveSheet(
-          target: target,
-          onAwake: {
-            // Up now: the usual move sheet, from the chat's live row.
-            if let session = mergedSessions.first(where: { $0.id == target.sessionId }) {
-              handleSessionHandoff(session, intent: .remote)
-            }
-          },
-          onOpenChat: {
-            if let session = mergedSessions.first(where: { $0.id == target.sessionId }) {
-              openSession(session)
-            }
-          }
-        )
-      }
-      .sheet(item: $cloudSessionCopyRow) { row in
-        CloudSessionCopyScreen(row: row, fleetKey: syncService.cloudFleetKey(accountMachineKey: row.machineKey))
-      }
-      .sheet(item: $pendingSyncPromptTarget) { session in
-        let commandId = workPendingChatCreationCommandId(session)
-        let creation = syncService.pendingChatCreations.first(where: { $0.id == commandId })
-        WorkPendingSyncPromptSheet(
-          promptText: creation?.name ?? session.title,
-          laneName: laneById[session.laneId]?.displayName
-            ?? workSanitizedOrphanLaneLabel(session.laneName, fallback: session.laneId),
-          provider: creation?.provider ?? session.toolType ?? "",
-          model: creation?.model,
-          queuedAt: creation?.queuedAt ?? session.startedAt,
-          onDiscard: {
-            syncService.cancelPendingChatCreation(id: commandId)
-            pendingSyncPromptTarget = nil
-          }
-        )
       }
       // Once per project (and when the host starts advertising the rules): the
       // menu only needs "does this chat have rules", and the editor re-reads.
@@ -3641,6 +3661,73 @@ struct WorkRootListScreen: View, Equatable {
     selectedStatus = .all
     machineFilterStorage = ""
   }
+}
+
+/// `@State` for a large optional value, kept on the heap: the screen is copied
+/// whole into every closure that reads it, and a chat summary alone is 1.6 KB of
+/// each copy. Setting nil over nil changes nothing, like `@State`.
+@propertyWrapper
+struct WorkBoxedState<Value>: DynamicProperty {
+  @State private var box: WorkHeapBoxed<Value>?
+
+  var wrappedValue: Value? {
+    get { box?.wrappedValue }
+    nonmutating set { box = newValue.map { WorkHeapBoxed(wrappedValue: $0) } }
+  }
+
+  var projectedValue: Binding<Value?> {
+    Binding(get: { wrappedValue }, set: { wrappedValue = $0 })
+  }
+}
+
+/// The Work list is built in parts, each a non-generic view that SwiftUI builds
+/// after its parent has returned. As one chain of 40 modifiers it held 520 KB of
+/// the main thread's 1008 KB stack at once (`MainStackMonitor`). The parts own no
+/// state: everything stays with the screen.
+private struct WorkRootListRowsPart: View {
+  let screen: () -> WorkRootListScreen
+  let duoColumn: Bool
+  var body: some View { screen().workListRows(duoColumn: duoColumn) }
+}
+
+private struct WorkRootListChromePart: View {
+  let screen: () -> WorkRootListScreen
+  let duoColumn: Bool
+  var body: some View { screen().workListChromeContainer(duoColumn: duoColumn) }
+}
+
+private struct WorkRootListScopePart: View {
+  let screen: () -> WorkRootListScreen
+  let duoColumn: Bool
+  var body: some View { screen().workListScope(duoColumn: duoColumn) }
+}
+
+private struct WorkRootListTasksPart: View {
+  let screen: () -> WorkRootListScreen
+  let proxy: ScrollViewProxy
+  let duoColumn: Bool
+  var body: some View { screen().workListTasks(proxy: proxy, duoColumn: duoColumn) }
+}
+
+private struct WorkRootListAlertsPart: View {
+  let screen: () -> WorkRootListScreen
+  let proxy: ScrollViewProxy
+  let duoColumn: Bool
+  var body: some View { screen().workListAlerts(proxy: proxy, duoColumn: duoColumn) }
+}
+
+private struct WorkRootListHandoffSheetsPart: View {
+  let screen: () -> WorkRootListScreen
+  let proxy: ScrollViewProxy
+  let duoColumn: Bool
+  var body: some View { screen().workListHandoffSheets(proxy: proxy, duoColumn: duoColumn) }
+}
+
+private struct WorkRootListSessionMenuPart: View {
+  let screen: () -> WorkRootListScreen
+  let proxy: ScrollViewProxy
+  let duoColumn: Bool
+  var body: some View { screen().workListSessionMenu(proxy: proxy, duoColumn: duoColumn) }
 }
 
 extension View {

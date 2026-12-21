@@ -4138,7 +4138,7 @@ struct WorkChatSessionView: View, Equatable {
   /// covered bands back as content insets measured from the real chrome — so
   /// the first and last messages can still scroll fully clear.
   @ViewBuilder
-  private var chatColumn: some View {
+  fileprivate var chatColumn: some View {
     ZStack(alignment: .bottom) {
       transcriptView
         // Keyboard included: the transcript always spans the screen, and the
@@ -4248,7 +4248,7 @@ struct WorkChatSessionView: View, Equatable {
   /// stack, whose last rows are the pill row (with the jump-to-latest button
   /// at its trailing end) and the prompt box.
   private var bottomChrome: some View {
-    composerInset
+    WorkChatSessionComposerPart(view: { self })
       .fixedSize(horizontal: false, vertical: true)
       .padding(.bottom, workChatComposerBottomGap)
       .padding(.leading, duoComposerLeadingInset)
@@ -4480,9 +4480,11 @@ struct WorkChatSessionView: View, Equatable {
     requestEarlierTimelineEntries(automatically: true)
   }
 
-  /// Timeline/scroll change handlers, split from `body` for type-checker budget.
-  private func timelineScrollHandlers<V: View>(_ content: V) -> some View {
-    content
+  /// Timeline/scroll change handlers, evaluated in their own SwiftUI update
+  /// (`WorkChatSessionScrollHandlersPart`) so `chatColumn` does not stay live
+  /// on the main-thread stack underneath them.
+  fileprivate var workChatScrollHandlers: some View {
+    WorkChatSessionColumnPart(view: { self })
         // A weak link's first page is about the last turn (see
         // `syncWeakLinkChatSubscriptionMaxBytes`). Once it is on screen, the next
         // older page loads in the background into the paging buffer, so scrolling
@@ -4559,11 +4561,10 @@ struct WorkChatSessionView: View, Equatable {
         }
   }
 
-  /// Session lifecycle handlers, split from `body` for type-checker budget.
-  /// The timeline itself has no handlers here any more: it is a field of the
-  /// engine frame, so nothing on this side rebuilds it.
-  private func sessionLifecycleHandlers<V: View>(_ content: V) -> some View {
-    content
+  /// Session lifecycle handlers and column-level environments/pollers,
+  /// evaluated in their own SwiftUI update (`WorkChatSessionLifecyclePart`).
+  fileprivate var workChatLifecycleHandlers: some View {
+    WorkChatSessionScrollHandlersPart(view: { self })
         .onAppear {
           prepareScrollStateForCurrentSessionIfNeeded(reason: "appear")
           // Seed the blocking-input tracker so an already-open gate on first
@@ -4609,6 +4610,31 @@ struct WorkChatSessionView: View, Equatable {
           publishCtoLiveFacts(facts)
         }
         .modifier(WorkModelUpgradeRefreshTask(key: modelUpgradeTaskKey) { await refreshModelUpgradeOffer() })
+        .background(laneToolsPollerHost)
+        .environment(\.workChatAttachIssue, onAttachIssue.map(WorkChatAttachIssueAction.init))
+        .environment(\.workChatAttachGitHubIssue, onAttachGitHubIssue.map(WorkChatAttachIssueAction.init))
+        // Someone watches this ADE Cloud chat + parallel `send` / background `prefetch` warming.
+        .background(WorkSponsoredViewerBeacon(
+          instanceId: sponsoredChatInstanceId,
+          slot: sponsoredSlot,
+          freeModelsChatId: sponsoredChatFreeModels == nil ? nil : session.id,
+          chatId: sponsoredChatShowsCards ? session.id : nil,
+          holdsPhone: sponsoredChatHoldsPhone,
+          sentTurn: sponsoredSentTurn,
+          finishedTurn: sponsoredSlotTurn,
+          freeModels: sponsoredChatFreeModels,
+          dockAvailable: sponsoredDockAvailable
+        ))
+        .onReceive(sponsoredSlot.$placed) { placed in
+          let key = placed?.key
+          if sponsoredPlacedKey != key { sponsoredPlacedKey = key }
+        }
+        .onReceive(sponsoredSlot.$shownKey) { key in
+          if sponsoredShownKey != key { sponsoredShownKey = key }
+        }
+        .onReceive(sponsoredSlot.$inlineShownKey) { key in
+          if sponsoredInlineShownKey != key { sponsoredInlineShownKey = key }
+        }
   }
 
   /// Hands the CTO thread's turn facts to its live model (header pill,
@@ -4672,9 +4698,11 @@ struct WorkChatSessionView: View, Equatable {
     skillInstructions.isSupported = { reference.service?.supportsSkillInstructions(sessionId: sessionId) ?? false }
   }
 
-  /// Haptics and sheet presenters, split from `body` for type-checker budget.
-  private func feedbackAndSheets<V: View>(_ content: V) -> some View {
-    content
+  /// Haptics, covers, and transcript-level sheets, evaluated in their own
+  /// SwiftUI update (`WorkChatSessionFeedbackPart`) so they do not stack on top
+  /// of `body` and `chatColumn` on the 1 MB phone main thread.
+  fileprivate var workChatFeedbackAndCovers: some View {
+    WorkChatSessionLifecyclePart(view: { self })
         .sensoryFeedback(.impact(weight: .light), trigger: blockingPendingHapticToken)
         .sensoryFeedback(.impact(weight: .light), trigger: quotaCardHapticToken)
         .environment(\.workOutputViewer, outputViewer)
@@ -4721,6 +4749,13 @@ struct WorkChatSessionView: View, Equatable {
           .presentationDetents([.medium, .large])
           .presentationDragIndicator(.visible)
         }
+  }
+
+  /// The other chat sheets (selection, comments, sign-in, model picker, turn
+  /// activity). With `workChatFeedbackAndCovers` in one chain they were a single
+  /// 360 KB stack frame.
+  fileprivate var workChatSheets: some View {
+    WorkChatSessionFeedbackPart(view: { self })
         .onAppear { textSelection.canComment = onCreateThreadComment != nil }
         .onChange(of: onCreateThreadComment != nil) { _, available in textSelection.canComment = available }
         .onChange(of: session.id) { _, _ in textSelection.intent = nil }
@@ -4830,38 +4865,12 @@ struct WorkChatSessionView: View, Equatable {
         }
   }
 
+  /// Built through small non-generic views (`WorkChatSession*Part`), one SwiftUI
+  /// update each, so their stack frames do not add up on a phone's 1 MB main
+  /// thread. See `WorkSessionDestinationContent.body`.
   var body: some View {
     let _ = ScrollDiagnostics.shared.count(.threadViewBody)
-    feedbackAndSheets(
-      sessionLifecycleHandlers(
-        timelineScrollHandlers(chatColumn)
-      )
-      .background(laneToolsPollerHost)
-      .environment(\.workChatAttachIssue, onAttachIssue.map(WorkChatAttachIssueAction.init))
-      .environment(\.workChatAttachGitHubIssue, onAttachGitHubIssue.map(WorkChatAttachIssueAction.init))
-      // Someone watches this ADE Cloud chat + parallel `send` / background `prefetch` warming.
-      .background(WorkSponsoredViewerBeacon(
-        instanceId: sponsoredChatInstanceId,
-        slot: sponsoredSlot,
-        freeModelsChatId: sponsoredChatFreeModels == nil ? nil : session.id,
-        chatId: sponsoredChatShowsCards ? session.id : nil,
-        holdsPhone: sponsoredChatHoldsPhone,
-        sentTurn: sponsoredSentTurn,
-        finishedTurn: sponsoredSlotTurn,
-        freeModels: sponsoredChatFreeModels,
-        dockAvailable: sponsoredDockAvailable
-      ))
-      .onReceive(sponsoredSlot.$placed) { placed in
-        let key = placed?.key
-        if sponsoredPlacedKey != key { sponsoredPlacedKey = key }
-      }
-      .onReceive(sponsoredSlot.$shownKey) { key in
-        if sponsoredShownKey != key { sponsoredShownKey = key }
-      }
-      .onReceive(sponsoredSlot.$inlineShownKey) { key in
-        if sponsoredInlineShownKey != key { sponsoredInlineShownKey = key }
-      }
-    )
+    WorkChatSessionSheetsPart(view: { self })
   }
 
   /// Isolated background poller host: owns `WorkLaneToolsModel` and feeds
@@ -4891,6 +4900,38 @@ struct WorkChatSessionView: View, Equatable {
     )
     #endif
   }
+}
+
+/// Non-generic `View` boundaries for `WorkChatSessionView` so each modifier
+/// slice runs in its own SwiftUI update with no state of its own.
+private struct WorkChatSessionComposerPart: View {
+  let view: () -> WorkChatSessionView
+  var body: some View { view().composerInset }
+}
+
+private struct WorkChatSessionColumnPart: View {
+  let view: () -> WorkChatSessionView
+  var body: some View { view().chatColumn }
+}
+
+private struct WorkChatSessionScrollHandlersPart: View {
+  let view: () -> WorkChatSessionView
+  var body: some View { view().workChatScrollHandlers }
+}
+
+private struct WorkChatSessionLifecyclePart: View {
+  let view: () -> WorkChatSessionView
+  var body: some View { view().workChatLifecycleHandlers }
+}
+
+private struct WorkChatSessionFeedbackPart: View {
+  let view: () -> WorkChatSessionView
+  var body: some View { view().workChatFeedbackAndCovers }
+}
+
+private struct WorkChatSessionSheetsPart: View {
+  let view: () -> WorkChatSessionView
+  var body: some View { view().workChatSheets }
 }
 
 /// Lightweight identity passed to SwiftUI's `ForEach` for the transcript.

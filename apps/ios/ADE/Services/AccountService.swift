@@ -1193,6 +1193,7 @@ final class AccountService: ObservableObject {
       // A live signed-in owner has committed the account boundary, including
       // non-interactive Clerk session restoration.
       isEndingAccountOwnership = false
+      ADEAnalyticsReviewContext.noteKnownPerson()
       if identity?.userId != nextIdentity.userId {
         invalidatePairingAuthorization()
         clearAttentionSnapshot()

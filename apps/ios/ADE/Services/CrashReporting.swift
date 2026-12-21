@@ -111,15 +111,27 @@ enum CrashReporting {
       scope.setTag(value: isDevelopmentRun ? "development" : distribution.releaseChannel, key: "release_channel")
       scope.setTag(value: reportEnvironment, key: "environment")
       scope.setTag(value: distribution.rawValue, key: "distribution")
-      if let review = ADEAnalyticsReviewContext.current {
-        scope.setTag(value: review.rawValue, key: "review_context")
-        scope.setTag(value: "true", key: "is_internal")
-      }
       if let machineID = DirectPostHogProductAnalyticsSink.machineID {
         scope.setTag(value: machineID, key: "machine_id")
       }
     }
+    setReviewTags()
     setUser(accountId: nil)
+  }
+
+  /// Marks, or stops marking, every later event as one from Apple's review farm.
+  static func setReviewTags() {
+    guard didStart else { return }
+    let review = ADEAnalyticsReviewContext.current
+    SentrySDK.configureScope { scope in
+      if let review {
+        scope.setTag(value: review.rawValue, key: "review_context")
+        scope.setTag(value: "true", key: "is_internal")
+      } else {
+        scope.removeTag(key: "review_context")
+        scope.removeTag(key: "is_internal")
+      }
+    }
   }
 
   /// Reports a handled error. `context` holds short facts such as `area`; values
@@ -222,6 +234,7 @@ enum CrashReporting {
       scope.setTag(value: screen, key: "screen")
     }
     breadcrumb("screen", message: screen)
+    MainStackMonitor.checkSoon()
   }
 
   /// Sets the Sentry user. A non-empty `accountId` (the Clerk user id) is hashed

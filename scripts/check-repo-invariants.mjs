@@ -875,6 +875,32 @@ export function checkSyncFileBlobFields(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const DEVICE_KEY_REFUSAL_IOS_REL = "apps/ios/ADE/Services/SyncService.swift";
+const DEVICE_KEY_REFUSAL_HOST_REL = "apps/ade-cli/src/services/sync/syncDpop.ts";
+
+/**
+ * The iPhone tells a security key mismatch from other refusals by the host's
+ * text (the code is the shared `auth_failed`), then takes a new device id. If
+ * the text drifts, a phone set up from another one can never connect again.
+ */
+export function checkDeviceKeyRefusalText(root = DEFAULT_ROOT) {
+  const read = (rel) => {
+    const full = path.join(root, rel);
+    return fs.existsSync(full) ? fs.readFileSync(full, "utf8") : null;
+  };
+  const ios = read(DEVICE_KEY_REFUSAL_IOS_REL);
+  const host = read(DEVICE_KEY_REFUSAL_HOST_REL);
+  if (ios === null || host === null) return [];
+  const marker = ios.match(/^let syncDeviceKeyRefusalMarker = "([^"]+)"/m)?.[1];
+  if (!marker) return [`${DEVICE_KEY_REFUSAL_IOS_REL}: \`syncDeviceKeyRefusalMarker\` is missing; update checkDeviceKeyRefusalText.`];
+  const messages = host.slice(Math.max(0, host.indexOf("function syncDpopFailureMessage(")));
+  if (messages.includes(marker)) return [];
+  return [
+    `${DEVICE_KEY_REFUSAL_HOST_REL}: \`syncDpopFailureMessage\` no longer says "${marker}". ` +
+      `Phones match that text (\`syncDeviceKeyRefusalMarker\`); shipped apps keep the old one, so keep it in the host.`,
+  ];
+}
+
 const KV_DB_SCHEMA_FINGERPRINT_BUILD_REL = "scripts/build/kvDbSchemaFingerprint.ts";
 const KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL = "apps/desktop/src/main/services/state/kvDbSchemaFingerprint.ts";
 const KV_DB_DDL_IMPORT_RE = /\b(?:create\s+(?:unique\s+|virtual\s+|temp(?:orary)?\s+)?(?:table|index|view|trigger)|alter\s+table|drop\s+(?:table|index|view|trigger))\b/i;
@@ -965,6 +991,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkLightPlaceholderList(root),
     ...checkStrictWorkerBundles(root),
     ...checkSyncFileBlobFields(root),
+    ...checkDeviceKeyRefusalText(root),
   ];
 }
 

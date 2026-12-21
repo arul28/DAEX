@@ -821,11 +821,41 @@ func syncAutoReconnectPausedAfterMigration(paused: Bool, pauseSource: String?) -
 
 /// Whether an adoption failure ends the whole attempt or only its own route.
 /// Identity verification, a changed authorization, and a superseded attempt all
-/// describe the ATTEMPT; everything else describes one route.
+/// describe the ATTEMPT, and so does a computer that refuses this phone's
+/// security key: every route reaches the same computer. Everything else
+/// describes one route.
 func syncAccountAdoptionFailureIsFatal(_ error: Error) -> Bool {
   error is AccountAdoptionIdentityVerificationError
     || error is AccountPairingAuthorizationChangedError
     || error is AccountPairingConnectionSupersededError
+    || syncComputerRefusedDeviceKey(error)
+}
+
+/// A hello's peer block, under the device id its credential was issued to. A
+/// computer refuses a hello whose two ids differ, and the phone's id may have
+/// been replaced since that pairing was made.
+func syncPeerMetadata(_ peer: [String: Any], matching auth: [String: Any]) -> [String: Any] {
+  guard let pairedDeviceId = auth["deviceId"] as? String else { return peer }
+  var peer = peer
+  peer["deviceId"] = pairedDeviceId
+  return peer
+}
+
+/// The part of the computer's refusal that names a security key mismatch. The
+/// code is the general `auth_failed`, so the text is the only thing that tells
+/// it apart. `scripts/check-repo-invariants.mjs` keeps it equal to
+/// `syncDpopFailureMessage` in `apps/ade-cli/src/services/sync/syncDpop.ts`.
+let syncDeviceKeyRefusalMarker = "security key this machine has on record"
+
+/// Whether a computer refused a hello because it knows this device id with
+/// another security key. The key never leaves the phone it was made on, but the
+/// id is copied when an iPhone is set up from another one or from its backup.
+/// So the id belongs to the other phone, and no retry with it can succeed
+/// (see `SyncService.replaceRefusedDeviceId`).
+func syncComputerRefusedDeviceKey(_ error: Error) -> Bool {
+  let nsError = error as NSError
+  return nsError.userInfo["ADEErrorCode"] as? String == "auth_failed"
+    && nsError.localizedDescription.contains(syncDeviceKeyRefusalMarker)
 }
 
 /// A machine the phone could not reach in time (asleep, switched off, on
@@ -5163,6 +5193,7 @@ final class SyncService: ObservableObject {
       if oldValue == .connected { leaveDeletedFocusedCloudComputer() }
       if connectionState == .connected {
         helloSentWithProvisionalDeviceId = deviceIdIsProvisional
+        ADEAnalyticsReviewContext.noteKnownPerson()
         // The focused computer answered: a failed wake of it is over.
         if let key = focusedMachineKey, cloudWakeFailures[key] != nil { cloudWakeFailures[key] = nil }
         // A `provider_logins_changed` pushed while the phone was away is not
@@ -6377,6 +6408,10 @@ final class SyncService: ObservableObject {
   /// launch and there was no saved copy. The phone neither pairs nor drops a
   /// pairing with it (`syncResolveDeviceId`).
   private var deviceIdIsProvisional = false
+  /// A computer refused the device id this app launched with, and the phone
+  /// took a new one (`replaceRefusedDeviceId`). At most once per
+  /// launch: a new id has no key on record anywhere.
+  private var replacedRefusedDeviceId = false
   /// A pairing secret read failed (not "not there"): the computer stays
   /// paired, and the phone connects again once the keychain answers.
   private var pairingSecretReadFailed = false
@@ -9632,7 +9667,8 @@ final class SyncService: ObservableObject {
         self.launchCredentialWarmupPending = false
         let secretReadStillCurrent = self.keychain.cacheGeneration == keychainGenBeforeSecretRead
 
-        if let storedDeviceId {
+        // Not after the id was replaced: this read still holds the old one.
+        if let storedDeviceId, !self.replacedRefusedDeviceId {
           let previousDeviceId = self.deviceId
           let saved = UserDefaults.standard.string(forKey: self.legacyDeviceIdKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -9699,6 +9735,26 @@ final class SyncService: ObservableObject {
     guard connectionState != .connected, tokenForProfile(loadProfile()) != nil else { return }
     syncConnectLog.notice("pairing_secret.readable_again")
     Task { await reconnectIfPossible() }
+  }
+
+  /// Takes a new device id when a computer refused this phone's security key
+  /// for the current one. Answers whether it did, so the pairing can try again.
+  ///
+  /// Two phones share an id after one was set up from the other. Each computer
+  /// then knows the id with the key of whichever phone paired first, and refuses
+  /// the other one for good. Pairings this phone already has keep working: each
+  /// hello names the id its pairing was made with (`syncPeerMetadata`).
+  func replaceRefusedDeviceId(after error: Error) -> Bool {
+    guard syncComputerRefusedDeviceKey(error), !replacedRefusedDeviceId, !deviceIdIsProvisional else { return false }
+    replacedRefusedDeviceId = true
+    deviceId = UUID().uuidString.lowercased()
+    UserDefaults.standard.set(deviceId, forKey: legacyDeviceIdKey)
+    keychain.saveDeviceId(deviceId)
+    syncServiceDeviceIdLog.notice("device_id.replaced reason=key_refused")
+    CrashReporting.breadcrumb("device_id", message: "replaced after a computer refused its key")
+    // The account's notifications are registered per device id.
+    Task { await PushNotificationService.shared.enableIfPaired() }
+    return true
   }
 
   /// Reads the device id again after a launch that could not read it, and
@@ -11210,6 +11266,41 @@ final class SyncService: ObservableObject {
     authorization: AccountPairingAuthorization,
     connectAttemptGeneration: UInt64,
     rosterPeer: Bool = false
+  ) async throws -> AdoptedConnectionCandidate {
+    while true {
+      let attemptedDeviceId = deviceId
+      do {
+        let winner = try await runAccountAdoptionRace(
+          candidates,
+          routesByEndpoint: routesByEndpoint,
+          expectedHostIdentity: expectedHostIdentity,
+          signingPublicKey: signingPublicKey,
+          machineName: machineName,
+          owner: owner,
+          authorization: authorization,
+          connectAttemptGeneration: connectAttemptGeneration,
+          rosterPeer: rosterPeer
+        )
+        if deviceId == attemptedDeviceId { return winner }
+        winner.task.cancel(with: .goingAway, reason: nil)
+      } catch let failure as AccountAdoptionRaceFailure {
+        // The id also changes under this race when another computer's pairing
+        // replaced it: a pairing made with the old one is no use now.
+        guard deviceId != attemptedDeviceId || replaceRefusedDeviceId(after: failure.underlying) else { throw failure }
+      }
+    }
+  }
+
+  private func runAccountAdoptionRace(
+    _ candidates: [SyncConnectionRaceScheduledCandidate],
+    routesByEndpoint: [SyncConnectionEndpointAttempt: AccountAdoptionRoute],
+    expectedHostIdentity: String,
+    signingPublicKey: Curve25519.Signing.PublicKey?,
+    machineName: String,
+    owner: String,
+    authorization: AccountPairingAuthorization,
+    connectAttemptGeneration: UInt64,
+    rosterPeer: Bool
   ) async throws -> AdoptedConnectionCandidate {
     guard !candidates.isEmpty else { throw noConnectableAddressError() }
     let connectionAttempt = makeConnectionAttemptMetadata()
@@ -24822,7 +24913,10 @@ final class SyncService: ObservableObject {
     fleetDial: SyncFleetDialContext?
   ) -> [String: Any] {
     var helloPayload: [String: Any] = [
-      "peer": fleetDial?.peerMetadata(connectionAttempt) ?? currentPeerMetadata(connectionAttempt: connectionAttempt),
+      "peer": syncPeerMetadata(
+        fleetDial?.peerMetadata(connectionAttempt) ?? currentPeerMetadata(connectionAttempt: connectionAttempt),
+        matching: auth
+      ),
       "compression": syncApplicationCompressionCodecs,
       "auth": auth,
     ]
@@ -27714,7 +27808,7 @@ final class SyncService: ObservableObject {
 
     let raw = try await awaitResponse(requestId: requestId) {
       var hello: [String: Any] = [
-        "peer": self.currentPeerMetadata(),
+        "peer": syncPeerMetadata(self.currentPeerMetadata(), matching: auth),
         "compression": syncApplicationCompressionCodecs,
         "auth": auth,
       ]
@@ -29604,7 +29698,9 @@ final class SyncService: ObservableObject {
           }
         }
 
-        if let peer = (dict["connectedPeers"] as? [[String: Any]])?.first(where: { $0["deviceId"] as? String == deviceId }) {
+        if let peer = (dict["connectedPeers"] as? [[String: Any]])?.first(where: {
+          $0["deviceId"] as? String == activeHostProfile?.pairedDeviceId ?? deviceId
+        }) {
           let latencyMs = (peer["latencyMs"] as? NSNumber)?.intValue
           let syncLag = (peer["syncLag"] as? NSNumber)?.intValue
           recordConnectionLoadSample(latencyMs: latencyMs, syncLag: syncLag)

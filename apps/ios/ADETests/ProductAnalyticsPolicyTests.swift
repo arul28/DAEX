@@ -105,6 +105,27 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
     XCTAssertFalse(sink.events.contains { $0.name == "ade_mobile_error" })
   }
 
+  /// Who a beta install belongs to. Testers' phones have TestFlight's receipt
+  /// name but no receipt file; requiring the file hid every tester from the
+  /// dashboards for three weeks, and nothing failed.
+  func testBetaTestersAreNotCountedAsAppleReview() {
+    typealias Case = (hardware: String, receipt: String, file: Bool, knownPerson: Bool, isReview: Bool)
+    let cases: [Case] = [
+      ("iPhone17,1", "sandboxReceipt", false, false, false),  // a tester, signed out
+      ("iPhone17,1", "receipt", false, false, true),          // Apple's farm with a real model
+      ("iPhone17,1", "receipt", true, false, true),
+      ("iPhone17,1", "receipt", false, true, false),          // someone signed in: a person
+      ("iPhone99,10", "sandboxReceipt", true, true, true),    // not a model Apple sells
+    ]
+    for (index, item) in cases.enumerated() {
+      let distribution = ADEAnalyticsDistribution.from(receiptName: item.receipt, fileExists: item.file)
+      let review = ADEAnalyticsReviewContext.from(
+        hardwareMachine: item.hardware, isBetaApp: true, distribution: distribution, hasKnownPerson: item.knownPerson
+      )
+      XCTAssertEqual(review == .appReview, item.isReview, "case \(index)")
+    }
+  }
+
   func testFirstOpenRidesOnTheFirstAppOpenOfANewInstallOnly() throws {
     let (analytics, sink, _) = makeAnalytics()
 
