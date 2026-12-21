@@ -1506,8 +1506,8 @@ export function createSessionService({
       ...extraParams,
       ...settledCursorFilter.values,
     ];
-    const SETTLED_ORDER_BY_SQL =
-      "s.settled_at desc, coalesce(s.last_output_at, s.started_at) desc, s.started_at desc, s.id desc";
+    const ACTIVITY_ORDER_BY_SQL = "coalesce(s.last_output_at, s.started_at) desc, s.started_at desc, s.id desc";
+    const SETTLED_ORDER_BY_SQL = `s.settled_at desc, ${ACTIVITY_ORDER_BY_SQL}`;
 
     const settledOnlyLimit = effectiveLimit === null
       ? effectiveSettledLimit
@@ -1535,12 +1535,16 @@ export function createSessionService({
       if (effectiveSettledLimit === null && !rollUpSettledSubagents && !normalizedSettledBefore) {
         return queryRows(extraWhere, extraParams, effectiveLimit);
       }
-      const unsettled = queryRows([...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit);
+      // A batch of newer idle chats (e.g. imported subagents) can fill the
+      // entire Work page. Select by activity before LIMIT, then present the
+      // chosen rows in the usual newest-created order.
+      const unsettled = queryRows(
+        [...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit, ACTIVITY_ORDER_BY_SQL,
+      );
       const settledRoom = effectiveSettledLimit === null
         ? (effectiveLimit === null ? null : Math.max(0, effectiveLimit - unsettled.length))
         : settledRoomFor(effectiveSettledLimit, effectiveLimit, unsettled.length);
-      if (settledRoom === 0) return unsettled;
-      const settled = queryRows(
+      const settled = settledRoom === 0 ? [] : queryRows(
         settledExtraWhere(extraWhere),
         settledExtraParams(extraParams),
         settledRoom,
@@ -1567,15 +1571,15 @@ export function createSessionService({
         const sorted = [...rows].sort(compareSettledRecencyDesc);
         return settledOnlyLimit === null ? sorted : sorted.slice(0, settledOnlyLimit);
       }
-      if (effectiveSettledLimit === null) {
-        return effectiveLimit === null ? rows : rows.slice(0, effectiveLimit);
-      }
       const unsettled = rows.filter((row) => !row.settledAt);
-      const keptUnsettled = effectiveLimit === null ? unsettled : unsettled.slice(0, effectiveLimit);
+      // With settledAt null on both sides, this matches ACTIVITY_ORDER_BY_SQL.
+      const keptUnsettled = effectiveLimit !== null && unsettled.length > effectiveLimit
+        ? unsettled.sort(compareSettledRecencyDesc).slice(0, effectiveLimit)
+        : unsettled;
       const settled = rows
         .filter((row) => row.settledAt)
         .sort(compareSettledRecencyDesc)
-        .slice(0, settledRoomFor(effectiveSettledLimit, effectiveLimit, keptUnsettled.length));
+        .slice(0, settledRoomFor(effectiveSettledLimit ?? rows.length, effectiveLimit, keptUnsettled.length));
       const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
       return rows.filter((row) => keptIds.has(row.id));
     };
