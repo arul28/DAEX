@@ -3981,7 +3981,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     );
   };
 
-  const renderLoadMoreSettledButton = () => {
+  const renderLoadMoreButton = () => {
     if (!hasMoreSettled || !onLoadMoreSettled) return null;
     return (
       <button
@@ -3991,7 +3991,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         data-testid="load-more-settled-sessions"
         className="mx-1 mt-1 flex w-[calc(100%-0.5rem)] items-center justify-center rounded-md px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground disabled:cursor-default disabled:opacity-60"
       >
-        {loadingMoreSettled ? "Loading older…" : "Show older settled"}
+        {loadingMoreSettled ? "Loading older…" : "Show older sessions"}
       </button>
     );
   };
@@ -4007,16 +4007,10 @@ export const SessionListPane = React.memo(function SessionListPane({
         variant="quiet-shelf"
         tone="settled"
         count={flatLists.settled.length}
-        countSuffix={hasMoreSettled ? "+" : ""}
         collapsed={collapsed}
         onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("status:settled"))}
       >
-        {collapsed ? null : (
-          <>
-            {renderCards(flatLists.settled)}
-            {renderLoadMoreSettledButton()}
-          </>
-        )}
+        {collapsed ? null : renderCards(flatLists.settled)}
       </StickyGroupHeader>
     );
   };
@@ -4122,7 +4116,6 @@ export const SessionListPane = React.memo(function SessionListPane({
           {renderSettledStatusSection()}
         </>
       ))}
-      {flatLists.settled.length === 0 ? renderLoadMoreSettledButton() : null}
     </div>
     );
   };
@@ -5470,6 +5463,35 @@ export const SessionListPane = React.memo(function SessionListPane({
     onDrop: (event: React.DragEvent) => handleDropOnWorkGroup(event, group),
   });
 
+  // A single lane or quiet tail can span many history pages. Keep the lane
+  // header (and its whole-lane drag payload) intact and window the cards.
+  const renderGroupMembers = (members: readonly WorkGroupMember[], quiet: boolean) => {
+    const renderMember = (member: WorkGroupMember) => renderGroupMemberCard(member, quiet, quiet);
+    if (!virtualizeSessionList || members.length <= SESSION_LIST_VIRTUAL_CHUNK_SIZE) {
+      return members.map(renderMember);
+    }
+    const chunks: React.ReactNode[] = [];
+    for (let start = 0; start < members.length; start += SESSION_LIST_VIRTUAL_CHUNK_SIZE) {
+      const slice = members.slice(start, start + SESSION_LIST_VIRTUAL_CHUNK_SIZE);
+      const ids = slice.map((member) => member.session.id);
+      const defaultMounted = remainingInitialMountBudget > 0;
+      if (defaultMounted) remainingInitialMountBudget -= ids.length;
+      const containsFirst = !quiet && !firstChunkClaimed;
+      if (containsFirst) firstChunkClaimed = true;
+      chunks.push(
+        <VirtualizedSessionChunk
+          key={`group-members:${ids[0]}:${ids.length}`}
+          sessionIds={ids}
+          estimatedRowHeightPx={quiet ? 32 : undefined}
+          forceMounted={containsFirst || ids.some((id) => id === selectedSessionId || Boolean(selectedSessionIds?.has(id)))}
+          defaultMounted={defaultMounted}
+          render={() => slice.map(renderMember)}
+        />,
+      );
+    }
+    return chunks;
+  };
+
   const renderWorkGroups = (
     groups: readonly WorkGroupBucket[],
     testId = "work-stream-groups",
@@ -5634,7 +5656,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                             <LaneIcon size={11} weight="regular" style={{ color: railColor }} />
                             <span className="min-w-0 flex-1 truncate">{cluster.laneName}</span>
                           </div>
-                          {cluster.items.map((member) => renderGroupMemberCard(member, false))}
+                          {renderGroupMembers(cluster.items, false)}
                         </div>
                       );
                     };
@@ -5672,6 +5694,11 @@ export const SessionListPane = React.memo(function SessionListPane({
                       );
                     };
                     for (const cluster of laneClusters) {
+                      if (cluster.items.length > SESSION_LIST_VIRTUAL_CHUNK_SIZE) {
+                        flushChunk();
+                        chunks.push(renderCluster(cluster));
+                        continue;
+                      }
                       const clusterIds = cluster.items.map((m) => m.session.id);
                       if (
                         pendingIds.length > 0
@@ -5693,7 +5720,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                     snoozedSectionIcon,
                     "snoozed",
                     snoozedMembers.length,
-                    () => snoozedMembers.map((member) => renderGroupMemberCard(member, true, true)),
+                    () => renderGroupMembers(snoozedMembers, true),
                     { forceOpen: forceOpenQuietTails },
                   )}
                   {renderQuietTail(
@@ -5701,7 +5728,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                     settledSectionIcon,
                     "settled",
                     settledMembers.length,
-                    () => settledMembers.map((member) => renderGroupMemberCard(member, true, true)),
+                    () => renderGroupMembers(settledMembers, true),
                     { forceOpen: forceOpenQuietTails },
                   )}
                 </div>
@@ -5730,30 +5757,6 @@ export const SessionListPane = React.memo(function SessionListPane({
           const expanded = workCollapsedSectionIds.includes(openMarker);
           const allQuiet = [...snoozedMembers, ...settledMembers];
           const isDragOver = dragOverGroupId === canonicalKey;
-          const renderQuietCards = () => {
-            if (!virtualizeSessionList || allQuiet.length <= SESSION_LIST_VIRTUAL_CHUNK_SIZE) {
-              return allQuiet.map((member) => renderGroupMemberCard(member, true, true));
-            }
-            const chunks: React.ReactNode[] = [];
-            for (let start = 0; start < allQuiet.length; start += SESSION_LIST_VIRTUAL_CHUNK_SIZE) {
-              const slice = allQuiet.slice(start, start + SESSION_LIST_VIRTUAL_CHUNK_SIZE);
-              const ids = slice.map((m) => m.session.id);
-              const defaultMounted = remainingInitialMountBudget > 0;
-              if (defaultMounted) remainingInitialMountBudget -= ids.length;
-              const forceMounted = ids.some((id) => id === selectedSessionId || Boolean(selectedSessionIds?.has(id)));
-              chunks.push(
-                <VirtualizedSessionChunk
-                  key={`quiet-group-chunk:${group.id}:${ids[0]}:${ids.length}`}
-                  sessionIds={ids}
-                  estimatedRowHeightPx={32}
-                  forceMounted={forceMounted}
-                  defaultMounted={defaultMounted}
-                  render={() => slice.map((member) => renderGroupMemberCard(member, true, true))}
-                />,
-              );
-            }
-            return chunks;
-          };
           return shelfRow(
             `work-group:${canonicalKey}`,
             expanded,
@@ -5796,7 +5799,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                   data-indented=""
                   className={cn(ROW_STACK_CLASS, "ml-2.5 border-l border-fg/[0.08] pl-2")}
                 >
-                  {renderQuietCards()}
+                  {renderGroupMembers(allQuiet, true)}
                 </div>
               ) : null}
             </div>,
@@ -6120,7 +6123,6 @@ export const SessionListPane = React.memo(function SessionListPane({
                 tone="settled"
                 heading
                 count={effectiveSettledShelfCount}
-                countSuffix={hasMoreSettled ? "+" : ""}
                 collapsed={settledShelfCollapsed}
                 onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:settled"))}
               >
@@ -6131,7 +6133,6 @@ export const SessionListPane = React.memo(function SessionListPane({
                       clusteredShelfItems(ungroupedSettledLaneItems, workGroupBuckets.groupedSessionIds),
                       SHELF_BODY_STACK_CLASS,
                     )}
-                    {renderLoadMoreSettledButton()}
                   </div>
                 )}
               </StickyGroupHeader>
@@ -6139,7 +6140,6 @@ export const SessionListPane = React.memo(function SessionListPane({
           );
         })(),
       )}
-      {effectiveSettledShelfCount === 0 ? renderLoadMoreSettledButton() : null}
     </div>
   );
 
@@ -6201,7 +6201,6 @@ export const SessionListPane = React.memo(function SessionListPane({
             {renderSettledStatusSection()}
           </>
         ))}
-        {flatLists.settled.length === 0 ? renderLoadMoreSettledButton() : null}
       </div>
     );
   };
@@ -6617,6 +6616,13 @@ export const SessionListPane = React.memo(function SessionListPane({
         )}
         data-tour="work.crossLaneSwitch"
         data-onboarding-anchor="session-list"
+        onScroll={(event) => {
+          if (!hasMoreSettled || loadingMoreSettled || boardReplacesList) return;
+          const list = event.currentTarget;
+          if (list.scrollTop > 0 && list.scrollHeight - list.scrollTop - list.clientHeight < 160) {
+            onLoadMoreSettled?.();
+          }
+        }}
       >
         {boardReplacesList ? (
           firstLoadFailure?.kind === "error" ? (
@@ -6739,6 +6745,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                 : renderGroupedByStatusList()}
           </SessionListViewportProvider>
         )}
+        {!boardReplacesList ? renderLoadMoreButton() : null}
         {/* Lanes other accounts share with this one (and pending join asks).
             Their own group, keyed by grant, never mixed with this project's lanes. */}
         {!boardReplacesList && guestShelfCount > 0 ? (

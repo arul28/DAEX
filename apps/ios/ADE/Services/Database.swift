@@ -1377,14 +1377,16 @@ final class DatabaseService {
     _ sessions: [TerminalSessionSummary],
     expectedProjectId: String? = nil,
     pruneAbsent: Bool = true,
-    pruneScope: TerminalSessionPruneScope = .all
+    pruneScope: TerminalSessionPruneScope = .all,
+    preserveSessionIds: Set<String> = []
   ) throws {
     try withLock {
       try replaceTerminalSessionsLocked(
         sessions,
         expectedProjectId: expectedProjectId,
         pruneAbsent: pruneAbsent,
-        pruneScope: pruneScope
+        pruneScope: pruneScope,
+        preserveSessionIds: preserveSessionIds
       )
     }
   }
@@ -1395,7 +1397,11 @@ final class DatabaseService {
     /// False for a partial list (a first connect's head rows): rows it does
     /// not name are kept, with their deltas, checkpoints and links.
     pruneAbsent: Bool = true,
-    pruneScope: TerminalSessionPruneScope = .all
+    pruneScope: TerminalSessionPruneScope = .all,
+    /// Additional session ids already stored in SQLite (e.g. explicitly paged
+    /// older Work rows) that `pruneAbsent` must keep without re-inserting or
+    /// overwriting their live local columns.
+    preserveSessionIds: Set<String> = []
   ) throws {
     guard db != nil else { return }
     guard let projectId = currentProjectIdLocked() else {
@@ -1415,6 +1421,14 @@ final class DatabaseService {
     })
     let hydratableSessions = sessions.filter { laneIds.contains($0.laneId) }
     let sessionIds = hydratableSessions.map(\.id)
+    let keepSessionIds: [String]
+    if preserveSessionIds.isEmpty {
+      keepSessionIds = sessionIds
+    } else {
+      var kept = Set(sessionIds)
+      kept.formUnion(preserveSessionIds)
+      keepSessionIds = Array(kept)
+    }
 
     let shouldRestoreForeignKeys = (queryInt64("pragma foreign_keys") ?? 0) != 0
     if shouldRestoreForeignKeys {
@@ -1429,8 +1443,8 @@ final class DatabaseService {
     try exec("begin")
     do {
       try prepareTemporaryIdTable(named: "temp_project_lane_ids", ids: laneIds.sorted())
-      if !sessionIds.isEmpty {
-        try prepareTemporaryIdTable(named: "temp_hydrated_session_ids", ids: sessionIds)
+      if !keepSessionIds.isEmpty {
+        try prepareTemporaryIdTable(named: "temp_hydrated_session_ids", ids: keepSessionIds)
       }
       let pruneArchiveFilterSql: String
       switch pruneScope {
@@ -1447,7 +1461,7 @@ final class DatabaseService {
         }
       }
       if pruneAbsent, hasTable(named: "checkpoints") {
-        if sessionIds.isEmpty {
+        if keepSessionIds.isEmpty {
           try exec("""
             update checkpoints
                set session_id = null
@@ -1484,7 +1498,7 @@ final class DatabaseService {
         }
       }
       if pruneAbsent, hasTable(named: "claude_sessions") {
-        if sessionIds.isEmpty {
+        if keepSessionIds.isEmpty {
           try exec("""
             update claude_sessions
                set chat_session_id = null
@@ -1740,7 +1754,7 @@ final class DatabaseService {
 
       if !pruneAbsent {
         // A partial list: nothing it leaves out is removed.
-      } else if sessionIds.isEmpty {
+      } else if keepSessionIds.isEmpty {
         try exec("""
           delete from terminal_sessions
            where exists (
@@ -2346,18 +2360,92 @@ final class DatabaseService {
     return decodeJson(raw, as: [GitFileHistoryEntry].self)
   }
 
-  func fetchSessions() -> [TerminalSessionSummary] {
-    withReadLock { fetchSessionsLocked() }
+  func fetchSessions(retaining ids: [String] = []) -> [TerminalSessionSummary] {
+    withReadLock { fetchSessionsLocked(retaining: ids) }
   }
 
   func fetchSession(id sessionId: String) -> TerminalSessionSummary? {
     withReadLock { fetchSessionLocked(id: sessionId) }
   }
 
-  private func fetchSessionsLocked() -> [TerminalSessionSummary] {
+  /// Returns `id -> isArchived` for sessions currently present in the active
+  /// project's `terminal_sessions` table, using fixed-size chunked PK lookups
+  /// under a single read lock without decoding full session rows or polluting
+  /// the prepared statement cache.
+  func fetchSessionPresence(ids: [String]) -> [String: Bool] {
+    withReadLock { fetchSessionPresenceLocked(ids: ids) }
+  }
+
+  private static let sessionPresenceChunkSize = 64
+  private static let sessionPresenceSql: String = {
+    let placeholders = Array(repeating: "?", count: sessionPresenceChunkSize).joined(separator: ", ")
+    return """
+      select s.id, s.archived_at is not null
+        from terminal_sessions s
+        join lanes l on l.id = s.lane_id
+       where l.project_id = ?
+         and s.id in (\(placeholders))
+    """
+  }()
+
+  private func fetchSessionPresenceLocked(ids: [String]) -> [String: Bool] {
+    guard !ids.isEmpty, let projectId = currentProjectIdLocked() else { return [:] }
+    var uniqueIds: [String] = []
+    uniqueIds.reserveCapacity(ids.count)
+    var seen = Set<String>()
+    seen.reserveCapacity(ids.count)
+    for raw in ids {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+      uniqueIds.append(trimmed)
+    }
+    guard !uniqueIds.isEmpty else { return [:] }
+    var result: [String: Bool] = [:]
+    result.reserveCapacity(uniqueIds.count)
+    let chunkSize = Self.sessionPresenceChunkSize
+    var offset = 0
+    while offset < uniqueIds.count {
+      let end = min(offset + chunkSize, uniqueIds.count)
+      let chunk = uniqueIds[offset..<end]
+      offset = end
+      let rows = query(Self.sessionPresenceSql, bind: { [self] statement in
+        try self.bindText(projectId, to: statement, index: 1)
+        var paramIndex: Int32 = 2
+        for id in chunk {
+          try self.bindText(id, to: statement, index: paramIndex)
+          paramIndex += 1
+        }
+        while paramIndex <= Int32(chunkSize + 1) {
+          sqlite3_bind_null(statement, paramIndex)
+          paramIndex += 1
+        }
+      }) { statement -> (String, Bool)? in
+        guard let id = self.stringValue(statement, index: 0) else { return nil }
+        return (id, sqlite3_column_int(statement, 1) != 0)
+      }
+      for entry in rows {
+        if let (id, isArchived) = entry {
+          result[id] = isArchived
+        }
+      }
+    }
+    return result
+  }
+
+  private func fetchSessionsLocked(retaining ids: [String] = []) -> [TerminalSessionSummary] {
     guard let projectId = currentProjectIdLocked() else { return [] }
-    // Partition the read budget so cached archived rows can never displace
-    // live or settled Work rows out of the projection.
+    // A settled page can jump far past the newest 800 rows. Select the
+    // requested IDs exactly, even if the replica already held those rows.
+    // One bound JSON array avoids both a variable-count limit and a new
+    // prepared statement per page. UNION deduplicates overlap with the head.
+    let retained = ids.isEmpty ? "" : """
+          union
+          select s.id
+            from json_each(?2) requested
+            join terminal_sessions s on s.id = requested.value
+            join lanes l on l.id = s.lane_id
+           where l.project_id = ?1 and s.archived_at is null
+      """
     let sql = """
       select s.id, s.lane_id, coalesce(nullif(s.lane_name, ''), l.name, s.lane_id), s.pty_id, s.tracked, s.pinned, s.manually_named, s.goal, s.tool_type,
              s.title, s.status, s.started_at, s.ended_at, s.exit_code, s.transcript_path,
@@ -2371,16 +2459,17 @@ final class DatabaseService {
             select s.id
               from terminal_sessions s
               join lanes l on l.id = s.lane_id
-             where l.project_id = ? and s.archived_at is null
+             where l.project_id = ?1 and s.archived_at is null
              order by s.started_at desc
              limit 800
           )
+          \(retained)
           union all
           select id from (
             select s.id
               from terminal_sessions s
               join lanes l on l.id = s.lane_id
-             where l.project_id = ? and s.archived_at is not null
+             where l.project_id = ?1 and s.archived_at is not null
              order by s.started_at desc
              limit 500
           )
@@ -2392,7 +2481,9 @@ final class DatabaseService {
 
     return query(sql, bind: { [self] statement in
       try self.bindText(projectId, to: statement, index: 1)
-      try self.bindText(projectId, to: statement, index: 2)
+      if !ids.isEmpty {
+        try self.bindText(try self.encodeJsonString(ids), to: statement, index: 2)
+      }
     }) { statement in
       sessionRow(from: statement)
     }.map(terminalSessionSummary(from:))

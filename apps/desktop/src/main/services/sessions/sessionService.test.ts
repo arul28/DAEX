@@ -1142,6 +1142,20 @@ describe("sessionService resume metadata", () => {
     });
     expect(page3.map((row) => row.id)).toEqual(["older-top"]);
 
+    // The activity-ranked head is not a history cursor. Traverse by creation,
+    // including an unsettled child and its older parent on different pages.
+    // A batch import can create many rows with exactly the same timestamp.
+    seedChat("another-chat", "lane-1", "2026-03-17T09:04:00.000Z", null);
+    const history = { limit: 2, includeArchived: false, excludeSettledSubagents: true };
+    const first = await listSessionsWithChatProjection(chatServices, { ...history, workPage: {} });
+    expect(first.map((row) => row.id)).toEqual(["cross-lane-sub", "live-sub-a"]);
+    const before = { id: first[1]!.id, startedAt: first[1]!.startedAt };
+    db.run("update terminal_sessions set archived_at = ? where id = ?", ["2026-03-17T10:10:00.000Z", before.id]);
+    const next = await listSessionsWithChatProjection(chatServices, { ...history, workPage: { before } });
+    expect(next.map((row) => row.id)).toEqual(["another-chat", "parent-a"]);
+    expect(() => service.list({ ...history, laneId: "lane-1", workPage: {} })).toThrow("unfiltered");
+    db.run("update terminal_sessions set archived_at = null where id = ?", [before.id]);
+
     // Single-lane read (used by ChatSubagentsPanel / Chat Info) always returns every subagent in that lane.
     const lane1All = service.list({ laneId: "lane-1", includeArchived: false, excludeSettledSubagents: true, limit: null });
     expect(lane1All.map((row) => row.id)).toEqual(

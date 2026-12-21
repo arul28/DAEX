@@ -125,6 +125,9 @@ export async function listSessionsCached(
   pin: OpenProjectBinding | null,
 ): Promise<TerminalSessionSummary[]> {
   if (!pin) return [];
+  // History belongs to the visible Work list. Never cache a cursor page
+  // under the head key or retain a second copy of every page in this cache.
+  if (args?.workPage) return window.ade.sessions.list(args, pin, { authoritative: true });
   const key = cacheKey(args, pin);
   const ttlMs = options?.ttlMs ?? DEFAULT_SESSION_LIST_TTL_MS;
   const limit = requestedLimit(args);

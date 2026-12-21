@@ -252,8 +252,21 @@ final class MachineConnection {
     runTask = nil
     if discardPendingRoster {
       discardPendingRosterSave()
+      rosterOlderChatsGeneration &+= 1
+      if !rosterOlderChats.isEmpty {
+        rosterOlderChats = [:]
+      }
     } else {
       flushPendingRosterSave()
+      var clearedLoading = false
+      for (projectId, var state) in rosterOlderChats where state.loading {
+        state.loading = false
+        rosterOlderChats[projectId] = state
+        clearedLoading = true
+      }
+      if clearedLoading {
+        rosterOlderChatsGeneration &+= 1
+      }
     }
     waitingToRetry = false
     closeSocket(reason: reason)
@@ -1268,6 +1281,29 @@ final class MachineConnection {
     subscribeRoster()
   }
 
+  /// True while this live connection still has older roster chats to page in
+  /// for `projectId`.
+  func hasMoreOlderRosterChats(projectId: String) -> Bool {
+    guard isLive,
+          let project = rosterProjects.first(where: { $0.projectId == projectId })
+    else { return false }
+    if let older = rosterOlderChats[projectId] {
+      if older.reachedEnd { return false }
+      return older.next != nil || project.unloadedChatCount > 0
+    }
+    return project.unloadedChatCount > 0
+  }
+
+  /// True while an older roster chat page request is in flight for `projectId`.
+  func isLoadingOlderRosterChats(projectId: String) -> Bool {
+    rosterOlderChats[projectId]?.loading == true
+  }
+
+  /// True once at least one older-chat paging state exists for `projectId`.
+  func hasLoadedOlderRosterChats(projectId: String) -> Bool {
+    rosterOlderChats[projectId] != nil
+  }
+
   /// Load older chats of a project (`roster_chats_request`): the next page,
   /// or with `all` every page left. Does nothing when the host sent every chat.
   func loadOlderRosterChats(projectId: String, all: Bool = false) async {
@@ -1280,12 +1316,16 @@ final class MachineConnection {
       guard !state.reachedEnd, !state.loading else { return }
       state.loading = true
       rosterOlderChats[projectId] = state
+      onChange?()
       var payload: [String: Any] = ["projectId": projectId, "limit": all ? 500 : 100]
       if let next = state.next { payload["before"] = next.payload }
-      guard let page = await requestRosterChats(payload: payload) else {
+      guard let page = await requestRosterChats(payload: payload),
+            page.projectId == projectId
+      else {
         if var failed = rosterOlderChats[projectId] {
           failed.loading = false
           rosterOlderChats[projectId] = failed
+          onChange?()
         }
         return
       }
@@ -1306,6 +1346,7 @@ final class MachineConnection {
           let project = rosterProjects.first(where: { $0.projectId == projectId }),
           project.chatTotal != nil,
           let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
+          page.projectId == projectId,
           !page.chats.isEmpty
     else { return false }
     RosterChatLiveMetaStore.shared.ingest(page.chats)
@@ -1317,6 +1358,7 @@ final class MachineConnection {
 
   private func requestRosterChats(payload: [String: Any]) async -> RemoteRosterChatsPayload? {
     let generation = rosterOlderChatsGeneration
+    let accountGeneration = syncService?.accountDataGeneration
     do {
       let raw = try await request(
         type: "roster_chats_request",
@@ -1324,9 +1366,13 @@ final class MachineConnection {
         timeoutNanoseconds: 20_000_000_000,
         timeoutMessage: "Timed out loading older chats."
       )
-      guard generation == rosterOlderChatsGeneration else { return nil }
+      guard generation == rosterOlderChatsGeneration,
+            accountGeneration == syncService?.accountDataGeneration
+      else { return nil }
       let page = await machineConnectionDecodeOffMain(raw, as: RemoteRosterChatsPayload.self)
-      guard generation == rosterOlderChatsGeneration else { return nil }
+      guard generation == rosterOlderChatsGeneration,
+            accountGeneration == syncService?.accountDataGeneration
+      else { return nil }
       return page
     } catch {
       return nil

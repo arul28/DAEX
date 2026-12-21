@@ -10,23 +10,19 @@ struct WorkActiveProjectRosterProjection: Equatable {
   let lanes: [LaneSummary]
 }
 
-let workActiveProjectRosterSessionLimit = 200
-
 func overlayActiveProjectRoster(
   localSessions: [TerminalSessionSummary],
   localLanes: [LaneSummary],
   roster: RemoteRosterProject?,
   identitySessionIds: Set<String> = []
 ) -> WorkActiveProjectRosterProjection {
-  // Match `work.listSessions(limit: 200)` and include chat rows only. Roster
-  // terminal stubs deliberately lack PTY ids/offsets, so opening one as a
-  // terminal would produce an unusable screen until the real local row lands.
-  let rosterChats = Array(
-    (roster?.chats ?? [])
-      .lazy
-      .filter { $0.archived != true && $0.isChatTool && !$0.isIdentityChat }
-      .prefix(workActiveProjectRosterSessionLimit)
-  )
+  // Include eligible chat rows only (without truncating at 200 so explicitly
+  // paged sessions and full rosters stay reachable). Roster terminal stubs
+  // deliberately lack PTY ids/offsets, so opening one as a terminal would
+  // produce an unusable screen until the real local row lands.
+  let rosterChats = (roster?.chats ?? []).filter {
+    $0.archived != true && $0.isChatTool && !$0.isIdentityChat
+  }
 
   var sessionIds = Set<String>()
   var sessions: [TerminalSessionSummary] = []

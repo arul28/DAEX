@@ -3948,6 +3948,10 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   db.run(
     "create index if not exists idx_terminal_sessions_active_settled on terminal_sessions(archived_at, settled_at desc)",
   );
+  // Seek by immutable creation time + ID. Output updates do not rewrite this index.
+  db.run(
+    "create index if not exists idx_terminal_sessions_work_history on terminal_sessions(archived_at, started_at desc, id desc)",
+  );
   safeAddColumn(db, "alter table terminal_sessions add column status_note text");
   safeAddColumn(db, "alter table terminal_sessions add column work_group_json text");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_json text");
