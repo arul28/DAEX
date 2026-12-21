@@ -2,9 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { isForeignUncPath } from "../shared/utils";
 import {
+  APPLE_PLAN_PREF_SLOTS,
   isApplePlanPrefSlot,
   isAppleSpendConsentResource,
   isMobilePlanIntent,
+  type ApplePlanPreferencesResult,
   type ApplePlanPrefSlot,
   type ApplePlanRequestArgs,
   type AppleRequesterSurfaceKind,
@@ -26,6 +28,7 @@ import { discoverPhysicalDevices } from "./applePhysicalDevice";
 import { normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import type { AppleDeviceListResult } from "../../../shared/types/iosSimulator";
+import { captureProblem } from "../../../shared/sentry/capture";
 import { memoryPressureReader } from "../machineStats/memoryPressure";
 import { readExpoCliAccount } from "../expo/expoCliAccount";
 import {
@@ -38,12 +41,36 @@ import {
   createApplePlanResolver,
   defaultProbeHost,
   type ApplePlanResolver,
+  type ApplePlanResolverDeps,
   type PhysicalIphoneProbe,
   type RawAscFact,
   type RawCloudIphoneFact,
   type RawHostProbeResult,
   type RawPeerMacFact,
 } from "./applePlanResolver";
+
+/**
+ * The card's simulator line reads this Mac's runtimes for the plan's own lane:
+ * a call with no lane would be taken as the one busy lane's and keep that
+ * lane's device awake. A failed read is no line on the card, and a warning.
+ */
+function readSimulatorModels(service: ApplePlanRuntimeHost["iosSimulatorService"]): ApplePlanResolverDeps["readSimulatorModels"] {
+  const deviceList = service?.deviceList?.bind(service);
+  if (!deviceList) return null;
+  return async (laneId) => {
+    const list = await deviceList({ installed: false, runtimes: true, laneId }).catch((error: unknown) => {
+      captureProblem("Apple plan could not read installed simulator runtimes", {
+        level: "warning",
+        handled: true,
+        fingerprint: ["apple", "plan_simulator_models_read_failed"],
+        tags: { area: "apple_plan" },
+        extra: { error: error instanceof Error ? error.message : String(error) },
+      });
+      return null;
+    });
+    return list?.runtimes?.length ? { runtimes: list.runtimes, lastDeviceType: list.lastDeviceType ?? null } : null;
+  };
+}
 
 /**
  * Runtime glue that connects `createApplePlanResolver` and `createApplePlanPrefsStore`
@@ -64,7 +91,7 @@ export type ApplePlanRuntimeHost = {
       xcode?: { version?: string | null; firstLaunchPending?: boolean } | null;
     }>;
     /** With `runtimes`: the installed runtimes, their models, and the last-used model. */
-    deviceList?(args: { installed?: boolean; runtimes?: boolean }): Promise<Pick<AppleDeviceListResult, "runtimes" | "lastDeviceType">>;
+    deviceList?(args: { installed?: boolean; runtimes?: boolean; laneId?: string | null }): Promise<Pick<AppleDeviceListResult, "runtimes" | "lastDeviceType">>;
   } | null;
   agentChatService?: {
     getDeviceSources?(args: { sessionId?: string }): ChatDeviceSourcesResult | null;
@@ -447,12 +474,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     readMemoryStress: async () => (await memoryPressureReader().get()).level,
     readExpoAccount: () => readExpoCliAccount(),
     // The models this Mac's runtimes run, for the card's simulator line.
-    readSimulatorModels: host.iosSimulatorService?.deviceList
-      ? async () => {
-        const list = await host.iosSimulatorService!.deviceList!({ installed: false, runtimes: true }).catch(() => null);
-        return list?.runtimes?.length ? { runtimes: list.runtimes, lastDeviceType: list.lastDeviceType ?? null } : null;
-      }
-      : null,
+    readSimulatorModels: readSimulatorModels(host.iosSimulatorService ?? null),
   });
 
   const requireValidHumanWriter = (record: Record<string, unknown>) => {
@@ -521,15 +543,19 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       return resolver.plan({ ...args, projectRoot, cwd: typeof record.cwd === "string" ? record.cwd : undefined, outsideFolders });
     },
 
-    getPlanPreferences: (rawArgs?: unknown) => {
+    getPlanPreferences: (rawArgs?: unknown): ApplePlanPreferencesResult => {
       const record = asObject(rawArgs);
       const laneId = typeof record.laneId === "string" ? record.laneId : null;
       const chatSessionId = typeof record.chatSessionId === "string" ? record.chatSessionId : null;
-      return prefs.getPreferences({
-        projectId: host.projectId,
-        laneId,
-        chatIosOverride: chatSessionId ? readChatIosOverride(chatSessionId) : null,
-      });
+      return {
+        ...prefs.getPreferences({
+          projectId: host.projectId,
+          laneId,
+          chatIosOverride: chatSessionId ? readChatIosOverride(chatSessionId) : null,
+        }),
+        // The slots this brain stores, so a newer client can tell an older brain apart.
+        slots: [...APPLE_PLAN_PREF_SLOTS],
+      };
     },
 
     setPlanPreference: (rawArgs?: unknown) => {

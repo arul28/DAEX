@@ -257,6 +257,8 @@ export function useAppleDeviceStream({
   deviceUdidRef.current = deviceUdid;
   const urlRef = useRef<string | null>(null);
   urlRef.current = url;
+  /** The device that owns `url`, so a superseded reader's late frame cannot claim the new device's video. */
+  const urlDeviceUdidRef = useRef<string | null>(null);
   /** A start is in flight: what the reader says is about the address it replaces. */
   const dialingRef = useRef(false);
   /** Why the stream failed last, for when the automatic reconnects run out. */
@@ -317,6 +319,7 @@ export function useAppleDeviceStream({
   useEffect(() => {
     if (!deviceUdid) {
       setState("idle");
+      urlDeviceUdidRef.current = null;
       setUrl(null);
       setToken(null);
       // A device that went away still owes its lease back. This effect run is
@@ -331,6 +334,7 @@ export function useAppleDeviceStream({
       // "its" is load-bearing: a hidden corner card gives up ITS lease, and the
       // column beside it keeps the frames it is still holding a lease for.
       setState(hidden ? "paused" : "idle");
+      urlDeviceUdidRef.current = null;
       setUrl(null);
       setToken(null);
       setVideoOf(null);
@@ -342,10 +346,13 @@ export function useAppleDeviceStream({
     const bound = useAppStore.getState().projectBinding;
     const pinKey = workRuntimeScopeKey(pin, bound);
     const leaseKey = appleStreamLeaseKey({ pin, bound, laneId, deviceUdid });
-    // A device swap inside one mounted viewer: the old capture's lease is this
-    // viewer's to give back, or the count never reaches zero and the helper
-    // keeps encoding a device nobody is watching.
+    // A device swap inside one mounted viewer: tear down the previous device's
+    // reader immediately and release its lease before starting the new capture.
     if (leaseRef.current && leaseRef.current.key.id !== leaseKey.id) {
+      urlDeviceUdidRef.current = null;
+      setUrl(null);
+      setToken(null);
+      setVideoOf(null);
       releaseLease({ laneId, chatSessionId });
     }
     if (!leaseRef.current) {
@@ -396,6 +403,7 @@ export function useAppleDeviceStream({
         throw new Error(resolved.error ?? "The live view returned no address.");
       }
       dialingRef.current = false;
+      urlDeviceUdidRef.current = deviceUdid;
       setReconnectNonce(dial);
       setUrl(resolved.url);
       setToken(streamToken);
@@ -465,7 +473,12 @@ export function useAppleDeviceStream({
     forget();
     setError(null);
     setHasFrame(true);
-    setVideoOf(deviceUdidRef.current);
+    // While a start is in flight the reader still holds the address it
+    // replaces: a late frame of that stream is not this device's video. The
+    // new stream's first frame comes after its address is set, past the dial.
+    if (!dialingRef.current && urlDeviceUdidRef.current && urlDeviceUdidRef.current === deviceUdidRef.current) {
+      setVideoOf(urlDeviceUdidRef.current);
+    }
     for (const listener of frameListenersRef.current) listener();
     setState((current) => (current === "live" ? current : "live"));
   }, [forget]);

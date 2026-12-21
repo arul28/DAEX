@@ -70,6 +70,18 @@ export type ApplePlanPreference = {
   updatedBy: ApplePlanWriterKind;
 };
 
+/** Saved preferences by slot, for one scope (a lane or the project). */
+export type ApplePlanPrefDefaults = Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
+
+/** What `getPlanPreferences` answers (brain action and remote command). */
+export type ApplePlanPreferencesResult = {
+  laneDefaults: ApplePlanPrefDefaults;
+  projectDefaults: ApplePlanPrefDefaults;
+  resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null; price?: string | null }>>;
+  /** The slots this brain knows. Absent from an older brain, which may not store a newer slot. */
+  slots?: ApplePlanPrefSlot[];
+};
+
 export type AppleSpendConsent = {
   projectId: string;
   laneId: string | null;
@@ -314,8 +326,10 @@ export type MobilePlanStep = {
   argv: string[];
 };
 
+/** One pickable thing on a card: its id and the name the person sees. */
+export type ApplePlanChoice = { id: string; label: string };
 /** An Apple team a ship row signs with: its id and the name the person sees. */
-export type ApplePlanTeam = { id: string; label: string };
+export type ApplePlanTeam = ApplePlanChoice;
 
 /**
  * An option's words for a card read on the iPhone it would install on (the
@@ -581,9 +595,9 @@ export type ApplePlanSimulatorModel = {
   /** The option ids the line belongs to: simulator routes that would make a NEW lane device. */
   optionIds: string[];
   /** The model a new device would be; null when this project has never had one chosen or used: the person picks first. */
-  current: { id: string; label: string } | null;
+  current: ApplePlanChoice | null;
   /** Models installed on the Mac that would run it, iPhones first then iPads, newest first; at most 40. */
-  choices: { id: string; label: string }[];
+  choices: ApplePlanChoice[];
 };
 
 /** One "Before you can send it" line on a ship card. */
@@ -630,15 +644,8 @@ function cleanSteps(value: unknown): string[] | null {
   return steps.length ? steps : null;
 }
 
-function readTeam(value: unknown): ApplePlanTeam | null {
-  if (!value || typeof value !== "object") return null;
-  const { id, label } = value as { id?: unknown; label?: unknown };
-  return typeof id === "string" && id.trim() && typeof label === "string" && label.trim()
-    ? { id: id.trim(), label: label.trim() }
-    : null;
-}
-
-function readModel(value: unknown): { id: string; label: string } | null {
+/** A team or a simulator model: `{ id, label }`, both non-empty, or null. */
+function readChoice(value: unknown): ApplePlanChoice | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const { id, label } = value as { id?: unknown; label?: unknown };
   return typeof id === "string" && id.trim() && typeof label === "string" && label.trim()
@@ -654,15 +661,15 @@ export function readApplePlanSimulatorModel(value: unknown): ApplePlanSimulatorM
     ? [...new Set(raw.optionIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim()))]
     : [];
   const seen = new Set<string>();
-  const choices: { id: string; label: string }[] = [];
+  const choices: ApplePlanChoice[] = [];
   for (const item of Array.isArray(raw.choices) ? raw.choices : []) {
-    const model = readModel(item);
+    const model = readChoice(item);
     if (!model || seen.has(model.id)) continue;
     seen.add(model.id);
     choices.push(model);
     if (choices.length >= APPLE_PLAN_SIM_MODEL_CHOICES_MAX) break;
   }
-  const current = readModel(raw.current);
+  const current = readChoice(raw.current);
   if (!optionIds.length || !choices.length) return null;
   return { optionIds, current: current && seen.has(current.id) ? current : null, choices };
 }
@@ -712,6 +719,8 @@ export function readApplePlanCard(
       ? opt.needs.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 8)
       : [];
     if (!id || !label || !costKind) continue;
+    const onPhone = readOnPhone(opt.onPhone);
+    const team = readChoice(opt.team);
     options.push({
       id,
       label,
@@ -728,8 +737,8 @@ export function readApplePlanCard(
         ? { setup: opt.setup.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 10) }
         : {}),
       ...(typeof opt.outsideReady === "boolean" ? { outsideReady: opt.outsideReady } : {}),
-      ...(readOnPhone(opt.onPhone) ? { onPhone: readOnPhone(opt.onPhone)! } : {}),
-      ...(readTeam(opt.team) ? { team: readTeam(opt.team)! } : {}),
+      ...(onPhone ? { onPhone } : {}),
+      ...(team ? { team } : {}),
       ...(typeof opt.machineKey === "string" && opt.machineKey.trim() ? { machineKey: opt.machineKey.trim() } : {}),
       ...(opt.fix === true ? { fix: true } : {}),
       ...(opt.publishes === true ? { publishes: true } : {}),

@@ -40,6 +40,23 @@ export function newestAppleRuntimeRunning<T extends Pick<AppleRuntimeEntry, "run
 }
 
 /**
+ * Installed runtimes newest first: iOS before other platforms, then by
+ * version. Two runtimes of one platform at the same version sort the one that
+ * runs more device types first, so "the newest" never depends on the order
+ * simctl happened to print them in.
+ */
+export function compareAppleRuntimesNewestFirst(
+  a: Pick<AppleRuntimeEntry, "platform" | "version" | "deviceTypes"> & { name?: string },
+  b: Pick<AppleRuntimeEntry, "platform" | "version" | "deviceTypes"> & { name?: string },
+): number {
+  const byPlatform = Number(b.platform === "iOS") - Number(a.platform === "iOS");
+  if (byPlatform !== 0) return byPlatform;
+  const byVersion = appleRuntimeScore(b.version || b.name || "") - appleRuntimeScore(a.version || a.name || "");
+  if (byVersion !== 0 || a.platform !== b.platform) return byVersion;
+  return b.deviceTypes.length - a.deviceTypes.length;
+}
+
+/**
  * The iPhone and iPad models a Mac's installed iOS runtimes run, as a
  * "which simulator model" list: iPhones first, then iPads; the newest runtime
  * first and each runtime's own order inside it; each model once. No model is
@@ -47,14 +64,8 @@ export function newestAppleRuntimeRunning<T extends Pick<AppleRuntimeEntry, "run
  */
 export function appleSimulatorModelChoices(
   runtimes: ReadonlyArray<Pick<AppleRuntimeEntry, "platform" | "version" | "deviceTypes">>,
-  max = 40,
 ): Array<{ id: string; label: string }> {
-  const ios = runtimes
-    .map((runtime, index) => ({ runtime, index }))
-    .filter(({ runtime }) => runtime.platform === "iOS")
-    .sort((a, b) => (appleRuntimeScore(b.runtime.version) - appleRuntimeScore(a.runtime.version))
-      || (b.runtime.deviceTypes.length - a.runtime.deviceTypes.length) || (a.index - b.index))
-    .map(({ runtime }) => runtime);
+  const ios = runtimes.filter((runtime) => runtime.platform === "iOS").sort(compareAppleRuntimesNewestFirst);
   const seen = new Set<string>();
   const out: Array<{ id: string; label: string }> = [];
   for (const family of ["iphone", "ipad"] as const) {
@@ -66,5 +77,5 @@ export function appleSimulatorModelChoices(
       }
     }
   }
-  return out.slice(0, Math.max(0, max));
+  return out;
 }

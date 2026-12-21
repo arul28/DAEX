@@ -575,7 +575,11 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
   const preferredDeviceType = (): string | null => {
     try {
       return deps.readPreferredDeviceType?.()?.trim() || null;
-    } catch {
+    } catch (error) {
+      // The project's chosen model is unreadable: the last-used model decides.
+      deps.logger.warn?.("apple.preferred_device_type_read_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
       return null;
     }
   };

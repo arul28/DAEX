@@ -224,6 +224,9 @@ describe("laneDeviceRegistry pure helpers", () => {
       expect(pick({ installed: withoutIds, from: "My Pro" }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 17 Pro"]);
       expect(pick({ installed: withoutIds, from: "My Duo" }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
       expect(pick({ runtime: "27.2", deviceType: "iPhone 18 Pro" }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 18 Pro"]);
+      // A shared name and no model named: the project's chosen (else last-used) model picks between them.
+      expect(pick({ runtime: "iOS 27.2", preferredDeviceType: DUO.identifier, lastDeviceType: STANDARD_TYPES[0]!.identifier }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      expect(pick({ runtime: "iOS 27.2", lastDeviceType: STANDARD_TYPES[2]!.identifier }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 17 Pro"]);
       expect(() => pickAppleDeviceSpec({ runtimes, runtime: "iOS 27.2", deviceType: "iPad Air" })).toThrow(/Device type iPad Air/);
     });
   });

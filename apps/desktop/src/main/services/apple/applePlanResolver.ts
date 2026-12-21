@@ -5,8 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { MachineMemoryStressLevel } from "../../../shared/types/machineStats";
-import type { AppleInstalledRuntime } from "../../../shared/types/iosSimulator";
-import { appleSimulatorModelChoices } from "../../../shared/appleRuntimeVersions";
 import {
   APPLE_PLAN_CARD_METADATA_KEY,
   ASC_WEB_SESSION_NOTE,
@@ -14,7 +12,6 @@ import {
   APPLE_PLAN_OPTION_QUESTION_ID,
   APPLE_PLAN_REMEMBER_QUESTION_ID,
   APPLE_PLAN_REPLACED,
-  APPLE_PLAN_SIM_MODEL_CHOICES_MAX,
   APPLE_PLAN_SIM_MODEL_QUESTION_ID,
   APPLE_PLAN_WAITING_LINE,
   APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
@@ -30,7 +27,6 @@ import {
   type ApplePlanPhysicalIphone,
   type ApplePlanPrefSlot,
   type ApplePlanRequestArgs,
-  type ApplePlanSimulatorModel,
   type AppleRequesterSurfaceKind,
   type AppleSpendConsentResource,
   type MobilePlan,
@@ -64,6 +60,14 @@ import { appIconCheck } from "./appleReleasePreflight";
 import { readJsonOrNull } from "../expo/expoProjectDetect";
 import { APPLE_WORKSPACE_ESCAPE_MESSAGE, applePlanWorkspace, appleWorkspacePath, isNetworkPath, resolveAppleNamedFolder } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
+import {
+  buildApplePlanSimulatorModel,
+  cardSimulatorModel,
+  newLaneSimulatorOptionIds,
+  saveSimulatorModelPick,
+  simulatorModelQuestion,
+  type AppleSimulatorModels,
+} from "./applePlanSimulatorLine";
 import { EXPO_NODE_REQUIREMENT } from "../expo/expoNodeRuntime";
 
 const execFileAsync = promisify(execFile);
@@ -179,10 +183,11 @@ export type ApplePlanResolverDeps = {
   readExpoAccount?: (() => { signedIn: boolean; username: string | null } | null) | null;
   /**
    * This Mac's installed simulator runtimes (with the models each runs) and
-   * the model this project's last lane device was made from. Null when it
-   * can't be read (not a Mac, no Xcode): the card then has no simulator line.
+   * the model this project's last lane device was made from, read for the
+   * plan's lane (never a guessed one). Null when it can't be read (not a Mac,
+   * no Xcode): the card then has no simulator line.
    */
-  readSimulatorModels?: (() => Promise<{ runtimes: AppleInstalledRuntime[]; lastDeviceType: string | null } | null>) | null;
+  readSimulatorModels?: ((laneId: string) => Promise<AppleSimulatorModels | null>) | null;
   introspectDynamicConfig?: DynamicExpoConfigIntrospector;
   snapshotFreshMs?: number;
   snapshotMaxStaleMs?: number;
@@ -2164,6 +2169,7 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
   const question = plan.facts.app.stack === "monorepo-multi-target" && plan.options.every((o) => o.id.startsWith("target:"))
     ? "Which app should I work on?"
     : QUESTION_TITLE_BY_INTENT[plan.intent];
+  const simulatorModel = cardSimulatorModel(plan);
   // No note under the question: a reason (a Mac offline, a changed price)
   // lives on its own row, as that row's status and setup steps.
   return {
@@ -2188,16 +2194,8 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
     canRemember: plan.remember.supportsLaneDefault,
     rememberScopeLabel: plan.remember.defaultScope === "lane" ? "Use this next time" : "Use this next time in this project",
     defaultSpendCapMinutes: APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
-    ...(cardSimulatorModel(plan) ? { simulatorModel: cardSimulatorModel(plan)! } : {}),
+    ...(simulatorModel ? { simulatorModel } : {}),
   };
-}
-
-/** The simulator line, for the options of this plan that can still be picked. */
-function cardSimulatorModel(plan: Pick<MobilePlan, "simulatorModel" | "options">): ApplePlanSimulatorModel | null {
-  const line = plan.simulatorModel;
-  if (!line) return null;
-  const optionIds = line.optionIds.filter((id) => plan.options.some((option) => option.id === id && !option.unavailable));
-  return optionIds.length && line.choices.length ? { ...line, optionIds } : null;
 }
 
 /** What the chat says when a remembered choice runs: "Opening on Mac Studio". */
@@ -2231,39 +2229,6 @@ export function buildApplePlanReceiptMetadata(plan: MobilePlan): ApplePlanCardMe
     canRemember: false,
     receipt: [receiptAction(plan.intent, option), model, price].filter(Boolean).join(" · "),
   };
-}
-
-/** Routes that run on this Mac's lane simulator, so make one when the lane has none. */
-const NEW_LANE_SIMULATOR_ROUTES = new Set(["local-mac", "watch-in-mobile"]);
-const NEW_LANE_SIMULATOR_INTENTS = new Set<MobilePlanIntent>(["preview", "test", "my-iphone"]);
-
-/**
- * The simulator line of a plan whose lane has no device yet (a preview or a
- * test here, or streaming to the phone from here): which model the new device
- * would be on this Mac, and the models it can run.
- * `current` is the project's chosen model, else its last-used one, while an
- * installed runtime runs it; null otherwise (the person picks first).
- */
-export function buildApplePlanSimulatorModel(input: {
-  plan: Pick<MobilePlan, "intent" | "options" | "facts">;
-  laneId: string | null;
-  runtimes: readonly AppleInstalledRuntime[];
-  preferredDeviceType: string | null;
-  lastDeviceType: string | null;
-}): ApplePlanSimulatorModel | null {
-  const { plan } = input;
-  if (!NEW_LANE_SIMULATOR_INTENTS.has(plan.intent) || !input.laneId || plan.facts.host.hasLaneSimulator) return null;
-  // Only this Mac's installed models are known here; another Mac's row gets no line.
-  const optionIds = plan.options.filter((option) => NEW_LANE_SIMULATOR_ROUTES.has(option.id) && !option.unavailable).map((option) => option.id);
-  if (!optionIds.length) return null;
-  const all = appleSimulatorModelChoices(input.runtimes, Number.POSITIVE_INFINITY);
-  if (!all.length) return null;
-  const installed = (id: string | null) => (id ? all.find((model) => model.id === id) ?? null : null);
-  const current = installed(input.preferredDeviceType?.trim() || null) ?? installed(input.lastDeviceType?.trim() || null);
-  const choices = all.slice(0, APPLE_PLAN_SIM_MODEL_CHOICES_MAX);
-  // The model a new device would be is always one of the choices.
-  if (current && !choices.some((model) => model.id === current.id)) choices[choices.length - 1] = current;
-  return { optionIds, current, choices };
 }
 
 /* ───────────────────────── Release Readiness From Disk ───────────────────────── */
@@ -2672,8 +2637,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   const appRecordCache = snapshotCache<AscAppRecordLookup>(now, 60_000, 60_000);
   // Never recommend a disconnected phone from a stale-while-revalidate result.
   const physicalCache = snapshotCache<PhysicalSnapshot>(now, 12_000, 12_000);
-  type SimulatorModels = { runtimes: AppleInstalledRuntime[]; lastDeviceType: string | null } | null;
-  const simulatorModelCache = snapshotCache<SimulatorModels>(now, freshMs, maxStaleMs);
+  const simulatorModelCache = snapshotCache<AppleSimulatorModels | null>(now, freshMs, maxStaleMs);
   // Mtime-fingerprinted cache for app-stack detection so warm `daex apple plan` skips repeated monorepo scans
   // while immediately invalidating if manifests, app directories, or Xcode containers change.
   const APP_FACT_CACHE_MAX = 16;
@@ -3219,27 +3183,28 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
 
     // A new lane device on this Mac: which model it would be, and the models
     // the person can pick instead (the card's "Simulator: <model> · Change").
-    const simulatorModel = deps.readSimulatorModels && laneId && !facts.host.hasLaneSimulator
-      && NEW_LANE_SIMULATOR_INTENTS.has(rawArgs.intent) && resolved.options.some((option) => NEW_LANE_SIMULATOR_ROUTES.has(option.id) && !option.unavailable)
-      ? await simulatorModelCache.read("", () => deps.readSimulatorModels!(), null).then((snap) => snap.value
+    const simulatorOptionIds = newLaneSimulatorOptionIds(resolved, laneId);
+    const readSimulatorModels = deps.readSimulatorModels;
+    if (laneId && simulatorOptionIds.length && readSimulatorModels) {
+      const models = (await simulatorModelCache.read("", () => readSimulatorModels(laneId), null)).value;
+      const simulatorModel = models
         ? buildApplePlanSimulatorModel({
-          plan: resolved,
-          laneId,
-          runtimes: snap.value.runtimes,
-          preferredDeviceType: prefState.projectDefaults.sim_model?.value ?? null,
-          lastDeviceType: snap.value.lastDeviceType,
+          optionIds: simulatorOptionIds,
+          runtimes: models.runtimes,
+          preferred: prefState.projectDefaults.sim_model?.value ?? null,
+          last: models.lastDeviceType,
         })
-        : null)
-      : null;
-    if (simulatorModel) {
-      resolved = { ...resolved, simulatorModel };
-      // This project has no model yet and a new device would be made without
-      // a card: ask once, so the person picks the model. Only a request that
-      // can show a card to a person; a headless one runs as before.
-      const autoPick = resolved.mode === "auto" ? resolved.chosen?.optionId ?? null : null;
-      if (!simulatorModel.current && autoPick && simulatorModel.optionIds.includes(autoPick)
-        && rawArgs.ask && interactive && chatSessionId && deps.requestChatInput) {
-        resolved = { ...resolved, mode: "ask", chosen: null, why: "Choose a simulator model for this project, then where to run your app." };
+        : null;
+      if (simulatorModel) {
+        resolved = { ...resolved, simulatorModel };
+        // This project has no model yet and a new device would be made without
+        // a card: ask once, so the person picks the model. Only a request that
+        // can show a card to a person; a headless one runs as before.
+        const autoPick = resolved.mode === "auto" ? resolved.chosen?.optionId ?? null : null;
+        if (!simulatorModel.current && autoPick && simulatorModel.optionIds.includes(autoPick)
+          && rawArgs.ask && interactive && chatSessionId && deps.requestChatInput) {
+          resolved = { ...resolved, mode: "ask", chosen: null, why: "Choose a simulator model for this project, then where to run your app." };
+        }
       }
     }
 
@@ -3457,6 +3422,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     /** The pick's saved choice: written only once the card is accepted, so a Stop saves nothing. */
     const commitChoice: { run: (() => Promise<void>) | null } = { run: null };
     const hasAnySpendOption = card.options.some((opt) => opt.requiresSpendConsent);
+    const simulatorQuestion = simulatorModelQuestion(card);
 
     const questions: NonNullable<Parameters<CardRequestChatInput>[0]["questions"]> = [
       {
@@ -3489,19 +3455,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           }]
         : []),
       // The model a new lane device starts as, for the options the line belongs to.
-      ...(card.simulatorModel
-        ? [{
-            id: APPLE_PLAN_SIM_MODEL_QUESTION_ID,
-            header: "Simulator",
-            question: "Simulator model",
-            allowsFreeform: false,
-            options: card.simulatorModel.choices.map((model) => ({
-              label: model.label,
-              value: model.id,
-              recommended: model.id === card.simulatorModel?.current?.id,
-            })),
-          }]
-        : []),
+      ...(simulatorQuestion ? [simulatorQuestion] : []),
       ...(hasAnySpendOption
         ? [{
             id: APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
@@ -3643,10 +3597,14 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       }
 
       // The model on the card's simulator line is this project's from now on,
-      // whatever "Use this next time" says (that is about the place). Checked
-      // against what the Mac has now; a missing or unknown model saves nothing.
+      // checked against the models this card offered.
       if (card.simulatorModel?.optionIds.includes(found.id)) {
-        await saveSimulatorModel(firstAnswer(answers, APPLE_PLAN_SIM_MODEL_QUESTION_ID).trim());
+        saveSimulatorModelPick({
+          prefs: deps.prefs,
+          projectId: deps.projectId,
+          line: card.simulatorModel,
+          modelId: firstAnswer(answers, APPLE_PLAN_SIM_MODEL_QUESTION_ID),
+        });
       }
       };
     };
@@ -3702,23 +3660,6 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         ...(creditsConfirmed ? { creditsConfirmed: true } : {}),
       },
     };
-  };
-
-  /** Saves the person's model pick as this project's, when this Mac runs it. Never fails the answer. */
-  const saveSimulatorModel = async (modelId: string): Promise<void> => {
-    if (!modelId || !deps.readSimulatorModels) return;
-    try {
-      const models = await deps.readSimulatorModels();
-      const model = appleSimulatorModelChoices(models?.runtimes ?? [], Number.POSITIVE_INFINITY).find((entry) => entry.id === modelId);
-      if (!model) return;
-      deps.prefs.setPreference(
-        { projectId: deps.projectId, laneId: null, slot: "sim_model", value: model.id, label: model.label },
-        { writer: "plan-ask-card" },
-      );
-      simulatorModelCache.clear();
-    } catch {
-      // The pick still runs; the model is asked again next time.
-    }
   };
 
   const invalidateCache = (): void => {

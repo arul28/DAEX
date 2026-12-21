@@ -20,6 +20,7 @@ import { usePaneOffScreen } from "../../lib/parkedSurface";
 import { subscribeToTicker } from "../../lib/ticker";
 import { showToast } from "../app/toast/toastStore";
 import { DEVICE_RAIL_WIDTH } from "../device/DeviceRail";
+import { noteDeviceInput } from "../device/deviceInputSignal";
 import { RecordingPill } from "../shared/RecordingReceipt";
 import { WorkToolPreviewControls } from "../terminals/workToolPreviewControls";
 import { Button } from "../ui/Button";
@@ -559,9 +560,16 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
     writeAppleViewMode(null, next);
   };
 
+  /**
+   * A rail press that reaches the phone (Home, Power off, a switch) is the
+   * person's input on it, as a tap on its glass is (`noteDeviceInput`).
+   */
+  const noteControlInput = () => noteDeviceInput(bodyRef.current);
+
   const switchDevice = async (next: CloudPhoneDevice) => {
     setConfirmSwitch(false);
     if (next === device && !off) return;
+    noteControlInput();
     if (!off) await run("stop");
     await run("start", next);
   };
@@ -637,13 +645,13 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
               recording={recordingSince != null}
               screenshotPending={screenshotPending}
               orientation="portrait"
-              onHome={() => { noteCloudPhoneInput(); frames.home(); }}
+              onHome={() => { noteCloudPhoneInput(); noteControlInput(); frames.home(); }}
               onScreenshot={screenshot}
               onMode={setMode}
               onResetView={() => setViewNonce((nonce) => nonce + 1)}
               onToggleRecording={toggleRecording}
               onSwitchDevice={() => setConfirmSwitch(true)}
-              onPowerOff={() => void run("stop")}
+              onPowerOff={() => { noteControlInput(); void run("stop"); }}
               extraControls={<WorkToolPreviewControls tool="ios" chatSessionId={sessionId} />}
             />
           ) : null}

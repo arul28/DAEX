@@ -71,6 +71,7 @@ import { presetDeviceDrawerGroup } from "../device/deviceDrawerState";
 import { useDeviceMachinePin } from "../apple/useDeviceMachinePin";
 import { WorkToolEmptyLine } from "../terminals/workToolChrome";
 import { BRAND } from "../../../shared/brand";
+import { noteDeviceInput } from "../device/deviceInputSignal";
 
 /** Below this pane width the chips would crowd the picture; the drawer still has every control. */
 const ANDROID_QUICK_CHIPS_MIN_WIDTH = 420;
@@ -180,6 +181,13 @@ function AndroidDevicePaneOnMachine({
   const cloudNoAndroid = cloudComputerWithoutAndroid(cloudBox);
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  /**
+   * A control that sends something to the emulator (a key, a turn, a fold, a
+   * quick chip or Tools drawer command, Power off) is the person's input on
+   * the device, as a tap on its glass is (`noteDeviceInput`). Sent from the
+   * pane's body, not the control: a menu's item sits in a portal outside it.
+   */
+  const noteControlInput = useCallback(() => noteDeviceInput(bodyRef.current), []);
   const [bodyWidth, setBodyWidth] = useState(720);
   const hidden = usePaneOffScreen(bodyRef, { parked: true });
   /** Temporarily wakes a parked pane's stream to satisfy an incoming `ade android render` request. */
@@ -521,12 +529,13 @@ function AndroidDevicePaneOnMachine({
 
   const powerOff = useCallback(() => {
     if (!api) return;
+    noteControlInput();
     forgetStream();
     void api.stop({ laneId }, runtimePinRef.current)
       .then(applyLane)
       .catch((caught: unknown) => setError(describeAndroidError(caught)))
       .finally(() => void readStatus());
-  }, [api, applyLane, forgetStream, laneId, readStatus]);
+  }, [api, applyLane, forgetStream, laneId, noteControlInput, readStatus]);
 
   /**
    * "Keep running": pin the emulator against ADE's idle stop, on the
@@ -573,6 +582,10 @@ function AndroidDevicePaneOnMachine({
     onRotateError: onActionError,
   });
   orientationEventRef.current = setOrientation;
+  const rotateDevice = useCallback((next: DeviceOrientation) => {
+    noteControlInput();
+    rotate(next);
+  }, [noteControlInput, rotate]);
 
   const { screenshot, screenshotPending, storeScreenshots, storeShotsPending } = useAndroidScreenCaptures({
     api,
@@ -582,7 +595,11 @@ function AndroidDevicePaneOnMachine({
     onError: onActionError,
   });
 
-  const pressKey = useCallback((key: AndroidHardwareKey) => input.pressKey(key), [input]);
+  const pressKey = useCallback((key: AndroidHardwareKey) => {
+    // The input hook drops a key while the device takes none.
+    if (androidInputAllowed(paneState)) noteControlInput();
+    input.pressKey(key);
+  }, [input, noteControlInput, paneState]);
 
   /* ── render ────────────────────────────────────────────────────────────── */
 
@@ -617,6 +634,16 @@ function AndroidDevicePaneOnMachine({
   // P3 fold: a foldable's hinge, once it runs.
   const foldable = (bodySpec?.entry?.formFactor ?? bodySpec?.profile?.formFactor) === "foldable";
   const posture = useAndroidPosture({ laneId, enabled: deviceLive && foldable, runtimePinRef, onError: onToolError });
+  const { commit: commitPosture, posture: hinge } = posture;
+  const commitFold = useCallback((angle: number) => {
+    noteControlInput();
+    commitPosture(angle);
+  }, [commitPosture, noteControlInput]);
+  // On a foldable the Play Store shots fold the emulator closed and open, as the fold dock does.
+  const takeStoreScreenshots = useCallback(() => {
+    if (hinge) noteControlInput();
+    storeScreenshots();
+  }, [hinge, noteControlInput, storeScreenshots]);
   const booting = pending != null || laneState !== "booted";
   const bootOnModel = threeD && bodySpec !== null && (paneState === "starting" || (booting && paneState !== "picker"));
   const boot = useAndroidBootScreen({
@@ -875,8 +902,8 @@ function AndroidDevicePaneOnMachine({
                 screenshotPending={screenshotPending}
                 onKey={pressKey}
                 orientation={orientation ?? "portrait"}
-                onOrientation={rotate}
-                onStoreScreenshots={api ? storeScreenshots : undefined}
+                onOrientation={rotateDevice}
+                onStoreScreenshots={api ? takeStoreScreenshots : undefined}
                 storeScreenshotsPending={storeShotsPending}
                 onScreenshot={screenshot}
                 onSwitchDevice={noPicker ? undefined : () => setPickerRequested(true)}
@@ -913,6 +940,7 @@ function AndroidDevicePaneOnMachine({
                     pinRef={runtimePinRef}
                     visible={!hidden}
                     onOpenTools={() => openToolsAt("emulator")}
+                    onDeviceInput={noteControlInput}
                   />
                 ) : null}
                 {deviceLive ? (
@@ -941,7 +969,7 @@ function AndroidDevicePaneOnMachine({
               posture={posture.posture}
               busy={posture.busy}
               onPreview={posture.preview}
-              onCommit={posture.commit}
+              onCommit={commitFold}
             />
           ) : null}
         </div>
@@ -961,6 +989,7 @@ function AndroidDevicePaneOnMachine({
                 remoteMachineName={remoteMachine ? remoteMachineName : null}
                 lanePackages={lane?.device?.adeInstalledPackages}
                 onInsertDraft={onInsertDraft}
+                onDeviceInput={noteControlInput}
               />
             </Suspense>
           </div>

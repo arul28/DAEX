@@ -6,6 +6,7 @@ import {
   type ApplePlanPrefSlot,
   type ApplePlanPrefSource,
   type ApplePlanPreference,
+  type ApplePlanPreferencesResult,
   type ApplePlanWriterKind,
   type AppleSpendConsent,
   type AppleSpendConsentResource,
@@ -108,6 +109,11 @@ function laneScopeOf(laneId: string | null | undefined): string {
 /** Slots kept per project only: a lane id is ignored for them. */
 const PROJECT_ONLY_SLOTS: ReadonlySet<ApplePlanPrefSlot> = new Set<ApplePlanPrefSlot>(["sim_model"]);
 
+/** Where a preference for `slot` is kept: the lane's scope, or the project's ("") for a project-only slot. */
+function laneScopeFor(slot: ApplePlanPrefSlot, laneId: string | null | undefined): string {
+  return PROJECT_ONLY_SLOTS.has(slot) ? "" : laneScopeOf(laneId);
+}
+
 function normalizeProjectId(projectId: string | null | undefined): string {
   const trimmed = typeof projectId === "string" ? projectId.trim() : "";
   return trimmed || "default";
@@ -197,11 +203,7 @@ export function createApplePlanPrefsStore(deps: {
     projectId?: string | null;
     laneId?: string | null;
     chatIosOverride?: string | null;
-  }): {
-    laneDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
-    projectDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
-    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null; price?: string | null }>>;
-  } => {
+  }): Omit<ApplePlanPreferencesResult, "slots"> => {
     const projectId = normalizeProjectId(input.projectId);
     const laneScope = laneScopeOf(input.laneId);
     const projectDefaults = readScope(projectId, "");
@@ -255,7 +257,7 @@ export function createApplePlanPrefsStore(deps: {
       throw new Error("Project database is unavailable; cannot save Apple routing preference.");
     }
     const projectId = normalizeProjectId(input.projectId);
-    const laneScope = PROJECT_ONLY_SLOTS.has(input.slot) ? "" : laneScopeOf(input.laneId);
+    const laneScope = laneScopeFor(input.slot, input.laneId);
     const label = typeof input.label === "string" && input.label.trim() ? input.label.trim() : null;
     const updatedAt = now().toISOString();
     const price = typeof input.price === "string" && input.price.trim() ? input.price.trim() : null;
@@ -295,7 +297,7 @@ export function createApplePlanPrefsStore(deps: {
     }
     if (!deps.db) return { cleared: false };
     const projectId = normalizeProjectId(input.projectId);
-    const laneScope = PROJECT_ONLY_SLOTS.has(input.slot) ? "" : laneScopeOf(input.laneId);
+    const laneScope = laneScopeFor(input.slot, input.laneId);
     deps.db.run(
       "delete from apple_plan_preferences where project_id = ? and lane_scope = ? and slot = ?",
       [projectId, laneScope, input.slot],
@@ -485,9 +487,6 @@ export type ApplePlanPrefsStore = ReturnType<typeof createApplePlanPrefsStore>;
  */
 export function readProjectSimModel(db: ApplePlanPrefsDb | null | undefined, projectId: string | null | undefined): string | null {
   if (!db) return null;
-  try {
-    return createApplePlanPrefsStore({ db }).getPreferences({ projectId }).projectDefaults.sim_model?.value ?? null;
-  } catch {
-    return null;
-  }
+  // A failed read throws: the lane device registry, which asks, falls back and logs it.
+  return createApplePlanPrefsStore({ db }).getPreferences({ projectId }).projectDefaults.sim_model?.value ?? null;
 }

@@ -381,12 +381,18 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   chat's hand and a phone alert; an end lowers it once no other hand-off of the
   chat still waits. A take-over the person made on their own goes back when
   they leave its pane; an agent's hand-off stays theirs until Done. Input
-  the device views forward to a device while the agent uses it (a touch that
-  starts on the screen, a scroll over it, a key it takes, a hinge pinch) takes
-  a quiet hold (`ToolHold.quiet`, from `DEVICE_INPUT_EVENT` in
+  that reaches a device while the agent uses it (a touch that starts on the
+  screen, a scroll over it, a key it takes, a hinge pinch, or a pane control
+  that sends to it: a hardware button, a turn, a fold from the hinge dock or a
+  posture, store screenshots that fold it, Power off, Switch device, a Tools
+  drawer or quick-chip command such as a location, appearance, setting,
+  permission, app launch, opened URL or test run) takes a
+  quiet hold (`ToolHold.quiet`, from `DEVICE_INPUT_EVENT` in
   `device/deviceInputSignal.ts`): refused the same, but no card and no note,
-  and it goes back a minute after the last such input. Turning or zooming the
-  3D body, inspect clicks, and a picture with no live video take nothing.
+  and it goes back a minute after the last such input, each tool on its own
+  countdown. Turning or zooming the 3D body, view and inspect toggles, inspect
+  clicks, screenshots, recordings, and a touch on a picture with no live video
+  take nothing.
 - **Analytics.** `ade_feature_used` `work`/`tool_hold`
   (`toolHoldProductAnalytics.ts`, `docs/logging.md`).
 - **Surfaces.** The chat gets a `tool_handoff` card (`ToolHandoffCard.tsx`,

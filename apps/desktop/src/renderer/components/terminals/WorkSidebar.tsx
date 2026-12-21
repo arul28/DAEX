@@ -25,6 +25,7 @@ import {
 } from "./workToolContextInsertion";
 import { useLanesForPin, usePinTargetsTab } from "../../state/crossMachineLanes";
 import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { useStableBinding } from "../../state/laneMachineRouting";
 import { eventMatchesBinding, getEffectiveBinding } from "../../lib/keybindings";
 import { isChatToolType, isPtyContextInsertableToolType, primarySessionLabel } from "../../lib/sessions";
 import { resolveLaneAccentColor } from "../../../shared/laneColorPalette";
@@ -255,6 +256,12 @@ export function WorkSidebar({
   // Where this chat's devices are now, and what it left elsewhere
   // (`useWorkToolCatalogState`), read on the chat's machine.
   const chatPin = useDeviceMachinePin(runtimePin);
+  // Keyed on the machine: a pin rebuilt for the same machine re-runs nothing
+  // below, a new machine does. A call reads the pin through the ref; a prop
+  // passes the pin held by its key (`useStableBinding`).
+  const runtimePinRef = useRef(runtimePin);
+  runtimePinRef.current = runtimePin;
+  const machinePin = useStableBinding(runtimePin);
   const toolMachines = useToolMachines(runtimePin, active, feedsToolContext.hostPlatform ?? null);
   const catalogState = useWorkToolCatalogState({
     sessionId: panelChatSessionId,
@@ -563,7 +570,7 @@ export function WorkSidebar({
     if (!session || resumingSession) return;
     setResumingSession(true);
     const args = { sessionId: session.id, cols: 100, rows: 30 };
-    const request = withChatPin(runtimePin, (chatPin) => window.ade.pty.resumeSession(args, chatPin));
+    const request = withChatPin(runtimePinRef.current, (chatPin) => window.ade.pty.resumeSession(args, chatPin));
     void request
       .catch((error: unknown) => {
         showToast({
@@ -573,7 +580,7 @@ export function WorkSidebar({
         });
       })
       .finally(() => setResumingSession(false));
-  }, [activeSession, resumingSession, runtimePin]);
+  }, [activeSession, resumingSession]);
 
   const selectFile = useCallback((path: string, mode: LaneDiffMode) => {
     setSelectedPath(path);
@@ -601,7 +608,7 @@ export function WorkSidebar({
     laneRoot,
     activeLane,
     activeSession: activeSession ?? null,
-    runtimePin,
+    runtimePin: machinePin,
     panelSessionId,
     terminalOwnerSessionId: paneOwnerSessionId,
     toolContext,
@@ -650,7 +657,7 @@ export function WorkSidebar({
     pinnedMachineOffline,
     resumeEndedSession,
     resumingSession,
-    runtimePin,
+    machinePin,
     selectCommit,
     selectFile,
     selectedCommit,
@@ -730,6 +737,21 @@ export function WorkSidebar({
   // counts (`DEVICE_INPUT_EVENT`): turning or zooming the 3D body, or a
   // picture with no live video, leaves the agent alone.
   const [toolFrame, setToolFrame] = useState<HTMLDivElement | null>(null);
+  const toolFrameTokenRef = useRef<object | null>(null);
+  const attachToolFrame = useMemo(() => {
+    const token = {};
+    return (node: HTMLDivElement | null) => {
+      // AnimatePresence crossfades tabs so the exiting frame detaches after the
+      // incoming one mounts. Only the current token's frame may clear state.
+      if (node) {
+        toolFrameTokenRef.current = token;
+        setToolFrame(node);
+      } else if (toolFrameTokenRef.current === token) {
+        toolFrameTokenRef.current = null;
+        setToolFrame(null);
+      }
+    };
+  }, [effectiveTool]);
   useEffect(() => {
     const kind = openTile?.kind;
     if (!toolFrame || !openTile || !kind || !panelChatSessionId) return;
@@ -764,7 +786,7 @@ export function WorkSidebar({
     <div className="flex h-full min-h-0 flex-col">
       {panelBar}
       <div
-        ref={setToolFrame}
+        ref={attachToolFrame}
         className="min-h-0 flex-1"
         // The person has it: the tool sits in a frame of its own colour.
         style={openHeld && openTile ? heldFrameStyle(openTile.color) : undefined}
@@ -808,7 +830,7 @@ export function WorkSidebar({
             device={menuDevice}
             laneId={laneId}
             chatSessionId={panelSessionId}
-            runtimePin={runtimePin}
+            runtimePin={machinePin}
             onOpenTool={() => selectTool("ios")}
             onMutated={() => setAppleDeviceRefreshKey((nonce) => nonce + 1)}
           />
@@ -820,14 +842,14 @@ export function WorkSidebar({
             device={androidMenuDevice}
             laneId={laneId}
             chatSessionId={panelSessionId}
-            runtimePin={runtimePin}
+            runtimePin={machinePin}
             onOpenTool={() => selectTool("android")}
             onMutated={() => setAndroidDeviceRefreshKey((nonce) => nonce + 1)}
           />
         ),
       } : {}),
     };
-  }, [androidDevice, appleDevice, laneId, panelSessionId, runtimePin, selectTool]);
+  }, [androidDevice, appleDevice, laneId, machinePin, panelSessionId, selectTool]);
 
   // Escape is scoped to the pane, not the window: a global binding would steal
   // Escape from the composer, from dialogs, and from the browser panel's own

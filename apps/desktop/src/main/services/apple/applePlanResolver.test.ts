@@ -1304,7 +1304,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         ],
         lastDeviceType: null as string | null,
       };
-      let modelAnswer = "com.apple.CoreSimulator.SimDeviceType.iPhone-Gone";
+      let modelAnswer: string | null = "com.apple.CoreSimulator.SimDeviceType.iPhone-Gone";
       const simCards: Array<ReturnType<typeof readApplePlanCard>> = [];
       const receipts: string[] = [];
       const simResolver = createApplePlanResolver({
@@ -1319,7 +1319,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         recordChoiceReceipt: (_chat, receipt) => { receipts.push(receipt.title); },
         requestChatInput: async (req) => {
           simCards.push(readApplePlanCard({ providerMetadata: req.providerMetadata }));
-          const answers = { [APPLE_PLAN_OPTION_QUESTION_ID]: ["local-mac"], [APPLE_PLAN_SIM_MODEL_QUESTION_ID]: [modelAnswer] };
+          const answers = { [APPLE_PLAN_OPTION_QUESTION_ID]: ["local-mac"], ...(modelAnswer ? { [APPLE_PLAN_SIM_MODEL_QUESTION_ID]: [modelAnswer] } : {}) };
           await req.beforeAccept?.(answers);
           return { decision: "accept", answers, responseText: null };
         },
@@ -1333,19 +1333,25 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         choices: [{ id: DUO.identifier, label: "iPhone Duo" }, { id: PRO.identifier, label: "iPhone 18 Pro" }, { id: AIR.identifier, label: "iPad Air" }],
       });
       expect(firstSim.chosen).toMatchObject({ optionId: "local-mac", source: "user-card" });
-      // A model this Mac doesn't run (removed since the card) saves nothing, and asks again.
+      // A model the card never offered saves nothing, and asks again.
       expect(store.getPreferences({ projectId: "proj-sim" }).projectDefaults.sim_model).toBeUndefined();
       // A headless or non-ask run behaves as before.
       expect((await simResolver.plan({ ...simArgs, ask: false })).mode).toBe("auto");
-      modelAnswer = PRO.identifier;
-      // Another chat: this one's pick minutes ago would run again without a card.
-      await simResolver.plan({ ...simArgs, chatSessionId: "chat-sim-b" });
+      // An older client sends no model at all: its pick still runs, and nothing is saved.
+      // (Another chat: this one's pick minutes ago would run again without a card.)
+      modelAnswer = null;
+      const olderClient = await simResolver.plan({ ...simArgs, chatSessionId: "chat-sim-old" });
       expect(simCards).toHaveLength(2);
+      expect(olderClient.chosen).toMatchObject({ optionId: "local-mac", source: "user-card" });
+      expect(store.getPreferences({ projectId: "proj-sim" }).projectDefaults.sim_model).toBeUndefined();
+      modelAnswer = PRO.identifier;
+      await simResolver.plan({ ...simArgs, chatSessionId: "chat-sim-b" });
+      expect(simCards).toHaveLength(3);
       expect(store.getPreferences({ projectId: "proj-sim", laneId: "lane-sim" }).projectDefaults.sim_model)
         .toMatchObject({ value: PRO.identifier, label: "iPhone 18 Pro", laneId: null, updatedBy: "plan-ask-card" });
       // Saved: no card, and the receipt names the model the new device will be.
       const thirdSim = await simResolver.plan({ ...simArgs, chatSessionId: "chat-sim-2" });
-      expect(simCards).toHaveLength(2);
+      expect(simCards).toHaveLength(3);
       expect(thirdSim.simulatorModel?.current).toEqual({ id: PRO.identifier, label: "iPhone 18 Pro" });
       expect(receipts.at(-1)).toBe("Opening on Studio · iPhone 18 Pro");
 

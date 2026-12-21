@@ -93,9 +93,9 @@ struct WorkApplePlanSimulatorModel: Hashable {
   /// The options the line belongs to.
   let optionIds: Set<String>
   /// What a new simulator would be; nil until the person has chosen one for
-  /// this project, and then the main button waits for a pick.
+  /// this project, and then the main button waits for a pick. Always one of `choices`.
   let current: WorkApplePlanSimulatorChoice?
-  /// Already ordered by the brain, at most 40.
+  /// Already ordered by the brain, at most `workApplePlanSimModelChoicesMax`.
   let choices: [WorkApplePlanSimulatorChoice]
 }
 
@@ -138,16 +138,21 @@ private func planSimChoice(_ value: Any?) -> WorkApplePlanSimulatorChoice? {
   return WorkApplePlanSimulatorChoice(id: id, label: label)
 }
 
+/// The most simulator models the line offers (`APPLE_PLAN_SIM_MODEL_CHOICES_MAX`).
+private let workApplePlanSimModelChoicesMax = 40
+
 /// `simulatorModel`, leniently: anything malformed, no options or no choices
-/// means no line, never a lost card. A `current` that isn't `{id, label}`
-/// reads as not chosen yet.
+/// means no line, never a lost card. A `current` that isn't `{id, label}`, or
+/// isn't among the offered choices, reads as not chosen yet, as on desktop.
 private func planSimulatorModel(_ value: Any?) -> WorkApplePlanSimulatorModel? {
   guard let raw = value as? [String: Any] else { return nil }
   let optionIds = Set(((raw["optionIds"] as? [Any]) ?? []).compactMap(planText))
   var seen = Set<String>()
-  let choices = ((raw["choices"] as? [Any]) ?? []).compactMap(planSimChoice).filter { seen.insert($0.id).inserted }
+  let choices = Array(((raw["choices"] as? [Any]) ?? []).compactMap(planSimChoice).filter { seen.insert($0.id).inserted }
+    .prefix(workApplePlanSimModelChoicesMax))
   guard !optionIds.isEmpty, !choices.isEmpty else { return nil }
-  return WorkApplePlanSimulatorModel(optionIds: optionIds, current: planSimChoice(raw["current"]), choices: Array(choices.prefix(40)))
+  let current = planSimChoice(raw["current"]).flatMap { current in choices.contains { $0.id == current.id } ? current : nil }
+  return WorkApplePlanSimulatorModel(optionIds: optionIds, current: current, choices: choices)
 }
 
 /// Parses `providerMetadata.applePlanChoice`, as `readApplePlanCard` does on

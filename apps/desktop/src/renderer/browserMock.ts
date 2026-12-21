@@ -1,5 +1,6 @@
 import { BRAND } from "../shared/brand";
 import { emptyAppStoreConnectStatus } from "../shared/appStoreConnect";
+import { APPLE_PLAN_PREF_SLOTS } from "../shared/applePlan";
 import { projectRecordScope } from "../shared/projectRecord";
 import { DEFAULT_PROVIDER_MACHINE_SETTINGS, type ProviderMachineSettingsSnapshot, type ProviderMachineSettingsUpdate } from "../shared/providerMachineSettings";
 import { createBrowserMockMusic } from "./browserMockMusic";
@@ -13206,7 +13207,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       getPosture: resolvedArg({ supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } as any),
       getDuoModel: resolved({ base64: null, path: null } as any),
       setPlanPreference: resolvedArg(null as any),
-      getPlanPreferences: resolvedArg({ projectDefaults: {} } as any),
+      // `slots` says the brain knows `sim_model`, so Settings shows the Default simulator row.
+      getPlanPreferences: resolvedArg({ projectDefaults: {}, slots: [...APPLE_PLAN_PREF_SLOTS] } as any),
       clearPlanPreference: resolvedArg(null as any),
       duoAppStoreScreenshots: resolvedArg({ shots: [] } as any),
       addDuoSkill: resolvedArg({ skill: "app-resizability", path: "", added: false } as any),

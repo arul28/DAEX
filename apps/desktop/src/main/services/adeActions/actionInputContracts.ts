@@ -1600,25 +1600,25 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     setPlanPreference: {
       publicKeys: ["slot", "value", "laneId", "label", "writer"],
       description: "Save a synced Apple routing preference (user-only: desktop device picker, human question card or Settings; refused to agents).",
-      input: "object { slot: string, value: string, laneId?: string, label?: string, writer?: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
+      input: "object { slot: string, value: string, laneId?: string, label?: string, writer: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     clearPlanPreference: {
-      publicKeys: ["slot", "laneId"],
+      publicKeys: ["slot", "laneId", "writer"],
       description: "Clear a synced Apple routing preference (user-only; refused to agents).",
-      input: "object { slot: string, laneId?: string }",
+      input: "object { slot: string, laneId?: string, writer: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     setSpendConsent: {
-      publicKeys: ["resource", "capMinutesPerDay", "expiresAt", "laneId"],
+      publicKeys: ["resource", "capMinutesPerDay", "expiresAt", "laneId", "writer"],
       description: "Grant a capped, expiring Cloud spend consent for Apple targets (user-only; refused to agents).",
-      input: "object { resource: 'cloud_iphone' | 'cloud_mac', capMinutesPerDay?: number, expiresAt?: string, laneId?: string }",
+      input: "object { resource: 'cloud_iphone' | 'cloud_mac', capMinutesPerDay?: number, expiresAt?: string, laneId?: string, writer: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     clearSpendConsent: {
-      publicKeys: ["resource", "laneId"],
+      publicKeys: ["resource", "laneId", "writer"],
       description: "Revoke a saved Cloud spend consent for Apple targets (user-only; refused to agents).",
-      input: "object { resource: 'cloud_iphone' | 'cloud_mac', laneId?: string }",
+      input: "object { resource: 'cloud_iphone' | 'cloud_mac', laneId?: string, writer: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     listDevices: {

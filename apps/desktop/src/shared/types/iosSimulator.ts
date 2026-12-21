@@ -2320,9 +2320,10 @@ export const APPLE_DEVICE_IS_EXTRA_CODE = "APPLE_DEVICE_IS_EXTRA";
  *
  * Nothing is copied. `runtime` and `deviceType` choose what the device runs;
  * `from` is a short way to say "the same model and runtime as this installed
- * simulator". Defaults: the device type this project used last, on the newest
- * installed iOS runtime that runs it; else the newest iOS runtime and the
- * newest iPhone it supports. See `pickAppleDeviceSpec`.
+ * simulator". Defaults: the model chosen for this project (Settings or the
+ * plan card), else the device type it used last, on the newest installed iOS
+ * runtime that runs it; else the newest iOS runtime and the newest iPhone it
+ * supports. See `pickAppleDeviceSpec`.
  */
 export type AppleDeviceCreateArgs = {
   laneId?: string | null;

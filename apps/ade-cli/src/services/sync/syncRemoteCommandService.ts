@@ -481,7 +481,11 @@ import type { createLaneTemplateService } from "../../../../desktop/src/main/ser
 import type { createPortAllocationService } from "../../../../desktop/src/main/services/lanes/portAllocationService";
 import { buildProviderInstancesDomainService } from "../providerInstances/providerInstancesDomain";
 import { createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/sessionBoardMove";
-import { isApplePlanPrefSlot, isAppleSpendConsentResource } from "../../../../desktop/src/shared/applePlan";
+import {
+  isApplePlanPrefSlot,
+  isAppleSpendConsentResource,
+  type ApplePlanPreferencesResult,
+} from "../../../../desktop/src/shared/applePlan";
 import { revokeAppleSpendGrant } from "../../../../desktop/src/main/services/apple/appleSpendRevocation";
 import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
 import { deriveProjectId } from "../projects/projectRegistry";
@@ -8024,50 +8028,56 @@ function registerCloudPhoneRemoteCommands({ args, register }: RemoteCommandRegis
 function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
   // Always registered (even on Windows/Linux where `appleDeviceService` is null)
   // so Web/remote device-picker picks persist into the synced CRR preference table.
+  const prefsStore = () => createApplePlanPrefsStore({ db: args.db ?? null });
+  const prefsProjectId = () => args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
+  const requirePrefSlotAndWriter = (record: Record<string, unknown>, action: string) => {
+    const slot = record.slot;
+    if (!isApplePlanPrefSlot(slot)) {
+      throw new Error(`${action} requires a valid slot (got ${String(slot)}).`);
+    }
+    const writer = parseHumanWriterKind(record.writer);
+    if (!writer) {
+      throw new Error(`${action} requires a human writer.`);
+    }
+    return { slot, writer };
+  };
   register("apple.clearSpendConsent", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const resource = payload.resource;
     const projectId = args.runtimeProjectId;
     if (!isAppleSpendConsentResource(resource) || !projectId) throw new Error("Unknown project or cloud resource.");
     const laneId = payload.laneId === null ? null : requireString(payload.laneId, "Choose a lane.");
-    const store = createApplePlanPrefsStore({ db: args.db ?? null });
-    return revokeAppleSpendGrant(store, { projectId, laneId, resource }, { writer: "plan-ask-card" });
+    return revokeAppleSpendGrant(prefsStore(), { projectId, laneId, resource }, { writer: "plan-ask-card" });
   });
   register("apple.setPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const record = isRecord(payload) ? payload : {};
-    const slot = record.slot;
-    if (!isApplePlanPrefSlot(slot)) {
-      throw new Error(`apple.setPlanPreference requires a valid slot (got ${String(slot)}).`);
-    }
-    const writer = parseHumanWriterKind(record.writer);
-    if (!writer) {
-      throw new Error("apple.setPlanPreference requires a human writer.");
-    }
+    const { slot, writer } = requirePrefSlotAndWriter(record, "apple.setPlanPreference");
     const value = requireString(record.value, "apple.setPlanPreference requires value.");
     const laneId = asTrimmedString(record.laneId) ?? null;
     const label = asTrimmedString(record.label) ?? null;
-    const projectId = args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
-    const store = createApplePlanPrefsStore({ db: args.db ?? null });
-    return store.setPreference({ projectId, laneId, slot, value, label }, { writer });
+    return prefsStore().setPreference({ projectId: prefsProjectId(), laneId, slot, value, label }, { writer });
   });
-  // Settings › Apple Development's "Default simulator" reads and clears the project's model from a web tab.
-  register("apple.getPlanPreferences", { viewerAllowed: true }, async (payload) => {
-    const record = isRecord(payload) ? payload : {};
-    const projectId = args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
-    return createApplePlanPrefsStore({ db: args.db ?? null }).getPreferences({ projectId, laneId: asTrimmedString(record.laneId) ?? null });
+  // Settings › Apple Development's "Default simulator" reads and clears the
+  // project's model from a web tab. Expose only `sim_model` (never lane
+  // defaults, physical iPhone UDIDs, Apple team IDs, or saved prices).
+  register("apple.getPlanPreferences", { viewerAllowed: true }, async (): Promise<ApplePlanPreferencesResult> => {
+    const prefs = prefsStore().getPreferences({ projectId: prefsProjectId(), laneId: null });
+    const simModel = prefs.projectDefaults.sim_model;
+    const resolvedSimModel = prefs.resolved.sim_model;
+    return {
+      projectDefaults: simModel ? { sim_model: simModel } : {},
+      laneDefaults: {},
+      resolved: resolvedSimModel ? { sim_model: resolvedSimModel } : {},
+      // The slots this remote command exposes, so a newer client can tell an older brain apart.
+      slots: ["sim_model"],
+    };
   });
   register("apple.clearPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const record = isRecord(payload) ? payload : {};
-    const slot = record.slot;
-    if (!isApplePlanPrefSlot(slot)) {
-      throw new Error(`apple.clearPlanPreference requires a valid slot (got ${String(slot)}).`);
+    const { slot, writer } = requirePrefSlotAndWriter(record, "apple.clearPlanPreference");
+    if (slot !== "sim_model" || asTrimmedString(record.laneId) !== null) {
+      throw new Error("apple.clearPlanPreference only clears the project sim_model default.");
     }
-    const writer = parseHumanWriterKind(record.writer);
-    if (!writer) {
-      throw new Error("apple.clearPlanPreference requires a human writer.");
-    }
-    const projectId = args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
-    const store = createApplePlanPrefsStore({ db: args.db ?? null });
-    return store.clearPreference({ projectId, laneId: asTrimmedString(record.laneId) ?? null, slot }, { writer });
+    return prefsStore().clearPreference({ projectId: prefsProjectId(), laneId: null, slot }, { writer });
   });
 
   const service = args.appleDeviceService;

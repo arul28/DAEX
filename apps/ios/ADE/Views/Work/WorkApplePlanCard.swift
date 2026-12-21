@@ -463,67 +463,34 @@ struct WorkApplePlanCard: View {
 
   /// "Apple team: Acme · Change": one team's rows at a time, as on desktop.
   private func teamLine(_ team: WorkApplePlanTeam) -> some View {
-    HStack(spacing: 6) {
-      (Text("Apple team: ").foregroundStyle(WorkApplePlanInk.ink2) + Text(team.label).foregroundStyle(WorkApplePlanInk.ink).bold())
-        .font(font(13))
-        .oneLine()
-      Text("·").font(font(13)).foregroundStyle(WorkApplePlanInk.ink3).accessibilityHidden(true)
-      ADEMenu {
-        ForEach(teams, id: \.id) { option in
-          Button {
-            chooseTeam(option.id)
-          } label: {
-            if option.id == team.id { Label(option.label, systemImage: "checkmark") } else { Text(option.label) }
-          }
-        }
-      } label: {
-        Text("Change")
-          .font(font(13, .semibold))
-          .underline(true, color: WorkApplePlanInk.live)
-          .foregroundStyle(WorkApplePlanInk.live)
-          .fixedSize()
-      }
-      .disabled(locked)
-      .accessibilityLabel("Change Apple team")
-    }
+    WorkApplePlanPickLine(
+      title: "Apple team",
+      chosen: team,
+      choices: teams,
+      subject: "Apple team",
+      font: font(13),
+      linkFont: font(13, .semibold),
+      disabled: locked,
+      onPick: chooseTeam
+    )
   }
 
   /// "Simulator: iPhone 18 Pro · Change", the team line's twin: the model a new
   /// simulator will be. "Simulator: Choose a model" until the project has one.
   private func simulatorLine(_ model: WorkApplePlanSimulatorModel) -> some View {
     let chosen = simChoice(model)
-    return HStack(spacing: 6) {
-      Group {
-        if let chosen {
-          Text("Simulator: ").foregroundStyle(WorkApplePlanInk.ink2) + Text(chosen.label).foregroundStyle(WorkApplePlanInk.ink).bold()
-        } else {
-          Text("Simulator:").foregroundStyle(WorkApplePlanInk.ink2)
-        }
-      }
-      .font(font(13))
-      .oneLine()
-      .accessibilityLabel(chosen.map { "Simulator, \($0.label)" } ?? "Simulator, not chosen yet")
-      if chosen != nil {
-        Text("·").font(font(13)).foregroundStyle(WorkApplePlanInk.ink3).accessibilityHidden(true)
-      }
-      ADEMenu {
-        ForEach(model.choices, id: \.id) { choice in
-          Button {
-            chooseSimModel(choice.id)
-          } label: {
-            if choice.id == chosen?.id { Label(choice.label, systemImage: "checkmark") } else { Text(choice.label) }
-          }
-        }
-      } label: {
-        Text(chosen == nil ? "Choose a model" : "Change")
-          .font(font(13, .semibold))
-          .underline(true, color: WorkApplePlanInk.live)
-          .foregroundStyle(WorkApplePlanInk.live)
-          .fixedSize()
-      }
-      .disabled(locked)
-      .accessibilityLabel(chosen == nil ? "Choose a simulator model" : "Change simulator model")
-    }
+    return WorkApplePlanPickLine(
+      title: "Simulator",
+      chosen: chosen,
+      choices: model.choices,
+      placeholder: "Choose a model",
+      subject: "simulator model",
+      spoken: chosen.map { "Simulator, \($0.label)" } ?? "Simulator, not chosen yet",
+      font: font(13),
+      linkFont: font(13, .semibold),
+      disabled: locked,
+      onPick: chooseSimModel
+    )
   }
 
   private func chooseSimModel(_ id: String) {
@@ -1090,8 +1057,10 @@ struct WorkApplePlanCard: View {
     }
     // The button names the price, so pressing it is the spend consent.
     if spend { answers[WorkApplePlanAnswerKey.spendConfirm] = .string(WorkApplePlanAnswerKey.spendConfirmValue) }
-    // A new simulator's model rides only with the options that make one.
-    if let model = card.simulatorModel, model.optionIds.contains(optionId), let choice = simChoice(model) {
+    // Only send the simulator model when the person picked or changed it on this card,
+    // so confirming an untouched card never overwrites a newer Settings choice.
+    if let model = card.simulatorModel, model.optionIds.contains(optionId),
+       let pickedId = simModelId, let choice = model.choices.first(where: { $0.id == pickedId }) {
       answers[WorkApplePlanAnswerKey.simModel] = .string(choice.id)
     }
     Task {

@@ -97,6 +97,7 @@ import { DEVICE_DRAWER_DOCK_CLASS } from "../device/DeviceToolsDrawerShell";
 import { useDeviceMachinePin } from "./useDeviceMachinePin";
 import { WorkToolEmptyLine } from "../terminals/workToolChrome";
 import { BRAND } from "../../../shared/brand";
+import { noteDeviceInput } from "../device/deviceInputSignal";
 
 /**
  * The Apple device, as the body of the Work tools pane's Apple tab.
@@ -219,6 +220,13 @@ function AppleDevicePaneOnMachine({
   runtimePinRef.current = runtimePin;
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  /**
+   * A control that sends something to the simulator (a button, a turn, a
+   * fold, a Tools drawer command, Power off) is the person's input on the
+   * device, as a tap on its glass is (`noteDeviceInput`). Sent from the pane's
+   * body, not the control: a menu's item sits in a portal outside the pane.
+   */
+  const noteControlInput = useCallback(() => noteDeviceInput(bodyRef.current), []);
 
   const [loadingStage, setLoadingStage] = useState<AppleLoadingStage>("starting");
   const [startError, setStartError] = useState<unknown>(null);
@@ -658,6 +666,7 @@ function AppleDevicePaneOnMachine({
    */
   const powerOff = useCallback(() => {
     if (!deviceUdid) return;
+    noteControlInput();
     void window.ade.iosSimulator
       .deviceStop(
         {
@@ -670,7 +679,7 @@ function AppleDevicePaneOnMachine({
       )
       .then(() => refreshList())
       .catch((cause: unknown) => setError(cause));
-  }, [deviceUdid, ignoreChatOwnership, laneId, refreshList, sessionId]);
+  }, [deviceUdid, ignoreChatOwnership, laneId, noteControlInput, refreshList, sessionId]);
 
   /**
    * "Switch device…" deletes or detaches this lane's device and returns to the
@@ -680,6 +689,7 @@ function AppleDevicePaneOnMachine({
    */
   const switchDevice = useCallback(() => {
     setConfirmSwitch(false);
+    noteControlInput();
     void window.ade.iosSimulator
       .deviceDelete(
         { laneId, chatSessionId: sessionId, force: true, ignoreOwnership: ignoreChatOwnership },
@@ -687,7 +697,7 @@ function AppleDevicePaneOnMachine({
       )
       .then(dropLaneDevice)
       .catch((cause: unknown) => setError(cause));
-  }, [dropLaneDevice, ignoreChatOwnership, laneId, sessionId]);
+  }, [dropLaneDevice, ignoreChatOwnership, laneId, noteControlInput, sessionId]);
 
   /**
    * "Choose another device" on the Off card. The device can be off for
@@ -728,24 +738,18 @@ function AppleDevicePaneOnMachine({
       .finally(() => setScreenshotPending(false));
   }, [deviceUdid, laneId, projectRoot]);
 
-  const pressHome = useCallback(() => {
-    if (!appleInputAllowed(state)) return;
-    void window.ade.iosSimulator
-      .pressButton({ name: "home", laneId, deviceUdid }, runtimePinRef.current)
-      .catch((cause: unknown) => setError(cause));
-  }, [deviceUdid, laneId, state]);
-
   /**
-   * The device's other physical buttons. Same guard and same service call as
-   * Home — `pressButton` dispatches by name, so this is one callback rather
-   * than one per key.
+   * The device's physical buttons, Home included: `pressButton` dispatches by
+   * name, so this is one callback rather than one per key.
    */
   const pressHardwareButton = useCallback((name: AppleHardwareButtonName) => {
     if (!appleInputAllowed(state)) return;
+    noteControlInput();
     void window.ade.iosSimulator
       .pressButton({ name, laneId, deviceUdid }, runtimePinRef.current)
       .catch((cause: unknown) => setError(cause));
-  }, [deviceUdid, laneId, state]);
+  }, [deviceUdid, laneId, noteControlInput, state]);
+  const pressHome = useCallback(() => pressHardwareButton("home"), [pressHardwareButton]);
 
   /* ── the iPhone Duo ─────────────────────────────────────────────────────── */
 
@@ -773,7 +777,7 @@ function AppleDevicePaneOnMachine({
   /** What the simulator reports (its hinge and live panel), and how to fold it. */
   const {
     posture: duoPosture,
-    sendPosture: sendDuoPosture,
+    sendPosture: sendDuoPostureNow,
     sendAngleSoon: sendDuoAngleSoon,
     showPosture: showDuoPosture,
   } = useAppleDuoPosture({
@@ -790,6 +794,11 @@ function AppleDevicePaneOnMachine({
       : reduceAppleDuoState(current, { type: "angle", angle }))),
     onError: (cause) => setError(cause),
   });
+  /** Every fold the pane sends (dock, rail, ⌥[ ⌥]): the pinch's own reaches the device through the 3D view. */
+  const sendDuoPosture: typeof sendDuoPostureNow = (target) => {
+    noteControlInput();
+    sendDuoPostureNow(target);
+  };
 
   /**
    * §V2: rotate TO an orientation, and believe the DEVICE rather than the call.
@@ -810,6 +819,7 @@ function AppleDevicePaneOnMachine({
   const deviceFamily = familyOf(laneDevice);
   const rotateTo = useCallback((next: AppleDeviceOrientation) => {
     if (!appleInputAllowed(state) || !deviceUdid) return;
+    noteControlInput();
     setRotating(true);
     void window.ade.iosSimulator
       .rotate({ orientation: next, laneId, deviceUdid }, runtimePinRef.current)
@@ -850,7 +860,7 @@ function AppleDevicePaneOnMachine({
       })
       .catch((cause: unknown) => setError(cause))
       .finally(() => setRotating(false));
-  }, [deviceFamily, deviceUdid, laneId, showDuoPosture, state]);
+  }, [deviceFamily, deviceUdid, laneId, noteControlInput, showDuoPosture, state]);
 
   const float = useCallback(() => {
     if (!deviceUdid || !laneDevice) return;
@@ -1339,6 +1349,14 @@ function AppleDevicePaneOnMachine({
     : listBannerShown && underlyingError === error && error != null && (error === listError || rawErrorText(error) === rawErrorText(listError))
       ? null
       : underlyingError;
+  // Connected, and no frame on this try: the video never started, it did not stop.
+  const videoNeverArrived = stream.state === "stalled" && stream.url != null && !stream.videoArrived;
+  let videoLostSentence = "Video stopped.";
+  if (videoNeverArrived) {
+    videoLostSentence = videoMachineName
+      ? `Connected to ${videoMachineName}, but no video is arriving.`
+      : "No video is arriving from the simulator.";
+  }
   const strip = stripError != null
     ? (
       <AppleDeviceStatusStrip
@@ -1361,12 +1379,7 @@ function AppleDevicePaneOnMachine({
     : state === "video-lost"
       ? (
         <AppleDeviceNoticeStrip
-          // Connected, and no frame on this try: the video never started, it did not stop.
-          sentence={stream.state === "stalled" && stream.url != null && !stream.videoArrived
-            ? videoMachineName
-              ? `Connected to ${videoMachineName}, but no video is arriving.`
-              : "No video is arriving from the simulator."
-            : "Video stopped."}
+          sentence={videoLostSentence}
           actionLabel="Reconnect"
           onAction={() => stream.reconnect()}
         />
@@ -1481,6 +1494,8 @@ function AppleDevicePaneOnMachine({
               onDuoStance={pickDuoStance}
               onDuoAppStoreShots={() => {
                 showToast({ id: "apple-duo-app-store", tone: "info", title: "Taking App Store screenshots…", message: "Folding the Duo closed, then open." });
+                // It folds the simulator: input on the device, as a fold from the dock is.
+                noteControlInput();
                 void window.ade.iosSimulator
                   .duoAppStoreScreenshots({ laneId, chatSessionId: sessionId }, runtimePinRef.current)
                   .then((result) => showToast({
@@ -1583,6 +1598,7 @@ function AppleDevicePaneOnMachine({
                    what replaces a poll for the recordings this pane makes. */
                 activeRecordingId={recordingActive?.id ?? null}
                 onOpenProof={recordings.openProofArtifact}
+                onDeviceInput={noteControlInput}
               />
             </Suspense>
           </div>

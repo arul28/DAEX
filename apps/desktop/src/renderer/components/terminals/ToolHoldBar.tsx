@@ -48,6 +48,12 @@ export function ToolHoldBar({
   const style = { ["--tool-color" as string]: color } as CSSProperties;
 
   if (phase === "held") {
+    // A touch's hold on a device (`useToolHandoff.touch`) goes back on its
+    // own. A quiet screen hold is the copilot's brake, which does not.
+    const touchHold = hold?.quiet && (hold.kind === "ios" || hold.kind === "android");
+    let reasonLine = `The agent can't touch the ${noun} until you hand it back.`;
+    if (hold?.reason) reasonLine = hold.reason;
+    else if (touchHold) reasonLine = `The agent waits while you use the ${noun}. It goes back a minute after your last touch.`;
     return (
       <div
         className={cn(WORK_TOOL_CHROME_ROW, "h-auto min-h-10 flex-wrap gap-x-2 gap-y-1 px-3 py-1.5")}
@@ -70,13 +76,7 @@ export function ToolHoldBar({
           {holdElapsedText(hold?.takenAt ?? hold?.startedAt, nowMs)}
         </span>
         <span className="min-w-[8rem] flex-1 truncate font-sans text-[12px] text-fg/70" title={hold?.reason ?? undefined}>
-          {hold?.reason
-            ? hold.reason
-            // A touch's hold on a device (`useToolHandoff.touch`) goes back on its
-            // own. A quiet screen hold is the copilot's brake, which does not.
-            : hold?.quiet && (hold.kind === "ios" || hold.kind === "android")
-              ? `The agent waits while you use the ${noun}. It goes back a minute after your last touch.`
-              : `The agent can't touch the ${noun} until you hand it back.`}
+          {reasonLine}
         </span>
         {/* Wraps under the status in a narrow pane; the button never leaves the row. */}
         <div className="flex min-w-0 flex-[1_1_17rem] items-center gap-1.5">

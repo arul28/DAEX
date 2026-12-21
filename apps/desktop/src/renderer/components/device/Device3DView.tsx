@@ -1047,7 +1047,8 @@ export function Device3DView(props: Device3DViewProps) {
         // A caller may take the pinch (the Duo's hinge); otherwise it is the zoom.
         if (!propsRef.current.onPinchScale?.(gestureScale, scale)) {
           next.zoomBy(Math.log(scale / gestureScale));
-        } else if (propsRef.current.interactive) {
+        } else {
+          // A pinch taken folds the device whether or not its glass takes taps.
           noteDeviceInput(target, { continuous: true });
         }
         gestureScale = scale;
