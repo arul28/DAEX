@@ -73,6 +73,26 @@ describe("copied support text", () => {
     expect(scrubSupportText(out)).toBe(out);
   });
 
+  it.each([
+    ["home /Users/Ada Lovelace", "home ~"],
+    ['open "/Users/Ada Lovelace" failed', 'open "~" failed'],
+    ["open '/home/Ada O'Brien' failed", "open '~' failed"],
+    ["read /home/ada maria lovelace/.grok/x failed", "read ~/.grok/x failed"],
+    ["read /Users/Ada\\ Lovelace/.grok (exit 1)", "read ~/.grok (exit 1)"],
+    ["/Users/Ada Lovelace: permission denied", "~: permission denied"],
+    ["/Users/ada is missing", "~ is missing"],
+    ["C:\\Users\\Ada Lovelace not found", "~ not found"],
+    ["copy /home/ada /tmp/x", "copy ~ /tmp/x"],
+    ["token: abcdefgh", "token: [redacted]"],
+    ["token: verified", "token: verified"],
+    ["token: refreshed 3 days ago", "token: refreshed 3 days ago"],
+    ["api key: keychain", "api key: keychain"],
+    ["key: ~/key.pem", "key: ~/key.pem"],
+  ])("ends the removed part at a clear boundary: %s", (text, expected) => {
+    expect(scrubSupportText(text)).toBe(expected);
+    expect(scrubSupportText(expected)).toBe(expected);
+  });
+
   it("drops the half of a secret that a limit left, and keeps text without spaces", () => {
     expect(dropWordAtLimit("my password is gehe\u00efm", 20)).toBe("my password is ");
     expect(dropWordAtLimit("\u62a5\u544a\u9519\u8bef", 4)).toBe("\u62a5\u544a\u9519\u8bef");

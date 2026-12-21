@@ -16,29 +16,35 @@ import { scrubString } from "./sentry/scrub";
 /** The local part is capped at the 64 characters an address may have, so a long run is not rescanned. */
 const EMAIL = /[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 
+/** One character of a folder name; an apostrophe only inside a word (`O'Brien`), else it is a closing quote. */
+const NAME_CHAR = String.raw`(?:[^\\/\s"'\x60<>,;:()\[\]{}=|]|'(?=[A-Za-z]))`;
+/** Words that go on with the sentence after a home folder: `/Users/ada is missing`. */
+const SENTENCE_WORD = "(?:a|an|and|are|as|at|because|but|by|can|cannot|could|did|does|error|exists|exit|failed|for|from|has|in|into|is|it|missing|no|not|of|on|or|to|using|via|was|were|when|which|while|will|with)";
 /**
- * `C:\Users\Ada Lovelace`, any letter case. A Windows account name can hold
- * spaces and nothing marks its end, so up to three more words go with it.
+ * The home folder on every platform: `/Users/ada`, `/home/ada`, `C:\Users\Ada
+ * Lovelace` in any letter case, `/mnt/c/Users/ada`, `\\wsl$\Ubuntu\home\ada`.
+ * An account name can hold spaces (`Ada\ Lovelace` in a shell). It ends at a
+ * separator, a quote, punctuation, a sentence word or the line's end, and after
+ * four words at most: a word that could be either goes with the name.
  */
-const WINDOWS_HOME = /\b[A-Za-z]:([\\/])\1*Users\1+[^\\/\s"'`<>,;:)\]}]+(?: (?![A-Za-z]:)[^\\/\s"'`<>,;:)\]}]+){0,3}/gi;
+const HOME = new RegExp(
+  String.raw`(?:\b[A-Za-z]:[\\/]{1,4}[Uu][Ss][Ee][Rr][Ss]|[\\/]{1,4}(?:Users|home))[\\/]{1,4}${NAME_CHAR}+`
+    + String.raw`(?:\\? (?!${SENTENCE_WORD}\b|[A-Za-z]:[\\/])(?=[\p{L}\d])${NAME_CHAR}+(?=[\\/\s"'\x60<>,;:)\]}]|$)){0,3}`,
+  "gu",
+);
 /**
- * `/Users/ada`, `/home/ada`, `/mnt/c/Users/Ada Lovelace/x`, `\\wsl$\Ubuntu\home\ada`.
- * More words belong to the name only when the path goes on after them.
+ * `token: abcdefgh` and `API key: 4f9a…` in a CLI's own words: a value of 8
+ * characters or more. {@link KEY_STATUS} keeps the status words; a path to a key
+ * file and the name of a variable (`API key: XAI_API_KEY`) stay too.
  */
-const HOME = /[\\/]{1,4}(?:Users|home)[\\/]{1,4}[^\\/\s"'`<>,;:)\]}]+(?:(?: [^\\/\s"'`<>,;:)\]}]+){1,3}(?=[\\/]))?/g;
-/**
- * `token: 4f9a…` and `API key: abcd…` in a CLI's own words: a value of 12
- * characters, or of 8 with a digit. A path to a key file and the name of a
- * variable (`API key: XAI_API_KEY`) stay.
- */
-const LABELLED_KEY = /(\b(?:token|key)["']?[ \t]*[:=][ \t]*["']?)(?!(?:~|\.{1,2}|[a-z]:)?[\\/][\w.-]+[\\/]|\w+_(?:key|token)(?:\s|$))(?:(?=[^\s"',;&]{0,64}\d)[^\s"',;&]{8,}|[^\s"',;&]{12,})/gi;
+const LABELLED_KEY = /(\b(?:token|key)["']?[ \t]*[:=][ \t]*["']?(?:bearer[ \t]+)?)(?!(?:~|\.{1,2}|[a-z]:)[\\/]|[\\/][\w.-]+[\\/]|\w+_(?:key|token)(?:\s|$))[^\s"',;&]{8,}/gi;
 
 /**
  * `XAI_API_KEY: not set`: whether a key is there, never the key. The secret
  * rules would take the word after the colon and leave `[redacted] set`. One
  * group, so a split on it puts these at the odd indexes.
  */
-const KEY_STATUS = /((?:key|token|secret|password|cookie|authorization)[ \t]*[:=][ \t]*(?:not (?:set|found|configured|required)|set|unset|missing|none|ok|valid|invalid|expired|configured|unconfigured|found|present|available|unavailable|authenticated|unauthenticated|yes|no|true|false)(?=[.,;)]?(?:\s|$)))/i;
+const KEY_STATUS = /((?:key|token|secret|password|cookie|authorization)[ \t]*[:=][ \t]*(?:not[ _-](?:set|found|configured|required|available|provided)|set|unset|missing|none|null|ok|(?:in)?valid|expired|expiring|refreshed|refreshing|revoked|rejected|accepted|(?:un)?(?:configured|available|authenticated|verified|detected|supported|known|defined)|found|present|required|optional|provided|enabled|disabled|installed|(?:dis)?connected|stored|loaded|keychain|keyring|environment|yes|no|true|false)(?=[.,;)]?(?:\s|$)))/i;
 
 function scrubSecrets(text: string): string {
   // Command rules first: they read `Authorization: Bearer x` as one value,
@@ -55,7 +61,6 @@ export function scrubSupportText(text: string): string {
     .map((part, index) => (index % 2 === 1 ? part : scrubSecrets(part)))
     .join("")
     .replace(EMAIL, "[email]")
-    .replace(WINDOWS_HOME, "~")
     .replace(HOME, "~");
 }
 
