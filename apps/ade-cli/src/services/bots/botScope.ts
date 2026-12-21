@@ -21,7 +21,7 @@ import path from "node:path";
 import type { AdeRuntime } from "../../bootstrap";
 import type { BufferedEvent } from "../../eventBuffer";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { reportScoutHosted } from "../../../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
+import { reportScoutHosted, reportScoutRecovery } from "../../../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
 import {
   BOT_SETTING_SCOPE,
   botCopyRef,
@@ -474,6 +474,7 @@ export class BotsScope implements BotsScopeHandle {
           sessionId: async () => (await chat.listBotSessions(botId))[0]?.sessionId ?? null,
           logger: this.options.logger,
         }),
+        onRecovery: (outcome) => reportScoutRecovery(runtime.productAnalyticsService, outcome),
         replaceRoutines: (routines) => chat.replaceCtoRoutines(routines, botId),
         ...(link.importConversation
           ? {

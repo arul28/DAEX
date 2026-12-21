@@ -91858,7 +91858,8 @@ export function createAgentChatService(args: {
     const tail = sinceMove && sinceMove.length < 40
       ? carriedText(formatConversationTranscript(sinceMove))
       : buildRecentConversationContext(managed, 40);
-    const items = await listScheduledWork({ sessionId: cto.sessionId }).catch(() => [] as AgentChatScheduledWorkItem[]);
+    // A failed read must never publish an empty set over the account's routines.
+    const items = await listScheduledWork({ sessionId: cto.sessionId });
     const routines = items
       .filter((item) => item.kind === "cron" && item.cron && !item.source && (item.status === "scheduled" || item.status === "paused"))
       .map((item): CtoAccountCopyRoutine => ({
@@ -92088,7 +92089,7 @@ export function createAgentChatService(args: {
 
   /**
    * The routines a moved CTO brought: they replace the ones this machine's CTO
-   * thread had from an earlier stay. False when there is no CTO thread yet.
+   * thread had from an earlier stay. Keep the carried set until every write succeeds.
    */
   const replaceCtoRoutines = async (routines: CtoAccountCopyRoutine[], botId?: string | null): Promise<boolean> => {
     const cto = (await listBotSessions(botId))[0];
@@ -92097,30 +92098,19 @@ export function createAgentChatService(args: {
     for (const item of existing) {
       if (item.kind !== "cron" || item.source || !item.cancellable) continue;
       if (item.status !== "scheduled" && item.status !== "paused") continue;
-      await cancelScheduledWork({ sessionId: cto.sessionId, scheduleId: item.id }).catch((error: unknown) => {
-        logger.warn("agent_chat.cto_routine_cancel_failed", { error: error instanceof Error ? error.message : String(error) });
-      });
+      await cancelScheduledWork({ sessionId: cto.sessionId, scheduleId: item.id });
     }
     for (const routine of routines) {
-      try {
-        const created = await createScheduledWork({
-          sessionId: cto.sessionId,
-          prompt: routine.prompt,
-          cron: routine.cron,
-          recurring: true,
-          ...(routine.reason ? { reason: routine.reason } : {}),
-          ...(routine.timeZone ? { timeZone: routine.timeZone } : {}),
-        }, { check: routine.check ?? null, baseline: false });
-        if (routine.paused) {
-          await setScheduledWorkItemPaused({ sessionId: cto.sessionId, scheduleId: created.item.id, paused: true }).catch((error: unknown) => {
-            logger.warn("agent_chat.cto_routine_pause_failed", { error: error instanceof Error ? error.message : String(error) });
-          });
-        }
-      } catch (error) {
-        logger.warn("agent_chat.cto_routine_restore_failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+      // Persist the paused flag in the first write. A later pause can
+      // fail, leaving a disabled routine armed after a recovery.
+      await createScheduledWork({
+        sessionId: cto.sessionId,
+        prompt: routine.prompt,
+        cron: routine.cron,
+        recurring: true,
+        ...(routine.reason ? { reason: routine.reason } : {}),
+        ...(routine.timeZone ? { timeZone: routine.timeZone } : {}),
+      }, { check: routine.check ?? null, baseline: false, paused: routine.paused === true });
     }
     return true;
   };
@@ -92506,7 +92496,7 @@ export function createAgentChatService(args: {
 
   const createScheduledWork = async (
     args: AgentChatCreateScheduledWorkArgs,
-    internal: { check?: string | null; baseline?: boolean } = {},
+    internal: { check?: string | null; baseline?: boolean; paused?: boolean } = {},
   ): Promise<AgentChatCreateScheduledWorkResult> => {
     await scheduledWorkReady;
     if (!scheduledWorkScheduler) {
@@ -92582,7 +92572,8 @@ export function createAgentChatService(args: {
       fireAt: timing.fireAt,
       createdAt,
       ...(recurringExpires ? { expiresAt: createdAt + claudeRecurringCronTtlMs } : {}),
-      status: "scheduled",
+      status: internal.paused ? "paused" : "scheduled",
+      pausedFlag: internal.paused === true,
       lateFlag: false,
       durable: true,
       ...(check ? { check } : {}),

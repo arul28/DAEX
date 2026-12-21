@@ -64,6 +64,7 @@ const ADOPT_RETRY_ATTEMPTS = 20;
 const HOME_RECHECK_MAX_AGE_MS = 15_000;
 
 type Logger = {
+  error?: (event: string, meta?: Record<string, unknown>) => void;
   info?: (event: string, meta?: Record<string, unknown>) => void;
   warn: (event: string, meta?: Record<string, unknown>) => void;
 };
@@ -208,6 +209,7 @@ export type CtoAccountCopyServiceArgs = {
   /** Is the CTO's thread running anything? A late restore waits for it to settle. */
   threadIsBusy?: () => Promise<boolean>;
   /** How a move here landed, for product analytics (`ctoHomeProductAnalytics.ts`). */
+  onRecovery?: (outcome: "completed" | "failed") => void;
   onMoveLanded?: (outcome: "completed" | "kept" | "failed") => void;
   logger: Logger;
   now?: () => number;
@@ -397,6 +399,20 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   const takenCopyPath = path.join(ctoDir, "account-copy-taken.json");
   const recoveryPath = path.join(ctoDir, "account-copy-recovery.json");
   let recoveryHeld = false;
+  let reportedHold = false;
+  const hold = (cause: "unreadable" | "partial" | "interrupted" | "invalid_work" | "busy"): void => {
+    recoveryHeld = true;
+    if (reportedHold || cause === "busy") return;
+    reportedHold = true;
+    // Only the category leaves this service. The logging bridge groups by
+    // event name and the analytics policy rate limits each outcome.
+    if (cause === "invalid_work" || cause === "interrupted") {
+      logger.error?.("cto.account_copy_recovery_failed", { cause });
+    } else {
+      logger.warn("cto.account_copy_recovery_held", { cause });
+    }
+    args.onRecovery?.("failed");
+  };
   let lastWrittenHash: string | null = null;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let saving: Promise<void> | null = null;
@@ -607,8 +623,17 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       && fs.statSync(path.join(ctoDir, "MEMORY.md")).size > 0) return "partial";
     const missing = expected.some(([name, required]) => required && !present(name));
     const newChat = copy.sourceChat && copy.sourceChat.sessionId !== local.sourceChat?.sessionId;
-    if (!missing && !(newChat && (copy.tail || copy.routines.length))) return null;
-    if (expected.some(([name]) => present(name))) return missing ? "partial" : null;
+    if (copy.undone?.length && !local.undone?.length && present("learning/undone.json")) {
+      const undone = readJson<{ items?: unknown }>(path.join(ctoDir, "learning/undone.json"));
+      if (!Array.isArray(undone?.items) || undone.items.length) return "partial";
+    }
+    if (!missing) {
+      const lostChat = (newChat && (copy.tail || copy.routines.length)) || (copy.tail && !local.tail);
+      if (!lostChat) return null;
+      const taken = readTakenRecord();
+      if (taken?.savedAt === copy.savedAt && sameDevice(taken.ownerDeviceId, copy.ownerDeviceId)) return null;
+    }
+    if (expected.some(([name]) => present(name))) return "partial";
     if (!present(".") || local.routines.length || (copy.sourceChat && !newChat)) return "partial";
     return "empty";
   };
@@ -621,8 +646,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     if (!homeIsHere(home)) return;
     const existing = readCopyRow();
     if (existing.unreadable) {
-      recoveryHeld = true;
-      logger.warn("cto.account_copy_unreadable", { reason });
+      hold("unreadable");
       return;
     }
     if (existing.copy && !sameDevice(existing.copy.ownerDeviceId, self)) {
@@ -646,28 +670,35 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     }
     const local = await build();
     if (!local || disposed || !homeIsHere(readHome()) || me() !== self || args.repoScope() !== scope) return;
-    recoveryHeld = false;
+    if (local.openWork != null) {
+      try {
+        if (!Array.isArray(JSON.parse(local.openWork)?.items)) return hold("invalid_work");
+      } catch {
+        return hold("invalid_work");
+      }
+    }
     if (existing.copy && sameDevice(existing.copy.ownerDeviceId, self)) {
       const loss = memoryLoss(existing.copy, local);
       if (loss) {
+        if (loss === "partial") return hold("partial");
         recoveryHeld = true;
-        if (loss === "partial" || await args.threadIsBusy?.().catch(() => true)
-          || disposed || !homeIsHere(readHome()) || me() !== self || args.repoScope() !== scope
-          || memoryLoss(existing.copy, local) !== loss || readCopyRow().copy?.savedAt !== existing.copy.savedAt) {
-          logger.warn("cto.account_copy_recovery_held", { reason, loss });
-          return;
-        }
+        if (await args.threadIsBusy?.().catch(() => true)) return hold("busy");
+        const current = readCopyRow();
+        if (disposed || !homeIsHere(readHome()) || me() !== self || args.repoScope() !== scope
+          || memoryLoss(existing.copy, local) !== loss || current.revision !== existing.revision
+          || current.copy?.savedAt !== existing.copy.savedAt || current.copy.ownerDeviceId !== existing.copy.ownerDeviceId) return;
         // A failed restore can leave files behind. Keep saves blocked across
         // restarts until the whole restore succeeds, including the conversation.
         if (loss === "conversation") {
           // Retry only the import. Local notes may have changed since the first attempt.
-          if (!(await finishRestore(existing.copy, home))) return;
+          if (!(await finishRestore(existing.copy, home))) return hold("interrupted");
         } else {
           writeJson(recoveryPath, { savedAt: existing.copy.savedAt, owner: self });
-          if (!(await restore(existing.copy, home, null, true))) return;
+          if (!(await restore(existing.copy, home, null, true))) return hold("interrupted");
         }
         fs.rmSync(recoveryPath, { force: true });
-        recoveryHeld = false;
+        recoveryHeld = reportedHold = false;
+        args.onRecovery?.("completed");
         lastWrittenHash = null;
         archiveSync.save(scope, self, home, reason);
         logger.info?.("cto.account_copy_recovered", { reason, savedAt: existing.copy.savedAt });
@@ -675,6 +706,8 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       }
     }
     if (!writeCopyIfChanged(scope, existing, local, reason)) return;
+    if (reportedHold) args.onRecovery?.("completed");
+    recoveryHeld = reportedHold = false;
     archiveSync.save(scope, self, home, reason);
   };
 
@@ -777,9 +810,15 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   const isTakenForCurrentHome = (): boolean => {
     const home = readHome();
     if (!home || !home.deviceId || !homeIsHere(home)) return true;
-    if (takenForMove(home)) return true;
-    const { copy } = readCopyRow();
-    return !copy || sameDevice(copy.ownerDeviceId, me());
+    if (recoveryHeld || !moveInLanded() || fs.existsSync(recoveryPath)) return false;
+    const { copy, unreadable } = readCopyRow();
+    if (unreadable) return false;
+    if (takenForMove(home) || !copy) return true;
+    if (!sameDevice(copy.ownerDeviceId, me())) return false;
+    // Ask the host to await adoption before starting a new introduction.
+    return !(copy.projectNotes && !fs.existsSync(path.join(ctoDir, "MEMORY.md")))
+      && !(copy.rules && !fs.existsSync(path.join(ctoDir, "RULES.md")))
+      && !(copy.openWork && !fs.existsSync(path.join(ctoDir, "open-work.json")));
   };
 
   /**

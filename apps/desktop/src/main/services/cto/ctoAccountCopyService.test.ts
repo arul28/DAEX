@@ -11,6 +11,7 @@ import type { AgentChatFallbackChainInput } from "../../../shared/chatFallbackCh
 import {
   createCtoAccountCopyService,
   decodeCtoAccountCopy,
+  type CtoAccountCopyServiceArgs,
   type CtoAccountCopySettings,
   type CtoAccountCopySources,
   type CtoAccountCopyVault,
@@ -64,7 +65,12 @@ function createAccount() {
 let clock = Date.parse("2026-11-01T09:00:00.000Z");
 const tick = () => (clock += 60_000);
 
-function createMachine(deviceId: string, account: ReturnType<typeof createAccount>, settings?: CtoAccountCopySettings) {
+function createMachine(
+  deviceId: string,
+  account: ReturnType<typeof createAccount>,
+  settings?: CtoAccountCopySettings,
+  recovery?: Pick<CtoAccountCopyServiceArgs, "importConversation" | "onRecovery">,
+) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `ade-cto-copy-${deviceId}-`));
   const adeDir = path.join(root, ".ade");
   fs.mkdirSync(adeDir, { recursive: true });
@@ -81,6 +87,7 @@ function createMachine(deviceId: string, account: ReturnType<typeof createAccoun
     settings: settings ?? account.settingsView(),
     deviceId: () => deviceId,
     deviceName: () => `${deviceId} laptop`,
+    ...recovery,
     ctoState: {
       getIdentity: () => identity,
       updateIdentity: (patch) => { identity = { ...identity, ...patch } as CtoIdentity; },
@@ -135,6 +142,45 @@ describe("ctoAccountCopyService across machines", () => {
     await rebuilt.service.save("turn_ended");
     expect(account.copy()?.projectNotes.trim()).toBe("");
     expect(decodeCtoArchiveCopyIndex(account.value("archive"))?.rows).toBeGreaterThan(0);
+  });
+
+  it("protects partial memory and retries an interrupted conversation without replaying edits", async () => {
+    const account = createAccount();
+    const original = createMachine("device-a", account);
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, homeOn(original.deviceId));
+    original.memory.writeNotes("project", "- Original note");
+    original.sources.sourceChat = { sessionId: "old" };
+    original.sources.tail = "Original tail";
+    await original.service.save("turn_ended");
+    const saved = account.copy();
+
+    const partial = createMachine(original.deviceId, account);
+    partial.memory.writeNotes("project", "- Local changes");
+    partial.sources.sourceChat = { sessionId: "new" };
+    partial.sources.tail = "Introduction";
+    await partial.service.save("session_ready");
+    expect(account.copy()).toEqual(saved);
+    expect(partial.memory.readNotes("project")).toContain("Local changes");
+
+    let ready = false;
+    const outcomes: string[] = [];
+    const rebuilt = createMachine(original.deviceId, account, undefined, {
+      importConversation: async () => {
+        if (!ready) throw new Error("offline");
+        return { outcome: "tail", imported: 1, totalEvents: 1 };
+      },
+      onRecovery: (outcome) => { outcomes.push(outcome); },
+    });
+    await rebuilt.service.save("session_ready");
+    expect(rebuilt.service.isTakenForCurrentHome()).toBe(false);
+    rebuilt.memory.writeNotes("project", "- Edited during outage");
+    await rebuilt.service.save("turn_ended");
+    expect(account.copy()).toEqual(saved);
+    ready = true;
+    await rebuilt.service.save("turn_ended");
+    expect(rebuilt.memory.readNotes("project")).toContain("Edited during outage");
+    expect(rebuilt.service.isTakenForCurrentHome()).toBe(true);
+    expect(outcomes).toEqual(["failed", "completed"]);
   });
 
   it("an archive rebuilt on its own cannot retire a missing chunk even after the settle window", async () => {
