@@ -337,6 +337,13 @@ export interface ExternalSessionImportArgs {
   recover?: boolean;
 }
 
+/**
+ * `missing`: records were left out (older ones at the size cap, or one too
+ * long to read), and the chat has a notice where. `shortened`: every record is
+ * there, but a very long message or tool result shows only its start.
+ */
+export type ExternalSessionHistoryLoss = "missing" | "shortened";
+
 export type ExternalSessionImportResult =
   | { kind: "cli"; sessionId: string; ptyId: string; laneId: string; session?: TerminalSessionSummary }
   | { kind: "chat"; chatSessionId: string; laneId: string; chatSummary: AgentChatSessionSummary;
@@ -347,11 +354,10 @@ export type ExternalSessionImportResult =
         /** What came back, as in {@link ExternalSessionRecovery}. Null when nothing was created. */
         restored: "session" | "history" | null;
         /**
-         * The chat's history is not whole: older messages were left out at the
-         * size cap, or a very long message was shortened. Known only once the
-         * log is read, so a list cannot say it. The chat shows a notice too.
+         * What the chat's history lacks, or null when it is whole. Known only
+         * once the log is read, so a list cannot say it.
          */
-        partial: boolean;
+        partial: ExternalSessionHistoryLoss | null;
         /** The DAEX parent this chat is linked to, for a recovered child. */
         parentSessionId: string | null;
       };

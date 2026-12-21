@@ -91,7 +91,15 @@ export type ExternalSessionDiscoveryArgs = {
    * Antigravity). A null parent finds top-level sessions; a parent id finds
    * its direct children. With `sessionId`, either kind resolves.
    */
-  recovery?: { parentSessionId: string | null } | null;
+  recovery?: {
+    parentSessionId: string | null;
+    /**
+     * Sessions the caller already knows a chat holds. Codex and Antigravity
+     * leave them out before they read the log. Claude keeps them, because a
+     * continuation is known by its older file, but does not count their messages.
+     */
+    isHeld?: (sessionId: string) => boolean;
+  } | null;
   /**
    * Read only the provider's default home (the one `env` names), not the
    * preset, API-key and route homes ADE owns. For a caller that is looking for

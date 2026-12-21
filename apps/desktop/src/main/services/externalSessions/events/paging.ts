@@ -56,6 +56,8 @@ export type JsonlWindow = {
    * after the file has grown.
    */
   readEnd: number;
+  /** The window holds only part of a line longer than itself, so that line is skipped. */
+  skippedLine?: true;
 };
 
 /**
@@ -90,9 +92,11 @@ export async function readJsonlWindow(
     let first = 0;
     if (readStart > 0 || windowStart > 0) {
       const newline = bytes.indexOf(0x0a);
-      // No newline at all: the window is the inside of one oversized line.
-      // Skip it whole so paging still moves backwards.
-      if (newline < 0) return { records: [], offsets: [], start: windowStart, end: windowStart, readEnd: end };
+      // No newline, or only the one that ends the window: the window is part of
+      // one oversized line. Skip it whole so paging still moves backwards.
+      if (newline < 0 || newline === bytes.length - 1) {
+        return { records: [], offsets: [], start: windowStart, end: windowStart, readEnd: end, skippedLine: true };
+      }
       first = newline + 1;
     }
     const lastNewline = bytes.lastIndexOf(0x0a);

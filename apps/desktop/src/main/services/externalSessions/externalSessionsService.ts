@@ -21,6 +21,7 @@ import type {
   ExternalSessionDetailArgs,
   ExternalSessionHome,
   ExternalSessionImportArgs,
+  ExternalSessionHistoryLoss,
   ExternalSessionImportResult,
   ExternalSessionListArgs,
   ExternalSessionProvider,
@@ -70,6 +71,7 @@ import {
   directShellLaunchForCommandLine,
   isAdeContinuityPrompt,
   isAdeProbeSession,
+  MAX_EXTERNAL_SESSION_LIMIT,
   normalizeExternalSessionLimit,
   pathContains,
   realishPath,
@@ -111,7 +113,7 @@ export interface ExternalChatImporter {
   recoverExternalChatSession?(
     args: AgentChatImportExternalSessionArgs,
     source: ExternalChatRecoverySource,
-  ): Promise<AgentChatImportExternalSessionResult & { historyTruncated: boolean }>;
+  ): Promise<AgentChatImportExternalSessionResult & { historyPartial: ExternalSessionHistoryLoss | null }>;
   getSessionSummary?(sessionId: string): Promise<AgentChatSessionSummary | null>;
   /** The provider sessions Recently deleted holds, `removed` ones the person took off that list. */
   listDeletedChatSessionRefs?(): DeletedChatSessionRef[];
@@ -935,19 +937,41 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     const requestedCwd = rawArgs.cwd?.trim()
       ? realishPath(rawArgs.cwd)
       : rawArgs.laneId ? resolveLaneCwd(args.laneService, rawArgs.laneId) : null;
-    const scopeRoots = await projectScopeRoots();
+    const [scopeRoots, imported, { liveHandles, extraPids }] = await Promise.all([projectScopeRoots(), recoveryRefs(), sharedListInputs()]);
+    const adePids = new Set(extraPids);
+    const held = (session: Pick<ExternalSessionDiscoveryRecord, "id" | "provider" | "lineageIds">): boolean =>
+      resolveImportedRef(imported, session).ref != null
+      || handlesForSession(liveHandles, session.provider, session.id).some((handle) => handleIsOwnedByTrackedPty(handle, adePids));
+    // An exact lookup answers for the id it was asked. The children of one
+    // parent stay whole, so the caller sees which already have a chat.
+    const listed = (session: ExternalSessionDiscoveryRecord): boolean => sessionId != null || (
+      (parentSessionId ? true : !held(session) && session.messageCount !== 0)
+      && deletedRefFor(session)?.removed !== true
+      && !isAdeContinuityPrompt(session.preview)
+      && !isAdeContinuityPrompt(session.title)
+      && !isAdeProbeSession(session)
+    );
     const settled = await Promise.all(providers.map(async (provider) => {
       try {
-        return await discoverRecoverableSessions(provider, {
-          homeDir: args.homeDir,
-          env: args.env,
-          projectRoot: args.projectRoot,
-          limit: sessionId ? 1 : Math.max(limit, PROJECT_SCOPE_DISCOVERY_LIMIT),
-          sessionId,
-          scopeRoots,
-          recovery: { parentSessionId },
-          logger: args.logger,
-        });
+        // Most sessions found can be ones a chat holds, so ask for more until
+        // enough are left or the store has no more.
+        for (let ask = sessionId ? 1 : Math.max(limit, PROJECT_SCOPE_DISCOVERY_LIMIT); ; ask = Math.min(ask * 4, MAX_EXTERNAL_SESSION_LIMIT)) {
+          const found = await discoverRecoverableSessions(provider, {
+            homeDir: args.homeDir,
+            env: args.env,
+            projectRoot: args.projectRoot,
+            limit: ask,
+            sessionId,
+            scopeRoots,
+            recovery: {
+              parentSessionId,
+              ...(sessionId || parentSessionId ? {} : { isHeld: (id: string) => held({ provider, id }) }),
+            },
+            logger: args.logger,
+          });
+          const rows = found.map((session) => withCopiedChildIds(session, imported)).filter(listed);
+          if (rows.length >= limit || found.length < ask || sessionId || ask >= MAX_EXTERNAL_SESSION_LIMIT) return rows;
+        }
       } catch (error) {
         args.logger.warn("external_sessions.recovery_discovery_failed", {
           provider,
@@ -957,8 +981,6 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         return [];
       }
     }));
-    const [imported, { liveHandles, extraPids }] = await Promise.all([recoveryRefs(), sharedListInputs()]);
-    const adePids = new Set(extraPids);
     const context = {
       imported,
       liveHandles,
@@ -966,19 +988,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       homeOf: await sharedHomeResolver(),
       requestedCwd,
     };
-    const rows = settled.flat().map((session) => withCopiedChildIds(session, imported));
-    const held = (session: ExternalSessionDiscoveryRecord): boolean => resolveImportedRef(imported, session).ref != null
-      || handlesForSession(liveHandles, session.provider, session.id).some((handle) => handleIsOwnedByTrackedPty(handle, adePids));
-    return rows
-      // An exact lookup answers for the id it was asked. The children of one
-      // parent stay whole, so the caller sees which already have a chat.
-      .filter((session) => sessionId || (
-        (parentSessionId ? true : !held(session) && session.messageCount !== 0)
-        && deletedRefFor(session)?.removed !== true
-        && !isAdeContinuityPrompt(session.preview)
-        && !isAdeContinuityPrompt(session.title)
-        && !isAdeProbeSession(session)
-      ))
+    return settled.flat()
       .map((session) => recoverySummary(session, context))
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
       .slice(0, limit);
@@ -1474,9 +1484,11 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       homeDir: args.homeDir,
       env: args.env,
       projectRoot: args.projectRoot,
-      limit: PROJECT_SCOPE_DISCOVERY_LIMIT,
+      // The holder can be any file of the folder, not only a recent one.
+      limit: MAX_EXTERNAL_SESSION_LIMIT,
       scopeRoots: [record.cwd],
-      recovery: { parentSessionId: null },
+      // Only the ids matter here, so no transcript is read whole.
+      recovery: { parentSessionId: null, isHeld: () => true },
       logger: args.logger,
     });
     const row = rows.find((candidate) => candidate.id === record.id || candidate.lineageIds?.includes(record.id));
@@ -1542,7 +1554,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         recovery: {
           created: false,
           restored: null,
-          partial: false,
+          partial: null,
           parentSessionId: chatSummary.orchestrationParentSessionId ?? null,
         },
       };
@@ -1646,7 +1658,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       recovery: {
         created: true,
         restored: history ? "history" : "session",
-        partial: result.historyTruncated,
+        partial: result.historyPartial,
         parentSessionId: parentChatSessionId,
       },
     };
@@ -1661,7 +1673,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       }
       if (importArgs.target !== "chat") throw new Error("A recovery brings a session back as a chat: use target \"chat\".");
       const sessionId = validateRecoverySessionId(importArgs.provider, importArgs.sessionId);
-      const key = `${importArgs.provider}:${sessionId}`;
+      // One at a time for each provider: two ids can be one conversation (a
+      // Claude continuation, a copied subagent), and only the run itself finds out.
+      const key = importArgs.provider;
       const previous = recovering.get(key) ?? Promise.resolve();
       const run = previous.then(() => runRecovery(importArgs, sessionId));
       const settled = run.catch(() => undefined);

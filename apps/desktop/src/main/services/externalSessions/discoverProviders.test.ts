@@ -377,7 +377,7 @@ describe("external session provider discovery", () => {
     await expect(recover(terminal)).resolves.toEqual([]);
   });
 
-  it("reads a long Antigravity history across every page, and says when a message was shortened", async () => {
+  it("reads a long history across every page, and says what it could not keep whole", async () => {
     const homeDir = path.join(root, "home");
     const sessionId = "55555555-1111-4111-8111-111111111111";
     const load = async (steps: Array<[number, Uint8Array]>, id: string) => {
@@ -395,10 +395,24 @@ describe("external session provider discovery", () => {
     const prompts = Array.from({ length: 4_100 }, (_, index) => `prompt ${index}`);
     const whole = await load(prompts.map(agyUserStep), sessionId);
     expect(whole.texts).toEqual(prompts);
-    expect(whole.truncated).toBe(false);
+    expect(whole.partial).toBeNull();
 
     await expect(load([agyUserStep("x".repeat(40_000))], sessionId.replace("55555555", "66666666")))
-      .resolves.toMatchObject({ truncated: true });
+      .resolves.toMatchObject({ partial: "shortened" });
+
+    // A Claude record longer than the largest read window sits between two prompts.
+    const claudeLog = path.join(root, "long.jsonl");
+    const row = (text: string) => JSON.stringify({ type: "user", uuid: text.slice(0, 8), sessionId, timestamp: "2026-06-01T00:00:00.000Z", message: { role: "user", content: text } });
+    fs.writeFileSync(claudeLog, `${[row("before"), row("y".repeat(17 * 1024 * 1024)), row("after")].join("\n")}\n`);
+    const gap = await loadWholeExternalSessionHistory({
+      provider: "claude",
+      sessionId,
+      chatSessionId: "chat-1",
+      record: { provider: "claude", id: sessionId, cwd: root, title: null, preview: null, messages: null, createdAt: null, updatedAt: null, messageCount: null, sourcePath: claudeLog },
+    });
+    expect(gap.partial).toBe("missing");
+    expect(gap.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : event.type === "system_notice" ? ["notice"] : [])))
+      .toEqual(["notice", "before", "notice", "after"]);
   });
 
   it("scopes Droid session directories before the recent-session cut", async () => {

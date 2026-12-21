@@ -16,8 +16,6 @@ const TOOL_RESULT_CHARS = 16_000;
 const BATCH_BYTES = 4 * 1024 * 1024;
 /** Steps one page scans at most: bookkeeping steps show nothing and must not be read forever. */
 const MAX_SCANNED_STEPS = 2_000;
-/** Ends the message id of the notice after a message that was read only in part. */
-export const CLIPPED_MESSAGE_KEY = ":clipped";
 
 function parsedArgs(args: string): unknown {
   try {
@@ -69,7 +67,7 @@ export function loadAntigravityStorePage(args: {
   maxEvents: number;
   maxBytes: number;
   fallbackBaseMs: number;
-}): (PageCut & { bytesTruncated: boolean }) | null {
+}): (PageCut & { bytesTruncated: boolean; shortened?: true }) | null {
   const end = args.cursor?.end ?? null;
   const chunks: AgentChatEventEnvelope[][] = [];
   let before = end;
@@ -81,6 +79,7 @@ export function loadAntigravityStorePage(args: {
   let scanned = 0;
   let scanLimited = false;
   let readFailed = false;
+  let shortened = false;
   let first = true;
   // Read newest first: a user's message (no time of its own) takes the time
   // of the reply that followed it, else of the dated step before it, so it
@@ -129,6 +128,7 @@ export function loadAntigravityStorePage(args: {
       // `+ idx` keeps steps that share a second in order.
       const timestamp = new Date(at + step.idx).toISOString();
       stepToEvents(step, sink, timestamp);
+      if (sink.out.length && (clipped || (step.kind === "tool" && step.text.length > TOOL_RESULT_CHARS))) shortened = true;
       if (clipped && sink.out.length && (step.kind === "user" || step.kind === "reply" || step.kind === "message")) {
         // Say so: a silently shortened message reads as the whole message.
         sink.push({
@@ -136,7 +136,7 @@ export function loadAntigravityStorePage(args: {
           noticeKind: "info",
           severity: "info",
           message: `This message was longer than ${BRAND.NAME} reads from Antigravity's log; the copy shows its start.`,
-        }, timestamp, `agy:${step.idx}${CLIPPED_MESSAGE_KEY}`);
+        }, timestamp, `agy:${step.idx}:clipped`);
       }
       if (laterAt === null && sink.out.length) undated.push({ chunk: sink.out, idx: step.idx });
       chunks.push(sink.out);
@@ -159,5 +159,5 @@ export function loadAntigravityStorePage(args: {
     windowBytes: null,
   });
   // An import reports any of them, as a JSONL window that starts past 0 does.
-  return { ...cut, bytesTruncated: leftOlder || readFailed };
+  return { ...cut, bytesTruncated: leftOlder || readFailed, ...(shortened ? { shortened: true } : {}) };
 }

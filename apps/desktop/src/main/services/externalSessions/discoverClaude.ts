@@ -405,6 +405,8 @@ export async function discoverClaudeSessions(
       }
       break;
     }
+    // A recovery can go through a project's whole store.
+    if (args.recovery && candidateIndex % 16 === 15) await new Promise<void>((resolve) => setImmediate(resolve));
     const scan = claudeScanRecords(candidate.filePath);
     const jsonl = scan.combined;
     // A recovery wants exactly the rows the normal list hides.
@@ -427,7 +429,7 @@ export async function discoverClaudeSessions(
       preview: firstUserText,
       messages: recentExternalSessionMessagesFromRecords(scan.suffix),
       createdAt,
-      messageCount: countJsonlUserMessagesCheap(candidate.filePath, "claude"),
+      messageCount: args.recovery?.isHeld?.(candidate.id) ? null : countJsonlUserMessagesCheap(candidate.filePath, "claude"),
       filePath: candidate.filePath,
       sourceMtimeMs: candidate.mtimeMs,
     });

@@ -145,7 +145,7 @@ function discoverClaudeChildren(
  */
 export async function discoverRecoverableSessions(
   provider: ExternalSessionProvider,
-  args: ExternalSessionDiscoveryArgs & { recovery: { parentSessionId: string | null } },
+  args: ExternalSessionDiscoveryArgs & { recovery: NonNullable<ExternalSessionDiscoveryArgs["recovery"]> },
 ): Promise<ExternalSessionDiscoveryRecord[]> {
   if (provider === "claude") {
     const child = parseClaudeChildSessionId(args.sessionId);

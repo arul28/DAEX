@@ -203,6 +203,7 @@ async function recoverAntigravitySessions(
   const candidates = listAntigravityCandidates(args, lookupId).sort((left, right) => right.mtimeMs - left.mtimeMs);
   for (const candidate of candidates) {
     if (records.length >= limit) break;
+    if (args.recovery?.isHeld?.(candidate.id)) continue;
     if (!isCached(candidate) && ++reads % READS_PER_YIELD === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const log = cachedLog(candidate);
     const meta = log.meta;

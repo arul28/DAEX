@@ -921,7 +921,7 @@ function codexRecoverySeeds(
     for (const raw of rows) {
       if (seeds.length >= limit) break;
       const row = codexThreadRow(raw);
-      if (!row || !cwdIsInScope(row.cwd, args.scopeRoots)) continue;
+      if (!row || !cwdIsInScope(row.cwd, args.scopeRoots) || args.recovery?.isHeld?.(row.id)) continue;
       const rolloutPath = codexRolloutOnDisk(codexDir, row.rolloutPath);
       const meta = rolloutPath.endsWith(".jsonl.zst") ? null : readCodexSessionMeta(rolloutPath, scratch);
       if (!meta || meta.id !== row.id) {

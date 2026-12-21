@@ -98,6 +98,7 @@ import {
   EXTERNAL_SESSION_PROVIDER_LABELS,
   EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE,
   isExternalSessionProvider,
+  type ExternalSessionHistoryLoss,
 } from "../../../shared/types/externalSessions";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -73758,7 +73759,7 @@ export function createAgentChatService(args: {
   const recoverExternalChatSession = async (
     args: AgentChatImportExternalSessionArgs,
     source: ExternalChatRecoverySource,
-  ): Promise<AgentChatImportExternalSessionResult & { historyTruncated: boolean }> => {
+  ): Promise<AgentChatImportExternalSessionResult & { historyPartial: ExternalSessionHistoryLoss | null }> => {
     const parentSessionId = source.parentChatSessionId;
     if (parentSessionId && !parentSessionReachableHere(parentSessionId)) {
       throw externalChatImportError("EXTERNAL_CHAT_SESSION_INVALID_ARGS", `Parent chat '${parentSessionId}' was not found.`);
@@ -73792,7 +73793,7 @@ export function createAgentChatService(args: {
     return {
       ...result,
       chatSummary: await getSessionSummary(result.chatSessionId) ?? result.chatSummary,
-      historyTruncated: history.truncated,
+      historyPartial: history.partial,
     };
   };
 

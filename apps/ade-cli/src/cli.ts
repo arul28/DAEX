@@ -44423,7 +44423,9 @@ function formatExternalSessions(value: unknown): string {
         ? [
             ["created", recovery.created === true ? "yes" : "no, this chat already holds the session"],
             ["restored", recovery.restored],
-            ["history", recovery.created !== true ? null : recovery.partial === true ? "not whole: see the notice in the chat" : "whole"],
+            ["history", recovery.created !== true ? null : recovery.partial === "missing"
+              ? "not whole: a notice in the chat says what is left out"
+              : recovery.partial === "shortened" ? "every record, but very long ones show only their start" : "whole"],
             ["parent chat", recovery.parentSessionId],
           ] satisfies Array<[string, unknown]>
         : []),

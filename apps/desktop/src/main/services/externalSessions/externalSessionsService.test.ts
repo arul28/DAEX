@@ -729,7 +729,7 @@ describe("recovery of sessions whose chat is gone", () => {
         chatSessionId,
         chatSummary: { ...makeImportedChatSummary(chatSessionId), laneId: "lane-new" },
         providerTargetId: `copy-of-${chatSessionId}`,
-        historyTruncated: false,
+        historyPartial: null,
       };
     });
     const service = createExternalSessionsService({
@@ -737,7 +737,10 @@ describe("recovery of sessions whose chat is gone", () => {
       homeDir,
       env: { HOME: homeDir, ADE_HOME: path.join(root, "ade-home") },
       laneService: {
-        list: () => [{ id: "lane-new", name: "Work", branchRef: "refs/heads/work", color: null, laneType: "worktree", worktreePath: newLaneCwd }],
+        list: () => [
+          { id: "lane-main", name: "Primary", branchRef: "refs/heads/main", color: null, laneType: "primary", worktreePath: projectRoot },
+          { id: "lane-new", name: "Work", branchRef: "refs/heads/work", color: null, laneType: "worktree", worktreePath: newLaneCwd },
+        ],
         getLaneWorktreePath: () => newLaneCwd,
       },
       sessionService: { list: () => chats as never, listClaudeSessionPointers: () => [] },
