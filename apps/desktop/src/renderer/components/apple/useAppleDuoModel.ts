@@ -1,5 +1,6 @@
 import { base64ToBytes } from "../../lib/base64";
 import { observePageVisibility } from "../../lib/pageVisibility";
+import { captureError } from "../../../shared/sentry/capture";
 import { useEffect, useState, type MutableRefObject } from "react";
 import type { Group } from "three";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -39,7 +40,10 @@ function loadFor(key: string, pin: OpenProjectBinding | null): Promise<LoadedDuo
       // while this pane is open.
       return loadDuoModel(bytes.buffer).then(
         (model) => ({ model, retry: false }),
-        () => ({ model: null, retry: false }),
+        (error: unknown) => {
+          captureError(error, { fingerprint: ["apple", "duo_model_parse"], level: "warning", handled: true });
+          return { model: null, retry: false };
+        },
       );
     })().catch(() => ({ model: null, retry: true })).then((loaded) => {
       // Only a model is kept for the window. A miss is asked for again.

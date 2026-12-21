@@ -175,6 +175,8 @@ function followTestCases(output: string): FollowedTests {
   const active: string[] = [];
   const interrupted: FollowedTests["interrupted"] = new Map();
   const completed: FollowedTests["completed"] = new Map();
+  /** From `Test case 'Class/test()' passed on '…'`, which can repeat a framework's own line. */
+  const completedForXcodebuild: FollowedTests["completed"] = new Map();
   let crashLine: string | null = null;
   let restarted = false;
   let diedBetweenTests = false;
@@ -184,8 +186,8 @@ function followTestCases(output: string): FollowedTests {
     active.push(name);
     crashLine = null;
   };
-  const markFinished = (name: string, result: string) => {
-    completed.set(name, result as "passed" | "failed" | "skipped");
+  const markFinished = (name: string, result: string, into = completed) => {
+    into.set(name, result as "passed" | "failed" | "skipped");
     crashLine = null;
     const idx = active.indexOf(name);
     if (idx >= 0) {
@@ -230,12 +232,13 @@ function followTestCases(output: string): FollowedTests {
     }
     match = /Test case '([^']+)' started on /u.exec(line);
     if (match) {
-      markStarted(match[1]!.trim());
+      const name = match[1]!.trim();
+      if (!active.some((each) => sameTest(each, name))) markStarted(name);
       continue;
     }
     match = /Test case '([^']+)' (passed|failed|skipped) on /u.exec(line);
     if (match) {
-      markFinished(match[1]!.trim(), match[2]!);
+      markFinished(match[1]!.trim(), match[2]!, completedForXcodebuild);
       continue;
     }
     match = /Test (?!run\s+started\.$)(?!run with\b)(?!Suite\b)(?!Case ')(?!case (?:'|passing\b))(.+?) started\.$/u.exec(line);
@@ -253,6 +256,8 @@ function followTestCases(output: string): FollowedTests {
       markFinished(formatSwiftTestName(match[1]!), "skipped");
     }
   }
+  const isFollowed = testNameLookup([...completed.keys(), ...interrupted.keys()]);
+  for (const [name, result] of completedForXcodebuild) if (!isFollowed(name)) completed.set(name, result);
   return { lastActive: active.at(-1) ?? null, interrupted, completed, restarted, diedBetweenTests, lastCrashLine: crashLine };
 }
 
@@ -367,7 +372,7 @@ function resultsFromLog(output: string, log: FollowedTests, logged: AppleTestFai
   if (!crashed.size) return { failures: logged, crashedTests: [], total };
   const failures = [...logged];
   for (const [test, line] of crashed) {
-    const own = failures.find((entry) => entry.test === test);
+    const own = failures.find((entry) => sameTest(entry.test, test));
     const message = line ?? PROCESS_ENDED;
     if (own) own.message = `${own.message}\n${message}`;
     else if (failures.length < MAX_FAILURES) failures.push({ test, file: null, line: null, message });
