@@ -303,11 +303,13 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   open-chat ref after an `await` there. Each chat has its own send lock
   (`setChatSending`). A failure after another chat opened puts the text in its
   own chat's draft and shows a toast with **Open chat**.
-- **A failed send never drops words.** When a send is known to have failed, its
-  text, files and context join what was typed or attached since, in the open
-  composer or in the chat's saved draft (`draftTextWithUnsent`,
-  `draftWithUnsent`). A send that may still arrive never joins a newer draft:
-  its toast has **Copy message**.
+- **A failed send never drops words.** Its text, files and context join what
+  was typed or attached since in the open composer (`putSendBackInComposer`);
+  if the message shows up after all, only its own part comes out. A chat that
+  is not open takes it in its saved draft, but it joins a newer draft there
+  only when it never left this device (`keepFailedSendElsewhere`). A send that
+  may still arrive never joins a newer draft. When no draft takes the words, a
+  toast offers **Copy message**.
 - **Stable draft IDs.** Each inline attachment chip carries its draft ID
   (`data-composer-attachment-id`; the path when no ID is known), so removing
   or reordering a file never re-points another chip. Draft snapshots save an

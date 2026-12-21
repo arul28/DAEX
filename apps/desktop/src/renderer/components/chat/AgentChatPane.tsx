@@ -4718,6 +4718,9 @@ type UnsentTextRestoredDetail = {
   /** Parallel to `attachments`; empty when the put-back had none. */
   attachmentDraftIds: string[];
   contextAttachments: AgentChatContextAttachment[];
+  iosContextItems?: IosElementContextItem[];
+  appControlContextItems?: AppControlContextItem[];
+  builtInBrowserContextItems?: BuiltInBrowserContextItem[];
 };
 /**
  * What a send put back in its chat's saved draft when the pane closed before
@@ -7367,11 +7370,25 @@ function AgentChatPaneContent({
     // never touched, even when it holds the same words.
     const putBack = unsent.putBack;
     if (!putBack || unsentReconcileSessionId !== composerSessionId) return;
+    const { joined } = putBack;
+    if (joined) {
+      // It joined a newer draft: only its own part comes out, and only while
+      // the words are exactly as the put-back left them.
+      if (draftStore.get() !== putBack.text || putBack.text === lastUserDraftTextRef.current) return;
+      setDraft(joined.textBefore);
+      const files = subtractSentDraftAttachments(attachmentsRef.current, attachmentDraftIdsRef.current, joined.attachments, joined.attachmentDraftIds);
+      if (files.changed) setAttachmentsWithIds(files.attachments, files.attachmentDraftIds);
+      setContextAttachments((current) => {
+        const context = subtractSentDraftItems(current, joined.contextAttachments, JSON.stringify);
+        return context.changed ? context.next : current;
+      });
+      return;
+    }
     // Words the person typed since are theirs, even when they match.
-    setDraft((current) => (current === putBack.text && current !== lastUserDraftTextRef.current ? putBack.textBefore ?? "" : current));
+    setDraft((current) => (current === putBack.text && current !== lastUserDraftTextRef.current ? "" : current));
     setAttachments((current) => (current === putBack.attachments ? keepEmptyArray(current) : current));
     setContextAttachments((current) => (current === putBack.contextAttachments ? keepEmptyArray(current) : current));
-  }, [composerSessionId, sendArrived, setAttachments, setDraft, unsentNoticeEvents, unsentReconcile, unsentReconcileSessionId]);
+  }, [composerSessionId, draftStore, sendArrived, setAttachments, setAttachmentsWithIds, setDraft, unsentNoticeEvents, unsentReconcile, unsentReconcileSessionId]);
   // Another machine's chat: pinned there, or on the machine this project tab
   // itself is bound to.
   // The notice belongs to the chat that was open when it was raised: another
@@ -15755,16 +15772,16 @@ function AgentChatPaneContent({
   // A pane that closes while a send is still in doubt (its machine dropped,
   // say) stops checking for it. A send that has not shown up goes back in its
   // chat's saved draft, with its attachments and context, so reopening the
-  // chat finds it, unless a newer draft is already there. A send that is known
-  // to have failed (`joinsNewerDraft`) joins that newer draft instead: nothing
-  // else holds its words.
-  const putUnsentSendInSavedDraft = useCallback((storageKey: string, restore: UnsentSendRestore, clientSendId?: string | null, joinsNewerDraft = false) => {
+  // chat finds it, unless a newer draft is already there. A send that never
+  // left (`joinsNewerDraft`) joins that newer draft instead. False when the
+  // draft did not take it.
+  const putUnsentSendInSavedDraft = useCallback((storageKey: string, restore: UnsentSendRestore, clientSendId?: string | null, joinsNewerDraft = false): boolean => {
     // A send a pane already saw in its chat is delivered: its words never go
     // back, or the next Enter sends them a second time.
-    if (isSendDelivered(clientSendId)) return;
+    if (isSendDelivered(clientSendId)) return true;
     const saved = readComposerDraftSnapshot(storageKey, initialNativeControls)
       ?? normalizeStoredComposerDraft({ text: "" }, initialNativeControls);
-    if (!saved) return;
+    if (!saved) return false;
     // A newer draft is never replaced. Content the send itself left behind (the
     // device and browser selections are cleared only on success) is the same
     // content and does not count as newer.
@@ -15779,8 +15796,8 @@ function AgentChatPaneContent({
         && JSON.stringify(saved.appControlContextItems) !== JSON.stringify(restore.appControlContextItems))
       || (saved.builtInBrowserContextItems.length > 0
         && JSON.stringify(saved.builtInBrowserContextItems) !== JSON.stringify(restore.builtInBrowserContextItems));
-    if (hasNewerContent && !joinsNewerDraft) return;
-    writeComposerDraftSnapshot(storageKey, hasNewerContent ? draftWithUnsent(saved, restore) : {
+    if (hasNewerContent && !joinsNewerDraft) return false;
+    const written = writeComposerDraftSnapshot(storageKey, hasNewerContent ? draftWithUnsent(saved, restore) : {
       ...saved,
       text: restore.text,
       attachments: restore.attachments,
@@ -15802,8 +15819,12 @@ function AgentChatPaneContent({
         attachments: restore.attachments,
         attachmentDraftIds: restore.attachmentDraftIds,
         contextAttachments: restore.contextAttachments,
+        iosContextItems: restore.iosContextItems,
+        appControlContextItems: restore.appControlContextItems,
+        builtInBrowserContextItems: restore.builtInBrowserContextItems,
       },
     }));
+    return written;
   }, [initialNativeControls]);
   // Keep the key captured on mic-down even when this pane moves to another
   // machine/chat. Merge into the newest draft without replacing attachments.
@@ -15849,6 +15870,9 @@ function AgentChatPaneContent({
       if (detail.contextAttachments?.length) {
         setContextAttachments((current) => mergeChatContextAttachments(current, detail.contextAttachments!));
       }
+      setIosElementContextItems((current) => mergeComposerItemsById(current, detail.iosContextItems ?? []));
+      setAppControlContextItems((current) => mergeComposerItemsById(current, detail.appControlContextItems ?? []));
+      setBuiltInBrowserContextItems((current) => mergeComposerItemsById(current, detail.builtInBrowserContextItems ?? []));
     };
     window.addEventListener(UNSENT_TEXT_RESTORED_EVENT, onRestored);
     return () => window.removeEventListener(UNSENT_TEXT_RESTORED_EVENT, onRestored);
@@ -21396,12 +21420,15 @@ function AgentChatPaneContent({
     // Until the box lets go of the send, what it holds is that send (perhaps
     // edited since), not a newer draft for a put-back to join.
     let composerReleased = !deferComposerClear;
-    // Puts this send back in the open composer. What the person typed or
-    // attached while it was out stays, and the send joins it. Answers what a
-    // late arrival may take out again: nothing once files joined a newer draft.
-    const putSendBackInComposer = (): NonNullable<ChatNotice["unsent"]>["putBack"] => {
+    // Puts this send back in the open composer and answers what a late arrival
+    // may take out again. What the person typed or attached while it was out
+    // stays: a failed send joins it. One that may still arrive (`inDoubt`)
+    // fills only what is empty, so its content is never sent twice.
+    const putSendBackInComposer = (inDoubt = false): NonNullable<ChatNotice["unsent"]>["putBack"] => {
       const textBefore = draftStore.get();
-      const joinsDraft = composerReleased && (textBefore.trim().length > 0 || attachmentsRef.current.length > 0);
+      const contextBefore = latestComposerDraftSnapshotRef.current?.snapshot.contextAttachments ?? [];
+      const joins = composerReleased && !inDoubt;
+      const joinsDraft = joins && (textBefore.trim().length > 0 || attachmentsRef.current.length > 0 || contextBefore.length > 0);
       if (joinsDraft) {
         mergeRestoredIntoComposer({
           text: draftSnapshot,
@@ -21415,19 +21442,43 @@ function AgentChatPaneContent({
       }
       const putBackItems = <T,>(items: T[], merge: (current: T[], incoming: T[]) => T[]) => (current: T[]): T[] => {
         if (!current.length) return items;
-        return composerReleased ? merge(current, items) : current;
+        return joins ? merge(current, items) : current;
       };
       setContextAttachments(putBackItems(contextAttachmentsSnapshot, mergeChatContextAttachments));
       setIosElementContextItems(putBackItems(iosContextSnapshot, mergeComposerItemsById));
       setAppControlContextItems(putBackItems(appControlContextSnapshot, mergeComposerItemsById));
       setBuiltInBrowserContextItems(putBackItems(builtInBrowserContextSnapshot, mergeComposerItemsById));
-      if (joinsDraft && attachmentsSnapshot.length) return undefined;
       return {
         text: joinsDraft ? draftStore.get() : draftSnapshot,
-        ...(joinsDraft ? { textBefore } : {}),
         attachments: attachmentsSnapshot,
         contextAttachments: contextAttachmentsSnapshot,
+        ...(joinsDraft ? {
+          joined: {
+            textBefore,
+            attachments: attachmentsSnapshot,
+            attachmentDraftIds: attachmentDraftIdsAtSend,
+            contextAttachments: subtractSentDraftItems(contextAttachmentsSnapshot, contextBefore, JSON.stringify).next,
+          },
+        } : {}),
       };
+    };
+    const toastLostMessage = (lostText: string) => showToast({
+      tone: "warning",
+      title: "A message did not send",
+      message: `“${summarizeInlineText(lostText, 80)}” never reached its chat.`,
+      durationMs: 0,
+      actions: [{ label: "Copy message", onClick: () => { void navigator.clipboard?.writeText(lostText).catch(() => undefined); } }],
+      // The person's words stay out of the report; only the fact travels.
+      report: { surface: "chat_send_lost", code: "message_not_delivered" },
+    });
+    // The same for a failure whose chat is not open here: the saved draft of
+    // that chat takes the send. It joins a newer draft there only when it
+    // certainly never reached the chat (`neverLeft`): nothing in this pane
+    // sees it arrive later. Else a toast hands the words back.
+    const keepFailedSendElsewhere = (clientSendId: string | null | undefined, neverLeft: boolean) => {
+      const kept = putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, clientSendId, composerReleased && neverLeft);
+      if (kept || !composerReleased) noteUnsentElsewhere();
+      else toastLostMessage(draftSnapshot.trim() || optimisticDisplayText);
     };
     // A send to a saved chat wakes its sleeping cloud computer first. The pane
     // and the Work row say so until the turn shows live or this submit
@@ -21869,8 +21920,7 @@ function AgentChatPaneContent({
         // not get this chat's words and files: they go back in the sending
         // chat's saved draft instead.
         if (draftStorageKeyAtSend !== composerDraftStorageKeyRef.current) {
-          putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, null, true);
-          noteUnsentElsewhere();
+          keepFailedSendElsewhere(null, true);
           return null;
         }
         putSendBackInComposer();
@@ -21927,8 +21977,8 @@ function AgentChatPaneContent({
       // chat or a newer draft is there.
       if (!paneMountedRef.current) {
         if (!arrivedAnyway) {
-          putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId, composerReleased && !mayStillArrive);
-          if (!mayStillArrive) noteUnsentElsewhere();
+          if (mayStillArrive) putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId);
+          else keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null);
         }
         return null;
       }
@@ -22003,19 +22053,10 @@ function AgentChatPaneContent({
               if (selectedSessionIdRef.current !== pending.sessionId) {
                 putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, pending.clientSendId);
               }
-              const lostText = pending.texts[0] || optimisticDisplayText || "";
-              showToast({
-                tone: "warning",
-                title: "A message did not send",
-                message: `“${summarizeInlineText(lostText, 80)}” never reached its chat.`,
-                durationMs: 0,
-                actions: [{ label: "Copy message", onClick: () => { void navigator.clipboard?.writeText(lostText).catch(() => undefined); } }],
-                // The person's words stay out of the report; only the fact travels.
-                report: { surface: "chat_send_lost", code: "message_not_delivered" },
-              });
+              toastLostMessage(pending.texts[0] || optimisticDisplayText || "");
               return;
             }
-            const putBack = putSendBackInComposer();
+            const putBack = putSendBackInComposer(true);
             setError({
               message: "Message not sent. It is back in the composer.",
               kind: "failure",
@@ -22040,7 +22081,7 @@ function AgentChatPaneContent({
       // first send that created the chat is that chat, not a switch.
       const submittingChatOpen = draftStorageKeyAtSend === composerDraftStorageKeyRef.current
         || (handedOff != null && selectedSessionIdRef.current === handedOff.sessionId);
-      if (!submittingChatOpen && !arrivedAnyway) putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId, composerReleased);
+      if (!submittingChatOpen && !arrivedAnyway) keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null);
       const putBack = submittingChatOpen && !arrivedAnyway ? putSendBackInComposer() : undefined;
       showOutgoing(null);
       inPlaceFirstSendHandoffRef.current = null;
@@ -22053,7 +22094,6 @@ function AgentChatPaneContent({
       if (!submittingChatOpen) {
         // The open chat is another one: this failure is not its news.
         console.warn("[chat] a send failed after another chat was opened", { sessionId: failedChatId, message });
-        if (!arrivedAnyway) noteUnsentElsewhere();
       } else setError(notSent
         ? {
           message: updatingAtSend.updating
