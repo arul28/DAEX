@@ -236,6 +236,10 @@ them in PostHog and update this list in the same branch.
   for `is_internal` people, so DAEX's own accounts are never recorded. Its only
   use; do not repurpose it. The site's per-browser opt-out is
   `?ade_no_replay=1`.
+- **Feature flag `session-replay-ios-disabled`** (not created): the kill switch
+  for replay on iOS only (`SessionReplay.swift`). Create it as true to stop iOS
+  recording and leave desktop, web and site replay on. See
+  `docs/logging.md` › Session replay for when a phone reads it.
 - **Feature flag `surveys-real-users`**: false for `is_internal` people, so
   DAEX's own accounts never see an in-app survey (`surveyService.ts`). Its only
   use. It reads the person property, which the `Analytics reconcile` workflow

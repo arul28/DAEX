@@ -756,6 +756,7 @@ import {
   formatAppleDeviceDelete,
   formatAppleDeviceStart,
   formatAppleDeviceStop,
+  formatAppleShutdown,
   formatAppleInstall,
   formatAppleLease,
   formatAppleTests,
@@ -20450,15 +20451,18 @@ function buildIosSimulatorPlan(
     // enforceable: without it every shutdown looks anonymous and the
     // service can only choose between evicting everyone or no one.
     // `launch` sends it the same way.
-    return iosAction("iOS simulator shutdown", "shutdown", {
-      chatSessionId: claimArgs.chatSessionId,
-      // Same spread as `claim`: a missing flag must omit the key.
-      ...(readFlag(args, ["--force", "-f"]) ? { force: true } : {}),
-      // Parsed for the same reason `claim` parses it: the help and the
-      // docs name this flag, and a spelling we accept but drop is how a
-      // caller ends up reaching for `--force` instead.
-      ...readIgnoreOwnershipArg(args),
-    });
+    return {
+      ...iosAction("iOS simulator shutdown", "shutdown", {
+        chatSessionId: claimArgs.chatSessionId,
+        // Same spread as `claim`: a missing flag must omit the key.
+        ...(readFlag(args, ["--force", "-f"]) ? { force: true } : {}),
+        // Parsed for the same reason `claim` parses it: the help and the
+        // docs name this flag, and a spelling we accept but drop is how a
+        // caller ends up reaching for `--force` instead.
+        ...readIgnoreOwnershipArg(args),
+      }),
+      formatText: formatAppleShutdown,
+    };
   }
   // ---------------------------------------------------------------------
   // Device hub: device sessions, device tools, semantic actions, event log.
@@ -45609,11 +45613,13 @@ function formatAppleDevicePromote(value: unknown): string {
     : result.previousKeptAs === "detached"
       ? `${asString(previous?.name) ?? "The old device"} was detached; it stays installed.`
       : null;
+  const stopped = Array.isArray(result.stopped) ? result.stopped.filter((entry): entry is string => typeof entry === "string") : [];
   return [
     previous
       ? `${name} is now this lane's device.`
       : `${name} is this lane's device.`,
     ...(kept ? [kept] : []),
+    ...(stopped.length ? [`Stopped on the old device first: ${stopped.join(" and ")}.`] : []),
     "daex apple start boots it and streams it.",
     "",
     renderKeyValues(`${BRAND.NAME} Apple device promote`, [

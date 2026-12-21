@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { spawn } from "node:child_process";
-import type { AppleRunTestsArgs, AppleRunTestsResult, AppleTestFailure } from "../../../shared/types/iosSimulator";
+import type { AppleRunTestsArgs, AppleTestFailure } from "../../../shared/types/iosSimulator";
+import type { AppleTestRunOutcome } from "../../../shared/types/appleDeviceStatus";
 import { signalChildProcessTree } from "../shared/utils";
+import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTestSummary";
 
 /**
  * `xcodebuild test` on one lane's device: the argument list, the run, and the
@@ -115,19 +117,60 @@ function unquoteSwiftTestName(name: string): string {
   return name.trim().replace(/^"(.*)"$/u, "$1");
 }
 
+/** xcodebuild's own form, `AlphaTests.testB()`, as a path: `AlphaTests/testB()`. */
+function formatXcodebuildTestName(name: string): string {
+  const [test = "", ...params] = name.trim().split("(");
+  return [test.replace(/\./gu, "/"), ...params].join("(");
+}
+
 /**
- * Returns the last started XCTest or Swift Testing test case that did not print
- * a matching completion line (`passed`, `failed`, or `skipped`), or `null` when
- * every started test completed.
+ * Whether two names mean one test. The log's has the Swift module in front
+ * (`My_AppTests`), the bundle's has the target (`My AppTests`), and
+ * xcodebuild's and Swift Testing's have neither.
  */
-export function parseLastActiveTest(output: string): string | null {
+function sameTest(a: string, b: string): boolean {
+  const [x, y] = [a, b].map((name) => name.replace(/\(\)$/u, "").replace(/[^\p{L}\p{N}_/]/gu, "_")) as [string, string];
+  return x === y || x.endsWith(`/${y}`) || y.endsWith(`/${x}`);
+}
+
+/** Why a test's process died, in its own line: a Swift trap, an exception nobody caught, or a test timeout. */
+const CRASH_LINE_RE = /Fatal error: |\*\*\* Terminating app due to uncaught exception|' exceeded execution time allowance/u;
+const RESTART_RE = /^Restarting after unexpected exit, crash, or test timeout(?: in (.+?))?(?:;|$)/u;
+
+/**
+ * Follows each XCTest or Swift Testing case from its start line to its
+ * completion line (`passed`, `failed`, or `skipped`).
+ *
+ * - `lastActive`: the last test with no completion line, unless its process
+ *   died and xcodebuild started another one.
+ * - `crashed`: each test that was running when a process died and never
+ *   completed later, with the crash's own line when it printed one. Xcode 27
+ *   prints the restart line without the test's name, and a restarted run's
+ *   totals leave these tests out ("Executed 0 tests, with 0 failures").
+ */
+function followTestCases(output: string): {
+  lastActive: string | null;
+  crashed: Map<string, string | null>;
+  completed: Set<string>;
+  restarted: boolean;
+  /** The crash line that nothing followed: the last test's. */
+  lastCrashLine: string | null;
+} {
   const active: string[] = [];
+  const crashed = new Map<string, string | null>();
+  const completed = new Set<string>();
+  let crashLine: string | null = null;
+  let restarted = false;
   const markStarted = (name: string) => {
     const idx = active.indexOf(name);
     if (idx >= 0) active.splice(idx, 1);
     active.push(name);
+    crashLine = null;
   };
   const markFinished = (name: string) => {
+    completed.add(name);
+    crashed.delete(name);
+    crashLine = null;
     const idx = active.indexOf(name);
     if (idx >= 0) {
       active.splice(idx, 1);
@@ -141,7 +184,24 @@ export function parseLastActiveTest(output: string): string | null {
   for (const raw of output.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    let match = /Test Case '([^']+)' started\.$/u.exec(line);
+    let match = RESTART_RE.exec(line);
+    if (match) {
+      restarted = true;
+      const named = match[1] ? formatXcodebuildTestName(match[1]) : null;
+      if (named && !active.some((name) => sameTest(name, named)) && ![...completed].some((name) => sameTest(name, named))) {
+        active.push(named);
+      }
+      for (const name of active) crashed.set(name, crashLine ?? crashed.get(name) ?? null);
+      active.length = 0;
+      crashLine = null;
+      continue;
+    }
+    if (CRASH_LINE_RE.test(line)) {
+      // Printed twice: plain, then with a timestamp and the process name.
+      crashLine ??= line;
+      continue;
+    }
+    match = /Test Case '([^']+)' started\.$/u.exec(line);
     if (match) {
       markStarted(formatXctestCaseName(match[1]!));
       continue;
@@ -176,39 +236,127 @@ export function parseLastActiveTest(output: string): string | null {
       markFinished(unquoteSwiftTestName(match[1]!));
     }
   }
-  return active.length > 0 ? active[active.length - 1]! : null;
+  return { lastActive: active.at(-1) ?? null, crashed, completed, restarted, lastCrashLine: crashLine };
 }
 
-/** Counts, failing tests and the lines that matter, from the whole `xcodebuild` output. */
-export function summarizeXcodebuildTestLog(
-  output: string,
-  run: { timedOut: boolean; timeoutMs: number },
-): {
-  testsExecuted: number | null;
-  testsFailed: number | null;
-  testsSkipped: number | null;
-  lastActiveTest: string | null;
-  summary: string;
-  failures: AppleTestFailure[];
-} {
-  const xctest = xcodebuildTestTotal(output);
-  const swiftTesting = swiftTestingTotal(output);
-  const fallback = !xctest && !swiftTesting ? countLowercaseXcodebuildTestCases(output) : null;
-  const total = xctest || swiftTesting
+/**
+ * Returns the last started XCTest or Swift Testing test case that did not print
+ * a matching completion line (`passed`, `failed`, or `skipped`), or `null` when
+ * every started test completed or its process died and was started again.
+ */
+export function parseLastActiveTest(output: string): string | null {
+  return followTestCases(output).lastActive;
+}
+
+/** The names in xcodebuild's closing `Failing tests:` block, each once. It prints one line for each failed assertion. */
+function failingTestsBlock(output: string): string[] {
+  const block = /^Failing tests:\r?\n((?:[ \t]+\S.*(?:\r?\n|$))+)/mu.exec(output)?.[1] ?? "";
+  return [...new Set(block.split(/\r?\n/).map((line) => formatXcodebuildTestName(line)).filter(Boolean))];
+}
+
+type TestCounts = { executed: number; failed: number; skipped: number };
+type TestFailures = { failures: AppleTestFailure[]; crashedTests: string[] };
+
+/**
+ * The bundle's failures, each with the file, line and message the log has.
+ *
+ * Xcode blames the wrong test at times: when a Swift Testing test takes the
+ * process down, the bundle says "Crash" for the one that failed just before it
+ * too. A test that printed its own completion line did not crash.
+ */
+function failuresFromBundle(bundle: XcresultTestSummary, log: ReturnType<typeof followTestCases>, logged: AppleTestFailure[]): TestFailures {
+  const crashedTests: string[] = [];
+  const failures: AppleTestFailure[] = [];
+  for (const entry of bundle.failures) {
+    const isEntry = (name: string) => name === entry.displayName || sameTest(name, entry.test);
+    const inLog = [...log.crashed].find(([name]) => isEntry(name));
+    const crashed = Boolean(inLog) || (entry.died && ![...log.completed].some(isEntry));
+    if (crashed) crashedTests.push(entry.test);
+    if (failures.length >= MAX_FAILURES) continue;
+    // Two Swift suites can each have a `two()`, and the log does not say
+    // which failed: the message has to agree.
+    const own = logged.find((each) => isEntry(each.test) && (entry.died || each.message.includes(entry.message.split("\n")[0]!)));
+    const messages = [own?.message, crashed || !own ? inLog?.[1] ?? entry.message : null];
+    failures.push({ test: entry.test, file: own?.file ?? null, line: own?.line ?? null, message: messages.filter(Boolean).join("\n") });
+  }
+  return { failures, crashedTests };
+}
+
+/** The failures and the counts of a run that left no readable bundle. */
+function resultsFromLog(output: string, log: ReturnType<typeof followTestCases>, logged: AppleTestFailure[]): TestFailures & { total: TestCounts | null } {
+  const xctest = log.restarted ? countCompletedXctestCases(output) : xcodebuildTestTotal(output);
+  const swiftTesting = log.restarted ? countCompletedSwiftTests(output) : swiftTestingTotal(output);
+  const sum = xctest || swiftTesting
     ? {
       executed: (xctest?.executed ?? 0) + (swiftTesting?.executed ?? 0),
       failed: (xctest?.failed ?? 0) + (swiftTesting?.failed ?? 0),
       skipped: (xctest?.skipped ?? 0) + (swiftTesting?.skipped ?? 0),
     }
-    : fallback && fallback.executed > 0
-      ? fallback
-      : null;
-  const lastActiveTest = parseLastActiveTest(output);
+    : null;
+  const byCase = !sum || (log.restarted && sum.executed === 0) ? countLowercaseXcodebuildTestCases(output) : null;
+  const total = byCase?.executed ? byCase : sum;
+
+  const crashed = new Map(log.crashed);
+  // The closing block can name a failed test that no line above it shows: its
+  // process died, and the restart line is missing or was not recognized.
+  const block = failingTestsBlock(output);
+  const missing = block.length - Math.max(logged.length, total?.failed ?? 0) - crashed.size;
+  if (missing > 0) {
+    const named = [...logged.map((entry) => entry.test), ...crashed.keys()];
+    for (const name of block.filter((each) => !named.some((known) => sameTest(known, each))).slice(-missing)) {
+      crashed.set(log.lastActive && sameTest(log.lastActive, name) ? log.lastActive : name, log.lastCrashLine);
+    }
+  }
+  if (!crashed.size) return { failures: logged, crashedTests: [], total };
+  const failures = [...logged];
+  for (const [test, line] of crashed) {
+    const own = failures.find((entry) => entry.test === test);
+    const message = line ?? "Its process ended before the test finished.";
+    if (own) own.message = `${own.message}\n${message}`;
+    else if (failures.length < MAX_FAILURES) failures.push({ test, file: null, line: null, message });
+  }
+  return {
+    failures,
+    crashedTests: [...crashed.keys()],
+    total: {
+      executed: (total?.executed ?? 0) + crashed.size,
+      failed: (total?.failed ?? 0) + crashed.size,
+      skipped: total?.skipped ?? 0,
+    },
+  };
+}
+
+/**
+ * Counts, failing tests and the lines that matter. The result bundle decides
+ * when there is one. The whole `xcodebuild` output has the place and message
+ * of each failure, and the counts of a run that left no bundle.
+ */
+export function summarizeXcodebuildTestLog(
+  output: string,
+  run: { timedOut: boolean; timeoutMs: number },
+  bundle: XcresultTestSummary | null = null,
+): {
+  testsExecuted: number | null;
+  testsFailed: number | null;
+  testsSkipped: number | null;
+  testsCrashed: number;
+  crashedTests: string[];
+  lastActiveTest: string | null;
+  summary: string;
+  failures: AppleTestFailure[];
+} {
+  const log = followTestCases(output);
+  const logged = xcodebuildTestFailures(output);
+  const { failures, crashedTests, total } = bundle
+    ? { ...failuresFromBundle(bundle, log, logged), total: bundle }
+    : resultsFromLog(output, log, logged);
+  const lastActiveTest = log.lastActive && !crashedTests.some((name) => sameTest(name, log.lastActive!)) ? log.lastActive : null;
   const failingLines = output.split(/\r?\n/).filter((line) => (
     /Test Case .* failed|Test case '.*' failed|: error:|\*\* TEST (FAILED|BUILD FAILED)|\*\* BUILD FAILED|Test .* recorded an issue|Test (?!run with).* failed after|resource fork,\s*Finder information,\s*or similar detritus/i.test(line)
   ));
   const summary = [
     run.timedOut ? `Timed out after ${Math.round(run.timeoutMs / 60_000)} min.` : null,
+    crashedTests.length ? `Crashed (${crashedTests.length}): ${crashedTests.join(", ")}` : null,
     lastActiveTest ? `Last active test (did not finish): ${lastActiveTest}` : null,
     ...failingLines.slice(0, 30),
     failingLines.length ? null : output.trimEnd().split(/\r?\n/).slice(-15).join("\n"),
@@ -217,9 +365,11 @@ export function summarizeXcodebuildTestLog(
     testsExecuted: total?.executed ?? null,
     testsFailed: total?.failed ?? null,
     testsSkipped: total?.skipped ?? null,
+    testsCrashed: crashedTests.length,
+    crashedTests,
     lastActiveTest,
     summary,
-    failures: xcodebuildTestFailures(output),
+    failures,
   };
 }
 
@@ -438,6 +588,7 @@ export function testRunFailureReason(output: string, run: {
   timeoutMs: number;
   testsExecuted: number | null;
   testsFailed: number | null;
+  testsCrashed?: number;
   lastActiveTest?: string | null;
   buildOnly: boolean;
   onlyTesting: readonly string[];
@@ -453,7 +604,9 @@ export function testRunFailureReason(output: string, run: {
     ? ` --only ${only.join(",")} matched no test in the scheme; it takes Target/Class/test (for example MyAppTests/LoginTests/testValid).`
     : "";
   if (run.exitCode !== 0) {
-    if ((run.testsFailed ?? 0) > 0) return `${run.testsFailed} test${run.testsFailed === 1 ? "" : "s"} failed.`;
+    if ((run.testsFailed ?? 0) > 0) {
+      return `${run.testsFailed} test${run.testsFailed === 1 ? "" : "s"} failed${run.testsCrashed ? ` (${run.testsCrashed} crashed)` : ""}.`;
+    }
     if (isCodesignDetritusError(output)) {
       return `codesign failed due to macOS extended attributes (resource fork, Finder information, or similar detritus not allowed). ${CODESIGN_DETRITUS_NEXT_ACTION}`;
     }
@@ -506,7 +659,7 @@ export async function runXcodebuildTests(input: {
   testArgs: Pick<AppleRunTestsArgs, "testPlan" | "onlyTesting" | "skipTesting" | "buildOnly" | "timeoutMs">;
   spawnProcess: typeof spawn;
   platform?: NodeJS.Platform;
-}): Promise<AppleRunTestsResult> {
+}): Promise<AppleTestRunOutcome> {
   const cacheRoot = path.dirname(input.derivedDataPath);
   const resultsDir = path.join(cacheRoot, "test-results");
   const logsDir = path.join(cacheRoot, "test-logs");
@@ -596,13 +749,16 @@ export async function runXcodebuildTests(input: {
     }
   }
   const { exitCode, timedOut, output } = attempt;
-  const summary = summarizeXcodebuildTestLog(output, { timedOut, timeoutMs });
+  const savedBundlePath = fs.existsSync(resultBundlePath) ? resultBundlePath : null;
+  const bundle = savedBundlePath && input.testArgs.buildOnly !== true ? await readXcresultTestSummary(savedBundlePath) : null;
+  const summary = summarizeXcodebuildTestLog(output, { timedOut, timeoutMs }, bundle);
   const reason = testRunFailureReason(output, {
     exitCode,
     timedOut,
     timeoutMs,
     testsExecuted: summary.testsExecuted,
     testsFailed: summary.testsFailed,
+    testsCrashed: summary.testsCrashed,
     lastActiveTest: summary.lastActiveTest,
     buildOnly: input.testArgs.buildOnly === true,
     onlyTesting: input.testArgs.onlyTesting ?? [],
@@ -623,7 +779,7 @@ export async function runXcodebuildTests(input: {
     scheme: input.scheme,
     projectPath: input.projectPath,
     derivedDataPath: input.derivedDataPath,
-    resultBundlePath: fs.existsSync(resultBundlePath) ? resultBundlePath : null,
+    resultBundlePath: savedBundlePath,
     logPath,
     ...summary,
     summary: verdictSummary,

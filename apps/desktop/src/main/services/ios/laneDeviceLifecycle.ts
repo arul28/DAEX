@@ -4,12 +4,12 @@ import type {
   AppleDeviceDeleteResult,
   AppleDeviceDetachArgs,
   AppleDevicePromoteArgs,
-  AppleDevicePromoteResult,
   AppleLaneDevice,
   IosSimulatorEventPayload,
   IosSimulatorShutdownArgs,
   IosSimulatorShutdownResult,
 } from "../../../shared/types";
+import type { AppleDevicePromoteOutcome, AppleLaneBusyReason } from "../../../shared/types/appleDeviceStatus";
 import type { IosDeviceHub } from "./iosDeviceHub";
 import { AppleDeviceAttachedNotDeletableError } from "./appleDeviceErrors";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -63,13 +63,11 @@ export type LaneDeviceLifecycleDeps<R extends LifecycleLaneRuntime> = {
   invalidateStatus: (runtime: R) => void;
   invalidateDeviceList: () => void;
   /**
-   * What the lane's device is busy with right now, as a phrase ("streaming
-   * to the pane", "recording"), or null when nothing would break if it
-   * stopped being the lane's device. `chatSessionId` is the caller: its own
-   * lease is not a reason to refuse it. The Apple service always passes it;
-   * without it only the stream is checked.
+   * Everything the lane's device is busy with right now. `chatSessionId` is
+   * the caller: its own lease is not a reason, and its own automatic
+   * recording is a passive one. The Apple service always passes it.
    */
-  laneDeviceBusyReason?: (runtime: R, device: AppleLaneDevice, chatSessionId: string | null) => string | null;
+  laneDeviceBusyReasons?: (runtime: R, device: AppleLaneDevice, chatSessionId: string | null) => AppleLaneBusyReason[];
   /**
    * Who holds the lease on one of the lane's extra devices, or null when
    * nobody does or the caller (`chatSessionId`) does. A promote moves the
@@ -254,13 +252,20 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
    * An extra cannot stream, record, launch a build or run tests; this is the
    * way to show the user a device that already has the build and the
    * sign-in, without making a new one. In the lane's queue, so a start or
-   * stop cannot interleave. Refused while the old device is in use, before
-   * anything changes. The old device stays installed: an ADE device becomes
-   * an extra in the promoted one's slot (the extra limit is unchanged, and
-   * the cleanup pass would delete a detached ADE device), and an attached
-   * simulator is detached back to the user.
+   * stop cannot interleave.
+   *
+   * Refused, before anything changes, while tests, a build, another holder's
+   * lease or a recording someone wants use the old device. A live view and
+   * the caller's automatic recording end here instead: an open pane starts
+   * the live view again after every stop, so a caller could never clear it.
+   * The pane follows the lane to the promoted device.
+   *
+   * The old device stays installed: an ADE device becomes an extra in the
+   * promoted one's slot (the extra limit is unchanged, and the cleanup pass
+   * would delete a detached ADE device), and an attached simulator is
+   * detached back to the user.
    */
-  const devicePromote = async (promoteArgs: AppleDevicePromoteArgs): Promise<AppleDevicePromoteResult> => {
+  const devicePromote = async (promoteArgs: AppleDevicePromoteArgs): Promise<AppleDevicePromoteOutcome> => {
     deps.assertDarwin();
     const runtime = deps.requireLaneScope(promoteArgs);
     const wanted = promoteArgs.device?.trim();
@@ -288,26 +293,35 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
           "user",
         );
       }
+      const stopped: string[] = [];
       if (current) {
-        const busy = deps.laneDeviceBusyReason
-          ? deps.laneDeviceBusyReason(runtime, current, promoteArgs.chatSessionId ?? null)
-          : runtime.streamStatus.running && runtime.streamStatus.deviceUdid === current.udid
-            ? "streaming its live view"
-            : null;
-        if (busy) {
+        /** The passive activity on the old device; throws with every other reason. */
+        const passiveActivity = (): AppleLaneBusyReason[] => {
+          const reasons = deps.laneDeviceBusyReasons?.(runtime, current, promoteArgs.chatSessionId ?? null) ?? [];
+          const conflicts = reasons.filter((entry) => !entry.passive);
+          if (!conflicts.length) return reasons;
           throw new AdeExpectedError(
-            `${APPLE_LANE_DEVICE_BUSY_CODE}: the lane's device ${current.name} is ${busy}, so it cannot hand over to `
-            + `${extra.name} now. Finish or stop that first (stream-stop, record-stop, wait for the test, or have the lease's `
-            + "holder run daex apple lease release --token <t>), then run device-promote again.",
+            `${APPLE_LANE_DEVICE_BUSY_CODE}: the lane's device ${current.name} is in use, so it cannot hand over to ${extra.name} now. `
+            + conflicts.map((entry) => `It is ${entry.reason}. ${entry.nextAction}. `).join("")
+            + "Then run device-promote again.",
             "user",
           );
-        }
+        };
+        const passive = passiveActivity();
         deps.assertSessionOwner(runtime, {
           chatSessionId: promoteArgs.chatSessionId,
           ignoreOwnership: promoteArgs.ignoreOwnership,
         });
+        if (passive.some((entry) => entry.kind === "recording")) {
+          await deps.stopDeviceRecording(current.udid, "released");
+          stopped.push("this chat's automatic recording");
+          // Finishing a video takes seconds, and a launch or a test does not
+          // wait in this queue: one that began meanwhile keeps the device.
+          passiveActivity();
+        }
+        if (passive.some((entry) => entry.kind === "stream")) stopped.push("the live view");
       }
-      let previousKeptAs: AppleDevicePromoteResult["previousKeptAs"] = null;
+      let previousKeptAs: AppleDevicePromoteOutcome["previousKeptAs"] = null;
       if (current && !isAdeOwnedLaneDevice(current.origin)) {
         // The user's simulator: it goes back to them, still installed.
         await detachStep(runtime, promoteArgs.agentCaller);
@@ -322,6 +336,11 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
       if (!swapped) {
         throw new AdeExpectedError(`${extra.name} stopped being one of this lane's extra devices. Run device-list and try again.`, "user");
       }
+      // A viewer that dialled again between the stop and the swap opened the
+      // old device's live view. Stopped, it dials the lane's device now.
+      if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid !== swapped.device.udid) {
+        await deps.stopRuntimeStream(runtime);
+      }
       deps.invalidateDeviceList();
       deps.invalidateStatus(runtime);
       deps.emit({ type: "apple.device.state", laneId: runtime.key, udid: swapped.device.udid, phase: "released" });
@@ -330,9 +349,10 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
         udid: swapped.device.udid,
         previousUdid: current?.udid ?? null,
         previousKeptAs,
+        stopped,
         by: promoteArgs.agentCaller === true ? "agent" : "user",
       });
-      return { device: swapped.device, previous: current ?? null, previousKeptAs };
+      return { device: swapped.device, previous: current ?? null, previousKeptAs, ...(stopped.length ? { stopped } : {}) };
     });
   };
 

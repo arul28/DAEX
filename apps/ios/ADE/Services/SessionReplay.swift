@@ -1,6 +1,7 @@
 import Foundation
 import PostHog
 import SwiftUI
+import UIKit
 
 /// PostHog mobile session replay. App target only: keep PostHog out of
 /// `ADE/Shared`, `ADEWidgets` and `ADEClip`.
@@ -17,20 +18,38 @@ import SwiftUI
 /// no replay. Developer builds stay silent unless `ADE_POSTHOG_REPLAY_DEV=1`.
 /// Who is recorded is the project's call: recording is linked to the
 /// `session-replay-real-users` flag, false for ADE team accounts. The SDK is
-/// set up with replay off and recording starts only after a fresh `/flags`
-/// answer for the distinct id the product events use says true: the SDK's
-/// own start reads its disk cache, which can belong to an earlier identity,
-/// and would record an opening window before PostHog answered.
+/// set up with replay off and recording starts only after a `/flags` answer
+/// for the distinct id the product events use says true: the SDK's own start
+/// reads its disk cache, which can belong to an earlier identity, and would
+/// record an opening window before PostHog answered.
+///
+/// It records only while the app is active. The SDK draws a frame 25 ms after
+/// it decides to, and checks then that it still records but not that the app
+/// is still active; SwiftUI traps when its layers are drawn in the background
+/// (ADE-IOS-3R).
 enum SessionReplay {
-  /// The project's linked flag. Bootstrapped false so a cached `true` from
-  /// another identity is never read.
+  /// The project's linked flag, shared with the desktop and web recorders.
   static let linkedFlagKey = "session-replay-real-users"
+  /// Turns replay off on iOS only. Recording needs this flag to be off or
+  /// absent, so it exists in PostHog only while it is needed.
+  static let killSwitchFlagKey = "session-replay-ios-disabled"
+  /// How long one `/flags` answer serves later activations. Control Center
+  /// and Face ID deactivate the app too, and a request for each would use up
+  /// the project's flag quota. It is also how late the kill switch can be.
+  static let answerLifetime: Duration = .seconds(30 * 60)
   /// Long enough to stay off the cold-start path.
   static let startDelay: Duration = .seconds(3)
 
   private static let lock = NSLock()
   private static var didSetup = false
   private static var didSchedule = false
+
+  /// False from the start of `willResignActive`, where `applicationState`
+  /// still reads active.
+  @MainActor private static var isAppActive = false
+  /// PostHog's last answer, and whom it was about.
+  @MainActor private static var answer: (distinctId: String, allowed: Bool, at: ContinuousClock.Instant)?
+  @MainActor private static var lastFlagsLoadFailed = false
 
   /// Sets replay up once, `startDelay` after launch. Call after the account
   /// has been reconciled, so the first `/flags` request names the right person.
@@ -67,22 +86,59 @@ enum SessionReplay {
     startIfFlagAllows()
   }
 
-  /// Asks PostHog for this distinct id's flags, then records only on a true
-  /// linked flag. A failed request leaves the bootstrapped `false`.
+  /// Records only while the app is active, on a true linked flag with the
+  /// kill switch off. Asks PostHog for this distinct id's flags unless it
+  /// answered lately. A failed request records nothing: the SDK would serve
+  /// the flags it has on disk.
   @MainActor
   private static func startIfFlagAllows() {
     let sdk = PostHogSDK.shared
     let requestedFor = sdk.getDistinctId()
+    guard isAppActive, ProductAnalytics.shared.currentDistinctId() == requestedFor else { return }
+    if let answer, answer.distinctId == requestedFor, ContinuousClock.now - answer.at < answerLifetime {
+      if answer.allowed { sdk.startSessionRecording(resumeCurrent: true) }
+      return
+    }
     sdk.reloadFeatureFlags {
       DispatchQueue.main.async {
         // An answer for an identity that has since changed decides nothing.
         guard sdk.getDistinctId() == requestedFor,
               ProductAnalytics.shared.currentDistinctId() == requestedFor else { return }
-        if sdk.isFeatureEnabled(linkedFlagKey, sendFeatureFlagEvent: false) {
+        let allowed = !lastFlagsLoadFailed
+          && sdk.isFeatureEnabled(linkedFlagKey, sendFeatureFlagEvent: false)
+          && !sdk.isFeatureEnabled(killSwitchFlagKey, sendFeatureFlagEvent: false)
+        if !lastFlagsLoadFailed { answer = (requestedFor, allowed, .now) }
+        // The app can leave the foreground while PostHog answers.
+        if allowed, isAppActive {
           sdk.startSessionRecording(resumeCurrent: true)
         } else {
           sdk.stopSessionRecording()
         }
+      }
+    }
+  }
+
+  /// Stops recording as the app resigns active and resumes it on return.
+  /// `start` calls it once, before setup, so nothing is missed meanwhile;
+  /// until `didSetup` a notification only moves `isAppActive`. With no queue
+  /// the block runs inside UIKit's notification, on the main thread, so a
+  /// frame the SDK has already scheduled finds recording stopped.
+  @MainActor
+  private static func observeAppState() {
+    isAppActive = UIApplication.shared.applicationState == .active
+    let center = NotificationCenter.default
+    center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { _ in
+      MainActor.assumeIsolated {
+        isAppActive = false
+        guard lock.withLock({ didSetup }) else { return }
+        PostHogSDK.shared.stopSessionRecording()
+      }
+    }
+    center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { _ in
+      MainActor.assumeIsolated {
+        isAppActive = true
+        guard lock.withLock({ didSetup }) else { return }
+        startIfFlagAllows()
       }
     }
   }
@@ -102,6 +158,7 @@ enum SessionReplay {
       return
     }
 
+    observeAppState()
     let projectToken = configuration.projectToken
     let host = configuration.host.absoluteString
     // The config is built off the main thread too: the first `PostHogConfig`
@@ -116,6 +173,7 @@ enum SessionReplay {
       PostHogSDK.shared.setup(makeConfig(projectToken: projectToken, host: host, distinctId: distinctId))
     }.value
     lock.withLock { didSetup = true }
+    PostHogSDK.shared.onFeatureFlags { lastFlagsLoadFailed = $0.errorsLoading }
     // A bootstrap is ignored for an install the SDK already identified as
     // someone else, and the account can change while setup runs; this moves
     // it to the id the product events use now (and then asks for flags).
@@ -134,7 +192,7 @@ enum SessionReplay {
     config.bootstrap = PostHogBootstrapConfig(
       distinctId: distinctId,
       isIdentifiedId: distinctId.hasPrefix("ade_user_"),
-      featureFlags: [linkedFlagKey: false],
+      featureFlags: nil,
       featureFlagPayloads: nil
     )
     // Nothing but replay.
