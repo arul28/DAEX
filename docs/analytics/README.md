@@ -148,8 +148,9 @@ product analytics and never goes to PostHog. The pieces:
   `app_version`, `release_channel`, ...) are added by each surface's analytics
   client, never by a call site.
 - The one free-text exception is a survey answer the person types and chooses to
-  send. It is scrubbed for secrets and home-folder paths and cut at 2,000
-  characters before it leaves the machine.
+  send. It is scrubbed for secrets, email addresses and absolute paths, then cut
+  at 2,000 characters, before it leaves the machine. Always scrub before a cut:
+  a secret that a cut splits no longer matches its pattern.
 
 ## How to add an event
 
