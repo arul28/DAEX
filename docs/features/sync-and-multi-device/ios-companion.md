@@ -517,7 +517,8 @@ the last 12 s; otherwise the phone probes liveness (ping, then 5–12 s by path)
 - **Copied device id.** Setting up an iPhone from another one copies the device
   id but never the DPoP key, so a computer that knows the id with the other
   phone's key refuses it. An account pairing refused that way takes a new id and
-  tries once more (`replaceRefusedDeviceId`). Saved pairings keep the id they
+  tries once more (`replaceRefusedDeviceId`). Only an answer to the hello counts,
+  never one to the identity challenge. Saved pairings keep the id they
   were made with, in the hello (`syncPeerMetadata`) and in commands that name the
   phone (`activeHostDeviceId`). The phone matches the host's text
   (`syncDeviceKeyRefusalMarker`): do not reword it in `syncDpop.ts`.

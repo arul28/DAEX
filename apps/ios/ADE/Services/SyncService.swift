@@ -853,8 +853,8 @@ let syncDeviceKeyRefusalMarker = "security key this machine has on record"
 /// So the id belongs to the other phone, and no retry with it can succeed
 /// (see `SyncService.replaceRefusedDeviceId`).
 ///
-/// The text of a failed identity challenge (`account_challenge_error`, domain
-/// `ADE.AdoptChannel`) does not count: that computer has not proved who it is.
+/// Any answer to the identity challenge (domain `ADE.AdoptChannel`) does not
+/// count: that computer has not proved who it is.
 func syncComputerRefusedDeviceKey(_ error: Error) -> Bool {
   let nsError = error as NSError
   return nsError.domain == "ADE"
@@ -10734,10 +10734,21 @@ final class SyncService: ObservableObject {
           userInfo: userInfo
         )
       case "hello_error":
-        throw adoptionCandidateHelloError(
+        let helloError = adoptionCandidateHelloError(
           preprocessed.payload,
           relayAccountOwnerId: relayAccountOwnerId
         )
+        // The real refusal of this phone's key answers the hello. An answer to
+        // the challenge comes from a computer that has not proved who it is, so
+        // it must not cost the phone its device id.
+        if type == "account_challenge", syncComputerRefusedDeviceKey(helloError) {
+          throw NSError(
+            domain: "ADE.AdoptChannel",
+            code: 6,
+            userInfo: (helloError as NSError).userInfo
+          )
+        }
+        throw helloError
       default:
         continue
       }
