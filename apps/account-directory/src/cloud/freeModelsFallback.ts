@@ -8,7 +8,7 @@ import { type CloudSettings } from "./settings";
 import { fallbackMode } from "./sponsoredSwitch";
 export { fallbackMode };
 import { readCloudSettings } from "./settings";
-import { claimEvery, countInSettings, logCloud, readTimeSetting, reportCloudFailure, sendCloudFailure, writeSetting } from "./store";
+import { countInSettings, logCloud, readTimeSetting, reportCloudFailure, reportOutage, writeSetting } from "./store";
 import { fallbackAnswerReader, readRefusal, relayHeaders, relayPlain, tokenCount, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
 import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttachmentNotes } from "./freeModelsContent";
 
@@ -123,47 +123,33 @@ export async function fallbackLimits(env: GravityEnv, now: number, settings: Clo
 const GRAVITY_PAUSE_AFTER = 3;
 /** The pause: calls that may use DAEX's key go there first this long, so a chat doesn't wait on a Gravity that is down. */
 const GRAVITY_PAUSE_MS = 60_000;
-const GRAVITY_PAUSED_AT = "free_models_gravity_paused_at";
 const GRAVITY_STREAK = "free_models_gravity_streak";
-/** The owner hears of an outage, not of a blip the fallback covered: this many failures within the window, at most one alert each `GRAVITY_ALERT_EVERY_MS`. */
-const GRAVITY_ALERT_FAILURES = 5;
-const GRAVITY_ALERT_WINDOW_MS = 5 * 60_000;
-const GRAVITY_ALERT_EVERY_MS = 30 * 60_000;
-const GRAVITY_FAILURES = "free_models_gravity_failures";
-const GRAVITY_ALERT_AT = "free_models_gravity_alert_at";
+/** How close together failures count as one streak, and as one outage (`reportOutage`). */
+const GRAVITY_FAILURE_WINDOW_MS = 5 * 60_000;
 
-/** `paused`: DAEX's key goes first now. `failing`: Gravity's last call failed, so its next answer ends the streak (`noteGravityAnswered`). */
-export type GravityHealth = { paused: boolean; failing: boolean };
-
-export async function readGravityHealth(env: GravityEnv, now: number): Promise<GravityHealth> {
-  const rows = await env.DB.prepare("select key, value from cloud_settings where key in (?, ?)")
-    .bind(GRAVITY_PAUSED_AT, GRAVITY_STREAK).all<{ key: string; value: string }>();
-  const valueOf = (key: string): number => Number((rows.results ?? []).find((row) => row.key === key)?.value ?? 0);
-  return { paused: now - valueOf(GRAVITY_PAUSED_AT) < GRAVITY_PAUSE_MS, failing: valueOf(GRAVITY_STREAK) > 0 };
+/** Whether DAEX's key goes first now: Gravity failed `GRAVITY_PAUSE_AFTER` times or more in a row, the last time under `GRAVITY_PAUSE_MS` ago. */
+export async function gravityPaused(env: GravityEnv, now: number): Promise<boolean> {
+  const streak = await env.DB.prepare("select value, updated_at from cloud_settings where key = ?")
+    .bind(GRAVITY_STREAK).first<{ value: string; updated_at: number }>();
+  return streak != null && Number(streak.value) >= GRAVITY_PAUSE_AFTER && now - streak.updated_at < GRAVITY_PAUSE_MS;
 }
 
 /**
  * Gravity was down for a call: a 5xx, no answer, a stream that never started
  * (`down`), or a limit of its own. Always logged. The third `down` in a row
  * pauses Gravity, and after a pause the first one pauses it again. Sentry
- * hears of it by rate (`GRAVITY_ALERT_FAILURES`), never once per call.
+ * hears of an outage (`reportOutage`), never of each call.
  */
 export async function noteGravityFailure(env: GravityEnv, event: string, meta: Record<string, unknown>, down: boolean, now: number): Promise<void> {
   logCloud(event, meta);
-  const [streak, failures] = await Promise.all([
-    down ? countInSettings(env, GRAVITY_STREAK, now, { startOverAfterMs: GRAVITY_ALERT_WINDOW_MS, from: "last" }) : 0,
-    countInSettings(env, GRAVITY_FAILURES, now, { startOverAfterMs: GRAVITY_ALERT_WINDOW_MS, from: "first" }),
+  const [streak] = await Promise.all([
+    down ? countInSettings(env, GRAVITY_STREAK, now, { startOverAfterMs: GRAVITY_FAILURE_WINDOW_MS, from: "last" }) : 0,
+    reportOutage(env, event, { ...meta, provider: "gravity" }, now, { key: "free_models_gravity", windowMs: GRAVITY_FAILURE_WINDOW_MS }),
   ]);
-  if (streak >= GRAVITY_PAUSE_AFTER) {
-    await writeSetting(env, GRAVITY_PAUSED_AT, String(now), now);
-    logCloud("cloud.free_models.gravity_paused", { streak, seconds: GRAVITY_PAUSE_MS / 1000 });
-  }
-  if (failures >= GRAVITY_ALERT_FAILURES && (await claimEvery(env, GRAVITY_ALERT_AT, GRAVITY_ALERT_EVERY_MS, now))) {
-    sendCloudFailure(event, { ...meta, provider: "gravity" }, "cloud", { failures, windowMinutes: GRAVITY_ALERT_WINDOW_MS / 60_000 });
-  }
+  if (streak >= GRAVITY_PAUSE_AFTER) logCloud("cloud.free_models.gravity_paused", { streak, seconds: GRAVITY_PAUSE_MS / 1000 });
 }
 
-/** Gravity answered a call after a failure: the next failure starts a new streak. */
+/** Gravity answered a call: the streak is over, and a pause with it. Writes nothing while there is none. */
 export async function noteGravityAnswered(env: GravityEnv): Promise<void> {
   await env.DB.prepare("delete from cloud_settings where key = ?").bind(GRAVITY_STREAK).run();
 }

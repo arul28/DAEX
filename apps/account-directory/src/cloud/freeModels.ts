@@ -56,9 +56,9 @@ import {
   callFallback,
   fallbackLimits,
   fallbackMode,
+  gravityPaused,
   noteGravityAnswered,
   noteGravityFailure,
-  readGravityHealth,
   servedOnOwnKey,
   type FallbackCall,
   type FallbackLimits,
@@ -142,19 +142,16 @@ const atCapacity = (refusal: UpstreamRefusal): boolean => refusal.status === 429
 /** A model Gravity no longer serves: a 400 with no code ("Unsupported model.", seen live 2026-12-15). */
 const modelGone = ({ status, code, message }: UpstreamRefusal): boolean =>
   status === 404 || (status === 400 && (code === "model_not_found" || /\b(unsupported|unknown) model\b/i.test(message)));
+/** Gravity's failures that end by themselves: down (a 5xx), or a limit of its own (a 429 but the capacity one). Sentry hears of them by rate (`noteGravityFailure`). */
+const clearsByItself = (refusal: UpstreamRefusal): boolean => refusal.status >= 500 || (refusal.status === 429 && !atCapacity(refusal));
 /**
- * Gravity can't serve the call, and no model ran: its failure (a 5xx), DAEX's key or account refused there
- * (401, 402, 403, 423), a limit of its own (a 429 but the capacity one), a model it dropped, or a call still
- * uncovered. Never the person's country, a request that is itself wrong, or a 424 (the model answered).
+ * Gravity can't serve the call, and no model ran. Some of these end by themselves (`clearsByItself`). The rest last
+ * until the owner acts, so each is reported at once: DAEX's key or account refused there (401, 402, 403, 423), or a
+ * model it dropped. A call still uncovered counts too. Never the person's country, a request that is itself wrong, or
+ * a 424 (the model answered).
  */
 const gravityFailed = (refusal: UpstreamRefusal): boolean =>
-  refusal.status >= 500 || [401, 402, 423].includes(refusal.status) || (refusal.status === 403 && refusal.code !== GRAVITY_COUNTRY)
-  || (refusal.status === 429 && !atCapacity(refusal)) || modelGone(refusal);
-/**
- * Of those, the ones that end by themselves: Gravity down (a 5xx) or a limit of its own. Reported by rate
- * (`noteGravityFailure`). The rest (a key refused, a dropped model) stay until the owner acts, and are reported at once.
- */
-const clearsByItself = (refusal: UpstreamRefusal): boolean => refusal.status >= 500 || (refusal.status === 429 && !atCapacity(refusal));
+  clearsByItself(refusal) || [401, 402, 423].includes(refusal.status) || (refusal.status === 403 && refusal.code !== GRAVITY_COUNTRY) || modelGone(refusal);
 /** A stream Gravity hasn't started to answer in this long has failed: the call goes to the fallback. */
 const GRAVITY_STREAM_START_MS = 60_000;
 /** Gravity's request size limit. */
@@ -580,9 +577,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   // that, its next call tries Gravity first.
   const inStretch = chat?.fallback_since != null && now - chat.fallback_since <= FALLBACK_STICKY_MS;
   const ownKeyFirst = fallbackMode(env, settings) === "only" || inStretch;
-  const gravityHealth = fallbackOnly || ownKeyFirst ? null : await readGravityHealth(env, now);
   const route: "fallback-first" | "gravity-first" =
-    (ownKeyFirst || gravityHealth?.paused) && (await fallbackLimitsForCall()) ? "fallback-first" : "gravity-first";
+    !fallbackOnly && (ownKeyFirst || await gravityPaused(env, now)) && (await fallbackLimitsForCall()) ? "fallback-first" : "gravity-first";
   const busy = () => untilNextMinute(refuse("free_models_limit", BUSY_MESSAGE, 429, { scope: "global_minute" }), now);
   // No room on the bar for one more call now: used up meanwhile, or held by the account's other running calls, which
   // settle within the wait.
@@ -730,8 +726,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     return upstreamRefusal(refused, model, refuse, note, "gravity", fallbackEnabled);
   }
 
-  // Ends a streak of failures; with none known, nothing is written.
-  if (gravityHealth?.failing ?? true) await keep(noteGravityAnswered(env));
+  // Every answer: a failure another chat's call met meanwhile isn't known here.
+  await keep(noteGravityAnswered(env));
   const charge = (usage: Record<string, unknown>) =>
     keep(chargeGravityCall(env, userId, model.alias, usage, settings, Date.now(), (work) => { void keep(work); }));
   const record = (usage: Record<string, unknown>, answeredModel: unknown) => Promise.all([

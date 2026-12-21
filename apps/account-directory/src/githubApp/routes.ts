@@ -39,6 +39,7 @@ import {
   type GithubAppRuntime,
 } from "./grants";
 import { recordGithubAccountCreated } from "../cloud/freePlanGithub";
+import { reportOutage } from "../cloud/store";
 import { captureGithubAppConnect, type GithubAppConnectEvent } from "../cloud/analytics";
 import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokenResult, type GithubTokens, type GithubUser } from "./oauth";
 import { finishAccountAuthCallback, handleAccountAuthRedeem, handleAccountAuthStart } from "./accountAuthRoutes";
@@ -403,6 +404,8 @@ const EXCHANGE_DEFAULT_WAIT_SEC = 30;
 const EXCHANGE_LONGEST_WAIT_SEC = 9 * 60;
 /** Times one sign-in may be sent to the "try again" page. */
 const EXCHANGE_PARK_LIMIT = 10;
+/** Sign-ins sent there this close together count as one GitHub outage (`reportOutage`): there are far fewer sign-ins than model calls. */
+const EXCHANGE_WAITS_WINDOW_MS = 60 * 60_000;
 
 /** GitHub limited this Worker's requests (its address is shared by every Worker). It never looked at the code. */
 const isExchangeLimited = (result: GithubTokenResult): result is Extract<GithubTokenResult, { kind: "transient" }> =>
@@ -569,6 +572,9 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     const parked = await parkForRetry(rt, row, exchanged.retryAfterSec ?? EXCHANGE_DEFAULT_WAIT_SEC);
     if (parked) {
       logGithubApp({ event: "github_app.sign_in_waits_for_github", userId: row.user_id, client: row.client_kind, attempts: exchangeAttempts, status: exchanged.status, retryAfterSec: exchanged.retryAfterSec ?? undefined, connectMode });
+      // Most people get through on "Try again". Many sign-ins waiting means GitHub limits them all, so each counts once.
+      const waitedBefore = await overLimit(rt.db, row.id, "exchange_wait", 1, GITHUB_APP_SIGN_IN_TTL_MS, Date.now());
+      if (!waitedBefore) await reportOutage(env, "github_app.sign_in_waits_for_github", { code: `http_${exchanged.status}`, provider: "github" }, Date.now(), { key: "github_sign_in_wait", windowMs: EXCHANGE_WAITS_WINDOW_MS, area: "github_app" });
       return parked;
     }
   }

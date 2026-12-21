@@ -112,6 +112,7 @@ import type {
 	  PrUser,
 	  PrTeam,
   PrReviewThread,
+  PrHeadChecks,
   PrReviewThreadState,
   PrReviewThreadComment,
   ReplyToPrReviewThreadArgs,
@@ -152,6 +153,7 @@ import { classifyPrAuthor } from "../../../shared/prBotIdentity";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { latestReviewOpinionByLogin, resolvePrNextStepFromStatus } from "../../../shared/prNextStep";
 import type { ChecksRollup, ChecksRollupCheckRun, ChecksRollupCommitStatus } from "../../../shared/prChecksRollup";
+import { createPrGraphqlReads, type HeadCheckRows, type HeadWorkflowRun } from "./prGraphqlReads";
 import { createRequiredChecksResolver } from "./requiredChecks";
 import { isPrNews } from "./prNews";
 import { spawn } from "node:child_process";
@@ -860,13 +862,6 @@ function isCancelledCheckRun(run: any): boolean {
 
 /** Only a pull_request run supersedes an earlier one of the same workflow. */
 const PR_RUN_EVENTS = new Set(["pull_request", "pull_request_target"]);
-
-type HeadWorkflowRun = {
-  check_suite_id?: unknown;
-  workflow_id?: unknown;
-  run_number?: unknown;
-  event?: unknown;
-};
 
 /** Later `completed_at`/`started_at` wins; the id breaks a tie. */
 function checkRunRecency(a: any, b: any): number {
@@ -6979,51 +6974,25 @@ export function createPrService({
     });
   };
 
+  const graphqlReads = createPrGraphqlReads({ graphqlRequest });
+
   /**
-   * Every review thread's state and comment ids, for the PR watch. Always read
-   * fresh: resolving a thread may not move the pull's last update. Without the
-   * comment text and reactions it costs a point or two, not fifty.
+   * A GraphQL read the PR watch makes every minute: refused while the repo's
+   * brake cools, and a rate limit it meets arms the brake. It throws then, so
+   * the watch can tell "nothing there" from "not read".
    */
-  const fetchReviewThreadStates = async (repo: GitHubRepoRef, prNumber: number): Promise<PrReviewThreadState[]> => {
-    if (mergeStateGraphqlBrake.isCooling(`${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`)) {
-      throw new Error("GitHub GraphQL is cooling down after a rate limit.");
+  const braked = async <T>(repo: GitHubRepoRef, read: () => Promise<T>): Promise<T> => {
+    const repoKey = githubRepoKey(repo);
+    if (mergeStateGraphqlBrake.isCooling(repoKey)) throw new Error("GitHub GraphQL is cooling down after a rate limit.");
+    try {
+      return await read();
+    } catch (error) {
+      if (isGithubRateLimitFailure(error)) mergeStateGraphqlBrake.armRateLimitCooldown(repoKey, githubRateLimitResetAtMsOf(error));
+      throw error;
     }
-    type StateNode = { isResolved?: unknown; isOutdated?: unknown; comments?: { nodes?: Array<{ id?: unknown } | null> | null } | null } | null;
-    type StatePage = { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } | null; nodes?: StateNode[] | null } | null;
-    const states: PrReviewThreadState[] = [];
-    let after: string | null = null;
-    for (let page = 0; page < 10; page += 1) {
-      const data: { repository?: { pullRequest?: { reviewThreads?: StatePage } | null } | null } = await graphqlRequest(
-        `query AdePullRequestReviewThreadStates($owner: String!, $name: String!, $number: Int!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100, after: $after) {
-        pageInfo { hasNextPage endCursor }
-        nodes { isResolved isOutdated comments(first: 100) { nodes { id } } }
-      }
-    }
-  }
-}`,
-        { owner: repo.owner, name: repo.name, number: prNumber, after },
-      );
-      const threads: StatePage | undefined = data.repository?.pullRequest?.reviewThreads;
-      for (const node of threads?.nodes ?? []) {
-        states.push({
-          isResolved: node?.isResolved === true,
-          isOutdated: node?.isOutdated === true,
-          commentNodeIds: (node?.comments?.nodes ?? []).map((comment) => asString(comment?.id)).filter(Boolean),
-        });
-      }
-      after = threads?.pageInfo?.hasNextPage ? asString(threads.pageInfo.endCursor) || null : null;
-      if (!after) break;
-    }
-    return states;
   };
 
-  type CombinedStatus = {
-    state: string;
-    statuses: Array<{ context: string; state: string; description: string | null; target_url: string | null; created_at: string | null; updated_at: string | null }>;
-  };
+  type CombinedStatus = { state: string; statuses: HeadCheckRows["statuses"] };
 
   const fetchCombinedStatus = async (repo: GitHubRepoRef, sha: string): Promise<CombinedStatus> => {
     const combined = await readCache.shared(repo, `status:${sha}`, async (): Promise<CombinedStatus> => {
@@ -7788,16 +7757,6 @@ export function createPrService({
     });
   };
 
-  /** What one head's checks are, in the shape GitHub's REST API reports them. */
-  type HeadCheckRows = {
-    headSha: string;
-    baseBranch: string;
-    checkRuns: any[];
-    statuses: CombinedStatus["statuses"];
-    /** Present when the same read already named each check's workflow run. */
-    workflowRuns?: HeadWorkflowRun[];
-  };
-
   /**
    * Whether GraphQL may still answer what this REST read could not. Its hourly
    * quota is its own, and an outage often takes only one of the two APIs. A
@@ -7818,7 +7777,9 @@ export function createPrService({
   ): Promise<{ rows: HeadCheckRows; missed: unknown }> => {
     const pr = await fetchPr(repo, prNumber);
     const headSha = asString(pr?.head?.sha);
-    const rows: HeadCheckRows = { headSha, baseBranch: asString(pr?.base?.ref), checkRuns: [], statuses: [] };
+    const rows: HeadCheckRows = {
+      headSha, baseBranch: asString(pr?.base?.ref), checkRuns: [], statuses: [], mergeConflicts: mergeConflictsFromPull(pr), complete: true,
+    };
     if (!headSha) return { rows, missed: null };
     let combinedStatusError: unknown = null;
     let checkRunsError: unknown = null;
@@ -7837,141 +7798,39 @@ export function createPrService({
       ),
     ]);
     if (combinedStatusError && checkRunsError) throw checkRunsError;
-    return {
-      rows: { ...rows, checkRuns, statuses: combinedStatus.statuses },
-      missed: checkRunsError ?? combinedStatusError,
-    };
+    const missed = checkRunsError ?? combinedStatusError;
+    return { rows: { ...rows, checkRuns, statuses: combinedStatus.statuses, complete: !missed }, missed };
   };
 
-  /** The head's checks from GraphQL, in REST's shape so both go through the same reduction. */
-  const fetchHeadCheckRowsGraphql = async (repo: GitHubRepoRef, prNumber: number): Promise<HeadCheckRows> => {
-    type RollupContext = {
-      __typename?: unknown;
-      databaseId?: unknown; name?: unknown; status?: unknown; conclusion?: unknown; detailsUrl?: unknown; startedAt?: unknown; completedAt?: unknown;
-      checkSuite?: {
-        databaseId?: unknown;
-        app?: { slug?: unknown } | null;
-        workflowRun?: { runNumber?: unknown; event?: unknown; workflow?: { databaseId?: unknown } | null } | null;
-      } | null;
-      context?: unknown; state?: unknown; targetUrl?: unknown; createdAt?: unknown;
-    } | null;
-    type RollupPage = { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } | null; nodes?: RollupContext[] | null } | null;
-    type RollupCommit = { oid?: unknown; statusCheckRollup?: { contexts?: RollupPage } | null } | null;
-    const rows: HeadCheckRows & { workflowRuns: HeadWorkflowRun[] } = {
-      headSha: "", baseBranch: "", checkRuns: [], statuses: [], workflowRuns: [],
-    };
-    let after: string | null = null;
-    for (let page = 0; page < 5; page += 1) {
-      const data: {
-        repository?: { pullRequest?: { baseRefName?: unknown; commits?: { nodes?: Array<{ commit?: RollupCommit } | null> | null } | null } | null } | null;
-      } = await graphqlRequest(
-        `query AdePullRequestHeadChecks($owner: String!, $name: String!, $number: Int!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      baseRefName
-      commits(last: 1) {
-        nodes {
-          commit {
-            oid
-            statusCheckRollup {
-              contexts(first: 100, after: $after) {
-                pageInfo { hasNextPage endCursor }
-                nodes {
-                  __typename
-                  ... on CheckRun {
-                    databaseId name status conclusion detailsUrl startedAt completedAt
-                    checkSuite { databaseId app { slug } workflowRun { runNumber event workflow { databaseId } } }
-                  }
-                  ... on StatusContext { context state targetUrl createdAt }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}`,
-        { owner: repo.owner, name: repo.name, number: prNumber, after },
-      );
-      const pull = data.repository?.pullRequest;
-      const commit: RollupCommit | undefined = pull?.commits?.nodes?.[0]?.commit;
-      const headSha = asString(commit?.oid);
-      if (!headSha) throw new Error("GitHub returned no head commit for the pull request.");
-      // A push between two pages: rows of two commits must not mix.
-      if (rows.headSha && rows.headSha !== headSha) throw new Error("The pull request got a new commit while its checks were read.");
-      rows.headSha = headSha;
-      rows.baseBranch = asString(pull?.baseRefName);
-      const contexts: RollupPage | undefined = commit?.statusCheckRollup?.contexts;
-      for (const node of contexts?.nodes ?? []) {
-        if (node?.__typename === "CheckRun") {
-          const suiteId = node.checkSuite?.databaseId;
-          rows.checkRuns.push({
-            id: node.databaseId,
-            name: node.name,
-            status: asString(node.status).toLowerCase(),
-            conclusion: asString(node.conclusion).toLowerCase() || null,
-            details_url: node.detailsUrl,
-            started_at: node.startedAt,
-            completed_at: node.completedAt,
-            app: { slug: node.checkSuite?.app?.slug },
-            check_suite: { id: suiteId },
-          });
-          const run = node.checkSuite?.workflowRun;
-          if (run) {
-            rows.workflowRuns.push({
-              check_suite_id: suiteId,
-              workflow_id: run.workflow?.databaseId,
-              run_number: run.runNumber,
-              event: run.event,
-            });
-          }
-        } else if (node?.__typename === "StatusContext" && asString(node.state) !== "EXPECTED") {
-          // "Expected" is a required context nothing reported on; REST has no row for it.
-          const at = asString(node.createdAt) || null;
-          rows.statuses.push({
-            context: asString(node.context),
-            state: asString(node.state).toLowerCase(),
-            description: null,
-            target_url: asString(node.targetUrl) || null,
-            created_at: at,
-            updated_at: at,
-          });
-        }
-      }
-      after = contexts?.pageInfo?.hasNextPage ? asString(contexts.pageInfo.endCursor) || null : null;
-      if (!after) break;
-    }
-    return rows;
-  };
+  /** The Checks tab polls every few seconds: an outage logs the fallback this often at most, for all PRs together. */
+  const CHECKS_FALLBACK_LOG_EVERY_MS = 5 * 60_000;
+  let checksFallbackLoggedAtMs = 0;
 
   /**
    * One head's checks: REST, or GraphQL when REST is out of quota or down. If
    * GraphQL cannot answer either, the caller gets what REST gave: half a list,
    * or REST's own error.
+   *
+   * This read does not obey `mergeStateGraphqlBrake`: a REST limit arms that
+   * brake too, which is when this read is needed.
    */
-  const fetchHeadCheckRows = async (repo: GitHubRepoRef, prNumber: number): Promise<HeadCheckRows> => {
-    let partial: HeadCheckRows | null = null;
-    let restError: unknown;
-    try {
-      const { rows, missed } = await fetchHeadCheckRowsRest(repo, prNumber);
-      if (!missed) return rows;
-      partial = rows;
-      restError = missed;
-    } catch (error) {
-      restError = error;
-    }
-    if (graphqlMayAnswerInstead(restError)) {
+  const fetchHeadCheckRows = async (repo: GitHubRepoRef, prNumber: number): Promise<{ rows: HeadCheckRows; source: PrHeadChecks["source"] }> => {
+    const rest = await fetchHeadCheckRowsRest(repo, prNumber).catch((error: unknown) => ({ rows: null, missed: error }));
+    if (rest.rows && !rest.missed) return { rows: rest.rows, source: "rest" };
+    if (graphqlMayAnswerInstead(rest.missed)) {
+      const about = { repo: `${repo.owner}/${repo.name}`, prNumber };
+      const logDue = Date.now() - checksFallbackLoggedAtMs >= CHECKS_FALLBACK_LOG_EVERY_MS;
+      if (logDue) checksFallbackLoggedAtMs = Date.now();
       try {
-        const rows = await readCache.shared(repo, `graphqlHeadChecks:${prNumber}`, () => fetchHeadCheckRowsGraphql(repo, prNumber));
-        logger.info("prs.checks_graphql_fallback", { repo: `${repo.owner}/${repo.name}`, prNumber, error: getErrorMessage(restError) });
-        return rows;
+        const rows = await readCache.shared(repo, `graphqlHeadChecks:${prNumber}`, () => graphqlReads.headCheckRows(repo, prNumber));
+        if (logDue) logger.info("prs.checks_graphql_fallback", { ...about, error: getErrorMessage(rest.missed) });
+        return { rows, source: "graphql" };
       } catch (error) {
-        logger.warn("prs.checks_graphql_fallback_failed", { repo: `${repo.owner}/${repo.name}`, prNumber, error: getErrorMessage(error) });
+        if (logDue) logger.warn("prs.checks_graphql_fallback_failed", { ...about, error: getErrorMessage(error) });
       }
     }
-    if (partial) return partial;
-    throw restError;
+    if (rest.rows) return { rows: rest.rows, source: "rest" };
+    throw rest.missed;
   };
 
   /**
@@ -7989,11 +7848,16 @@ export function createPrService({
    * `computeStatus` — not this — owns the rollup verdict that must not be
    * recomputed from an incomplete picture.
    */
-  const getChecksByCoords = async (coords: PrGithubCoords): Promise<PrCheck[]> => {
+  const getChecksByCoords = async (coords: PrGithubCoords): Promise<PrCheck[]> => (await getHeadChecksByCoords(coords)).checks;
+
+  const getHeadChecksByCoords = async (coords: PrGithubCoords): Promise<PrHeadChecks> => {
     const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
     const prNumber = Number(coords.githubPrNumber);
-    const { headSha, baseBranch, checkRuns, statuses, workflowRuns } = await fetchHeadCheckRows(repo, prNumber);
-    if (!headSha) return rememberActivityInput("checks", repo, prNumber, [] as PrCheck[]);
+    const { rows, source } = await fetchHeadCheckRows(repo, prNumber);
+    const { headSha, baseBranch, checkRuns, statuses, workflowRuns, complete, mergeConflicts } = rows;
+    if (!headSha) {
+      return { headSha: null, checks: rememberActivityInput("checks", repo, prNumber, [] as PrCheck[]), complete, source, mergeConflicts };
+    }
 
     // T3: the superseded run's cancelled rows must not surface here either.
     // This feeds the Checks tab, activity, the detail bundle and prWatch, so it
@@ -8071,7 +7935,7 @@ export function createPrService({
       });
     }
 
-    return rememberActivityInput("checks", repo, prNumber, out);
+    return { headSha, checks: rememberActivityInput("checks", repo, prNumber, out), complete, source, mergeConflicts };
   };
 
   /** Resolve a row into the GitHub coordinates the byCoords helpers consume. */
@@ -8087,7 +7951,15 @@ export function createPrService({
     return rememberActivityInput("reviews", repo, prNumber, await fetchReviews(repo, prNumber));
   };
 
-  const getCommentsByCoords = async (coords: PrGithubCoords, strict = false): Promise<PrComment[]> => {
+  const getCommentsByCoords = async (coords: PrGithubCoords, strict = false): Promise<PrComment[]> =>
+    (await readCommentsByCoords(coords, strict)).comments;
+
+  /**
+   * The PR's comments. GitHub lists the inline ones apart from the rest:
+   * `complete` is false when only one of the two lists came back, which
+   * `strict` rejects instead.
+   */
+  const readCommentsByCoords = async (coords: PrGithubCoords, strict = false): Promise<{ comments: PrComment[]; complete: boolean }> => {
     const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
     const prNumber = Number(coords.githubPrNumber);
 
@@ -8119,9 +7991,9 @@ export function createPrService({
     });
     const hydrated = await applyHydratedReactions<PrComment>(merged, repo);
     if (issueError || reviewError) {
-      return hydrated;
+      return { comments: hydrated, complete: false };
     }
-    return rememberActivityInput("comments", repo, prNumber, hydrated);
+    return { comments: rememberActivityInput("comments", repo, prNumber, hydrated), complete: true };
   };
 
   /**
@@ -12759,6 +12631,20 @@ export function createPrService({
     return summary;
   };
 
+  const getHeadChecks = async (prId: string): Promise<PrHeadChecks> => {
+    const { row, coords } = await resolveReadPrTarget(prId);
+    const read = await getHeadChecksByCoords(coords);
+    if (row) upsertSnapshotRow({ prId: row.id, checks: read.checks });
+    return read;
+  };
+
+  const readComments = async (prId: string): Promise<{ comments: PrComment[]; complete: boolean }> => {
+    const { row, coords } = await resolveReadPrTarget(prId);
+    const read = await readCommentsByCoords(coords);
+    if (row) upsertSnapshotRow({ prId: row.id, comments: read.comments });
+    return read;
+  };
+
   return {
     /** Invalidate only PRs whose head lives at the actual push destination.
      * The base coordinates key the cache, even when the head is on a fork. */
@@ -13110,18 +12996,16 @@ export function createPrService({
     },
 
     async getChecks(prId: string): Promise<PrCheck[]> {
-      const { row, coords } = await resolveReadPrTarget(prId);
-      const checks = await getChecksByCoords(coords);
-      if (row) upsertSnapshotRow({ prId: row.id, checks });
-      return checks;
+      return (await getHeadChecks(prId)).checks;
     },
 
-    async getComments(prId: string, options: { strict?: boolean } = {}): Promise<PrComment[]> {
-      const { row, coords } = await resolveReadPrTarget(prId);
-      const comments = await getCommentsByCoords(coords, options.strict === true);
-      if (row) upsertSnapshotRow({ prId: row.id, comments });
-      return comments;
+    getHeadChecks,
+
+    async getComments(prId: string): Promise<PrComment[]> {
+      return (await readComments(prId)).comments;
     },
+
+    readComments,
 
     async getReviews(prId: string): Promise<PrReview[]> {
       const { row, coords } = await resolveReadPrTarget(prId);
@@ -13139,9 +13023,10 @@ export function createPrService({
       return await fetchReviewThreadsWhileQuiet(repo, prNumber);
     },
 
+    /** Never reused while the pull is quiet: resolving a thread may not move the pull's last update. */
     async getReviewThreadStates(prId: string): Promise<PrReviewThreadState[]> {
       const { repo, prNumber } = await resolveReadPrTarget(prId);
-      return await fetchReviewThreadStates(repo, prNumber);
+      return await braked(repo, () => graphqlReads.reviewThreadStates(repo, prNumber));
     },
 
     async updateDescription(args: UpdatePrDescriptionArgs): Promise<void> {
@@ -13706,9 +13591,8 @@ export function createPrService({
      */
     async getMergeQueueRemoval(prId: string): Promise<PrMergeQueueRemoval | null> {
       const target = resolveLocalOrSyntheticTarget(prId);
-      const repoKey = `${target.repo.owner.toLowerCase()}/${target.repo.name.toLowerCase()}`;
+      const repoKey = githubRepoKey(target.repo);
       if (mergeQueueUnsupportedRepos.has(repoKey)) return null;
-      if (mergeStateGraphqlBrake.isCooling(repoKey)) return null;
       type MergeQueueGraphqlData = {
         repository?: {
           pullRequest?: {
@@ -13720,7 +13604,7 @@ export function createPrService({
       const fetchUncached = async (): Promise<PrMergeQueueRemoval | null> => {
         let data: MergeQueueGraphqlData;
         try {
-          data = await graphqlRequest<MergeQueueGraphqlData>(
+          data = await braked(target.repo, () => graphqlRequest<MergeQueueGraphqlData>(
             `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
@@ -13732,11 +13616,8 @@ export function createPrService({
   }
 }`,
             { owner: target.repo.owner, name: target.repo.name, number: target.prNumber },
-          );
+          ));
         } catch (error) {
-          if (isGithubRateLimitFailure(error)) {
-            mergeStateGraphqlBrake.armRateLimitCooldown(repoKey, githubRateLimitResetAtMsOf(error));
-          }
           if (isGraphqlUndefinedFieldError(error) || /REMOVED_FROM_MERGE_QUEUE_EVENT|mergeQueueEntry|invalid value/i.test(getErrorMessage(error))) {
             mergeQueueUnsupportedRepos.add(repoKey);
             logger.info("prs.merge_queue_unsupported", { repo: repoKey, error: getErrorMessage(error) });

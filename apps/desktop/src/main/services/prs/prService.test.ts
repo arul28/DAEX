@@ -5884,7 +5884,8 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
             refreshing.resolve();
             return delayed.promise;
           },
-          getChecks: async () => [], getComments: async () => [comment, inline],
+          getHeadChecks: async () => ({ headSha: null, checks: [], complete: true, source: "rest", mergeConflicts: null }), readComments: async () => ({ comments: [comment, inline], complete: true }),
+          getReviewThreadStates: async () => [],
           getReviews: async () => [{ reviewer: "daex", reviewerAvatarUrl: null, state: "commented", body: null, submittedAt: posted }],
         },
         messageSession, emitPrEvent: () => {},
@@ -5965,6 +5966,9 @@ describe("PR Watch news that waited for a busy chat", () => {
         inline("handled", "coderabbitai", true), inline("deleted", "coderabbitai", true), inline("person-moved", "teammate", false),
       ];
       let threads: Array<{ isResolved: boolean; isOutdated: boolean; commentNodeIds: string[] }> = [];
+      let checksHead = "head-1";
+      let githubDown = false;
+      let commentsDown = false;
       let busy = true;
       // Each wake's rows, as the chat's card shows them.
       const told: string[][] = [];
@@ -5976,10 +5980,20 @@ describe("PR Watch news that waited for a busy chat", () => {
           chatWatchStore: store,
           listAll: () => [{ ...pr }] as never,
           refresh: async () => [{ ...pr }] as never,
-          getChecks: async () => checks as never,
-          getComments: async () => comments as never,
+          getHeadChecks: async () => {
+            if (githubDown) throw new Error("GitHub is down");
+            return { headSha: checksHead, checks: checks as never, complete: true, source: "rest", mergeConflicts: null };
+          },
+          readComments: async () => {
+            if (githubDown || commentsDown) throw new Error("GitHub is down");
+            return { comments: comments as never, complete: true };
+          },
           getReviews: async () => [],
           getReviewThreadStates: async () => threads,
+          getMergeQueueRemoval: async () => {
+            if (githubDown) throw new Error("GitHub is down");
+            return { id: "q1", createdAt: new Date(now).toISOString(), reason: "manual" };
+          },
         },
         messageSession: async (args) => {
           const { card } = args.metadata!.prWatchWake as { card: { rows: Array<{ text: string; detail?: string | null }> } };
@@ -6005,8 +6019,15 @@ describe("PR Watch news that waited for a busy chat", () => {
           { isResolved: false, isOutdated: true, commentNodeIds: ["person-moved"] },
         ];
         busy = false;
+        githubDown = true;
         await pass();
-        expect(told).toEqual([["Finding open", "Finding person-moved", "lint"]]);
+        // What GitHub can't confirm waits, and a resting Cloud computer stays awake for it.
+        expect(told).toEqual([]);
+        expect(watcher.nextDeadlineAt()).toBe(now + 60_000);
+        githubDown = false;
+        await pass();
+        expect(told).toEqual([["Finding open", "Finding person-moved", "lint", "someone removed it by hand"]]);
+        expect(watcher.nextDeadlineAt()).toBeNull();
         await pass();
         expect(told).toHaveLength(1);
 
@@ -6014,6 +6035,31 @@ describe("PR Watch news that waited for a busy chat", () => {
         checks = [check("unit", "failure"), check("lint", "failure")];
         await pass();
         expect(told.slice(1)).toEqual([["unit"]]);
+
+        // A push the PR row shows only after its checks do, with an outage between:
+        // its failures are told once, and the old commit's "passing" never.
+        Object.assign(pr, { checksStatus: "passing" });
+        checksHead = "head-2";
+        await pass();
+        githubDown = true;
+        await pass();
+        githubDown = false;
+        now += 15 * 60_000;
+        await pass();
+        Object.assign(pr, { headSha: "head-2", checksStatus: "failing" });
+        await pass();
+        expect(told.slice(2)).toEqual([["lint", "unit"]]);
+
+        // Green, with a comment GitHub won't hand over yet: Ship must not say only "passed".
+        checks = [check("unit", "success"), check("lint", "success")];
+        pr.checksStatus = "passing";
+        comments = [...comments, inline("late", "coderabbitai", true)];
+        commentsDown = true;
+        await pass();
+        expect(told.slice(3)).toEqual(mode === "watch" ? [["All required checks passed"]] : []);
+        commentsDown = false;
+        await pass();
+        expect(told.slice(3).flat().sort()).toEqual(["All required checks passed", "Finding late"]);
       } finally {
         watcher.dispose();
       }

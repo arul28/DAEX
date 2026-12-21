@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_FREE_MODELS_TERMS_VERSION, CLOUD_PATHS, type CloudAccountState } from "../src/cloud/contract";
 import type { GravityEnv } from "../src/cloud/gravity";
+import { noteGravityFailure } from "../src/cloud/freeModelsFallback";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 import { sqliteD1 } from "./sqliteD1";
+
+const sentryMessage = vi.hoisted(() => vi.fn());
+vi.mock("@sentry/cloudflare", () => ({
+  captureMessage: sentryMessage,
+  captureException: vi.fn(),
+}));
 
 const NOW = Date.UTC(2026, 11, 16, 14, 0, 0);
 const OWNER = "user_free_geo";
@@ -151,6 +158,17 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
     expect(await at(124)).toEqual([200, 5, 7]);
     gravity = () => new Response("{}", { status: 502 });
     expect([await at(125), await at(126)]).toEqual([[200, 6, 8], [200, 7, 9]]);
+  });
+
+  it("Gravity's failures reach Sentry at five within five minutes, then at most once in thirty", async () => {
+    sentryMessage.mockClear();
+    const fail = (second: number) => noteGravityFailure(env, "cloud.free_models.gravity_refused", { status: 502, code: "http_502", fallback: true }, true, NOW + second * 1000);
+    for (const second of [0, 5, 10, 15, 400]) await fail(second);
+    expect(sentryMessage).not.toHaveBeenCalled();
+    for (let second = 401; second < 900; second += 20) await fail(second);
+    expect(sentryMessage).toHaveBeenCalledTimes(1);
+    for (let second = 2_300; second < 2_400; second += 20) await fail(second);
+    expect(sentryMessage).toHaveBeenCalledTimes(2);
   });
 
   it("unlocks all 5 DAEX Free Models for GB and AU strictly via OpenRouter and serves Gravity ads to reset the meter", async () => {

@@ -166,7 +166,8 @@ export type PrWatchPrInput = {
   baseBranch: string;
   state: PrState;
   headSha?: string | null;
-  checksStatus: PrChecksStatus;
+  /** The rollup of the head's checks. Null when it is not known for this head. */
+  checksStatus: PrChecksStatus | null;
   mergeConflicts?: boolean | null;
 };
 
@@ -175,6 +176,8 @@ export type PrWatchEvaluation = {
   changes: PrWatchChange[];
   /** The state to record once the wake (if any) is delivered. */
   next: PrWatchState;
+  /** GitHub did not answer all of this pass, so the next one may have news with no change on the PR. */
+  incomplete: boolean;
   /** This wake spends the last comment-only wake; the watch stops after it. */
   exhausted: boolean;
   /** The watch is over after this wake (merged, closed, unreadable, exhausted). */
@@ -273,10 +276,12 @@ function mergeHeld(held: PrWatchChange[], incoming: PrWatchChange[]): PrWatchCha
 }
 
 /** The pull request as this pass read it. `null` or absent means "could not be read". */
-export type PrWatchCurrent = {
+type PrWatchCurrent = {
   /** The current head's checks. */
   checks: PrCheck[] | null;
-  checksStatus: PrChecksStatus;
+  /** False when `checks` is only part of the list. */
+  checksComplete: boolean;
+  checksStatus: PrChecksStatus | null;
   /** A CI check has reported on the current head. */
   checksSeen: boolean;
   draft: boolean;
@@ -284,8 +289,6 @@ export type PrWatchCurrent = {
   /** `null`: the newest thing the queue did was take the PR (back). `undefined`: not read. */
   mergeQueueRemoval?: PrMergeQueueRemoval | null;
   remarks: PrWatchRemark[] | null;
-  /** `remarks` holds every comment on the PR, so a held one that is missing was deleted or hidden. */
-  commentsComplete?: boolean;
 };
 
 /** Whether a remark still asks for something. A thread that was not read counts as open. */
@@ -298,6 +301,32 @@ function isOpenRemark(remark: PrWatchRemark): boolean {
 }
 
 /**
+ * Remarks as the pull request has them now: the `open` ones, in their current
+ * words, and the ones this pass could not look up (`unread`). A comment missing
+ * from a `complete` list was deleted or hidden. A submitted review can't be.
+ */
+function recheckRemarks(
+  waiting: readonly PrWatchRemark[],
+  remarks: PrWatchRemark[] | null,
+  complete: boolean,
+): { open: PrWatchRemark[]; unread: PrWatchRemark[] } {
+  const latest = new Map((remarks ?? []).map((remark) => [remark.id, remark]));
+  const open: PrWatchRemark[] = [];
+  const unread: PrWatchRemark[] = [];
+  for (const held of waiting) {
+    const remark = latest.get(held.id) ?? (held.kind === "review" ? held : null);
+    if (remark) {
+      if (isOpenRemark(remark)) open.push(remark);
+    } else if (!complete) {
+      unread.push(held);
+    }
+  }
+  return { open, unread };
+}
+
+const remarksChange = (remarks: PrWatchRemark[]): PrWatchChange[] => (remarks.length > 0 ? [{ kind: "remarks", remarks }] : []);
+
+/**
  * The one check between news and a wake: keep only what is still true of the
  * pull request right now, in its current words.
  *
@@ -305,11 +334,11 @@ function isOpenRemark(remark: PrWatchRemark): boolean {
  * bots finish, and a busy chat gets it when its turn ends. By then the agent
  * has often fixed it, so every wake of either mode goes through this first.
  *
- * `unverified` is what this pass could not check again. It stays held for a
- * pass that can. What is dropped is not lost: the state that found it moves
- * with the pull request, so it is news again if it comes back.
+ * `unverified` is what this pass could not look up again: it stays held for a
+ * pass that can. A dropped check failure or conflict is news again when it
+ * comes back; a thread someone reopens, or the "no CI" warning, is not.
  */
-export function reconcilePrWatchChanges(
+function reconcilePrWatchChanges(
   changes: readonly PrWatchChange[],
   now: PrWatchCurrent,
 ): { current: PrWatchChange[]; unverified: PrWatchChange[] } {
@@ -318,38 +347,36 @@ export function reconcilePrWatchChanges(
   for (const change of changes) {
     switch (change.kind) {
       case "checks_failed": {
-        if (now.checks === null) {
-          unverified.push(change);
-          break;
-        }
         const names = new Set(change.failed.map((check) => check.name));
-        const failed = now.checks.filter((check) => isFailedCheck(check) && names.has(check.name)).map(toFailedCheck);
+        const failed = (now.checks ?? []).filter((check) => isFailedCheck(check) && names.has(check.name)).map(toFailedCheck);
         if (failed.length > 0) current.push({ kind: "checks_failed", failed });
+        const listed = new Set(now.checks?.map((check) => check.name));
+        const unread = now.checksComplete ? [] : change.failed.filter((check) => !listed.has(check.name));
+        if (unread.length > 0) unverified.push({ kind: "checks_failed", failed: unread });
         break;
       }
       case "checks_passed":
-        if (now.checksStatus === "passing") current.push(change);
+        if (now.checksStatus === null) unverified.push(change);
+        else if (now.checksStatus === "passing") current.push(change);
         break;
       case "no_checks":
-        if (!now.checksSeen && now.checksStatus !== "passing" && now.checksStatus !== "failing") {
-          current.push({ kind: "no_checks", draft: now.draft });
-        }
+        if (now.checksSeen || now.checksStatus === "passing" || now.checksStatus === "failing") break;
+        if (now.checks === null) unverified.push(change);
+        else current.push({ kind: "no_checks", draft: now.draft });
         break;
       case "conflicting":
         if (now.conflicting === null) unverified.push(change);
         else if (now.conflicting) current.push(change);
         break;
       case "merge_queue_removed":
-        if (now.mergeQueueRemoval !== null) current.push(change);
+        // A draft can't be in the queue, so the watch doesn't ask about one.
+        if (now.mergeQueueRemoval || (now.mergeQueueRemoval === undefined && now.draft)) current.push(change);
+        else if (now.mergeQueueRemoval === undefined) unverified.push(change);
         break;
       case "remarks": {
-        const latest = new Map((now.remarks ?? []).map((remark) => [remark.id, remark]));
-        const remarks = change.remarks.flatMap((held) => {
-          const remark = latest.get(held.id);
-          if (!remark) return now.commentsComplete && held.kind !== "review" ? [] : [held];
-          return isOpenRemark(remark) ? [remark] : [];
-        });
-        if (remarks.length > 0) current.push({ kind: "remarks", remarks });
+        const { open, unread } = recheckRemarks(change.remarks, now.remarks, now.remarks !== null);
+        current.push(...remarksChange(open));
+        unverified.push(...remarksChange(unread));
         break;
       }
       // The last word on a watch, true by the pass that found it.
@@ -388,6 +415,7 @@ export function holdPrWatchChanges(
   if (evaluation.stop && TERMINAL_PR_WATCH_STOPS.includes(evaluation.stop)) return evaluation;
   return {
     changes: [],
+    incomplete: evaluation.incomplete,
     next: {
       ...evaluation.next,
       commentOnlyWakes: previous.commentOnlyWakes,
@@ -431,7 +459,8 @@ function readFreshRemarks(
  * Compare the PR with what its agent was last told.
  *
  * `checks` / `remarks` are null when they could not be read this pass; their
- * news then waits for a later pass. `ignoredRemarkIds` are comments ADE itself
+ * news then waits for a later pass. On an open PR half of the remarks is not
+ * read either: the newest one told moves the mark past an older one missing. `ignoredRemarkIds` are comments ADE itself
  * posted for the agent — its own replies must never wake it. The user's own
  * comments are not ignored: a reviewer who is also the account owner still
  * gets heard.
@@ -441,6 +470,8 @@ export function evaluatePrWatch(args: {
   state: PrWatchState;
   pr: PrWatchPrInput;
   checks: PrCheck[] | null;
+  /** False when `checks` is only part of the list. */
+  checksComplete?: boolean;
   remarks: PrWatchRemark[] | null;
   ignoredRemarkIds?: ReadonlySet<string>;
   /**
@@ -449,8 +480,8 @@ export function evaluatePrWatch(args: {
    * told twice).
    */
   mergeQueueRemoval?: PrMergeQueueRemoval | null;
-  /** See {@link PrWatchCurrent.commentsComplete}. */
-  commentsComplete?: boolean;
+  /** False when `remarks` is only part of the list, as a merged or closed PR's last pass may take it. */
+  remarksComplete?: boolean;
   /** When the watch began. A removal from before it is history, not news. */
   watchStartedAt?: string;
   /** GitHub refused this PR in a way waiting will not fix (gone, or access lost). */
@@ -465,21 +496,13 @@ export function evaluatePrWatch(args: {
     const kind = pr.state === "merged" ? "merged" : "closed";
     // Remarks left on the way out (a "thanks", a follow-up ask) still go out.
     const last = readFreshRemarks(previous, args.remarks, args.ignoredRemarkIds);
-    const heldRemarks = previous.held.filter((change) => change.kind === "remarks");
-    const { current: remarks } = reconcilePrWatchChanges(
-      last.fresh.length > 0 ? mergeHeld(heldRemarks, [{ kind: "remarks", remarks: last.fresh }]) : heldRemarks,
-      {
-        checks: args.checks,
-        checksStatus: pr.checksStatus,
-        checksSeen: previous.checksSeen,
-        draft: false,
-        conflicting: null,
-        remarks: args.remarks,
-        commentsComplete: args.commentsComplete,
-      },
-    );
+    const waiting = mergeHeld(previous.held, remarksChange(last.fresh))
+      .flatMap((change) => change.kind === "remarks" ? change.remarks : []);
+    // No later pass can look the unread ones up, so they go out as they were found.
+    const { open, unread } = recheckRemarks(waiting, args.remarks, args.remarks !== null && args.remarksComplete !== false);
     return {
-      changes: [...remarks, { kind }],
+      changes: [...remarksChange([...open, ...unread]), { kind }],
+      incomplete: false,
       next: { ...previous, held: [], remarksThrough: last.remarksThrough, remarkIds: last.remarkIds },
       exhausted: false,
       stop: kind,
@@ -500,22 +523,27 @@ export function evaluatePrWatch(args: {
   let noChecksSince = headMoved ? null : previous.noChecksSince;
   let noChecksTold = headMoved ? false : previous.noChecksTold;
 
+  const checksComplete = args.checks !== null && args.checksComplete !== false;
   if (args.checks && args.checks.length > 0) {
     const failed = args.checks.filter(isFailedCheck);
     const newlyFailed = failed.filter((check) => !failedChecks.includes(check.name));
     if (newlyFailed.length > 0) found.push({ kind: "checks_failed", failed: newlyFailed.map(toFailedCheck) });
     // A check that reruns leaves the list, so a rerun that fails again is news.
-    failedChecks = failed.map((check) => check.name);
-  } else if (args.checks) {
+    // One missing from half a list says nothing.
+    const listed = new Set(args.checks.map((check) => check.name));
+    failedChecks = [...failed.map((check) => check.name), ...(checksComplete ? [] : failedChecks.filter((name) => !listed.has(name)))];
+  } else if (checksComplete) {
     // An empty list clears the held failures below. The agent never heard of
     // them, so they must be news again if they come back.
     const untold = new Set(held.flatMap((change) => change.kind === "checks_failed" ? change.failed.map((check) => check.name) : []));
     failedChecks = failedChecks.filter((name) => !untold.has(name));
   }
   // ADE's rollup already knows which checks the base branch requires.
-  const passedNow = pr.checksStatus === "passing";
-  if (passedNow && !passed) found.push({ kind: "checks_passed" });
-  passed = passedNow;
+  if (pr.checksStatus !== null) {
+    const passedNow = pr.checksStatus === "passing";
+    if (passedNow && !passed) found.push({ kind: "checks_passed" });
+    passed = passedNow;
+  }
 
   // No CI on this head. Review bots and deploy previews report checks too, so
   // only a CI producer counts as "CI ran". Once one has reported, an empty
@@ -560,6 +588,7 @@ export function evaluatePrWatch(args: {
 
   const { current: due, unverified } = reconcilePrWatchChanges(mergeHeld(held, found), {
     checks: args.checks,
+    checksComplete,
     checksStatus: pr.checksStatus,
     checksSeen,
     draft: pr.state === "draft",
@@ -567,14 +596,15 @@ export function evaluatePrWatch(args: {
     conflicting: pr.mergeConflicts ?? (headMoved ? false : null),
     mergeQueueRemoval: args.mergeQueueRemoval,
     remarks: args.remarks,
-    commentsComplete: args.commentsComplete,
   });
 
   const unreadable = args.permanentlyUnreadable === true;
   const unreadableSince = unreadable ? (previous.unreadableSince ?? nowIso) : null;
   if (unreadable && nowMs - timeMs(unreadableSince) >= PR_WATCH_UNREADABLE_LIMIT_MS) {
     return {
-      changes: [...due, { kind: "unreadable", reason: "GitHub no longer lets DAEX read this pull request. It was removed, or this account lost access to it." }],
+      // No later pass can check the rest again, so it goes out as it was found.
+      changes: [...due, ...unverified, { kind: "unreadable", reason: "GitHub no longer lets DAEX read this pull request. It was removed, or this account lost access to it." }],
+      incomplete: false,
       next: { ...previous, unreadableSince, held: [] },
       exhausted: false,
       stop: "unreadable",
@@ -606,7 +636,10 @@ export function evaluatePrWatch(args: {
     // check is not CI, and waiting for it would silence the warning forever.
     const noChecksDue = due.some((change) => change.kind === "no_checks");
     const waitable = due.filter((change) => change.kind !== "no_checks");
-    const release = waitable.length > 0 && (urgent || (checksTerminal && (botsHeard || graceOver)));
+    // Ship tells the checks and the comments together. "Checks passed" while the
+    // comments could not be read would look ready to merge.
+    const release = waitable.length > 0
+      && (urgent || (checksTerminal && args.remarks !== null && (botsHeard || graceOver)));
     if (release) {
       changes = due;
       held = unverified;
@@ -626,10 +659,12 @@ export function evaluatePrWatch(args: {
   const commentsOnly = changes.length > 0 && changes.every((change) => change.kind === "remarks");
   const progress = headMoved || (changes.length > 0 && !commentsOnly);
   const commentOnlyWakes = (progress ? 0 : previous.commentOnlyWakes) + (commentsOnly ? 1 : 0);
-  const exhausted = commentsOnly && commentOnlyWakes >= PR_WATCH_COMMENT_ONLY_WAKE_LIMIT;
+  // News still held is no comment loop: the watch goes on until it is told.
+  const exhausted = commentsOnly && commentOnlyWakes >= PR_WATCH_COMMENT_ONLY_WAKE_LIMIT && held.length === 0;
 
   return {
     changes,
+    incomplete: args.checks === null || args.remarks === null || unverified.length > 0,
     next: {
       headSha,
       headSeenAt,

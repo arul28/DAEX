@@ -16,7 +16,7 @@ import {
 } from "../../../shared/prWatch";
 import type { AgentChatMessageSessionArgs } from "../../../shared/types/chat";
 import { isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
-import { parseSyntheticGithubPrId, type PrActionRun, type PrCheck, type PrComment, type PrEventPayload, type PrReview, type PrReviewThreadState, type PrSummary } from "../../../shared/types/prs";
+import { parseSyntheticGithubPrId, type PrComment, type PrEventPayload, type PrHeadChecks, type PrReview, type PrReviewThreadState, type PrSummary } from "../../../shared/types/prs";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { githubAuthFailureKindOf } from "../github/githubRateLimit";
 import type { Logger } from "../logging/logger";
@@ -38,6 +38,12 @@ const PR_WATCH_DELIVERY_FAILURE_LOG_EVERY = 5;
  * DAEX Cloud computer awake for its deadlines; it tries again at the next wake.
  */
 const PR_WATCH_REST_DEADLINE_FAILURE_LIMIT = 10;
+/**
+ * How long passes GitHub does not answer in full (it is down, or its limit is
+ * spent) keep that computer awake for the next one. A long outage must not run
+ * up its hours.
+ */
+const PR_WATCH_REST_INCOMPLETE_LIMIT_MS = 10 * 60_000;
 
 /** Maximum number of active watches evaluated concurrently per tick. */
 const PR_WATCH_CONCURRENCY = 3;
@@ -52,14 +58,11 @@ export type PrWatchServiceDeps = {
   prService: {
     listAll: () => PrSummary[];
     refresh: (args: { prIds: string[]; background?: boolean; invalidateCache?: boolean }) => Promise<PrSummary[]>;
-    getChecks: (prId: string) => Promise<PrCheck[]>;
-    /** `strict` rejects unless every comment was read; otherwise half a list may come back. */
-    getComments: (prId: string, options?: { strict?: boolean }) => Promise<PrComment[]>;
+    getHeadChecks: (prId: string) => Promise<PrHeadChecks>;
+    /** `complete` is false when GitHub gave only the inline comments, or only the rest. */
+    readComments: (prId: string) => Promise<{ comments: PrComment[]; complete: boolean }>;
     getReviews: (prId: string) => Promise<PrReview[]>;
-    /** Absent on an older PR service: every inline comment then counts as unresolved. */
-    getReviewThreadStates?: (prId: string) => Promise<PrReviewThreadState[]>;
-    /** Ship reads the head from the newest run when the PR row lags a push. */
-    getActionRuns?: (prId: string) => Promise<PrActionRun[]>;
+    getReviewThreadStates: (prId: string) => Promise<PrReviewThreadState[]>;
     /** Absent on an older PR service: the watch then never reports a merge-queue drop. */
     getMergeQueueRemoval?: (prId: string) => Promise<PrMergeQueueRemoval | null>;
     /**
@@ -158,6 +161,8 @@ type WatchMemory = {
   lastPrUpdatedAt: string | null;
   lastHeadSha: string | null;
   deliveryFailures: number;
+  /** Since when GitHub left every pass with the chat idle incomplete; null after a full one. */
+  incompleteSinceMs: number | null;
 };
 
 /**
@@ -342,7 +347,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       } catch (error) {
         if (isPermanentPrReadFailure(error)) {
           const kept = unmappedPrs.get(prId) ?? unmappedPrStub(record);
-          if (kept) prs.set(prId, kept);
+          if (kept) prs.set(prId, { ...kept, mergeConflicts: null });
           return;
         }
         unreadable.add(prId);
@@ -388,7 +393,6 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     remarks: PrWatchRemark[] | null,
     ignored: ReadonlySet<string>,
   ): Promise<void> => {
-    if (!prService.getReviewThreadStates) return;
     const heldIds = new Set(record.state.held.flatMap((change) =>
       change.kind === "remarks" ? change.remarks.map((remark) => remark.id) : []));
     const tellable = (remarks ?? []).filter((remark) =>
@@ -428,14 +432,20 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     // A settled chat's watch keeps running: settle stops nothing, and the
     // wake's turn takes the chat out of settled.
 
-    const mem = memory.get(record.id) ?? { lastDetailAtMs: 0, lastPrUpdatedAt: null, lastHeadSha: null, deliveryFailures: 0 };
+    const mem = memory.get(record.id) ?? { lastDetailAtMs: 0, lastPrUpdatedAt: null, lastHeadSha: null, deliveryFailures: 0, incompleteSinceMs: null };
     memory.set(record.id, mem);
     const nowMs = now();
 
+    // A `gh:` PR was read just before this pass. Any other row is old until its refresh answers.
+    let rowRead = prsAlreadyRefreshed || pr.unmapped === true;
     if ((pr.state === "open" || pr.state === "draft") && !prsAlreadyRefreshed) {
       try {
         const refreshed = await prService.refresh({ prIds: [pr.id], invalidateCache: false });
-        pr = refreshed.find((entry) => entry.id === pr!.id) ?? pr;
+        const row = refreshed.find((entry) => entry.id === pr!.id);
+        if (row) {
+          pr = row;
+          rowRead = true;
+        }
       } catch (error) {
         logger.debug("prs.watch_refresh_failed", { prId: pr.id, error: getErrorMessage(error) });
       }
@@ -447,22 +457,8 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     const detailDue = force || terminal || prChanged || holding || nowMs - mem.lastDetailAtMs >= PR_WATCH_DETAIL_REFRESH_MS;
     if (!detailDue) return;
 
-    // Held news is checked against the whole comment list, so a deleted comment
-    // is not told. Half a list still brings new comments, but proves nothing gone.
-    const holdsRemarks = record.state.held.some((change) => change.kind === "remarks");
-    let commentsComplete = false;
-    const readComments = async (prId: string): Promise<PrComment[] | null> => {
-      if (holdsRemarks) {
-        const all = await prService.getComments(prId, { strict: true }).catch(() => null);
-        if (all) {
-          commentsComplete = true;
-          return all;
-        }
-      }
-      return await prService.getComments(prId).catch(() => null);
-    };
-    let checks: PrCheck[] | null = null;
-    let comments: PrComment[] | null = null;
+    let headChecks: PrHeadChecks | null = null;
+    let commentsRead: Awaited<ReturnType<typeof prService.readComments>> | null = null;
     let reviews: PrReview[] | null = null;
     // `undefined` = not read this pass. A draft cannot be queued, so it is not asked.
     let mergeQueueRemoval: PrMergeQueueRemoval | null | undefined;
@@ -473,9 +469,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         refusals.push(error);
         return null;
       };
-      [checks, comments, reviews, mergeQueueRemoval] = await Promise.all([
-        prService.getChecks(pr.id).catch(noteRefusal),
-        readComments(pr.id),
+      [headChecks, commentsRead, reviews, mergeQueueRemoval] = await Promise.all([
+        prService.getHeadChecks(pr.id).catch(noteRefusal),
+        prService.readComments(pr.id).catch(() => null),
         prService.getReviews(pr.id).catch(noteRefusal),
         pr.state === "open" && prService.getMergeQueueRemoval
           ? prService.getMergeQueueRemoval(pr.id).catch((error: unknown) => {
@@ -485,30 +481,41 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
           : Promise.resolve(undefined),
       ]);
       // The comment read swallows its own failures, so checks and reviews decide.
-      permanentlyUnreadable = checks === null && reviews === null && refusals.every(isPermanentPrReadFailure);
+      permanentlyUnreadable = headChecks === null && reviews === null && refusals.every(isPermanentPrReadFailure);
     } else {
       // The last word before a merge or close still counts.
-      [comments, reviews] = await Promise.all([
-        readComments(pr.id),
+      [commentsRead, reviews] = await Promise.all([
+        prService.readComments(pr.id).catch(() => null),
         prService.getReviews(pr.id).catch(() => null),
       ]);
     }
+    const rowHeadSha = pr.headSha ?? null;
+    const rowHeadMoved = mem.lastHeadSha !== null && rowHeadSha !== mem.lastHeadSha;
     mem.lastDetailAtMs = nowMs;
     mem.lastPrUpdatedAt = pr.updatedAt;
-    mem.lastHeadSha = pr.headSha ?? null;
+    mem.lastHeadSha = rowHeadSha;
 
-    // Ship's review-bot grace counts from the head's first sighting, and the
-    // PR row can lag a push that the check results already reflect. The newest
-    // Actions run names the head those checks ran on.
-    if (record.mode === "ship" && checks && prService.getActionRuns) {
-      const runs = await prService.getActionRuns(pr.id).catch(() => null);
-      const newest = (runs ?? []).reduce<PrActionRun | null>(
-        (latest, run) => (!latest || run.createdAt > latest.createdAt ? run : latest),
-        null,
-      );
-      // The row's conflict answer is about the older head, so it says nothing here.
-      if (newest?.headSha && newest.headSha !== pr.headSha) pr = { ...pr, headSha: newest.headSha, mergeConflicts: null };
-    }
+    // The checks name the commit they ran on, and the PR row can lag it by a
+    // push. With no checks read, a row that did not move is no reason to go
+    // back from the commit the watch is on: its news would be told twice.
+    const headSha = headChecks?.headSha
+      ?? (terminal || rowHeadMoved ? null : record.state.headSha)
+      ?? rowHeadSha;
+    // What the row says counts only for the commit and the pass it was read in.
+    const rowIsCurrent = rowRead && headSha === rowHeadSha;
+    const rollupRead = rowIsCurrent && headChecks?.source === "rest" && headChecks.complete;
+    const current = {
+      ...pr,
+      headSha,
+      checksStatus: rollupRead ? pr.checksStatus : null,
+      mergeConflicts: rowIsCurrent ? pr.mergeConflicts : headChecks?.mergeConflicts ?? null,
+    };
+    const checks = headChecks?.checks ?? null;
+    // Half a list would move the watch past the comments it lacks, so an open
+    // PR waits for all of it. A merged or closed one has no later pass.
+    const remarksComplete = commentsRead?.complete === true && reviews !== null;
+    const comments = remarksComplete || terminal ? commentsRead?.comments ?? null : null;
+    if (!remarksComplete && !terminal) reviews = null;
 
     const { remarks, ignored } = toRemarks(comments, reviews, store.adeCommentIds(pr.id));
     // Some review bots touch the same top-level summary repeatedly. A new
@@ -523,12 +530,12 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     }
     await readThreadStates(record, pr.id, remarks, ignored);
     const botSummaryDigests: Record<string, string> = {};
-    if (pr.headSha && comments !== null) {
+    if (headSha && comments !== null) {
       for (const remark of remarks ?? []) {
         if (remark.kind !== "comment" || !remark.body || !isAgentReviewer(remark)) continue;
         const digest = createHash("sha256").update(remark.author).update("\0").update(remark.body).digest("hex");
         botSummaryDigests[remark.id] = digest;
-        if (pr.headSha === record.state.headSha && record.state.botSummaryDigests?.[remark.id] === digest) {
+        if (headSha === record.state.headSha && record.state.botSummaryDigests?.[remark.id] === digest) {
           ignored.add(remark.id);
         }
       }
@@ -536,11 +543,12 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     const evaluated = evaluatePrWatch({
       mode: record.mode,
       state: record.state,
-      pr,
+      pr: current,
       checks,
+      checksComplete: headChecks?.complete,
       remarks,
       ignoredRemarkIds: ignored,
-      commentsComplete,
+      remarksComplete,
       mergeQueueRemoval,
       watchStartedAt: record.startedAt,
       permanentlyUnreadable,
@@ -548,7 +556,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     });
 
     evaluated.next.inlineDigests = inlineDigests;
-    evaluated.next.botSummaryDigests = comments !== null && pr.headSha
+    evaluated.next.botSummaryDigests = comments !== null && headSha
       ? botSummaryDigests
       : evaluated.next.headSha === record.state.headSha ? record.state.botSummaryDigests : undefined;
 
@@ -556,10 +564,10 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     // the wake waits in the queue beside every other update and each one runs
     // its own turn; held here, they arrive as one update when the turn ends.
     // The terminal watch gates on the same liveness.
-    const evaluation = evaluated.changes.length > 0
-      && await chatIsMidTurn(deps, record.sessionId)
-      ? holdPrWatchChanges(evaluated, record.state)
-      : evaluated;
+    const busy = (evaluated.changes.length > 0 || evaluated.incomplete) && await chatIsMidTurn(deps, record.sessionId);
+    const evaluation = busy ? holdPrWatchChanges(evaluated, record.state) : evaluated;
+    // A busy chat keeps its computer awake by itself.
+    mem.incompleteSinceMs = evaluated.incomplete && !busy ? mem.incompleteSinceMs ?? nowMs : null;
 
     let told: { summary: string; at: string } | null = null;
     if (evaluation.changes.length > 0) {
@@ -574,7 +582,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
           githubPrNumber: pr.githubPrNumber,
           githubUrl: pr.githubUrl,
           baseBranch: pr.baseBranch,
-          headSha: pr.headSha ?? null,
+          headSha,
         },
         changes: evaluation.changes,
         stop: evaluation.stop,
@@ -827,9 +835,10 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     /**
      * The soonest moment a live watch on this machine has news no PR change
      * brings (epoch ms), or null: Ship's review-bot grace ending, the no-CI
-     * warning, a merge or close whose wake still waits to be delivered, or a
-     * pushed head no pass has read yet. A DAEX Cloud computer stays awake
-     * for it, or wakes for it, since the account server can't see it.
+     * warning, a merge or close whose wake still waits to be delivered, a
+     * pushed head no pass has read yet, or a pass GitHub did not answer in
+     * full. A DAEX Cloud computer stays awake for it, or wakes for it, since
+     * the account server can't see it.
      */
     nextDeadlineAt(minAt?: number): number | null {
       if (disposed) return null;
@@ -857,6 +866,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
           // Still live on a merged or closed PR: its last wake has not been delivered.
           at = retryAt;
         } else if (pr.headSha && pr.headSha !== record.state.headSha && pr.headSha !== mem?.lastHeadSha) {
+          at = retryAt;
+        } else if (mem?.incompleteSinceMs != null && nowMs - mem.incompleteSinceMs < PR_WATCH_REST_INCOMPLETE_LIMIT_MS) {
+          // The next pass may have news once GitHub answers. The account server doesn't know of it.
           at = retryAt;
         } else {
           at = prWatchStateDeadlineAt(record, pr, nowMs, minAt);

@@ -19,7 +19,6 @@ import {
   type CloudRepoSnapshotList,
 } from "../src/cloud/contract";
 import { runCloudJobs, type CloudJobDeps } from "../src/cloud/jobs";
-import { noteGravityFailure } from "../src/cloud/freeModelsFallback";
 import { CloudProviderError, createCloudProvider, type CloudSnapshotTemplate } from "../src/cloud/provider";
 import {
   SNAPSHOT_MAX_PER_ACCOUNT,
@@ -860,7 +859,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
     },
   );
 
-  it("an outage of a provider reaches Sentry once it lasts, not for each failed tick or call", async () => {
+  it("an outage of the provider reaches Sentry at the third failed tick in a row, not at each one", async () => {
     const h = await setupHarness();
     const sweep = (minute: number, listInstances: () => Promise<CloudInstance[]>) =>
       sweepRepoSnapshots(h.env, { ...h.provider, listInstances }, NOW + minute * 60_000);
@@ -876,17 +875,6 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(sentryCaptureMessageMock.mock.calls).toEqual([["cloud.repo_snapshot_provider_orphan_scan_failed", expect.objectContaining({
       tags: expect.objectContaining({ failure_code: "provider_error", provider: "agent37" }),
     })]]);
-
-    // Gravity: five failures within five minutes, then at most one alert in thirty.
-    sentryCaptureMessageMock.mockClear();
-    const fail = (second: number) => noteGravityFailure(h.env, "cloud.free_models.gravity_refused", { status: 502, code: "http_502", fallback: true }, true, NOW + second * 1000);
-    for (const second of [0, 5, 10, 15]) await fail(second);
-    await fail(400);
-    expect(sentryCaptureMessageMock).not.toHaveBeenCalled();
-    for (let second = 401; second < 900; second += 20) await fail(second);
-    expect(sentryCaptureMessageMock).toHaveBeenCalledTimes(1);
-    for (let second = 2_300; second < 2_400; second += 20) await fail(second);
-    expect(sentryCaptureMessageMock).toHaveBeenCalledTimes(2);
   });
 
   it("alerts Sentry via reportCloudFailure on scrub gate & fork delete failures, stays quiet on user-deleted cancel, and tags ade_cloud_action with cloud_snapshot", async () => {

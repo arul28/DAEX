@@ -291,6 +291,18 @@ export type PrReviewThreadComment = {
   reactions?: PrReviewThreadReaction[];
 };
 
+/** One read of a pull request's checks, with what else that read saw of the commit they ran on. */
+export type PrHeadChecks = {
+  /** The pull request's head, which can be newer than its row's. */
+  headSha: string | null;
+  checks: PrCheck[];
+  /** False when GitHub gave only part of the list. */
+  complete: boolean;
+  /** `graphql` when REST could not answer. The PR row's rollup comes from REST alone, so it is old then. */
+  source: "rest" | "graphql";
+  mergeConflicts: boolean | null;
+};
+
 /** One review thread's state alone: a much cheaper read than its comments. */
 export type PrReviewThreadState = {
   isResolved: boolean;

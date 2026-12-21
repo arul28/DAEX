@@ -615,52 +615,83 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
 }
 
 /**
- * The Sentry event of a failure, with no throttle: for a caller that already
- * decided, across isolates, that this one goes out. The event name, plus the
- * closed codes that say which failure it was: `meta` also carries account and
- * instance ids and free text, which stay in the log.
+ * The Sentry event of a failure: its name, plus the closed codes that say
+ * which failure it was. `meta` also carries account and instance ids and free
+ * text, which stay in the log.
  */
-export function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
+function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
   Sentry.captureMessage(event, { level: "warning", fingerprint: [event], tags: { area, ...failureCodeTags(meta) }, ...(detail ? { extra: detail } : {}) });
+}
+
+/** Failures within the window that make an outage, and how often one is told. */
+const OUTAGE_FAILURES = 5;
+const OUTAGE_ALERT_EVERY_MS = 30 * 60_000;
+
+/**
+ * For a failure its caller logged and got past (another provider answered, a
+ * person was asked to wait): Sentry hears of the outage, not of each blip.
+ * `OUTAGE_FAILURES` within `windowMs` send one event, and then none for
+ * `OUTAGE_ALERT_EVERY_MS`, counted across isolates under `key`. Never throws.
+ */
+export async function reportOutage(
+  env: CloudDb,
+  event: string,
+  meta: Record<string, unknown>,
+  now: number,
+  how: { key: string; windowMs: number; area?: string },
+): Promise<void> {
+  try {
+    const failures = await countInSettings(env, `${how.key}_failures`, now, { startOverAfterMs: how.windowMs, from: "first" });
+    if (failures < OUTAGE_FAILURES || !(await claimEvery(env, `${how.key}_alert_at`, OUTAGE_ALERT_EVERY_MS, now))) return;
+    sendCloudFailure(event, meta, how.area, { failures, windowMinutes: how.windowMs / 60_000 });
+  } catch {
+    // A count that can't be saved must not hide the outage.
+    reportCloudFailure(event, meta, how.area);
+  }
 }
 
 /** Failed ticks in a row before an outage the provider ends by itself reaches Sentry. */
 const TRANSIENT_FAILURE_ALERT_TICKS = 3;
 /** A streak whose last failed tick is older than this is over: the slowest of these checks runs every ten minutes. */
 const FAILURE_STREAK_GAP_MS = 60 * 60_000;
-const failureStreakKey = (event: string): string => `failure_streak:${event}`;
 
 /**
- * A cron tick's call to Agent 37 failed. An outage there (a 5xx, a 429, a
- * timeout) mostly ends by the next tick, so it is only logged until it failed
+ * One read of the provider in a cron tick, or null when it failed: the failure
+ * is reported here, as `event`. An outage (a 5xx, a 429, a timeout) mostly ends
+ * by the next tick, so it is only logged until it failed
  * `TRANSIENT_FAILURE_ALERT_TICKS` ticks in a row. Any other failure (a key
- * refused, an answer DAEX can't read) reaches Sentry at once. The streak is a
- * `cloud_settings` row, since each tick may run in a new isolate;
- * {@link endFailedTicks} ends it. Never throws.
+ * refused or missing, an answer DAEX can't read) reaches Sentry at once. The
+ * streak is a `cloud_settings` row, since each tick may run in a new isolate;
+ * a tick that works deletes it, and writes nothing when there is none. Never throws.
  */
-export async function reportFailedTick(env: CloudDb, event: string, error: unknown, now: number, otherCode = "unknown"): Promise<void> {
-  const known = error instanceof CloudProviderError;
-  const meta: Record<string, unknown> = {
-    code: known ? error.code : otherCode,
-    ...(known ? { status: error.status, provider: "agent37" } : {}),
-    message: error instanceof Error ? error.message.slice(0, 160) : "unknown",
-  };
-  if (!isTransientProviderError(error) && !(known && error.status === 429)) {
-    reportCloudFailure(event, meta);
-    return;
+export async function readForTick<T>(env: CloudDb, event: string, now: number, read: () => Promise<T>): Promise<T | null> {
+  const streakKey = `failure_streak:${event}`;
+  let answer: T;
+  try {
+    answer = await read();
+  } catch (error) {
+    // The provider's own answer or silence; anything else (a D1 read, a missing key) failed at DAEX.
+    const provider = error instanceof CloudProviderError && error.code !== "no_provider_key" ? { status: error.status, provider: "agent37" } : {};
+    const meta = {
+      code: error instanceof CloudProviderError ? error.code : "unknown",
+      ...provider,
+      message: error instanceof Error ? error.message.slice(0, 160) : "unknown",
+    };
+    if (!isTransientProviderError(error)) {
+      reportCloudFailure(event, meta);
+      return null;
+    }
+    // A count that can't be saved must not hide the outage.
+    const failedTicks = await countInSettings(env, streakKey, now, { startOverAfterMs: FAILURE_STREAK_GAP_MS, from: "last" })
+      .catch(() => TRANSIENT_FAILURE_ALERT_TICKS);
+    if (failedTicks < TRANSIENT_FAILURE_ALERT_TICKS) logCloud(event, { ...meta, failedTicks });
+    else reportCloudFailure(event, { ...meta, failedTicks });
+    return null;
   }
-  // A count that can't be saved must not hide the outage.
-  const failedTicks = await countInSettings(env, failureStreakKey(event), now, { startOverAfterMs: FAILURE_STREAK_GAP_MS, from: "last" })
-    .catch(() => TRANSIENT_FAILURE_ALERT_TICKS);
-  if (failedTicks < TRANSIENT_FAILURE_ALERT_TICKS) logCloud(event, { ...meta, failedTicks });
-  else reportCloudFailure(event, { ...meta, failedTicks });
-}
-
-/** The tick's call worked: its streak is over. Writes nothing while there is none. Never throws. */
-export async function endFailedTicks(env: CloudDb, event: string): Promise<void> {
-  await env.DB.prepare("delete from cloud_settings where key = ?").bind(failureStreakKey(event)).run().catch((error: unknown) => {
+  await env.DB.prepare("delete from cloud_settings where key = ?").bind(streakKey).run().catch((error: unknown) => {
     logCloud("cloud.failure_streak_end_failed", { failure: event, message: error instanceof Error ? error.message : "unknown" });
   });
+  return answer;
 }
 
 /**
@@ -754,7 +785,7 @@ export async function countInSettings(env: CloudDb, key: string, now: number, ho
 }
 
 /** Takes `key` for `everyMs`: true for one caller, across isolates, false until that long after it. */
-export async function claimEvery(env: CloudDb, key: string, everyMs: number, now: number): Promise<boolean> {
+async function claimEvery(env: CloudDb, key: string, everyMs: number, now: number): Promise<boolean> {
   const claim = await env.DB.prepare(`
     insert into cloud_settings (key, value, updated_at) values (?1, ?2, ?3)
     on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at where cloud_settings.updated_at <= ?4

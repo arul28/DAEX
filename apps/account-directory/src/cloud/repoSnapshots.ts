@@ -29,12 +29,11 @@ import {
 import {
   CLOUD_ENV_METADATA,
   cloudEnvironmentOf,
-  endFailedTicks,
   logCloud,
   ownedComputer,
+  readForTick,
   readSetting,
   reportCloudFailure,
-  reportFailedTick,
   type CloudEnv,
 } from "./store";
 import { channelTemplate, parseAdeTemplateBuild, readUpdateTargets, snapshotBaseBelowFloor, snapshotBaseFloor } from "./updates";
@@ -632,9 +631,9 @@ export async function sweepRepoSnapshots(
     `).all<{ id: string; fork_instance_id: string | null }>()).results ?? [];
     const activeSnapshotIds = new Set(activeRows.map((r) => r.id));
     const activeForkIds = new Set(activeRows.map((r) => r.fork_instance_id).filter((id): id is string => Boolean(id)));
-    const instances = await provider.listInstances();
-    await endFailedTicks(env, ORPHAN_SCAN_FAILED);
-    for (const inst of instances) {
+    // None when the provider could not be read: the next tick scans again.
+    const instances = await readForTick(env, ORPHAN_SCAN_FAILED, now, () => provider.listInstances());
+    for (const inst of instances ?? []) {
       if (inst.metadata.ade_snapshot_fork !== "1") continue;
       if ((inst.metadata[CLOUD_ENV_METADATA] ?? "production") !== deployEnv) continue;
       if (inst.status === "deleting" || inst.status === "deleted") continue;
@@ -647,7 +646,7 @@ export async function sweepRepoSnapshots(
       }
     }
   } catch (error) {
-    await reportFailedTick(env, ORPHAN_SCAN_FAILED, error, now, "scan_failed");
+    reportCloudFailure(ORPHAN_SCAN_FAILED, { code: "scan_failed", message: error instanceof Error ? error.message.slice(0, 160) : "unknown" });
   }
 
   // 2. Stuck `building` rows (or stale `build_job_id` on `ready`/`failed` rows) whose job ended/expired.
