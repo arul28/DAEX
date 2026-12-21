@@ -14,9 +14,9 @@ export type AppleLaneBusyReason = {
   /** The command that ends it, or what to wait for. A full instruction without its period. */
   nextAction: string;
   /**
-   * Nobody loses work when it ends: a live view, or the asking chat's own
-   * automatic recording. `devicePromote` ends these itself and refuses for
-   * the others.
+   * Not in the way of `devicePromote`, which refuses for the others: a live
+   * view or the asking chat's own automatic recording, which it ends itself,
+   * or that chat's own lease, which stays with the lane's device.
    */
   passive: boolean;
 };

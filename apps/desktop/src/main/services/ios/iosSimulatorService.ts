@@ -3963,6 +3963,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   ): AppleLaneBusyReason[] => {
     // One recording for each lane, which can be on one of its extra devices.
     const recording = recordings.active({ laneId: runtime.key });
+    const leaseKey = appleDeviceLeaseKey(runtime.key, null);
+    const lease = deviceLeases.status(leaseKey).current;
     return laneBusyReasons({
       streaming: runtime.streamStatus.running && (!udid || runtime.streamStatus.deviceUdid === udid),
       watched: watchedBeforeStop || (runtime.streamStatus.running && laneIsWatched(runtime)),
@@ -3971,7 +3973,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       testing: testRunInFlight?.laneKey === runtime.key || Boolean(udid && activeTestUdids.has(udid)),
       launching: Boolean(runtime.activeLaunchId),
       installing: laneAppInstalls.has(runtime.key),
-      lease: othersLease(appleDeviceLeaseKey(runtime.key, null), chatSessionId),
+      lease: lease && { ...lease, ofThisChat: !othersLease(leaseKey, chatSessionId) },
     }, chatSessionId);
   };
 

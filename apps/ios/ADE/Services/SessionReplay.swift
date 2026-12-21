@@ -35,7 +35,8 @@ enum SessionReplay {
   static let killSwitchFlagKey = "session-replay-ios-disabled"
   /// How long one `/flags` answer serves later activations. Control Center
   /// and Face ID deactivate the app too, and a request for each would use up
-  /// the project's flag quota. It is also how late the kill switch can be.
+  /// the project's flag quota. The first activation after it reads the kill
+  /// switch; a session that stays in the foreground does not.
   static let answerLifetime: Duration = .seconds(30 * 60)
   /// Long enough to stay off the cold-start path.
   static let startDelay: Duration = .seconds(3)

@@ -404,12 +404,14 @@ export function formatAppleShutdown(value: unknown): string {
   const app = asString(session?.appName) ?? asString(session?.bundleId);
   const lines = [result.released === true
     ? `Ended this lane's simulator session${app ? ` (${app})` : ""}. The device stays on.`
-    : "This lane had no simulator session to end."];
+    : session
+      ? `Ended nothing: ${asString(session.chatSessionId) ? `chat ${asString(session.chatSessionId)}` : "someone else"} has this lane's simulator session now${app ? ` (${app})` : ""}.`
+      : "This lane had no simulator session to end."];
   const busy = Array.isArray(result.stillBusy) ? result.stillBusy.filter(isRecord) : [];
   if (busy.length) {
     lines.push("", "The device is still in use:");
     for (const entry of busy) lines.push(`- It is ${asString(entry.reason) ?? "in use"}. ${asString(entry.nextAction) ?? "Wait for it to end"}.`);
-    if (busy.every((entry) => entry.passive === true)) lines.push("daex apple device-promote ends these itself.");
+    if (busy.every((entry) => entry.passive === true)) lines.push("None of these stops daex apple device-promote.");
   }
   return lines.join("\n");
 }

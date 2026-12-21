@@ -161,6 +161,8 @@ type FollowedTests = {
    * printed one. Xcode 27 prints the restart line without the test's name.
    */
   interrupted: Map<string, string | null>;
+  /** The interrupted names that did not fail afterwards: the test ran again, or a test of another suite has its name. */
+  finishedLater: Set<string>;
   completed: Map<string, "passed" | "failed" | "skipped">;
   /** A process died, so the totals in the log are not the run's: they can say "Executed 0 tests, with 0 failures". */
   restarted: boolean;
@@ -174,6 +176,7 @@ type FollowedTests = {
 function followTestCases(output: string): FollowedTests {
   const active: string[] = [];
   const interrupted: FollowedTests["interrupted"] = new Map();
+  const finishedLater: FollowedTests["finishedLater"] = new Set();
   const completed: FollowedTests["completed"] = new Map();
   /** From `Test case 'Class/test()' passed on '…'`, which can repeat a framework's own line. */
   const completedForXcodebuild: FollowedTests["completed"] = new Map();
@@ -189,6 +192,7 @@ function followTestCases(output: string): FollowedTests {
   const markFinished = (name: string, result: string, into = completed) => {
     into.set(name, result as "passed" | "failed" | "skipped");
     crashLine = null;
+    if (result !== "failed") for (const each of interrupted.keys()) if (sameTest(each, name)) finishedLater.add(each);
     const idx = active.indexOf(name);
     if (idx >= 0) {
       active.splice(idx, 1);
@@ -210,7 +214,10 @@ function followTestCases(output: string): FollowedTests {
         active.push(named);
       }
       if (!active.length) diedBetweenTests = true;
-      for (const name of active) interrupted.set(name, crashLine ?? interrupted.get(name) ?? null);
+      for (const name of active) {
+        interrupted.set(name, crashLine ?? interrupted.get(name) ?? null);
+        finishedLater.delete(name);
+      }
       active.length = 0;
       crashLine = null;
       continue;
@@ -256,9 +263,9 @@ function followTestCases(output: string): FollowedTests {
       markFinished(formatSwiftTestName(match[1]!), "skipped");
     }
   }
-  const isFollowed = testNameLookup([...completed.keys(), ...interrupted.keys()]);
+  const isFollowed = testNameLookup([...completed.keys(), ...[...interrupted.keys()].filter((name) => !finishedLater.has(name))]);
   for (const [name, result] of completedForXcodebuild) if (!isFollowed(name)) completed.set(name, result);
-  return { lastActive: active.at(-1) ?? null, interrupted, completed, restarted, diedBetweenTests, lastCrashLine: crashLine };
+  return { lastActive: active.at(-1) ?? null, interrupted, finishedLater, completed, restarted, diedBetweenTests, lastCrashLine: crashLine };
 }
 
 /**
@@ -354,25 +361,28 @@ function countsFromTotals(output: string): TestCounts | null {
 /** The failures and the counts of a run that left no readable bundle. */
 function resultsFromLog(output: string, log: FollowedTests, logged: AppleTestFailure[]): TestFailures & { total: TestCounts | null } {
   const total = log.restarted ? countCompletedTests(log) : countsFromTotals(output);
-  // A test that ran again and finished did not crash; its process did.
-  const crashed = new Map([...log.interrupted].filter(([name]) => !log.completed.has(name)));
   // The closing block can name a failed test that no line above it shows: its
   // process died, and the restart line is missing or was not recognized. A
   // Swift test with a display name has another name there, so each name of
   // ours that the block does not have accounts for one of its own.
   const block = failingTestsBlock(output);
-  const ours = [...logged.map((entry) => entry.test), ...crashed.keys()];
   const inBlock = testNameLookup(block);
+  // A test that ran again and passed did not crash; its process did. When the
+  // block still has the name, the one that passed is a test of another suite.
+  const crashed = new Map([...log.interrupted].filter(([name]) => (
+    !log.finishedLater.has(name) || (log.completed.get(name) === "passed" && inBlock(name))
+  )));
+  if (log.lastActive && inBlock(log.lastActive)) crashed.set(log.lastActive, log.lastCrashLine);
+  const ours = [...logged.map((entry) => entry.test), ...crashed.keys()];
   const renamed = ours.filter((name) => !inBlock(name)).length;
   const isKnown = testNameLookup([...ours, ...log.completed.keys()]);
   const unseen = block.filter((name) => !isKnown(name));
-  for (const name of unseen.slice(renamed)) {
-    crashed.set(log.lastActive && sameTest(log.lastActive, name) ? log.lastActive : name, log.lastCrashLine);
-  }
+  for (const name of unseen.slice(renamed)) crashed.set(name, log.lastCrashLine);
   if (!crashed.size) return { failures: logged, crashedTests: [], total };
   const failures = [...logged];
   for (const [test, line] of crashed) {
-    const own = failures.find((entry) => sameTest(entry.test, test));
+    // With a completion line of its own, the logged failure is the other test of that name.
+    const own = log.completed.has(test) ? undefined : failures.find((entry) => sameTest(entry.test, test));
     const message = line ?? PROCESS_ENDED;
     if (own) own.message = `${own.message}\n${message}`;
     else if (failures.length < MAX_FAILURES) failures.push({ test, file: null, line: null, message });

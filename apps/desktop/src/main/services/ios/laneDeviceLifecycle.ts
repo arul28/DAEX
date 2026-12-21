@@ -285,15 +285,19 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
           "user",
         );
       }
-      const extraHolder = deps.extraLeaseHolder?.(runtime, extra, promoteArgs.chatSessionId ?? null) ?? null;
-      if (extraHolder) {
+      const stopped: string[] = [];
+      const alreadyStopped = (): string => (stopped.length ? `Already stopped: ${stopped.join(" and ")}. ` : "");
+      const assertExtraNotLeased = (): void => {
+        const extraHolder = deps.extraLeaseHolder?.(runtime, extra, promoteArgs.chatSessionId ?? null) ?? null;
+        if (!extraHolder) return;
         throw new AdeExpectedError(
           `${APPLE_LANE_DEVICE_BUSY_CODE}: ${extra.name} is leased to ${extraHolder}, so it cannot become the lane's device now. `
+          + alreadyStopped()
           + `Wait for that turn to end, or have ${extraHolder} run daex apple lease release --token <t>; then run device-promote again.`,
           "user",
         );
-      }
-      const stopped: string[] = [];
+      };
+      assertExtraNotLeased();
       if (current) {
         /** The passive activity on the old device; throws with every other reason. */
         const passiveActivity = (): AppleLaneBusyReason[] => {
@@ -303,7 +307,7 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
           throw new AdeExpectedError(
             `${APPLE_LANE_DEVICE_BUSY_CODE}: the lane's device ${current.name} is in use, so it cannot hand over to ${extra.name} now. `
             + conflicts.map((entry) => `It is ${entry.reason}. ${entry.nextAction}. `).join("")
-            + (stopped.length ? `Already stopped: ${stopped.join(" and ")}. ` : "")
+            + alreadyStopped()
             + "Then run device-promote again.",
             "user",
           );
@@ -316,9 +320,10 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
         if (passive.some((entry) => entry.kind === "recording")) {
           await deps.stopDeviceRecording(current.udid, "released");
           stopped.push("this chat's automatic recording");
-          // Finishing a video takes seconds, and a launch or a test does not
-          // wait in this queue: one that began meanwhile keeps the device.
+          // Finishing a video takes seconds, and a launch, a test or a lease
+          // does not wait in this queue: one that began meanwhile keeps its device.
           passiveActivity();
+          assertExtraNotLeased();
         }
         if (passive.some((entry) => entry.kind === "stream")) stopped.push("the live view");
       }

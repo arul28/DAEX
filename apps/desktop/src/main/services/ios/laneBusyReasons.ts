@@ -11,8 +11,7 @@ export type LaneBusyFacts = {
   testing: boolean;
   launching: boolean;
   installing: boolean;
-  /** The lease, unless the asking chat holds it. */
-  lease: { holder: string; expiresAt: string } | null;
+  lease: { holder: string; expiresAt: string; ofThisChat: boolean } | null;
 };
 
 function recordingReason(recording: NonNullable<LaneBusyFacts["recording"]>, chatSessionId: string | null): AppleLaneBusyReason {
@@ -52,11 +51,14 @@ export function laneBusyReasons(facts: LaneBusyFacts, chatSessionId: string | nu
     reasons.push({ kind: "install", reason: "held by an install in this lane", nextAction: "Wait for the daex apple install to end", passive: false });
   }
   if (facts.lease) {
+    const { holder, expiresAt, ofThisChat } = facts.lease;
     reasons.push({
       kind: "lease",
-      reason: `leased to ${facts.lease.holder} until ${facts.lease.expiresAt}`,
-      nextAction: `Wait for that turn to end, or have ${facts.lease.holder} run daex apple lease release --token <t>`,
-      passive: false,
+      reason: `leased to ${ofThisChat ? "this chat" : holder} until ${expiresAt}`,
+      nextAction: ofThisChat
+        ? "Run daex apple lease release --token <t>"
+        : `Wait for that turn to end, or have ${holder} run daex apple lease release --token <t>`,
+      passive: ofThisChat,
     });
   }
   if (facts.recording) reasons.push(recordingReason(facts.recording, chatSessionId));

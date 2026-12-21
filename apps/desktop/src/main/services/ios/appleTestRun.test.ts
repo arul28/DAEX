@@ -263,6 +263,15 @@ describe("apple test pass/fail verdict", () => {
     }));
     expect(summarizeXcodebuildTestLog(twins, run, twinBundle).crashedTests).toEqual(["AppTests/B/loads()"]);
 
+    // Without a bundle, only what comes after the crash can say that the test finished.
+    const logOnly = (...lines: string[]) => summarizeXcodebuildTestLog(lines.join("\n"), run);
+    const [started, passed, , boom] = twins.split("\n") as [string, string, string, string];
+    const crashedOnce = { testsExecuted: 2, testsFailed: 1, crashedTests: ["loads()"] };
+    expect(logOnly(started, passed, started, boom, restart)).toMatchObject(crashedOnce);
+    expect(logOnly(started, boom, restart, started, passed, "Failing tests:", "\tA.loads()")).toMatchObject(crashedOnce);
+    expect(logOnly(started, boom, restart, "Test case 'A/loads()' passed on 'iPhone 17' (0.003 seconds)"))
+      .toMatchObject({ testsExecuted: 1, testsFailed: 0, crashedTests: [] });
+
     // A build that failed leaves a bundle with no test in it: the log decides.
     expect(parseXcresultTestSummary(JSON.stringify({ result: "unknown", totalTestCount: 0, failedTests: 0, testFailures: [] }))).toBeNull();
   });
