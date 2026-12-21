@@ -23,7 +23,8 @@ export type ChatNotice = {
    * chat's machine connects again, or when the message shows in the chat
    * after all (`alreadyThere` copies were there when it was sent). `putBack`
    * is what went back in the composer: if the message shows up and the
-   * composer still holds exactly that, it is cleared too.
+   * composer still holds exactly that, it is cleared too, down to
+   * `textBefore` (the draft it joined) when there was one.
    */
   unsent?: {
     /** The send's client id: a message with it in the chat is this send. */
@@ -31,7 +32,7 @@ export type ChatNotice = {
     texts: string[];
     submittedAt: string;
     alreadyThere: number;
-    putBack?: { text: string; attachments: readonly unknown[]; contextAttachments: readonly unknown[] };
+    putBack?: { text: string; textBefore?: string; attachments: readonly unknown[]; contextAttachments: readonly unknown[] };
   };
 };
 

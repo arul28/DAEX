@@ -4708,6 +4708,8 @@ function readLatestComposerDraftSnapshot(
 const UNSENT_TEXT_RESTORED_EVENT = "ade:chat-unsent-text-restored";
 type UnsentTextRestoredDetail = {
   appendDictation?: boolean;
+  /** The words follow a newer draft instead of giving way to it (`draftTextWithUnsent`). */
+  joinsDraft?: boolean;
   storageKey: string;
   /** The words put back; their `[Image #k]` tokens number `attachments`. */
   text: string;
@@ -4730,6 +4732,43 @@ type UnsentSendRestore = {
   appControlContextItems: AppControlContextItem[];
   builtInBrowserContextItems: BuiltInBrowserContextItem[];
 };
+
+/**
+ * The box's text once a message that did not go out is put back in it. Words
+ * typed while the send was out stay, and the put-back follows them; neither
+ * replaces the other. The same words typed again are not doubled.
+ */
+function draftTextWithUnsent(current: string, unsent: string): string {
+  if (!unsent.trim().length || current.trim() === unsent.trim()) return current;
+  return current.trim().length ? `${current.trimEnd()}\n\n${unsent}` : unsent;
+}
+
+/**
+ * A saved draft with a message that did not go out put back in it. The draft
+ * keeps all it holds; the put-back's files follow the saved ones, and its
+ * words' tokens are renumbered for the merged list, so `[Image #1]` keeps
+ * naming its own picture. Saved files keep their ids; each put-back file
+ * brings its own. The result is no longer one send's content (`restoredFor`).
+ */
+function draftWithUnsent(saved: ComposerDraftStorageSnapshot, unsent: UnsentSendRestore): ComposerDraftStorageSnapshot {
+  const attachments = unsent.attachments.length ? mergeAttachments(saved.attachments, unsent.attachments) : saved.attachments;
+  const savedIdByPath = new Map(saved.attachments.map((attachment, index) => [attachment.path, saved.attachmentDraftIds[index]]));
+  const unsentIdByPath = new Map(unsent.attachments.map((attachment, index) => [attachment.path, unsent.attachmentDraftIds[index]]));
+  return {
+    ...saved,
+    text: draftTextWithUnsent(saved.text, renumberAttachmentTokens(unsent.text, unsent.attachments, attachments)),
+    attachments,
+    attachmentDraftIds: attachments.map((attachment) => (
+      savedIdByPath.get(attachment.path) ?? unsentIdByPath.get(attachment.path) ?? createDraftAttachmentId()
+    )),
+    contextAttachments: mergeChatContextAttachments(saved.contextAttachments, unsent.contextAttachments),
+    iosContextItems: mergeComposerItemsById(saved.iosContextItems, unsent.iosContextItems),
+    appControlContextItems: mergeComposerItemsById(saved.appControlContextItems, unsent.appControlContextItems),
+    builtInBrowserContextItems: mergeComposerItemsById(saved.builtInBrowserContextItems, unsent.builtInBrowserContextItems),
+    restoredFor: undefined,
+    updatedAt: new Date().toISOString(),
+  };
+}
 
 /** Builds a draft's saved copy, at save time, from one render's fields. */
 type ComposerDraftSnapshotBuilder = (
@@ -7329,7 +7368,7 @@ function AgentChatPaneContent({
     const putBack = unsent.putBack;
     if (!putBack || unsentReconcileSessionId !== composerSessionId) return;
     // Words the person typed since are theirs, even when they match.
-    setDraft((current) => (current === putBack.text && current !== lastUserDraftTextRef.current ? "" : current));
+    setDraft((current) => (current === putBack.text && current !== lastUserDraftTextRef.current ? putBack.textBefore ?? "" : current));
     setAttachments((current) => (current === putBack.attachments ? keepEmptyArray(current) : current));
     setContextAttachments((current) => (current === putBack.contextAttachments ? keepEmptyArray(current) : current));
   }, [composerSessionId, sendArrived, setAttachments, setDraft, unsentNoticeEvents, unsentReconcile, unsentReconcileSessionId]);
@@ -15716,15 +15755,17 @@ function AgentChatPaneContent({
   // A pane that closes while a send is still in doubt (its machine dropped,
   // say) stops checking for it. A send that has not shown up goes back in its
   // chat's saved draft, with its attachments and context, so reopening the
-  // chat finds it, unless a newer draft is already there.
-  const putUnsentSendInSavedDraft = useCallback((storageKey: string, restore: UnsentSendRestore, clientSendId?: string | null) => {
+  // chat finds it, unless a newer draft is already there. A send that is known
+  // to have failed (`joinsNewerDraft`) joins that newer draft instead: nothing
+  // else holds its words.
+  const putUnsentSendInSavedDraft = useCallback((storageKey: string, restore: UnsentSendRestore, clientSendId?: string | null, joinsNewerDraft = false) => {
     // A send a pane already saw in its chat is delivered: its words never go
     // back, or the next Enter sends them a second time.
     if (isSendDelivered(clientSendId)) return;
     const saved = readComposerDraftSnapshot(storageKey, initialNativeControls)
       ?? normalizeStoredComposerDraft({ text: "" }, initialNativeControls);
     if (!saved) return;
-    // A newer draft stays as it is. Content the send itself left behind (the
+    // A newer draft is never replaced. Content the send itself left behind (the
     // device and browser selections are cleared only on success) is the same
     // content and does not count as newer.
     const hasNewerContent =
@@ -15738,8 +15779,8 @@ function AgentChatPaneContent({
         && JSON.stringify(saved.appControlContextItems) !== JSON.stringify(restore.appControlContextItems))
       || (saved.builtInBrowserContextItems.length > 0
         && JSON.stringify(saved.builtInBrowserContextItems) !== JSON.stringify(restore.builtInBrowserContextItems));
-    if (hasNewerContent) return;
-    writeComposerDraftSnapshot(storageKey, {
+    if (hasNewerContent && !joinsNewerDraft) return;
+    writeComposerDraftSnapshot(storageKey, hasNewerContent ? draftWithUnsent(saved, restore) : {
       ...saved,
       text: restore.text,
       attachments: restore.attachments,
@@ -15756,6 +15797,7 @@ function AgentChatPaneContent({
     window.dispatchEvent(new CustomEvent<UnsentTextRestoredDetail>(UNSENT_TEXT_RESTORED_EVENT, {
       detail: {
         storageKey,
+        joinsDraft: joinsNewerDraft,
         text: restore.text,
         attachments: restore.attachments,
         attachmentDraftIds: restore.attachmentDraftIds,
@@ -15793,13 +15835,14 @@ function AgentChatPaneContent({
     const onRestored = (event: Event) => {
       const detail = (event as CustomEvent<UnsentTextRestoredDetail>).detail;
       if (!paneMountedRef.current || detail?.storageKey !== composerDraftStorageKeyValue) return;
-      // Words, files and their ids in one step: the words land only in an
-      // empty box, their tokens renumbered for the merged list.
+      // Words, files and their ids in one step, the words' tokens renumbered
+      // for the merged list. Words of a send that may still arrive go only in
+      // an empty box.
       mergeRestoredIntoComposer({
         text: detail.text ?? "",
         attachments: detail.attachments ?? [],
         attachmentDraftIds: detail.attachmentDraftIds ?? [],
-        combine: (current, restoredText) => detail.appendDictation
+        combine: detail.joinsDraft ? draftTextWithUnsent : (current, restoredText) => detail.appendDictation
           ? (current.trim() ? current.trimEnd() + " " + restoredText : restoredText)
           : (current.trim().length || !restoredText ? current : restoredText),
       });
@@ -20515,7 +20558,7 @@ function AgentChatPaneContent({
             text: putBack.text ?? "",
             attachments: putBackAttachments,
             attachmentDraftIds: putBackIds,
-            combine: (current, restoredText) => (current.trim().length || !restoredText ? current : restoredText),
+            combine: draftTextWithUnsent,
           });
           setContextAttachments((current) => mergeChatContextAttachments(current, putBack.contextAttachments));
           return;
@@ -20523,34 +20566,21 @@ function AgentChatPaneContent({
         const saved = readComposerDraftSnapshot(draftStorageKeyAtQueue, initialNativeControls)
           ?? normalizeStoredComposerDraft({ text: "" }, initialNativeControls);
         if (!saved) return;
-        // The put-back's files follow the ones already saved, and its words'
-        // tokens are renumbered for that merged list, so `[Image #1]` keeps
-        // naming its own picture, not one the saved draft already had. Saved
-        // files keep their ids; each put-back file brings its own.
-        const mergedAttachments = putBackAttachments.length
-          ? mergeAttachments(saved.attachments, putBackAttachments)
-          : saved.attachments;
-        const savedIdByPath = new Map(saved.attachments.map((attachment, index) => [attachment.path, saved.attachmentDraftIds[index]]));
-        const putBackIdByPath = new Map(putBackAttachments.map((attachment, index) => [attachment.path, putBackIds[index]]));
-        const mergedIds = mergedAttachments.map((attachment) => (
-          savedIdByPath.get(attachment.path) ?? putBackIdByPath.get(attachment.path) ?? createDraftAttachmentId()
-        ));
-        const keepSavedText = saved.text.trim().length > 0 || !putBack.text;
-        writeComposerDraftSnapshot(draftStorageKeyAtQueue, {
-          ...saved,
-          text: keepSavedText
-            ? saved.text
-            : renumberAttachmentTokens(putBack.text ?? "", putBackAttachments, mergedAttachments),
-          attachments: mergedAttachments,
-          attachmentDraftIds: mergedIds,
-          contextAttachments: mergeChatContextAttachments(saved.contextAttachments, putBack.contextAttachments),
-          updatedAt: new Date().toISOString(),
-        });
+        writeComposerDraftSnapshot(draftStorageKeyAtQueue, draftWithUnsent(saved, {
+          text: putBack.text ?? "",
+          attachments: putBackAttachments,
+          attachmentDraftIds: putBackIds,
+          contextAttachments: putBack.contextAttachments,
+          iosContextItems: [],
+          appControlContextItems: [],
+          builtInBrowserContextItems: [],
+        }));
         // A pane opened on that chat since then already read its draft: it
         // merges these in, so its next save does not write them away.
         window.dispatchEvent(new CustomEvent<UnsentTextRestoredDetail>(UNSENT_TEXT_RESTORED_EVENT, {
           detail: {
             storageKey: draftStorageKeyAtQueue,
+            joinsDraft: true,
             text: putBack.text ?? "",
             attachments: putBackAttachments,
             attachmentDraftIds: putBackIds,
@@ -21363,6 +21393,42 @@ function AgentChatPaneContent({
       setAppControlContextItems(keepEmptyArray);
       setBuiltInBrowserContextItems(keepEmptyArray);
     };
+    // Until the box lets go of the send, what it holds is that send (perhaps
+    // edited since), not a newer draft for a put-back to join.
+    let composerReleased = !deferComposerClear;
+    // Puts this send back in the open composer. What the person typed or
+    // attached while it was out stays, and the send joins it. Answers what a
+    // late arrival may take out again: nothing once files joined a newer draft.
+    const putSendBackInComposer = (): NonNullable<ChatNotice["unsent"]>["putBack"] => {
+      const textBefore = draftStore.get();
+      const joinsDraft = composerReleased && (textBefore.trim().length > 0 || attachmentsRef.current.length > 0);
+      if (joinsDraft) {
+        mergeRestoredIntoComposer({
+          text: draftSnapshot,
+          attachments: attachmentsSnapshot,
+          attachmentDraftIds: attachmentDraftIdsAtSend,
+          combine: draftTextWithUnsent,
+        });
+      } else {
+        if (!textBefore.trim().length) setDraft(draftSnapshot);
+        if (!attachmentsRef.current.length) setAttachmentsWithIds(attachmentsSnapshot, attachmentDraftIdsAtSend);
+      }
+      const putBackItems = <T,>(items: T[], merge: (current: T[], incoming: T[]) => T[]) => (current: T[]): T[] => {
+        if (!current.length) return items;
+        return composerReleased ? merge(current, items) : current;
+      };
+      setContextAttachments(putBackItems(contextAttachmentsSnapshot, mergeChatContextAttachments));
+      setIosElementContextItems(putBackItems(iosContextSnapshot, mergeComposerItemsById));
+      setAppControlContextItems(putBackItems(appControlContextSnapshot, mergeComposerItemsById));
+      setBuiltInBrowserContextItems(putBackItems(builtInBrowserContextSnapshot, mergeComposerItemsById));
+      if (joinsDraft && attachmentsSnapshot.length) return undefined;
+      return {
+        text: joinsDraft ? draftStore.get() : draftSnapshot,
+        ...(joinsDraft ? { textBefore } : {}),
+        attachments: attachmentsSnapshot,
+        contextAttachments: contextAttachmentsSnapshot,
+      };
+    };
     // A send to a saved chat wakes its sleeping cloud computer first. The pane
     // and the Work row say so until the turn shows live or this submit
     // settles (display only; `CloudWakeSendMark.settle`).
@@ -21562,6 +21628,7 @@ function AgentChatPaneContent({
       }
 
       if (deferComposerClear) {
+        composerReleased = true;
         lastUserDraftTextRef.current = "";
         setDraft("");
         draftsPerSessionRef.current.delete(sessionId);
@@ -21802,20 +21869,11 @@ function AgentChatPaneContent({
         // not get this chat's words and files: they go back in the sending
         // chat's saved draft instead.
         if (draftStorageKeyAtSend !== composerDraftStorageKeyRef.current) {
-          putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend);
+          putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, null, true);
           noteUnsentElsewhere();
           return null;
         }
-        mergeRestoredIntoComposer({
-          text: draftSnapshot,
-          attachments: attachmentsSnapshot,
-          attachmentDraftIds: attachmentDraftIdsAtSend,
-          combine: (current, restoredText) => (current.trim().length ? current : restoredText),
-        });
-        setContextAttachments((current) => (current.length ? current : contextAttachmentsSnapshot));
-        setIosElementContextItems((current) => (current.length ? current : iosContextSnapshot));
-        setAppControlContextItems((current) => (current.length ? current : appControlContextSnapshot));
-        setBuiltInBrowserContextItems((current) => (current.length ? current : builtInBrowserContextSnapshot));
+        putSendBackInComposer();
         setError({ message: "Message not sent — the queue is full. Wait for the current turn to finish, then resend.", kind: "status" });
         return null;
       }
@@ -21869,7 +21927,7 @@ function AgentChatPaneContent({
       // chat or a newer draft is there.
       if (!paneMountedRef.current) {
         if (!arrivedAnyway) {
-          putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId);
+          putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId, composerReleased && !mayStillArrive);
           if (!mayStillArrive) noteUnsentElsewhere();
         }
         return null;
@@ -21957,12 +22015,7 @@ function AgentChatPaneContent({
               });
               return;
             }
-            setDraft(draftSnapshot);
-            if (!attachmentsRef.current.length) setAttachmentsWithIds(attachmentsSnapshot, attachmentDraftIdsAtSend);
-            setContextAttachments((current) => (current.length ? current : contextAttachmentsSnapshot));
-            setIosElementContextItems((current) => (current.length ? current : iosContextSnapshot));
-            setAppControlContextItems((current) => (current.length ? current : appControlContextSnapshot));
-            setBuiltInBrowserContextItems((current) => (current.length ? current : builtInBrowserContextSnapshot));
+            const putBack = putSendBackInComposer();
             setError({
               message: "Message not sent. It is back in the composer.",
               kind: "failure",
@@ -21972,7 +22025,7 @@ function AgentChatPaneContent({
                 texts: pending.texts,
                 submittedAt: pending.submittedAt,
                 alreadyThere: pending.alreadyThere,
-                putBack: { text: draftSnapshot, attachments: attachmentsSnapshot, contextAttachments: contextAttachmentsSnapshot },
+                putBack,
               },
             });
           }, delayMs);
@@ -21987,15 +22040,8 @@ function AgentChatPaneContent({
       // first send that created the chat is that chat, not a switch.
       const submittingChatOpen = draftStorageKeyAtSend === composerDraftStorageKeyRef.current
         || (handedOff != null && selectedSessionIdRef.current === handedOff.sessionId);
-      if (!submittingChatOpen && !arrivedAnyway) putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId);
-      if (submittingChatOpen && !arrivedAnyway) {
-        setDraft((current) => (current.trim().length ? current : draftSnapshot));
-        if (!attachmentsRef.current.length) setAttachmentsWithIds(attachmentsSnapshot, attachmentDraftIdsAtSend);
-        setContextAttachments((current) => (current.length ? current : contextAttachmentsSnapshot));
-        setIosElementContextItems((current) => (current.length ? current : iosContextSnapshot));
-        setAppControlContextItems((current) => (current.length ? current : appControlContextSnapshot));
-        setBuiltInBrowserContextItems((current) => (current.length ? current : builtInBrowserContextSnapshot));
-      }
+      if (!submittingChatOpen && !arrivedAnyway) putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId, composerReleased);
+      const putBack = submittingChatOpen && !arrivedAnyway ? putSendBackInComposer() : undefined;
       showOutgoing(null);
       inPlaceFirstSendHandoffRef.current = null;
       inPlaceSendKeepsKeyboardRef.current = false;
@@ -22022,7 +22068,7 @@ function AgentChatPaneContent({
               texts: unsentRecord.texts,
               submittedAt: unsentRecord.submittedAt,
               alreadyThere: unsentRecord.alreadyThere,
-              putBack: { text: draftSnapshot, attachments: attachmentsSnapshot, contextAttachments: contextAttachmentsSnapshot },
+              putBack,
             }
             // Refused before the send was put together: nothing to find in the chat, but a reconnect still clears it.
             : { texts: [], submittedAt: new Date().toISOString(), alreadyThere: 0 },
@@ -22103,6 +22149,7 @@ function AgentChatPaneContent({
     setOptimisticOutgoingMessageSynced,
     setAttachments,
     setAttachmentsWithIds,
+    draftStore,
     mergeRestoredIntoComposer,
     sessionProvider,
     cursorRuntime,
