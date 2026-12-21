@@ -599,6 +599,9 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
               utmCampaign: origin.attribution?.utm_campaign ?? null,
               promoCode: origin.promoCode?.() ?? null,
               anonId: origin.anonId ?? null,
+              // The same two values, under the same checks, as `signupMetadataParam`.
+              gravity: origin.gravity?.() ?? null,
+              gravityMeasure: webGravityMeasure(),
             },
           } : {}),
         }),

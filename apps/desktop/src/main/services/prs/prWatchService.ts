@@ -16,7 +16,7 @@ import {
 } from "../../../shared/prWatch";
 import type { AgentChatMessageSessionArgs } from "../../../shared/types/chat";
 import { isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
-import { parseSyntheticGithubPrId, type PrActionRun, type PrCheck, type PrComment, type PrEventPayload, type PrReview, type PrSummary } from "../../../shared/types/prs";
+import { parseSyntheticGithubPrId, type PrActionRun, type PrCheck, type PrComment, type PrEventPayload, type PrReview, type PrReviewThreadState, type PrSummary } from "../../../shared/types/prs";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { githubAuthFailureKindOf } from "../github/githubRateLimit";
 import type { Logger } from "../logging/logger";
@@ -53,8 +53,11 @@ export type PrWatchServiceDeps = {
     listAll: () => PrSummary[];
     refresh: (args: { prIds: string[]; background?: boolean; invalidateCache?: boolean }) => Promise<PrSummary[]>;
     getChecks: (prId: string) => Promise<PrCheck[]>;
-    getComments: (prId: string) => Promise<PrComment[]>;
+    /** `strict` rejects unless every comment was read; otherwise half a list may come back. */
+    getComments: (prId: string, options?: { strict?: boolean }) => Promise<PrComment[]>;
     getReviews: (prId: string) => Promise<PrReview[]>;
+    /** Absent on an older PR service: every inline comment then counts as unresolved. */
+    getReviewThreadStates?: (prId: string) => Promise<PrReviewThreadState[]>;
     /** Ship reads the head from the newest run when the PR row lags a push. */
     getActionRuns?: (prId: string) => Promise<PrActionRun[]>;
     /** Absent on an older PR service: the watch then never reports a merge-queue drop. */
@@ -374,6 +377,37 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     emitWatchChanged(record, stopped, pr);
   };
 
+  /**
+   * Marks the inline comments this pass could tell with their thread's state.
+   * GitHub's comment list does not carry it, so it is read only when such a
+   * comment exists. A failed read leaves them unmarked: told rather than lost.
+   */
+  const readThreadStates = async (
+    record: PrChatWatchRecord,
+    prId: string,
+    remarks: PrWatchRemark[] | null,
+    ignored: ReadonlySet<string>,
+  ): Promise<void> => {
+    if (!prService.getReviewThreadStates) return;
+    const heldIds = new Set(record.state.held.flatMap((change) =>
+      change.kind === "remarks" ? change.remarks.map((remark) => remark.id) : []));
+    const tellable = (remarks ?? []).filter((remark) =>
+      remark.kind === "review_comment" && (heldIds.has(remark.id) || !ignored.has(remark.id)));
+    if (tellable.length === 0) return;
+    try {
+      const byCommentId = new Map<string, PrReviewThreadState>((await prService.getReviewThreadStates(prId))
+        .flatMap((thread) => thread.commentNodeIds.map((id) => [`review:${id}`, thread] as const)));
+      for (const remark of tellable) {
+        const thread = byCommentId.get(remark.id);
+        if (!thread) continue;
+        remark.isResolved = thread.isResolved;
+        remark.isOutdated = thread.isOutdated;
+      }
+    } catch (error) {
+      logger.debug("prs.watch_thread_state_read_failed", { prId, error: getErrorMessage(error) });
+    }
+  };
+
   const runPass = async (
     record: PrChatWatchRecord,
     prs: Map<string, PrSummary>,
@@ -413,6 +447,20 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     const detailDue = force || terminal || prChanged || holding || nowMs - mem.lastDetailAtMs >= PR_WATCH_DETAIL_REFRESH_MS;
     if (!detailDue) return;
 
+    // Held news is checked against the whole comment list, so a deleted comment
+    // is not told. Half a list still brings new comments, but proves nothing gone.
+    const holdsRemarks = record.state.held.some((change) => change.kind === "remarks");
+    let commentsComplete = false;
+    const readComments = async (prId: string): Promise<PrComment[] | null> => {
+      if (holdsRemarks) {
+        const all = await prService.getComments(prId, { strict: true }).catch(() => null);
+        if (all) {
+          commentsComplete = true;
+          return all;
+        }
+      }
+      return await prService.getComments(prId).catch(() => null);
+    };
     let checks: PrCheck[] | null = null;
     let comments: PrComment[] | null = null;
     let reviews: PrReview[] | null = null;
@@ -427,7 +475,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       };
       [checks, comments, reviews, mergeQueueRemoval] = await Promise.all([
         prService.getChecks(pr.id).catch(noteRefusal),
-        prService.getComments(pr.id).catch(() => null),
+        readComments(pr.id),
         prService.getReviews(pr.id).catch(noteRefusal),
         pr.state === "open" && prService.getMergeQueueRemoval
           ? prService.getMergeQueueRemoval(pr.id).catch((error: unknown) => {
@@ -441,7 +489,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     } else {
       // The last word before a merge or close still counts.
       [comments, reviews] = await Promise.all([
-        prService.getComments(pr.id).catch(() => null),
+        readComments(pr.id),
         prService.getReviews(pr.id).catch(() => null),
       ]);
     }
@@ -473,6 +521,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       if (inlineDigests[remark.id] === digest) ignored.add(remark.id);
       inlineDigests[remark.id] = digest;
     }
+    await readThreadStates(record, pr.id, remarks, ignored);
     const botSummaryDigests: Record<string, string> = {};
     if (pr.headSha && comments !== null) {
       for (const remark of remarks ?? []) {
@@ -491,6 +540,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       checks,
       remarks,
       ignoredRemarkIds: ignored,
+      commentsComplete,
       mergeQueueRemoval,
       watchStartedAt: record.startedAt,
       permanentlyUnreadable,

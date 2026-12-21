@@ -197,6 +197,27 @@ ${copy.connectionKnown === false ? "" : identityChain({
 }
 
 /**
+ * GitHub limits how often DAEX's server may finish a sign-in, and refused this
+ * one for now. Its code still works, and so does this page's own address: the
+ * button's empty `href` loads it again, so the page holds neither the code nor
+ * the state. Every client kind sees it, since nothing has ended yet.
+ */
+export function githubBusyRetryPage(retryAfterSec: number): Response {
+  const wait = retryAfterSec < 60
+    ? `${retryAfterSec} ${retryAfterSec === 1 ? "second" : "seconds"}`
+    : `${Math.ceil(retryAfterSec / 60)} ${retryAfterSec <= 60 ? "minute" : "minutes"}`;
+  const document = brandDocument({
+    title: "GitHub is temporarily busy",
+    card: `<p class="sub">Your GitHub sign-in is not finished yet. Try again in ${wait}.</p>
+<a class="primary" href="">Try again</a>`,
+    foot: "Keep this page open. This sign-in works for 10 minutes.",
+  });
+  const response = page(document, 503);
+  response.headers.set("retry-after", String(retryAfterSec));
+  return response;
+}
+
+/**
  * Desktop and CLI, after GitHub's install page with `setup_action=request`
  * and no code: a member asked an organization's owners to install the App.
  * Nothing connected yet.

@@ -22,7 +22,7 @@ import {
   type CloudComputerType,
   type CloudPaidPlanId,
 } from "./plans";
-import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
+import { CloudProviderError, isTransientProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
 import { machineCopiesGoneStatements } from "../accountProjects/store";
 
@@ -611,9 +611,56 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
     });
     return;
   }
-  // The event name, plus the closed codes that say which failure it was:
-  // `meta` also carries account and instance ids and free text, which stay in the log.
+  sendCloudFailure(event, meta, area, detail);
+}
+
+/**
+ * The Sentry event of a failure, with no throttle: for a caller that already
+ * decided, across isolates, that this one goes out. The event name, plus the
+ * closed codes that say which failure it was: `meta` also carries account and
+ * instance ids and free text, which stay in the log.
+ */
+export function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
   Sentry.captureMessage(event, { level: "warning", fingerprint: [event], tags: { area, ...failureCodeTags(meta) }, ...(detail ? { extra: detail } : {}) });
+}
+
+/** Failed ticks in a row before an outage the provider ends by itself reaches Sentry. */
+const TRANSIENT_FAILURE_ALERT_TICKS = 3;
+/** A streak whose last failed tick is older than this is over: the slowest of these checks runs every ten minutes. */
+const FAILURE_STREAK_GAP_MS = 60 * 60_000;
+const failureStreakKey = (event: string): string => `failure_streak:${event}`;
+
+/**
+ * A cron tick's call to Agent 37 failed. An outage there (a 5xx, a 429, a
+ * timeout) mostly ends by the next tick, so it is only logged until it failed
+ * `TRANSIENT_FAILURE_ALERT_TICKS` ticks in a row. Any other failure (a key
+ * refused, an answer DAEX can't read) reaches Sentry at once. The streak is a
+ * `cloud_settings` row, since each tick may run in a new isolate;
+ * {@link endFailedTicks} ends it. Never throws.
+ */
+export async function reportFailedTick(env: CloudDb, event: string, error: unknown, now: number, otherCode = "unknown"): Promise<void> {
+  const known = error instanceof CloudProviderError;
+  const meta: Record<string, unknown> = {
+    code: known ? error.code : otherCode,
+    ...(known ? { status: error.status, provider: "agent37" } : {}),
+    message: error instanceof Error ? error.message.slice(0, 160) : "unknown",
+  };
+  if (!isTransientProviderError(error) && !(known && error.status === 429)) {
+    reportCloudFailure(event, meta);
+    return;
+  }
+  // A count that can't be saved must not hide the outage.
+  const failedTicks = await countInSettings(env, failureStreakKey(event), now, { startOverAfterMs: FAILURE_STREAK_GAP_MS, from: "last" })
+    .catch(() => TRANSIENT_FAILURE_ALERT_TICKS);
+  if (failedTicks < TRANSIENT_FAILURE_ALERT_TICKS) logCloud(event, { ...meta, failedTicks });
+  else reportCloudFailure(event, { ...meta, failedTicks });
+}
+
+/** The tick's call worked: its streak is over. Writes nothing while there is none. Never throws. */
+export async function endFailedTicks(env: CloudDb, event: string): Promise<void> {
+  await env.DB.prepare("delete from cloud_settings where key = ?").bind(failureStreakKey(event)).run().catch((error: unknown) => {
+    logCloud("cloud.failure_streak_end_failed", { failure: event, message: error instanceof Error ? error.message : "unknown" });
+  });
 }
 
 /**
@@ -625,6 +672,7 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
 const FAILURE_CODE_TAGS: ReadonlyArray<readonly [string, string]> = [
   ["code", "failure_code"], ["kind", "failure_kind"], ["step", "failure_step"], ["reason", "failure_reason"],
   ["look", "failure_kind"], ["job", "failure_kind"], ["alert", "failure_kind"], ["signal", "failure_kind"], ["abuse", "failure_kind"], ["emailKind", "failure_kind"],
+  ["provider", "provider"],
 ];
 const FAILURE_CODE_VALUE = /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/;
 
@@ -686,6 +734,32 @@ export async function writeSetting(env: CloudEnv, key: string, value: string, no
     insert into cloud_settings (key, value, updated_at) values (?, ?, ?)
     on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at
   `).bind(key, value, now).run();
+}
+
+/**
+ * Counts one more under `key` in one atomic write, so counts from several
+ * isolates add up. Returns the count with this one. It starts over at 1 once
+ * `startOverAfterMs` passed `from` the `last` count (a streak) or the `first`
+ * one (a window).
+ */
+export async function countInSettings(env: CloudDb, key: string, now: number, how: { startOverAfterMs: number; from: "last" | "first" }): Promise<number> {
+  const row = await env.DB.prepare(`
+    insert into cloud_settings (key, value, updated_at) values (?1, '1', ?2)
+    on conflict (key) do update set
+      value = case when cloud_settings.updated_at <= ?3 then '1' else cast(cast(cloud_settings.value as integer) + 1 as text) end,
+      updated_at = case when cloud_settings.updated_at <= ?3 or ?4 = 'last' then ?2 else cloud_settings.updated_at end
+    returning value
+  `).bind(key, now, now - how.startOverAfterMs, how.from).first<{ value: string }>();
+  return Number(row?.value ?? 1);
+}
+
+/** Takes `key` for `everyMs`: true for one caller, across isolates, false until that long after it. */
+export async function claimEvery(env: CloudDb, key: string, everyMs: number, now: number): Promise<boolean> {
+  const claim = await env.DB.prepare(`
+    insert into cloud_settings (key, value, updated_at) values (?1, ?2, ?3)
+    on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at where cloud_settings.updated_at <= ?4
+  `).bind(key, String(now), now, now - everyMs).run();
+  return (claim.meta?.changes ?? 0) === 1;
 }
 
 /* ---- Computers ---- */

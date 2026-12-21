@@ -8,7 +8,7 @@ import { type CloudSettings } from "./settings";
 import { fallbackMode } from "./sponsoredSwitch";
 export { fallbackMode };
 import { readCloudSettings } from "./settings";
-import { logCloud, readTimeSetting, reportCloudFailure, writeSetting } from "./store";
+import { claimEvery, countInSettings, logCloud, readTimeSetting, reportCloudFailure, sendCloudFailure, writeSetting } from "./store";
 import { fallbackAnswerReader, readRefusal, relayHeaders, relayPlain, tokenCount, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
 import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttachmentNotes } from "./freeModelsContent";
 
@@ -21,7 +21,8 @@ import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttach
  *   every account together, the account's day there, a call still uncovered
  *   after the server's card request, Gravity unreachable or slow to start,
  *   and every refusal `gravityFailed` names), or first (the switch at `only`,
- *   or a chat inside its stretch here). It reads text only: after Gravity, a
+ *   a chat inside its stretch here, or Gravity paused for a minute after
+ *   failures in a row, `noteGravityFailure`). It reads text only: after Gravity, a
  *   chat's images and PDFs go as short notes;
  * - every call of a model only DAEX's key runs (`ownKeyModel`), with its images.
  * The person sees the same model name and the same ads; a call answered here
@@ -114,6 +115,57 @@ export async function fallbackLimits(env: GravityEnv, now: number, settings: Clo
   if (fallbackMode(env, settings) === "off") return null;
   if (now - (await readTimeSetting(env, KEY_REFUSED_AT)) < KEY_REFUSED_PAUSE_MS) return null;
   return { accountMicros: barLimitMicros(settings), settings };
+}
+
+/* ---- Gravity's health, shared by every isolate (`cloud_settings`) ---- */
+
+/** Failures in a row, with no answer between them, that pause Gravity. */
+const GRAVITY_PAUSE_AFTER = 3;
+/** The pause: calls that may use DAEX's key go there first this long, so a chat doesn't wait on a Gravity that is down. */
+const GRAVITY_PAUSE_MS = 60_000;
+const GRAVITY_PAUSED_AT = "free_models_gravity_paused_at";
+const GRAVITY_STREAK = "free_models_gravity_streak";
+/** The owner hears of an outage, not of a blip the fallback covered: this many failures within the window, at most one alert each `GRAVITY_ALERT_EVERY_MS`. */
+const GRAVITY_ALERT_FAILURES = 5;
+const GRAVITY_ALERT_WINDOW_MS = 5 * 60_000;
+const GRAVITY_ALERT_EVERY_MS = 30 * 60_000;
+const GRAVITY_FAILURES = "free_models_gravity_failures";
+const GRAVITY_ALERT_AT = "free_models_gravity_alert_at";
+
+/** `paused`: DAEX's key goes first now. `failing`: Gravity's last call failed, so its next answer ends the streak (`noteGravityAnswered`). */
+export type GravityHealth = { paused: boolean; failing: boolean };
+
+export async function readGravityHealth(env: GravityEnv, now: number): Promise<GravityHealth> {
+  const rows = await env.DB.prepare("select key, value from cloud_settings where key in (?, ?)")
+    .bind(GRAVITY_PAUSED_AT, GRAVITY_STREAK).all<{ key: string; value: string }>();
+  const valueOf = (key: string): number => Number((rows.results ?? []).find((row) => row.key === key)?.value ?? 0);
+  return { paused: now - valueOf(GRAVITY_PAUSED_AT) < GRAVITY_PAUSE_MS, failing: valueOf(GRAVITY_STREAK) > 0 };
+}
+
+/**
+ * Gravity was down for a call: a 5xx, no answer, a stream that never started
+ * (`down`), or a limit of its own. Always logged. The third `down` in a row
+ * pauses Gravity, and after a pause the first one pauses it again. Sentry
+ * hears of it by rate (`GRAVITY_ALERT_FAILURES`), never once per call.
+ */
+export async function noteGravityFailure(env: GravityEnv, event: string, meta: Record<string, unknown>, down: boolean, now: number): Promise<void> {
+  logCloud(event, meta);
+  const [streak, failures] = await Promise.all([
+    down ? countInSettings(env, GRAVITY_STREAK, now, { startOverAfterMs: GRAVITY_ALERT_WINDOW_MS, from: "last" }) : 0,
+    countInSettings(env, GRAVITY_FAILURES, now, { startOverAfterMs: GRAVITY_ALERT_WINDOW_MS, from: "first" }),
+  ]);
+  if (streak >= GRAVITY_PAUSE_AFTER) {
+    await writeSetting(env, GRAVITY_PAUSED_AT, String(now), now);
+    logCloud("cloud.free_models.gravity_paused", { streak, seconds: GRAVITY_PAUSE_MS / 1000 });
+  }
+  if (failures >= GRAVITY_ALERT_FAILURES && (await claimEvery(env, GRAVITY_ALERT_AT, GRAVITY_ALERT_EVERY_MS, now))) {
+    sendCloudFailure(event, { ...meta, provider: "gravity" }, "cloud", { failures, windowMinutes: GRAVITY_ALERT_WINDOW_MS / 60_000 });
+  }
+}
+
+/** Gravity answered a call after a failure: the next failure starts a new streak. */
+export async function noteGravityAnswered(env: GravityEnv): Promise<void> {
+  await env.DB.prepare("delete from cloud_settings where key = ?").bind(GRAVITY_STREAK).run();
 }
 
 const keySet = (env: GravityEnv): boolean => Boolean(env.OPENROUTER_FREE_MODELS_KEY?.trim());
@@ -339,7 +391,7 @@ export type FallbackCall = {
   signal: AbortSignal | undefined;
   /**
    * What Gravity did with the call, which the model never got. `untried`: the fallback goes first (the switch
-   * at `only`, or a chat inside its stretch). `busy`: Gravity's capacity or DAEX's minute for it; a call with
+   * at `only`, a chat inside its stretch, or Gravity paused). `busy`: Gravity's capacity or DAEX's minute for it; a call with
    * an attachment waits for Gravity, which reads it. `failed`: still uncovered, unreachable, slow to
    * start, the account's day there used up, or a refusal `gravityFailed` names; its attachments go as notes.
    * `never`: Gravity doesn't host the model, so this is its only upstream.

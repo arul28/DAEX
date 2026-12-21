@@ -45,12 +45,14 @@ import {
   isPendingId,
   isProductionCloud,
   cloudEnvironmentOf,
+  endFailedTicks,
   MOVE_GRACE_MS,
   liveUsedMilli,
   logCloud,
   nameMachineAfterComputerStatement,
   planIdOf,
   reportCloudFailure,
+  reportFailedTick,
   readSetting,
   readTimeSetting,
   restartStretchStatements,
@@ -154,8 +156,9 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
   let instances: CloudInstance[];
   try {
     instances = await provider.listInstances();
+    await endFailedTicks(env, "cloud.tick_list_failed");
   } catch (error) {
-    reportCloudFailure("cloud.tick_list_failed", { code: error instanceof CloudProviderError ? error.code : "unknown" });
+    await reportFailedTick(env, "cloud.tick_list_failed", error, now);
     // The list only moves statuses and finds gone computers; the zero stop and the warnings read the rows. So an
     // unreadable list (Agent 37 down or its key missing, or the Mac's key missing) never lets a computer of either
     // kind run past 0 credits unwarned: each stop goes to its own provider, and one that fails is reported.
@@ -621,8 +624,9 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
   let billing;
   try {
     billing = await provider.billing();
+    await endFailedTicks(env, "cloud.billing_read_failed");
   } catch (error) {
-    reportCloudFailure("cloud.billing_read_failed", { code: error instanceof CloudProviderError ? error.code : "unknown" });
+    await reportFailedTick(env, "cloud.billing_read_failed", error, now);
     return;
   }
   const alerts: string[] = [];

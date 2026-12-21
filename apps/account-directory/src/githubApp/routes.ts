@@ -40,9 +40,9 @@ import {
 } from "./grants";
 import { recordGithubAccountCreated } from "../cloud/freePlanGithub";
 import { captureGithubAppConnect, type GithubAppConnectEvent } from "../cloud/analytics";
-import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokens, type GithubUser } from "./oauth";
+import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokenResult, type GithubTokens, type GithubUser } from "./oauth";
 import { finishAccountAuthCallback, handleAccountAuthRedeem, handleAccountAuthStart } from "./accountAuthRoutes";
-import { confirmPage, connectedPage, failurePage, installRequestedPage, installedPage, maskEmail, type FailureKind } from "./pages";
+import { confirmPage, connectedPage, failurePage, githubBusyRetryPage, installRequestedPage, installedPage, maskEmail, type FailureKind } from "./pages";
 import { constantTimeEqual, randomBase64Url, randomHex, seal, sha256Hex, signInAad, signInTokensAad, unseal } from "./seal";
 import {
   badRequest,
@@ -395,6 +395,18 @@ const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 const USER_READ_RETRY_DELAYS_MS = [1_000, 2_500] as const;
 /** One more exchange after a 5xx or a network failure: GitHub may never have used the code. */
 const EXCHANGE_RETRY_DELAY_MS = 1_000;
+/** The longest wait GitHub may ask for that is waited out inside the callback. */
+const EXCHANGE_INLINE_WAIT_SEC = 5;
+/** A wait GitHub didn't name. */
+const EXCHANGE_DEFAULT_WAIT_SEC = 30;
+/** GitHub's code works for 10 minutes: a longer wait ends the sign-in, since the code would not outlive it. */
+const EXCHANGE_LONGEST_WAIT_SEC = 9 * 60;
+/** Times one sign-in may be sent to the "try again" page. */
+const EXCHANGE_PARK_LIMIT = 10;
+
+/** GitHub limited this Worker's requests (its address is shared by every Worker). It never looked at the code. */
+const isExchangeLimited = (result: GithubTokenResult): result is Extract<GithubTokenResult, { kind: "transient" }> =>
+  !result.ok && result.kind === "transient" && (result.status === 429 || (result.status === 403 && result.retryAfterSec != null));
 
 /** GitHub's own pages (no state DAEX knows): a request waits on the owners, an install or update is done; anything else is unknown. */
 function installElsewherePage(setupAction: GithubAppSetupAction | null): Response {
@@ -405,7 +417,8 @@ function installElsewherePage(setupAction: GithubAppSetupAction | null): Respons
 /**
  * `GET /github/app/callback?code&state` (or `?error&state`). The state finds
  * the sign-in by its hash and is spent by one conditional update, so it works
- * once and only within the hour. The code is exchanged with the client
+ * once and only within the hour (a second time only when GitHub was too busy
+ * to look at the code, `parkForRetry`). The code is exchanged with the client
  * secret and the PKCE verifier; the token's `GET /user` names the GitHub
  * user.
  *
@@ -469,7 +482,8 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     const resultCode = githubError === "access_denied" ? "denied" : "error";
     await finishSignIn(rt, row, "failed", resultCode);
     const oauthError = resultCode === "error" ? githubError.slice(0, 64) : undefined;
-    logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: resultCode === "denied" ? "denied" : "github_error", oauthError, connectMode });
+    if (resultCode === "denied") logGithubApp({ event: "github_app.sign_in_cancelled", userId: row.user_id, client: row.client_kind, kind: "at_github", connectMode });
+    else logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: "github_error", oauthError, connectMode });
     captureConnectStep(env, waitUntil, row, "returned", resultCode);
     return failureResponse(row, resultCode === "denied" ? "denied" : "refused", 302, oauthError ?? null);
   }
@@ -520,6 +534,7 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     logGithubApp({ event: "github_app.sign_in_update_reauth", userId: row.user_id, client: row.client_kind, connectMode, setupAction });
     return redirect(authorize.toString());
   }
+  // Sent again when the person retries: the event's id is the sign-in's, so it counts once.
   captureConnectStep(env, waitUntil, row, "returned", code ? "ok" : "error");
   if (!code || code.length > 256 || !constantTimeEqual(redirectUri, row.redirect_uri)) {
     await finishSignIn(rt, row, "failed", "error");
@@ -543,9 +558,19 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
   let exchanged = await exchange();
   let exchangeAttempts = 1;
   if (!exchanged.ok && exchanged.kind === "transient") {
-    await pause(EXCHANGE_RETRY_DELAY_MS);
-    exchanged = await exchange();
-    exchangeAttempts += 1;
+    const waitSec = isExchangeLimited(exchanged) ? exchanged.retryAfterSec : null;
+    if (waitSec == null || waitSec <= EXCHANGE_INLINE_WAIT_SEC) {
+      await pause(Math.max(EXCHANGE_RETRY_DELAY_MS, (waitSec ?? 0) * 1_000));
+      exchanged = await exchange();
+      exchangeAttempts += 1;
+    }
+  }
+  if (isExchangeLimited(exchanged)) {
+    const parked = await parkForRetry(rt, row, exchanged.retryAfterSec ?? EXCHANGE_DEFAULT_WAIT_SEC);
+    if (parked) {
+      logGithubApp({ event: "github_app.sign_in_waits_for_github", userId: row.user_id, client: row.client_kind, attempts: exchangeAttempts, status: exchanged.status, retryAfterSec: exchanged.retryAfterSec ?? undefined, connectMode });
+      return parked;
+    }
   }
   if (!exchanged.ok) {
     await finishSignIn(rt, row, "failed", "error");
@@ -628,6 +653,20 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
   });
 }
 
+/**
+ * GitHub asked for a longer wait: the sign-in goes back to `pending`, so the
+ * same address (its state and GitHub's unused code) finishes it once the
+ * person tries again, and a polling client still reads `pending`. Null when a
+ * retry can't work (the code would run out first, or too many tries): the
+ * caller ends the sign-in.
+ */
+async function parkForRetry(rt: GithubAppRuntime, row: SignInRow, retryAfterSec: number): Promise<Response | null> {
+  if (retryAfterSec > EXCHANGE_LONGEST_WAIT_SEC) return null;
+  if (await overLimit(rt.db, row.id, "exchange_retry", EXCHANGE_PARK_LIMIT, GITHUB_APP_SIGN_IN_TTL_MS, Date.now())) return null;
+  const parked = await rt.db.prepare("update github_app_sign_ins set status = 'pending' where id = ? and status = 'exchanging'").bind(row.id).run();
+  return (parked.meta?.changes ?? 0) === 1 ? githubBusyRetryPage(Math.max(1, retryAfterSec)) : null;
+}
+
 /** Ends a connect sign-in's wait for its confirm, once: its held tokens are the caller's to save or drop. */
 async function claimConfirm(db: D1Database, signInId: string): Promise<boolean> {
   const claim = await db.prepare(
@@ -690,7 +729,7 @@ async function handleConfirm(request: Request, env: GithubAppEnv, waitUntil?: Wa
     if (waitUntil) waitUntil(dropped); else await dropped;
     if (choice === "cancel") {
       await finishSignIn(rt, row, "failed", "denied");
-      logGithubApp({ event: "github_app.sign_in_failed", userId: row.user_id, client: row.client_kind, kind: "cancelled_at_confirm" });
+      logGithubApp({ event: "github_app.sign_in_cancelled", userId: row.user_id, client: row.client_kind, kind: "at_confirm", connectMode: row.connect_mode });
       return failureResponse(row, "denied", 303);
     }
     await finishSignIn(rt, row, "expired", null);

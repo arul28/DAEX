@@ -29,10 +29,12 @@ import {
 import {
   CLOUD_ENV_METADATA,
   cloudEnvironmentOf,
+  endFailedTicks,
   logCloud,
   ownedComputer,
   readSetting,
   reportCloudFailure,
+  reportFailedTick,
   type CloudEnv,
 } from "./store";
 import { channelTemplate, parseAdeTemplateBuild, readUpdateTargets, snapshotBaseBelowFloor, snapshotBaseFloor } from "./updates";
@@ -74,6 +76,7 @@ export const SNAPSHOT_REFRESH_MIN_INTERVAL_MS = 60 * 60_000;
 const ORPHAN_FORK_MAX_AGE_MS = 15 * 60_000;
 const STUCK_BUILDING_MAX_AGE_MS = 20 * 60_000;
 const SWEEP_BATCH_LIMIT = 20;
+const ORPHAN_SCAN_FAILED = "cloud.repo_snapshot_provider_orphan_scan_failed";
 const SNAPSHOT_ID_PATTERN = /^[a-f0-9-]{8,64}$/i;
 
 export type RepoSnapshotRow = {
@@ -630,6 +633,7 @@ export async function sweepRepoSnapshots(
     const activeSnapshotIds = new Set(activeRows.map((r) => r.id));
     const activeForkIds = new Set(activeRows.map((r) => r.fork_instance_id).filter((id): id is string => Boolean(id)));
     const instances = await provider.listInstances();
+    await endFailedTicks(env, ORPHAN_SCAN_FAILED);
     for (const inst of instances) {
       if (inst.metadata.ade_snapshot_fork !== "1") continue;
       if ((inst.metadata[CLOUD_ENV_METADATA] ?? "production") !== deployEnv) continue;
@@ -643,10 +647,7 @@ export async function sweepRepoSnapshots(
       }
     }
   } catch (error) {
-    reportCloudFailure("cloud.repo_snapshot_provider_orphan_scan_failed", {
-      code: error instanceof CloudProviderError ? error.code : "scan_failed",
-      message: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
-    });
+    await reportFailedTick(env, ORPHAN_SCAN_FAILED, error, now, "scan_failed");
   }
 
   // 2. Stuck `building` rows (or stale `build_job_id` on `ready`/`failed` rows) whose job ended/expired.

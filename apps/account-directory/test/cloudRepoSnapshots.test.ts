@@ -19,7 +19,8 @@ import {
   type CloudRepoSnapshotList,
 } from "../src/cloud/contract";
 import { runCloudJobs, type CloudJobDeps } from "../src/cloud/jobs";
-import { createCloudProvider, type CloudSnapshotTemplate } from "../src/cloud/provider";
+import { noteGravityFailure } from "../src/cloud/freeModelsFallback";
+import { CloudProviderError, createCloudProvider, type CloudSnapshotTemplate } from "../src/cloud/provider";
 import {
   SNAPSHOT_MAX_PER_ACCOUNT,
   SNAPSHOT_STALE_MS,
@@ -858,6 +859,35 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(killedPids).toEqual(["400", "401"]);
     },
   );
+
+  it("an outage of a provider reaches Sentry once it lasts, not for each failed tick or call", async () => {
+    const h = await setupHarness();
+    const sweep = (minute: number, listInstances: () => Promise<CloudInstance[]>) =>
+      sweepRepoSnapshots(h.env, { ...h.provider, listInstances }, NOW + minute * 60_000);
+    const down = (status: number) => async () => { throw new CloudProviderError("Agent 37 is down.", "provider_error", status); };
+    // Two failed ticks, one that works, two more: nothing. The third in a row is the outage.
+    await sweep(0, down(503));
+    await sweep(10, down(429));
+    await sweep(20, async () => []);
+    await sweep(30, down(502));
+    await sweep(40, down(500));
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalled();
+    await sweep(50, down(503));
+    expect(sentryCaptureMessageMock.mock.calls).toEqual([["cloud.repo_snapshot_provider_orphan_scan_failed", expect.objectContaining({
+      tags: expect.objectContaining({ failure_code: "provider_error", provider: "agent37" }),
+    })]]);
+
+    // Gravity: five failures within five minutes, then at most one alert in thirty.
+    sentryCaptureMessageMock.mockClear();
+    const fail = (second: number) => noteGravityFailure(h.env, "cloud.free_models.gravity_refused", { status: 502, code: "http_502", fallback: true }, true, NOW + second * 1000);
+    for (const second of [0, 5, 10, 15]) await fail(second);
+    await fail(400);
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalled();
+    for (let second = 401; second < 900; second += 20) await fail(second);
+    expect(sentryCaptureMessageMock).toHaveBeenCalledTimes(1);
+    for (let second = 2_300; second < 2_400; second += 20) await fail(second);
+    expect(sentryCaptureMessageMock).toHaveBeenCalledTimes(2);
+  });
 
   it("alerts Sentry via reportCloudFailure on scrub gate & fork delete failures, stays quiet on user-deleted cancel, and tags ade_cloud_action with cloud_snapshot", async () => {
     const h = await setupHarness();

@@ -1630,6 +1630,13 @@ the only caller of `inference.trygravity.ai`.
   suspended account reaches Sentry (`cloud.free_models.gravity_refused`)
   and reads as unavailable; Gravity's words pass only for a request it found
   wrong.
+- **Gravity down:** three failures in a row (a 5xx, no answer, or a stream
+  that never starts) pause Gravity for a minute: calls that may use DAEX's own
+  key go there first, so other chats don't wait on it. A call that key can't
+  take still tries Gravity. Each failure is logged, but Sentry hears only of
+  five within five minutes, at most once every 30 minutes. The counts and the
+  pause are `cloud_settings` rows (`free_models_gravity_*`), since Worker
+  isolates share no memory.
 - **Ads:** a chat the proxy served in the last day gets ads on any plan
   and machine (`POST /cloud/sponsored/ad` with `instanceId: null`), under the
   DAEX Free Models yes and countries instead of the Free plan's, with their

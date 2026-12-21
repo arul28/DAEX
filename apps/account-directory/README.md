@@ -1659,7 +1659,15 @@ Which GitHub page a connect opens (`connectMode`):
 - Each step is one server-side `ade_github_app_connect` (`started`,
   `returned`, `connected`; `connect_mode`, `status`, `setup_action`). A failed
   callback is a Sentry warning tagged with its kind, client, connect mode and
-  setup action, never a code, state or token.
+  setup action, never a code, state or token. A person who presses Cancel, at
+  GitHub or on the confirm page, is only logged (`sign_in_cancelled`).
+- GitHub can limit the code exchange (429), since every Worker shares its
+  addresses. A wait of up to 5 s is waited out in the callback, then the code
+  is exchanged once more. For a longer one, or a second 429, the sign-in goes
+  back to `pending` and every client's browser gets a "GitHub is temporarily
+  busy" page. Its Try again button loads the same address, so the state and
+  GitHub's unused code (good for 10 minutes) finish the sign-in. A wait of over
+  9 minutes, or more than 10 tries, ends the sign-in as failed.
 
 Renewal with one writer:
 

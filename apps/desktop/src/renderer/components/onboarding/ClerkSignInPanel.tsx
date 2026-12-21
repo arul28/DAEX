@@ -9,7 +9,7 @@ import {
   isEmbeddedInAppBrowser,
 } from "../../webclient/account/inAppBrowser";
 import { useClerkSignIn, type ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
-import { noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
+import { noteWebClientHumanInteraction, webBrowserHandoffHref } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -115,13 +115,13 @@ export function ClerkSignInPanel({
   const inAppBrowser = isEmbeddedInAppBrowser();
   const showInAppGoogleHint = inAppBrowser && providers.includes("oauth_google");
   const chromeIntentUrl = showInAppGoogleHint && isAndroidUserAgent() && typeof window !== "undefined"
-    ? androidChromeIntentUrl(window.location.href)
+    ? androidChromeIntentUrl(webBrowserHandoffHref())
     : null;
 
   const onCopyLink = () => {
     if (typeof window === "undefined") return;
     noteWebClientHumanInteraction();
-    const href = window.location.href;
+    const href = webBrowserHandoffHref();
     const markCopied = () => {
       setCopiedLink(true);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -298,7 +298,14 @@ export function ClerkSignInPanel({
                 {copiedLink ? "Link copied" : "Copy link"}
               </button>
               {chromeIntentUrl ? (
-                <a className="ade-glass-link" href={chromeIntentUrl}>
+                <a
+                  className="ade-glass-link"
+                  href={chromeIntentUrl}
+                  // Made again at the tap: the kept ad click can settle after the card drew.
+                  onClick={(event) => {
+                    event.currentTarget.href = androidChromeIntentUrl(webBrowserHandoffHref()) ?? chromeIntentUrl;
+                  }}
+                >
                   Open in Chrome
                 </a>
               ) : null}

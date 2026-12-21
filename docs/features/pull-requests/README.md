@@ -591,6 +591,12 @@ A reply or resolve first checks that the thread belongs to the PR with one
 GraphQL `node(id)` read, not the PR's whole thread list. A reply returns its
 REST id as `githubId`; a comment edit also takes the GraphQL node id.
 
+Checks come from REST (check runs and commit statuses). When REST is out of
+its own quota or answers 5xx, `getChecksByCoords` reads the same head's
+`statusCheckRollup` over GraphQL, which has a separate quota, and maps each
+node to the same `PrCheck`. A secondary limit covers both, so it is not
+retried there. If GraphQL fails too, the caller gets REST's own error.
+
 ### PR episodes in chat
 
 The PR companion panel answers "what is true now" (opens only by toggle). An
@@ -609,6 +615,7 @@ changes. Sources: `shared/prWatch.ts`, `prChatWatchStore.ts`,
 `WorkPrWatchWakeLine`).
 
 - Overlapping refreshes share the latest committed watch cursor. An inline review comment with the same ID and body stays quiet across pushes. An edited review bot finding can still wake the chat.
+- **Nothing old is told.** News waits while the chat is mid-turn (and, for Ship, until the head is settled), so `reconcilePrWatchChanges` compares everything held or new with the PR as it reads now, before every delivery in both modes. A conflict goes once the PR merges cleanly; a failed check stays only while it fails on the current head; "all checks passed", "no CI" and "left the merge queue" go once untrue. A comment goes when it is deleted, its thread is resolved, or, for a bot, its diff hunk is outdated or its own edit marks it handled (CodeRabbit's "✅ Addressed in commit …"). A person's comment on an outdated hunk stays. Thread state is one small GraphQL read (`getReviewThreadStates`), made only when an inline comment is about to be told. A fact GitHub didn't answer this pass is held, not dropped.
 - Armed from the header pill menu, `daex prs watch|ship|unwatch <pr>` (default `$ADE_CHAT_SESSION_ID`), or the CTO tool `watchPullRequest`. Actions `pr.setChatWatch` (`mode: null` stops) and `pr.getChatWatches` on IPC, preload, web and sync. Only a DAEX chat. A PR attached to a lane here is watched by its row, and watching links the chat; unlinking stops the watch. An open PR of this project's repository with no row here (its lane is on another machine, or outside DAEX) is watched by its `gh:` id (owner and repository in lower case, so every form names one watch): each pass reads it from GitHub (`getUnmappedPrSummary`, checks only for the head it reports) and links nothing; DAEX's own comments on it are recorded under that id. Before the first read answers, rest snapshots and deadlines use a stub from the id and the watch's recorded head. A PR GitHub refuses for good (404, 410, no access) goes through the unreadable-PR policy (a grace, then a last wake), not a silent stop. Once the PR gets a row here, stopping or arming by either id ends the `gh:` watch, so one PR never wakes a chat twice; arming by the row carries what the `gh:` watch had already told. Any form that names another repository is refused.
 - **Wakes on**: each failing check; required checks passing; new comments and reviews from people and agent reviewers (not deploy/CI/dependency bots); a review bot editing its comment; a new conflict; merge or close; no CI on a head for 10 minutes (`PR_WATCH_NO_CHECKS_GRACE_MS`); removal from the merge queue. Comments DAEX posted (`pull_request_ade_comments`) never wake it.
 - **Duplicate updates** spend no wake when a review bot changes only the timestamp on its top-level summary for the same commit. A new body, inline finding or changed commit remains eligible. For a DAEX thread reply, the watcher also ignores the matching empty review wrapper if GitHub supplies its author and submission time.

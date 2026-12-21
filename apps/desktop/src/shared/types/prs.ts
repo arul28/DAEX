@@ -291,6 +291,14 @@ export type PrReviewThreadComment = {
   reactions?: PrReviewThreadReaction[];
 };
 
+/** One review thread's state alone: a much cheaper read than its comments. */
+export type PrReviewThreadState = {
+  isResolved: boolean;
+  isOutdated: boolean;
+  /** GraphQL node ids, as {@link PrComment.nodeId} carries them. */
+  commentNodeIds: string[];
+};
+
 export type PrReviewThread = {
   id: string;
   isResolved: boolean;
