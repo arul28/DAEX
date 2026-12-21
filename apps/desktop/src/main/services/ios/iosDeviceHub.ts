@@ -1388,6 +1388,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         };
       }
       let { match, choice, snapshot } = positioned;
+      const { scrolledSteps } = positioned;
       // A switch row answers only at the end that holds its switch.
       const oneTap = holdMs === null && tapCount === 1;
       const aim = (element: IosScreenElement, screen: IosScreenSnapshot["screen"]) =>
@@ -1524,6 +1525,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           flipped?.note,
           match.note,
           choice,
+          scrolledSteps > 0 ? "Scrolled first: it was off screen." : null,
           scrolledClear ? "Scrolled first: another element covered its center." : null,
         ].filter(Boolean).join(" ") || null,
         waitedMs: null,
