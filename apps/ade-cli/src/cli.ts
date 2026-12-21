@@ -19,6 +19,8 @@ import {
 export { asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, proofCallerRootArgs } from "./lib/cliRequest";
 import { isCliMainArgv } from "./lib/cliDelegation";
 import { parseCoordinatePair, parseDragPath } from "./lib/cliDragPath";
+import { focusedSubcommandHelp } from "./cliFocusedHelp";
+import { readShellStartScript } from "./cliShellScript";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
@@ -2201,56 +2203,6 @@ function commandHelpText(key: string): string | undefined {
   return withoutHiddenCloudHelp(HELP_BY_COMMAND[key]);
 }
 
-/**
- * The part of a command's help page about one subcommand: its example lines
- * (a prefix counts, so `resolve` finds `resolve-thread`) and the paragraphs
- * that name it, then how to print the whole page. Null when the page names no
- * such subcommand, so the caller prints the page.
- */
-export function focusedSubcommandHelp(page: string, command: string, subcommand: string): string | null {
-  const wanted = subcommand.trim().toLowerCase();
-  if (!/^[a-z][a-z0-9-]*$/.test(wanted)) return null;
-  const example = /^(\s*)\$ (?:.*\| )?daex\s+(.+)$/;
-  const verbOf = (line: string): string | null => {
-    const typed = example.exec(line)?.[2];
-    if (!typed?.startsWith(`${command} `)) return null;
-    return /^[a-z][a-z0-9-]*/.exec(typed.slice(command.length).trimStart())?.[0] ?? null;
-  };
-  const paragraphs = page.split(/\n[ \t]*\n/).map((paragraph) => paragraph.split("\n"));
-  const verbs = new Set(paragraphs.flat().map(verbOf).filter((verb): verb is string => verb != null));
-  const exact = verbs.has(wanted);
-  const matched = new Set([...verbs].filter((verb) => verb === wanted || verb.startsWith(exact ? `${wanted}-` : wanted)));
-  if (matched.size === 0) return null;
-  const examples: string[] = [];
-  const notes: string[] = [];
-  const names = [...matched].join("|");
-  const mentions = new RegExp(`(?:\\b${command} (?:${names})|["'](?:${names})["'])(?![\\w-])`);
-  const opens = new RegExp(`^\\s*(?:(?:${names})\\b(?!-)|[^.]*\\((?:${names})\\b[^)]*\\):)`, "i");
-  for (const lines of paragraphs) {
-    let indent: number | null = null;
-    let hasExample = false;
-    for (const line of lines) {
-      const typed = /^(\s*)\$ /.exec(line);
-      if (typed) {
-        hasExample = true;
-        const verb = verbOf(line);
-        indent = verb != null && matched.has(verb) ? typed[1]!.length : null;
-      }
-      // An example's own notes are indented past it.
-      if (indent != null && (typed || /^\s*/.exec(line)![0].length > indent)) examples.push(line);
-      else indent = null;
-    }
-    const text = lines.join("\n");
-    if (!hasExample && (mentions.test(text) || opens.test(text))) notes.push(text.trimEnd());
-  }
-  return [
-    `  daex ${command} ${exact ? wanted : [...matched].join(", ")}`,
-    examples.join("\n"),
-    ...notes,
-    `  Every ${command} command: daex help ${command}`,
-  ].join("\n\n") + "\n";
-}
-
 /** The page of `<command> <subcommand>`, else its part of the command's page, else that page. */
 function helpTextWithSubcommand(key: string, helpKey: string): string | undefined {
   const own = commandHelpText(helpKey);
@@ -3652,7 +3604,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     (--session <subagent>), never one the user raised.
                                                     Clear it when you asked and then kept working anyway, so the
                                                     row stops saying "Needs you" about a question nobody is on.
-    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat
+    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat. A delete
+                                                    takes the chat's subagents too, at every depth
     $ daex chat deleted list --text                 Recently deleted chats this machine can still reopen (--query <text>)
     $ daex chat deleted reopen <id> [--lane <lane>]  Reopen one with its history; a chat whose lane is gone needs --lane
                                                     A deleted CLI session (AGENT "claude CLI") relaunches in its lane,
@@ -6907,12 +6860,11 @@ function parseScheduledWorkDelaySeconds(value: string): number {
  * Parse `ade session snooze --for <duration>`. The grammar and the 30-day cap
  * live in `sessionSnoozeDuration.ts`; this wrapper only turns its result union
  * into the `CliUsageError` the argv layer already knows how to report. Other
- * commands read their own duration flag with it and name that `flag`, so the
- * error never blames a flag nobody typed.
+ * commands read their own duration flag with it and pass its name for the error.
  */
 export function parseSnoozeDurationMs(value: string, flag = "--for"): number {
-  const parsed = parseSnoozeDuration(value);
-  if (!parsed.ok) throw new CliUsageError(parsed.message.replace("--for", flag));
+  const parsed = parseSnoozeDuration(value, flag);
+  if (!parsed.ok) throw new CliUsageError(parsed.message);
   return parsed.ms;
 }
 
@@ -13197,50 +13149,6 @@ function callerProviderHomeEnv(remote: boolean): { env?: JsonObject } {
   return Object.keys(env).length ? { env } : {};
 }
 
-const SHELL_SCRIPT_MAX_BYTES = 1_000_000;
-
-/**
- * The script `shell start` runs: `-c "<text>"`, `--script-file <path>`, or
- * `--stdin`. The last two hand the same text to the same place as `-c`, but
- * no argument carries it: `daex.cmd` on Windows drops the double quotes in an
- * argument and cuts it at its first line break.
- */
-function readShellStartScript(args: string[], hasTrailingCommand: boolean): string | null {
-  const inline = readValue(args, ["--command", "-c"]);
-  const file = readValue(args, ["--script-file"]);
-  const fromStdin = readFlag(args, ["--stdin"]);
-  if (file == null && !fromStdin) return inline;
-  const given = [
-    ...(hasTrailingCommand ? ["-- <command>"] : []),
-    ...(inline != null ? ["-c"] : []),
-    ...(file != null ? ["--script-file"] : []),
-    ...(fromStdin ? ["--stdin"] : []),
-  ];
-  if (given.length > 1) throw new CliUsageError(`shell start runs one command: pass only one of ${given.join(", ")}.`);
-  if (file != null && !file.trim()) throw new CliUsageError("--script-file needs the path of a script.");
-  let text: string;
-  if (fromStdin || file === "-") {
-    if (process.stdin.isTTY) {
-      throw new CliUsageError("shell start --stdin reads a piped script, and nothing is piped here. Pass --script-file <path> instead.");
-    }
-    text = readAllStdinSync({ maxBytes: SHELL_SCRIPT_MAX_BYTES, label: "shell start --stdin" });
-  } else {
-    try {
-      text = fs.readFileSync(resolveCliPathArg(file!), "utf8");
-    } catch (error) {
-      throw new CliUsageError(`Could not read --script-file '${file}': ${error instanceof Error ? error.message : String(error)}`);
-    }
-    if (Buffer.byteLength(text, "utf8") > SHELL_SCRIPT_MAX_BYTES) {
-      throw new CliUsageError(`--script-file must be ${SHELL_SCRIPT_MAX_BYTES} bytes or fewer.`);
-    }
-  }
-  // Windows editors and PowerShell 5 start a UTF-8 file with a byte-order mark.
-  const script = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
-  if (!script) throw new CliUsageError(`${fromStdin ? "--stdin" : "--script-file"} is empty; there is nothing to run.`);
-  if (script.includes("\0")) throw new CliUsageError(`${fromStdin ? "--stdin" : "--script-file"} holds binary data, not a script.`);
-  return script;
-}
-
 function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteTarget | null = null): CliPlan {
   const sub = firstPositional(args) ?? "start";
   if (sub === "actions")
@@ -16450,7 +16358,7 @@ function buildChatPlan(args: string[]): CliPlan {
   if (sub === "delete" || sub === "rm") {
     const input = withSession();
     if (dryRun) {
-      return { kind: "static", value: { ok: true, dryRun: true, action: "chat.deleteSession", input }, formatter: "action-result" };
+      return { kind: "static", value: { ok: true, dryRun: true, action: "chat.deleteSession", input, note: "The chat's subagents are deleted too." }, formatter: "action-result" };
     }
     return {
       kind: "execute",
@@ -18047,7 +17955,7 @@ function warnInlineChatTextThroughCmd(args: string[], inlineFlags: readonly stri
  */
 let stdinTextRead: string | null = null;
 
-function readAllStdinSync(bound?: { maxBytes: number; label: string }): string {
+export function readAllStdinSync(bound?: { maxBytes: number; label: string }): string {
   stdinTextRead ??= readStdinSync(bound);
   return stdinTextRead;
 }
@@ -18778,7 +18686,8 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
       const roots = findProjectRoots(process.cwd());
       const media = importExternalProofMedia(attachedPath, {
         projectRoot: explicitProjectRoot ?? (process.env.ADE_PROJECT_ROOT?.trim() || roots.projectRoot),
-        workspaceRoot: roots.workspaceRoot,
+        // The lane the brain checks against, also from a shell parked outside it.
+        workspaceRoot: proofCallerRootArgs().callerRoot ?? roots.workspaceRoot,
       });
       if (!media.imported) return;
       // The brain files its own copy; this one goes when the command ends.
@@ -29583,12 +29492,11 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (primary === "files" || primary === "file") return buildFilesPlan(args, options.machine ?? null);
   if (primary === "search") return buildSearchPlan(args);
   if (primary === "prs" || primary === "pr") return buildPrPlan(args, options.projectRoot ?? null);
-  if (primary === "shell" || primary === "pty") return buildShellPlan(args, options.machineWorkCopy != null, options.machine?.trim()
+  const shellRemote: ShellRemoteTarget | null = options.machine?.trim()
     ? { machine: options.machine.trim(), project: options.machineProject?.trim() || null }
-    : null);
-  if (primary === "terminal" || primary === "term") return buildTerminalPlan(args, options.machine?.trim()
-    ? { machine: options.machine.trim(), project: options.machineProject?.trim() || null }
-    : null);
+    : null;
+  if (primary === "shell" || primary === "pty") return buildShellPlan(args, options.machineWorkCopy != null, shellRemote);
+  if (primary === "terminal" || primary === "term") return buildTerminalPlan(args, shellRemote);
   if (primary === "history") return buildHistoryPlan(args);
   if (primary === "session" || primary === "sessions")
     return buildSessionPlan(args);

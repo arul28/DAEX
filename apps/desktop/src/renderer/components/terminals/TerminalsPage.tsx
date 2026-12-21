@@ -1326,7 +1326,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     }
     const confirmed = await confirmDialog({
       title: `Delete ${deletable.length} selected session${deletable.length === 1 ? "" : "s"}?`,
-      message: "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Their subagents are deleted too.",
+      message: "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Any subagents are deleted too.",
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -1403,7 +1403,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const runningCount = targets.filter(canBulkStopSession).length;
       const confirmed = await confirmDialog({
         title: "Stop and delete sessions",
-        message: `Stop ${runningCount} running runtime${runningCount === 1 ? "" : "s"} and permanently delete ${targets.length} selected session${targets.length === 1 ? "" : "s"}?\n\nThis terminates running CLI and shell processes, then removes every selected session from ${BRAND.NAME}. Their subagents are deleted too.`,
+        message: `Stop ${runningCount} running runtime${runningCount === 1 ? "" : "s"} and permanently delete ${targets.length} selected session${targets.length === 1 ? "" : "s"}?\n\nThis terminates running CLI and shell processes, then removes every selected session from ${BRAND.NAME}. Any subagents are deleted too.`,
         confirmLabel: "Stop & delete",
         destructive: true,
       });

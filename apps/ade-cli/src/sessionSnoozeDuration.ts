@@ -67,13 +67,13 @@ export type SnoozeDurationResult =
 /**
  * Parse a snooze duration: an integer or one-decimal amount plus a unit suffix
  * (`30m`, `1h`, `1.5h`, `4h`, `1d`). A bare number is read as minutes so `90`
- * does the obvious thing.
+ * does the obvious thing. `flag` is the option the errors name.
  */
-export function parseSnoozeDuration(value: string): SnoozeDurationResult {
+export function parseSnoozeDuration(value: string, flag = "--for"): SnoozeDurationResult {
   const invalid = {
     ok: false,
     code: "invalid",
-    message: "--for must be a positive duration such as 30m, 1h, 4h, or 1d.",
+    message: `${flag} must be a positive duration such as 30m, 1h, 4h, or 1d.`,
   } as const;
   const raw = value.trim().toLowerCase();
   const match = /^(\d+(?:\.\d+)?)\s*(s|m|h|d|w|sec|secs|min|mins|hour|hours|day|days|week|weeks)?$/.exec(raw);
@@ -91,10 +91,10 @@ export function parseSnoozeDuration(value: string): SnoozeDurationResult {
   // of the problem. Overflow is folded into `too-long` so every surface that
   // switches on `code` says "that's too far out" for both.
   if (!Number.isFinite(ms) || ms > MAX_SNOOZE_MS) {
-    return { ok: false, code: "too-long", message: "--for must be 30d or less." };
+    return { ok: false, code: "too-long", message: `${flag} must be 30d or less.` };
   }
   if (ms < 1000) {
-    return { ok: false, code: "too-short", message: "--for must resolve to at least one second." };
+    return { ok: false, code: "too-short", message: `${flag} must resolve to at least one second.` };
   }
   return { ok: true, ms };
 }

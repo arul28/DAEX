@@ -780,7 +780,8 @@ Work chats
                                                     (--session <subagent>), never one the user raised.
                                                     Clear it when you asked and then kept working anyway, so the
                                                     row stops saying "Needs you" about a question nobody is on.
-    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat
+    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat. A delete
+                                                    takes the chat's subagents too, at every depth
     $ daex chat deleted list --text                 Recently deleted chats this machine can still reopen (--query <text>)
     $ daex chat deleted reopen <id> [--lane <lane>]  Reopen one with its history; a chat whose lane is gone needs --lane
                                                     A deleted CLI session (AGENT "claude CLI") relaunches in its lane,

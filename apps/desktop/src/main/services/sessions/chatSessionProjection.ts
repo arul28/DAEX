@@ -592,7 +592,11 @@ export async function rescueTruncatedSubagentParents(
  * and becomes an indexed 0-row check on every subsequent list read.
  */
 export function ensureSpawnLineageIndexed(
-  services: Pick<ChatProjectionServices, "sessionService" | "agentChatService" | "logger">,
+  services: {
+    sessionService: Pick<ChatProjectionServices["sessionService"], "listMissingSpawnLineageSessionIds" | "upsertSpawnLineage">;
+    agentChatService?: Pick<NonNullable<ChatProjectionServices["agentChatService"]>, "readSpawnLineage"> | null;
+    logger: ChatProjectionServices["logger"];
+  },
   options?: { includeArchived?: boolean },
 ): void {
   const listMissing = services.sessionService.listMissingSpawnLineageSessionIds;

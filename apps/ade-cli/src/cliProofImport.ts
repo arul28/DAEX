@@ -15,7 +15,8 @@ import os from "node:os";
 import path from "node:path";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
 import { ADE_DIR_NAMES } from "../../desktop/src/shared/adeDirNames";
-import { sniffImageMimeType, WEB_PICTURE_EXTENSIONS } from "../../desktop/src/shared/imageSniff";
+import { HEIC_FTYP_BRANDS, sniffWebPictureType, WEB_PICTURE_EXTENSIONS } from "../../desktop/src/shared/imageSniff";
+import { resolveTempImportRoots } from "../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import { validateAttachmentSourcePath } from "../../desktop/src/main/services/ipc/attachmentSourcePathGuard";
 import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare";
 import { sameFileIdentity } from "../../desktop/src/main/services/shared/utils";
@@ -41,7 +42,6 @@ function hasSensitiveName(target: string): boolean {
   });
 }
 
-const HEIC_BRANDS = /^(?:hei[cxms]|hev[cxms])$/;
 const MP4_BRANDS = /^(?:isom|iso[2-9a-c]|mp4[12]|avc1|hvc1|hev1|av01|dash|msdh|MSNV|M4V[ HP]|3gp.|3g2.|f4v |cmf[cs2])$/;
 
 /** The extension for the picture or video type an `ftyp` box names, or null (audio, or not known). */
@@ -56,17 +56,17 @@ function isoMediaExtension(head: Uint8Array): string | null {
   for (let at = 16; at + 4 <= end; at += 4) brands.push(ascii(at));
   if (major === "qt  ") return "mov";
   // A generic still-image brand first (`mif1`): the others name the codec.
-  if (/^(?:mif1|msf1|avif|avis)$/.test(major) || HEIC_BRANDS.test(major)) {
+  if (/^(?:mif1|msf1|avif|avis)$/.test(major) || HEIC_FTYP_BRANDS.has(major)) {
     if (brands.some((brand) => brand === "avif" || brand === "avis")) return "avif";
-    return brands.some((brand) => HEIC_BRANDS.test(brand)) ? "heic" : "heif";
+    return brands.some((brand) => HEIC_FTYP_BRANDS.has(brand)) ? "heic" : "heif";
   }
   return MP4_BRANDS.test(major) ? "mp4" : null;
 }
 
 /** The extension of the picture or video these leading bytes start, or null for anything else. */
 export function proofMediaExtension(head: Uint8Array): string | null {
-  const picture = sniffImageMimeType(head);
-  if (picture && Object.hasOwn(WEB_PICTURE_EXTENSIONS, picture)) return WEB_PICTURE_EXTENSIONS[picture]!;
+  const picture = sniffWebPictureType(head);
+  if (picture) return WEB_PICTURE_EXTENSIONS[picture]!;
   // WebM is Matroska whose header says so; a plain `.mkv` is not played in the app.
   if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) {
     return Buffer.from(head.subarray(0, 64)).includes("webm") ? "webm" : null;
@@ -94,8 +94,8 @@ function workspaceRoots(roots: { projectRoot: string; workspaceRoot: string }): 
   return [
     roots.projectRoot,
     roots.workspaceRoot,
-    os.tmpdir(),
-    ...(process.platform === "win32" ? [] : ["/tmp"]),
+    resolveAdeLayout(roots.projectRoot).worktreesDir,
+    ...resolveTempImportRoots(),
     path.join(os.homedir(), ".agent-browser"),
   ].flatMap((root) => {
     try {

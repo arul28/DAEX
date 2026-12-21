@@ -371,6 +371,16 @@ function sentReviewBlock(text: string): string | null {
 }
 
 /**
+ * The start of a block whose end a bounded transcript read cut off, closed
+ * again, or null. Everything after the opening tag is still the block.
+ */
+function cutReviewBlock(text: string): string | null {
+  const start = unwrapCtoMidTaskText(withoutMessageSourceNote(text)).trimStart();
+  if (!start.startsWith(THREAD_REVIEW_OPEN) || start.includes(THREAD_REVIEW_CLOSE)) return null;
+  return start.includes('<comment n="1"') ? `${start}\n${THREAD_REVIEW_CLOSE}` : null;
+}
+
+/**
  * What the person sent, for a model or a reader that has no comment cards: the
  * words they typed, under the review comments that went with them. Nothing
  * else in `text` comes along: with a `displayText`, the rest of it is host
@@ -384,8 +394,8 @@ export function userMessageTextWithReview(
 ): string {
   const text = message.text ?? "";
   const typed = unwrapCtoMidTaskText(message.displayText ?? "");
-  const block = message.displayText == null ? null : sentReviewBlock(text);
-  if (!block || sentReviewBlock(typed) === block) return clip(typed.trim() ? typed : unwrapCtoMidTaskText(text), maxChars);
+  const block = message.displayText == null ? null : sentReviewBlock(text) ?? cutReviewBlock(text);
+  if (!block || sentReviewBlock(typed)) return clip(typed.trim() ? typed : unwrapCtoMidTaskText(text), maxChars);
   const room = maxChars - typed.length - 2;
   if (room <= 0) return clip(typed, maxChars);
   return prependThreadReview(typed, clip(block, room));

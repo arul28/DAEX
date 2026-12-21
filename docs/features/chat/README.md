@@ -2228,10 +2228,11 @@ written after, since the notice is the dedupe anchor.
   Subsequent turns close the existing card without copying the new reply.
   A question waiting on a machine-name lookup rechecks the reporting link.
 - **Parent deleted:** deleting a chat deletes its subagents too, at every depth
-  and deepest first (`deleteSessionAndSubagents` in `agentChatService.ts`),
-  within 45 seconds. Independent chats it started (`peer`) stay, and so do all
-  subagents of a CTO, a scout, or the copy a move left behind. Subagents on
-  another machine are deleted when that machine is awake. Undo and Recently
+  and deepest first (`chatDeleteCascade.ts`). The delete waits up to 15 seconds
+  for them, then they finish in the background. Independent chats it started
+  (`peer`) stay, and so do all subagents of a CTO, a scout, or the copy a move
+  left behind. Subagents in another project go when it is open, and those on
+  another machine when it is awake. Undo and Recently
   deleted bring back one chat, not its subagents.
 - **Parent gone:** a subagent that outlived its parent (its delete failed, or
   its machine was asleep) reports to the nearest live ancestor, up to the

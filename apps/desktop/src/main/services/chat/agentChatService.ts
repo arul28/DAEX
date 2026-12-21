@@ -569,6 +569,8 @@ import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { createScoutWakeChain, MAX_UNATTENDED_SCOUT_WAKES } from "../cto/scoutWakeChain";
 import { boundChildReport, composeChildWakeText } from "./childReportText";
 import { createChildAncestry, relinkedReportNote, type LiveAncestor, type RelinkTarget } from "./childAncestry";
+import { createChatDeleteCascade } from "./chatDeleteCascade";
+import { ensureSpawnLineageIndexed } from "../sessions/chatSessionProjection";
 import {
   externalChatContext,
   getExternalParentRouter,
@@ -1777,7 +1779,6 @@ import {
 import type { MachinePowerSource } from "../../../../../ade-cli/src/services/power/machinePowerMonitor";
 import { createHostSleepChipTracker, sessionTurnInFlight } from "./hostSleepChipTracker";
 import { ChatWakeDeferredError, createChatWaitRegistry, type ChatWaitRegistry } from "./chatWaitRegistry";
-import { runWithConcurrency } from "../../../shared/concurrency";
 import { createCtoStallJudgeHost, type CtoStallJudgeHost } from "../cto/ctoStallJudgeHost";
 import { bindFollowTools, createCtoChatFollows, type CtoChatFollows } from "../cto/ctoChatFollows";
 import type { CtoFollowChatsDeps } from "../ai/tools/ctoFollowTools";
@@ -8267,12 +8268,6 @@ const CLAUDE_SCHEDULE_CANCEL_CONFIRM_MS = 30_000;
 const DELETE_SCHEDULE_CANCEL_TIMEOUT_MS = CLAUDE_SCHEDULE_CANCEL_CONFIRM_MS + 15_000;
 /** Past the sum of a provider's own interrupt, archive and close limits. */
 const DELETE_DISPOSE_TIMEOUT_MS = 60_000;
-/** How long a delete waits for its subagents to go first; past it they finish going behind it. */
-const DELETE_SUBAGENTS_TIMEOUT_MS = 45_000;
-/** Subagents deleted at the same time. */
-const DELETE_SUBAGENTS_AT_ONCE = 4;
-/** A turn that is stopping can still start one more subagent, so the list is read again. */
-const DELETE_SUBAGENTS_MAX_PASSES = 3;
 /** Long: the transcript is the chat's history, and only a disk that stopped answering takes this. */
 const DELETE_TRANSCRIPT_FLUSH_TIMEOUT_MS = 30_000;
 /** OpenCode session ids carry the `ses_` prefix its identifier scheme assigns. */
@@ -63152,8 +63147,47 @@ export function createAgentChatService(args: {
     }
   }
 
-  /** Subagents being deleted with their parent: nothing gives one a new parent on its way out. */
-  const goingWithParent = new Set<string>();
+  /** Deleting a chat deletes its subagents (`chatDeleteCascade.ts`). */
+  const deleteCascade = createChatDeleteCascade({
+    candidatesOf: (parentSessionId) => {
+      const live = [...managedSessions.values()]
+        .filter(({ session }) => session.orchestrationParentSessionId?.trim() === parentSessionId)
+        .map(({ session }) => session.id);
+      return [...(sessionService.listIndexedSubagentIds?.(parentSessionId) ?? []), ...live];
+    },
+    lineageOf: (id) => {
+      const managed = managedSessions.get(id);
+      if (managed?.deleted) return null;
+      const row = sessionService.get(id);
+      // The chat's own state decides; the index only names candidates.
+      return isChatToolType(row?.toolType) ? managed?.session ?? readPersistedState(id) : row;
+    },
+    isWorkOfItsOwn: (id) => {
+      if (sessionIdentityKeyNow(id)) return true;
+      const move = readCrossMachineMove(id)?.record;
+      // `unknown`: the other machine may hold the chat. A failed or undone move left it here.
+      return move?.state === "unknown" || crossMachineMoveHoldsDelivery(move);
+    },
+    exists: (id) => Boolean(sessionService.get(id)),
+    indexLineage: () => ensureSpawnLineageIndexed(
+      { sessionService, agentChatService: { readSpawnLineage }, logger },
+      { includeArchived: true },
+    ),
+    deleteChat: (deleteArgs) => deleteSession(deleteArgs, { remember: true }),
+    onSubagentGoing: (id) => {
+      // Its last report tells a parent on its way out; it must not wake it.
+      const child = managedSessions.get(id);
+      if (child) child.stoppedByParentStopAt = Date.now();
+    },
+    stopTurn: async (id) => {
+      const root = managedSessions.get(id);
+      if (!root || (root.session.status !== "active" && !runtimeMidTurn(root))) return;
+      await stopRequested({ sessionId: id, mode: "stop_and_clear_and_background" });
+    },
+    awaitStep: (id, step, work, timeoutMs) => awaitDeleteStep(id, step, work, timeoutMs),
+    deleteSubagentsElsewhere: (ids) => getExternalParentRouter()?.deleteSubagentsElsewhere?.(ids),
+    logger,
+  });
 
   /** The child `relinkToLiveAncestor` is relinking, while it asks the ancestry (a synchronous call). */
   let relinkingChild: { childSessionId: string; goneParentSessionId: string } | null = null;
@@ -63386,7 +63420,9 @@ export function createAgentChatService(args: {
    */
   const orphanRestsReported = (managed: ManagedChatSession): boolean => {
     const { id, status } = managed.session;
-    if (status !== "idle" || runtimeMidTurn(managed) || hasLivePendingInput(managed)) return false;
+    if (status !== "idle" || runtimeMidTurn(managed)) return false;
+    // Not `hasLivePendingInput`: an async question outlives its turn and still needs the person.
+    if (collectPendingInputRequests(managed).length > 0) return false;
     if (totalBackgroundWork(runtimeBackgroundWork(managed.runtime ?? null)) > 0) return false;
     if (managed.usageLimitResume || managed.fallbackChainHeldReportTurnId || reportContinuation(id)) return false;
     const row = sessionService.get(id);
@@ -63441,7 +63477,7 @@ export function createAgentChatService(args: {
     // parent: the brain's router still reaches it (`externalChats`).
     if (externalParentReachable(parentSessionId)) return;
     // On its way out with the parent, or filed away already.
-    if (goingWithParent.has(managed.session.id)) return;
+    if (deleteCascade.isGoingWithParent(managed.session.id)) return;
     if (sessionService.get(managed.session.id)?.settledAt) return;
     const reported = !options.lastReportUndelivered && orphanRestsReported(managed);
     if (reported && settleReportedOrphan(managed, parentSessionId)) return;
@@ -65486,7 +65522,7 @@ export function createAgentChatService(args: {
     // A put-away (archived) parent is not gone: it still gets the report and
     // keeps its children, so unarchiving it brings nothing back to fix. A chat
     // being deleted itself is not relinked on its way out.
-    if (spawnKind === "subagent" && source !== "delete" && !goingWithParent.has(childSessionId) && parentGoneForGood(parentSessionId)) {
+    if (spawnKind === "subagent" && source !== "delete" && !deleteCascade.isGoingWithParent(childSessionId) && parentGoneForGood(parentSessionId)) {
       const ancestor = relinkToLiveAncestor(child, parentSessionId);
       if (ancestor) parentSessionId = ancestor.sessionId;
     }
@@ -90501,6 +90537,7 @@ export function createAgentChatService(args: {
         persisted?.spawnKind === "subagent"
         && persistedParent
         && persistedParent !== row.id
+        && !row.settledAt
         && !scope.parentChatExists(persistedParent)
       ) {
         try {
@@ -91022,7 +91059,7 @@ export function createAgentChatService(args: {
    * `reconcileOrphanedSubagent`, which re-checks the parent itself.
    */
   const repairOrphanedChildren = (
-    rows: readonly { id: string }[],
+    rows: readonly { id: string; settledAt?: string | null }[],
     skipIds?: ReadonlySet<string> | null,
   ): void => {
     // The memo only ever holds the window's rows: an id that left it is dropped.
@@ -91037,6 +91074,7 @@ export function createAgentChatService(args: {
         reconcileOrphanedSubagent(live);
         continue;
       }
+      if (row.settledAt) continue;
       let lineage: ReturnType<typeof persistedSpawnLineage>;
       try {
         lineage = persistedSpawnLineage(row.id);
@@ -99325,7 +99363,7 @@ export function createAgentChatService(args: {
     // never deleted, so output survives — because the lane list must not keep
     // rows pretending the chat is still there, and the sweeper that cleans up
     // agent shells stops seeing a row the moment its owner is gone. The chat's
-    // subagents went before it (`deleteSessionAndSubagents`).
+    // subagents went before it (`chatDeleteCascade.ts`).
     try {
       const attachedShellIds = sessionService.listAttachedShellIds(trimmedSessionId);
       for (const shellId of attachedShellIds) {
@@ -99365,136 +99403,6 @@ export function createAgentChatService(args: {
       logger.warn("agent_chat.on_deleted_failed", { sessionId: trimmedSessionId, error: getErrorMessage(error) });
     }
     return { recoverable };
-  };
-
-  /**
-   * The subagents a chat (or an agent CLI) here started, by its id. A peer, a
-   * taken-over chat, a scout's or the CTO's chat, and a chat that continues on
-   * another machine are work of their own, so a delete never follows them.
-   */
-  const subagentIdsOf = (parentSessionId: string): string[] => {
-    const candidates = new Set<string>(sessionService.listIndexedSubagentIds?.(parentSessionId) ?? []);
-    for (const managed of managedSessions.values()) {
-      if (managed.session.orchestrationParentSessionId?.trim() === parentSessionId) candidates.add(managed.session.id);
-    }
-    return [...candidates].filter((id) => {
-      if (id === parentSessionId || managedSessions.get(id)?.deleted) return false;
-      const row = sessionService.get(id);
-      // The chat's own state decides; the index only names candidates.
-      const lineage = isChatToolType(row?.toolType) ? managedSessions.get(id)?.session ?? readPersistedState(id) : row;
-      return lineage?.spawnKind === "subagent"
-        && lineage.orchestrationParentSessionId?.trim() === parentSessionId
-        && !sessionIdentityKeyNow(id)
-        && !readCrossMachineMove(id);
-    });
-  };
-
-  /** Every subagent below the chat, by level: its own first, then theirs. */
-  const subagentLevelsBelow = (rootSessionId: string): string[][] => {
-    const unindexed = sessionService.listMissingSpawnLineageSessionIds?.() ?? [];
-    if (unindexed.length) sessionService.upsertSpawnLineage?.(readSpawnLineage(unindexed));
-    const seen = new Set([rootSessionId]);
-    const levels: string[][] = [];
-    for (let level = [rootSessionId]; level.length;) {
-      level = level.flatMap(subagentIdsOf).filter((id) => !seen.has(id) && Boolean(seen.add(id)));
-      if (level.length) levels.push(level);
-    }
-    return levels;
-  };
-
-  /**
-   * Deletes every subagent below the chat, deepest first, so what is left
-   * when one fails still has its parent. A failed one never stops the rest.
-   * Answers the ids that went.
-   */
-  const deleteSubagentsBelow = async (rootSessionId: string): Promise<string[]> => {
-    const gone: string[] = [];
-    const tried = new Set<string>();
-    for (let pass = 0; pass < DELETE_SUBAGENTS_MAX_PASSES; pass += 1) {
-      const levels = subagentLevelsBelow(rootSessionId)
-        .map((level) => level.filter((id) => !tried.has(id)))
-        .filter((level) => level.length > 0);
-      if (!levels.length) break;
-      const ids = levels.flat();
-      for (const id of ids) {
-        tried.add(id);
-        goingWithParent.add(id);
-      }
-      try {
-        for (const level of levels.reverse()) {
-          await runWithConcurrency(level, DELETE_SUBAGENTS_AT_ONCE, async (id) => {
-            // Its last report tells a parent on its way out; it must not wake it.
-            const child = managedSessions.get(id);
-            if (child) child.stoppedByParentStopAt = Date.now();
-            try {
-              await deleteSessionOnce({ sessionId: id });
-              gone.push(id);
-            } catch (error) {
-              logger.warn("agent_chat.subagent_delete_failed", { sessionId: id, rootSessionId, error: getErrorMessage(error) });
-            }
-          });
-        }
-      } finally {
-        for (const id of ids) goingWithParent.delete(id);
-      }
-    }
-    return gone;
-  };
-
-  /** A delete the person asked for, per chat: a second request joins the first. */
-  const deletesUnderWay = new Map<string, Promise<AgentChatDeleteResult>>();
-  const deleteSessionOnce = (args: AgentChatDeleteArgs): Promise<AgentChatDeleteResult> => {
-    const id = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
-    const underWay = deletesUnderWay.get(id);
-    if (underWay) return underWay;
-    const work = deleteSession(args, { remember: true });
-    if (!id) return work;
-    deletesUnderWay.set(id, work);
-    const forget = (): void => { deletesUnderWay.delete(id); };
-    work.then(forget, forget);
-    return work;
-  };
-
-  /**
-   * The delete a person asks for: the chat, and every subagent below it. The
-   * CTO's and a scout's chat keep theirs (the scout goes on in a new chat),
-   * and so does the copy left by a chat that moved to another machine, which
-   * its subagents still report to. Each deleted chat is in Recently deleted.
-   */
-  const deleteSessionAndSubagents = async (args: AgentChatDeleteArgs): Promise<AgentChatDeleteResult> => {
-    const id = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
-    if (!id || args.keepSubagents || !sessionService.get(id) || sessionIdentityKeyNow(id) || readCrossMachineMove(id)) {
-      return await deleteSessionOnce(args);
-    }
-    let gone: string[] = [];
-    try {
-      const root = managedSessions.get(id);
-      if (root && (root.session.status === "active" || runtimeMidTurn(root)) && subagentIdsOf(id).length > 0) {
-        // Its own turn stops first, so it neither starts more nor reacts to the ones that go.
-        await awaitDeleteStep(id, "stop_with_subagents", stopRequested({ sessionId: id, mode: "stop_and_clear_and_background" }));
-      }
-    } catch (error) {
-      logger.warn("agent_chat.stop_before_delete_failed", { sessionId: id, error: getErrorMessage(error) });
-    }
-    try {
-      const below = await awaitDeleteStep(id, "subagents", deleteSubagentsBelow(id), DELETE_SUBAGENTS_TIMEOUT_MS);
-      if (below.finished) gone = below.value;
-    } catch (error) {
-      logger.warn("agent_chat.subagents_delete_failed", { sessionId: id, error: getErrorMessage(error) });
-    }
-    const result = await deleteSessionOnce(args);
-    // Best effort, behind the delete: subagents in other projects and on other machines.
-    getExternalParentRouter()?.deleteSubagentsElsewhere?.([id, ...gone]);
-    return result;
-  };
-
-  /** Subagents here of chats deleted in another project of this machine. */
-  const deleteSubagentsOfDeletedParents = async (parentSessionIds: readonly string[]): Promise<void> => {
-    for (const parentSessionId of parentSessionIds) {
-      if (sessionService.get(parentSessionId)) continue;
-      const gone = await deleteSubagentsBelow(parentSessionId);
-      if (gone.length) getExternalParentRouter()?.deleteSubagentsElsewhere?.(gone);
-    }
   };
 
   const archiveSession = async (args: AgentChatArchiveArgs = {} as AgentChatArchiveArgs): Promise<void> => {
@@ -109182,8 +109090,8 @@ ${schedule.prompt}`
     rerunLastTurn,
     codexFuzzyFileSearch,
     dispose,
-    deleteSession: deleteSessionAndSubagents,
-    deleteSubagentsOfDeletedParents,
+    deleteSession: deleteCascade.deleteSession,
+    deleteSubagentsOfDeletedParents: deleteCascade.deleteSubagentsOfDeletedParents,
     listDeletedChats: (listArgs?: DeletedChatListArgs) => deletedChats.list(listArgs),
     findDeletedChat: (id: string) => deletedChats.find(id),
     getDeletedChatDetail: (detailArgs: DeletedChatDetailArgs) => deletedChats.detail(detailArgs),
@@ -109319,7 +109227,7 @@ ${schedule.prompt}`
       const child = managedSessions.get(input.childSessionId) ?? (() => {
         try { return ensureManagedSession(input.childSessionId); } catch { return null; }
       })();
-      if (!child || child.deleted || goingWithParent.has(input.childSessionId)) return;
+      if (!child || child.deleted || deleteCascade.isGoingWithParent(input.childSessionId)) return;
       const router = getExternalParentRouter();
       if (
         input.reason === "parent_gone"
