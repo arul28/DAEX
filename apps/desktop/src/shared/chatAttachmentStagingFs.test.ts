@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "./chatAttachmentLimits";
 import {
   projectAttachmentsDir,
@@ -112,10 +112,6 @@ describe("stageAttachmentBytes", () => {
     );
   });
 
-  afterEach(async () => {
-    await fs.promises.rm(path.dirname(path.dirname(attachmentsDir)), { recursive: true, force: true });
-  });
-
   it("writes the bytes under a UUID basename, creating the directory", async () => {
     const content = Buffer.from("\u0089PNG bytes");
     const result = await stageAttachmentBytes({ content, filename: "shot.PNG", attachmentsDir });
@@ -212,11 +208,6 @@ describe("stageAttachmentCopy", () => {
       "attachments",
     );
     sourceDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ade-stage-src-"));
-  });
-
-  afterEach(async () => {
-    await fs.promises.rm(path.dirname(path.dirname(attachmentsDir)), { recursive: true, force: true });
-    await fs.promises.rm(sourceDir, { recursive: true, force: true });
   });
 
   it("copies a file from outside the project and leaves the original in place", async () => {

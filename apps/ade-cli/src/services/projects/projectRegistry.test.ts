@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -31,6 +32,25 @@ afterEach(async () => {
     await removeTestTree(root);
   }
   tempRoots.clear();
+});
+
+it("refuses recursive fixture cleanup outside owned roots, including through a linked parent", async () => {
+  // Even with the guard removed both targets are disposable empty directories.
+  const sibling = path.join(os.tmpdir(), `unowned-${randomUUID()}`);
+  const child = path.join(sibling, "child");
+  const link = path.join(makeTempRoot(), "linked");
+  fs.mkdirSync(sibling);
+  try {
+    fs.mkdirSync(child);
+    createTestDirectoryLink(sibling, link);
+    await expect(fs.promises.rm(path.join(link, "child"), { recursive: true, force: true }))
+      .rejects.toThrow("Refusing recursive test removal");
+    expect(() => fs.rmSync(child, { recursive: true, force: true })).toThrow("Refusing recursive test removal");
+    expect(fs.existsSync(child)).toBe(true);
+  } finally {
+    if (fs.existsSync(child)) fs.rmdirSync(child);
+    fs.rmdirSync(sibling);
+  }
 });
 
 describe("ProjectRegistry", () => {
@@ -295,7 +315,7 @@ describe("ProjectRegistry", () => {
     }
 
     // A Windows profile seen from WSL looks like a project with a `.ade` folder.
-    const otherInstall = path.join(path.dirname(homeDir), `${path.basename(homeDir)}-windows-profile`);
+    const otherInstall = makeTempRoot("ade-windows-profile-");
     fs.mkdirSync(path.join(otherInstall, ".ade"), { recursive: true });
     fs.writeFileSync(path.join(otherInstall, ".ade", "projects.json"), "{}\n");
     expect(() => registry.add(otherInstall)).toThrow(/Refusing to register/);
@@ -303,17 +323,12 @@ describe("ProjectRegistry", () => {
 
     // A DAEX Cloud Mac drive root (`~/drive`) holds template scripts in `.daex/{boot,env}.sh`
     // and the machine's own `ADE_HOME` at `.ade` — never a project root.
-    const cloudDrive = path.join(path.dirname(homeDir), `${path.basename(homeDir)}-cloud-drive`);
-    try {
-      fs.mkdirSync(path.join(cloudDrive, ".daex"), { recursive: true });
-      fs.writeFileSync(path.join(cloudDrive, ".daex", "boot.sh"), "#!/bin/bash\n");
-      fs.writeFileSync(path.join(cloudDrive, ".daex", "env.sh"), "# env\n");
-      expect(isDisallowedProjectRoot(cloudDrive)).toBe(true);
-      expect(() => registry.add(cloudDrive)).toThrow(/Refusing to register/);
-    } finally {
-      fs.rmSync(otherInstall, { recursive: true, force: true });
-      fs.rmSync(cloudDrive, { recursive: true, force: true });
-    }
+    const cloudDrive = makeTempRoot("ade-cloud-drive-");
+    fs.mkdirSync(path.join(cloudDrive, ".daex"), { recursive: true });
+    fs.writeFileSync(path.join(cloudDrive, ".daex", "boot.sh"), "#!/bin/bash\n");
+    fs.writeFileSync(path.join(cloudDrive, ".daex", "env.sh"), "# env\n");
+    expect(isDisallowedProjectRoot(cloudDrive)).toBe(true);
+    expect(() => registry.add(cloudDrive)).toThrow(/Refusing to register/);
   });
 
   // Two brains with different device ids writing one project database corrupt

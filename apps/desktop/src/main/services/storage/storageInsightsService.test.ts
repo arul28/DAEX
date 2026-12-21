@@ -798,10 +798,11 @@ describe("storageInsightsService", () => {
   });
 
   it("itemizes a removed target and a target deleted after preview", async () => {
-    const first = fs.mkdtempSync(path.join(os.tmpdir(), "ade-storage-old-first-"));
-    const second = fs.mkdtempSync(path.join(os.tmpdir(), "ade-storage-old-second-"));
-    const replaced = fs.mkdtempSync(path.join(os.tmpdir(), "ade-storage-old-replaced-"));
-    extraPaths.push(first, second, replaced);
+    const stagingTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-storage-old-"));
+    extraPaths.push(stagingTmpDir);
+    const first = path.join(stagingTmpDir, "ade-first");
+    const second = path.join(stagingTmpDir, "ade-second");
+    const replaced = path.join(stagingTmpDir, "ade-replaced");
     writeSized(path.join(first, "data"), 9);
     writeSized(path.join(second, "data"), 10);
     writeSized(path.join(replaced, "data"), 11);
@@ -814,11 +815,11 @@ describe("storageInsightsService", () => {
       { kind: "stale_tmp_staging", path: second },
       { kind: "stale_tmp_staging", path: replaced },
     ];
-    const service = createStorageInsightsService({ projectRoot, adeHome, db, logger });
+    const service = createStorageInsightsService({ projectRoot, adeHome, db, logger, stagingTmpDir });
     const preview = await service.cleanupPreview(targets);
     fs.rmSync(second, { recursive: true });
-    fs.rmSync(replaced, { recursive: true });
-    fs.mkdirSync(replaced);
+    // Keep the original inode allocated so the replacement cannot reuse it.
+    fs.renameSync(replaced, path.join(stagingTmpDir, "original"));
     writeSized(path.join(replaced, "data"), 11);
     fs.utimesSync(replaced, old, old);
 

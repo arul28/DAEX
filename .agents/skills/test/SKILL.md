@@ -5,6 +5,19 @@ description: 'Prove the new code works: enforce the logging/PostHog ground truth
 
 # /test — Test Suite Steward
 
+## Before running tests
+
+Check the effective temporary directory in the same shell as the test command.
+
+```bash
+node -e "console.log(require('os').tmpdir())"
+node scripts/check-test-temp.mjs || exit 1
+```
+
+Keep TMPDIR (Windows TEMP and TMP) outside every project and worktree. Use an authorized scratch directory such as `/Volumes/Dev/scratch/<lane>/tmp` on the Dev drive. When writes are confined to the checkout, use isolated CI. Never bypass the check.
+
+A lane path may resolve to the parent repository. Create fixtures with `fs.mkdtempSync` or `fs.promises.mkdtemp` and keep the original directory for cleanup. Never recursively delete paths from a registry, command output, environment variable or inferred parent. To simulate a missing project, rename the fixture you created.
+
 ## Linux desktop evidence
 
 Classify Linux desktop and headless separately. Run existing focused tests once
@@ -388,11 +401,14 @@ writes to the real project (inside another repository it says so once on stderr)
 fixture its own home, project and socket:
 
 ```bash
-F="$(git rev-parse --show-toplevel)/.ade/tmp/fixture"
-S=/tmp/ade-fixture-<lane>.sock            # Windows: S=//./pipe/ade-fixture-<lane>
+node scripts/check-test-temp.mjs || exit 1
+F="$(node -e 'console.log(require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "ade-fixture-")))')" || exit 1
+S="$F/brain.sock"            # Windows: S=//./pipe/ade-fixture-<lane>
 mkdir -p "$F/home" "$F/project" && git -C "$F/project" init -q
 fx() {
   env -u ADE_PROJECT_ROOT -u ADE_WORKSPACE_ROOT -u ADE_LANE_ID -u ADE_CHAT_SESSION_ID \
+    -u DAEX_PROJECT_ROOT -u DAEX_WORKSPACE_ROOT -u DAEX_LANE_ID -u DAEX_CHAT_SESSION_ID \
+    -u DAEX_RPC_SOCKET_PATH -u DAEX_RPC_URL -u DAEX_HOME \
     -u ADE_RPC_SOCKET_PATH -u ADE_RPC_URL ADE_HOME="$F/home" \
     node apps/ade-cli/dist/cli.cjs "$@"   # this lane's build, not the installed daex
 }
@@ -405,10 +421,6 @@ fx --socket "$S" --project-root "$F/project" lanes list --text
   takes its own `--socket`, the one it listens on).
 - When done, stop that brain by its own PID (check its command line names your
   socket first), then delete `$F`. Never stop a `daex` you did not start.
-- **Keep scratch files in the lane:** `<lane>/.ade/tmp/` is git-ignored, goes away
-  with the lane, and has one path for every tool. On Windows, Git Bash's `/tmp` is
-  another folder for Node, Read and PowerShell. Never use the primary checkout's
-  `.ade/`.
 
 ---
 

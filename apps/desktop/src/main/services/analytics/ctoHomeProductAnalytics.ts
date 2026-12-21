@@ -28,6 +28,20 @@ export function reportCtoHomeMove(
   });
 }
 
+/** One outcome per hour. The failing step and any recovered content stay local. */
+export function reportScoutRecovery(
+  service: Pick<ProductAnalyticsService, "captureInternal"> | null | undefined,
+  outcome: "completed" | "failed",
+): void {
+  service?.captureInternal({
+    event: "ade_feature_used",
+    surface: "api",
+    properties: { feature: "cto", action: "cto_copy_recovery", outcome },
+    dedupeKey: `cto_copy_recovery:${outcome}`,
+    minimumIntervalMs: CTO_HOME_MOVE_ANALYTICS_DEDUPE_MS,
+  });
+}
+
 /** One fact an hour: the question is whether people react, not how often. */
 const CTO_MESSAGE_REACTION_ANALYTICS_DEDUPE_MS = 60 * 60_000;
 

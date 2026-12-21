@@ -183,7 +183,7 @@ import { chatLivenessReader, createPrMergeAutoSettlementService } from "../../de
 import { createCtoStateService } from "../../desktop/src/main/services/cto/ctoStateService";
 import { createCtoMemoryService } from "../../desktop/src/main/services/cto/ctoMemoryService";
 import { createCtoAccountCopyService, type CtoAccountCopyService } from "../../desktop/src/main/services/cto/ctoAccountCopyService";
-import { reportCtoHomeMove, reportCtoMessageReaction, reportScoutAsk } from "../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
+import { reportCtoHomeMove, reportCtoMessageReaction, reportScoutAsk, reportScoutRecovery } from "../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
 import { reportToolHold } from "../../desktop/src/main/services/analytics/toolHoldProductAnalytics";
 import { reportCtoWorkAutoClosed } from "../../desktop/src/main/services/analytics/ctoLearningProductAnalytics";
 import { accountRepoScopeKey } from "../../desktop/src/shared/accountSettingsScope";
@@ -4518,7 +4518,7 @@ export async function createAdeRuntime(args: {
             sessionId: async () => (await chatServiceForCtoCopy.listBotSessions(projectScoutId))[0]?.sessionId ?? null,
             logger,
           }),
-          replaceRoutines: (routines) => chatServiceForCtoCopy.replaceCtoRoutines(routines, projectScoutId),
+          replaceRoutines: (routines, recoveryKey) => chatServiceForCtoCopy.replaceCtoRoutines(routines, projectScoutId, recoveryKey),
           importConversation: async ({ copy, fromHome }) => {
             const link = readScoutsLink();
             const botId = scoutIdNow();
@@ -4535,6 +4535,7 @@ export async function createAdeRuntime(args: {
           },
           startFreshThread: () => chatServiceForCtoCopy.startFreshCtoThread(projectScoutId),
           threadIsBusy: () => chatServiceForCtoCopy.isCtoThreadBusy(projectScoutId),
+          onRecovery: (outcome) => reportScoutRecovery(productAnalyticsService, outcome),
           onMoveLanded: (outcome) => reportCtoHomeMove(productAnalyticsService, outcome),
           logger,
         })

@@ -1,3 +1,4 @@
+import "../../scripts/check-test-temp.mjs";
 import path from "node:path";
 import { defineWorkspace } from "vitest/config";
 import { windowsScaledTimeout } from "./vitest.timeouts";

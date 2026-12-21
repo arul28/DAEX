@@ -281,18 +281,15 @@ describe("ade CLI shim names the brain that wrote it", () => {
     writeFile(fakeCli, '#!/bin/sh\nprintf "%s|%s|%s" "${ADE_HOME:-}" "${ADE_RUNTIME_SOCKET_PATH:-}" "$*"\n');
     fs.chmodSync(fakeCli, 0o755);
     const brain = { socketPath: path.join(root, "brain dir", "ade.sock"), adeHome: path.join(root, ".ade-alpha") };
+    vi.spyOn(os, "tmpdir").mockReturnValue(root);
     const env = createHeadlessAdeCliAgentEnv({ PATH: "/usr/bin:/bin" }, { cliEntry: fakeCli, cwd: root, resourcesPath: null, brain });
     const shim = env.ADE_CLI_PATH!;
-    try {
-      expect(path.basename(path.dirname(shim))).toBe(adeCliShimDirName(fakeCli, process.execPath, brain));
-      const run = (callerEnv: NodeJS.ProcessEnv) =>
-        spawnSync(shim, ["apple", "status"], { env: { PATH: "/usr/bin:/bin", ...callerEnv }, encoding: "utf8" }).stdout;
-      expect(run({})).toBe(`${brain.adeHome}|${brain.socketPath}|apple status`);
-      expect(run({ ADE_RUNTIME_SOCKET_PATH: "/tmp/mine.sock" })).toBe("|/tmp/mine.sock|apple status");
-      expect(run({ ADE_HOME: "/Users/a/.ade" })).toBe("/Users/a/.ade||apple status");
-    } finally {
-      fs.rmSync(path.dirname(shim), { recursive: true, force: true });
-    }
+    expect(path.basename(path.dirname(shim))).toBe(adeCliShimDirName(fakeCli, process.execPath, brain));
+    const run = (callerEnv: NodeJS.ProcessEnv) =>
+      spawnSync(shim, ["apple", "status"], { env: { PATH: "/usr/bin:/bin", ...callerEnv }, encoding: "utf8" }).stdout;
+    expect(run({})).toBe(`${brain.adeHome}|${brain.socketPath}|apple status`);
+    expect(run({ ADE_RUNTIME_SOCKET_PATH: "/tmp/mine.sock" })).toBe("|/tmp/mine.sock|apple status");
+    expect(run({ ADE_HOME: "/Users/a/.ade" })).toBe("/Users/a/.ade||apple status");
   });
 });
 

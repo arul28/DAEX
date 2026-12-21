@@ -413,6 +413,10 @@ describe("createChatScheduledWorkScheduler", () => {
       sessionState: () => "active",
       fire: createFireMock(),
     });
+    await first.start();
+    saveState.mockImplementationOnce(() => { throw new Error("database locked"); });
+    await expect(first.upsert(wakeup())).rejects.toThrow("database locked");
+    expect(first.list()).toEqual([]);
     await first.upsert(wakeup());
     expect(requireState(state).schedules).toEqual([expect.objectContaining({
       id: "wake-1",

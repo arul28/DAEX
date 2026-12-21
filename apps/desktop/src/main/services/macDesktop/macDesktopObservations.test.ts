@@ -16,7 +16,7 @@ const DIRECTORY_LINK_TYPE = process.platform === "win32" ? "junction" : "dir";
 
 
 function makeRoot(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "mac-desktop-obs-"));
+  return fs.mkdtempSync(path.join(os.tmpdir(), "ade-mac-desktop-obs-"));
 }
 
 function observation(id: string, elementCount = 2): MacDesktopObservation {
@@ -123,19 +123,18 @@ describe("macDesktopObservations out paths", () => {
       projectRoot,
       resolveLaneWorktreePath: () => worktree,
     });
-    const out = path.join(os.tmpdir(), `ade-out-${Date.now()}`, "proof.png");
+    const tempRoot = makeRoot();
+    const out = path.join(tempRoot, "shots", "proof.png");
     const resolved = await store.resolveOutPath({ laneId: "lane-1", out });
     expect(resolved).toBe(path.resolve(out));
     expect(fs.existsSync(path.dirname(resolved))).toBe(true);
-    try { fs.rmSync(path.dirname(resolved), { recursive: true, force: true }); } catch { /* best effort */ }
 
     // The same directory by its resolved spelling (`/var` → `/private/var` on
     // macOS) is the same root, not somewhere outside it.
-    const realTemp = fs.realpathSync(os.tmpdir());
-    const realOut = path.join(realTemp, `ade-out-real-${Date.now()}`, "proof.png");
+    const realTemp = fs.realpathSync(tempRoot);
+    const realOut = path.join(realTemp, "real-shots", "proof.png");
     const realResolved = await store.resolveOutPath({ laneId: "lane-1", out: realOut });
     expect(realResolved).toBe(path.resolve(realOut));
-    try { fs.rmSync(path.dirname(realResolved), { recursive: true, force: true }); } catch { /* best effort */ }
   });
 
   it("still refuses a symlink out of the temp directory", async () => {

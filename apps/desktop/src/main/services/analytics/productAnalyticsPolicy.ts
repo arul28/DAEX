@@ -540,6 +540,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // couldn't read the account yet (`failed`). Never the machine, the
   // repository, the notes, the conversation, or the routines.
   "cto_home_move",
+  "cto_copy_recovery",
   // The person put an emoji on a CTO reply. Adoption only: never the emoji,
   // the message, the chat, or the machine.
   "cto_message_reaction",

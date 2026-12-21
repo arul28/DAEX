@@ -337,8 +337,10 @@ describe("gitWorktreeListIdentity", () => {
   // its reconcile adopts worktrees and drops lanes whose worktree is gone.
   // Every change below is made outside ADE.
   it("changes whenever the worktree listing can, and not on a status", async () => {
-    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-worktree-identity-"));
-    const linked = `${repoRoot}-linked`;
+    const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-worktree-identity-"));
+    const repoRoot = path.join(fixtureRoot, "repo");
+    const linked = path.join(fixtureRoot, "linked");
+    fs.mkdirSync(repoRoot);
     git(repoRoot, ["init", "-b", "main"]);
     git(repoRoot, ["-c", "user.email=ade@test.local", "-c", "user.name=ADE", "commit", "--allow-empty", "-m", "one"]);
     let last = await gitWorktreeListIdentity(repoRoot);
@@ -365,7 +367,7 @@ describe("gitWorktreeListIdentity", () => {
     const missed = [];
     for (const [label, change] of changes) if (!(await changedAfter(change))) missed.push(label);
     expect(missed).toEqual([]);
-    fs.rmSync(repoRoot, { recursive: true, force: true });
+    fs.rmSync(fixtureRoot, { recursive: true, force: true });
   });
 });
 
