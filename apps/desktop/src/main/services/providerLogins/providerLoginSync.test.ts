@@ -650,16 +650,16 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     expect(copy()).toBeTruthy();
     expect(onB()).toHaveLength(1);
 
-    // An account turned on for b never takes the place of its base account, and stays out once it is removed there.
+    // On b, each account turned on goes to a place that is free, and one removed there stays out.
     const c = await makeComputer("c", { relay, device: "device-c", machineKey: "machine-c", cloud: false });
     c.writeCodex(codexLogin("fourth", Date.now() + 90 * HOUR, "refresh-fourth", "fourth@example.test"));
     await syncPasses([c], 1);
-    const fourth = [...relay.rows.values()].find((row) => row.value?.includes("refresh-fourth"))!.key;
+    const [base, fourth] = ["base", "fourth"].map((name) => [...relay.rows.values()].find((row) => row.value?.includes(`refresh-${name}`))!.key);
     const baseOnB = fs.readFileSync(b.codexPath, "utf8");
-    for (const on of [true, false, true]) {
+    for (const [key, on] of [[fourth, true], [fourth, false], [fourth, true], [base, false], [base, true]] as Array<[string, boolean]>) {
       for (const file of onB()) fs.utimesSync(file, 1, 1);
-      await b.sync.setOnComputer({ provider: "codex", key: fourth, on });
-      expect(onB()).toHaveLength(on ? 2 : 1);
+      const { change } = await b.sync.setOnComputer({ provider: "codex", key, on });
+      expect(change?.result).toBe("done");
     }
     expect(fs.readFileSync(b.codexPath, "utf8")).toBe(baseOnB);
     b.removeCodexHome(path.basename(path.dirname(onB().at(-1)!)));

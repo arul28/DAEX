@@ -320,7 +320,7 @@ export function createCodexAccounts(s: SyncShared) {
     }
 
     if (!unsure) changed.push(...await takeNew(vault, state, machine, accounts, rows, present));
-    if (!signedOut()) endDoneChoices(vault, state, machine, rows);
+    if (!signedOut()) endDoneChoices(vault, state, rows);
     if (JSON.stringify(state) !== before && !signedOut()) s.saveState(state);
     if (!changed.length) return;
     accounts.changed?.();
@@ -374,27 +374,26 @@ export function createCodexAccounts(s: SyncShared) {
    * it came to: kept longer, it would bring the account back after the person
    * signs out of it here.
    */
-  function endDoneChoices(vault: ProviderLoginVault, state: ProviderLoginStateFile, machine: ProviderLoginMachine, rows: Map<string, VaultRow>): void {
+  function endDoneChoices(vault: ProviderLoginVault, state: ProviderLoginStateFile, rows: Map<string, VaultRow>): void {
     const applied = s.appliedCache;
     const chosen = applied?.chosen?.codex;
     if (!state.codexWanted?.length && !chosen) return;
-    const extras = new Set(Object.values(state.codexAccounts ?? {})
-      .filter((mark) => !mark.off && mark.absentSince == null)
-      .map((mark) => accountIdentityOf("codex", mark.account)));
-    const base = baseIdentity(vault, rows, state, machine);
     const identityOf = (key: string): string | null => {
       const row = rows.get(key);
       return row ? accountIdentityOf("codex", metaFor(vault, row)?.account) : null;
     };
-    if (state.codexWanted) {
-      state.codexWanted = state.codexWanted.filter((key) => {
-        const identity = identityOf(key);
-        return !identity || (identity !== base && !extras.has(identity));
-      });
-    }
-    // The base place needs no second copy of an account that has its own home here.
-    const chosenIdentity = chosen ? identityOf(chosen) : null;
-    if (applied?.chosen && chosenIdentity && extras.has(chosenIdentity)) {
+    const here = new Set([
+      ...jobs.baseCodexKeys(state).map(identityOf),
+      ...Object.values(state.codexAccounts ?? {})
+        .filter((mark) => !mark.off && mark.absentSince == null)
+        .map((mark) => accountIdentityOf("codex", mark.account)),
+    ]);
+    const isDone = (key: string): boolean => {
+      const identity = identityOf(key);
+      return identity !== null && here.has(identity);
+    };
+    if (state.codexWanted) state.codexWanted = state.codexWanted.filter((key) => !isDone(key));
+    if (applied?.chosen && chosen && isDone(chosen)) {
       delete applied.chosen.codex;
       s.saveApplied(applied);
     }

@@ -396,9 +396,9 @@ export function createWhere(s: SyncShared) {
     const vault = deps.vault();
     if (!vault) return false;
     const rows = loginRows(vault);
-    return [...presentKeys(state)].some((key) => {
+    return baseCodexKeys(state).some((key) => {
       const row = rows.get(key);
-      return parseProviderLoginKey(key)?.provider === "codex" && row?.readable === true && !row.deleted && !row.withheld;
+      return row !== undefined && !row.deleted && !row.withheld;
     });
   }
 
@@ -415,8 +415,8 @@ export function createWhere(s: SyncShared) {
     }
   }
 
-  /** The vault keys of the logins on this computer now. */
-  function presentKeys(state: ProviderLoginStateFile): Set<string> {
+  /** The vault keys of the logins in the providers' own places here now: not the extra Codex homes. */
+  function placeKeys(state: ProviderLoginStateFile): string[] {
     const appliedPresent = Object.values(s.appliedCache?.applied ?? {})
       .filter((entry) => {
         if (!hasAppliedTargets(entry)) return false;
@@ -428,9 +428,19 @@ export function createWhere(s: SyncShared) {
         return !isAppliedShadowedByOsStore(entry, state, ctx);
       })
       .map((entry) => entry.source);
-    return new Set([
+    return [
       ...Object.entries(state.pushed).filter(([, pushed]) => pushed.absentSince == null).map(([key]) => key),
       ...appliedPresent,
+    ];
+  }
+
+  /** An extra home can hold a copy of another computer's base login, so a key's form does not say where it is. */
+  const baseCodexKeys = (state: ProviderLoginStateFile): string[] => placeKeys(state).filter((key) => key.startsWith("codex/"));
+
+  /** The vault keys of the logins on this computer now. */
+  function presentKeys(state: ProviderLoginStateFile): Set<string> {
+    return new Set([
+      ...placeKeys(state),
       ...Object.values(state.codexAccounts ?? {}).filter((mark) => !mark.off).map((mark) => mark.key),
     ]);
   }
@@ -456,7 +466,7 @@ export function createWhere(s: SyncShared) {
   }
 
   return {
-    jobs: { matchCloudSwitch, whereForPush, newSignInWhere, ownKeyOf, leaveHere, release, noteOffHere, settleWhere, offHereStatus },
+    jobs: { matchCloudSwitch, whereForPush, newSignInWhere, ownKeyOf, leaveHere, release, noteOffHere, settleWhere, offHereStatus, baseCodexKeys },
     /** For the person's actions (`providerLoginWhereActions.ts`). */
     parts: { stuck, presentKeys, accountOf, turnOnHere },
   };

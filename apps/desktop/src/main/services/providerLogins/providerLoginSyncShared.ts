@@ -657,6 +657,8 @@ export type SyncJobs = {
   noteOffHere(state: ProviderLoginStateFile, key: string, login: Omit<OffHereMark, "at">): void;
   settleWhere(vault: ProviderLoginVault, accountUserId: string, machine: ProviderLoginMachine): Promise<void>;
   offHereStatus(accountUserId: string | null, vault: ProviderLoginVault | null): ProviderLoginOffHere[];
+  /** The vault keys of the base Codex login that is here now. */
+  baseCodexKeys(state: ProviderLoginStateFile): string[];
   // the extra Codex accounts (providerLoginCodexAccounts.ts)
   codexAccounts: CodexAccountJobs | null;
   // the ticks (providerLoginAccess.ts)
