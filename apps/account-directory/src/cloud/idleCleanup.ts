@@ -822,10 +822,13 @@ async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, reas
   // work: nothing failed, the owner's daily report counts it, and it waits for
   // its next rest without an email.
   const neverSaved = code === BACKUP_NEVER_SAVED_CODE;
-  if (BACKUP_STATE_CODES.has(code)) logCloud("cloud.idle_cleanup_held", { instanceId: computer.instance_id, code, first, count });
-  // Every other hold is worth a look: a delete that should have happened didn't.
-  if (!neverSaved) {
-    reportCloudFailure(BACKUP_STATE_CODES.has(code) ? "cloud.idle_cleanup_not_saved" : "cloud.idle_cleanup_save_failed", { instanceId: computer.instance_id, code, first, count });
+  if (BACKUP_STATE_CODES.has(code)) {
+    // Expected backup-state hold (`backup_not_current` / `backup_never_saved`): the guard
+    // held deletion safely; keep the structured log and drop the noisy Sentry alert.
+    logCloud("cloud.idle_cleanup_held", { instanceId: computer.instance_id, code, first, count });
+  } else {
+    // Operational failure before delete: worth a Sentry alert.
+    reportCloudFailure("cloud.idle_cleanup_save_failed", { instanceId: computer.instance_id, code, first, count });
   }
   await logStep(env, computer, "push_refused", code, now);
   captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "push_refused", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), reason: code }, computer.instance_id, now);

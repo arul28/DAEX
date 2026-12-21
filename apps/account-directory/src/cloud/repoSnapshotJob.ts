@@ -130,15 +130,6 @@ function withFacts(job: JobRow, patch: Partial<SnapshotJobFacts>): string {
   return JSON.stringify({ ...factsOf(job), ...patch });
 }
 
-function scrubFailureCode(exitCode: number): string {
-  if (exitCode === 4) return "missing_snapshot_hold";
-  if (exitCode === 3) return "gate_failed";
-  if (exitCode === 5) return "no_repo_found";
-  if (exitCode === 6) return "git_scrub_failed";
-  if (exitCode === 7) return "restore_failed";
-  return "scrub_error";
-}
-
 function providerErrorCode(error: unknown, fallback: string): string {
   return error instanceof CloudProviderError ? error.code : fallback;
 }
@@ -150,7 +141,7 @@ function failSnapshotStep(snapshotId: string, step: string, code: string, error:
     code,
     message: error.slice(0, 200),
   });
-  return { kind: "fail", error, code };
+  return { kind: "fail", error, code, reported: true };
 }
 
 /** Deletes a temporary snapshot fork on Agent 37. Treats `not_found` as already deleted. */
@@ -417,15 +408,21 @@ async function stepScrub(job: JobRow, ctx: JobContext, params: SnapshotJobParams
 
   const parsed = parseSnapshotScrubResult(execResult);
   if (!parsed.gateOk) {
-    const code = scrubFailureCode(execResult.exitCode);
-    reportCloudFailure("cloud.repo_snapshot_scrub_gate_failed", {
-      snapshotId: params.snapshotId,
-      forkId,
-      code,
-      exitCode: execResult.exitCode,
-      detail: parsed.reason,
-    });
-    return { kind: "fail", error: parsed.reason ?? "Clean-room verification gate failed.", code };
+    const code = parsed.failureCode;
+    const reason = parsed.gateReason ?? code;
+    reportCloudFailure(
+      "cloud.repo_snapshot_scrub_gate_failed",
+      {
+        snapshotId: params.snapshotId,
+        forkId,
+        code,
+        reason,
+        exitCode: execResult.exitCode,
+      },
+      "cloud",
+      parsed.gateCategories.length > 0 ? { gateCategories: parsed.gateCategories } : undefined,
+    );
+    return { kind: "fail", error: parsed.reason, code, reported: true };
   }
 
   logCloud("cloud.repo_snapshot_scrub_ok", {
@@ -518,7 +515,7 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
     await cleanupFork("snapshot_failed");
     const message = typeof error === "string" ? error : error instanceof Error ? error.message.slice(0, 200) : "Snapshot API call failed.";
     reportCloudFailure("cloud.repo_snapshot_create_failed", { snapshotId: params.snapshotId, code, message });
-    return { kind: "fail", error: message, code: "snapshot_create_failed" };
+    return { kind: "fail", error: message, code: "snapshot_create_failed", reported: true };
   };
   const retryWait = (error: unknown, phase: "create" | "lookup"): StepResult => {
     logCloud("cloud.repo_snapshot_create_retry", { snapshotId: params.snapshotId, forkId, phase, code: providerErrorCode(error, "unknown"), elapsedMs });
