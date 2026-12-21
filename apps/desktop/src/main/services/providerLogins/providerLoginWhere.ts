@@ -391,10 +391,22 @@ export function createWhere(s: SyncShared) {
     if (JSON.stringify(state) !== before) saveState(state);
   }
 
+  /** The base Codex login here is an account that stays: one the account still has, for this computer too. */
+  function hasBaseCodexLogin(state: ProviderLoginStateFile): boolean {
+    const vault = deps.vault();
+    if (!vault) return false;
+    const rows = loginRows(vault);
+    return [...presentKeys(state)].some((key) => {
+      const row = rows.get(key);
+      return parseProviderLoginKey(key)?.provider === "codex" && row?.readable === true && !row.deleted && !row.withheld;
+    });
+  }
+
   /** The next apply brings `key` here: into its place when that is free, else (Codex) as an account of its own. */
   function turnOnHere(key: string, state: ProviderLoginStateFile, applied: AppliedStateFile): void {
     const parsed = parseProviderLoginKey(key);
-    if (parsed) {
+    // Chosen for the base place, it would replace the account the chats there use.
+    if (parsed && !(parsed.provider === "codex" && hasBaseCodexLogin(state))) {
       applied.chosen = { ...(applied.chosen ?? {}), [cloudChoiceKey(parsed.provider, parsed.slot)]: key };
       s.saveApplied(applied);
     }
