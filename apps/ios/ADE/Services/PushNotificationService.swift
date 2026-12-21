@@ -1043,6 +1043,31 @@ final class PushNotificationService: ObservableObject {
         }
     }
 
+    /// The primary computer is ready for requests. Sends a registration that
+    /// waited for it: a launch asks for one before any computer is connected.
+    /// And learns the key for leaving its alerts later, when an earlier build
+    /// registered this phone and did not keep it.
+    func machineConnected() async {
+        await retryRegistrationIfWaitingForMachine()
+        guard let sync = SyncService.shared,
+              let machineKey = sync.focusedMachineKey,
+              !MachineAlertRemovals.shared.canLeave(machineKey: machineKey),
+              sync.canSendPushCommands else { return }
+        let askedAt = Date()
+        guard let status = try? await sync.sendPushCommand(
+            action: "push.getStatus",
+            args: ["deviceId": sync.activeHostDeviceId]
+        ), status["deviceRegistered"] as? Bool == true,
+              let relayMachineKey = status["relayMachineKey"] as? String else { return }
+        if await MachineAlertRemovals.shared.noteRegistered(
+            machineKey: machineKey,
+            relayMachineKey: relayMachineKey,
+            since: askedAt
+        ) {
+            await registerDevice()
+        }
+    }
+
     private func retryRegistrationIfWaitingForMachine() async {
         guard registrationState == .waitingForMachine else { return }
         if apnsTokenHex != nil {

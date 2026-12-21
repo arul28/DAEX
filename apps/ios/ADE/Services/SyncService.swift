@@ -27914,6 +27914,7 @@ final class SyncService: ObservableObject {
             generation: attachment.connectionGeneration,
             socket: attachment.socket
           )
+          Task { await PushNotificationService.shared.machineConnected() }
         }
       )
     }

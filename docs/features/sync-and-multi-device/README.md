@@ -697,8 +697,8 @@ the confirm and toast helpers); iOS mirrors it in `AccountMachineActionCopy`
   it with `HiddenMachineStore`; nothing changes on the account.
 - A computer that leaves the phone, by any of these or a sign-out, stops
   sending it alerts of its own, even while it is off. `push.registerDevice`
-  answers with that computer's key on the push relay (`relayMachineKey`);
-  `MachineAlertRemovals` keeps it and calls `POST /machines/:key/leave` on the
+  and `push.getStatus` answer with that computer's key on the push relay
+  (`relayMachineKey`); `MachineAlertRemovals` keeps it and calls `POST /machines/:key/leave` on the
   relay, again on each launch and foreground until it is confirmed. A computer
   on an older version sends no key, so the phone asks it with
   `push.unregisterDevice` while still connected. The computer drops the phone
