@@ -361,7 +361,8 @@ function reconcilePrWatchChanges(
         break;
       case "no_checks":
         if (now.checksSeen || now.checksStatus === "passing" || now.checksStatus === "failing") break;
-        if (now.checks === null) unverified.push(change);
+        // Half a list may lack the CI check, and only the rollup knows a required check that is not CI.
+        if (!now.checksComplete || now.checksStatus === null) unverified.push(change);
         else current.push({ kind: "no_checks", draft: now.draft });
         break;
       case "conflicting":
@@ -552,10 +553,9 @@ export function evaluatePrWatch(args: {
     if (args.checks.some((check) => isCiProducerCheck(check.appSlug))) {
       checksSeen = true;
       noChecksSince = null;
-    } else if (!checksSeen && !noChecksTold) {
+    } else if (checksComplete && !passed && !checksSeen && !noChecksTold) {
       noChecksSince = noChecksSince ?? nowIso;
-      const settled = pr.checksStatus !== "passing" && pr.checksStatus !== "failing";
-      if (settled && nowMs - timeMs(noChecksSince) >= PR_WATCH_NO_CHECKS_GRACE_MS) {
+      if (pr.checksStatus !== "failing" && nowMs - timeMs(noChecksSince) >= PR_WATCH_NO_CHECKS_GRACE_MS) {
         found.push({ kind: "no_checks", draft: pr.state === "draft" });
         noChecksTold = true;
       }

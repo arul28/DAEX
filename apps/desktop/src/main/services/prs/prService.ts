@@ -2476,7 +2476,8 @@ export function createPrService({
       reviewStatus: status?.reviewStatus ?? "none",
       additions: Number(raw?.additions ?? 0) || 0,
       deletions: Number(raw?.deletions ?? 0) || 0,
-      mergeConflicts: isActivePrState(state) ? status?.mergeConflicts ?? mergeConflictsFromPull(raw) : null,
+      // Not `status`, which says false while GitHub still computes: PR Watch would tell the same conflict again.
+      mergeConflicts: isActivePrState(state) ? mergeConflictsFromPull(raw) : null,
       behindBaseBy: status?.behindBaseBy ?? null,
       headSha,
       lastSyncedAt: nowIso(),
@@ -6996,27 +6997,25 @@ export function createPrService({
 
   const fetchCombinedStatus = async (repo: GitHubRepoRef, sha: string): Promise<CombinedStatus> => {
     const combined = await readCache.shared(repo, `status:${sha}`, async (): Promise<CombinedStatus> => {
-      const { data } = await githubService.apiRequest<any>({
-        method: "GET",
-        path: `/repos/${repo.owner}/${repo.name}/commits/${sha}/status`
+      let state = "";
+      const statuses = await fetchAllPages<CombinedStatus["statuses"][number]>({
+        path: `/repos/${repo.owner}/${repo.name}/commits/${sha}/status`,
+        select: (data) => {
+          state = asString(data?.state);
+          return Array.isArray(data?.statuses) ? data.statuses : [];
+        },
       });
-      return {
-        state: asString(data?.state),
-        statuses: Array.isArray(data?.statuses) ? data.statuses : []
-      };
+      return { state, statuses };
     });
     return { state: combined.state, statuses: [...combined.statuses] };
   };
 
+  /** Every page: GitHub lists the newest first, so on a big head an early failure is on a later page. */
   const fetchCheckRuns = async (repo: GitHubRepoRef, sha: string): Promise<any[]> => {
-    const runs = await readCache.shared(repo, `checkRuns:${sha}`, async (): Promise<any[]> => {
-      const { data } = await githubService.apiRequest<any>({
-        method: "GET",
-        path: `/repos/${repo.owner}/${repo.name}/commits/${sha}/check-runs`,
-        query: { per_page: 100 }
-      });
-      return Array.isArray(data?.check_runs) ? data.check_runs : [];
-    });
+    const runs = await readCache.shared(repo, `checkRuns:${sha}`, () => fetchAllPages<any>({
+      path: `/repos/${repo.owner}/${repo.name}/commits/${sha}/check-runs`,
+      select: (data) => (Array.isArray(data?.check_runs) ? data.check_runs : []),
+    }));
     return [...runs];
   };
 
@@ -7848,8 +7847,6 @@ export function createPrService({
    * `computeStatus` — not this — owns the rollup verdict that must not be
    * recomputed from an incomplete picture.
    */
-  const getChecksByCoords = async (coords: PrGithubCoords): Promise<PrCheck[]> => (await getHeadChecksByCoords(coords)).checks;
-
   const getHeadChecksByCoords = async (coords: PrGithubCoords): Promise<PrHeadChecks> => {
     const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
     const prNumber = Number(coords.githubPrNumber);
@@ -7937,6 +7934,8 @@ export function createPrService({
 
     return { headSha, checks: rememberActivityInput("checks", repo, prNumber, out), complete, source, mergeConflicts };
   };
+
+  const getChecksByCoords = async (coords: PrGithubCoords): Promise<PrCheck[]> => (await getHeadChecksByCoords(coords)).checks;
 
   /** Resolve a row into the GitHub coordinates the byCoords helpers consume. */
   const coordsFromRow = (row: PullRequestRow): PrGithubCoords => ({

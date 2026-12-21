@@ -573,7 +573,8 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     if (parked) {
       logGithubApp({ event: "github_app.sign_in_waits_for_github", userId: row.user_id, client: row.client_kind, attempts: exchangeAttempts, status: exchanged.status, retryAfterSec: exchanged.retryAfterSec ?? undefined, connectMode });
       // Most people get through on "Try again". Many sign-ins waiting means GitHub limits them all, so each counts once.
-      const waitedBefore = await overLimit(rt.db, row.id, "exchange_wait", 1, GITHUB_APP_SIGN_IN_TTL_MS, Date.now());
+      // The page is ready, so a count that can't be written never costs the person their sign-in.
+      const waitedBefore = await overLimit(rt.db, row.id, "exchange_wait", 1, GITHUB_APP_SIGN_IN_TTL_MS, Date.now()).catch(() => 1);
       if (!waitedBefore) await reportOutage(env, "github_app.sign_in_waits_for_github", { code: `http_${exchanged.status}`, provider: "github" }, Date.now(), { key: "github_sign_in_wait", windowMs: EXCHANGE_WAITS_WINDOW_MS, area: "github_app" });
       return parked;
     }
