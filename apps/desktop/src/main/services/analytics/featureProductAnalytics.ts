@@ -59,6 +59,7 @@ export type FeatureAnalyticsAction =
   | "account_switched"
   | "fallback_chain_set"
   | "fallback_chain_moved"
+  | "model_fallback"
   | "turn_resumed"
   | "turn_restarted"
   | "turn_kept_waiting"
@@ -480,6 +481,21 @@ export function captureChatAccountSwitchedAnalytics(args: {
     action: "account_switched",
     outcome: "completed",
   });
+}
+
+/**
+ * Claude Code answered on its fallback model because the one asked for failed
+ * (Opus 5.6 with data retention off): the chat moved to it (`completed`) or
+ * kept its model (`kept`). Automatic. Never the models or the chat; the
+ * hourly dedupe per outcome and provider allows one of each an hour.
+ */
+export function captureModelFallbackAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  surface: ProductAnalyticsSurface;
+  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "kept">;
+  provider: unknown;
+}): void {
+  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "model_fallback", automatic: true });
 }
 
 /**

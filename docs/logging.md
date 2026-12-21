@@ -442,6 +442,15 @@ provider family only, never the models, accounts, steps or chat. A one-hour
 dedupe key per action, outcome and provider allows at most one of each an
 hour, under the existing `ade_feature_used` daily budget.
 
+**Model fallback.** Claude Code answering on a chat's fallback model because
+the one asked for failed (Opus 5.6 for an organization with data retention off)
+is `ade_feature_used` with `feature: "chat"`, `action: "model_fallback"`,
+`automatic: true` and `outcome` `completed` (the chat moved to the fallback)
+or `kept` (it answered one turn and the chat kept its model). Captured in the
+chat service (`handleClaudeModelFallback`, through `onModelFallback`) with the
+coarse provider family only, never the models or the chat. The same one-hour
+dedupe allows at most two an hour.
+
 **Turn resume.** A user resuming an interrupted turn (`chat.recoverTurn`
 `resume_turn`, Cursor local chats) is `ade_feature_used` with `feature:
 "chat"`, `action: "turn_resumed"` and `outcome` `completed` (the provider

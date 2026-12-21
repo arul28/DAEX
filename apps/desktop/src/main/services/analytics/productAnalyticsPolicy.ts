@@ -639,6 +639,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // down it (automatic). Never the models, accounts or steps.
   "fallback_chain_set",
   "fallback_chain_moved",
+  // Claude answered on its fallback model (outcome completed: the chat moved
+  // to it | kept). Automatic. Never the models or the chat.
+  "model_fallback",
   // A user resumed an interrupted turn (outcome completed | re_asked). Never
   // the chat, the turn, or why it stopped.
   "turn_resumed",

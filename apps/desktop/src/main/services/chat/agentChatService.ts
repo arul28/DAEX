@@ -15302,6 +15302,8 @@ export function createAgentChatService(args: {
   }) => void;
   /** Content-free hook: the user resumed an interrupted turn; the provider continued it or DAEX re-asked. */
   onTurnResumed?: (event: { provider: AgentChatProvider; outcome: "completed" | "re_asked" }) => void;
+  /** Content-free hook: Claude answered on its fallback model; the chat moved to it or kept its own. */
+  onModelFallback?: (event: { provider: AgentChatProvider; outcome: "completed" | "kept" }) => void;
   /**
    * Content-free hook: a turn-health card's action (Restart, Keep waiting,
    * Codex's nudge or retry) went through or failed. Resume reports through
@@ -15435,6 +15437,7 @@ export function createAgentChatService(args: {
     onAccountSwitched,
     onFallbackChainOutcome,
     onTurnResumed,
+    onModelFallback,
     onTurnRecovered,
     onUsageLimitAutoResumed,
     onGoalEnded,
@@ -60247,6 +60250,7 @@ export function createAgentChatService(args: {
         logger.warn("agent_chat.claude_set_model_failed", { sessionId: managed.session.id, error: String(err) });
       });
     }
+    onModelFallback?.({ provider: "claude", outcome: followed ? "completed" : "kept" });
     const fallbackName = claudeModelLabel(fallbackModel, "an older model");
     const originalName = claudeModelLabel(record.original_model, "");
     const original = originalName || "The model you picked";
