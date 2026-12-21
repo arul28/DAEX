@@ -14,7 +14,7 @@ import { getSessionInfo, getSessionMessages, getSubagentMessages, query, renameS
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { codexComputerUseClientCandidates } from "../../utils/codexComputerUse";
 
-import { loadExternalSessionEvents } from "../externalSessions/events";
+import { loadExternalSessionEvents, loadWholeExternalSessionHistory } from "../externalSessions/events";
 import { createMockAcpAgent, respondWithSession, type MockAcpAgent } from "./acpHost/mockAcpAgent";
 import { createAcpSessionPool } from "./acpHost/acpSessionPool";
 import type { AcpSessionUpdate } from "./acpHost/acpProtocolTypes";
@@ -799,6 +799,7 @@ vi.mock("../externalSessions/events", () => ({
     olderCursor: null,
     truncated: false,
   })),
+  loadWholeExternalSessionHistory: vi.fn(async () => ({ events: [], partial: null })),
 }));
 
 
@@ -2788,6 +2789,7 @@ export {
   legacyClaudeSendPayload,
   loadExternalSessionEvents,
   loadQwenUserSettings,
+  loadWholeExternalSessionHistory,
   makeDefaultClaudeSession,
   makeLaneLinearIssue,
   makeLinearIssueContextAttachment,

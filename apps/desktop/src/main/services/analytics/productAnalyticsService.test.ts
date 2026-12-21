@@ -578,11 +578,12 @@ describe("productAnalyticsService", () => {
     const answers: Array<[string, string, string]> = [
       ["email", "write me at alice.smith+ade@example.co.uk please", "write me at [email] please"],
       ["posix", "crashed opening /Users/alice/secret-project/src/a.ts at file:///Users/alice/x.ts", "crashed opening [path] at [path]"],
-      ["home", "my config in ~/work/client-repo broke", "my config in [path] broke"],
+      ["home", "my config in ~/work/client-repo and ~/client-repo broke", "my config in [path] and [path] broke"],
       ["windows", "C:\\Users\\alice\\repo failed", "[path] failed"],
       ["unc", "the share \\\\fileserver\\team\\repo hung", "the share [path] hung"],
       ["slashes", "C:/Users/alice/demo and path:/Users/alice/project", "[path] and path:[path]"],
-      ["homeOnly", "lost ~/client-repo again", "lost [path] again"],
+      // The 2,000-character cut falls inside the address: it goes whole, and the cap holds.
+      ["cut", `${"x ".repeat(995)}alice.smith@example.com ok and more`, `${"x ".repeat(995)}[email] ok`],
       ["quoted", 'password="hunter two" leaked', "password=[redacted] leaked"],
       ["kept", "see https://ade-app.dev/docs and src/app.ts", "see https://ade-app.dev/docs and src/app.ts"],
     ];
@@ -668,6 +669,8 @@ describe("productAnalyticsService", () => {
     ["a Windows profile path", "C:\\Users\\alice\\secret-repo\\src\\app.ts", "C:\\Users\\alice\\AppData\\Local\\ADE\\resources\\app.asar\\dist\\main\\main.cjs"],
     ["a file URL", "file:///Users/alice/secret-repo/src/app.ts", "file:///Applications/ADE.app/Contents/Resources/app.asar/dist/main/main.cjs"],
     ["a bundle URL carrying a token", "/home/alice/secret-repo/app.ts", "https://cdn.alice.dev/assets/app.js?token=sk-ant-api03-zyxwvzyxwvzyxwvzyxwv"],
+    // Character 500 of the message falls inside the email address.
+    ["a value split by the length cut", `/Users/alice/secret-repo/a.ts ${"x ".repeat(226)}`, "/Users/alice/app.js"],
   ])("mirrors a Sentry error to $exception without %s, an email or a token", (_label, messagePath, framePath) => {
     const harness = makeHarness();
     setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: harness.service, surface: "desktop" }));
@@ -697,6 +700,7 @@ describe("productAnalyticsService", () => {
       const [exception] = sent!.properties.$exception_list as Array<{ type: string; value: string; stacktrace: { frames: Array<Record<string, unknown>> } }>;
       expect(exception.type).toBe("TypeError");
       expect(exception.value).toContain("[path]");
+      expect(exception.value.length).toBeLessThanOrEqual(500);
       expect(exception.stacktrace.frames[0]).toMatchObject({ function: "runAction", lineno: 12, in_app: true });
       expect(exception.stacktrace.frames[0]).not.toHaveProperty("vars");
       expect(sent!.properties).toMatchObject({

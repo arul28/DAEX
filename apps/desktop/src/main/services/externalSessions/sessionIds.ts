@@ -11,6 +11,28 @@ export function isWellFormedExternalSessionId(provider: ExternalSessionProvider,
   return pattern.test(id.trim());
 }
 
+const CLAUDE_CHILD_SESSION_ID = /^([0-9a-f-]{36}):([A-Za-z0-9_-]{1,240})$/iu;
+
+/**
+ * A Claude subagent has no session id of its own: its transcript belongs to
+ * the session that spawned it. Recovery names it `<parent session id>:<agent id>`.
+ */
+export function claudeChildSessionId(parentSessionId: string, agentId: string): string {
+  return `${parentSessionId}:${agentId}`;
+}
+
+/** The parts of a {@link claudeChildSessionId}, or null for any other id. Neither part can hold a path separator. */
+export function parseClaudeChildSessionId(id: string | null | undefined): { parentSessionId: string; agentId: string } | null {
+  const match = CLAUDE_CHILD_SESSION_ID.exec(id?.trim() ?? "");
+  if (!match || !UUID_EXTERNAL_SESSION_ID.test(match[1]!)) return null;
+  return { parentSessionId: match[1]!, agentId: match[2]! };
+}
+
+/** {@link validateExternalSessionId}, for a recovery lookup: a Claude child id is valid too. */
+export function validateRecoverySessionId(provider: ExternalSessionProvider, id: string): string {
+  return provider === "claude" && parseClaudeChildSessionId(id) ? id.trim() : validateExternalSessionId(provider, id);
+}
+
 /**
  * The check for an id that is listed by exact id or imported. Discoverers join
  * the id into a store path, so an id with a separator could read a file outside

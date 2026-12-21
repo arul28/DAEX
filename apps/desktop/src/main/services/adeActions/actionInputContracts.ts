@@ -2188,13 +2188,19 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   },
   "external-sessions": {
     list: {
-      description: "List provider-native CLI sessions found outside DAEX.",
-      input: "object { providers?, laneId?, cwd?, scope?: \"project\" | \"all\", limit? }",
+      description:
+        "List provider-native CLI sessions found outside DAEX. With `recover: true`, list instead the Claude, Codex and "
+        + "Antigravity sessions DAEX started in this project that no chat holds any more; with `parentSessionId` and one "
+        + "provider, list the subagents of that session. Reads only, so it is also the dry run of a recovery import.",
+      input: "object { providers?, laneId?, cwd?, scope?: \"project\" | \"all\", limit?, sessionId?, recover?: boolean, parentSessionId? }",
       example: "daex actions run external-sessions.list --input-json '{\"scope\":\"project\",\"limit\":20}' --text",
     },
     import: {
-      description: "Import an outside provider CLI session into a DAEX lane as a CLI terminal or chat.",
-      input: "object { provider, sessionId, laneId, target: \"cli\" | \"chat\", mode: \"resume\" | \"fork\", model?, permissionMode?, accountId? }",
+      description:
+        "Import an outside provider CLI session into a DAEX lane as a CLI terminal or chat. With `recover: true`, bring "
+        + "back a session that a `recover` list returned, as a chat: a session a chat already holds returns that chat, a "
+        + "subagent links to its parent's chat, and mode `fork` never changes the original log.",
+      input: "object { provider, sessionId, laneId, target: \"cli\" | \"chat\", mode: \"resume\" | \"fork\", model?, permissionMode?, accountId?, recover?: boolean }",
       example: "daex actions run external-sessions.import --input-json '{\"provider\":\"codex\",\"sessionId\":\"thread-id\",\"laneId\":\"lane-1\",\"target\":\"cli\",\"mode\":\"resume\"}' --text",
     },
     getDetail: {

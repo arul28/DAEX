@@ -1076,7 +1076,7 @@ describe("createAdeWebAdapter", () => {
     /** The web client's Sentry SDK: it answers each send later, through `afterSendEvent`. */
     function webSentry(answer: { statusCode?: number }) {
       const hooks = new Set<(event: { event_id?: string }, response: { statusCode?: number }) => void>();
-      const feedback: Array<{ associatedEventId?: string; tags?: Record<string, string> }> = [];
+      const feedback: Array<{ message: string; associatedEventId?: string; tags?: Record<string, string> }> = [];
       const api: SentryApi = {
         withScope: (callback) => callback({ setTag() {}, setExtras() {}, setFingerprint() {}, setLevel() {}, setUser() {} }),
         captureException: () => "newest-event",
@@ -1170,6 +1170,24 @@ describe("createAdeWebAdapter", () => {
       }
       expect(sentry.hooks.size).toBe(0);
       await vi.waitFor(() => expect(fake.commandCalls).toContainEqual(recordedOutcome(delivered ? "success" : "failed")));
+    });
+
+    it("removes a secret that a length limit cuts in half, in the report and in the note", async () => {
+      stubBrowser();
+      const sentry = webSentry({ statusCode: 200 });
+      const diagnostics = diagnosticsOf(createAdeWebAdapter(fake.asClient()));
+      // Each limit falls right after `hunter2`, before the `@` the pattern needs.
+      const cutAt = (limit: number) => `${"x".repeat(limit - 20)} https://ade:hunter2secret@host.example/x`;
+
+      const prepared = await diagnostics.prepareReport?.({ surface: "page_crash", headline: cutAt(300), technicalDetail: cutAt(1_200) });
+      if (!prepared?.ok) throw new Error("prepareReport failed while Sentry runs");
+      await diagnostics.sendReport?.(prepared.id, { userMessage: cutAt(prepared.noteMaxChars) });
+
+      const message = sentry.feedback[0]?.message ?? "";
+      expect(message).toContain(prepared.report);
+      expect(message.startsWith("xxx")).toBe(true);
+      expect(message).not.toContain("hunter2");
+      expect(message.length).toBeLessThanOrEqual(2_000);
     });
 
     it("sends nothing while the report is only prepared, and a discarded report cannot be sent", async () => {

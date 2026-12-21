@@ -320,6 +320,7 @@ export function createCodexAccounts(s: SyncShared) {
     }
 
     if (!unsure) changed.push(...await takeNew(vault, state, machine, accounts, rows, present));
+    if (!signedOut()) endDoneChoices(vault, state, rows);
     if (JSON.stringify(state) !== before && !signedOut()) s.saveState(state);
     if (!changed.length) return;
     accounts.changed?.();
@@ -365,8 +366,37 @@ export function createCodexAccounts(s: SyncShared) {
         made.push(account.id);
       }
     }
-    if (made.length) state.codexWanted = state.codexWanted?.filter((key) => !Object.values(state.codexAccounts!).some((mark) => mark.key === key && !mark.off));
     return made;
+  }
+
+  /**
+   * A "turn it on here" ends once its account is here, whichever copy or place
+   * it came to: kept longer, it would bring the account back after the person
+   * signs out of it here.
+   */
+  function endDoneChoices(vault: ProviderLoginVault, state: ProviderLoginStateFile, rows: Map<string, VaultRow>): void {
+    const applied = s.appliedCache;
+    const chosen = applied?.chosen?.codex;
+    if (!state.codexWanted?.length && !chosen) return;
+    const identityOf = (key: string): string | null => {
+      const row = rows.get(key);
+      return row ? accountIdentityOf("codex", metaFor(vault, row)?.account) : null;
+    };
+    const here = new Set([
+      ...jobs.baseCodexKeys(state).map(identityOf),
+      ...Object.values(state.codexAccounts ?? {})
+        .filter((mark) => !mark.off && mark.absentSince == null)
+        .map((mark) => accountIdentityOf("codex", mark.account)),
+    ]);
+    const isDone = (key: string): boolean => {
+      const identity = identityOf(key);
+      return identity !== null && here.has(identity);
+    };
+    if (state.codexWanted) state.codexWanted = state.codexWanted.filter((key) => !isDone(key));
+    if (applied?.chosen && chosen && isDone(chosen)) {
+      delete applied.chosen.codex;
+      s.saveApplied(applied);
+    }
   }
 
   /** The account of the base Codex login here: null when there is none, "unsure" while it can't be told. */

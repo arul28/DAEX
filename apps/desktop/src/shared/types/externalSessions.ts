@@ -209,6 +209,45 @@ export interface ExternalSessionMessage {
   at: number | null;
 }
 
+/**
+ * How a session DAEX itself ran comes back when no chat holds it any more.
+ * Set only on the rows of a `recover` list.
+ */
+export interface ExternalSessionRecovery {
+  /**
+   * What the provider's own record proves. `daex`: it names DAEX. `sdk`: a
+   * Claude Agent SDK run in this project's folders; Claude does not record
+   * which app started it. `unknown`: only the parent link is proven.
+   */
+  startedBy: "daex" | "sdk" | "unknown";
+  /** The provider session that spawned this one, as the provider recorded it. Null for a top-level session. */
+  parentSessionId: string | null;
+  /** The DAEX chat or terminal that holds the parent session now. Null when none does. */
+  parentSessionRef: { kind: "chat" | "cli"; sessionId: string } | null;
+  /**
+   * Whether mode `resume` can bring back the provider's own session, in its
+   * own lane. The chat then goes on in the original log. False for a session
+   * whose lane folder is gone (Claude), a subagent, and Antigravity.
+   */
+  resume: boolean;
+  /**
+   * What mode `fork` brings back; it never changes the original log.
+   * `session`: the provider's own copy of the whole session. `history`: a new
+   * provider session that gets the readable history as a replay. Null when
+   * the transcript cannot be read.
+   */
+  fork: "session" | "history" | null;
+  /**
+   * This chat is in Recently deleted under this id. Reopen it from there
+   * (`daex chat deleted reopen <id>`): a recovery import refuses it.
+   */
+  deletedChatId: string | null;
+}
+
+/** The providers whose DAEX-started sessions `recover` can bring back. */
+export const EXTERNAL_SESSION_RECOVERY_PROVIDERS: ReadonlySet<ExternalSessionProvider> =
+  new Set(["claude", "codex", "antigravity"]);
+
 export interface ExternalSessionSummary {
   provider: ExternalSessionProvider;
   id: string;
@@ -251,6 +290,8 @@ export interface ExternalSessionSummary {
    * has none. The Import dialog preselects it in the account picker.
    */
   accountId?: string | null;
+  /** Set only on the rows of a `recover` list. */
+  recovery?: ExternalSessionRecovery | null;
 }
 
 export interface ExternalSessionListArgs {
@@ -261,6 +302,14 @@ export interface ExternalSessionListArgs {
   limit?: number;
   /** Resolve one provider-native session without scanning or returning the recent list. */
   sessionId?: string | null;
+  /**
+   * List the Claude, Codex and Antigravity sessions DAEX started in this
+   * project that no chat holds any more. The normal list hides them. Project
+   * scope only.
+   */
+  recover?: boolean;
+  /** With `recover` and one provider: list the direct children of this provider session instead. */
+  parentSessionId?: string | null;
 }
 
 export interface ExternalSessionImportArgs {
@@ -281,10 +330,42 @@ export interface ExternalSessionImportArgs {
    * CLI can find the id it is told to resume.
    */
   accountId?: string | null;
+  /**
+   * Import a session that a `recover` list returned, as a chat. When a chat
+   * already holds the session, the result is that chat and nothing is created.
+   */
+  recover?: boolean;
 }
+
+/**
+ * `missing`: records were left out (older ones at the size cap, or one too
+ * long to read), and the chat has a notice where. `shortened`: every record is
+ * there, but a very long message or tool result shows only its start.
+ */
+export type ExternalSessionHistoryLoss = "missing" | "shortened";
 
 export type ExternalSessionImportResult =
   | { kind: "cli"; sessionId: string; ptyId: string; laneId: string; session?: TerminalSessionSummary }
-  | { kind: "chat"; chatSessionId: string; laneId: string; chatSummary: AgentChatSessionSummary };
+  | { kind: "chat"; chatSessionId: string; laneId: string; chatSummary: AgentChatSessionSummary;
+      /** A `recover` import only. */
+      recovery?: {
+        /** False when a chat already held the session, so nothing was created. */
+        created: boolean;
+        /** What came back, as in {@link ExternalSessionRecovery}. Null when nothing was created. */
+        restored: "session" | "history" | null;
+        /**
+         * What the chat's history lacks, or null when it is whole. Known only
+         * once the log is read, so a list cannot say it.
+         */
+        partial: ExternalSessionHistoryLoss | null;
+        /** The DAEX parent this chat is linked to, for a recovered child. */
+        parentSessionId: string | null;
+        /**
+         * How it is linked: a `subagent` is filed under its parent in Work and
+         * reports its next turns there; a `peer` does neither. Null without a parent.
+         */
+        spawnKind: "subagent" | "peer" | null;
+      };
+    };
 import type { AgentChatSessionSummary } from "./chat";
 import type { TerminalResumeLaunchConfig, TerminalSessionSummary } from "./sessions";

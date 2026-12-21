@@ -6708,6 +6708,7 @@ async function findExternalSessionSummaryForAuthorization(
   sessionId: string,
   laneId: string,
   laneCwd: string,
+  recover = false,
 ): Promise<ExternalSessionSummary | null> {
   const externalSessionsService = runtime.externalSessionsService;
   if (!externalSessionsService) externalSessionsAccessDenied(method);
@@ -6719,6 +6720,7 @@ async function findExternalSessionSummaryForAuthorization(
     cwd: laneCwd,
     scope: "project",
     sessionId,
+    ...(recover ? { recover: true } : {}),
   });
   return sessions.find((session) => session.id === sessionId) ?? null;
 }
@@ -6747,6 +6749,7 @@ async function scopeExternalSessionsImportArgs(
     sessionId,
     laneId,
     laneCwd,
+    scopedArgs.recover === true,
   );
   const ownedByLane = await externalSessionLaneOwnership(runtime, laneId);
   if (!ownedByLane(summary?.cwd)) externalSessionsAccessDenied(method);

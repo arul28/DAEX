@@ -564,6 +564,8 @@ effort.
   prompt; Antigravity reopens its saved probe session; `devin models list` for
   Devin), one at a time, cached in
   `userData/acp-model-catalog-cache.json` for 6 h; failures retry after 5 min.
+  A provider that is switched off is not refreshed, nor is a Grok that this
+  computer has not used in 30 days (`mayAskProviderInBackground`).
   It probes only pins already on disk. With a live list, `modelRegistry.ts`
   serves exactly it (curated rows keep their metadata; unnamed curated rows are
   hidden).

@@ -150,7 +150,8 @@ writes its row; a file's value is never moved up.
   `ai.customModelSlugs`) feed DAEX's managed OpenCode config and the model
   picker. `coerceAiConfig` drops a provider missing `id`, `baseURL` or models.
 - **`ai.disabledProviders`**: providers switched off on their Settings page.
-  They keep their tile and page but offer no models anywhere. Ids are never
+  They keep their tile and page but offer no models anywhere, and DAEX does not
+  read their model lists or limits in the background. Ids are never
   validated against the current provider list (a newer build's id must not
   re-enable a provider elsewhere).
 - **Replace semantics.** `customProviders`, `customModelSlugs` and

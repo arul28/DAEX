@@ -4,6 +4,8 @@ import path from "node:path";
 import type { StorageEnvironment } from "./storageEnvironmentProbe";
 import type { DiagnosticMachineHardware, DiagnosticMachineHealth } from "./machineHealth";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { redactSecretTokens } from "../../../../desktop/src/shared/secretTokenShapes";
+import { scrubDiagnosticText } from "../../../../desktop/src/shared/sentry/scrub";
 
 /**
  * Diagnostic-report assembly and redaction, shared by the desktop
@@ -364,9 +366,7 @@ export function redactDiagnosticText(
     // key shapes at all, and as patterns they ate ordinary log text
     // (`tg_message_delivery_attempt_count`, the model id
     // `mistral-small-2503-instruct-v1`) -- the real keys are long enough for
-    // the key-adjacent `{32,}` rule below. Groq keys are `gsk_` plus a run of
-    // base62, so the body deliberately excludes `_`: without that, any long
-    // enough `gsk_`-prefixed snake_case identifier disappeared too.
+    // the key-adjacent `{32,}` rule below.
     .replace(/\bAIza[A-Za-z0-9_-]{20,}/g, "<token>")
     .replace(/\bxai-[A-Za-z0-9]{20,}/g, "<token>")
     .replace(/\bgsk_[A-Za-z0-9]{32,}/g, "<token>")
@@ -382,6 +382,14 @@ export function redactDiagnosticText(
 
   // 7. URL userinfo (`https://user:pass@host`).
   out = out.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+(?::[^/\s@]*)?@/gi, "$1<redacted>@");
+
+  // 7b. Everything an error report removes, so a report is never weaker than
+  //     one: the shared key shapes (across lines first, for a private key),
+  //     then values by the name of their key (`machineKey`, a short password)
+  //     and relay URLs that carry a machine key in their path. One placeholder
+  //     spelling keeps this function idempotent.
+  out = scrubDiagnosticText(redactSecretTokens(out, "<token>"), Infinity, Infinity)
+    .replaceAll("[redacted]", "<redacted>");
 
   // 8. Addresses. Loopback stays: "the brain answered on 127.0.0.1" is the
   //    fact a maintainer needs, and it identifies nobody.

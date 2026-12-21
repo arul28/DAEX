@@ -1041,6 +1041,10 @@ For the ACP providers the page-open diagnostics read
 (`ai.acpProviderDiagnostics`) never wakes a sleeping cloud computer; **Run
 doctor** does.
 
+**Copy diagnostics**, the doctor's output and the copied details of a failed
+sign-in go through `scrubSupportText` (`shared/supportText.ts`): no secrets,
+email addresses or home folder, while the rest of a path stays (`~/.grok`).
+
 - **Sign-in** happens in-app on the owning machine: Claude and Codex through the
   account sheet, Cursor and Antigravity through their browser sign-ins, Grok,
   Devin, Muse, Copilot, Droid and Kimi through `agentCliLoginRunner.ts`, Pi in

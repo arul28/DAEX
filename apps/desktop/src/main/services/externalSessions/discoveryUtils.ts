@@ -6,6 +6,7 @@ import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import type {
   ExternalSessionMessage,
   ExternalSessionProvider,
+  ExternalSessionRecovery,
   ExternalSessionSummary,
 } from "../../../shared/types/externalSessions";
 import type { TerminalResumeLaunchConfig } from "../../../shared/types/sessions";
@@ -67,6 +68,8 @@ export type ExternalSessionDiscoveryRecord = Omit<
    * matches them alongside `id`. Optional: providers without collapse omit it.
    */
   lineageIds?: string[];
+  /** What the provider's record says about a session found by a `recovery` lookup. */
+  recoveryOrigin?: { startedBy: ExternalSessionRecovery["startedBy"]; parentSessionId: string | null };
 };
 
 export type ExternalSessionDiscoveryArgs = {
@@ -83,6 +86,20 @@ export type ExternalSessionDiscoveryArgs = {
    * session id.
    */
   includeAdeOwned?: boolean;
+  /**
+   * Find only sessions DAEX ran, archived ones included (Claude, Codex and
+   * Antigravity). A null parent finds top-level sessions; a parent id finds
+   * its direct children. With `sessionId`, either kind resolves.
+   */
+  recovery?: {
+    parentSessionId: string | null;
+    /**
+     * Sessions the caller already knows a chat holds. Codex and Antigravity
+     * leave them out before they read the log. Claude keeps them, because a
+     * continuation is known by its older file, but does not count their messages.
+     */
+    isHeld?: (sessionId: string) => boolean;
+  } | null;
   /**
    * Read only the provider's default home (the one `env` names), not the
    * preset, API-key and route homes ADE owns. For a caller that is looking for
@@ -1263,7 +1280,11 @@ export function realishPath(filePath: string): string {
   try {
     return stripExtendedLengthPrefix(fs.realpathSync(plain));
   } catch {
-    return path.resolve(plain);
+    // The folder of a removed lane is gone, but its project is not: resolve the
+    // nearest parent that exists, so both compare in the same spelling.
+    const resolved = path.resolve(plain);
+    const parent = path.dirname(resolved);
+    return parent === resolved ? resolved : path.join(realishPath(parent), path.basename(resolved));
   }
 }
 

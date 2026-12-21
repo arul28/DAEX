@@ -3,6 +3,7 @@ import { SAVED_CHAT_COMPUTER_GONE_MESSAGE } from "../../state/cloudSavedChats";
 import { BRAND } from "../../../shared/brand";
 import { isRemoteServiceConnectionLost } from "../../../shared/runtimeErrors";
 import { parseCodedErrorMessage } from "../../../shared/codedError";
+import type { AgentChatContextAttachment, AgentChatFileRef } from "../../../shared/types";
 import { COMPACT_BLOCKED_PENDING_INPUT, COMPACT_BLOCKED_TURN_ACTIVE } from "../../../shared/contextCompaction";
 
 /**
@@ -23,7 +24,8 @@ export type ChatNotice = {
    * chat's machine connects again, or when the message shows in the chat
    * after all (`alreadyThere` copies were there when it was sent). `putBack`
    * is what went back in the composer: if the message shows up and the
-   * composer still holds exactly that, it is cleared too.
+   * composer still holds exactly that, it is cleared too. `joined`
+   * is the send's own part when it joined a newer draft: only that comes out.
    */
   unsent?: {
     /** The send's client id: a message with it in the chat is this send. */
@@ -31,7 +33,17 @@ export type ChatNotice = {
     texts: string[];
     submittedAt: string;
     alreadyThere: number;
-    putBack?: { text: string; attachments: readonly unknown[]; contextAttachments: readonly unknown[] };
+    putBack?: {
+      text: string;
+      attachments: readonly unknown[];
+      contextAttachments: readonly unknown[];
+      joined?: {
+        textBefore: string;
+        attachments: AgentChatFileRef[];
+        attachmentDraftIds: string[];
+        contextAttachments: AgentChatContextAttachment[];
+      };
+    };
   };
 };
 

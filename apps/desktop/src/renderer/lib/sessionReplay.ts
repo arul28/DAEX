@@ -241,9 +241,17 @@ function knownNamePattern(): RegExp | null {
   return namePattern;
 }
 
+/**
+ * The longest text a recording shows. ADE's own copy is far shorter. A cut
+ * through longer text could split a secret, a quoted string or a lane name, and
+ * the part left over matches no rule, so longer text is masked whole instead.
+ */
+const MAX_SHOWN_TEXT_LENGTH = 4_000;
+
 /** ADE's own copy as a recording shows it: anything that could be the person's content starred out. */
 export function scrubSessionReplayText(text: string): string {
-  let output = scrubFreeText(text);
+  if (text.length > MAX_SHOWN_TEXT_LENGTH) return maskAll(text.slice(0, MAX_SHOWN_TEXT_LENGTH));
+  let output = scrubFreeText(text, { maxLength: MAX_SHOWN_TEXT_LENGTH });
   for (const pattern of CONTENT_SHAPES) output = output.replace(pattern, stars);
   let names: RegExp | null = null;
   try {

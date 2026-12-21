@@ -42,6 +42,7 @@ import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { machineTelemetryIdReader } from "../../desktop/src/main/services/analytics/machineTelemetryId";
 import { resolveReleaseChannel } from "../../desktop/src/shared/packageChannel";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { disabledProviderSet } from "../../desktop/src/shared/providerEnablement";
 import { LAUNCH_PROFILE_TOOL_TYPE, type LaunchProfile } from "../../desktop/src/shared/cliLaunch";
 import { createFileLogger, type Logger } from "../../desktop/src/main/services/logging/logger";
 import { classifySqliteOpenError, openKvDb, type AdeDb } from "../../desktop/src/main/services/state/kvDb";
@@ -5808,6 +5809,7 @@ export async function createAdeRuntime(args: {
         db,
         projectRoot,
         logger,
+        disabledProviders: () => disabledProviderSet(projectConfigService.getEffective().ai),
         onUpdate: (snapshot) => {
           pushEvent("runtime", { type: "usage", snapshot });
           // A chat waiting out a usage limit may resume early on this reading.

@@ -67,7 +67,7 @@ export function loadAntigravityStorePage(args: {
   maxEvents: number;
   maxBytes: number;
   fallbackBaseMs: number;
-}): (PageCut & { bytesTruncated: boolean }) | null {
+}): (PageCut & { bytesTruncated: boolean; shortened?: true }) | null {
   const end = args.cursor?.end ?? null;
   const chunks: AgentChatEventEnvelope[][] = [];
   let before = end;
@@ -79,6 +79,7 @@ export function loadAntigravityStorePage(args: {
   let scanned = 0;
   let scanLimited = false;
   let readFailed = false;
+  let shortened = false;
   let first = true;
   // Read newest first: a user's message (no time of its own) takes the time
   // of the reply that followed it, else of the dated step before it, so it
@@ -127,6 +128,7 @@ export function loadAntigravityStorePage(args: {
       // `+ idx` keeps steps that share a second in order.
       const timestamp = new Date(at + step.idx).toISOString();
       stepToEvents(step, sink, timestamp);
+      if (sink.out.length && (clipped || (step.kind === "tool" && step.text.length > TOOL_RESULT_CHARS))) shortened = true;
       if (clipped && sink.out.length && (step.kind === "user" || step.kind === "reply" || step.kind === "message")) {
         // Say so: a silently shortened message reads as the whole message.
         sink.push({
@@ -157,5 +159,5 @@ export function loadAntigravityStorePage(args: {
     windowBytes: null,
   });
   // An import reports any of them, as a JSONL window that starts past 0 does.
-  return { ...cut, bytesTruncated: leftOlder || readFailed };
+  return { ...cut, bytesTruncated: leftOlder || readFailed, ...(shortened ? { shortened: true } : {}) };
 }

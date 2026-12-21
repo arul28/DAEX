@@ -754,8 +754,8 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
 - Every text node is masked except DAEX's own interface text in regions marked
   `data-ph-unmask` (sidebar tabs, settings titles, `Banner`, toasts, dialog
   headers, error notices); paths, emails, secrets and the names of the person's
-  projects, lanes and branches are starred out even there. Every input is
-  masked.
+  projects, lanes and branches are starred out even there, and a text over
+  4,000 characters is masked whole. Every input is masked.
 - Never recorded: images, video, canvases, frames, webviews, `.xterm`
   terminals, Monaco, and anything marked `data-ph-block`. Autocapture,
   pageviews, console and network capture are off. The page address is reduced
@@ -846,7 +846,9 @@ install (channel, packaged or not, hardware), machine health
 (`apps/ade-cli/src/services/diagnostics/machineHealth.ts`: memory, swap, load,
 DAEX processes, recent resource-pressure episodes), the last wedge if under
 seven days old, and trimmed log tails in which a line repeated five or more
-times keeps only its newest copy. The upload sends `machineId` beside
+times keeps only its newest copy. `redactDiagnosticText` removes every secret
+that `scrubDiagnosticText` removes from a Sentry log tail, and also home paths,
+names, emails and addresses. The upload sends `machineId` beside
 `installId`, so a report can be found from a Sentry event or a PostHog machine.
 
 ## Consent and kill switches
