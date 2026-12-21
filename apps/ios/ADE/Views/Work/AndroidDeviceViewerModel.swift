@@ -193,7 +193,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
     guard let syncService, syncService.supportsAndroidDeviceStatus(laneId: laneId) else { return }
     guard let next = try? await syncService.fetchAndroidDeviceStatus(laneId: laneId) else { return }
     let previousAvd = status?.device?.avdName
-    status = next
+    if status != next { status = next }
     let booted = androidDeviceIsBooted(next)
     // Another AVD is behind the picture now, or the emulator went down: a
     // touch aimed at the old screen must not land anywhere.

@@ -243,7 +243,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     guard let syncService, syncService.supportsAppleDeviceStatus(laneId: laneId) else { return }
     guard let next = try? await syncService.fetchAppleDeviceStatus(laneId: laneId) else { return }
     let previousUdid = status?.device?.udid
-    status = next
+    if status != next { status = next }
     let booted = appleDeviceIsBooted(next)
     // A pose belongs to the device it came from: another one (perhaps rigid)
     // must not be drawn or folded a Duo's way until its own stream says so.

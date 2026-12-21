@@ -28,7 +28,14 @@ final class AppleStreamSession {
   var dial: (() async -> Void)?
 
   var health = AppleStreamHealth() {
-    willSet { onWillChange?() }
+    willSet {
+      // Only view-visible health changes (`phase`, `sawFrame`) invalidate
+      // observers. Per-frame `lastFrameAt` watchdog updates and no-op 1 Hz
+      // ticks must not re-render the viewer at the video frame rate.
+      if newValue.phase != health.phase || newValue.sawFrame != health.sawFrame {
+        onWillChange?()
+      }
+    }
   }
   /// Isolated telemetry store observed only when the speed pill is visible.
   let speedStore = AppleStreamSpeedStore()
@@ -43,7 +50,11 @@ final class AppleStreamSession {
   /// The decoded picture's pixel size, set only when it changes: a rotation
   /// or a Duo fold resizes the stage once, not per frame.
   var contentPixelSize = CGSize(width: 9, height: 19.5) {
-    willSet { onWillChange?() }
+    willSet {
+      if newValue != contentPixelSize {
+        onWillChange?()
+      }
+    }
   }
 
   let decoder = AppleStreamDecoder()
