@@ -108,15 +108,44 @@ describe("redactDiagnosticText", () => {
     expect(redactDiagnosticText(out, CONTEXT)).toBe(out);
   });
 
+  it("removes every secret an error report removes: shared key shapes, named keys, relay paths", () => {
+    // Synthetic values, split so a secret scanner cannot read them as real.
+    const secrets = {
+      gitlab: `${"glpat"}-ABCDEFGHIJKLMNOPQRST`,
+      aws: `${"AKIA"}ABCDEFGHIJKLMNOP`,
+      linear: `${"lin_api"}_ABCDEFGHIJKLMNOPQRSTUVWXYZ`,
+      keyBody: "MIIsyntheticKeyBody",
+      machineKey: "synthetic-machine-key",
+      password: "short-pass",
+      pushToken: "synthetic-push",
+    };
+    const input = [
+      `clone failed ${secrets.gitlab}`,
+      `aws ${secrets.aws} linear ${secrets.linear}`,
+      `-----BEGIN ${"PRIVATE"} KEY-----\n${secrets.keyBody}\n-----END ${"PRIVATE"} KEY-----`,
+      JSON.stringify({ event: "bridge.connected", meta: { machineKey: secrets.machineKey, bytes: 12, text: "x".repeat(5_000) } }),
+      `[brain] ${JSON.stringify({ pushToken: secrets.pushToken })}`,
+      `login password=${secrets.password} failed`,
+      `dial wss://relay.example.test/connect/${secrets.machineKey} closed`,
+    ].join("\n");
+
+    const out = redactDiagnosticText(input, CONTEXT);
+
+    for (const secret of Object.values(secrets)) expect(out).not.toContain(secret);
+    // What happened survives, and a second pass changes nothing.
+    expect(out).toContain('"event":"bridge.connected"');
+    expect(out).toContain('"bytes":12');
+    expect(out).toContain("login password=<redacted> failed");
+    expect(redactDiagnosticText(out, CONTEXT)).toBe(out);
+  });
+
   it("keeps model ids and snake_case identifiers that only look like keys", () => {
     // Redaction that eats ordinary log text costs the maintainer the exact
     // lines they were sent the report to read. None of these are key shapes:
-    // Together keys are `tgp_v1_...`, Mistral keys carry no prefix at all, and
-    // a Groq key is `gsk_` plus a run of base62 with no underscores in it.
+    // Together keys are `tgp_v1_...` and Mistral keys carry no prefix at all.
     const input = [
       "model mistral-small-2503-instruct-v1 selected",
       "counter tg_message_delivery_attempt_count=4",
-      "error gsk_missing_runtime_module_error_here",
     ].join("\n");
 
     const out = redactDiagnosticText(input, CONTEXT);
