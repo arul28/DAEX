@@ -202,19 +202,32 @@ describe("chat launch stand-ins", () => {
     expect(selectRosterChatLaunches(bridging, BINDING_A.key, new Set())).toHaveLength(1);
   });
 
-  it("ends a started chat's bridge on two reads that began after its start and did not list it", () => {
+  it("keeps a started chat outside the Work page until its host confirms it is gone", async () => {
     applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, sequence: 1 }));
     applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, agentStarted: true, phase: "completed", sequence: 2 }));
     const at = getChatLaunchEntry("launch-1")?.pendingEndedAtMs ?? Number.NaN;
     const listed = () => selectRosterChatLaunches(chatLaunchRowSourcesNow(), BINDING_A.key, new Set()).length === 1;
     // A read from before the start, another binding's read, and a read that listed the chat do not count.
-    noteChatLaunchSourceRead(BINDING_A.key, at, new Set());
-    noteChatLaunchSourceRead(BINDING_B.key, at + 1, new Set());
-    noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set(["launch-1"]));
-    noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set());
-    expect(listed()).toBe(true);
-    noteChatLaunchSourceRead(BINDING_A.key, at + 2, new Set());
-    expect(listed()).toBe(false);
+    const get = vi.fn().mockResolvedValueOnce(realRow).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(null);
+    vi.stubGlobal("ade", { sessions: { get } });
+    try {
+      await noteChatLaunchSourceRead(BINDING_A.key, at, new Set());
+      await noteChatLaunchSourceRead(BINDING_B.key, at + 1, new Set());
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set(["launch-1"]));
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set());
+      expect(get).not.toHaveBeenCalled();
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 2, new Set());
+      expect(get).toHaveBeenCalledWith("launch-1", BINDING_A, { authoritative: true });
+      expect(listed()).toBe(true);
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 3, new Set());
+      expect(get).toHaveBeenCalledTimes(1);
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 31_000, new Set());
+      expect(listed()).toBe(true);
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 62_000, new Set());
+      expect(listed()).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("lists launches of this binding and of the same project on another machine only", () => {

@@ -1539,7 +1539,8 @@ export function createSessionService({
       // entire Work page. Select by activity before LIMIT, then present the
       // chosen rows in the usual newest-created order.
       const unsettled = queryRows(
-        [...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit, ACTIVITY_ORDER_BY_SQL,
+        [...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit,
+        effectiveSettledLimit === null ? undefined : ACTIVITY_ORDER_BY_SQL,
       );
       const settledRoom = effectiveSettledLimit === null
         ? (effectiveLimit === null ? null : Math.max(0, effectiveLimit - unsettled.length))
@@ -1571,6 +1572,9 @@ export function createSessionService({
         const sorted = [...rows].sort(compareSettledRecencyDesc);
         return settledOnlyLimit === null ? sorted : sorted.slice(0, settledOnlyLimit);
       }
+      if (effectiveSettledLimit === null) {
+        return effectiveLimit === null ? rows : rows.slice(0, effectiveLimit);
+      }
       const unsettled = rows.filter((row) => !row.settledAt);
       // With settledAt null on both sides, this matches ACTIVITY_ORDER_BY_SQL.
       const keptUnsettled = effectiveLimit !== null && unsettled.length > effectiveLimit
@@ -1579,7 +1583,7 @@ export function createSessionService({
       const settled = rows
         .filter((row) => row.settledAt)
         .sort(compareSettledRecencyDesc)
-        .slice(0, settledRoomFor(effectiveSettledLimit ?? rows.length, effectiveLimit, keptUnsettled.length));
+        .slice(0, settledRoomFor(effectiveSettledLimit, effectiveLimit, keptUnsettled.length));
       const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
       return rows.filter((row) => keptIds.has(row.id));
     };

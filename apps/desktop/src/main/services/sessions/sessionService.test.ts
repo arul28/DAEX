@@ -910,6 +910,8 @@ describe("sessionService resume metadata", () => {
     db.run("update terminal_sessions set last_output_at = ? where id = 'coordinator'", ["2026-03-17T06:00:00.000Z"]);
     const page = { ...filter, limit: 2, includeArchived: false };
     expect(service.list(page).map((row) => row.id)).toEqual(["other-provider", "idle"]);
+    expect(service.list({ ...page, excludeSettledSubagents: true }).map((row) => row.id))
+      .toEqual(["other-provider", "idle"]);
     expect(service.list({ ...page, settledLimit: 1, excludeSettledSubagents: true }).map((row) => row.id))
       .toEqual(["other-provider", "coordinator"]);
 

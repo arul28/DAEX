@@ -62,9 +62,11 @@ export type ChatLaunchEntry = {
   pendingEndedAtMs: number | null;
   /**
    * Reads of this launch's source that began after the bridge did and did not list
-   * its chat (`noteChatLaunchSourceRead`). Two of them end the bridge.
+   * its chat (`noteChatLaunchSourceRead`). Two misses trigger a lookup by ID.
    */
   unlistedReads: number;
+  /** Throttle lookups when an existing chat stays outside the bounded Work page. */
+  lastUnlistedCheckAtMs?: number;
   /**
    * Set while this window waits for a DAEX Cloud computer that refused the
    * start because it was going to sleep (`startAfterCloudWake`): the card's
@@ -598,6 +600,7 @@ export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snap
         startError: null,
         pendingEndedAtMs: pendingEndedAtFor(current, merged),
         unlistedReads: current?.unlistedReads ?? 0,
+        lastUnlistedCheckAtMs: current?.lastUnlistedCheckAtMs,
       },
     };
   });
@@ -668,6 +671,7 @@ export function hydrateChatLaunches(
         startError: null,
         pendingEndedAtMs: pendingEndedAtFor(current, merged),
         unlistedReads: current?.unlistedReads ?? 0,
+        lastUnlistedCheckAtMs: current?.lastUnlistedCheckAtMs,
       };
     }
     for (const entry of Object.values(entries)) {
@@ -972,7 +976,7 @@ export function retireChatLaunchBridgesForSession(sessionId: string): void {
   retireChatLaunchBridges(launchIds);
 }
 
-/** Reads that must list a started chat before its bridge ends on reads (`noteChatLaunchSourceRead`). */
+/** Wait for two post-launch list misses before asking the host for the individual chat. */
 export const CHAT_LAUNCH_BRIDGE_UNLISTED_READS = 2;
 
 /**
@@ -999,45 +1003,53 @@ export function chatLaunchAwaitingHostRowOn(bindingKey: string): boolean {
 }
 
 /**
- * An authoritative read of a launch's source finished: the active binding's host
- * list, or a pinned machine's slice read. `startedAtMs` is when the read was sent
- * and `listedSessionIds` is what it returned. Each open bridge on `bindingKey` that
- * began before the read was sent, and whose chat the read did not list, counts one
- * unlisted read; at `CHAT_LAUNCH_BRIDGE_UNLISTED_READS` the bridge ends. A read that
- * began before the start may predate the chat, so it does not count. Each window
- * counts its own reads, because each window renders from its own.
+ * An activity-ranked Work page can omit even the newest launch. A miss on a
+ * read begun after launch is a reason to check, never proof the chat is gone.
+ * Check the chat's own computer (which can differ for Cloud launches) without
+ * delaying the roster or treating an unreachable host as an empty response.
  */
-export function noteChatLaunchSourceRead(
+export async function noteChatLaunchSourceRead(
   bindingKey: string,
   startedAtMs: number,
   listedSessionIds: ReadonlySet<string>,
-): void {
+): Promise<void> {
+  const checks: ChatLaunchEntry[] = [];
   chatLaunchStore.setState((state) => {
     let entries: Record<string, ChatLaunchEntry> | null = null;
-    let bridgeRetired: Record<string, true> | null = null;
     for (const entry of Object.values(state.entries)) {
       const { pendingEndedAtMs, snapshot } = entry;
       const sessionId = snapshot.sessionId;
       if (entry.bindingKey !== bindingKey || !sessionId || listedSessionIds.has(sessionId)) continue;
       if (pendingEndedAtMs == null || pendingEndedAtMs >= startedAtMs) continue;
       if (!chatLaunchAwaitsHostRow({ snapshot, pendingEndedAtMs, bridgeRetired: state.bridgeRetired[entry.launchId] })) continue;
+      if (entry.lastUnlistedCheckAtMs != null && startedAtMs - entry.lastUnlistedCheckAtMs < 30_000) continue;
       entries ??= { ...state.entries };
-      // A miss counts as absence only because the host lists newest-first
-      // (`order by s.started_at desc`, sessions/sessionService.ts:897, via
-      // adeActions/registry.ts:1656), so a started chat is inside any bounded read unless
-      // `limit` sessions started after it (60 foreign reads, crossMachineLanes.ts:134). The
-      // host writes the chat row before it publishes agentStarted (chat/chatLaunchService.ts:742,
-      // :760), so a read that began after the start can see it. Revisit if either changes.
-      const unlistedReads = entry.unlistedReads + 1;
-      entries[entry.launchId] = { ...entry, unlistedReads };
-      if (unlistedReads >= CHAT_LAUNCH_BRIDGE_UNLISTED_READS) {
-        bridgeRetired ??= { ...state.bridgeRetired };
-        bridgeRetired[entry.launchId] = true;
+      const next = { ...entry, unlistedReads: entry.unlistedReads + 1 };
+      entries[entry.launchId] = next;
+      if (next.unlistedReads >= CHAT_LAUNCH_BRIDGE_UNLISTED_READS) {
+        next.lastUnlistedCheckAtMs = startedAtMs;
+        checks.push(next);
       }
     }
-    if (!entries) return state;
-    return bridgeRetired ? { entries, bridgeRetired } : { entries };
+    return entries ? { entries } : state;
   });
+  await Promise.all(checks.map(async (entry) => {
+    const { launchId, snapshot } = entry;
+    const pin = snapshot.cloud ? snapshot.cloud.binding : entry.binding;
+    if (!pin || !snapshot.sessionId) return;
+    try {
+      const row = await window.ade.sessions.get(snapshot.sessionId, pin, { authoritative: true });
+      if (row !== null && (row?.id !== snapshot.sessionId || !row.archivedAt)) return;
+      // A newer lookup, a replaced launch, or a change of computer supersedes this answer.
+      const current = getChatLaunchEntry(launchId);
+      if (current?.lastUnlistedCheckAtMs !== startedAtMs || current.bindingKey !== bindingKey
+        || current.snapshot.sessionId !== snapshot.sessionId || current.pendingEndedAtMs !== entry.pendingEndedAtMs
+        || (current.snapshot.cloud ? current.snapshot.cloud.binding : current.binding)?.key !== pin.key) return;
+      retireChatLaunchBridges([launchId]);
+    } catch {
+      // A later successful roster refresh can retry the lookup.
+    }
+  }));
 }
 
 export function getChatLaunchEntry(launchId: string | null | undefined): ChatLaunchEntry | null {
