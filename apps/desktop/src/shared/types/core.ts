@@ -1115,6 +1115,10 @@ export type CreateProjectInput = {
    * an older machine ever makes (it ignores the field).
    */
   template?: ProjectStarterTemplate;
+  /** When true (or when `daexRemoteUrl` is set), creates a clean initial commit on `main`. */
+  initialCommit?: boolean;
+  /** Optional DAEX-hosted remote URL (`https://git.ade-app.dev/p/<slug>.git`) to attach as `origin`. */
+  daexRemoteUrl?: string;
 };
 
 export type CreateProjectResult = {
@@ -1172,6 +1176,8 @@ export type PublishProjectResult = {
   name: string;
   fullName: string;
   htmlUrl: string;
+  /** GitHub's immutable numeric repository id, when known. */
+  repoId?: number | null;
   /** The repository's real visibility. Optional for older runtimes. */
   isPrivate?: boolean;
 };

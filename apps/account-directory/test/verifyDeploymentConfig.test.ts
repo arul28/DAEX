@@ -22,6 +22,9 @@ const wranglerConfigPath = resolve(
 );
 
 const completeVars = {
+  ARTIFACTS_GIT_HOST: "git.ade-app.dev",
+  ARTIFACTS_NAMESPACE: "daex-projects",
+  ARTIFACTS_ACCOUNT_ID: "a608fa81ac144c473ec55c5935937614",
   PUSH_RELAY_URL: "https://relay.test",
   WEB_CLIENT_ORIGIN: "https://app.test",
   ONLINE_WINDOW_MS: "90000",
@@ -35,7 +38,7 @@ const completeVars = {
 const relayBinding = [{ binding: "ACTIVITY_RELAY", service: "ade-push-relay" }];
 
 const completeConfig = {
-  vars: completeVars,
+  vars: { ...completeVars, ARTIFACTS_GIT_HOST: "git-dev.ade-app.dev", ARTIFACTS_NAMESPACE: "daex-projects-dev" },
   services: relayBinding,
   env: { production: { vars: completeVars, services: relayBinding } },
 };
@@ -162,6 +165,7 @@ describe("account directory deployment preflight", () => {
     };
     const result = verify({ config: { vars, services: relayBinding, env: { production: { vars, services: relayBinding } } } });
     expect(result.warnings).toEqual(["default", "production"].flatMap((environment) => [
+      "ARTIFACTS_GIT_HOST", "ARTIFACTS_NAMESPACE", "ARTIFACTS_ACCOUNT_ID",
       "ONLINE_WINDOW_MS",
       "DIAGNOSTICS_DAILY_GLOBAL_LIMIT",
       "USAGE_RESEARCH_DAILY_GLOBAL_LIMIT",

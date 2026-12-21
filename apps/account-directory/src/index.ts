@@ -1,3 +1,7 @@
+import { gitProxy, isGitProxyRequest } from "./artifacts/gitProxy";
+import { runHostedRepoCleanupCron } from "./artifacts/cleanup";
+import { pruneUnverifiedSpend } from "./cloud/unverifiedBackstop";
+import { handleSurveyRequest } from "./surveys/routes";
 import { runCloudWakes } from "./cloudWake";
 import { createComputerSettled, forkComputerSettled, handleCloudRequest, isCloudRequest, laneShareGuestWake, linuxTimedWakeCheck, macTimedWake, prWakeComputer } from "./cloud/routes";
 import { runCloudPrWakes } from "./cloud/prWakes";
@@ -108,6 +112,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // exact-origin CORS rule, neither of which fits a write-only sink that an
   // unauthenticated client has to be able to reach.
   const url = new URL(request.url);
+  if (isGitProxyRequest(url, env)) return gitProxy(request, env, ctx);
   const held = ctx ? { waitUntil: (promise: Promise<unknown>) => ctx.waitUntil(promise) } : {};
   if (isDiagnosticsRequest(url)) return handleDiagnosticsRequest(request, env, held);
   if (isUsageResearchRequest(url)) return handleUsageResearchRequest(request, env, held);
@@ -169,7 +174,8 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // directory's exact-origin CORS for the web client, none for the copies
   // route (machines only). Matched before the directory, which owns only
   // `/account/machines`.
-  if (isAccountProjectRequest(url)) return handleAccountProjectRequest(request, env);
+  if (url.pathname.startsWith("/account/surveys/")) return handleSurveyRequest(request, env);
+  if (isAccountProjectRequest(url)) return handleAccountProjectRequest(request, env, ctx);
   // The account lane index (src/accountLanes): account bearer, exact-origin
   // CORS for the read only; brains publish. Matched before the directory.
   if (isAccountLanesRequest(url)) return handleAccountLanesRequest(request, env);
@@ -309,6 +315,8 @@ export default Sentry.withSentry(sentryOptions, {
         settle("account_erasures", () => runAccountErasureRepeats(env, Date.now())),
         // Lane shares: clock-derived states written, rows closed 90 days ago
         // deleted, invite budget rows past a week. Bounded per tick.
+        settle("hosted_repos", () => runHostedRepoCleanupCron(env, event.scheduledTime)),
+        ...(new Date(event.scheduledTime).getUTCMinutes() === 19 ? [settle("unverified_prune", () => pruneUnverifiedSpend(env, event.scheduledTime))] : []),
         settle("lane_shares", () => cleanupLaneShares(env)),
         // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
         // each due Mac through the provider (`macTimedWake`).

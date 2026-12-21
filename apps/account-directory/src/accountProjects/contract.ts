@@ -4,7 +4,7 @@
  * the brain, the web client and the phone can `import type` it or mirror it.
  * The client-side identity helpers are in `apps/desktop/src/shared/accountProject.ts`.
  *
- * A project is a GitHub repository on the account. Its key is the GitHub host
+ * A project may be local, privately synced, or a GitHub repository. A GitHub key is its host
  * plus the repository's numeric id; the address (`repo:<host>/<owner>/<name>`,
  * what `accountRepoScopeKey` returns) is an alias. One project can have many
  * aliases, so a rename or a transfer keeps one project and the old address
@@ -16,7 +16,7 @@
  * project id of another account answers 404 `not_found`, exactly as an id
  * that does not exist.
  *
- *   GET    /account/projects?since=<cursor>   AccountProjectListResponse
+ *   GET    /account/projects?since=<cursor>&hosted=1   AccountProjectListResponse
  *   POST   /account/projects                  AccountProjectAddResponse   (body: AccountProjectAddRequest)
  *   POST   /account/projects/:id/remove       AccountProjectRemoveResponse
  *   PUT    /account/projects/copies           AccountProjectCopiesResponse (body: AccountProjectCopiesRequest)
@@ -78,7 +78,9 @@ export type AccountProjectCopyView = {
 
 export type AccountProjectView = {
   id: string;
-  /** Lowercase GitHub host: `github.com`, or a GitHub Enterprise host. */
+  stableId: string | null;
+  storageKind: "local" | "daex" | "github";
+  /** Local, daex, or a lowercase GitHub host: `github.com`, or a GitHub Enterprise host. */
   host: string;
   /** GitHub's numeric repository id, or null until a machine could read it. */
   repoId: number | null;
@@ -108,6 +110,8 @@ export type AccountProjectListResponse = {
 
 /** The identity a client knows for a repository. */
 export type AccountProjectIdentityInput = {
+  stableId?: string | null;
+  storageKind?: AccountProjectView["storageKind"];
   host: string;
   owner: string;
   name: string;

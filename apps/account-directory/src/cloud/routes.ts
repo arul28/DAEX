@@ -1,3 +1,4 @@
+import { unverifiedLimit } from "./unverifiedBackstop";
 import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
 import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
@@ -13,7 +14,7 @@ import { handleCloudBootstrap } from "./bootstrap";
 import { deleteSavedChatsForLaneEverywhere, routeSavedChats } from "./chats";
 import { handleUploadPrProof } from "./prProof";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
-import { freePlanGithubOf, settleFreePlanGithub } from "./freePlanGithub";
+import { freePlanGithubOf, isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
 import { payPromoQuietly } from "./promoCodes";
 import { routeReferrals } from "./referrals";
 import { routeFirstAgentRun } from "./gravityAdvertiser";
@@ -168,6 +169,7 @@ import {
   isPendingId,
   listComputers,
   liveUsedMilli,
+  isProduction,
   loadAccount,
   newPendingId,
   ownedComputer,
@@ -857,6 +859,7 @@ async function markGone(env: CloudEnv, computer: ComputerRow, now: number): Prom
  * the account's own count while the move runs.
  */
 async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
+  soft?: boolean;
   size: CloudSize;
   diskGb: number;
   moveFromInstanceId: string | null;
@@ -917,7 +920,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     args.lane.laneId, args.lane.laneName, args.lane.projectOrigin, args.lane.branch,
     args.adPrice?.rates.fullMilli ?? null, args.adPrice ? JSON.stringify([args.adPrice.proof.chatId, args.adPrice.proof.messageId]) : null,
     account.user_id, cutoff, AWAKE_COMPUTER_CAP,
-    account.user_id, ...count.binds, computerLimitOf(account),
+    account.user_id, ...count.binds, args.soft ? 1 : computerLimitOf(account),
     args.requestId, account.user_id,
     args.requestId, account.user_id,
     args.moveFromInstanceId, args.moveFromInstanceId,
@@ -1225,7 +1228,7 @@ async function handleCreate(request: Request, env: CloudEnv, userId: string, pro
   // Pricing v3: the app makes a new lane's computer for a person's first message (`adProof`, as on `/start`).
   const raw = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
   const ids = raw ? proofIds(raw.chatId, raw.messageId) : null;
-  return createAnswerOf(await createComputer(env, userId, provider, { body, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
+  return createAnswerOf(await createComputer(env, userId, provider, { clientRequest: request, body, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
 }
 
 /**
@@ -1301,6 +1304,16 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = accountCtx;
   const isMove = body.moveFromInstanceId !== undefined;
+  const network = extras.clientRequest && !isMove ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now) : null;
+  if (network?.refusal) return refused(network.refusal);
+  if (!isMove && await isUnverifiedFreeAccount(env, account)) {
+    if ((isProduction(env) || account.unverified_admitted_at != null) && (await readCloudSettings(env)).free_github_gate !== "open") {
+      return refused(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
+    }
+    if (network?.soft && (size.tier !== "small" || computers.length >= 1)) {
+      return refused(fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use more than one Small computer.", 429));
+    }
+  }
   const action = isMove ? "move" : "create";
   const { metadata, requestId } = withRequestId(env, clientMetadata);
   const { track, refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: originOf(clientMetadata), key: requestId, refusedAction: action, now });
@@ -1375,7 +1388,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, adPrice, now });
+  const reservation = await reserveComputer(env, account, { soft: network?.soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, adPrice, now });
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -2963,7 +2976,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
   return {
     provider,
     now: ctx.now,
-    createComputer: (launchUserId, launchProvider, extras) => createComputer(env, launchUserId, launchProvider, extras, ctx),
+    createComputer: (launchUserId, launchProvider, extras) => createComputer(env, launchUserId, launchProvider, { ...extras, clientRequest: request }, ctx),
     // When a create hit an upstream timeout and left a `pending:` reservation,
     // a launch status poll adopts the computer immediately instead of waiting
     // for the next minute cron tick.
@@ -3317,7 +3330,7 @@ function holdsAccountSecrets(path: string): boolean {
 async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, path: string, userId: string, waitUntil?: CloudWaitUntil): Promise<Response> {
   const caller = { userId };
   // Every account may use ADE Cloud, except one the owner blocked (`safety.ts`).
-  const blocked = await isCloudBlockedForRequest(env, caller.userId);
+  const blocked = await isCloudBlockedForRequest(env, caller.userId, request);
   if (path === CLOUD_PATHS.access) {
     // Older apps still ask before they show ADE Cloud. A blocked account still reads what it has.
     if (request.method !== "GET") return fail("not_found", NOT_FOUND_MESSAGE, 404);

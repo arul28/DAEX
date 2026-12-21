@@ -227,7 +227,7 @@ describe("agent machine bridge", () => {
   ])("finds a machine's copy of a renamed repository: $label", async ({ machine, originUrl, found }) => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
     const renamed: AccountProjectView = {
-      id: "ap_1", host: "github.com", repoId: 42, repoKey: "repo:github.com/example/renamed", owner: "example", name: "renamed",
+      id: "ap_1", host: "github.com", repoId: 42, stableId: "42", storageKind: "github", repoKey: "repo:github.com/example/renamed", owner: "example", name: "renamed",
       defaultBranch: null, addedAt: 0, removedAt: null, mergedInto: null,
       aliases: ["repo:github.com/example/repo", "repo:github.com/example/renamed"], copies: [],
     };

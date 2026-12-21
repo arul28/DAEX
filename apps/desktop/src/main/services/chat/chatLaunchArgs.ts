@@ -320,6 +320,7 @@ function parseSentByMetadata(value: unknown): AgentChatSentByMetadata | null {
 export function normalizeChatLaunchLaneMode(mode: unknown): ChatLaunchLaneConfig["mode"] | null {
   if (mode === "new" || mode === "root" || mode === "child") return "new";
   if (mode === "existing" || mode === "import") return "existing";
+  if (mode === "primary") return "primary";
   return null;
 }
 

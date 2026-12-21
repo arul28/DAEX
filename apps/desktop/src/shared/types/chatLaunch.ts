@@ -383,8 +383,8 @@ export type ChatLaunchChatArgs = {
  * travels as `ChatLaunchArgs.laneName`.
  */
 export type ChatLaunchLaneConfig = {
-  /** `new` cuts a new branch from `start`; `existing` works directly on `branchRef`. */
-  mode: "new" | "existing";
+  /** `new` cuts a new branch from `start`; `existing` works directly on `branchRef`; `primary` runs in the main checkout. */
+  mode: "new" | "existing" | "primary";
   /** new mode: where the branch starts and what it brings; omitted = the project's default start. */
   start?: LaneStart | null;
   /** existing mode: the local or remote branch ref the lane works on. */

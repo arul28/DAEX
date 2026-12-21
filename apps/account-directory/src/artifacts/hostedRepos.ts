@@ -1,0 +1,137 @@
+import { tip } from "./gitProxy";
+import { changeHostedDeletion, createHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
+import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
+import { settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
+import { fail, json } from "../cloud/http";
+import { utcDay } from "../cloud/plans";
+import { readCloudSettings } from "../cloud/settings";
+import { accountRules, loadAccount, planIdOf, reportCloudFailure, type CloudEnv } from "../cloud/store";
+import { unverifiedLimit } from "../cloud/unverifiedBackstop";
+import { artifacts, artifactsGitHost, deleteRepository, remoteUrl } from "./binding";
+import { GRACE_MS, type HostedAction, type HostedStatus } from "./contract";
+import { latestMove, publishMove } from "./publishMove";
+import { readHosted } from "./reader";
+import { denied, hostedRow, mintToken } from "./tokens";
+import { GB, meter, usedBytes } from "./usage";
+
+const unavailable = () => fail("artifacts_not_configured", "Project storage is unavailable.", 503);
+const notFound = () => fail("not_found", "Project not found.", 404);
+const cap = (plan: string) => GB * (plan === "max" ? 25 : plan === "pro" ? 10 : plan === "plus" ? 3 : 1);
+
+async function create(request: Request, env: CloudEnv, userId: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
+  const storage = artifacts(env);
+  if (!storage || !env.ARTIFACTS_NAMESPACE || !env.ARTIFACTS_ACCOUNT_ID) return unavailable();
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const branch = body.defaultBranch ?? "main";
+  if ((body.initialSeed != null && typeof body.initialSeed !== "boolean") || !name || name.length > 100 || /[\p{Cc}\p{Cf}\\/]/u.test(name) || typeof branch !== "string" ||
+      !/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,254}$/.test(branch) || /\.\.|\/\.|\/\/|[./]$|\.lock(?:\/|$)/.test(branch)) {
+    return fail("bad_request", "Choose a valid project and branch name.", 400);
+  }
+  if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
+  let account = await loadAccount(env, userId, now);
+  if (await settleFreePlanGithub(env, account, { now, waitUntil: undefined })) account = await loadAccount(env, userId, now);
+  if (accountRules(account) === "free" && (account.free_refused_at != null || account.free_github_hold != null ||
+    (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open"))) {
+    return fail("verification_required", "Connect GitHub or add a card before creating a project.", 403);
+  }
+  const limit = await unverifiedLimit(env, request, account, "hosted_create", now);
+  if (limit.refusal) return limit.refusal;
+  if (await usedBytes(env, userId) >= cap(planIdOf(account))) {
+    return fail("hosted_storage_quota_exceeded", "Publish a project to GitHub to make room.", 409);
+  }
+  const reserved = await env.DB.prepare(`insert into daex_hosted_usage_days(day,user_id,repos_created,updated_at) values(?,?,1,?)
+    on conflict(day,user_id) do update set repos_created = repos_created + 1, updated_at = excluded.updated_at where repos_created < 20`)
+    .bind(utcDay(now), userId, now).run();
+  if (!reserved.meta.changes) return fail("hosted_daily_limit", "Try creating another project tomorrow.", 429);
+  const slug = Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => (x & 31).toString(32)).join("");
+  const repoKey = "repo:" + artifactsGitHost(env) + "/p/" + slug;
+  let created = false, id: string;
+  try {
+    await storage.create(slug, { setDefaultBranch: branch });
+    created = true;
+    if (body.initialSeed) await seedEmptyBranch(env, slug, branch, now);
+    id = await createHostedProject(env.DB, userId, { host: "daex", stableId: slug, repoKey, name, owner: "p",
+      defaultBranch: branch, canonicalRepoKey: null, repoId: null }, env.ARTIFACTS_NAMESPACE, now);
+  } catch (error) {
+    // A lost D1 acknowledgement may hide a committed row. Never remove a bound repo.
+    if (!await env.DB.prepare("select 1 from daex_hosted_repos where slug = ?").bind(slug).first()) {
+      if (created) await deleteRepository(env, slug);
+      await env.DB.prepare("update daex_hosted_usage_days set repos_created = repos_created - 1 where day = ? and user_id = ?").bind(utcDay(now), userId).run();
+    }
+    throw error;
+  }
+  const usage = meter(env, { project_id: id, user_id: userId, slug }, now, !!body.initialSeed)
+    .catch(() => reportCloudFailure("artifacts.meter_failed", { projectId: id }));
+  if (ctx) ctx.waitUntil(usage);
+  else await usage;
+  return json({ project: await readProject(env.DB, userId, id), remoteUrl: remoteUrl(env, slug), cursor: await readAccountProjectsCursor(env.DB, userId) }, 201);
+}
+
+export async function handleHosted(request: Request, env: CloudEnv, userId: string, action: HostedAction | "hosted",
+  id: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
+  if (await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()) return accountBlocked();
+  if (action === "hosted") return create(request, env, userId, body, now, ctx);
+  const row = await hostedRow(env, userId, id);
+  const publishing = action.startsWith("publish/");
+  if (publishing && !row) {
+    const project = await readProject(env.DB, userId, id);
+    if (!project || (project.host !== "local" && !project.aliases.some((key) => key.startsWith("local:")))) return notFound();
+    if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
+    return publishMove(env, request, userId, id, action, body, now, true);
+  }
+  if (!row) return notFound();
+  const refusal = await denied(env, request, row, action === "git-token" && body.scope === "write", now);
+  if (refusal) return fail(refusal.code, refusal.message, refusal.status);
+  if (request.method === "POST" && action !== "git-token" && row.blocked_at != null) return accountBlocked();
+  if (publishing) return publishMove(env, request, userId, id, action, body, now, false);
+  if (action === "git-token") return mintToken(env, request, row, body, now);
+  if (action === "hosted-status") {
+    const accountCapBytes = cap(planIdOf(await loadAccount(env, userId, now)));
+    const accountUsedBytes = await usedBytes(env, userId);
+    const publishMove = await latestMove(env, userId, id);
+    return json({ state: row.state, sizeBytes: row.size_bytes, repoCapBytes: GB, accountUsedBytes, accountCapBytes,
+      percentUsed: Math.floor(100 * Math.max(row.size_bytes / GB, accountUsedBytes / accountCapBytes)),
+      deleteAfterAt: row.delete_after_at, ...(publishMove ? { publishMove } : {}) } satisfies HostedStatus);
+  }
+  if (action === "delete-hosted" || action === "restore-hosted") {
+    const restore = action === "restore-hosted";
+    if (!await changeHostedDeletion(env.DB, userId, id, restore, now, now + GRACE_MS)) return fail("state_conflict", "This project changed. Refresh and try again.", 409);
+    return json({ project: await readProject(env.DB, userId, id), cursor: await readAccountProjectsCursor(env.DB, userId) });
+  }
+  if (!artifacts(env) || env.ARTIFACTS_NAMESPACE !== row.namespace) return unavailable();
+  const response = await readHosted(env, row, action, new URL(request.url).searchParams);
+  const usage = meter(env, row, now).catch(() => reportCloudFailure("artifacts.meter_failed", { projectId: id }));
+  if (ctx) ctx.waitUntil(usage);
+  else await usage;
+  return response;
+}
+
+// A new project without a computer can start with one empty commit. Git's
+// object and pack checksums use SHA-1. Only these two tiny objects are local.
+async function seedEmptyBranch(env: CloudEnv, slug: string, branch: string, now: number) {
+  const repo = await artifacts(env)!.get(slug);
+  try {
+    const enc = new TextEncoder();
+    const author = "DAEX <noreply@ade-app.dev> " + Math.floor(now / 1000) + " +0000";
+    const commit = enc.encode("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor " + author + "\ncommitter " + author + "\n\nInitial commit\n");
+    const hash = async (data: Uint8Array<ArrayBuffer>) => new Uint8Array(await crypto.subtle.digest("SHA-1", data));
+    const oid = Array.from(await hash(new Uint8Array([...enc.encode("commit " + commit.length + "\0"), ...commit])),
+      (b) => b.toString(16).padStart(2, "0")).join("");
+    const deflate = async (data: Uint8Array<ArrayBuffer>) => {
+      const compressed = new Blob([data]).stream().pipeThrough(new CompressionStream("deflate"));
+      return new Uint8Array(await new Response(compressed).arrayBuffer());
+    };
+    // Pack v2, object count 2. A two-byte size for the commit and a zero-length tree.
+    const pack = new Uint8Array([80,65,67,75, 0,0,0,2, 0,0,0,2,
+      0x90 | (commit.length & 15), commit.length >> 4, ...await deflate(commit), 0x20, ...await deflate(new Uint8Array())]);
+    const cmd = "0".repeat(40) + " " + oid + " refs/heads/" + branch + "\0report-status\n";
+    const prefix = (cmd.length + 4).toString(16).padStart(4, "0") + cmd + "0000";
+    const url = `https://${env.ARTIFACTS_ACCOUNT_ID}.artifacts.cloudflare.net/git/${env.ARTIFACTS_NAMESPACE}/${slug}.git/git-receive-pack`;
+    const { plaintext } = await repo.createToken("write", 300);
+    const res = await fetch(url, { method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
+      headers: { authorization: "Bearer " + plaintext, "content-type": "application/x-git-receive-pack-request" },
+      body: new Blob([prefix, pack, await hash(pack)]) });
+    void res.body?.cancel();
+    if (!res.ok || await tip(repo, branch) !== oid) throw new Error("Initial commit failed");
+  } finally { repo[Symbol.dispose]?.(); }
+}

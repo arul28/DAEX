@@ -216,6 +216,7 @@ export async function buildAccountState(
       )
     : undefined;
   return {
+    freeGithubGate: settings?.free_github_gate ?? "on",
     ...(pricing && knowsV3 ? { pricing } : {}),
     ...(sponsored ? { sponsored } : {}),
     ...(freeModels ? { freeModels } : {}),

@@ -9,6 +9,8 @@ import { getPathEnvKey } from "../ai/cliExecutableResolver";
 import { installWindowsCliLauncher, resolveWindowsCliLauncherSource } from "../cli/windowsCliLauncher";
 import { defaultCliShimsRoot } from "../shared/cliShimsRoot";
 import { isEmbeddedAdeRuntime } from "../shared/processExecution";
+import { DAEX_GIT_HOSTS, DAEX_SLUG_PATTERN, type CodeHostKind } from "../../../shared/codeHost";
+import { getDefaultDaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
 
 /**
  * `gh` and `git` in agent shells, chats and CLI sessions with the ADE
@@ -67,7 +69,11 @@ import { isEmbeddedAdeRuntime } from "../shared/processExecution";
 export const GITHUB_SHIM_MARKER_FILE = ".ade-github-shim";
 export const GH_TOKEN_ENDPOINT_ENV = "ADE_GH_TOKEN_ENDPOINT";
 export const GH_SHIM_OWNER_ENV = "ADE_GH_SHIM_OWNER";
+export const GH_SHIM_CODE_HOST_ENV = "ADE_GH_SHIM_CODE_HOST";
+export const ADE_GUEST_TURN_ENV = "ADE_GUEST_TURN";
 const GH_SHIM_PROJECT_ENV = "ADE_GH_SHIM_PROJECT";
+const DAEX_GIT_TOKEN_PATTERN = /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/;
+const NON_GITHUB_GH_REFUSAL = "gh: this project has no pull requests or GitHub repository. Stop here, run `daex lanes finish <lane>` if asked to merge, or run `daex projects publish-github --reason \"...\"` to move to GitHub (or pass --repo owner/name to target another GitHub repo).";
 /**
  * The endpoint's `use` for a file upload. GitHub's upload endpoint
  * (`uploads.github.com/user-attachments/assets`, behind `gh --attach`)
@@ -150,6 +156,26 @@ ade_step_aside() {
   fi
   exec "$ade_real" "$@"
 }
+# Intercept repo-scoped gh commands on non-GitHub projects unless -R/--repo is passed.
+case "\${${GH_SHIM_CODE_HOST_ENV}:-}" in
+  daex|local)
+    ade_repo_scoped=
+    case "\${1:-}" in
+      pr|issue|run|workflow|release) ade_repo_scoped=1 ;;
+      repo) [ "\${2:-}" = view ] && ade_repo_scoped=1 ;;
+    esac
+    if [ -n "$ade_repo_scoped" ]; then
+      ade_has_repo_flag=
+      for ade_arg in "$@"; do
+        case "$ade_arg" in -R|--repo|--repo=*) ade_has_repo_flag=1; break ;; esac
+      done
+      if [ -z "$ade_has_repo_flag" ]; then
+        printf '%s\\n' ${shSingleQuote(NON_GITHUB_GH_REFUSAL)} >&2
+        exit 1
+      fi
+    fi
+    ;;
+esac
 # gh will not save, switch or remove a login while GH_TOKEN is set, so these
 # run without ADE's token (GH_LOGIN_COMMANDS in githubShellShim.ts).
 case \${1:-} in auth) case \${2:-} in login|logout|refresh|switch) ade_step_aside "$@" ;; esac ;; esac
@@ -219,6 +245,27 @@ while IFS= read -r ade_line; do
   esac
 done
 [ "\${1:-}" = get ] || exit 0
+if [ "$ade_protocol" = https ] && { [ "$ade_host" = git.ade-app.dev ] || [ "$ade_host" = git-dev.ade-app.dev ]; }; then
+  [ "\${${ADE_GUEST_TURN_ENV}:-}" = 1 ] && exit 0
+  [ -n "\${${GH_TOKEN_ENDPOINT_ENV}:-}" ] || exit 0
+  ade_p=\${ade_path#/}
+  ade_slug=
+  case "$ade_p" in
+    p/*)
+      ade_rest=\${ade_p#p/}
+      ade_rest=\${ade_rest%%/*}
+      ade_slug=\${ade_rest%.git}
+      ;;
+  esac
+  case "$ade_slug" in ''|*[!a-z0-9]*) exit 0 ;; esac
+  if ! command -v curl >/dev/null 2>&1; then
+    ${args.nodeExecPath ? `ELECTRON_RUN_AS_NODE=1 exec ${shSingleQuote(args.nodeExecPath)} "$ade_dir/gh-shim.cjs" daex-git-credential-answer "$ade_slug"` : "exit 0"}
+  fi
+  ade_tok=$(curl -q -sf --noproxy '*' --max-time ${SHIM_CLIENT_TIMEOUT_SEC} --unix-socket "$${GH_TOKEN_ENDPOINT_ENV}" "http://localhost/v1/daex-git-token?slug=$ade_slug&scope=write" </dev/null 2>/dev/null) || exit 0
+  case $ade_tok in ''|*[!A-Za-z0-9_-]*) exit 0 ;; esac
+  printf 'username=x\\npassword=%s\\n' "$ade_tok"
+  exit 0
+fi
 [ "$ade_protocol" = https ] && [ "$ade_host" = github.com ] || exit 0
 if [ "\${ADE_GH_TOKEN_SOURCE:-}" = account_app ]; then
   [ -n "\${GITHUB_TOKEN:-}" ] && exit 0
@@ -275,6 +322,12 @@ const isWin = process.platform === "win32";
 const MARKER = ${JSON.stringify(GITHUB_SHIM_MARKER_FILE)};
 const ENDPOINT_ENV = ${JSON.stringify(GH_TOKEN_ENDPOINT_ENV)};
 const OWNER_ENV = ${JSON.stringify(GH_SHIM_OWNER_ENV)};
+const CODE_HOST_ENV = ${JSON.stringify(GH_SHIM_CODE_HOST_ENV)};
+const GUEST_TURN_ENV = ${JSON.stringify(ADE_GUEST_TURN_ENV)};
+const NON_GITHUB_REFUSAL = ${JSON.stringify(NON_GITHUB_GH_REFUSAL)};
+const DAEX_HOSTS = new Set(${JSON.stringify([...DAEX_GIT_HOSTS])});
+const DAEX_SLUG = /^[a-z0-9]{24}$/;
+const DAEX_TOKEN = /^daex_git_v\\d+_[A-Za-z0-9_-]{24,}$/;
 const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const TOKEN = /^[A-Za-z0-9_.-]+$/;
 const env = process.env;
@@ -388,6 +441,36 @@ function askToken(use, ownerOverride) {
   });
 }
 
+function askDaexGitToken(slug) {
+  const endpoint = (envValue(ENDPOINT_ENV) || "").trim();
+  if (!endpoint || !DAEX_SLUG.test(slug)) return Promise.resolve(null);
+  const guest = envValue(GUEST_TURN_ENV) === "1" ? "1" : "0";
+  const query = "/v1/daex-git-token?slug=" + encodeURIComponent(slug) + "&scope=write&guest=" + guest;
+  return new Promise((resolve) => {
+    const request = http.request({ socketPath: endpoint, path: query, method: "GET", agent: false, timeout: ${SHIM_CLIENT_TIMEOUT_SEC * 1000} }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => { if (body.length < 4096) body += chunk; });
+      response.on("end", () => resolve(response.statusCode === 200 && DAEX_TOKEN.test(body) ? body : null));
+      response.on("error", () => resolve(null));
+    });
+    request.on("timeout", () => request.destroy());
+    request.on("error", () => resolve(null));
+    request.end();
+  });
+}
+
+function isRepoScopedGhCommand(args) {
+  const cmd = args[0] || "";
+  if (cmd === "pr" || cmd === "issue" || cmd === "run" || cmd === "workflow" || cmd === "release") return true;
+  if (cmd === "repo" && args[1] === "view") return true;
+  return false;
+}
+
+function hasExplicitRepoFlag(args) {
+  return args.some((arg) => arg === "-R" || arg === "--repo" || arg.startsWith("--repo="));
+}
+
 function notFound() {
   // Git Bash / MSYS2 (MSYSTEM set) reports a missing command as bash does.
   if (isWin && !envValue("MSYSTEM")) {
@@ -430,6 +513,12 @@ function runGh(real, args, baseEnv) {
 }
 
 async function ghMode(args) {
+  const codeHost = (envValue(CODE_HOST_ENV) || "").trim().toLowerCase();
+  if ((codeHost === "daex" || codeHost === "local") && isRepoScopedGhCommand(args) && !hasExplicitRepoFlag(args)) {
+    process.stderr.write(NON_GITHUB_REFUSAL + "\\n");
+    process.exit(1);
+    return;
+  }
   const real = findRealGh();
   if (!real) return notFound();
   if (hasOwnToken() || hasOwnGhLogin()) return runGh(real, args, env);
@@ -464,6 +553,12 @@ async function answerGit(ownerOverride) {
   if (typeof token === "string") process.stdout.write("username=x-access-token\\npassword=" + token + "\\n");
 }
 
+async function answerDaexGit(slug) {
+  if (envValue(GUEST_TURN_ENV) === "1") return;
+  const token = await askDaexGitToken(slug);
+  if (typeof token === "string") process.stdout.write("username=x\\npassword=" + token + "\\n");
+}
+
 async function gitCredentialMode(action) {
   const request = await readStdin();
   if (action !== "get") return;
@@ -472,7 +567,14 @@ async function gitCredentialMode(action) {
     const at = line.indexOf("=");
     if (at > 0) fields[line.slice(0, at)] = line.slice(at + 1);
   }
-  if (fields.protocol !== "https" || fields.host !== "github.com") return;
+  if (fields.protocol !== "https") return;
+  const host = (fields.host || "").trim().toLowerCase().replace(/:\\d+$/, "");
+  if (DAEX_HOSTS.has(host)) {
+    const match = /^\\/?p\\/([a-z0-9]{24})(?:\\.git)?(?:\\/.*)?$/i.exec(String(fields.path || "").trim());
+    if (match && match[1]) await answerDaexGit(match[1].toLowerCase());
+    return;
+  }
+  if (host !== "github.com") return;
   const pathOwner = typeof fields.path === "string" ? fields.path.replace(/^\\/+/, "").split("/")[0] || "" : "";
   await answerGit(pathOwner);
 }
@@ -481,6 +583,7 @@ const mode = process.argv[2];
 if (mode === "gh") ghMode(process.argv.slice(3));
 else if (mode === "git-credential") gitCredentialMode(process.argv[3]);
 else if (mode === "git-credential-answer") answerGit(process.argv[3] || "");
+else if (mode === "daex-git-credential-answer") answerDaexGit((process.argv[3] || "").toLowerCase());
 else process.exit(2);
 `;
 }
@@ -599,6 +702,12 @@ export function installGithubShellShim(args: {
  */
 export type GithubShellTokenAnswer = (owner: string | null, options?: { use?: GithubShellTokenUse }) => Promise<string | null>;
 
+/** Answers `/v1/daex-git-token` requests for a DAEX-hosted project slug. */
+export type DaexGitTokenAnswer = (
+  slug: string,
+  options: { scope: "read" | "write"; isGuest: boolean },
+) => Promise<string | null>;
+
 /** This process's endpoint: a Unix socket in the ADE sock folder, or a named pipe. */
 export function githubShellTokenEndpointPath(args: {
   sockDir: string;
@@ -640,6 +749,7 @@ function sweepDeadEndpoints(sockDir: string): void {
 export function createGithubShellTokenServer(args: {
   endpoint: string;
   answer: (project: string) => GithubShellTokenAnswer | null;
+  answerDaexGitToken?: () => DaexGitTokenAnswer | null;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   platform?: NodeJS.Platform;
 }) {
@@ -664,6 +774,36 @@ export function createGithubShellTokenServer(args: {
     } catch {
       return finish(400);
     }
+
+    if (url.pathname === "/v1/daex-git-token") {
+      const slug = (url.searchParams.get("slug") ?? "").trim().toLowerCase();
+      if (!DAEX_SLUG_PATTERN.test(slug)) return finish(400);
+      const scope = url.searchParams.get("scope") === "read" ? "read" : "write";
+      const isGuest = url.searchParams.get("guest") === "1";
+      // Guest isolation: never hand write tokens to a guest-started turn.
+      if (isGuest && scope === "write") return finish(204);
+      const daexAnswer = args.answerDaexGitToken?.() ?? null;
+      let token: string | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const lookup = daexAnswer
+          ? daexAnswer(slug, { scope, isGuest })
+          : getDefaultDaexGitTokenClient()?.getTokenForSlug(slug, scope).then((res) => res?.token ?? null) ?? Promise.resolve(null);
+        token = await Promise.race([
+          lookup,
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), ANSWER_TIMEOUT_MS);
+          }),
+        ]);
+      } catch {
+        token = null;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!token || !DAEX_GIT_TOKEN_PATTERN.test(token)) return finish(204);
+      return finish(200, token);
+    }
+
     if (url.pathname !== "/v1/token") return finish(404);
     const rawOwner = url.searchParams.get("owner")?.trim() ?? "";
     const owner = OWNER_PATTERN.test(rawOwner) ? rawOwner : null;
@@ -768,7 +908,12 @@ type ShimState = {
 
 let shimState: ShimState | null = null;
 let registeredAnswer: GithubShellTokenAnswer | null = null;
+let registeredDaexAnswer: DaexGitTokenAnswer | null = null;
 let disabledReason: string | null = "not configured";
+
+export function setDaexGitTokenAnswer(answer: DaexGitTokenAnswer | null): void {
+  registeredDaexAnswer = answer;
+}
 
 // A first chat can start before Git has resolved its owner. Several projects
 // share the endpoint, so that lookup must go back to the service that started
@@ -849,6 +994,7 @@ export function configureGithubShellShim(args: {
   const server = createGithubShellTokenServer({
     endpoint,
     answer: (project) => project ? projectAnswers.get(project)?.deref() ?? null : registeredAnswer,
+    answerDaexGitToken: () => registeredDaexAnswer,
     logger: args.logger,
     platform,
   });
@@ -893,6 +1039,7 @@ export function githubShellShimEnv(
   owner: string | null,
   platform: NodeJS.Platform = process.platform,
   projectKey: string | null = null,
+  options?: { codeHostKind?: CodeHostKind; daexGitHost?: string | null },
 ): Record<string, string> | null {
   const state = shimState;
   // Not listening (yet, or the endpoint failed): a shim would find no answer, so
@@ -916,6 +1063,7 @@ export function githubShellShimEnv(
     [GH_TOKEN_ENDPOINT_ENV]: state.server.endpoint,
     [GH_SHIM_OWNER_ENV]: cleanOwner,
     [GH_SHIM_PROJECT_ENV]: projectKey ?? "",
+    ...(options?.codeHostKind ? { [GH_SHIM_CODE_HOST_ENV]: options.codeHostKind } : {}),
   };
   // git's config environment: each entry reuses the slot an earlier ADE shim
   // took for it, else appends, so a session started from a session does not
@@ -935,14 +1083,23 @@ export function githubShellShimEnv(
     total = Math.max(total, slot + 1);
   };
   setGitConfig(GIT_HELPER_CONFIG_KEY, state.install.credentialHelper, (current) => current.includes(GIT_CREDENTIAL_HELPER_NAME));
-  // Git asks helpers in config order, so a system or global Git Credential
-  // Manager (`credential.helper=manager`, the Git for Windows default) runs
-  // before this helper. With nothing stored it would open a sign-in window in
-  // an agent's shell; not interactive for github.com, it declines and git
-  // asks this helper. A credential the person stored in it still answers
-  // first. Other hosts (Azure DevOps, GitLab) keep their sign-in, and a
-  // GCM_INTERACTIVE the person sets wins over this config.
   setGitConfig(GIT_INTERACTIVE_CONFIG_KEY, "false", () => true);
+
+  // For DAEX-hosted sessions, inject useHttpPath=true + non-interactive + reset/helper
+  // so `git` commands in agent shells authenticate per project slug cleanly.
+  if (options?.codeHostKind === "daex" || options?.daexGitHost) {
+    const daexHosts = options?.daexGitHost ? [options.daexGitHost] : [...DAEX_GIT_HOSTS];
+    for (const host of daexHosts) {
+      const cleanHost = host.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+      if (!cleanHost) continue;
+      const prefix = `credential.https://${cleanHost}`;
+      setGitConfig(`${prefix}.useHttpPath`, "true", () => true);
+      setGitConfig(`${prefix}.interactive`, "false", () => true);
+      setGitConfig(`${prefix}.helper`, "", (val) => val === "");
+      setGitConfig(`${prefix}.helper`, state.install.credentialHelper, (val) => val.includes(GIT_CREDENTIAL_HELPER_NAME));
+    }
+  }
+
   result.GIT_CONFIG_COUNT = String(total);
   return result;
 }

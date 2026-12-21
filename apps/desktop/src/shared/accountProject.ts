@@ -1,4 +1,10 @@
 import { accountRepoScopeKey } from "./accountSettingsScope";
+import {
+  daexGitHostFromRef,
+  daexSlugFromRemote,
+  isDaexHostedRemote,
+  parseCodeHostRemote,
+} from "./codeHost";
 import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 import type {
   AccountProjectAddRequest,
@@ -59,6 +65,25 @@ export type GithubRepoIdentity = {
   repoKey: string;
 };
 
+/** A DAEX-hosted repository as identified from a folder's origin. */
+export type DaexRepoIdentity = {
+  host: "daex";
+  /** Lowercase git proxy host (e.g. `git.ade-app.dev` or `git-dev.ade-app.dev`). */
+  gitHost: string;
+  /** 24-character opaque repository slug. */
+  slug: string;
+  /** `repo:<gitHost>/p/<slug>`. */
+  repoKey: string;
+  /** Canonical HTTPS clone URL (`https://<gitHost>/p/<slug>.git`). */
+  cloneUrl: string;
+};
+
+/** How an account project's Git code is stored. */
+export type AccountProjectStorageKind = "github" | "daex" | "local";
+
+/** Extended AccountProjectView carrying Track 1A's `stableId` and `storageKind`. */
+export type AccountProjectViewWithStorage = AccountProjectView;
+
 /**
  * The repository origins an account project answers to, normalized as
  * `normalizeGitRemoteIdentity` gives them (`host/owner/name`): its key and
@@ -66,14 +91,41 @@ export type GithubRepoIdentity = {
  */
 export function accountProjectOrigins(project: Pick<AccountProjectView, "repoKey" | "aliases">): string[] {
   return [project.repoKey, ...project.aliases].map((key) => {
+    if (key.startsWith("local:")) return key;
     const origin = key.startsWith("repo:") ? key.slice("repo:".length) : key;
     return normalizeGitRemoteIdentity(origin) ?? origin;
   });
 }
 
-/** An origin URL for an account project with no copy that names one: its key as an `https://` URL. */
+/** An origin URL for an account project with no copy that names one: its key as an `https://` URL, or empty for local-only. */
 export function accountProjectOriginUrl(project: Pick<AccountProjectView, "repoKey" | "aliases">): string {
-  return `https://${accountProjectOrigins(project)[0]}`;
+  const first = accountProjectOrigins(project)[0];
+  if (!first || first.startsWith("local:")) return "";
+  return `https://${first}`;
+}
+
+/** Read a project's immutable text identifier (`stableId`), falling back to `repoId` or DAEX slug. */
+export function accountProjectStableId(project: Pick<AccountProjectView, "repoId" | "repoKey"> & { stableId?: string | null }): string | null {
+  if (typeof project.stableId === "string" && project.stableId.trim()) return project.stableId.trim();
+  if (typeof project.repoId === "number" && Number.isFinite(project.repoId)) return String(project.repoId);
+  if (project.repoKey.startsWith("local:")) return project.repoKey.slice("local:".length);
+  return daexSlugFromRemote(project.repoKey);
+}
+
+/** Infer or read a project's storage kind (`github`, `daex`, `local`). */
+export function accountProjectStorageKind(
+  project: Pick<AccountProjectView, "host" | "repoKey"> & { storageKind?: AccountProjectStorageKind | null },
+): AccountProjectStorageKind {
+  if (
+    project.storageKind === "github"
+    || project.storageKind === "daex"
+    || project.storageKind === "local"
+  ) {
+    return project.storageKind;
+  }
+  if (project.host === "daex" || isDaexHostedRemote(project.repoKey)) return "daex";
+  if (project.host === "local" || project.repoKey.startsWith("local:")) return "local";
+  return "github";
 }
 
 /** A project on the account (the server's view without its aliases and copies). */
@@ -90,23 +142,12 @@ export type AccountProjectCopy = AccountProjectCopyView;
  * - `github`: github.com (also its SSH host `ssh.github.com`).
  * - `github_enterprise`: a GitHub Enterprise Cloud host (`*.ghe.com`) or a
  *   GitHub Enterprise Server host whose first label is `github`
- *   (`github.example.com`). The second form is a guess from the name: ADE
- *   cannot tell a GHE Server from another git server without asking it.
- * - `local_only`: anything else, no origin included. The project stays on
- *   this computer only.
+ *   (`github.example.com`).
+ * - `daex`: DAEX-hosted Cloudflare Artifacts proxy (`git.ade-app.dev/p/<slug>`).
+ * - `other_git`: another Git remote host (e.g. GitLab, Bitbucket).
+ * - `local_only`: no remote origin or a `local:` project key. Stays on this computer only.
  */
-export type ProjectOriginKind = "github" | "github_enterprise" | "local_only";
-
-const GITHUB_DOT_COM_HOSTS = new Set(["github.com", "www.github.com", "ssh.github.com"]);
-const REPO_PART = /^[a-z0-9_.-]+$/;
-
-function originHostKind(host: string): Exclude<ProjectOriginKind, "local_only"> | null {
-  const bare = host.replace(/:\d+$/, "");
-  if (GITHUB_DOT_COM_HOSTS.has(bare)) return "github";
-  if (/^[a-z0-9-]+\.ghe\.com$/.test(bare)) return "github_enterprise";
-  if (/^github\.[a-z0-9.-]+\.[a-z]{2,}$/.test(bare)) return "github_enterprise";
-  return null;
-}
+export type ProjectOriginKind = "github" | "github_enterprise" | "daex" | "other_git" | "local_only";
 
 /**
  * The GitHub repository a folder's origin names, or null when the origin is
@@ -116,22 +157,42 @@ function originHostKind(host: string): Exclude<ProjectOriginKind, "local_only"> 
  * folded into `github.com`, so both spellings give one key.
  */
 export function githubRepoIdentityFromOrigin(origin: string | null | undefined): GithubRepoIdentity | null {
-  const key = accountRepoScopeKey(origin);
-  if (!key) return null;
-  const parts = key.slice("repo:".length).split("/");
-  if (parts.length !== 3) return null;
-  const [rawHost, owner, name] = parts as [string, string, string];
-  const kind = originHostKind(rawHost);
-  if (!kind || !REPO_PART.test(owner) || !REPO_PART.test(name) || name === "." || name === "..") return null;
-  const host = kind === "github" ? "github.com" : rawHost;
-  return { host, repoId: null, owner, name, repoKey: githubRepoKey(host, owner, name) };
+  const ref = parseCodeHostRemote(origin);
+  if (!ref || (ref.kind !== "github" && ref.kind !== "github_enterprise") || !ref.owner) return null;
+  return {
+    host: ref.host,
+    repoId: null,
+    owner: ref.owner,
+    name: ref.name,
+    repoKey: githubRepoKey(ref.host, ref.owner, ref.name),
+  };
+}
+
+/** The DAEX-hosted repository a folder's origin names, or null when not a DAEX remote. */
+export function daexRepoIdentityFromOrigin(
+  origin: string | null | undefined,
+  extraDaexHosts?: readonly string[],
+): DaexRepoIdentity | null {
+  const ref = parseCodeHostRemote(origin, extraDaexHosts);
+  if (!ref || ref.kind !== "daex" || !ref.stableId) return null;
+  const gitHost = daexGitHostFromRef(ref) ?? "git.ade-app.dev";
+  return {
+    host: "daex",
+    gitHost,
+    slug: ref.stableId,
+    repoKey: ref.repoKey,
+    cloneUrl: `https://${gitHost}/p/${ref.stableId}.git`,
+  };
 }
 
 /** Which kind of remote a folder's origin is (see `ProjectOriginKind`). */
-export function projectOriginKind(origin: string | null | undefined): ProjectOriginKind {
-  const identity = githubRepoIdentityFromOrigin(origin);
-  if (!identity) return "local_only";
-  return identity.host === "github.com" ? "github" : "github_enterprise";
+export function projectOriginKind(
+  origin: string | null | undefined,
+  extraDaexHosts?: readonly string[],
+): ProjectOriginKind {
+  const ref = parseCodeHostRemote(origin, extraDaexHosts);
+  if (!ref || ref.kind === "local") return "local_only";
+  return ref.kind;
 }
 
 /** The alias key of a repository by its parts (GitHub's spelling from the API, or the origin's). */
@@ -177,7 +238,7 @@ function coerceCopy(value: unknown): AccountProjectCopyView | null {
 }
 
 /** One project row from another process, or null when its shape is wrong. Removed and merged rows are null. */
-export function coerceAccountProjectView(value: unknown): AccountProjectView | null {
+export function coerceAccountProjectView(value: unknown): AccountProjectViewWithStorage | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
   const text = (field: unknown) => (typeof field === "string" ? field : null);
@@ -188,14 +249,25 @@ export function coerceAccountProjectView(value: unknown): AccountProjectView | n
   const name = text(row.name);
   if (!id || !host || !repoKey || !owner || !name) return null;
   if (row.removedAt != null || row.mergedInto != null) return null;
+  const repoId = typeof row.repoId === "number" && Number.isFinite(row.repoId) ? row.repoId : null;
+  const stableId = text(row.stableId)
+    ?? (repoId !== null ? String(repoId) : null)
+    ?? (repoKey.startsWith("local:") ? repoKey.slice("local:".length) : daexSlugFromRemote(repoKey));
+  const rawStorageKind = text(row.storageKind);
+  const storageKind: AccountProjectStorageKind =
+    rawStorageKind === "github" || rawStorageKind === "daex" || rawStorageKind === "local"
+      ? rawStorageKind
+      : accountProjectStorageKind({ host, repoKey });
   const aliases = Array.isArray(row.aliases) ? row.aliases.filter((alias): alias is string => typeof alias === "string") : [];
   const copies = Array.isArray(row.copies)
     ? row.copies.map(coerceCopy).filter((copy): copy is AccountProjectCopyView => copy !== null && copy.projectId === id)
     : [];
-  return {
+  const coerced: AccountProjectViewWithStorage = {
     id,
     host,
-    repoId: typeof row.repoId === "number" && Number.isFinite(row.repoId) ? row.repoId : null,
+    repoId,
+    stableId,
+    storageKind,
     repoKey,
     owner,
     name,
@@ -206,6 +278,7 @@ export function coerceAccountProjectView(value: unknown): AccountProjectView | n
     aliases: aliases.includes(repoKey) ? aliases : [repoKey, ...aliases],
     copies,
   };
+  return coerced;
 }
 
 /** A `projects.accountList` answer from another process. An answer of an unknown shape reads as `not_loaded`. */

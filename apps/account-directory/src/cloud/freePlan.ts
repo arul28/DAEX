@@ -145,14 +145,14 @@ async function readClaims(env: CloudEnv, userId: string, hash: string): Promise<
 }
 
 /** SQL: the account runs on the free plan's rules (free, or a paid plan whose payment failed). */
-const FREE_RULES_SQL = `not ${PAID_RULES_SQL}`;
+const freeRulesSql = () => `not ${PAID_RULES_SQL}`;
 
 type Ctx = { now: number; waitUntil: CloudWaitUntil };
 
 /** Refuses the free plan to `userId`: its hours go to 0 now while it runs on the free plan's rules. Returns true when `cloud_accounts` changed. */
 async function refuse(env: CloudEnv, account: AccountRow, hash: string, platform: string | null, { now, waitUntil }: Ctx): Promise<boolean> {
   const result = await env.DB.prepare(`
-    update cloud_accounts set free_refused_at = ?, included_milli = case when ${FREE_RULES_SQL} then 0 else included_milli end, updated_at = ?
+    update cloud_accounts set free_refused_at = ?, included_milli = case when ${freeRulesSql()} then 0 else included_milli end, updated_at = ?
     where user_id = ? and free_refused_at is null
   `).bind(now, now, account.user_id).run();
   if ((result.meta.changes ?? 0) === 1) {
@@ -177,7 +177,7 @@ async function refuse(env: CloudEnv, account: AccountRow, hash: string, platform
 /** An account refused before now holds a computer of its own: the free plan's hours come back for this period. Returns true when `cloud_accounts` changed. */
 async function restore(env: CloudEnv, account: AccountRow, platform: string | null, { now, waitUntil }: Ctx): Promise<boolean> {
   const result = await env.DB.prepare(`
-    update cloud_accounts set free_refused_at = null, included_milli = case when ${FREE_RULES_SQL} and free_github_hold is null then ? else included_milli end,
+    update cloud_accounts set free_refused_at = null, included_milli = case when ${freeRulesSql()} and free_github_hold is null then ? else included_milli end,
       warned_zero_at = null, hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end, updated_at = ?
     where user_id = ? and free_refused_at is not null
   `).bind(FREE_INCLUDED_MILLI, now, now, account.user_id).run();

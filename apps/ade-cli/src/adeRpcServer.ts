@@ -4943,6 +4943,7 @@ function crossMachineRequesterTitle(
 const REQUEST_CARD_COMMAND: Readonly<Record<string, string>> = {
   "project_secret.request": "daex secrets request",
   "integration_connect.request": "daex integrations connect",
+  "project_publish.request": "daex projects publish-github",
   "mcp_registry.request": "daex mcp servers add",
   "mcp_registry.remove": "daex mcp servers remove",
   "passwords.requestLogin": "daex browser signin",

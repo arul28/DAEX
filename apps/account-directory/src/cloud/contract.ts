@@ -1231,6 +1231,7 @@ export type CloudExtraDiskState = "off" | "asked" | "on";
 export type CloudDiskRefusalReason = "plan_disk" | "needs_approval" | "extra_off" | "monthly_limit" | "tier_limit" | "unavailable";
 
 export type CloudAccountState = {
+  freeGithubGate?: "on" | "open";
   /**
    * Pricing v3: the ad price, what each computer and the iPhone cost now, and
    * the ads switch (`adPrice.ts`). Sent only when the server's `pricing_v3`
@@ -1512,7 +1513,7 @@ export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud
 export function cloudFreeGithubSentence(state: CloudFreePlanGithubState, facts: { oldEnoughAt: number | null; plusIncludedMilli: number }): string | null {
   switch (state) {
     case "no_github":
-      return `${CLOUD_CONNECT_GITHUB_TITLE}. ${BRAND.CLOUD_NAME} clones your code from GitHub.`;
+      return `${CLOUD_CONNECT_GITHUB_TITLE}.`;
     case "too_new":
       return facts.oldEnoughAt != null
         ? `Your GitHub account is new, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now.`
@@ -3507,6 +3508,7 @@ export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal): stri
 }
 
 export type CloudServerLaunchRequest = {
+  checkoutMode?: "primary" | "new-lane";
   launchId: string;
   /** A computer with nothing on it is its own request (`CloudMachineLaunchRequest`), and so is a bot's (`CloudBotLaunchRequest`). */
   kind: Exclude<CloudLaunchKind, "machine" | "bot">;
@@ -3520,8 +3522,8 @@ export type CloudServerLaunchRequest = {
   sizeId: CloudTierId;
   /** How `sizeId` was chosen (`CloudLaunchSizeChoice`); left out is `picked`. */
   sizeChoice?: CloudLaunchSizeChoice;
-  /** A GitHub origin, `github.com/owner/repo` (any spelling a git remote has). */
-  project: { origin: string };
+  /** Canonical GitHub or DAEX origin. Keep the account id across a rename or publish. */
+  project: { origin: string; accountProjectId?: string };
   /**
    * `from` is the branch a new lane starts from (its pushed copy); `existingBranch` works on that branch instead.
    * `autoName`: `name` is only the name from the prompt; the computer's brain renames the lane and its branch with
@@ -3626,7 +3628,7 @@ export type CloudServerLaunchRequest = {
 /**
  * `POST /cloud/launches` as the web and the phone may send it: the same as
  * `CloudServerLaunchRequest`, with less to fill in.
- * - `project`: a GitHub origin, or the id of one of the account's projects
+ * - `project`: a GitHub or DAEX origin, or the id of one of the account's projects
  *   (`accountProjectId`, from `/account/projects`), or both (they must agree).
  * - `lane`: left out, the lane is new, its id comes from the launch id, and
  *   its name from the first message (renamed by the computer, `autoName`).
@@ -4203,6 +4205,8 @@ export type CloudLaunchJoinResult =
 
 /** `PUT /cloud/launches/:launch/stages`, from the computer once signed in: a handful of writes per launch. */
 export type CloudLaunchStagesUpdate = {
+  /** Actual checkout id reported by a primary-aware brain. */
+  laneId?: string;
   state?: "joined" | "waiting_for_sign_in" | "running" | "done" | "failed";
   stages?: CloudLaunchStage[];
   sessionId?: string | null;

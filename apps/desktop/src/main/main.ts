@@ -446,6 +446,12 @@ import {
   registerAccountConfigProjectRoot,
   resolveSharedTrafficCopContext,
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
+import {
+  createDaexGitTokenClient,
+  resolveAccountProjectIdByDaexSlugFromCache,
+  setDefaultDaexGitTokenClient,
+} from "./services/codeHosts/daexGitTokenClient";
+import { setDaexGitTokenAnswer } from "./services/github/githubShellShim";
 import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopEntry";
 import { runningAppImagePath } from "./services/native/runningAppImage";
 import { compareUpdateVersions } from "../shared/updateVersions";
@@ -6093,6 +6099,29 @@ app.whenReady().then(async () => {
     const getAccountAccessToken = (
       options?: Parameters<typeof getSignedInAccountAccessToken>[1],
     ) => getSignedInAccountAccessToken(accountAuthService, options);
+    const daexGitTokenClient = createDaexGitTokenClient({
+      getAccountAccessToken,
+      getAccountDirectoryBaseUrl: () => {
+        try {
+          return getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+        } catch {
+          return null;
+        }
+      },
+      logger,
+    });
+    setDefaultDaexGitTokenClient(daexGitTokenClient);
+    setDaexGitTokenAnswer(async (slug, { scope, isGuest }) => {
+      if (isGuest) return null;
+      const userId = accountAuthService.getStatus().signedIn ? accountAuthService.getStatus().userId?.trim() || null : null;
+      const projectId = resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, userId, slug);
+      if (!projectId) return null;
+      const result = await daexGitTokenClient.getToken(projectId, scope, { slug });
+      return result?.token ?? null;
+    });
+    accountAuthService.onSignedOut?.(() => {
+      daexGitTokenClient.clear();
+    });
     const diskPressureMonitor = createDiskPressureMonitor({
       roots: [projectRoot, machineAdeLayout.adeDir],
       logger,

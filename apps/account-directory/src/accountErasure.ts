@@ -1,3 +1,5 @@
+import { eraseHosted } from "./artifacts/cleanup";
+import { eraseSurveys } from "./surveys/store";
 import { closeLaneSharesForAccount } from "./laneShares/routes";
 import { deleteAccountProjects } from "./accountProjects/store";
 import { deleteAgentLedgerAccount } from "./agentLedger/routes";
@@ -75,6 +77,8 @@ const ERASURE_STEPS: readonly ErasureStep[] = [
   { error: "welcome_email_delete_failed", event: "welcome_email.account_delete_failed", area: "signup", namesUser: false, run: (env, userId) => deleteWelcomeEmailRows(env.DB, userId) },
   // The Gravity ad click the account arrived with, and its conversions (`cloud/gravityAdvertiser.ts`).
   { error: "gravity_advertiser_delete_failed", event: "cloud.gravity_advertiser.account_delete_failed", namesUser: true, run: (env, userId) => deleteGravityAdvertiserAccount(env.DB, userId) },
+  { error: "daex_hosted_repos_delete_failed", event: "artifacts.account_delete_failed", namesUser: false, run: eraseHosted },
+  { error: "account_surveys_delete_failed", event: "surveys.account_delete_failed", namesUser: false, run: (env, userId) => eraseSurveys(env.DB, userId) },
   // The project list, folder paths included.
   { error: "account_project_delete_failed", event: "account_project.account_delete_failed", area: "account_projects", namesUser: true, run: (env, userId) => deleteAccountProjects(env.DB, userId) },
   // Opt-in Agent Friction & Feedback Ledger entries and access row.

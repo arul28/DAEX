@@ -9476,17 +9476,19 @@ describe("ADE Cloud iPhone", () => {
     harness.insert("cloud_settings", { key: "free_cost_mtd_micros", value: "10000000", updated_at: clock });
     const calls = revylBuildNetwork({ start: 200, job: "running" });
 
+    harness.insert("cloud_settings", { key: "free_github_gate", value: "open", updated_at: clock });
+    harness.exec("update cloud_settings set value = '0' where key = 'free_cost_mtd_micros'");
+    const unverified = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
+    expect([unverified.status, await errorCode(unverified)]).toEqual([403, "phone_needs_verification"]);
+    harness.exec("update cloud_settings set value = '10000000' where key = 'free_cost_mtd_micros'");
     const uploadBlocked = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
-    expect(uploadBlocked.status).toBe(503);
-    expect(await errorCode(uploadBlocked)).toBe("phone_unavailable");
+    expect([uploadBlocked.status, await errorCode(uploadBlocked)]).toEqual([503, "phone_unavailable"]);
 
     const buildBlocked = await buildCall("build.unsigned_ipa", {
       source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`,
       cache_key: "proj-1",
     });
-    expect(buildBlocked.status).toBe(503);
-    expect(await errorCode(buildBlocked)).toBe("phone_unavailable");
-    expect(calls).toHaveLength(0);
+    expect([buildBlocked.status, await errorCode(buildBlocked), calls.length]).toEqual([503, "phone_unavailable", 0]);
 
     // Paid accounts bypass the monthly free-use cap.
     harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active' where user_id = ?", OWNER);

@@ -338,6 +338,8 @@ export type LaneAutoArchiveFacts = {
    * read as unpushed work.
    */
   mergedPrHasHead: boolean;
+  /** True when a non-GitHub `lanes.finish` merge on this lane was subsequently undone. */
+  finishUndone?: boolean;
 };
 
 export type LinkedIssueSnapshotPatch = {

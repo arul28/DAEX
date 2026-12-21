@@ -27,6 +27,8 @@ import { APP_STORE_CONNECT_ACTIVITY_FILE } from "../../../shared/appStoreConnect
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../shared/laneGitHubIssue";
 import { parseGitHubIssueListState } from "../../../shared/githubIssueList";
 import type { IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
+import { createLaneFinishService } from "../lanes/laneFinishService";
+import { requestPublishToGithub } from "../projects/publishToGithubRequest";
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import type { AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
 import { buildApplePhoneLinkCard, sanitizeInstallVersion } from "../apple/applePhoneLinkCard";
@@ -3316,6 +3318,25 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
         return { ...result, setupWarning: getErrorMessage(error) };
       }
     },
+    finish: async (args?: { laneId?: string; commitMessage?: string; autoCommit?: boolean; isGuest?: boolean }) => {
+      const laneId = requireNonEmptyString(args?.laneId, "laneId");
+      const finishService = buildLaneFinishServiceForRuntime(runtime);
+      return await finishService.finishLane({
+        laneId,
+        ...(typeof args?.commitMessage === "string" ? { commitMessage: args.commitMessage } : {}),
+        ...(args?.autoCommit === true ? { autoCommit: true } : {}),
+        ...(args?.isGuest === true ? { isGuest: true } : {}),
+      });
+    },
+    undoFinish: async (args?: { laneId?: string; mergeCommitSha?: string; isGuest?: boolean }) => {
+      const laneId = requireNonEmptyString(args?.laneId, "laneId");
+      const finishService = buildLaneFinishServiceForRuntime(runtime);
+      return await finishService.undoLaneFinish({
+        laneId,
+        ...(typeof args?.mergeCommitSha === "string" ? { mergeCommitSha: args.mergeCommitSha } : {}),
+        ...(args?.isGuest === true ? { isGuest: true } : {}),
+      });
+    },
     initEnv: async (args?: { laneId?: string }): Promise<LaneEnvInitProgress> => {
       const laneEnvironmentService = requireService(runtime.laneEnvironmentService, "Lane environment service not available.");
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
@@ -6597,6 +6618,56 @@ async function requestIntegrationConnectWithAnalytics(
   }
 }
 
+function buildLaneFinishServiceForRuntime(runtime: AdeRuntime) {
+  return createLaneFinishService({
+    projectRoot: runtime.projectRoot,
+    logger: runtime.logger,
+    getLane: async (laneId) => {
+      const lanes = await runtime.laneService.list({ includeArchived: true, includeStatus: false });
+      const found = lanes.find((entry) => entry.id === laneId);
+      if (!found) return null;
+      return {
+        id: found.id,
+        name: found.name,
+        laneType: found.laneType,
+        worktreePath: found.worktreePath,
+        branchRef: found.branchRef ?? null,
+      };
+    },
+    getDefaultBranch: (laneId) => runtime.laneService.getCompareBase(laneId) || "main",
+    isLaneTurnInProgress: (laneId) => (runtime.agentChatService?.countActiveForLane?.(laneId) ?? 0) > 0,
+    notifyLaneMerged: async ({ laneId, laneName, branch, mergeCommitSha }) => {
+      await runtime.automationService?.notifyLaneMerged?.({
+        laneId,
+        laneName,
+        branch,
+        mergeCommitSha,
+      });
+    },
+  });
+}
+
+function buildProjectPublishDomainService(runtime: AdeRuntime): OpaqueService {
+  const agentChatService = runtime.agentChatService;
+  const githubService = runtime.githubService;
+  if (!agentChatService || !githubService) return {};
+  return {
+    request: (args?: unknown) => requestPublishToGithub({
+      projectRoot: runtime.projectRoot,
+      requestChatInput: (input) => agentChatService.requestChatInput(input),
+      readOriginUrl: () => readGitOriginUrl(runtime.projectRoot),
+      readGithubConnectionStatus: async () => {
+        const status = await githubService.getStatus();
+        return {
+          connected: Boolean(status.connected),
+          userLogin: status.writeUserLogin ?? status.userLogin ?? null,
+        };
+      },
+      publishCurrentProject: (input) => githubService.publishCurrentProject(input),
+    }, args),
+  };
+}
+
 function buildIntegrationConnectDomainService(runtime: AdeRuntime): OpaqueService {
   const agentChatService = runtime.agentChatService;
   return {
@@ -7128,6 +7199,7 @@ export function getAdeActionDomainServices(
     mac_apps: () => buildMacAppsDomainService(runtime),
     composio_apps: () => buildComposioAppsDomainService(runtime),
     integration_connect: () => buildIntegrationConnectDomainService(runtime),
+    project_publish: () => buildProjectPublishDomainService(runtime),
     app_store_connect: () => projectAppStoreConnectServiceFor(runtime),
     // One bundle for all three: the phone and simulator domains ask the cloud domain.
     cloud: () => cloudBundle().service,

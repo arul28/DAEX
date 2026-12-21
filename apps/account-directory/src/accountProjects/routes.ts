@@ -1,4 +1,8 @@
-import { authenticate, type CallerTokenEnv } from "../callerToken";
+import { artifactsGitHost } from "../artifacts/binding";
+import { HOSTED_ACTIONS, HOSTED_PATH, type HostedAction } from "../artifacts/contract";
+import { handleHosted } from "../artifacts/hostedRepos";
+import type { CloudEnv } from "../cloud/store";
+import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { parseMachineKey, parseRepoKey } from "../laneShares/shareRows";
@@ -44,7 +48,7 @@ import {
  * machine directory routes.
  */
 
-export type AccountProjectEnv = CallerTokenEnv & WebClientOriginEnv & {
+export type AccountProjectEnv = CloudEnv & WebClientOriginEnv & {
   DB: D1Database;
 };
 
@@ -55,6 +59,7 @@ export function isAccountProjectRequest(url: URL): boolean {
 }
 
 type Route =
+  | { kind: "hosted"; action: HostedAction | "hosted"; id: string }
   | { kind: "collection" }
   | { kind: "copies" }
   | { kind: "remove"; id: string };
@@ -62,13 +67,18 @@ type Route =
 function matchRoute(path: string): Route | null {
   if (path === PREFIX) return { kind: "collection" };
   if (path === ACCOUNT_PROJECT_PATHS.copies) return { kind: "copies" };
+  if (path === HOSTED_PATH) return { kind: "hosted", action: "hosted", id: "" };
   const [id, action, ...rest] = path.slice(PREFIX.length + 1).split("/");
+  const hosted = HOSTED_ACTIONS.find((value) => value === [action, ...rest].join("/"));
+  if (id && ACCOUNT_PROJECT_ID_PATTERN.test(id) && hosted) return { kind: "hosted", action: hosted, id };
   if (!id || rest.length || action !== "remove") return null;
   return { kind: "remove", id };
 }
 
 function methodsFor(route: Route): string[] {
   switch (route.kind) {
+    case "hosted":
+      return ["hosted-status", "tree", "file", "commits", "refs"].includes(route.action) ? ["GET"] : ["POST"];
     case "collection":
       return ["GET", "POST"];
     case "copies":
@@ -96,12 +106,12 @@ const badRequest = (message: string) => fail("bad_request", message, 400);
  * machines only, so no browser origin may call it. A refused origin is
  * answered before the token or D1 is touched.
  */
-export async function handleAccountProjectRequest(request: Request, env: AccountProjectEnv): Promise<Response> {
+export async function handleAccountProjectRequest(request: Request, env: AccountProjectEnv, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const route = matchRoute(path);
   const requestOrigin = request.headers.get("origin");
-  const machineOnly = route?.kind === "copies";
+  const machineOnly = route?.kind === "copies" || (route?.kind === "hosted" && ["git-token", "publish/confirm-computer"].includes(route.action));
   const corsOrigin = route && !machineOnly
     ? matchTrustedWebClientOrigin(requestOrigin, env)
     : null;
@@ -128,13 +138,13 @@ export async function handleAccountProjectRequest(request: Request, env: Account
       },
     });
   }
-  if (requestOrigin && !corsOrigin) return fail("origin_not_allowed", "This origin can't call the DAEX project list.", 403);
+  if (request.headers.has("origin") && !corsOrigin) return fail("origin_not_allowed", "This origin can't call the DAEX project list.", 403);
 
-  const response = await routeRequest(request, env, route, url);
+  const response = await routeRequest(request, env, route, url, ctx);
   return corsOrigin ? withCors(response, corsOrigin) : response;
 }
 
-async function routeRequest(request: Request, env: AccountProjectEnv, route: Route | null, url: URL): Promise<Response> {
+async function routeRequest(request: Request, env: AccountProjectEnv, route: Route | null, url: URL, ctx?: ExecutionContext): Promise<Response> {
   if (!route || !methodsFor(route).includes(request.method)) return notFound();
   const caller = await authenticate(request, env);
   if (!caller.ok) {
@@ -143,12 +153,17 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
       : fail("unauthorized", "Sign in to DAEX to see your projects.", 401);
   }
   // A computer removed from the account (its key in `X-ADE-Machine-Key`) is signed out here too.
-  const signedOut = await refuseSignedOutMachine(request, caller.userId, env);
+  const signedOut = await refuseSignedOutMachine(request, caller.userId, env, route.kind === "hosted" ? { tokenIssuedAtMs: caller.tokenIssuedAtMs } : undefined);
   if (signedOut) return signedOut;
   const userId = caller.userId;
   const now = Date.now();
   try {
     switch (route.kind) {
+      case "hosted": {
+        const body = request.method === "GET" ? {} : await readBody(request);
+        if (!body || body === "too_large") return badRequest(UNREADABLE_REQUEST_MESSAGE);
+        return await handleHosted(request, env, userId, route.action, route.id, body, now, ctx);
+      }
       case "collection":
         return request.method === "GET" ? await handleList(env, userId, url) : await handleAdd(request, env, userId, now);
       case "copies":
@@ -163,6 +178,7 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         ? fail("too_many_projects", "Your DAEX account has as many projects as it can hold. Remove one first.", 409)
         : fail("too_many_projects", "Your DAEX account can't hold more projects right now.", 409);
     }
+    if (route.kind === "hosted") return fail("storage_unavailable", "Project storage is unavailable. Try again soon.", 503);
     throw error;
   }
 }
@@ -204,11 +220,25 @@ const CHECKOUT_ID = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$/;
 const repoKeyHost = (repoKey: string): string => repoKey.slice("repo:".length).split("/")[0] ?? "";
 
 /** One repository as a request names it, or a sentence saying what is wrong. */
-function parseIdentity(raw: Record<string, unknown>): IdentityInput | string {
+function parseIdentity(raw: Record<string, unknown>, env: AccountProjectEnv, machine?: string): IdentityInput | string {
+  if (raw.host === "local" || raw.host === "daex") {
+    const name = boundedText(raw.name, ACCOUNT_PROJECT_MAX_NAME);
+    const repoKey = boundedText(raw.repoKey, 300);
+    if (!name || !repoKey || raw.repoId != null || raw.canonicalRepoKey != null && raw.canonicalRepoKey !== repoKey) return "Invalid project identity.";
+    const local = raw.host === "local";
+    const prefix = local ? "local:" : "repo:" + artifactsGitHost(env) + "/p/";
+    const stableId = repoKey.slice(prefix.length);
+    if (!repoKey.startsWith(prefix) || (raw.stableId != null && raw.stableId !== stableId)) return "Invalid project address.";
+    if (local) {
+      if (!machine || !stableId.startsWith(machine + ":") || !CHECKOUT_ID.test(stableId.slice(machine.length + 1))) return "Invalid local project address.";
+    } else if (!machine || !/^[a-z0-9]{24}$/.test(stableId)) return "This project must already exist.";
+    return { host: raw.host, owner: local ? "local" : "p", name, repoKey, stableId,
+      repoId: null, canonicalRepoKey: null, defaultBranch: boundedText(raw.defaultBranch, ACCOUNT_PROJECT_MAX_BRANCH) };
+  }
   const repoKey = parseRepoKey(raw.repoKey);
   if (!repoKey) return "The repository address is missing or isn't one DAEX reads.";
   const host = typeof raw.host === "string" && HOST.test(raw.host) && raw.host.length <= 255 ? raw.host : null;
-  if (!host) return "The repository host is missing or isn't one DAEX reads.";
+  if (!host || /^git(?:-dev)?\.ade-app\.dev(?::|$)/.test(host)) return "The repository host is missing or isn't one DAEX reads.";
   // `ssh.github.com` (GitHub's SSH on port 443) is github.com.
   const keyHost = repoKeyHost(repoKey);
   if (keyHost !== host && !(host === "github.com" && keyHost === "ssh.github.com")) {
@@ -248,7 +278,7 @@ function parseSince(url: URL): number | null {
 // Handlers
 
 async function handleList(env: AccountProjectEnv, userId: string, url: URL): Promise<Response> {
-  const page = await listProjects(env.DB, userId, parseSince(url));
+  const page = await listProjects(env.DB, userId, parseSince(url), url.searchParams.get("hosted") === "1");
   return json(page satisfies AccountProjectListResponse);
 }
 
@@ -256,7 +286,16 @@ async function handleAdd(request: Request, env: AccountProjectEnv, userId: strin
   const body = await readBody(request);
   if (body === "too_large") return fail("too_large", "That request is too large.", 413);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  const identity = parseIdentity(body);
+  if (body.host === "daex") return badRequest("Create a new project through the hosted project endpoint.");
+  let machine: string | undefined;
+  if (body.host === "local") {
+    const key = parseMachineKey(body.machineKey ?? request.headers.get("x-ade-machine-key") ?? String(body.repoKey).split(":")[1]);
+    if (!key || !await env.DB.prepare("select 1 from machines where user_id = ? and machine_key = ?").bind(userId, key).first()) {
+      return fail("unknown_machine", "That computer isn't on your DAEX account.", 400);
+    }
+    machine = key;
+  }
+  const identity = parseIdentity(body, env, machine);
   if (typeof identity === "string") return badRequest(identity);
   const added = await addProject(env.DB, userId, identity, now);
   const project = await readProject(env.DB, userId, added.projectId);
@@ -303,9 +342,10 @@ async function handleCopies(request: Request, env: AccountProjectEnv, userId: st
   for (const [index, raw] of body.copies.entries()) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return badRequest(`Copy ${index + 1} can't be read.`);
     const record = raw as Record<string, unknown>;
-    const identity = parseIdentity(record);
+    const identity = parseIdentity(record, env, machineKey);
     if (typeof identity === "string") return badRequest(`Copy ${index + 1}: ${identity}`);
     const checkoutId = typeof record.checkoutId === "string" && CHECKOUT_ID.test(record.checkoutId) ? record.checkoutId : null;
+    if (identity.host === "local" && identity.stableId !== machineKey + ":" + checkoutId) return badRequest("Local folder id mismatch.");
     if (!checkoutId) return badRequest(`Copy ${index + 1}: the folder id isn't one DAEX reads.`);
     if (seen.has(checkoutId)) return badRequest(`Copy ${index + 1}: that folder is listed twice.`);
     seen.add(checkoutId);
@@ -315,7 +355,7 @@ async function handleCopies(request: Request, env: AccountProjectEnv, userId: st
     if (!add) return badRequest(`Copy ${index + 1}: the add mode isn't one DAEX reads.`);
     copies.push({ ...identity, checkoutId, rootPath, isMain: record.isMain === true, add });
   }
-  const results = await replaceMachineCopies(env.DB, userId, machineKey, copies, now);
+  const results = await replaceMachineCopies(env.DB, userId, machineKey, copies, now, new URL(request.url).searchParams.get("hosted") === "1");
   const response: AccountProjectCopiesResponse = { copies: results, cursor: await readAccountProjectsCursor(env.DB, userId) };
   return json(response);
 }

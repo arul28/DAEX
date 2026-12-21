@@ -31,6 +31,9 @@ export type ProjectRow = {
   user_id: string;
   host: string;
   repo_id: number | null;
+  stable_id: string | null;
+  storage_kind: AccountProjectView["storageKind"];
+  visibility_min_client: "legacy" | "hosted_v1";
   repo_key: string;
   owner: string;
   name: string;
@@ -43,7 +46,7 @@ export type ProjectRow = {
   updated_at: number;
 };
 
-type AliasRow = { repo_key: string; project_id: string; created_at: number };
+type AliasRow = { pinned: number; repo_key: string; project_id: string; created_at: number };
 
 type CopyRow = {
   machine_key: string;
@@ -54,11 +57,12 @@ type CopyRow = {
   last_seen_at: number;
 };
 
-const PROJECT_COLUMNS = `id, user_id, host, repo_id, repo_key, owner, name, default_branch, added_at,
+const PROJECT_COLUMNS = `id, user_id, host, repo_id, stable_id, storage_kind, visibility_min_client, repo_key, owner, name, default_branch, added_at,
   last_explicit_add_at, removed_at, merged_into, change_seq, updated_at`;
 
 /** A repository as one request names it. Validated by the routes. */
 export type IdentityInput = {
+  stableId?: string | null;
   host: string;
   owner: string;
   name: string;
@@ -129,7 +133,7 @@ async function loadSnapshot(db: D1Database, userId: string, machineKey: string |
   const [state, projects, aliases, copies, otherCopies] = await db.batch([
     db.prepare("select seq, floor_seq from account_project_state where user_id = ?").bind(userId),
     db.prepare(`select ${PROJECT_COLUMNS} from account_projects where user_id = ?`).bind(userId),
-    db.prepare("select repo_key, project_id, created_at from account_project_aliases where user_id = ?").bind(userId),
+    db.prepare("select repo_key, project_id, created_at, pinned from account_project_aliases where user_id = ?").bind(userId),
     db.prepare(`
       select machine_key, checkout_id, project_id, root_path, is_main, last_seen_at
         from account_project_copies where user_id = ? and machine_key = ?
@@ -191,7 +195,7 @@ class Plan {
   private makeRoomForRow(): void {
     if (this.snapshot.projects.size < ACCOUNT_PROJECT_MAX_ROWS) return;
     const tombstones = [...this.snapshot.projects.values()]
-      .filter((row) => row.removed_at != null && !this.touched.has(row.id))
+      .filter((row) => row.removed_at != null && row.host !== "daex" && !this.touched.has(row.id))
       .sort((left, right) => {
         const leftMerged = left.merged_into ? 0 : 1;
         const rightMerged = right.merged_into ? 0 : 1;
@@ -221,6 +225,9 @@ class Plan {
       user_id: this.userId,
       host: input.host,
       repo_id: input.repoId,
+      stable_id: input.stableId ?? input.repoId?.toString() ?? null,
+      storage_kind: input.host === "daex" || input.host === "local" ? input.host : "github",
+      visibility_min_client: input.host === "daex" || input.host === "local" ? "hosted_v1" : "legacy",
       repo_key: input.canonicalRepoKey ?? input.repoKey,
       owner: input.owner,
       name: input.name,
@@ -235,11 +242,11 @@ class Plan {
     this.snapshot.projects.set(row.id, row);
     this.touched.add(row.id);
     this.statements.push(this.db.prepare(`
-      insert into account_projects (id, user_id, host, repo_id, repo_key, owner, name, default_branch,
+      insert into account_projects (id, user_id, host, repo_id, stable_id, storage_kind, visibility_min_client, repo_key, owner, name, default_branch,
         added_at, last_explicit_add_at, removed_at, merged_into, change_seq, updated_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, ${ACCOUNT_SEQ}, ?)
+      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, ${ACCOUNT_SEQ}, ?)
     `).bind(
-      row.id, this.userId, row.host, row.repo_id, row.repo_key, row.owner, row.name, row.default_branch,
+      row.id, this.userId, row.host, row.repo_id, row.stable_id, row.storage_kind, row.visibility_min_client, row.repo_key, row.owner, row.name, row.default_branch,
       row.added_at, row.last_explicit_add_at, this.userId, row.updated_at,
     ));
     for (const key of identityKeys(input)) this.setAlias(key, row);
@@ -257,7 +264,7 @@ class Plan {
     const existing = this.snapshot.aliases.get(repoKey);
     if (existing?.project_id === project.id) return;
     if (existing) this.touched.add(existing.project_id);
-    this.snapshot.aliases.set(repoKey, { repo_key: repoKey, project_id: project.id, created_at: this.now });
+    this.snapshot.aliases.set(repoKey, { pinned: existing?.pinned ?? 0, repo_key: repoKey, project_id: project.id, created_at: this.now });
     this.touched.add(project.id);
     this.statements.push(existing
       ? this.db.prepare(`
@@ -277,7 +284,7 @@ class Plan {
    */
   detachAlias(repoKey: string, project: ProjectRow): void {
     const existing = this.snapshot.aliases.get(repoKey);
-    if (existing?.project_id !== project.id || repoKey === project.repo_key) return;
+    if (existing?.project_id !== project.id || existing.pinned || repoKey === project.repo_key) return;
     this.snapshot.aliases.delete(repoKey);
     this.touched.add(project.id);
     this.statements.push(this.db.prepare("delete from account_project_aliases where user_id = ? and repo_key = ? and project_id = ?")
@@ -287,9 +294,9 @@ class Plan {
   /** Keep at most the per-project number of addresses: the oldest that is not the current one goes. */
   private trimAliases(project: ProjectRow): void {
     const aliases = this.aliasesOf(project.id)
-      .filter((alias) => alias.repo_key !== project.repo_key)
+      .filter((alias) => !alias.pinned && alias.repo_key !== project.repo_key)
       .sort((left, right) => left.created_at - right.created_at || left.repo_key.localeCompare(right.repo_key));
-    const over = aliases.length + 1 - ACCOUNT_PROJECT_MAX_ALIASES_PER_PROJECT;
+    const over = this.aliasesOf(project.id).length - ACCOUNT_PROJECT_MAX_ALIASES_PER_PROJECT;
     for (const alias of aliases.slice(0, Math.max(0, over))) {
       this.snapshot.aliases.delete(alias.repo_key);
       this.statements.push(this.db.prepare("delete from account_project_aliases where user_id = ? and repo_key = ? and project_id = ?")
@@ -300,9 +307,10 @@ class Plan {
   setRepoId(project: ProjectRow, repoId: number): void {
     if (project.repo_id === repoId) return;
     project.repo_id = repoId;
+    project.stable_id = String(repoId);
     this.touched.add(project.id);
-    this.statements.push(this.db.prepare("update account_projects set repo_id = ? where user_id = ? and id = ?")
-      .bind(repoId, this.userId, project.id));
+    this.statements.push(this.db.prepare("update account_projects set repo_id = ?, stable_id = cast(? as text) where user_id = ? and id = ?")
+      .bind(repoId, repoId, this.userId, project.id));
   }
 
   /**
@@ -553,7 +561,8 @@ function resolveIdentity(plan: Plan, input: IdentityInput): Resolution {
     else plan.setAlias(key, target);
   }
   for (const key of keys) plan.setAlias(key, target);
-  plan.updateFacts(target, input);
+  // Stale copies may still name a pinned pre-publish address.
+  if (input.host !== "daex" && input.host !== "local") plan.updateFacts(target, input);
   return { kind: "found", project: target };
 }
 
@@ -622,6 +631,7 @@ export async function replaceMachineCopies(
   machineKey: string,
   copies: CopyPlanInput[],
   now: number,
+  hosted = false,
 ): Promise<AccountProjectCopyResult[]> {
   return withRetry(async () => {
     const plan = new Plan(db, userId, await loadSnapshot(db, userId, machineKey), now);
@@ -630,7 +640,7 @@ export async function replaceMachineCopies(
     let room = ACCOUNT_PROJECT_MAX_COPIES - plan.snapshot.otherCopyCount;
     for (const copy of copies) {
       let resolution = resolveIdentity(plan, copy);
-      if (resolution.kind === "missing" && copy.add === "auto") {
+      if (resolution.kind === "missing" && copy.add === "auto" && copy.host !== "daex") {
         try {
           resolution = { kind: "found", project: plan.create(copy, false) };
         } catch (error) {
@@ -683,6 +693,8 @@ export async function replaceMachineCopies(
       results.push({ checkoutId: copy.checkoutId, status: "linked", projectId: copy.projectId, isMain });
     }
     for (const checkoutId of [...plan.snapshot.machineCopies.keys()]) {
+      const old = plan.snapshot.machineCopies.get(checkoutId);
+      if (!hosted && old && plan.snapshot.projects.get(old.project_id)?.visibility_min_client === "hosted_v1") continue;
       if (!kept.has(checkoutId)) plan.deleteCopy(machineKey, checkoutId);
     }
     await plan.commit();
@@ -710,6 +722,8 @@ function projectView(row: ProjectRow, aliases: string[], copies: AccountProjectC
     id: row.id,
     host: row.host,
     repoId: row.repo_id,
+    stableId: row.stable_id,
+    storageKind: row.storage_kind,
     repoKey: row.repo_key,
     owner: row.owner,
     name: row.name,
@@ -732,6 +746,7 @@ export async function listProjects(
   db: D1Database,
   userId: string,
   since: number | null,
+  hosted = false,
 ): Promise<{ cursor: number; reset: boolean; projects: AccountProjectView[] }> {
   const state = await db.prepare("select seq, floor_seq from account_project_state where user_id = ?")
     .bind(userId).first<{ seq: number; floor_seq: number }>();
@@ -740,25 +755,25 @@ export async function listProjects(
   const reset = since == null || since < floor || since > seq;
   const after = reset ? -1 : since;
   const [projects, aliases, copies, current] = await db.batch([
-    db.prepare(`select ${PROJECT_COLUMNS} from account_projects where user_id = ? and change_seq > ? order by change_seq, id`)
-      .bind(userId, after),
+    db.prepare(`select ${PROJECT_COLUMNS} from account_projects where user_id = ? and change_seq > ? and (visibility_min_client = 'legacy' or ?) order by change_seq, id`)
+      .bind(userId, after, Number(hosted)),
     db.prepare(`
       select a.repo_key, a.project_id, a.created_at from account_project_aliases a
         join account_projects p on p.id = a.project_id
-       where a.user_id = ? and p.user_id = ? and p.change_seq > ?
-    `).bind(userId, userId, after),
+       where a.user_id = ? and p.user_id = ? and p.change_seq > ? and (p.visibility_min_client = 'legacy' or ?)
+    `).bind(userId, userId, after, Number(hosted)),
     db.prepare(`
       select c.machine_key, c.checkout_id, c.project_id, c.root_path, c.is_main, c.last_seen_at
         from account_project_copies c join account_projects p on p.id = c.project_id
         ${ON_ACCOUNT_MACHINE}
-       where c.user_id = ? and p.user_id = ? and p.change_seq > ?
-    `).bind(userId, userId, after),
+       where c.user_id = ? and p.user_id = ? and p.change_seq > ? and (p.visibility_min_client = 'legacy' or ?)
+    `).bind(userId, userId, after, Number(hosted)),
     db.prepare("select seq, floor_seq from account_project_state where user_id = ?").bind(userId),
   ]);
   const currentState = (current?.results?.[0] ?? null) as { seq: number; floor_seq: number } | null;
   // A purge between the first read and this batch raised the floor past
   // `since`: a delta would miss the purged rows, so answer the whole list.
-  if (!reset && after < Number(currentState?.floor_seq ?? 0)) return listProjects(db, userId, null);
+  if (!reset && after < Number(currentState?.floor_seq ?? 0)) return listProjects(db, userId, null, hosted);
   const aliasesByProject = new Map<string, string[]>();
   for (const alias of (aliases?.results ?? []) as AliasRow[]) {
     aliasesByProject.set(alias.project_id, [...(aliasesByProject.get(alias.project_id) ?? []), alias.repo_key]);
@@ -779,7 +794,7 @@ export async function listProjects(
 export async function readProject(db: D1Database, userId: string, projectId: string): Promise<AccountProjectView | null> {
   const [project, aliases, copies] = await db.batch([
     db.prepare(`select ${PROJECT_COLUMNS} from account_projects where user_id = ? and id = ?`).bind(userId, projectId),
-    db.prepare("select repo_key, project_id, created_at from account_project_aliases where user_id = ? and project_id = ?")
+    db.prepare("select repo_key, project_id, created_at, pinned from account_project_aliases where user_id = ? and project_id = ?")
       .bind(userId, projectId),
     db.prepare(`
       select c.machine_key, c.checkout_id, c.project_id, c.root_path, c.is_main, c.last_seen_at
@@ -865,4 +880,84 @@ export async function deleteAccountProjects(db: D1Database, userId: string): Pro
     db.prepare("delete from account_projects where user_id = ?").bind(userId),
     db.prepare("delete from account_project_state where user_id = ?").bind(userId),
   ]);
+}
+
+// Like the sequence guard, fail the whole batch on a stale move or a concurrent erasure.
+// The state row already exists by the time these statements run.
+function requireChange(plan: Plan): D1PreparedStatement {
+  return plan.db.prepare(`insert into account_project_state (user_id, updated_at)
+    select ?, 0 where changes() <> 1`).bind(plan.userId);
+}
+
+export async function createHostedProject(db: D1Database, userId: string, input: IdentityInput, namespace: string, now: number) {
+  return withRetry(async () => {
+    const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
+    const row = plan.create(input, true);
+    plan.statements.push(
+      db.prepare(`insert into daex_hosted_repos(project_id,user_id,slug,namespace,created_at,updated_at)
+        select ?,?,?,?,?,? where not exists (select 1 from account_erasures where user_id = ?)
+        and not exists (select 1 from cloud_blocks where user_id = ?)`)
+        .bind(row.id, userId, row.stable_id, namespace, now, now, userId, userId),
+      requireChange(plan),
+      db.prepare("update account_project_aliases set pinned = 1 where user_id = ? and project_id = ?").bind(userId, row.id),
+    );
+    await plan.commit();
+    return row.id;
+  });
+}
+
+export async function changeHostedDeletion(db: D1Database, userId: string, id: string, restore: boolean, now: number, deadline: number) {
+  const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
+  const row = plan.snapshot.projects.get(id);
+  if (!row || row.host !== "daex") return false;
+  plan.statements.push(
+    db.prepare(`update daex_hosted_repos set state = ?, delete_after_at = ?, updated_at = ?
+      where user_id = ? and project_id = ? and hard_locked_at is null and state = ?
+      and (delete_after_at is null or delete_after_at > ?)`)
+      .bind(restore ? "active" : "pending_delete", restore ? null : deadline, now, userId, id, restore ? "pending_delete" : "active", now),
+    requireChange(plan),
+    db.prepare("update daex_git_tokens set revoked_at = ? where project_id = ? and scope = 'write' and revoked_at is null").bind(now, id),
+    db.prepare("update daex_hosted_repo_publish_moves set state = 'aborted', updated_at = ? where project_id = ? and state = 'checking'").bind(now, id),
+  );
+  if (restore) plan.revive(row);
+  else plan.remove(row);
+  return plan.commit().catch((error) => { if (isUniqueViolation(error)) return false; throw error; });
+}
+
+export async function switchHostedProjectToGithub(db: D1Database, userId: string, id: string, moveId: string,
+  target: { owner: string; name: string; repoId: number; refs: string }, now: number, deadline: number) {
+  const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
+  const project = plan.snapshot.projects.get(id);
+  if (!project || !["local", "daex"].includes(project.host)) return false;
+  const key = `repo:github.com/${target.owner}/${target.name}`.toLowerCase();
+  const previous = plan.snapshot.aliases.get(project.repo_key);
+  if (!previous) return false;
+  const other = plan.snapshot.aliases.get(key);
+  if (other && other.project_id !== id) return false;
+  previous.pinned = 1;
+  plan.statements.push(
+    db.prepare(`update daex_hosted_repo_publish_moves set state = 'switched', target_github_repo_id = ?,
+      verified_refs_json = ?, switched_at = ?, updated_at = ?
+      where user_id = ? and project_id = ? and move_id = ? and state = 'frozen' and frozen_at > ?
+      and not exists (select 1 from account_erasures where user_id = ?)`)
+      .bind(target.repoId, target.refs, now, now, userId, id, moveId, now - 900_000, userId),
+    requireChange(plan),
+  );
+  if (project.host === "daex") plan.statements.push(
+    db.prepare(`update daex_hosted_repos set state = 'published_locked', published_at = ?, published_github_repo_id = ?,
+      published_github_repo_key = ?, delete_after_at = ?, updated_at = ? where user_id = ? and project_id = ?
+      and state = 'frozen_for_publish' and hard_locked_at is null`)
+      .bind(now, target.repoId, key, deadline, now, userId, id),
+    requireChange(plan),
+  );
+  plan.statements.push(
+    db.prepare("update account_project_aliases set pinned = 1 where user_id = ? and repo_key = ?").bind(userId, project.repo_key),
+    db.prepare(`update account_projects set host = 'github.com', repo_id = ?, stable_id = ?, repo_key = ?, owner = ?, name = ?,
+      storage_kind = 'github', visibility_min_client = 'legacy', updated_at = ? where user_id = ? and id = ?`)
+      .bind(target.repoId, String(target.repoId), key, target.owner, target.name, now, userId, id),
+  );
+  project.repo_key = key;
+  plan.setAlias(key, project);
+  plan.touched.add(id);
+  return plan.commit().catch((error) => { if (isUniqueViolation(error)) return false; throw error; });
 }

@@ -44,7 +44,7 @@ import {
   workspaceOf,
   type WorkspaceRow,
 } from "./phoneRevylWorkspace";
-import { accountRules, logCloud, reportCloudFailure, type CloudEnv } from "./store";
+import { accountRules, spendStatements, logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
 /** What Revyl bills ADE: the second, at $3.60 an hour, which is 1,000 micro-dollars a second. */
 export const REVYL_MICROS_PER_SECOND = 1_000;
@@ -525,6 +525,7 @@ async function writeWorkspaceDays(env: RevylCostEnv, prices: Map<string, number>
       }
       const free = phoneFree.get(workspace.user_id)
         ?? (accountRules({ plan: workspace.plan === "paid" ? "paid" : "free", stripe_status: workspace.stripe_status, comp_plan: workspace.comp_plan }) === "free" ? 1 : 0);
+      if (free) statements.push(...spendStatements(env, workspace.user_id, "revyl", Math.round(usd * 1_000_000), now, "workspace:" + day));
       statements.push(env.DB.prepare(`
         insert into cloud_revyl_days (user_id, day, cost_micros, free, read_at) values (?, ?, ?, ?, ?)
         on conflict (user_id, day) do update set cost_micros = excluded.cost_micros, read_at = excluded.read_at

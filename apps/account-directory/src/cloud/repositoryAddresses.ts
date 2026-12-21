@@ -1,3 +1,4 @@
+import { GIT_ORIGIN } from "../artifacts/contract";
 import { accountRepoScopeKey } from "../../../desktop/src/shared/accountSettingsScope";
 import { ACCOUNT_PROJECT_MAX_ALIASES_PER_PROJECT } from "../accountProjects/contract";
 
@@ -9,8 +10,7 @@ import { ACCOUNT_PROJECT_MAX_ALIASES_PER_PROJECT } from "../accountProjects/cont
  * addresses of it at once.
  *
  * Only a project on the account's list (migration 0028) that is live and has
- * GitHub's repository id joins addresses: its addresses were each reported
- * with that id. A fork has its own id, so it is its own project and never
+ * a stable id joins addresses, including a hosted address pinned at publish. A fork has its own id, so it is its own project and never
  * joins. Any other address stands alone, exactly as before.
  */
 export type RepositoryAddresses = {
@@ -36,7 +36,7 @@ export async function repositoryAddresses(db: D1Database, userId: string, raw: s
       join account_projects p on p.user_id = named.user_id and p.id = named.project_id
       join account_project_aliases other on other.user_id = p.user_id and other.project_id = p.id
      where named.user_id = ? and named.repo_key = ?
-       and p.repo_id is not null and p.merged_into is null and p.removed_at is null
+       and (p.repo_id is not null or p.stable_id is not null) and p.merged_into is null and p.removed_at is null
      order by other.repo_key
      limit ?
   `).bind(userId, asked, ACCOUNT_PROJECT_MAX_ALIASES_PER_PROJECT + 1).all<{ current: string; alias: string }>()).results ?? [];
@@ -64,13 +64,13 @@ export async function projectKeysOf(db: D1Database, userId: string, project: str
 
 /**
  * What a computer clones for a repository stored as `stored` (`github.com/o/n`): its current address when `stored`
- * is an address of a live project with GitHub's id (after a rename, the old name redirects only until someone takes
+ * is an address of a live project with a stable id (after a rename, the old name redirects only until someone takes
  * it), else exactly `stored`. Never an address the list names without an id.
  */
 export async function cloneOriginOf(db: D1Database, userId: string, stored: string | null): Promise<string | null> {
   if (!stored) return null;
   const current = (await repositoryAddresses(db, userId, stored))?.current ?? null;
-  return current && GITHUB_IDENTITY.test(current) ? current : stored;
+  return current && (GITHUB_IDENTITY.test(current) || GIT_ORIGIN.test(current)) ? current : stored;
 }
 
 const GITHUB_IDENTITY = /^github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+$/;

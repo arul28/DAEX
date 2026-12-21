@@ -193,6 +193,17 @@ export function verifyDirectoryDeploymentConfig(args) {
   for (const environment of environments) {
     const section = environmentSection(config, environment);
     const vars = section.vars && typeof section.vars === "object" ? section.vars : {};
+    const production = environment === "production";
+    const gitHost = production ? "git.ade-app.dev" : "git-dev.ade-app.dev";
+    const namespace = production ? "daex-projects" : "daex-projects-dev";
+    for (const [key, expected] of Object.entries({ ARTIFACTS_GIT_HOST: gitHost, ARTIFACTS_NAMESPACE: namespace, ARTIFACTS_ACCOUNT_ID: "a608fa81ac144c473ec55c5935937614" })) {
+      if (!isConfiguredVar(vars[key])) warnings.push(`${key} is not set for the ${environment} environment.`);
+      else if (section.artifacts && vars[key] !== expected) throw new DeploymentConfigError(`Invalid ${key} for the ${environment} environment`);
+    }
+    if (section.artifacts && (!section.artifacts.some((item) => item.binding === "ARTIFACTS" && item.namespace === namespace)
+      || !section.routes?.some((route) => route.pattern === gitHost && route.custom_domain === true))) {
+      throw new DeploymentConfigError("Invalid Artifacts binding or Git route for " + environment);
+    }
     const missingVars = REQUIRED_VARS.filter((name) => !isConfiguredVar(vars[name]));
     if (missingVars.length > 0) {
       throw new DeploymentConfigError(

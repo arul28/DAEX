@@ -1,3 +1,6 @@
+import { workerKeyedHash } from "./freePlan";
+import { clientPrefixHash } from "./unverifiedBackstop";
+import { accountEmail } from "./email";
 import { sha256Hex } from "../sinkUtils";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudSafety, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
@@ -46,12 +49,24 @@ const NOT_BLOCKED_TTL_MS = 30_000;
 const NOT_BLOCKED_MAX = 10_000;
 const notBlockedUntil = new Map<string, number>();
 
-/**
- * {@link isCloudBlocked} for the `/cloud` router: a "not blocked" answer is
- * kept 30 seconds in this isolate. A block still lands at once where it
- * matters: its computers are stopped and cut off by the block itself.
- */
-export async function isCloudBlockedForRequest(env: CloudDb, userId: string): Promise<boolean> {
+export async function blockEmailHash(env: CloudEnv, userId: string) {
+  if (!env.CLERK_SECRET_KEY?.trim()) return null;
+  const email = (await accountEmail(env, userId))?.trim().toLowerCase();
+  return email ? workerKeyedHash(env, "ade-cloud-block-email-v1", email) : null;
+}
+
+// Never reuse an allow decision for an IP on a different network. Avoid a Clerk
+// round trip entirely until the owner has recorded an email block.
+export async function identityBlocked(env: CloudEnv, userId: string, request: Request): Promise<boolean> {
+  const hash = await clientPrefixHash(env, request);
+  if (hash && await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? limit 1").bind(hash).first()) return true;
+  if (!env.CLERK_SECRET_KEY || !await env.DB.prepare("select 1 from cloud_blocks where email_hash is not null limit 1").first()) return false;
+  const email = await blockEmailHash(env, userId);
+  return !!email && !!await env.DB.prepare("select 1 from cloud_blocks where email_hash = ? limit 1").bind(email).first();
+}
+
+export async function isCloudBlockedForRequest(env: CloudEnv, userId: string, request?: Request): Promise<boolean> {
+  if (request && await identityBlocked(env, userId, request)) return true;
   const now = Date.now();
   if ((notBlockedUntil.get(userId) ?? 0) > now) return false;
   const blocked = await isCloudBlocked(env, userId);

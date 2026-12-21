@@ -1,0 +1,76 @@
+import { readAccountProjectsCursor, readProject, switchHostedProjectToGithub } from "../accountProjects/store";
+import { fail, json } from "../cloud/http";
+import type { CloudEnv } from "../cloud/store";
+import { GRACE_MS, type HostedAction, type PublishMove } from "./contract";
+import { ownedMachine } from "./tokens";
+
+const conflict = () => fail("publish_conflict", "This move changed. Refresh the project before retrying.", 409);
+type Move = PublishMove & { targetRepoId: number | null; frozenAt: number | null };
+
+export async function latestMove(env: CloudEnv, userId: string, id: string) {
+  const move = await env.DB.prepare(`select move_id as moveId, state, target_owner as targetOwner, target_name as targetName,
+    target_private as targetPrivate, target_github_repo_id as targetRepoId, frozen_at as frozenAt
+    from daex_hosted_repo_publish_moves where user_id = ? and project_id = ?
+    order by created_at desc, rowid desc limit 1`).bind(userId, id).first<Move>();
+  return move ? { ...move, targetPrivate: !!move.targetPrivate } : null;
+}
+
+export async function publishMove(env: CloudEnv, request: Request, userId: string, id: string, action: HostedAction,
+  body: Record<string, unknown>, now: number, local: boolean) {
+  const db = env.DB;
+  if (action === "publish/start") {
+    const { targetOwner, targetName, targetPrivate = true } = body;
+    if (typeof targetOwner !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(targetOwner)
+      || typeof targetName !== "string" || !/^[A-Za-z0-9_.-]{1,100}$/.test(targetName) || /^\.{1,2}$/.test(targetName)
+      || typeof targetPrivate !== "boolean") return fail("bad_request", "Choose a GitHub owner and repository name.", 400);
+    await db.prepare(`insert or ignore into daex_hosted_repo_publish_moves
+      (move_id, project_id, user_id, state, target_owner, target_name, target_private, created_at, updated_at)
+      select ?, id, user_id, 'checking', ?,?,?,?,? from account_projects p where id = ? and user_id = ?
+      and (host = 'local' or (host = 'daex' and exists(select 1 from daex_hosted_repos r where r.project_id = p.id and r.state = 'active')))`)
+      .bind(crypto.randomUUID(), targetOwner, targetName, Number(targetPrivate), now, now, id, userId).run();
+    const move = await latestMove(env, userId, id);
+    return move && move.targetOwner === targetOwner && move.targetName === targetName && move.targetPrivate === targetPrivate
+      && ["checking", "frozen"].includes(move.state) ? json(move) : conflict();
+  }
+  const move = await latestMove(env, userId, id);
+  if (!move || move.moveId !== body.moveId) return conflict();
+  const { moveId } = move;
+  if (action === "publish/confirm-computer") {
+    const machine = await ownedMachine(env, userId, request, body.machineKey);
+    if (!machine || move.state !== "switched") return conflict();
+    await db.prepare(`update daex_hosted_repo_publish_moves
+      set computers_confirmed_json = json_insert(computers_confirmed_json, '$[#]', ?), updated_at = ?
+      where move_id = ? and user_id = ? and not exists(select 1 from json_each(computers_confirmed_json) where value = ?)`)
+      .bind(machine, now, moveId, userId, machine).run();
+    return json({ ok: true });
+  }
+  if (action === "publish/switch") {
+    const repoId = body.targetRepoId ?? body.targetGithubRepoId ?? body.repoId;
+    const refs = body.verifiedRefs ?? {};
+    if (typeof repoId !== "number" || !Number.isSafeInteger(repoId) || repoId <= 0
+      || !refs || typeof refs !== "object" || Array.isArray(refs)
+      || Object.entries(refs).some(([key, value]) => !/^refs\/(heads|tags)\/[^\s\0]+$/.test(key) || typeof value !== "string" || !/^[a-f0-9]{40}$/.test(value))) {
+      return fail("bad_request", "Supply the published GitHub repository id and verified refs.", 400);
+    }
+    if (move.state === "switched" ? move.targetRepoId !== repoId :
+      move.state !== "frozen" || !await switchHostedProjectToGithub(db, userId, id, moveId,
+        { owner: move.targetOwner, name: move.targetName, repoId, refs: JSON.stringify(refs) }, now, now + GRACE_MS)) return conflict();
+    return json({ moveId, state: "switched", project: await readProject(db, userId, id), cursor: await readAccountProjectsCursor(db, userId) });
+  }
+  const freeze = action === "publish/freeze";
+  const state = freeze ? "frozen" : "aborted";
+  if (move.state === state) return json(move);
+  if (move.state === "switched" || move.state === "aborted") return conflict();
+  // Both sides depend on the same conditional transition. No stale abort can thaw a later move.
+  const [result] = await db.batch([
+    db.prepare(`update daex_hosted_repo_publish_moves set state = ?, frozen_at = ?, updated_at = ?
+      where move_id = ? and user_id = ? and state = ? and (? or exists(select 1 from daex_hosted_repos
+        where project_id = ? and hard_locked_at is null and state = ?
+          and not exists(select 1 from daex_hosted_pushes where project_id = ? and expires_at > ?)))`)
+      .bind(state, freeze ? now : null, now, moveId, userId, move.state, Number(local), id, move.state === "checking" ? "active" : "frozen_for_publish", id, now),
+    db.prepare(`update daex_hosted_repos set state = ?, frozen_at = ?, updated_at = ? where project_id = ? and changes() = 1`)
+      .bind(freeze ? "frozen_for_publish" : "active", freeze ? now : null, now, id),
+    ...(freeze ? [db.prepare("update daex_git_tokens set revoked_at = ? where project_id = ? and scope = 'write' and revoked_at is null and changes() = 1").bind(now, id)] : []),
+  ]);
+  return result.meta.changes ? json(await latestMove(env, userId, id)) : conflict();
+}

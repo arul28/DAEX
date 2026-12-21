@@ -1724,6 +1724,9 @@ import {
   buildAdeRuntimeSocketEnv,
   type AdeSessionActivityTarget,
 } from "../../../shared/adeCliGuidance";
+import { resolveCodeHostKindForCwd } from "../ai/tools/systemPrompt";
+import { createDaexAutoSaveService } from "../git/daexAutoSaveService";
+import { hostname } from "node:os";
 import {
   adePromptAgentSkillRoots,
   agentSkillSlashCommands,
@@ -13724,7 +13727,9 @@ function buildAdeGuidanceForLane(
   session?: Pick<AgentChatSession, "id" | "orchestrationParentSessionId" | "spawnKind">,
   opts?: SpawnSelfReportGuidanceOpts,
 ): string {
-  const base = buildAdeCliAgentGuidance(adePromptAgentSkillRoots({ cwd: laneWorktreePath }));
+  const base = buildAdeCliAgentGuidance(adePromptAgentSkillRoots({ cwd: laneWorktreePath }), {
+    codeHostKind: resolveCodeHostKindForCwd(laneWorktreePath),
+  });
   return [base, describeAdeCloudComputer(), buildAdeSessionLineageGuidance(session, opts)].filter(Boolean).join("\n");
 }
 
@@ -14882,7 +14887,7 @@ export function createAgentChatService(args: {
   botHost?: BotHostPort | null;
   linearIssueTracker?: IssueTracker | null;
   /** `detectRepo` and `apiRequest` list the repository's people for the @ menu. */
-  githubService?: (Pick<GithubService, "getIssue" | "getStatus"> & Partial<Pick<GithubService, "detectRepo" | "apiRequest">>) | null;
+  githubService?: (Pick<GithubService, "getIssue" | "getStatus"> & Partial<Pick<GithubService, "detectRepo" | "apiRequest" | "setOnPublishedToGithub">>) | null;
   jiraService?: Pick<ReturnType<typeof createJiraService>, "getConnectionStatus" | "getIssue"> | null;
   /** The brain's one tracker layer; built from the three services above when absent. */
   issueTrackerService?: Pick<IssueTrackerService, "isConnected" | "get"> | null;
@@ -17397,6 +17402,32 @@ export function createAgentChatService(args: {
   let computerUseArtifactBrokerRef = computerUseArtifactBrokerService ?? null;
 
   const layout = resolveAdeLayout(projectRoot);
+  const daexAutoSave = createDaexAutoSaveService({ logger });
+  const daexAutoSaveMachineKey = (process.env.ADE_MACHINE_KEY?.trim() || hostname().replace(/[^A-Za-z0-9_.-]/g, "-") || "local").slice(0, 64);
+  const triggerDaexAutoSaveForLane = (laneId: string | null | undefined, reason: string): void => {
+    const cleanLaneId = laneId?.trim();
+    if (!cleanLaneId) return;
+    const worktreePath = laneService.getLaneWorktreePath?.(cleanLaneId);
+    if (!worktreePath) return;
+    const laneMeta = typeof laneService.getLaneBaseAndBranch === "function"
+      ? (() => { try { return laneService.getLaneBaseAndBranch(cleanLaneId); } catch { return null; } })()
+      : null;
+    void daexAutoSave.saveLaneSnapshot({
+      worktreePath,
+      laneId: cleanLaneId,
+      machineKey: daexAutoSaveMachineKey,
+      branchName: laneMeta?.branchRef ?? null,
+      defaultBranch: laneService.getCompareBase?.(cleanLaneId) ?? "main",
+      reason,
+    }).catch(() => undefined);
+  };
+  githubService?.setOnPublishedToGithub?.((published) => {
+    const note = `This project is now on GitHub at ${published.fullName}. Earlier storage instructions no longer apply; you can now use \`daex prs create\`.`;
+    for (const managed of managedSessions.values()) {
+      if (managed.session.surface === "personal" || managed.session.archivedAt) continue;
+      queueNoteForNextTurn(managed, note);
+    }
+  });
   const ctoProofScratchDir = path.join(layout.tmpDir, "cto-proof");
   const chatSessionsDir = layout.chatSessionsDir;
   const chatTranscriptsDir = layout.chatTranscriptsDir;
@@ -32546,6 +32577,16 @@ export function createAgentChatService(args: {
       if (liveEvent.type === "user_message") chatSendTiming.mark(managed.session.id, "userMessageCommitted");
       else if (liveEvent.type === "text") chatSendTiming.mark(managed.session.id, "firstTextCommitted");
       else if (liveEvent.type === "done") chatSendTiming.finishTurn(managed.session.id);
+    }
+    if (managed.session.surface !== "personal" && managed.session.laneId) {
+      if (liveEvent.type === "status" && liveEvent.turnStatus === "started") {
+        daexAutoSave.startPeriodicAutoSave(managed.session.laneId, () => {
+          triggerDaexAutoSaveForLane(managed.session.laneId, "periodic_10m");
+        });
+      } else if (liveEvent.type === "done" || liveEvent.type === "error") {
+        daexAutoSave.stopPeriodicAutoSave(managed.session.laneId);
+        triggerDaexAutoSaveForLane(managed.session.laneId, liveEvent.type === "done" ? "turn_end" : "turn_error");
+      }
     }
 
     const collector = sessionTurnCollectors.get(managed.session.id);
@@ -108142,7 +108183,9 @@ ${schedule.prompt}`
     const preview = { session, laneWorktreePath };
     const cwd = laneWorktreePath;
     const skillRoots = adePromptAgentSkillRoots({ cwd });
-    const cliGuidance = buildAdeCliAgentGuidance(skillRoots);
+    const cliGuidance = buildAdeCliAgentGuidance(skillRoots, {
+      codeHostKind: resolveCodeHostKindForCwd(cwd),
+    });
     const lineage = buildAdeSessionLineageGuidance(session, spawnSelfReportOpts(session));
     const harnessArgs = {
       cwd,
@@ -109166,6 +109209,16 @@ ${schedule.prompt}`
     queueAgentNote(args: { sessionId: string; note: string }): void {
       if (!args.note?.trim()) return;
       queueNoteForNextTurn(ensureManagedSession(args.sessionId), args.note);
+    },
+    /** Queue a mid-chat transition note on every active project chat when published to GitHub. */
+    notifyProjectPublishedToGithub(fullName: string): void {
+      const clean = fullName.trim();
+      if (!clean) return;
+      const note = `This project is now on GitHub at ${clean}. Earlier storage instructions no longer apply; you can now use \`daex prs create\`.`;
+      for (const managed of managedSessions.values()) {
+        if (managed.session.surface === "personal" || managed.session.archivedAt) continue;
+        queueNoteForNextTurn(managed, note);
+      }
     },
     getSessionIdentityKey,
     getSessionSideChatParentId,

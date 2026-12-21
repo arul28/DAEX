@@ -494,6 +494,12 @@ import {
   getSharedAccountDirectoryBaseUrl,
   registerAccountConfigProjectRoot,
 } from "./services/account/sharedAccountAuthService";
+import {
+  createDaexGitTokenClient,
+  setDefaultDaexGitTokenClient,
+} from "../../desktop/src/main/services/codeHosts/daexGitTokenClient";
+import { setDaexGitTokenAnswer } from "../../desktop/src/main/services/github/githubShellShim";
+import { resolveAccountProjectIdByDaexSlug } from "./services/projects/accountProjectSync";
 import { attachSharedModelRouter, createModelRouterService } from "../../desktop/src/main/services/router/modelRouterService";
 import { createModelRegistryStore, createWorkerRegistryFetcher } from "../../desktop/src/main/services/router/modelRegistryStore";
 import { createTeardownStack, type RuntimeDisposeReason } from "./services/runtime/startupTeardown";
@@ -1888,6 +1894,30 @@ export async function createAdeRuntime(args: {
     const getAccountAccessToken = (
       options?: Parameters<typeof getSignedInAccountAccessToken>[1],
     ) => getSignedInAccountAccessToken(accountAuthService, options);
+    const daexGitTokenClient = createDaexGitTokenClient({
+      getAccountAccessToken,
+      getAccountDirectoryBaseUrl: () => {
+        try {
+          return getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+        } catch {
+          return null;
+        }
+      },
+      logger,
+    });
+    setDefaultDaexGitTokenClient(daexGitTokenClient);
+    setDaexGitTokenAnswer(async (slug, { scope, isGuest }) => {
+      if (isGuest) return null;
+      const userId = accountAuthService.getStatus().signedIn ? accountAuthService.getStatus().userId?.trim() || null : null;
+      const projectId = resolveAccountProjectIdByDaexSlug(accountStoreAdeDir, userId, slug);
+      if (!projectId) return null;
+      const result = await daexGitTokenClient.getToken(projectId, scope, { slug });
+      return result?.token ?? null;
+    });
+    const stopDaexSignOut = accountAuthService.onSignedOut?.(() => {
+      daexGitTokenClient.clear();
+    });
+    if (stopDaexSignOut) teardown.push(stopDaexSignOut);
     // A dev brain runs with sync off, so it has no account stores and cannot
     // test anything saved to the account (MCP servers, the vault).
     // ADE_DEV_ACCOUNT_STORES=1 opens the two stores alone, in a folder of

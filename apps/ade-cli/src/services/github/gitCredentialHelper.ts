@@ -28,11 +28,27 @@ import os from "node:os";
 import path from "node:path";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { ADE_CLI_COMMAND_NAMES } from "../../../../desktop/src/shared/cliCommandNames";
+import { DAEX_GIT_HOSTS, DAEX_SLUG_PATTERN } from "../../../../desktop/src/shared/codeHost";
 import type { GitTransportMissingReason } from "../../../../desktop/src/shared/github/githubAppGrant";
 
 export const ADE_GIT_CREDENTIAL_HELPER_KEY = "credential.https://github.com.helper";
 const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const ADE_GIT_CREDENTIAL_HELPER_VALUE_PATTERN = /^!['"]?(.+?)['"]?\s+git\s+credential\s*$/;
+const DAEX_CREDENTIAL_PATH_PATTERN = /^\/?p\/([a-z0-9]{24})(?:\.git)?(?:\/.*)?$/i;
+
+/** Local `.git/config` keys required for DAEX-hosted repositories on all platforms. */
+export function daexGitCredentialConfigKeys(gitHost: string): {
+  useHttpPathKey: string;
+  interactiveKey: string;
+  helperKey: string;
+} {
+  const cleanHost = gitHost.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  return {
+    useHttpPathKey: `credential.https://${cleanHost}.useHttpPath`,
+    interactiveKey: `credential.https://${cleanHost}.interactive`,
+    helperKey: `credential.https://${cleanHost}.helper`,
+  };
+}
 
 /**
  * The launcher an ADE Cloud computer's clone records. First the ADE this
@@ -46,26 +62,61 @@ export function cloudAdeLauncherPath(
   adeHome: string,
   isExecutable: (file: string) => boolean = isExecutableFile,
   runningExecutable: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
 ): string | null {
-  const running = (ADE_CLI_COMMAND_NAMES as readonly string[]).includes(path.posix.basename(runningExecutable)) ? runningExecutable : null;
-  for (const candidate of [running, path.posix.join(adeHome, "bin", "ade"), "/usr/local/bin/ade"]) {
+  const runningBase = path.posix
+    .basename(runningExecutable.replace(/\\/g, "/"))
+    .replace(/\.(?:exe|cmd|ps1)$/i, "")
+    .toLowerCase();
+  const running = (ADE_CLI_COMMAND_NAMES as readonly string[]).includes(runningBase) ? runningExecutable : null;
+  const candidates = platform === "win32"
+    ? [
+      running,
+      path.win32.join(adeHome, "bin", "daex.exe"),
+      path.win32.join(adeHome, "bin", "ade.exe"),
+      path.win32.join(adeHome, "bin", "daex.cmd"),
+      path.win32.join(adeHome, "bin", "ade.cmd"),
+    ]
+    : [
+      running,
+      path.posix.join(adeHome, "bin", "daex"),
+      path.posix.join(adeHome, "bin", "ade"),
+      "/usr/local/bin/daex",
+      "/usr/local/bin/ade",
+    ];
+  for (const candidate of candidates) {
     if (candidate && isExecutable(candidate)) return candidate;
   }
   return null;
 }
 
+/** Resolve the best local `daex` / `ade` launcher on any platform (macOS, Windows, Linux, Cloud). */
+export function resolveDaexCredentialLauncherPath(
+  adeHome: string,
+  isExecutable: (file: string) => boolean = isExecutableFile,
+  runningExecutable: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  return cloudAdeLauncherPath(adeHome, isExecutable, runningExecutable, platform);
+}
+
 function isExecutableFile(file: string): boolean {
   try {
-    fs.accessSync(file, fs.constants.X_OK);
+    if (process.platform !== "win32") fs.accessSync(file, fs.constants.X_OK);
     return fs.statSync(file).isFile();
   } catch {
     return false;
   }
 }
 
-/** The helper value for a launcher: `!'<path>' git credential`, quoted for `sh`. */
+/**
+ * The helper value for a launcher: `!'<path>' git credential`, quoted for `sh`.
+ * On Windows, Git executes `!` helpers via bundled `sh.exe` (MSYS2/Git Bash), so
+ * backslashes are converted to forward slashes before single-quoting.
+ */
 export function adeGitCredentialHelperValue(launcher: string): string {
-  return `!'${launcher.replace(/'/g, `'\\''`)}' git credential`;
+  const normalized = launcher.replace(/\\/g, "/");
+  return `!'${normalized.replace(/'/g, `'\\''`)}' git credential`;
 }
 
 /**
@@ -94,6 +145,21 @@ function parseGitCredentialRequest(text: string): Record<string, string> {
 function isGithubHttpsRequest(fields: Record<string, string>): boolean {
   if ((fields.protocol ?? "https") !== "https") return false;
   return (fields.host ?? "").toLowerCase() === "github.com";
+}
+
+function isDaexHttpsRequest(fields: Record<string, string>, extraDaexHosts?: readonly string[]): boolean {
+  if ((fields.protocol ?? "https") !== "https") return false;
+  const host = (fields.host ?? "").trim().toLowerCase().replace(/:\d+$/, "");
+  if (!host) return false;
+  if (DAEX_GIT_HOSTS.has(host)) return true;
+  return Boolean(extraDaexHosts?.some((candidate) => candidate.trim().toLowerCase().replace(/:\d+$/, "") === host));
+}
+
+/** Extract the 24-character DAEX repository slug from git's `path=p/<slug>.git` field, or null. */
+export function daexSlugFromCredentialPath(credentialPath: string | undefined): string | null {
+  const match = DAEX_CREDENTIAL_PATH_PATTERN.exec((credentialPath ?? "").trim());
+  const slug = match?.[1]?.toLowerCase() ?? "";
+  return DAEX_SLUG_PATTERN.test(slug) ? slug : null;
 }
 
 /** GitHub owner from git's optional `path=owner/repo.git` credential field, or null. */
@@ -157,8 +223,13 @@ export async function runGitCredentialHelper(
   deps: {
     /** ADE's GitHub token for https://github.com; throws when it has none or can't read it. */
     readToken: (context: { owner: string | null }) => Promise<string | null>;
+    /** Short-lived `daex_git_v1_` token reader for DAEX Git proxy hosts (`git.ade-app.dev`). */
+    readDaexToken?: (context: { slug: string; host: string; isGuest: boolean }) => Promise<string | null>;
+    /** Optional extra DAEX git hosts (for dev/tests). */
+    extraDaexHosts?: readonly string[];
     /** Optional plain explanation of why no credential could answer (no secrets). */
     describeFailure?: (context: { owner: string | null; error: unknown }) => Promise<string | null> | string | null;
+    env?: NodeJS.ProcessEnv;
     stdin?: NodeJS.ReadableStream;
     stdout?: NodeJS.WritableStream;
     stderr?: NodeJS.WritableStream;
@@ -167,9 +238,33 @@ export async function runGitCredentialHelper(
   const stdin = deps.stdin ?? process.stdin;
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
+  const env = deps.env ?? process.env;
   const request = await readAll(stdin);
   if (operation !== "get") return 0;
   const fields = parseGitCredentialRequest(request);
+
+  if (isDaexHttpsRequest(fields, deps.extraDaexHosts)) {
+    const host = (fields.host ?? "git.ade-app.dev").trim().toLowerCase();
+    const slug = daexSlugFromCredentialPath(fields.path);
+    if (!slug) {
+      await writeAndFlush(
+        stderr,
+        `daex git credential: missing repository path; run git config credential.https://${host}.useHttpPath true\n`,
+      );
+      return 0;
+    }
+    const isGuest = env.ADE_GUEST_TURN === "1";
+    if (isGuest) return 0;
+    if (!deps.readDaexToken) return 0;
+    try {
+      const token = (await deps.readDaexToken({ slug, host, isGuest }))?.trim() ?? "";
+      if (token) await writeAndFlush(stdout, `username=x\npassword=${token}\n`);
+    } catch {
+      await writeAndFlush(stderr, `daex git credential: sign in to ${BRAND.NAME} to access this project.\n`);
+    }
+    return 0;
+  }
+
   if (!isGithubHttpsRequest(fields)) return 0;
   const owner = githubOwnerFromCredentialPath(fields.path);
   let token: string | null;

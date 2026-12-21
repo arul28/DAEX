@@ -2,6 +2,10 @@ import { GIT_ENGLISH_MESSAGES_ENV, GIT_HEADLESS_PROMPT_ENV } from "./gitReadEnv"
 import type { GitHubGitTransportStatus } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import { gitCommonDirFor, gitStdoutOrThrow, runGit, runGitOrThrow, type GitRunOptions, type GitRunResult } from "./git";
+import { codeHostCredentialGitEnv, codeHostRegistry } from "../codeHosts/codeHostRegistry";
+import { createGithubCodeHostDriver } from "../codeHosts/githubCodeHostDriver";
+import { createDaexCodeHostDriver } from "../codeHosts/daexCodeHostDriver";
+import { getDefaultDaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
 
 /**
  * Git transport sign-in for GitHub: push, fetch and pull.
@@ -34,9 +38,21 @@ export type GitTransportTokenReader = (context?: { owner?: string | null }) => P
 let registeredTokenReader: GitTransportTokenReader | null = null;
 let transportLogger: Logger | null = null;
 
+export function getRegisteredGitTransportTokenReader(): GitTransportTokenReader | null {
+  return registeredTokenReader;
+}
+
 export function setGitTransportTokenReader(reader: GitTransportTokenReader | null, logger?: Logger | null): void {
   registeredTokenReader = reader;
   if (logger !== undefined) transportLogger = logger;
+}
+
+// Register the two built-in HTTPS code host drivers once on module load.
+if (!codeHostRegistry.getDriver("github")) {
+  codeHostRegistry.register(createGithubCodeHostDriver(getRegisteredGitTransportTokenReader));
+}
+if (!codeHostRegistry.getDriver("daex")) {
+  codeHostRegistry.register(createDaexCodeHostDriver());
 }
 
 /** Fallback options: `readToken` overrides the registered reader; `null` turns the fallback off. */
@@ -165,11 +181,20 @@ type RepoTransportRecord = {
   /** The GitHub owner in origin's push and fetch URLs, for the App installation check. */
   githubPushOwner?: string | null;
   githubFetchOwner?: string | null;
+  /** Raw push and fetch URLs of origin, for host-agnostic driver dispatch. */
+  pushUrl?: string | null;
+  fetchUrl?: string | null;
   githubOriginCheckedAtMs: number;
 };
 
 const records = new Map<string, RepoTransportRecord>();
 const probesInFlight = new Map<string, Promise<GitHubGitTransportStatus | null>>();
+
+/** Clear cached remote classification for `cwd` (e.g. after Publish to GitHub rewrites `origin`). */
+export async function invalidateRepoTransportCache(cwd: string): Promise<void> {
+  const key = await repoKey(cwd);
+  records.delete(key);
+}
 
 async function repoKey(cwd: string): Promise<string> {
   return (await gitCommonDirFor(cwd).catch(() => "")) || cwd;
@@ -249,6 +274,7 @@ function targetRemoteSpec(args: string[]): string {
 type ResolvedRemoteInfo = {
   isGithubHttps: boolean;
   owner: string | null;
+  url: string | null;
 };
 
 /**
@@ -271,13 +297,17 @@ async function originIsGithubHttps(key: string, cwd: string, direction: "push" |
     // touching the network.
     runGit(["ls-remote", "--get-url", "origin"], { cwd, timeoutMs: 5_000 }),
   ]);
-  const githubOrigin = pushUrl.exitCode === 0 && isGithubHttpsRemote(pushUrl.stdout);
-  const githubFetchOrigin = fetchUrl.exitCode === 0 && isGithubHttpsRemote(fetchUrl.stdout);
+  const pushUrlText = pushUrl?.exitCode === 0 ? pushUrl.stdout.trim() : null;
+  const fetchUrlText = fetchUrl?.exitCode === 0 ? fetchUrl.stdout.trim() : null;
+  const githubOrigin = pushUrlText != null && isGithubHttpsRemote(pushUrlText);
+  const githubFetchOrigin = fetchUrlText != null && isGithubHttpsRemote(fetchUrlText);
   record(key, {
     githubOrigin,
     githubFetchOrigin,
-    githubPushOwner: githubOrigin ? githubHttpsRemoteOwner(pushUrl.stdout) : null,
-    githubFetchOwner: githubFetchOrigin ? githubHttpsRemoteOwner(fetchUrl.stdout) : null,
+    githubPushOwner: githubOrigin ? githubHttpsRemoteOwner(pushUrlText) : null,
+    githubFetchOwner: githubFetchOrigin ? githubHttpsRemoteOwner(fetchUrlText) : null,
+    pushUrl: pushUrlText,
+    fetchUrl: fetchUrlText,
     githubOriginCheckedAtMs: Date.now(),
   });
   return direction === "push" ? githubOrigin : githubFetchOrigin;
@@ -289,6 +319,11 @@ function remoteOwner(key: string, direction: "push" | "fetch"): string | null {
   return (direction === "push" ? cached?.githubPushOwner : cached?.githubFetchOwner) ?? null;
 }
 
+function remoteUrlFor(key: string, direction: "push" | "fetch"): string | null {
+  const cached = records.get(key);
+  return (direction === "push" ? cached?.pushUrl : cached?.fetchUrl) ?? null;
+}
+
 async function resolveTargetRemoteInfo(
   key: string,
   cwd: string,
@@ -297,18 +332,23 @@ async function resolveTargetRemoteInfo(
 ): Promise<ResolvedRemoteInfo> {
   if (remoteSpec === "origin") {
     const isGithubHttps = await originIsGithubHttps(key, cwd, direction);
-    return { isGithubHttps, owner: isGithubHttps ? remoteOwner(key, direction) : null };
+    return {
+      isGithubHttps,
+      owner: isGithubHttps ? remoteOwner(key, direction) : null,
+      url: remoteUrlFor(key, direction),
+    };
   }
   // Direct URL passed on the command line (e.g. `git fetch https://github.com/fork/repo.git ...`).
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(remoteSpec) || /^[^/]+@[^:]+:/.test(remoteSpec)) {
     const isGithubHttps = isGithubHttpsRemote(remoteSpec);
-    return { isGithubHttps, owner: isGithubHttps ? githubHttpsRemoteOwner(remoteSpec) : null };
+    return { isGithubHttps, owner: isGithubHttps ? githubHttpsRemoteOwner(remoteSpec) : null, url: remoteSpec };
   }
   const urlRes = direction === "push"
     ? await runGit(["remote", "get-url", "--push", "--", remoteSpec], { cwd, timeoutMs: 5_000 })
     : await runGit(["ls-remote", "--get-url", "--", remoteSpec], { cwd, timeoutMs: 5_000 });
-  const isGithubHttps = urlRes.exitCode === 0 && isGithubHttpsRemote(urlRes.stdout);
-  return { isGithubHttps, owner: isGithubHttps ? githubHttpsRemoteOwner(urlRes.stdout) : null };
+  const urlText = urlRes?.exitCode === 0 ? urlRes.stdout.trim() : null;
+  const isGithubHttps = urlText != null && isGithubHttpsRemote(urlText);
+  return { isGithubHttps, owner: isGithubHttps ? githubHttpsRemoteOwner(urlText) : null, url: urlText };
 }
 
 async function readTokenSafely(readToken: GitTransportTokenReader, owner: string | null = null): Promise<string> {
@@ -342,11 +382,35 @@ export async function runGitWithGithubAuthFallback(
   const { readToken: explicitReader, ...callerOpts } = opts;
   const runOpts = withEnglishGitMessages(callerOpts);
   const readToken = explicitReader === undefined ? registeredTokenReader : explicitReader;
-  if (!readToken) return await runGit(args, runOpts);
+  if (!readToken && !getDefaultDaexGitTokenClient()) return await runGit(args, runOpts);
   const key = await repoKey(runOpts.cwd);
   const direction = commandDirection(args);
   const remoteSpec = targetRemoteSpec(args);
   const targetRemote = await resolveTargetRemoteInfo(key, runOpts.cwd, direction, remoteSpec);
+
+  // Delegate DAEX-hosted HTTPS remotes strictly to the DAEX transport driver
+  // (never sending GitHub tokens to non-GitHub hosts).
+  const resolvedHost = targetRemote.url ? codeHostRegistry.resolveForUrl(targetRemote.url) : null;
+  if (resolvedHost && resolvedHost.driver.kind === "daex") {
+    const scope = direction === "push" ? "write" : "read";
+    const credential = await resolvedHost.driver.getGitCredential(resolvedHost.ref, scope);
+    if (!credential) return await runGit(args, runOpts);
+    const withDaexEnv = (base: GitRunOptions, cred: typeof credential): GitRunOptions => ({
+      ...base,
+      env: { ...(base.env ?? {}), ...codeHostCredentialGitEnv(cred) },
+    });
+    const firstAttempt = await runGit(args, withDaexEnv(runOpts, credential));
+    if (firstAttempt.exitCode !== 0 && !firstAttempt.timedOut && !firstAttempt.cancelled && isGitAuthFailure(resultOutput(firstAttempt))) {
+      resolvedHost.driver.invalidateCredential?.(resolvedHost.ref, scope);
+      const refreshed = await resolvedHost.driver.getGitCredential(resolvedHost.ref, scope);
+      if (refreshed && refreshed.password !== credential.password) {
+        return await runGit(args, withDaexEnv(runOpts, refreshed));
+      }
+    }
+    return firstAttempt;
+  }
+
+  if (!readToken) return await runGit(args, runOpts);
   if (!targetRemote.isGithubHttps) return await runGit(args, runOpts);
 
   // One deadline for the whole call: a retry gets only the time the earlier
@@ -430,7 +494,7 @@ export async function runGitWithGithubAuthFallbackOrThrow(
 ): Promise<string> {
   const { readToken: explicitReader, ...callerOpts } = opts;
   const runOpts = withEnglishGitMessages(callerOpts);
-  if ((explicitReader === undefined ? registeredTokenReader : explicitReader) == null) {
+  if ((explicitReader === undefined ? registeredTokenReader : explicitReader) == null && !getDefaultDaexGitTokenClient()) {
     return await runGitOrThrow(args, runOpts);
   }
   return gitStdoutOrThrow(await runGitWithGithubAuthFallback(args, opts), args, runOpts);

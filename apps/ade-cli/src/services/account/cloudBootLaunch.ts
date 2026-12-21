@@ -498,9 +498,24 @@ function reportShapeOf(phase: ChatLaunchPhase, stages: CloudLaunchStage[]): stri
  * Cloud lane starts. A name from the prompt (`autoName`) is renamed with the AI
  * name, the lane and its branch, as a lane on the person's own computer is.
  */
+/** Checkout mode requested by a Cloud boot launch (`new-lane` default, or `primary` for main checkout). */
+export type CloudBootCheckoutMode = "new-lane" | "primary";
+
+function cloudCheckoutModeOf(request: CloudServerLaunchRequest): CloudBootCheckoutMode {
+  const laneRaw = (request.lane as Record<string, unknown> | undefined)?.checkoutMode;
+  const launchRaw = request.launch && typeof request.launch === "object"
+    ? (request.launch as Record<string, unknown>).checkoutMode
+    : undefined;
+  const mode = laneRaw ?? launchRaw;
+  return mode === "primary" ? "primary" : "new-lane";
+}
+
 function laneConfigOf(request: CloudServerLaunchRequest): ChatLaunchLaneConfig {
   // The app's pick for the lane's color; none (an older app, the web): the lane service picks one from the lane id.
   const color = cloudLaneColorOf(request.lane.color);
+  if (cloudCheckoutModeOf(request) === "primary") {
+    return { mode: "primary", ...(color ? { color } : {}) };
+  }
   if (request.lane.existingBranch) return { mode: "existing", branchRef: request.lane.existingBranch, ...(color ? { color } : {}) };
   return {
     mode: "new",
@@ -540,9 +555,11 @@ function launchPayloadOf(
     ? {
         ...baseLane,
         mode: facts.mode,
-        ...(facts.mode === "existing"
-          ? { branchRef: facts.branchRef, start: null }
-          : { start: { ...(baseLane.start && typeof baseLane.start === "object" ? baseLane.start : {}), ...facts.start } }),
+        ...(facts.mode === "primary"
+          ? { branchRef: null, start: null }
+          : facts.mode === "existing"
+            ? { branchRef: facts.branchRef, start: null }
+            : { start: { ...(baseLane.start && typeof baseLane.start === "object" ? baseLane.start : {}), ...facts.start } }),
         ...(facts.autoName ? { autoName: true } : { autoName: undefined }),
         ...(facts.color ? { color: facts.color } : {}),
       }

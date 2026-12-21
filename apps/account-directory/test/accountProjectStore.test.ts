@@ -7,9 +7,7 @@
  * The fake D1 in `./fakeD1` does not model these tables, so it cannot run the
  * race and merge logic under test here.
  */
-import fs from "node:fs";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { openMigratedMemoryDb } from "./sqliteD1";
 import { describe, expect, it } from "vitest";
 import {
   addProject,
@@ -26,13 +24,7 @@ type SqliteEngine = {
   prepare(sql: string): { all(...params: unknown[]): unknown[]; run(...params: unknown[]): unknown };
 };
 
-// Loaded through require: this Vitest version does not resolve the `node:sqlite` import itself.
-const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string) => SqliteEngine;
-};
-
 const USER = "user-a";
-const MIGRATION = fileURLToPath(new URL("../migrations/0028_account_projects.sql", import.meta.url));
 
 class SqliteStatement {
   private params: unknown[] = [];
@@ -73,13 +65,7 @@ class SqliteStatement {
 
 /** D1's `batch`: one transaction. A failing statement rolls the whole batch back and throws. */
 class SqliteD1 {
-  readonly engine = new DatabaseSync(":memory:");
-
-  constructor() {
-    this.engine.exec(MIGRATION_SQL);
-    // Stands in for the `machines` table of the earlier migrations: the columns the copy reads join on.
-    this.engine.exec("create table machines (user_id text not null, machine_key text not null, primary key (user_id, machine_key))");
-  }
+  readonly engine = openMigratedMemoryDb();
 
   prepare(sql: string): SqliteStatement {
     return new SqliteStatement(this.engine, sql);
@@ -104,11 +90,9 @@ class SqliteD1 {
   beforeNextBatch: (() => void) | null = null;
 
   addMachine(userId: string, machineKey: string): void {
-    this.engine.prepare("insert into machines (user_id, machine_key) values (?, ?)").run(userId, machineKey);
+    this.engine.prepare("insert into machines (user_id, machine_key, name, created_at, last_seen_at) values (?, ?, 'test', 0, 0)").run(userId, machineKey);
   }
 }
-
-const MIGRATION_SQL = fs.readFileSync(MIGRATION, "utf8");
 
 /** The D1 binding the store receives. */
 function openDb(): SqliteD1 {

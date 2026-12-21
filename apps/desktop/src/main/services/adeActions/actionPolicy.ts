@@ -1003,6 +1003,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setComputerBranchNames",
     "switchBranch",
     "unarchive",
+    "finish",
+    "undoFinish",
     "unlinkLinearIssues",
     "updateAppearance",
   ],
@@ -1579,6 +1581,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // types the key, and the host saves it. `status` reports connected or not,
   // never a credential. Neither is secret-bearing.
   integration_connect: ["request", "status"],
+  // `request` raises the in-chat Publish to GitHub card for DAEX-hosted or local-only projects.
+  project_publish: ["request"],
   // the provider: the machine verbs. What spends money or deletes asks the
   // person first (the RPC server stamps who asks). Never the key.
   cloud: [

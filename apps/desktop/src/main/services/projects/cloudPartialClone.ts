@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CLOUD_SNAPSHOT_ENV, SNAPSHOT_LOCKFILE_NAMES } from "../../../../../account-directory/src/cloud/contract";
+import { supportsPartialClone } from "../../../shared/codeHost";
 import type { LaneEnvInitConfig } from "../../../shared/types/config";
 import { resolveSetupScriptConfig } from "../lanes/setupScriptConfig";
 import { gitCommandError, resolveGitExecutable, runGit } from "../git/git";
@@ -43,10 +44,21 @@ const PARTIAL_CLONE_FLAGS = [PARTIAL_CLONE_FILTER, "--single-branch", "--no-tags
  * time (still incomplete after 300 s, against 35 s for a blobless copy), and
  * so would every diff and merge-tree DAEX runs before the history fill ends.
  */
-export function cloneArgsFor(args: { url: string; rootPath: string; partialClone: boolean; credentialLauncher: string | null }): string[] {
-  const partial = args.partialClone && args.credentialLauncher !== null;
+export function cloneArgsFor(args: {
+  url: string;
+  rootPath: string;
+  partialClone: boolean;
+  credentialLauncher: string | null;
+  platform?: NodeJS.Platform;
+}): string[] {
+  const partial = args.partialClone
+    && args.credentialLauncher !== null
+    && supportsPartialClone(args.url);
+  const winLongPaths = (args.platform ?? process.platform) === "win32"
+    ? ["-c", "core.longpaths=true"]
+    : [];
   // `--` so a URL that starts with "-" cannot be read as a git option.
-  return ["clone", ...(partial ? [...PARTIAL_CLONE_FLAGS] : []), "--", args.url, args.rootPath];
+  return ["clone", ...winLongPaths, ...(partial ? [...PARTIAL_CLONE_FLAGS] : []), "--", args.url, args.rootPath];
 }
 
 /**

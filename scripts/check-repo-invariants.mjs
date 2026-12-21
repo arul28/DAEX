@@ -1087,6 +1087,7 @@ export function checkApplePlanWriterPublicKeys(root = DEFAULT_ROOT) {
   return errors;
 }
 
+<<<<<<< HEAD
 const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEWidgets"];
 
 /**
@@ -1142,6 +1143,35 @@ export function checkMachineWipeListsMirror(root = DEFAULT_ROOT) {
     const actual = strings(swiftBody);
     if (JSON.stringify(expected) !== JSON.stringify(actual)) {
       errors.push(`${MACHINE_WIPE_IOS_REL}: SettingsMachineWipeSheet.${swiftName} must match ${tsName} in ${MACHINE_WIPE_DESKTOP_REL} line for line.`);
+=======
+const SECRET_REDACTION_TOKEN_FILES = [
+  "apps/desktop/src/shared/secretTokenShapes.ts",
+  "apps/account-directory/src/sentryScrub.ts",
+  "apps/push-relay/src/sentryScrub.ts",
+  "apps/tunnel-relay/src/sentryScrub.ts",
+  "apps/webhook-relay/src/sentryScrub.ts",
+];
+
+/**
+ * DAEX account session tokens (`art_v1_`/`art_v2_`) and hosted-git tokens
+ * (`daex_git_v...`) must be redacted both in the desktop/CLI shared redactor
+ * and in every Cloudflare Worker's Sentry scrubber.
+ */
+export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const rel of SECRET_REDACTION_TOKEN_FILES) {
+    const abs = path.join(root, rel);
+    if (!fs.existsSync(abs)) {
+      errors.push(`${rel}: expected secret redaction file is missing.`);
+      continue;
+    }
+    const src = fs.readFileSync(abs, "utf8");
+    if (!/art_v\[12\]|art_v1_/.test(src)) {
+      errors.push(`${rel}: must redact Cloudflare Artifacts tokens (art_v[12]_).`);
+    }
+    if (!/daex_git_v/.test(src)) {
+      errors.push(`${rel}: must redact DAEX hosted-git tokens (daex_git_v).`);
+>>>>>>> 24b2d01fc (feat(cloud,git,cli): add Artifacts git proxy, /day backstop, codeHost, safe merge, and account surveys)
     }
   }
   return errors;
@@ -1166,8 +1196,12 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkDeviceKeyRefusalText(root),
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
+<<<<<<< HEAD
     ...checkIosNoConfirmationDialogs(root),
     ...checkMachineWipeListsMirror(root),
+=======
+    ...checkDaexSecretTokenRedaction(root),
+>>>>>>> 24b2d01fc (feat(cloud,git,cli): add Artifacts git proxy, /day backstop, codeHost, safe merge, and account surveys)
   ];
 }
 

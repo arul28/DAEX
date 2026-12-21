@@ -1,3 +1,5 @@
+import { isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
+import { spendStatements, evaluateUnverifiedSpendBackstop } from "./unverifiedBackstop";
 /**
  * The ADE Cloud iPhone: an iOS Simulator on NoMac or on Revyl, one per ADE
  * account.
@@ -47,7 +49,6 @@ import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { captureCloudPhone, type CloudWaitUntil } from "./analytics";
 import { freeCapRefuses } from "./costReport";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
-import { settleFreePlanGithub } from "./freePlanGithub";
 import { payPromoQuietly } from "./promoCodes";
 import {
   CLOUD_DELETED_ACCOUNT_PREFIX,
@@ -337,12 +338,15 @@ async function savePhone(
       onlyLiveAccount ? 1 : 0, userId,
       enforceMaxPhones ? 1 : 0, facts.state, userId, session.id, userId,
     ),
+    ...(session.provider === "revyl" ? spendStatements(env, userId, "revyl", facts.costMicros, now, session.id,
+      { sql: "exists (select 1 from cloud_phones where user_id = ? and phone_id = ?)", binds: [userId, session.id] }) : []),
     ...phoneCreditStatements(env.DB, session.id, now),
     ...(facts.ended
       ? [env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ? and exists (select 1 from cloud_phones where phone_id = ? and user_id = ?)").bind(userId, session.id, userId)]
       : []),
     ...alongside,
   ]);
+  if (session.provider === "revyl" && facts.costMicros > 0 && free) await evaluateUnverifiedSpendBackstop(env, now);
   return (saved?.meta.changes ?? 0) > 0;
 }
 
@@ -2567,9 +2571,15 @@ async function unsignedIpaAllowance(
   if (!PHONE_PROVIDERS.revyl.canStart(env)) {
     return { refusal: fail("phone_unavailable", "Cloud unsigned .ipa builds aren't available right now. Build on a Mac or try again later.", 503) };
   }
-  const account = await loadAccount(env, userId, now);
+  let account = await loadAccount(env, userId, now);
   if (await freeCapRefuses(env, account, now, waitUntil)) {
     return { refusal: fail("phone_unavailable", "Cloud unsigned .ipa builds aren't available right now. Build on a Mac or try again later.", 503) };
+  }
+  if (routesAsFree(account)) {
+    if (await settleFreePlanGithub(env, account, { now, waitUntil })) account = await loadAccount(env, userId, now);
+    if (account.free_refused_at != null || account.free_github_hold != null || await isUnverifiedFreeAccount(env, account)) {
+      return { refusal: fail("phone_needs_verification", "Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings.", 403) };
+    }
   }
   const plan = planIdOf(account);
   const limitMicros = routesAsFree(account)

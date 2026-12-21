@@ -10050,6 +10050,101 @@ function buildLanePlan(args: string[]): CliPlan {
       ],
     };
   }
+  if (sub === "finish") {
+    const laneId = requireValue(
+      readLaneId(args) ?? firstPositional(args) ?? (process.env.ADE_LANE_ID?.trim() || null),
+      "laneId",
+    );
+    const commitMessage = readValue(args, ["--commit-message", "--message", "-m"]);
+    const autoCommit = readFlag(args, ["--auto-commit"]);
+    return {
+      kind: "execute",
+      label: "lane finish",
+      steps: [
+        actionStep(
+          "result",
+          "lane",
+          "finish",
+          collectGenericObjectArgs(args, {
+            laneId,
+            ...(commitMessage ? { commitMessage } : {}),
+            ...(autoCommit ? { autoCommit: true } : {}),
+          }),
+        ),
+      ],
+      shapeResult: (values) => unwrapActionEnvelope(values.result),
+      exitCodeFromResult: (result) => {
+        if (!isRecord(result)) return 1;
+        const status = asString(result.status);
+        if (status === "merged" || status === "already_merged") return 0;
+        if (status === "conflict") return 2;
+        if (status === "uncommitted_changes") return 3;
+        return 1;
+      },
+      formatText: (result) => {
+        if (!isRecord(result)) return JSON.stringify(result);
+        const status = asString(result.status) ?? "unknown";
+        if (status === "merged") {
+          const sha = asString(result.mergeCommitSha)?.slice(0, 12) ?? "";
+          const base = asString(result.baseBranch) ?? "main";
+          const note = asString(result.note);
+          return [`Merged lane into ${base}${sha ? ` (${sha})` : ""}.`, ...(note ? [note] : [])].join("\n");
+        }
+        if (status === "already_merged") {
+          return asString(result.note) ?? "Lane is already merged into the base branch.";
+        }
+        if (status === "conflict") {
+          const files = Array.isArray(result.conflictFiles) ? result.conflictFiles.map(String) : [];
+          return [
+            asString(result.message) ?? "Merge conflict detected.",
+            ...(files.length > 0 ? [`Conflicting files:\n${files.map((f) => `  - ${f}`).join("\n")}`] : []),
+          ].join("\n");
+        }
+        return asString(result.message) ?? asString(result.note) ?? JSON.stringify(result);
+      },
+    };
+  }
+  if (sub === "undo-finish" || sub === "undo") {
+    const laneId = requireValue(
+      readLaneId(args) ?? firstPositional(args) ?? (process.env.ADE_LANE_ID?.trim() || null),
+      "laneId",
+    );
+    const mergeCommitSha = readValue(args, ["--merge-commit", "--commit", "--sha"]);
+    return {
+      kind: "execute",
+      label: "lane undo-finish",
+      steps: [
+        actionStep(
+          "result",
+          "lane",
+          "undoFinish",
+          collectGenericObjectArgs(args, {
+            laneId,
+            ...(mergeCommitSha ? { mergeCommitSha } : {}),
+          }),
+        ),
+      ],
+      shapeResult: (values) => unwrapActionEnvelope(values.result),
+      exitCodeFromResult: (result) => {
+        if (!isRecord(result)) return 1;
+        const status = asString(result.status);
+        if (status === "reverted") return 0;
+        if (status === "conflict") return 2;
+        return 1;
+      },
+      formatText: (result) => {
+        if (!isRecord(result)) return JSON.stringify(result);
+        const status = asString(result.status) ?? "unknown";
+        if (status === "reverted") {
+          const sha = asString(result.revertCommitSha)?.slice(0, 12) ?? "";
+          const base = asString(result.baseBranch) ?? "main";
+          const note = asString(result.note);
+          return [`Reverted merge commit on ${base}${sha ? ` (${sha})` : ""}.`, ...(note ? [note] : [])].join("\n");
+        }
+        return asString(result.message) ?? JSON.stringify(result);
+      },
+    };
+  }
   if (sub === "archive" || sub === "unarchive") {
     const laneId = requireValue(
       readLaneId(args) ?? firstPositional(args),
@@ -32129,6 +32224,42 @@ function buildProjectsPlan(args: string[], target: { remote: boolean } = { remot
     machineOnly: true,
     machineAutoStart: true,
   };
+  if (sub === "publish-github" || sub === "publish") {
+    const reason = readValue(args, ["--reason", "--why", "--message"]);
+    const suggestedName = readValue(args, ["--name", "--repo-name"]);
+    const owner = readValue(args, ["--owner", "--org"]);
+    const isPrivate = readFlag(args, ["--public"]) ? false : readFlag(args, ["--private"]) ? true : undefined;
+    const timeoutValue = readValue(args, ["--timeout"]);
+    const sessionId = readValue(args, ["--session", "--session-id"]);
+    if (!reason?.trim()) {
+      throw new CliUsageError('projects publish-github needs --reason "...": one line telling the person why you are asking to publish to GitHub.');
+    }
+    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
+    return {
+      kind: "execute",
+      label: "projects publish-github",
+      steps: [actionStep("result", "project_publish", "request", {
+        reason: reason.trim(),
+        ...(suggestedName?.trim() ? { suggestedName: suggestedName.trim() } : {}),
+        ...(owner?.trim() ? { owner: owner.trim() } : {}),
+        ...(isPrivate !== undefined ? { isPrivate } : {}),
+        timeoutMs,
+        ...(sessionId ? { chatSessionId: sessionId } : {}),
+      })],
+      shapeResult: (values) => unwrapActionEnvelope(values.result),
+      minTimeoutMs: timeoutMs + 30_000,
+      progressNotice: "Asked the user to publish this project to GitHub in the chat. Waiting for their decision...",
+      formatText: (result) => {
+        if (!isRecord(result)) return JSON.stringify(result);
+        const outcome = asString(result.outcome);
+        if (outcome === "published" || outcome === "already_github") {
+          const url = asString(result.htmlUrl) ?? asString(result.fullName) ?? "GitHub";
+          return asString(result.message) ?? `Published to ${url}.`;
+        }
+        return asString(result.message) ?? JSON.stringify(result);
+      },
+    };
+  }
   if ((sub === "list" || sub === "ls") && readFlag(args, ["--account"])) {
     // The account's projects (L30), each with its copies on every computer.
     // The list is the one this machine's brain last read from the account
@@ -52095,34 +52226,77 @@ async function main(): Promise<void> {
       const [
         { formatGitCredentialMissingMessage, runGitCredentialHelper },
         { getSignedInAccountAccessToken },
+        { createDaexGitTokenClient },
+        { resolveAccountProjectIdByDaexSlug },
+        nodeHttp,
       ] = await Promise.all([
         import("./services/github/gitCredentialHelper"),
         import("./services/account/accountAuthService"),
+        import("../../desktop/src/main/services/codeHosts/daexGitTokenClient"),
+        import("./services/projects/accountProjectSync"),
+        import("node:http"),
       ]);
       const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
       if (configureOutboundProxyFromEnv(process.env, quiet)) {
         await trustSystemCertificates(quiet);
       }
       const accountAuth = getSharedAccountAuthService({ logger: quiet });
+      const getAccountDirectoryBaseUrlSafe = (): string | null => {
+        try {
+          return getSharedAccountDirectoryBaseUrl() || null;
+        } catch {
+          return null;
+        }
+      };
       const githubService = createHeadlessGitHubService(process.cwd(), quiet, {
         getAccountAccessToken: (options) => getSignedInAccountAccessToken(accountAuth, options),
         getAccountUserId: () => {
           const status = accountAuth.getStatus();
           return status.signedIn ? status.userId?.trim() || null : null;
         },
-        getAccountDirectoryBaseUrl: () => {
-          try {
-            return getSharedAccountDirectoryBaseUrl() || null;
-          } catch {
-            return null;
-          }
-        },
+        getAccountDirectoryBaseUrl: getAccountDirectoryBaseUrlSafe,
       });
+      const daexTokenClient = createDaexGitTokenClient({
+        getAccountAccessToken: (options) => getSignedInAccountAccessToken(accountAuth, options),
+        getAccountDirectoryBaseUrl: getAccountDirectoryBaseUrlSafe,
+        logger: quiet,
+      });
+      const askShimDaexToken = async (slug: string): Promise<string | null> => {
+        const endpoint = process.env.ADE_GH_TOKEN_ENDPOINT?.trim();
+        if (!endpoint) return null;
+        const guest = process.env.ADE_GUEST_TURN === "1" ? "1" : "0";
+        const query = `/v1/daex-git-token?slug=${encodeURIComponent(slug)}&scope=write&guest=${guest}`;
+        return await new Promise<string | null>((resolve) => {
+          const req = nodeHttp.request({ socketPath: endpoint, path: query, method: "GET", agent: false, timeout: 5_000 }, (res) => {
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk: string) => { if (body.length < 4096) body += chunk; });
+            res.on("end", () => {
+              const trimmed = body.trim();
+              resolve(res.statusCode === 200 && /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/.test(trimmed) ? trimmed : null);
+            });
+            res.on("error", () => resolve(null));
+          });
+          req.on("timeout", () => { req.destroy(); resolve(null); });
+          req.on("error", () => resolve(null));
+          req.end();
+        });
+      };
       let resolvedOwner: string | null = null;
       process.exitCode = await runGitCredentialHelper(process.argv[4], {
         readToken: async ({ owner }) => {
           resolvedOwner = owner ?? (await githubService.detectRepo())?.owner ?? null;
           return await githubService.getGitTransportTokenOrThrowAsync({ owner: resolvedOwner });
+        },
+        readDaexToken: async ({ slug, isGuest }) => {
+          if (isGuest) return null;
+          const fromShim = await askShimDaexToken(slug);
+          if (fromShim) return fromShim;
+          const userId = accountAuth.getStatus().signedIn ? accountAuth.getStatus().userId?.trim() || null : null;
+          const projectId = resolveAccountProjectIdByDaexSlug(resolveMachineAdeDir(), userId, slug);
+          if (!projectId) return null;
+          const result = await daexTokenClient.getToken(projectId, "write", { slug });
+          return result?.token ?? null;
         },
         describeFailure: ({ owner, error }) => {
           // Only attach cached App state when lookup genuinely found no credential;
