@@ -123,6 +123,9 @@ struct ObservationResult {
     /// Apps that stopped answering during this walk, or were skipped because
     /// they had stopped answering just before it.
     let stalledApps: [String]
+    /// Windows on the display that gave no elements, other than those of a
+    /// stalled app.
+    let unreadWindows: [UnreadWindow]
     let walkMs: Int
 }
 
@@ -407,7 +410,8 @@ final class AccessibilityDriver {
         // walk then skips it, or every one of its elements would appear twice.
         var walkedSheets: [AXUIElement] = []
         // Reuse `kAXWindowsAttribute` reads across multiple windows of the same app.
-        var axWindowsByPid: [pid_t: [AXUIElement]?] = [:]
+        var axWindowsByPid: [pid_t: AXWindowsRead] = [:]
+        var unread: [UnreadWindow] = []
 
         windowLoop: for window in windows {
             if budget.remaining(now: Date()) <= 0 {
@@ -419,18 +423,25 @@ final class AccessibilityDriver {
                 budget.noteStall(pid: window.pid, appName: window.appName)
                 continue
             }
-            let cachedElements: [AXUIElement]?
-            if let existing = axWindowsByPid[window.pid] {
-                cachedElements = existing
-            } else {
-                let fetched = windowControl.axWindowElements(pid: window.pid)
-                axWindowsByPid[window.pid] = fetched
-                cachedElements = fetched
+            let listing = axWindowsByPid[window.pid] ?? windowControl.readAXWindows(pid: window.pid)
+            axWindowsByPid[window.pid] = listing
+            let listed: [AXUIElement]
+            switch listing {
+            case .listed(let elements):
+                listed = elements
+            case .stalled:
+                budget.noteStall(pid: window.pid, appName: window.appName)
+                continue
+            case .refused(let code):
+                unread.append(UnreadWindow(appName: window.appName, title: window.title, reason: .refused(code)))
+                continue
             }
-            guard let root = windowControl.axWindow(for: window, cachedElements: cachedElements) else {
+            guard let root = windowControl.axWindow(for: window, cachedElements: listed) else {
                 // The lookup itself is where a stalled app is usually found.
                 if windowControl.stalls.isStalled(pid: window.pid) {
                     budget.noteStall(pid: window.pid, appName: window.appName)
+                } else {
+                    unread.append(UnreadWindow(appName: window.appName, title: window.title, reason: .notListed))
                 }
                 continue
             }
@@ -472,7 +483,12 @@ final class AccessibilityDriver {
                     windowControl.noteStall(pid: node.pid, during: "an observation walk")
                     continue
                 }
-                guard let record = described else { continue }
+                guard let record = described else {
+                    if node.depth == 0 {
+                        unread.append(UnreadWindow(appName: window.appName, title: window.title, reason: .noElements))
+                    }
+                    continue
+                }
                 // Elide only inert wrappers, never their children. Keep
                 // named, focused and actionable controls even in scroll views.
                 let wrapper = ["AXGroup", "AXHostingView", "AXSplitter"].contains(record.role)
@@ -524,6 +540,7 @@ final class AccessibilityDriver {
             truncated: reason != nil,
             truncatedReason: reason,
             stalledApps: budget.stalled.map(\.appName),
+            unreadWindows: unread,
             walkMs: budget.elapsedMs(now: Date())
         )
     }

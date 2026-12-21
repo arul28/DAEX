@@ -6811,9 +6811,9 @@ function buildIosSimulatorDomainService(
           return null;
         }
       },
-      lookupAscAppRecord: async ({ bundleId, teamId }) => {
+      lookupAscAppRecord: async (question) => {
         try {
-          return await appStoreConnectServiceFor(runtime).lookupAppRecord({ bundleId, teamId });
+          return await appStoreConnectServiceFor(runtime).lookupAppRecord(question);
         } catch {
           return { state: "unchecked", reason: "couldn't reach App Store Connect", keyRefused: false };
         }

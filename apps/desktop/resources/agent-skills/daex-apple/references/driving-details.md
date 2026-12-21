@@ -4,6 +4,9 @@
 
 - When several elements match, the answer says which one it used and why, lists the others with their points, and names the `--index` that picks the next. A control holding the matching text wins over static text inside it.
 - Offscreen elements in long lists: run `"$DAEX_CLI_PATH" apple scroll-to --label "<text>" --max-steps 8 --text` (alias `scroll-to-element`, `--max-scrolls`) before tapping.
+- **Switches:** use `tap-element` with the row's label, not a point: it taps the end that holds the switch and says `the switch is now on` or `off`. Exit 1 with `still reads off` means it did not flip (or the app disabled it).
+- **Fields with no label:** `fill-element --label "<placeholder>"` finds the one field that shows that placeholder. Taps and waits need its real label or identifier.
+- `effect: unconfirmed — no change seen yet` after a tap means 800 ms passed with no change; take a snapshot before you tap again.
 - A row marked `(inferred)` is a SwiftUI tab DAEX placed from source because the Tab Bar exposed no tab items. Its frame is a guess, so `tap-element` refuses it and prints the point to `tap` instead. A real tab item carries its source file and line.
 - `snapshot` says `truncated` when the accessibility walk hit its cap (500 elements, depth 80, 600 probe points). Elements past it are missing from `find` and `tap-element` too — scroll or open the section you need, then snapshot again.
 - **Safari / WebView checks:** read `webDiagnostics` in `snapshot` JSON (`loaded`, `blank`, `loading_stalled`, `error` with `errorText`/`reason`) so you catch failed loads instead of mistaking a blank page for a missing element.

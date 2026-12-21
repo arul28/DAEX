@@ -235,6 +235,10 @@ export type MobilePlanFacts = {
     xcodeSource?: "project" | "xcodegen" | "package" | null;
     xcodeProjectPath?: string | null;
     xcodeScheme?: string | null;
+    /** A `project.yml` stands beside the Xcode project, so the project is generated and may not be in git. */
+    xcodeGenSpec?: boolean;
+    /** Every Xcode project here failed to read (a merge conflict, say): nothing can be launched from it. */
+    xcodeProjectUnreadable?: boolean;
     hasXCTestTarget?: boolean;
     jsTestRunners?: string[];
     dynamicConfigState: "none" | "introspected" | "unknown";
@@ -258,6 +262,8 @@ export type MobilePlanFacts = {
     release?: {
       exportComplianceDeclared: boolean | null;
       appIconPresent: boolean | null;
+      /** The Developer Team ID the project signs with; null when it names none, absent when the disk can't tell. */
+      developmentTeam?: string | null;
     };
   };
   asc: {
@@ -281,6 +287,15 @@ export type MobilePlanFacts = {
     appRecordTeamId?: string | null;
     /** Several teams: each team's record, so each ship row is checked for the team it signs with. */
     appRecordByTeam?: Record<string, "found" | "missing" | "unchecked" | "key-refused">;
+    /** Whether `daex asc web` may use this computer's own `asc` login. Only the person turns it on. */
+    allowLocalAscLogin?: boolean;
+    /**
+     * Read only when the project names no team: the Developer Team ID Apple
+     * has, by App Store Connect team. Asked each time, never saved.
+     */
+    developerTeams?: Record<string, { id: string; source: "certificate" | "app-id-prefix" }>;
+    /** Bundle IDs that use App Groups in the project while Apple has it off for them. A warning, never a stop. */
+    appGroupsOff?: string[];
   };
   preferences: {
     chatOverride: {
@@ -461,7 +476,7 @@ export type MobilePlan = {
 
 /** One release readiness line ("Your app isn't in App Store Connect yet."). */
 export type MobilePlanCheck = {
-  id: "account" | "bundle-id" | "app-record" | "export-compliance" | "app-icon";
+  id: "account" | "bundle-id" | "signing-team" | "app-record" | "export-compliance" | "app-icon";
   label: string;
   ok: boolean;
   /** The option that fixes it, with the person's consent ("fix-bundle-id"). */

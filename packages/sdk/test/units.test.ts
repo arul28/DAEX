@@ -73,11 +73,14 @@ import {
   shouldUseWindowsCmdWrapper,
 } from "../src/windowsInvocation.js";
 import {
+  MAX_LINUX_UNIX_SOCKET_PATH_BYTES,
   MAX_UNIX_SOCKET_PATH_BYTES,
+  assertUnixSocketPathWithinLimit,
   currentUserIdentity,
   endpointComparisonKey,
   ensurePrivateSocketDirectory,
   isNamedPipePath,
+  maxUnixSocketPathBytes,
   resolveRuntimeSocketPath,
   sanitizeIdentitySegment,
 } from "../src/socketPath.js";
@@ -114,7 +117,7 @@ describe("socket path derivation", () => {
 
   it("uses a socket file under the home on POSIX", () => {
     expect(resolveRuntimeSocketPath("/tmp/app-home", "darwin")).toBe(
-      path.join("/tmp/app-home", "sock", "ade.sock"),
+      path.posix.join("/tmp/app-home", "sock", "ade.sock"),
     );
   });
 
@@ -1241,7 +1244,7 @@ describe("tmpdir socket is per-user", () => {
     // the SDK's connect.
     const deep = `/tmp/${"nested-directory-segment/".repeat(12)}home`;
     const derived = resolveRuntimeSocketPath(deep, "linux", "/tmp", "1000");
-    expect(path.dirname(derived)).toBe("/tmp/ade-sdk-1000");
+    expect(path.posix.dirname(derived)).toBe("/tmp/ade-sdk-1000");
     expect(Buffer.byteLength(derived, "utf8")).toBeLessThanOrEqual(MAX_UNIX_SOCKET_PATH_BYTES);
   });
 
@@ -1310,6 +1313,53 @@ describe("tmpdir socket is per-user", () => {
     await expect(ensurePrivateSocketDirectory(rootOwned)).rejects.toMatchObject({
       code: "connect_failed",
     });
+  });
+
+  it("falls back to /tmp/ade-sdk-<user> when TMPDIR itself would blow past sun_path", () => {
+    const deepHome = `/Users/alice/Library/Application Support/${"nested/".repeat(14)}home`;
+    const longTmp = "/Users/alice/Library/Containers/com.example.very-long-sandbox-bundle-id/Data/tmp";
+
+    const macDerived = resolveRuntimeSocketPath(deepHome, "darwin", longTmp, "501");
+    expect(path.posix.dirname(macDerived)).toBe("/tmp/ade-sdk-501");
+    expect(Buffer.byteLength(macDerived, "utf8")).toBeLessThanOrEqual(maxUnixSocketPathBytes("darwin"));
+
+    const linuxDerived = resolveRuntimeSocketPath(deepHome, "linux", longTmp, "1000");
+    expect(path.posix.dirname(linuxDerived)).toBe("/tmp/ade-sdk-1000");
+    expect(Buffer.byteLength(linuxDerived, "utf8")).toBeLessThanOrEqual(MAX_LINUX_UNIX_SOCKET_PATH_BYTES);
+
+    expect(maxUnixSocketPathBytes("darwin")).toBe(103);
+    expect(maxUnixSocketPathBytes("linux")).toBe(107);
+    expect(maxUnixSocketPathBytes("win32")).toBeNull();
+
+    // Multi-byte UTF-8 path crossing the macOS 103-byte limit fails with an actionable error.
+    const utf8OverMac = `/tmp/${"é".repeat(50)}.sock`; // 5 + 100 + 5 = 110 UTF-8 bytes (> 103)
+    expect(() => assertUnixSocketPathWithinLimit(utf8OverMac, "darwin")).toThrow(
+      /110 UTF-8 bytes.*103 bytes/,
+    );
+    // Windows named pipes are untouched by POSIX sun_path limits.
+    expect(() => assertUnixSocketPathWithinLimit(`\\\\.\\pipe\\${"a".repeat(140)}`, "win32")).not.toThrow();
+  });
+
+  it("refuses a symlink or regular file at the socket directory path", async () => {
+    if (process.platform === "win32") return;
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sdk-socklink-"));
+    try {
+      const realDir = path.join(parent, "real");
+      fs.mkdirSync(realDir, { mode: 0o700 });
+      const linkDir = path.join(parent, "link-to-dir");
+      fs.symlinkSync(realDir, linkDir);
+      await expect(ensurePrivateSocketDirectory(linkDir)).rejects.toMatchObject({
+        code: "connect_failed",
+      });
+
+      const filePath = path.join(parent, "regular-file");
+      fs.writeFileSync(filePath, "nope");
+      await expect(ensurePrivateSocketDirectory(filePath)).rejects.toMatchObject({
+        code: "connect_failed",
+      });
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
   });
 });
 

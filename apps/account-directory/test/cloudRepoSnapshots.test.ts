@@ -933,15 +933,25 @@ describe("Agent37 per-repo cloud snapshots", () => {
       "cloud.repo_snapshot_scrub_gate_failed",
       expect.objectContaining({
         fingerprint: ["cloud.repo_snapshot_scrub_gate_failed"],
-        tags: expect.objectContaining({ area: "cloud", failure_code: "missing_snapshot_hold" }),
+        tags: expect.objectContaining({
+          area: "cloud",
+          failure_code: "missing_snapshot_hold",
+          failure_reason: "missing_snapshot_hold",
+        }),
       }),
     );
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalledWith("cloud.job_failed", expect.anything());
 
-    // 3. Scrub gate failure exit 3 + fork delete failure alert Sentry with closed tags (after 1h throttle window).
+    // 3. Scrub gate failure exit 3 + fork delete failure alert Sentry with closed leak-class tags,
+    //    NEVER raw paths or matched secret filenames, and NEVER fire a duplicate cloud.job_failed (ADE-WORKERS-1G).
     jobClock += 2 * 60 * 60_000;
     sentryClock += 2 * 60 * 60_000;
     sentryCaptureMessageMock.mockClear();
-    h.state.execResult = { exit_code: 3, stdout: "scrub: GATE FAILED: ade=[secrets] brain=[] leak=[]", stderr: "" };
+    h.state.execResult = {
+      exit_code: 3,
+      stdout: "scrub: GATE FAILED: ade=[secrets] brain=[] leak=[repo/apps/stealth-secret/.env.production ]",
+      stderr: "SECRET_VALUE=super-sensitive",
+    };
     const q3 = await enqueueRepoSnapshotBuild(h.env, {
       userId: OWNER_A,
       sourceInstanceId: srcId,
@@ -965,9 +975,26 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(sentryCaptureMessageMock).toHaveBeenCalledWith(
       "cloud.repo_snapshot_scrub_gate_failed",
       expect.objectContaining({
-        tags: expect.objectContaining({ area: "cloud", failure_code: "gate_failed" }),
+        tags: expect.objectContaining({
+          area: "cloud",
+          failure_code: "gate_failed",
+          failure_reason: "multiple",
+        }),
+        extra: { gateCategories: ["ade_dir", "repo_env"] },
       }),
     );
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalledWith("cloud.job_failed", expect.anything());
+    const sentrySerialized = JSON.stringify(sentryCaptureMessageMock.mock.calls);
+    expect(sentrySerialized).not.toContain("stealth-secret");
+    expect(sentrySerialized).not.toContain(".env.production");
+    expect(sentrySerialized).not.toContain("super-sensitive");
+    const failedSnap = await h.env.DB.prepare("select error from cloud_repo_snapshots where id = ?")
+      .bind(q3.snapshotId)
+      .first<{ error: string | null }>();
+    expect(failedSnap?.error).toContain("ade_dir");
+    expect(failedSnap?.error).toContain("repo_env");
+    expect(failedSnap?.error).not.toContain("stealth-secret");
+    expect(failedSnap?.error).not.toContain(".env.production");
     expect(sentryCaptureMessageMock).toHaveBeenCalledWith(
       "cloud.repo_snapshot_fork_delete_failed",
       expect.objectContaining({

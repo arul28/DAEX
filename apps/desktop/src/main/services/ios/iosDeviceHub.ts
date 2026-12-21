@@ -58,11 +58,14 @@ import {
   describeMatchChoice,
   describeQuery,
   elementTapPoint,
+  isEditableField,
   isElementInViewport,
   isInferredElement,
   isUnplacedElement,
   matchElements,
   scrollDirectionTowardElement,
+  switchRowTapPoints,
+  switchState,
 } from "./iosSemanticActions";
 import { BRAND } from "../../../shared/brand";
 import { resolveLaneAdeDir } from "../../../shared/adeDirNames";
@@ -108,6 +111,15 @@ const MAX_AUTO_SCROLL_STEPS = 4;
 const MAX_EXPLICIT_SCROLL_STEPS = 40;
 const AUTO_SCROLL_SETTLE_MS = 250;
 
+/** One more look at a switch the app redraws only after its own work. */
+const SWITCH_READBACK_RETRY_MS = 350;
+
+/** And how long to keep looking when the tap did change something: a switch can wait for a server. */
+const SWITCH_SLOW_READBACK_MS = 2_000;
+
+/** Clock, signal and battery live above this, and change on their own. */
+const STATUS_BAR_HEIGHT = 50;
+
 /** Time the app gets to settle after dismissing the iOS soft keyboard. */
 const KEYBOARD_DISMISS_SETTLE_MS = 220;
 
@@ -122,12 +134,6 @@ function isKeyboardElement(element: IosScreenElement, screenHeight = 0): boolean
   if (!label || !IOS_KEYBOARD_KEY_LABEL_RE.test(label)) return false;
   // Software keyboard keys are compact tiles; exclude full-width app buttons.
   return element.frame.width <= 140 && element.frame.height <= 70;
-}
-
-const IOS_EDITABLE_ROLE_RE = /textfield|securetextfield|textarea|searchfield|textbox|textinput/iu;
-
-function isEditableField(element: IosScreenElement): boolean {
-  return IOS_EDITABLE_ROLE_RE.test(`${element.role ?? ""} ${element.elementType ?? ""}`);
 }
 
 function detectIosKeyboard(snapshot: IosScreenSnapshot): {
@@ -207,6 +213,13 @@ function sameElement(target: IosScreenElement, read: IosScreenElement[]): IosScr
     if (label && element.label?.trim().toLowerCase() === label) return true;
     return overlapRatio(element.frame, target.frame) >= 0.5;
   }) ?? null;
+}
+
+/** Whether a switch read at the target's place can be the target: the same identifier, or no other label. */
+function isSameSwitch(target: IosScreenElement, read: IosScreenElement): boolean {
+  const [wanted, found] = [target, read].map((element) => element.label?.trim().toLowerCase());
+  const identifier = target.identifier?.trim();
+  return !wanted || !found || wanted === found || Boolean(identifier && read.identifier?.trim() === identifier);
 }
 
 // No live frame comparison is available for older helpers and long presses.
@@ -442,7 +455,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
 
   const findMatch = async (
     args: IosSimulatorFindElementArgs,
-    options: { labelPrefix?: boolean; tap?: boolean } = {},
+    options: { labelPrefix?: boolean; tap?: boolean; fieldValue?: boolean } = {},
   ): Promise<{ match: IosSimulatorElementMatch | null; reason: string | null; choice: string | null; snapshot: IosScreenSnapshot }> => {
     const snapshot = await deps.getScreenSnapshot({
       deviceUdid: args.deviceUdid ?? null,
@@ -641,6 +654,74 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
     };
   };
 
+  /**
+   * Did the switch flip? Reads it back, and when neither it nor anything else
+   * on the screen (`screenBefore`) moved, taps the row's other end once: the
+   * first tap missed the control. The elements decide that, not the pixels, which another
+   * switch's animation changes too; a screen with something new on it (an
+   * alert asking first) is never tapped again.
+   */
+  const confirmSwitch = async (
+    target: IosScreenElement,
+    before: "on" | "off",
+    screenBefore: IosScreenSnapshot,
+    readScreen: () => Promise<IosScreenSnapshot | null>,
+    first: { x: number; y: number },
+    firstEffect: typeof APPLE_ACTION_EFFECT,
+    tapAt: (at: { x: number; y: number }) => Promise<typeof APPLE_ACTION_EFFECT>,
+  ): Promise<{ effect: typeof APPLE_ACTION_EFFECT; ok: boolean; note: string | null }> => {
+    const read = async (): Promise<"on" | "off" | null> => {
+      const hits = await deps.readElementAt(screenBefore.deviceUdid, first.x, first.y).catch(() => null);
+      // A list that moved can have put another switch at this place.
+      const element = hits ? sameElement(target, hits.filter((hit) => isSameSwitch(target, hit))) : null;
+      return element ? switchState(element) : null;
+    };
+    const readSettled = async (after: typeof APPLE_ACTION_EFFECT) => {
+      const deadline = Date.now() + (after.status === "observed" ? SWITCH_SLOW_READBACK_MS : SWITCH_READBACK_RETRY_MS);
+      let now = await read();
+      while (now === before && Date.now() < deadline) {
+        await pause(SWITCH_READBACK_RETRY_MS);
+        now = await read();
+      }
+      return now;
+    };
+    /** Null when the screen can't be read: no reason to tap again, and none to call it changed. */
+    const screenMoved = async (): Promise<boolean | null> => {
+      const next = await readScreen();
+      if (!next) return null;
+      const shown = (of: IosScreenSnapshot) => of.elements
+        .filter((element) => element.frame.y >= STATUS_BAR_HEIGHT)
+        .map((element) => [element.role, element.label, element.value, Math.round(element.frame.y)].join("|"))
+        .sort().join("\n");
+      return shown(next) !== shown(screenBefore);
+    };
+    let effect = firstEffect;
+    const disabled = target.metadata?.enabled === false;
+    let now = disabled ? await read() : await readSettled(effect);
+    let moved: boolean | null = false;
+    const lookAround = async () => {
+      moved = now === before && !disabled ? await screenMoved() : false;
+      // What moved can be the switch itself, just after the last read of it.
+      if (moved) now = await read();
+    };
+    await lookAround();
+    const other = switchRowTapPoints(target, screenBefore.screen).find((spot) => spot.x !== first.x);
+    if (now === before && !disabled && moved === false && other) {
+      effect = await tapAt(other);
+      now = await readSettled(effect);
+      await lookAround();
+    }
+    if (now === null) return { effect, ok: true, note: null };
+    if (now !== before) return { effect: { status: "observed", reason: `the switch is now ${now}` }, ok: true, note: null };
+    return moved
+      ? { effect, ok: true, note: `The screen changed, but the switch still reads ${now}: the app may be asking first.` }
+      : {
+        effect: { status: "unconfirmed", reason: `the switch still reads ${now}` },
+        ok: false,
+        note: `The switch still reads ${now}${disabled ? ": the app has it disabled" : ""}.`,
+      };
+  };
+
   const dismissIosKeyboard = async (
     snapshot: IosScreenSnapshot,
     deviceUdid: string | null,
@@ -718,7 +799,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
     args: IosSimulatorFindElementArgs & { noRecord?: boolean | null },
     options: { tap: boolean; skipDismiss: boolean; dismissNonInput: boolean },
   ): Promise<Awaited<ReturnType<typeof findMatch>>> => {
-    const findOpts = options.tap ? { labelPrefix: true, tap: true } : { labelPrefix: true };
+    const findOpts = options.tap ? { labelPrefix: true, tap: true } : { labelPrefix: true, fieldValue: true };
     let initial = await findMatch(args, findOpts);
     if (options.skipDismiss) return initial;
     const screenHeight = initial.snapshot.screen?.height ?? 0;
@@ -1307,7 +1388,11 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         };
       }
       let { match, choice, snapshot } = positioned;
-      let point = elementTapPoint(match.element);
+      // A switch row answers only at the end that holds its switch.
+      const oneTap = holdMs === null && tapCount === 1;
+      const aim = (element: IosScreenElement, screen: IosScreenSnapshot["screen"]) =>
+        (oneTap ? switchRowTapPoints(element, screen)[0] : undefined) ?? elementTapPoint(element);
+      let point = aim(match.element, snapshot.screen);
       if (!point) {
         return {
           ok: false,
@@ -1366,7 +1451,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
               effect: NOTHING_SENT_EFFECT,
             };
           }
-          const nextPoint = elementTapPoint(next.match.element);
+          const nextPoint = aim(next.match.element, next.snapshot.screen);
           if (!nextPoint) {
             return {
               ok: false,
@@ -1387,18 +1472,36 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         }
       }
       let effect = APPLE_ACTION_EFFECT;
+      let flipped: Awaited<ReturnType<typeof confirmSwitch>> | null = null;
       if (holdMs !== null) {
         await deps.longPress({ deviceUdid: args.deviceUdid ?? null, x: point.x, y: point.y, durationMs: holdMs, noRecord: args.noRecord });
       } else {
-        const target = {
-          deviceUdid: snapshot.deviceUdid,
-          x: point.x,
-          y: point.y,
-          ...(tapCount > 1 ? { count: tapCount } : {}),
-          noRecord: args.noRecord,
+        const tapAt = async (at: { x: number; y: number }) => {
+          const target = {
+            deviceUdid: snapshot.deviceUdid,
+            x: at.x,
+            y: at.y,
+            ...(tapCount > 1 ? { count: tapCount } : {}),
+            noRecord: args.noRecord,
+          };
+          if (deps.tapWithEffect) return deps.tapWithEffect(target);
+          await deps.tap(target);
+          return APPLE_ACTION_EFFECT;
         };
-        if (deps.tapWithEffect) effect = await deps.tapWithEffect(target);
-        else await deps.tap(target);
+        const before = oneTap ? switchState(match.element) : null;
+        // Both looks at the screen are full reads: the lookup that found the
+        // switch can leave out parts of it, which would then look new.
+        const readScreen = () => deps.getScreenSnapshot({
+          deviceUdid: snapshot.deviceUdid,
+          projectRoot: args.projectRoot ?? null,
+          laneId: args.laneId ?? null,
+        }).catch(() => null);
+        const screenBefore = before ? await readScreen() ?? snapshot : snapshot;
+        effect = await tapAt(point);
+        if (before) {
+          flipped = await confirmSwitch(match.element, before, screenBefore, readScreen, point, effect, tapAt);
+          effect = flipped.effect;
+        }
       }
       recordAction(
         `${holdMs !== null ? `Long-pressed (${Math.round(holdMs)} ms)` : tapCount > 1 ? `Tapped (${tapCount}x)` : "Tapped"} ${describeElement(match.element)}.`,
@@ -1406,11 +1509,11 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         snapshot.deviceUdid,
       );
       return {
-        ok: true,
+        ok: flipped?.ok ?? true,
         action: "tap",
         match,
         matchCount: match.matchCount,
-        message: [match.note, choice].filter(Boolean).join(" ") || null,
+        message: [flipped?.note, match.note, choice].filter(Boolean).join(" ") || null,
         waitedMs: null,
         effect,
       };

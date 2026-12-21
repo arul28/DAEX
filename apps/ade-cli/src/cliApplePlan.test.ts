@@ -72,7 +72,12 @@ describe("Apple plan execution contracts", () => {
     try {
       const native = path.join(dir, "native", "Demo.xcodeproj");
       fs.mkdirSync(native, { recursive: true });
-      fs.writeFileSync(path.join(native, "project.pbxproj"), 'productType = "com.apple.product-type.bundle.ui-testing"; SDKROOT = iphoneos;');
+      fs.writeFileSync(path.join(native, "project.pbxproj"), `{ objects = {
+        APP = { isa = PBXNativeTarget; name = Demo; productType = "com.apple.product-type.application"; buildConfigurationList = LIST; };
+        TESTS = { isa = PBXNativeTarget; name = DemoUITests; productType = "com.apple.product-type.bundle.ui-testing"; buildConfigurationList = LIST; };
+        LIST = { isa = XCConfigurationList; buildConfigurations = (RELEASE); };
+        RELEASE = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; }; };
+      }; }`);
       fs.mkdirSync(path.join(dir, "mobile"));
       fs.writeFileSync(path.join(dir, "mobile", "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
       const seen = new Set<string>();

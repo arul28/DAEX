@@ -9,6 +9,7 @@ import type {
   PendingInputRequest,
   ProviderStatusRpcResult,
 } from "../src/types.js";
+import { maxUnixSocketPathBytes } from "../src/socketPath.js";
 import type { BufferedEvent } from "../src/wireTypes.js";
 
 /**
@@ -144,7 +145,13 @@ export class MockRuntime {
       lifecycleActions: options.lifecycleActions ?? true,
       runtimeVersion: options.runtimeVersion ?? "1.2.69",
     };
-    this.tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sdk-mock-"));
+    const maxBytes = maxUnixSocketPathBytes();
+    const probeSocket = path.join(os.tmpdir(), "ade-sdk-mock-XXXXXX", "ade.sock");
+    const socketParent =
+      maxBytes !== null && Buffer.byteLength(probeSocket, "utf8") > maxBytes
+        ? "/tmp"
+        : os.tmpdir();
+    this.tempDir = fs.mkdtempSync(path.join(socketParent, "ade-sdk-mock-"));
     this.socketPath = process.platform === "win32"
       ? `\\\\.\\pipe\\ade-sdk-mock-${randomUUID()}`
       : path.join(this.tempDir, "ade.sock");

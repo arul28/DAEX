@@ -1091,4 +1091,79 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
     expect(scrolled).toBe(1);
     expect(tapped).toEqual([{ x: 170, y: 522 }]);
   });
+
+  // Shapes captured from SwiftUI on iOS 27: a Toggle is one CheckBox the width
+  // of its row, and only the switch at one end of it answers a touch.
+  describe("switch rows and placeholder fields", () => {
+    const row = makeElement({
+      role: "CheckBox", elementType: "CheckBox", label: "Wi-Fi", value: "0", frame: { x: 16, y: 102, width: 370, height: 52 },
+    });
+    /** A screen whose switch flips only for a tap inside `[from, to]`; `onMiss` is what any other tap brings up. */
+    const switchHub = (from: number, to: number, onMiss: IosScreenElement[] = []) => {
+      let value = "0";
+      let extra: IosScreenElement[] = [];
+      const taps: number[] = [];
+      const typed: string[] = [];
+      const now = () => ({ ...row, value });
+      const hub = createIosDeviceHub({
+        run: async () => ({ stdout: "", stderr: "" }),
+        spawnLogStream: () => { throw new Error("unused"); },
+        openSimulatorApp: () => {},
+        resolveDevice: async () => ({ udid: UDID, name: "iPhone 17", state: "Booted", runtime: "iOS 27.0", isAvailable: true }),
+        resolveControlDeviceUdid: async () => UDID,
+        getScreenSnapshot: async () => makeSnapshot([now(), PLACEHOLDER_FIELD, ...extra]),
+        screenshot: async () => SCREENSHOT,
+        tap: async () => ({ ok: true }),
+        // The pixels move on every tap (another switch still animating): that alone says nothing.
+        tapWithEffect: async ({ x }) => {
+          taps.push(x);
+          if (x >= from && x <= to) value = value === "0" ? "1" : "0";
+          else extra = onMiss;
+          return from < 0 ? { status: "unconfirmed", reason: "no change" } : { status: "observed", reason: "the screen image changed" };
+        },
+        longPress: async () => ({ ok: true }),
+        typeText: async ({ text }) => { typed.push(text); return { ok: true }; },
+        readElementAt: async () => [now()],
+        resolveBuildRoot: async () => BUILD_ROOT,
+        getAppSessionOwner: () => null,
+        getAppSessionDeviceUdid: () => null,
+        emit: () => {},
+        bootDevice: async () => false,
+        powerOffDevice: async () => false,
+        logger: { info: () => {}, debug: () => {} },
+        now: () => FIXED_NOW,
+      });
+      return { hub, taps, typed };
+    };
+    const PLACEHOLDER_FIELD = makeElement({
+      role: "TextField", elementType: "TextField", label: null, value: "Email address", frame: { x: 32, y: 468, width: 338, height: 22 },
+    });
+
+    it("flips the switch at either end of its row, and never taps again once something new is on screen", async () => {
+      const trailing = switchHub(309, 370);
+      expect(await trailing.hub.tapElement({ query: { label: "Wi-Fi" } })).toMatchObject({ ok: true, effect: { status: "observed", reason: "the switch is now on" } });
+      expect(trailing.taps).toHaveLength(1);
+
+      // Right to left: the switch is at the other end, and nothing on the screen says so.
+      const leading = switchHub(32, 93);
+      expect(await leading.hub.tapElement({ query: { label: "Wi-Fi" } })).toMatchObject({ ok: true, effect: { reason: "the switch is now on" } });
+      expect(leading.taps).toHaveLength(2);
+
+      const dead = switchHub(-1, -1);
+      expect(await dead.hub.tapElement({ query: { label: "Wi-Fi" } })).toMatchObject({ ok: false, effect: { status: "unconfirmed" } });
+
+      const asks = switchHub(-1, -1, [makeElement({ role: "Button", label: "Turn On", frame: { x: 200, y: 500, width: 100, height: 44 } })]);
+      expect((await asks.hub.tapElement({ query: { label: "Wi-Fi" } })).ok).toBe(true);
+      expect(asks.taps).toHaveLength(1);
+    });
+
+    it("lets a fill, and only a fill, name an unlabelled field by the placeholder it shows", async () => {
+      const { hub, taps, typed } = switchHub(0, 0);
+      await hub.fillElement({ query: { label: "Email address" }, text: "ada@example.com" });
+      expect(typed).toEqual(["ada@example.com"]);
+      expect((await hub.tapElement({ query: { label: "Email address" } })).ok).toBe(false);
+      expect((await hub.findElement({ query: { label: "Email address" } })).ok).toBe(false);
+      expect(taps).toEqual([]);
+    });
+  });
 });

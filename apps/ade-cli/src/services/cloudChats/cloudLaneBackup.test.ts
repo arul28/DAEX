@@ -2,9 +2,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudBackupReport, CloudLaneBackup, CloudLaneBackupFacts } from "../../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { windowsScaledTimeout } from "../../../vitest.timeouts";
 import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, runLaneBackups } from "./cloudLaneBackup";
 import { symlinksSupported } from "../../test/symlinks";
 
@@ -17,11 +18,28 @@ import { symlinksSupported } from "../../test/symlinks";
 
 const LANE = "lane-pricing";
 const BRANCH = "ade/pricing";
+const TEST_TIMEOUT_MS = windowsScaledTimeout(30_000);
 const silent = () => {};
 const logger = { info: silent, warn: silent };
 
+let templateRoot: string;
+let templateOrigin: string;
+let templateSource: string;
 let root: string;
-const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
+const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
+  cwd,
+  encoding: "utf8",
+  env: {
+    ...process.env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.autocrlf",
+    GIT_CONFIG_VALUE_0: "false",
+    GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@t",
+    GIT_COMMITTER_NAME: "t",
+    GIT_COMMITTER_EMAIL: "t@t",
+  },
+}).trim();
 const write = (dir: string, file: string, content: string | Buffer) => {
   fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
   fs.writeFileSync(path.join(dir, file), content);
@@ -88,21 +106,36 @@ function fakeServer() {
   return { api: api as unknown as CloudApiClient, rows, reports, deleted };
 }
 
-/** GitHub as a bare repository with `main` and the lane's branch at one pushed commit. */
+/** Rewrites `[remote "origin"]`'s `url` in a copied `.git/config` so each test stays isolated from the shared template. */
+function setOriginUrl(repoDir: string, originPath: string): void {
+  const configPath = path.join(repoDir, ".git", "config");
+  const raw = fs.readFileSync(configPath, "utf8");
+  const normalized = originPath.replace(/\\/g, "/");
+  let replaced = false;
+  const updated = raw.replace(/(\[remote "origin"\][\s\S]*?^\s*url\s*=\s*).+$/m, (_match, prefix: string) => {
+    replaced = true;
+    return `${prefix}${normalized}`;
+  });
+  if (!replaced) throw new Error(`Could not rewrite origin url in ${configPath}`);
+  fs.writeFileSync(configPath, updated, "utf8");
+}
+
+/** GitHub as a bare repository with `main` and the lane's branch at one pushed commit, copied from the once-seeded template. */
 function seedOrigin(): { origin: string; source: string } {
   const origin = path.join(root, "origin.git");
-  git(root, "init", "--bare", "-q", "-b", "main", origin);
   const source = path.join(root, "source");
-  git(root, "clone", "-q", origin, source);
-  write(source, "README.md", "hello\n");
-  write(source, "gone.txt", "to be deleted\n");
-  write(source, "edit.txt", "v1\n");
-  git(source, "add", "-A");
-  git(source, "commit", "-q", "-m", "base");
-  git(source, "push", "-q", "origin", "HEAD:main");
-  git(source, "checkout", "-q", "-b", BRANCH);
-  git(source, "push", "-q", "-u", "origin", BRANCH);
+  fs.cpSync(templateOrigin, origin, { recursive: true });
+  fs.cpSync(templateSource, source, { recursive: true });
+  setOriginUrl(source, origin);
   return { origin, source };
+}
+
+/** A clean checkout of `origin` at `BRANCH` without spawning `git clone` (safe whenever `origin` is unchanged). */
+function copyBranchClone(origin: string, name = "target"): string {
+  const target = path.join(root, name);
+  fs.cpSync(templateSource, target, { recursive: true });
+  setOriginUrl(target, origin);
+  return target;
 }
 
 /** The lane's work that only this computer has: two commits, and every kind of uncommitted change. */
@@ -145,6 +178,26 @@ const backupLanes = (worktreePath: string) => async () => ({ complete: true, lan
 const save = (server: ReturnType<typeof fakeServer>, worktreePath: string, machineKey = "key-old") =>
   runLaneBackups({ api: server.api, instanceId: "box", machineKey, logger, lanes: backupLanes(worktreePath), mayGoOn: () => true });
 
+beforeAll(() => {
+  templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-lane-backup-template-"));
+  templateOrigin = path.join(templateRoot, "origin.git");
+  git(templateRoot, "init", "--bare", "-q", "-b", "main", templateOrigin);
+  templateSource = path.join(templateRoot, "source");
+  git(templateRoot, "clone", "-q", templateOrigin, templateSource);
+  write(templateSource, "README.md", "hello\n");
+  write(templateSource, "gone.txt", "to be deleted\n");
+  write(templateSource, "edit.txt", "v1\n");
+  git(templateSource, "add", "-A");
+  git(templateSource, "commit", "-q", "-m", "base");
+  git(templateSource, "push", "-q", "origin", "HEAD:main");
+  git(templateSource, "checkout", "-q", "-b", BRANCH);
+  git(templateSource, "push", "-q", "-u", "origin", BRANCH);
+}, TEST_TIMEOUT_MS);
+
+afterAll(() => {
+  if (templateRoot) fs.rmSync(templateRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-lane-backup-test-"));
   // The host's git config, not the product: Git for Windows turns on core.autocrlf system-wide, so a
@@ -157,7 +210,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe("lane backups", () => {
@@ -180,8 +233,7 @@ describe("lane backups", () => {
     expect(again).toMatchObject({ state: "current", saved: 0, unchanged: 1 });
 
     // A new computer clones GitHub's copy of the branch and the lane starts there.
-    const target = path.join(root, "target");
-    git(root, "clone", "-q", "-b", BRANCH, origin, target);
+    const target = copyBranchClone(origin);
     const outcome = await restoreLaneBackupIfNeeded({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: target, projectRoot: target, logger });
 
     expect(outcome).toBe("applied");
@@ -199,7 +251,7 @@ describe("lane backups", () => {
     const clean = await runLaneBackups({ api: server.api, instanceId: "box2", machineKey: "key-new", logger, lanes: backupLanes(target), mayGoOn: () => true });
     expect(clean).toMatchObject({ state: "current", clean: 1 });
     expect(server.rows.size).toBe(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it.skipIf(!symlinksSupported).each<[string, (target: string) => void]>([
     ["uncommitted work of its own", (target) => write(target, "mine.txt", "newer\n")],
@@ -213,8 +265,7 @@ describe("lane backups", () => {
     makeUnpushedWork(source);
     const server = fakeServer();
     await save(server, source);
-    const target = path.join(root, "target");
-    git(root, "clone", "-q", "-b", BRANCH, origin, target);
+    const target = copyBranchClone(origin);
     change(target);
     const before = treeOf(target);
     const head = git(target, "rev-parse", "HEAD");
@@ -224,7 +275,7 @@ describe("lane backups", () => {
     expect(["kept_newer_local_work", "kept_branch_differs"]).toContain(outcome);
     expect([treeOf(target), git(target, "rev-parse", "HEAD")]).toEqual([before, head]);
     expect(server.rows.get(`key-old/${LANE}`)!.restoredByMachineKey).toBeNull();
-  });
+  }, TEST_TIMEOUT_MS);
 
   it.skipIf(!symlinksSupported)("a lane at the backup's commit: one that holds the work is left alone and marked restored; one with other uncommitted work keeps it", async () => {
     const { source } = seedOrigin();
@@ -240,7 +291,7 @@ describe("lane backups", () => {
     const before = treeOf(source);
     expect(await restore()).toBe("kept_newer_local_work");
     expect(treeOf(source)).toEqual(before);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it.skipIf(!symlinksSupported)("a branch never pushed is made on the new computer from the backup, without a push, and its work is put back", async () => {
     const { origin, source } = seedOrigin();
@@ -258,14 +309,14 @@ describe("lane backups", () => {
     expect(made).toEqual({ created: true, branch: "ade/never-pushed" });
     expect(git(project, "rev-parse", "refs/heads/ade/never-pushed")).toBe(git(source, "rev-parse", "HEAD"));
     // A retry of a launch that failed after this finds the branch here: still the backup's, so still not published.
-    expect(await prepareLaneBranchFromBackup({ api: server.api, machineKey: "key-new", laneId: LANE, branchRef: "ade/never-pushed", projectRoot: project, logger })).toEqual(made);
+    expect(await prepareLaneBranchFromBackup({ api: server.api, machineKey: "key-new", laneId: LANE, branchRef: "origin/ade/never-pushed", projectRoot: project, logger })).toEqual(made);
     git(project, "checkout", "-q", "ade/never-pushed");
     expect(await restoreLaneBackupIfNeeded({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: project, projectRoot: project, logger })).toBe("applied");
     const expected = treeOf(source);
     delete expected["secret.env"];
     expect(treeOf(project)).toEqual(expected);
     expect(git(origin, "for-each-ref")).toBe(originBefore);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it("a lane branch on neither GitHub nor a backup starts again at the default branch, without a push, and says so", async () => {
     const { origin } = seedOrigin();
@@ -281,7 +332,7 @@ describe("lane backups", () => {
     // A retry finds the branch it made: still not published.
     expect(await prepareLaneBranchFromBackup({ api: server.api, machineKey: "key-new", laneId: LANE, branchRef: "ade/never-on-github", projectRoot: project, logger })).toEqual(made);
     expect(git(origin, "for-each-ref")).toBe(originBefore);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it("a branch GitHub deleted after its push (a squash merge) is saved again with its pushed commits, and a new computer gets them all back", async () => {
     const { origin, source } = seedOrigin();
@@ -307,7 +358,7 @@ describe("lane backups", () => {
     expect(outcome).toBe("applied");
     expect(git(target, "log", "--format=%s", "-3")).toBe("local only\npushed\nbase");
     expect(treeOf(target)).toEqual(treeOf(source));
-  });
+  }, TEST_TIMEOUT_MS);
 
   // Work the lane's files don't hold, or a GitHub nobody could check: the lane is not saved and its backup stays.
   it.each<[string, (source: string, origin: string) => void, string]>([
@@ -347,7 +398,7 @@ describe("lane backups", () => {
     expect(await save(server, source)).toMatchObject({ state: "failed", failed: 1 });
     expect(server.reports.at(-1)!.lanes).toEqual([expect.objectContaining({ laneId: LANE, state: "failed", reason: expect.stringContaining(reason) })]);
     expect([server.rows.size, server.deleted]).toEqual([1, []]);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it.skipIf(!symlinksSupported)("a lane whose folder is missing counts as saved only by its backup", async () => {
     const { source } = seedOrigin();
@@ -360,12 +411,24 @@ describe("lane backups", () => {
     const withBackup = await runLaneBackups({ api: server.api, instanceId: "box", machineKey: "key-old", logger, lanes: async () => ({ complete: true, lanes: [], missing: [LANE] }), mayGoOn: () => true });
     expect(withBackup).toMatchObject({ state: "current", unchanged: 1 });
     expect(server.rows.size).toBe(1);
-  });
+  }, TEST_TIMEOUT_MS);
 
-  it("a lane too large to save keeps the report from being current", async () => {
+  it("a lane too large to save keeps the report from being current without hashing oversized untracked files", async () => {
     const { source } = seedOrigin();
-    // Untracked bytes far past the cap: refused before anything is hashed or sent.
-    write(source, "huge.bin", Buffer.alloc(210 * 1024 * 1024, 1));
+    // Untracked bytes far past the cap: refused in readLaneWork before anything is hashed or sent.
+    const hugePath = path.join(source, "huge.bin");
+    fs.writeFileSync(hugePath, "");
+    fs.truncateSync(hugePath, 210 * 1024 * 1024);
+    const countLooseObjects = () => {
+      const objectsDir = path.join(source, ".git", "objects");
+      let count = 0;
+      for (const entry of fs.readdirSync(objectsDir)) {
+        if (!/^[0-9a-f]{2}$/.test(entry)) continue;
+        count += fs.readdirSync(path.join(objectsDir, entry)).length;
+      }
+      return count;
+    };
+    const objectsBefore = countLooseObjects();
     const server = fakeServer();
 
     const saved = await save(server, source);
@@ -373,5 +436,7 @@ describe("lane backups", () => {
     expect(saved).toMatchObject({ state: "failed", failed: 1 });
     expect(server.reports.at(-1)!.lanes).toEqual([expect.objectContaining({ state: "too_large", reason: expect.stringContaining("The computer is kept until then.") })]);
     expect(server.rows.size).toBe(0);
-  });
+    // Proves precheckUntrackedSize ran before readHandoffWorkingTreeSha hashed huge.bin into .git/objects.
+    expect(countLooseObjects()).toBe(objectsBefore);
+  }, TEST_TIMEOUT_MS);
 });

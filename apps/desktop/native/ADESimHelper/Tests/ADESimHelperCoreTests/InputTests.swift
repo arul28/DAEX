@@ -300,7 +300,7 @@ final class InputPacingAndEffectTests: XCTestCase {
         XCTAssertFalse(search.matchesAnyRole(["type": "Button", "AXLabel": "Privacy"]))
     }
 
-    func testAdaptiveEarlyExitSettleForSnappyTapAndRubberBandSafety() async {
+    func testTapExitsOnceItsChangeSettlesAndNeverSaysNoChangeEarly() async {
         // Snappy tap: changes on frame 2 and stabilizes for 2 consecutive frames -> exits in ~64ms (well under 400ms).
         final class TapClock: @unchecked Sendable {
             var ms: Double = 0
@@ -353,30 +353,44 @@ final class InputPacingAndEffectTests: XCTestCase {
         XCTAssertTrue(pushResult.changed)
         XCTAssertLessThanOrEqual(pushResult.elapsedMs, 80)
 
-        // Rubber-band snap-back with adaptive swipe settle: bounces 11 -> 12 -> snaps back to 10.
-        final class BounceClock: @unchecked Sendable {
+        // A highlight that fades back to the baseline is not "no change": an app
+        // that answers 600 ms later is still observed, and only a screen that
+        // stays put for the whole window is called unchanged.
+        final class LateClock: @unchecked Sendable {
             var ms: Double = 0
-            var idx = 0
-            let seq = [11, 12, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10]
-        }
-        let bounceClock = BounceClock()
-        let bounceResult = await InputEffectPoller.waitForEffect(
-            before: 10,
-            budgetMs: 400,
-            settleMs: InputEffectPoller.defaultSwipeSettleMs,
-            pollIntervalMs: 16,
-            adaptiveSettleMs: InputEffectPoller.defaultAdaptiveSwipeMinSettleMs,
-            minStableFrames: 2,
-            nowMs: { bounceClock.ms },
-            sleepMs: { step in bounceClock.ms += Double(step) },
-            readHash: {
-                let value = bounceClock.seq[min(bounceClock.idx, bounceClock.seq.count - 1)]
-                bounceClock.idx += 1
-                return value
+            let answersAt: Double
+            let animates: Bool
+            init(answersAt: Double, animates: Bool = false) {
+                self.answersAt = answersAt
+                self.animates = animates
             }
-        )
-        XCTAssertFalse(bounceResult.changed, "Adaptive swipe settle must still reject rubber-band snap-back")
-        XCTAssertEqual(bounceResult.finalHash, 10)
+            func hash() -> Int {
+                if ms >= answersAt { return animates ? 20 + Int(ms) : 20 }
+                return ms < 32 ? 11 + Int(ms) : 10
+            }
+        }
+        func tap(_ clock: LateClock) async -> InputEffectCheck {
+            await InputEffectPoller.waitForEffect(
+                before: 10,
+                budgetMs: InputEffectPoller.defaultTapBudgetMs,
+                settleMs: 0,
+                pollIntervalMs: 16,
+                adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
+                nowMs: { clock.ms },
+                sleepMs: { step in clock.ms += Double(step) },
+                readHash: { clock.hash() }
+            )
+        }
+        let late = await tap(LateClock(answersAt: 600))
+        XCTAssertTrue(late.changed)
+        XCTAssertLessThan(late.elapsedMs, 700)
+        // Still moving (a switch's spring): the change is answered, not waited out.
+        let moving = await tap(LateClock(answersAt: 0, animates: true))
+        XCTAssertTrue(moving.changed)
+        XCTAssertLessThan(moving.elapsedMs, 450)
+        let never = await tap(LateClock(answersAt: .infinity))
+        XCTAssertFalse(never.changed)
+        XCTAssertGreaterThanOrEqual(never.elapsedMs, InputEffectPoller.defaultTapBudgetMs)
     }
 
     func testFrameSettlerWaitsForQuiescenceAndWatchDetectsChange() async {

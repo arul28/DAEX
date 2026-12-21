@@ -53,6 +53,7 @@ export function createPolledSignIn<E>(
     if (finished) return;
     try {
       const result = await ops.status(started.loginId);
+      if (finished) return;
       if (JSON.stringify(result.status) !== JSON.stringify(current)) publish(result.status);
       if (TERMINAL.has(result.status.state)) {
         finish(result);
@@ -64,6 +65,7 @@ export function createPolledSignIn<E>(
       finish({ status: { ...current, state: "failed", message: error instanceof Error ? error.message : String(error) } });
       return;
     }
+    if (finished) return;
     timer = setTimeout(() => { void poll(); }, delay);
   };
   if (TERMINAL.has(current.state)) void poll();

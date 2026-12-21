@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto";
 import type { AppStoreConnectVaultCredential } from "../../../shared/appStoreConnect";
 import { BRAND } from "../../../shared/brand";
 import { mintAppStoreConnectJwt } from "./ascProcess";
@@ -9,9 +10,29 @@ import { mintAppStoreConnectJwt } from "./ascProcess";
  * claims a check passed without this answer (`unchecked` says why).
  */
 export type AscAppRecordLookup =
-  | { state: "found"; bundleIdRegistered: boolean; appName: string; appId: string }
-  | { state: "no_app"; bundleIdRegistered: boolean }
+  | ({ state: "found"; bundleIdRegistered: boolean; appName: string; appId: string } & AscSigningAnswer)
+  | ({ state: "no_app"; bundleIdRegistered: boolean } & AscSigningAnswer)
   | { state: "unchecked"; reason: string; keyRefused: boolean };
+
+/** What the same key says about signing, when the caller asked (`AscSigningQuestion`). */
+export type AscSigningAnswer = {
+  /**
+   * The Developer Team ID Xcode signs with. A signing certificate names it
+   * outright. With no certificate yet, the bundle ID's App ID prefix stands
+   * in: the same value for a current account, but an older one can hold
+   * bundle IDs with another prefix, so the source is kept.
+   */
+  developerTeam?: { id: string; source: "certificate" | "app-id-prefix" } | null;
+  /** Of `appGroupBundleIds`: registered with Apple, with App Groups not turned on. */
+  appGroupsOff?: string[];
+};
+
+export type AscSigningQuestion = {
+  /** Read the Developer Team ID: the project on disk doesn't name one. */
+  developerTeam?: boolean;
+  /** Bundle IDs of the targets whose entitlements use App Groups. */
+  appGroupBundleIds?: readonly string[];
+};
 
 const ASC_API = "https://api.appstoreconnect.apple.com/v1";
 const LOOKUP_TIMEOUT_MS = 12_000;
@@ -24,7 +45,7 @@ type Fetch = (url: string, init: { headers: Record<string, string>; signal: Abor
 export async function lookupAscAppRecord(
   credential: Pick<AppStoreConnectVaultCredential, "keyId" | "issuerId" | "privateKeyPem">,
   bundleId: string,
-  options: { fetchImpl?: Fetch; signal?: AbortSignal; timeoutMs?: number } = {},
+  options: { fetchImpl?: Fetch; signal?: AbortSignal; timeoutMs?: number } & AscSigningQuestion = {},
 ): Promise<AscAppRecordLookup> {
   const doFetch: Fetch = options.fetchImpl ?? ((url, init) => fetch(url, init));
   let token: string;
@@ -38,33 +59,72 @@ export async function lookupAscAppRecord(
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
   const id = encodeURIComponent(bundleId);
   // Every page Apple returns (a filter can match more than the exact ID), up to a bound.
-  const read = async (first: string): Promise<Array<{ id?: unknown; attributes?: Record<string, unknown> }>> => {
-    const rows: Array<{ id?: unknown; attributes?: Record<string, unknown> }> = [];
+  const read = async (first: string, included?: Row[]): Promise<Row[]> => {
+    const rows: Row[] = [];
     let url: string | null = first;
     for (let page = 0; url && page < 10; page += 1) {
       const response = await doFetch(url, { headers, signal });
       if (response.status === 401 || response.status === 403) throw new KeyRefused();
       if (!response.ok) throw new Error(`App Store Connect answered ${response.status}`);
-      const body = await response.json() as { data?: unknown; links?: { next?: unknown } };
-      if (Array.isArray(body?.data)) rows.push(...body.data as Array<{ id?: unknown; attributes?: Record<string, unknown> }>);
+      const body = await response.json() as { data?: unknown; included?: unknown; links?: { next?: unknown } };
+      if (Array.isArray(body?.data)) rows.push(...body.data as Row[]);
+      if (included && Array.isArray(body?.included)) included.push(...body.included as Row[]);
       const next = body?.links?.next;
       url = typeof next === "string" && next.startsWith(`${ASC_API}/`) ? next : null;
     }
     return rows;
   };
+  // Extra questions never decide the record: a key whose role can't read
+  // certificates still checks the app, and the answer is only left out.
+  const certificateTeam = async (): Promise<string | null> => {
+    const rows = await read(`${ASC_API}/certificates?fields[certificates]=certificateContent&limit=20`).catch(() => []);
+    for (const row of rows) {
+      const team = certificateTeamId(row.attributes?.certificateContent);
+      if (team) return team;
+    }
+    return null;
+  };
+  const appGroupsOff = async (): Promise<string[]> => {
+    const wanted = [...new Set(options.appGroupBundleIds ?? [])].slice(0, 20);
+    if (!wanted.length) return [];
+    const included: Row[] = [];
+    const rows = await read(
+      `${ASC_API}/bundleIds?filter[identifier]=${wanted.map(encodeURIComponent).join(",")}&fields[bundleIds]=identifier,bundleIdCapabilities`
+        + "&include=bundleIdCapabilities&fields[bundleIdCapabilities]=capabilityType&limit[bundleIdCapabilities]=50&limit=200",
+      included,
+    ).catch(() => []);
+    const groups = new Set(included.filter((item) => item.attributes?.capabilityType === "APP_GROUPS").map((item) => item.id));
+    return wanted.filter((identifier) => {
+      const row = rows.find((candidate) => candidate.attributes?.identifier === identifier);
+      const linked = row?.relationships?.bundleIdCapabilities?.data;
+      // Not registered yet, or no capability list in the answer: nothing to warn about.
+      return Array.isArray(linked) && !linked.some((item) => groups.has(item?.id));
+    });
+  };
   try {
     // Apple's filters can match more than the exact ID: compare it exactly here.
-    const [apps, bundleIds] = await Promise.all([
+    const [apps, bundleIds, teamOnCertificate, groupsOff] = await Promise.all([
       read(`${ASC_API}/apps?filter[bundleId]=${id}&fields[apps]=name,bundleId&limit=200`),
-      read(`${ASC_API}/bundleIds?filter[identifier]=${id}&fields[bundleIds]=identifier&limit=200`),
+      read(`${ASC_API}/bundleIds?filter[identifier]=${id}&fields[bundleIds]=identifier,seedId&limit=200`),
+      options.developerTeam ? certificateTeam() : Promise.resolve(null),
+      appGroupsOff(),
     ]);
-    const registered = bundleIds.some((row) => row.attributes?.identifier === bundleId);
+    const registration = bundleIds.find((row) => row.attributes?.identifier === bundleId);
+    const registered = Boolean(registration);
+    const prefix = registration?.attributes?.seedId;
+    const signing: AscSigningAnswer = {
+      ...(options.developerTeam ? {
+        developerTeam: teamOnCertificate ? { id: teamOnCertificate, source: "certificate" as const }
+          : typeof prefix === "string" && TEAM_ID.test(prefix) ? { id: prefix, source: "app-id-prefix" as const } : null,
+      } : {}),
+      ...(groupsOff.length ? { appGroupsOff: groupsOff } : {}),
+    };
     const app = apps.find((row) => row.attributes?.bundleId === bundleId);
     if (app) {
       const name = typeof app.attributes?.name === "string" && app.attributes.name.trim() ? app.attributes.name.trim() : bundleId;
-      return { state: "found", bundleIdRegistered: true, appName: name, appId: String(app.id ?? "") };
+      return { state: "found", bundleIdRegistered: true, appName: name, appId: String(app.id ?? ""), ...signing };
     }
-    return { state: "no_app", bundleIdRegistered: registered };
+    return { state: "no_app", bundleIdRegistered: registered, ...signing };
   } catch (error) {
     if (error instanceof KeyRefused) {
       return { state: "unchecked", reason: "Apple refused the App Store Connect key", keyRefused: true };
@@ -79,6 +139,25 @@ export async function lookupAscAppRecord(
 }
 
 class KeyRefused extends Error {}
+
+type Row = {
+  id?: unknown;
+  attributes?: Record<string, unknown>;
+  relationships?: { bundleIdCapabilities?: { data?: Array<{ id?: unknown } | null> } };
+};
+
+const TEAM_ID = /^[A-Z0-9]{10}$/;
+
+/** Every certificate Apple issues to a team carries its Team ID as the subject's organizational unit. */
+function certificateTeamId(content: unknown): string | null {
+  if (typeof content !== "string") return null;
+  try {
+    const unit = /^OU=(.+)$/m.exec(new X509Certificate(Buffer.from(content, "base64")).subject)?.[1]?.trim() ?? "";
+    return TEAM_ID.test(unit) ? unit : null;
+  } catch {
+    return null;
+  }
+}
 
 /** `com.example.myapp` and friends: the id a template ships with. */
 export function isPlaceholderBundleId(bundleId: string): boolean {

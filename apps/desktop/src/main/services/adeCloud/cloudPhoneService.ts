@@ -124,6 +124,7 @@ import { demoProofSentence } from "../../../shared/demoVideo/demoProofText";
 import type { DemoArtifactMetadata } from "../../../shared/demoVideo/demoContract";
 import { createRevylDriver } from "./cloudPhoneRevylDriver";
 import { isPathInside } from "../shared/pathCompare";
+import { iosBuildSetting, iphoneApplicationTargets, parseXcodeProject } from "../apple/xcodeProjectFile";
 import { BRAND } from "../../../shared/brand";
 
 export { CloudPhoneError, type CloudPhoneToolAnswer };
@@ -227,13 +228,15 @@ function detectProjectBundleId(root: string | undefined, sub?: string, configura
   for (const pbx of pbxPaths) {
     const text = safeReadFile(pbx, 4 * 1024 * 1024);
     if (!text) continue;
-    for (const match of text.matchAll(/\bPRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([^";\r\n]+)"?\s*;/g)) {
-      const candidate = accept(match[1]);
-      if (!candidate) continue;
-      if (/(?:\.(?:tests|uitests|widgets|widget|clip|extension)|Tests|UITests)$/i.test(candidate)) continue;
-      appIds.add(candidate);
-      if (appIds.size > 1) return undefined;
+    // Only the app's own targets: an extension's or a test's ID is not the app's.
+    const project = parseXcodeProject(text);
+    for (const target of project ? iphoneApplicationTargets(project) : []) {
+      for (const { settings } of target.configurations) {
+        const candidate = accept(iosBuildSetting(settings, "PRODUCT_BUNDLE_IDENTIFIER"));
+        if (candidate) appIds.add(candidate);
+      }
     }
+    if (appIds.size > 1) return undefined;
   }
   return appIds.size === 1 ? [...appIds][0] : undefined;
 }

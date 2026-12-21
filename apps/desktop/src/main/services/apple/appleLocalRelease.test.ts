@@ -282,7 +282,7 @@ describe("runAppleLocalRelease", () => {
           return { stdout: "", stderr: "" };
         },
       });
-      const failure = await runAppleLocalRelease({ scheme: "Demo" }, deps).then(() => null, (error: Error) => error);
+      const failure = await runAppleLocalRelease({ scheme: "Demo", teamId: "ABCDE12345" }, deps).then(() => null, (error: Error) => error);
       expect(failure).toMatchObject({ code: `${stage}_failed` });
       expect(failure?.message).toMatch(/CodeSign.*Finder information[\s\S]*broken resource[\s\S]*Full log:/);
       expect(failure?.message).toContain(`-${stage}.log`);
@@ -316,6 +316,68 @@ describe("runAppleLocalRelease", () => {
     const plist = buildExportOptionsPlist({ destination: "upload", teamId: "TEAM123456", manageAppVersionAndBuildNumber: false });
     expect(plist).toContain("<string>app-store-connect</string>");
     expect(plist).toContain("<string>TEAM123456</string>");
+  });
+});
+
+describe("apple release on an app with an extension", () => {
+  // What Xcode 27 prints for one scheme: a block per target, the widget's first, a quoted name with a space.
+  const settingsFor = (team: string | null) => [
+    "Build settings for action archive and target DemoWidget:",
+    "    PRODUCT_TYPE = com.apple.product-type.app-extension",
+    "    TARGET_NAME = DemoWidget",
+    "    PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo.widget",
+    ...(team ? [`    DEVELOPMENT_TEAM = ${team}`] : []),
+    "",
+    'Build settings for action archive and target "Demo App":',
+    "    PRODUCT_TYPE = com.apple.product-type.application",
+    "    PLATFORM_NAME = iphoneos",
+    "    TARGET_NAME = Demo App",
+    "    PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo",
+    "    MARKETING_VERSION = 1.2",
+    ...(team ? [`    DEVELOPMENT_TEAM = ${team}`] : []),
+    "    INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO",
+    "",
+  ].join("\n");
+  const setup = (team: string | null) => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"));
+    const calls: string[][] = [];
+    const deps = makeBaseDeps(root, {
+      run: async (_command, args) => {
+        calls.push(args);
+        if (args.includes("-version")) return { stdout: "Xcode 27.0\nBuild version 27A1", stderr: "" };
+        if (args.includes("-list")) return { stdout: JSON.stringify({ project: { schemes: ["Demo"] } }), stderr: "" };
+        if (args.includes("-showBuildSettings")) return { stdout: settingsFor(team), stderr: "" };
+        if (args.includes("archive")) throw new Error("stop at the archive");
+        return { stdout: "", stderr: "" };
+      },
+    });
+    return { deps, archives: () => calls.filter((args) => args.includes("archive") && !args.includes("-showBuildSettings")) };
+  };
+
+  it("reads the app's own block, so a declared export compliance is not reported missing", async () => {
+    const { deps } = setup("TEAM123456");
+    const result = await runAppleLocalRelease({ dryRun: true }, deps);
+    const byId = Object.fromEntries((result.checks ?? []).map((entry) => [entry.id, entry]));
+    expect(byId.exportCompliance?.status).toBe("pass");
+    expect(byId.version?.detail).toContain("1.2");
+  });
+
+  it("gives --bundle-id to the app target only: the widget keeps its own ID", async () => {
+    const { deps, archives } = setup("TEAM123456");
+    await runAppleLocalRelease({ bundleId: "dev.daex.other" }, deps).catch(() => undefined);
+    const [archive] = archives();
+    expect(archive).toContain("DAEX_BUNDLE_ID_Demo App=dev.daex.other");
+    expect(archive?.filter((arg) => arg.startsWith("PRODUCT_BUNDLE_IDENTIFIER=")))
+      .toEqual(["PRODUCT_BUNDLE_IDENTIFIER=$(DAEX_BUNDLE_ID_$(TARGET_NAME):default=$(inherited))"]);
+  });
+
+  it("stops a real release before the archive when no Apple team is known, and goes on with --team-id", async () => {
+    const { deps, archives } = setup(null);
+    await expect(runAppleLocalRelease({}, deps)).rejects.toMatchObject({ code: "no_signing_team" });
+    expect(archives()).toEqual([]);
+    await runAppleLocalRelease({ teamId: "ABCDE12345" }, deps).catch(() => undefined);
+    expect(archives()[0]).toContain("DEVELOPMENT_TEAM=ABCDE12345");
   });
 });
 
