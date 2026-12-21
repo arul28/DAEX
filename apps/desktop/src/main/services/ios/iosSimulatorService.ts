@@ -31,7 +31,6 @@ import type {
   AppleDeviceCreateArgs,
   AppleDeviceListArgs,
   AppleRunTestsArgs,
-  AppleRunTestsResult,
   AppleLocalReleaseArgs,
   AppleLocalReleaseResult,
   AppleExpoPreviewArgs,
@@ -261,6 +260,8 @@ import {
   type SimRecordingServiceDeps,
 } from "./recording/simRecordingService";
 import { createLaneDeviceLifecycle } from "./laneDeviceLifecycle";
+import { laneBusyReasons } from "./laneBusyReasons";
+import type { AppleLaneBusyReason, AppleShutdownResult, AppleTestRunOutcome } from "../../../shared/types/appleDeviceStatus";
 import { createAppleDuoService, parseHelperPosture } from "./appleDuoService";
 import { createDeviceLeases } from "../device/deviceLease";
 import { normalizeBuildConfiguration, normalizeLaunchArguments } from "./iosLaunchArgs";
@@ -3940,12 +3941,40 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return result;
   };
 
-  /** Who holds a device's lease, unless it is the asking chat (under any --holder name). */
-  const otherLeaseHolder = (leaseKey: string, chatSessionId: string | null): string | null => {
+  /** A device's lease, unless the asking chat holds it (under any --holder name). */
+  const othersLease = (leaseKey: string, chatSessionId: string | null) => {
     const lease = deviceLeases.status(leaseKey);
     if (!lease.held || !lease.current) return null;
     if (chatSessionId && deviceLeases.heldByChat(leaseKey, chatSessionId)) return null;
-    return lease.current.holder;
+    return lease.current;
+  };
+
+  /** Whether a window here, a phone or a web tab shows the lane's live view. */
+  const laneIsWatched = (runtime: LaneRuntime): boolean => (
+    hasLocalViewer(runtime.laneId) || Boolean(runtime.laneId && remoteViewers?.watching(runtime.laneId))
+  );
+
+  /** Everything that uses the lane's device now. `shutdown` passes who watched before it stopped the stream. */
+  const busyReasonsFor = (
+    runtime: LaneRuntime,
+    udid: string | null,
+    chatSessionId: string | null,
+    watchedBeforeStop = false,
+  ): AppleLaneBusyReason[] => {
+    // One recording for each lane, which can be on one of its extra devices.
+    const recording = recordings.active({ laneId: runtime.key });
+    const leaseKey = appleDeviceLeaseKey(runtime.key, null);
+    const lease = deviceLeases.status(leaseKey).current;
+    return laneBusyReasons({
+      streaming: runtime.streamStatus.running && (!udid || runtime.streamStatus.deviceUdid === udid),
+      watched: watchedBeforeStop || (runtime.streamStatus.running && laneIsWatched(runtime)),
+      recording: recording && (!udid || recording.udid === udid) ? recording : null,
+      // The claim comes before the device boot, and the udid only after it.
+      testing: testRunInFlight?.laneKey === runtime.key || Boolean(udid && activeTestUdids.has(udid)),
+      launching: Boolean(runtime.activeLaunchId),
+      installing: laneAppInstalls.has(runtime.key),
+      lease: lease && { ...lease, ofThisChat: !othersLease(leaseKey, chatSessionId) },
+    }, chatSessionId);
   };
 
   /** Detach, delete, takeover and the picker's delete, over the registry above. */
@@ -3963,17 +3992,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     stopDeviceRecording: (udid, reason) => stopDeviceRecording(udid, reason),
     invalidateStatus: (runtime) => invalidateStatus(runtime),
     invalidateDeviceList: () => invalidateDeviceList(),
-    laneDeviceBusyReason: (runtime, device, chatSessionId) => {
-      if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === device.udid) {
-        return "streaming its live view";
-      }
-      if (recordings.active({ laneId: runtime.key })) return "recording";
-      if (activeTestUdids.has(device.udid)) return "running tests";
-      if (runtime.activeLaunchId) return "launching a build";
-      const holder = otherLeaseHolder(appleDeviceLeaseKey(runtime.key, null), chatSessionId);
-      return holder ? `leased to ${holder}` : null;
-    },
-    extraLeaseHolder: (runtime, extra, chatSessionId) => otherLeaseHolder(appleDeviceLeaseKey(runtime.key, extra.udid), chatSessionId),
+    laneDeviceBusyReasons: (runtime, device, chatSessionId) => busyReasonsFor(runtime, device.udid, chatSessionId),
+    extraLeaseHolder: (runtime, extra, chatSessionId) => (
+      othersLease(appleDeviceLeaseKey(runtime.key, extra.udid), chatSessionId)?.holder ?? null
+    ),
     emit: (payload) => emit(payload),
     logger: args.logger,
   });
@@ -7507,7 +7529,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
   };
 
-  const shutdown = async (shutdownArgs: IosSimulatorShutdownArgs = {}): Promise<IosSimulatorShutdownResult> => {
+  const shutdown = async (shutdownArgs: IosSimulatorShutdownArgs = {}): Promise<AppleShutdownResult> => {
     const runtime = resolveRuntime(shutdownArgs);
     // Same single-owner rule as `launch` above, checked before any teardown so
     // a refused shutdown leaves the stream of the owning chat untouched.
@@ -7530,6 +7552,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       return { released: false, previousSession: runtime.activeSession };
     }
     const previousSession = runtime.activeSession;
+    // Read before the stop, which clears it: a viewer dials again within a second.
+    const watchedBeforeStop = runtime.streamStatus.running && laneIsWatched(runtime);
     try {
       await stopStream({ laneId: runtime.laneId });
     } catch (error) {
@@ -7553,7 +7577,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       emit({ type: "session-updated", session: null });
       emit({ type: "session-released", previousSession });
     }
-    return { released, previousSession };
+    return {
+      released,
+      previousSession,
+      stillBusy: busyReasonsFor(
+        runtime,
+        laneDevices.get(runtime.key)?.udid ?? null,
+        shutdownArgs.chatSessionId?.trim() || null,
+        watchedBeforeStop,
+      ),
+    };
   };
 
   /**
@@ -9644,7 +9677,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * `daex apple` calls all reach the brain, so that is one queue per Mac in
    * practice.
    */
-  const runTests = async (testArgs: AppleRunTestsArgs = {}): Promise<AppleRunTestsResult> => {
+  const runTests = async (testArgs: AppleRunTestsArgs = {}): Promise<AppleTestRunOutcome> => {
     assertDarwin();
     const runtime = requireLaneScope(testArgs);
     if (testRunInFlight) {
@@ -9733,7 +9766,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return { projectPath, scheme, bundleId };
   };
 
-  const runTestsClaimed = async (testArgs: AppleRunTestsArgs, runtime: LaneRuntime): Promise<AppleRunTestsResult> => {
+  const runTestsClaimed = async (testArgs: AppleRunTestsArgs, runtime: LaneRuntime): Promise<AppleTestRunOutcome> => {
     const scopeRoot = await resolveScopedRootForSession(testArgs, runtime);
     const folder = nativeAppFolder(scopeRoot, testArgs.projectPath);
     const projectRoot = folder ?? scopeRoot;
@@ -9747,7 +9780,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // takes tens of seconds: an install or a cleaner during the boot sees it.
     const releaseBuildPath = claimBuildDataPath(derivedDataPath);
     let device: IosSimulatorDevice | null = null;
-    let result: AppleRunTestsResult;
+    let result: AppleTestRunOutcome;
     try {
       const laneDevice = await ensureLaneDevice(runtime);
       if (!laneDevice) throw new AdeExpectedError(AGENT_NO_LANE_DEVICE_MESSAGE, "user");
@@ -9761,7 +9794,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // xcodebuild installs the app under test; on an attached device it is
       // ADE's to remove later only when it was not there before.
       result = await installTracked(target.udid, bundleId, () => (
-        runXcodebuildTests({ projectRoot, projectPath, scheme, device: target, derivedDataPath, testArgs, spawnProcess })
+        runXcodebuildTests({ projectRoot, projectPath, scheme, device: target, derivedDataPath, testArgs, spawnProcess, logger: args.logger })
       ));
     } finally {
       releaseBuildPath();
@@ -9778,6 +9811,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       timedOut: result.timedOut,
       testsExecuted: result.testsExecuted,
       testsFailed: result.testsFailed,
+      testsCrashed: result.testsCrashed,
       durationMs: result.durationMs,
     });
     return generatedXcodeProjects.length ? { ...result, generatedXcodeProjects } : result;
@@ -9893,8 +9927,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (activeTestUdids.has(udid)) return true;
     for (const runtime of runtimes.values()) {
       if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid) {
-        const watched = hasLocalViewer(runtime.laneId) || Boolean(runtime.laneId && remoteViewers?.watching(runtime.laneId));
-        if (!options.onlyWatchedStreams || watched) return true;
+        if (!options.onlyWatchedStreams || laneIsWatched(runtime)) return true;
       }
       const laneUdid = runtime.key ? laneDevices.get(runtime.key)?.udid ?? null : null;
       if (laneUdid !== udid) continue;

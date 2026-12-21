@@ -15,3 +15,12 @@ the same as `failures: [{test, file, line, message}]`. An XCTest name there
 (`ADETests/SyncTests/testX`) is what `--only` takes: `Target/Class/test`, or
 `Target/Class` and `Target` for wider filters. The first part is the test
 target, not a suite name.
+
+A test that crashes, exits the process or hits its time allowance counts as
+failed: `12 run, 6 failed (4 crashed)`. `--json` has the number as
+`testsCrashed` and every name in `crashedTests`; the failure's message is the
+crash's own line (`LoginTests.swift:4: Fatal error: …`). The counts come from
+the `.xcresult`, and from the log when the run left no readable one (a run
+that `apple test` timed out). Do not read them from the log yourself: after a
+crash xcodebuild starts the process again, and its last totals can say
+"Executed 0 tests, with 0 failures".
