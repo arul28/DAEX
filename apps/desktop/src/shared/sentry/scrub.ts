@@ -106,7 +106,7 @@ export function scrubString(input: string, options?: { maxLength?: number }): st
 // The local part is capped at 64 characters, the most an address may have (RFC
 // 5321). Uncapped, every position of a long run with no `@` (a base64 blob, a
 // minified line) rescanned the rest of the run: seconds per scrub at 64k.
-export const EMAIL_ADDRESS = /[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+const EMAIL = /[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 // A home path (`~/x`), or an absolute path with at least one folder, also
 // after a colon (`path:/Users/a/b`). The lookbehind keeps relative paths
 // (`src/a.ts`) whole, and a URL's `//` never starts a folder, so its path stays.
@@ -123,7 +123,7 @@ const WINDOWS_ABSOLUTE_PATH = /(?:\b[A-Za-z]:(?=\\|\/(?!\/))|\\\\[^\s\\"'`]+(?=\
  */
 export function scrubFreeText(input: string, options?: { maxLength?: number }): string {
   return scrubString(input, options)
-    .replace(EMAIL_ADDRESS, "[email]")
+    .replace(EMAIL, "[email]")
     .replace(FILE_URL, "[path]")
     .replace(WINDOWS_ABSOLUTE_PATH, "[path]")
     .replace(POSIX_ABSOLUTE_PATH, "[path]");
@@ -160,17 +160,6 @@ export function scrubFreeTextThenCut(input: string, maxLength: number): string {
   }
   const scrubbed = scrubFreeText(bounded, { maxLength: Math.max(bounded.length, 1) });
   return scrubbed.length > maxLength ? `${scrubbed.slice(0, maxLength)}…` : scrubbed;
-}
-
-/**
- * `text` without its last word when a limit cut it: at `limit` or longer, that
- * word can be the first half of a secret, which no pattern can recognise. The
- * word ends at the first character that is not printable ASCII, so text in a
- * script without spaces keeps all of its own.
- */
-export function dropWordAtLimit(text: string, limit: number): string {
-  if (text.length < limit) return text;
-  return text.slice(0, text.search(/[^\x21-\x7e][\x21-\x7e]*$/) + 1);
 }
 
 const PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;

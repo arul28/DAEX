@@ -15,8 +15,7 @@
 
 import { ACP_CHAT_PROVIDERS, isAcpChatProvider, type AcpChatProvider } from "../../../shared/types/chat";
 import type { AcpProviderDiagnostics } from "../../../shared/types/config";
-import { dropWordAtLimit } from "../../../shared/sentry/scrub";
-import { scrubSupportText } from "../../../shared/supportText";
+import { dropWordAtLimit, scrubSupportText } from "../../../shared/supportText";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { spawnAsync } from "../shared/utils";
 import { grokConfigHome } from "../shared/providerConfigHomes";

@@ -4,7 +4,8 @@ import type {
   DiagnosticsManualSendResult,
   DiagnosticsPreparedReport,
 } from "../../../shared/types/diagnostics";
-import { dropWordAtLimit, scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
+import { dropWordAtLimit } from "../../../shared/supportText";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 
 /**

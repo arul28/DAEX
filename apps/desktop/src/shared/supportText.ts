@@ -11,7 +11,10 @@
  */
 import { stripAnsi } from "./ansiStrip";
 import { redactCommandLine } from "./secretRedaction";
-import { EMAIL_ADDRESS, scrubString } from "./sentry/scrub";
+import { scrubString } from "./sentry/scrub";
+
+/** The local part is capped at the 64 characters an address may have, so a long run is not rescanned. */
+const EMAIL = /[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 
 /** `C:\Users\Ada Lovelace\x`: a Windows account name can hold spaces, so it runs to the next separator. */
 const WINDOWS_HOME = /\b[A-Za-z]:([\\/])\1*Users\1+(?:[^\\/"'`<>,;:\r\n]{1,64}(?=\1)|[^\\/\s"'`<>,;:)\]}]+)/gi;
@@ -44,7 +47,18 @@ export function scrubSupportText(text: string): string {
     .split(KEY_STATUS)
     .map((part, index) => (index % 2 === 1 ? part : scrubSecrets(part)))
     .join("")
-    .replace(EMAIL_ADDRESS, "[email]")
+    .replace(EMAIL, "[email]")
     .replace(WINDOWS_HOME, "~")
     .replace(HOME, "~");
+}
+
+/**
+ * `text` without its last word when a limit cut it: at `limit` or longer, that
+ * word can be the first half of a secret, which no pattern can recognise. The
+ * word ends at the first character that is not printable ASCII, so text in a
+ * script without spaces keeps all of its own.
+ */
+export function dropWordAtLimit(text: string, limit: number): string {
+  if (text.length < limit) return text;
+  return text.slice(0, text.search(/[^\x21-\x7e][\x21-\x7e]*$/) + 1);
 }
