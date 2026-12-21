@@ -9538,7 +9538,6 @@ final class SyncService: ObservableObject {
         self?.scheduleDiscoveredHostsPublish()
       }
     }
-    discoveryBrowser.start()
     tailnetDiscovery.onHostsChanged = { [weak self] hosts in
       Task { @MainActor in
         self?.tailnetDiscoveredHosts = hosts
@@ -9551,7 +9550,14 @@ final class SyncService: ObservableObject {
         return self.loadSavedProfiles().values.map(\.port)
       }
     }
-    tailnetDiscovery.start()
+    // Not under unit tests. They make over a hundred services, and iOS looks up
+    // the names each search asks for one at a time on a thread every request
+    // shares: later tests' requests waited in that line until they timed out.
+    // The searches also bring real computers on the network into the tests.
+    if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+      discoveryBrowser.start()
+      tailnetDiscovery.start()
+    }
     pathMonitor.pathUpdateHandler = { [weak self] path in
       let snapshot = SyncNetworkPathSnapshot(
         isSatisfied: path.status == .satisfied,
@@ -13615,6 +13621,7 @@ final class SyncService: ObservableObject {
         var profiles = loadSavedProfilesRaw()
         profiles.removeValue(forKey: key)
         saveSavedProfiles(profiles)
+        PushNotificationService.shared.machineRemoved(machineKeys: [key])
       }
       keychain.clearToken()
       saveProfile(nil)
@@ -13693,6 +13700,9 @@ final class SyncService: ObservableObject {
     var remaining = loadSavedProfilesRaw()
     remaining.removeValue(forKey: key)
     saveSavedProfiles(remaining)
+    PushNotificationService.shared.machineRemoved(
+      machineKeys: [key, profiles[key].flatMap(profileStorageKey)].compactMap { $0 }
+    )
     objectWillChange.send()
   }
 
@@ -13851,6 +13861,9 @@ final class SyncService: ObservableObject {
       remaining.removeValue(forKey: key)
     }
     saveSavedProfiles(remaining)
+    PushNotificationService.shared.machineRemoved(
+      machineKeys: owned.flatMap { key, profile in [key, profileStorageKey(profile)].compactMap { $0 } }
+    )
     // Everything those computers synced leaves with them.
     resetLocalReplicaAfterAccountLeft()
     objectWillChange.send()
@@ -27901,6 +27914,7 @@ final class SyncService: ObservableObject {
             generation: attachment.connectionGeneration,
             socket: attachment.socket
           )
+          Task { await PushNotificationService.shared.machineConnected() }
         }
       )
     }
@@ -36892,9 +36906,10 @@ extension SyncService {
   /// `hide: false` drops only the pairing: an account-wide Forget already
   /// takes the machine off every list, and a local hide would keep it off
   /// this phone after someone chose Show again.
-  func forgetMachineOnThisPhone(machineKey: String?, hiddenIdentity: String, hide: Bool = true) {
+  func forgetMachineOnThisPhone(machineKey: String?, hiddenIdentity: String, hide: Bool = true) async {
     remoteLaneDetails.removeAll()
     if let machineKey {
+      await stopAlertsWhileConnected(machineKey: machineKey)
       machineFleet?.stopKeepingLive(machineKey: machineKey)
       if let entry = fleetMachineProfiles().first(where: { $0.machineKey == machineKey }),
          let host = discoveredHost(fromSavedProfile: entry.profile) {
@@ -36904,6 +36919,23 @@ extension SyncService {
     if hide {
       HiddenMachineStore.shared.hide(identity: hiddenIdentity)
     }
+  }
+
+  /// Asks a computer on an older version to stop alerting this phone, while
+  /// the link to it still exists: it does not report the key this phone needs
+  /// to leave through the relay (`MachineAlertRemovals`). Best effort, so the
+  /// removal never waits long for a computer that does not answer.
+  private func stopAlertsWhileConnected(machineKey: String) async {
+    guard !MachineAlertRemovals.shared.canLeave(machineKey: machineKey),
+          let profile = loadSavedProfiles()[machineKey],
+          machineKey == focusedMachineKey ? canSendPushCommands : machineFleet?.isLive(machineKey) == true
+    else { return }
+    _ = try? await sendMachineCommand(
+      action: "push.unregisterDevice",
+      args: ["deviceId": profile.pairedDeviceId ?? deviceId],
+      timeoutNanoseconds: 2_000_000_000,
+      onMachine: machineKey
+    )
   }
 
   /// The account and cloud state `forgetDeletedCloudComputerPairings` last

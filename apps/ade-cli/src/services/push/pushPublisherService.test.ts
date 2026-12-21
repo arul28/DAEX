@@ -95,7 +95,8 @@ describe("createPushPublisherService flush", () => {
       clearMachineRevoked: () => {
         machineRevokedAt = null;
       },
-      listDevices: () => devices,
+      // The real store returns a new list each time, and stamps every write.
+      listDevices: () => [...devices],
       getDevice: (deviceId: string) => devices.find((entry) => entry.deviceId === deviceId) ?? null,
       upsertDevice: (registration: PushDeviceRegistration) => {
         const existingIndex = devices.findIndex((entry) => entry.deviceId === registration.deviceId);
@@ -109,7 +110,7 @@ describe("createPushPublisherService flush", () => {
             ? null
             : registration.pushToStartToken ?? existing?.pushToStartToken ?? null,
           prefs: registration.prefs ?? existing?.prefs ?? device.prefs,
-          updatedAt: "",
+          updatedAt: new Date().toISOString(),
         } as typeof device;
         if (existingIndex >= 0) devices[existingIndex] = updated;
         else devices.push(updated);
@@ -452,6 +453,31 @@ describe("createPushPublisherService flush", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(publish).toHaveBeenCalledTimes(2);
 
+    publisher.dispose();
+  });
+
+  it("stops naming a phone that left through the relay, and keeps one that registered again meanwhile", async () => {
+    const back = { ...device, deviceId: "dev-2", apnsToken: "c".repeat(64) };
+    const { publisher, publish, emit, store } = makeHarness([{ ...device }, back]);
+    publish.mockImplementation(async (payload) => {
+      // dev-2 pairs again while this publish is on its way.
+      store.upsertDevice(back);
+      return {
+        ok: true,
+        delivered: 0,
+        suppressed: 2,
+        failed: 0,
+        outcomes: (payload.notifications ?? []).map((item: { deviceIds?: string[] }) => ({
+          deviceId: item.deviceIds?.[0], kind: "alert", delivered: false, suppressed: true, skipped: "not_registered",
+        })),
+      };
+    });
+
+    await publisher.start();
+    emit(approval);
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(store.listDevices().map((entry) => entry.deviceId)).toEqual(["dev-2"]);
     publisher.dispose();
   });
 

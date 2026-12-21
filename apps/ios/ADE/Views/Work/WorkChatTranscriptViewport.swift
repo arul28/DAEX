@@ -293,6 +293,7 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     animatingToLatest = false
     settleWorkItem?.cancel()
     settleWorkItem = nil
+    releasedTailOffsetY = nil
     applyFollowEvent(.reset, reason: "session-reset")
     liveAnchor = nil
     followPinNeeded = true
@@ -307,6 +308,27 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
 
   var isAtEnd: Bool {
     distanceFromBottom <= workChatFollowEndTolerance
+  }
+
+  /// Whether the reader is at the end, for a scroll the reader started.
+  ///
+  /// The answer keeps growing while a flick to the bottom comes to rest. Read
+  /// against the new end alone, one paragraph landing in that half second says
+  /// "the reader left the tail" for a reader who just went to it, and the chat
+  /// stops following. So once the finger is up, a reader who reached the tail
+  /// stays on it until they move away from where it was. With a finger down
+  /// only the real end counts: a reader who holds the text still wants it held.
+  func readerIsAtEnd() -> Bool {
+    if isAtEnd {
+      releasedTailOffsetY = readerFingerIsDown ? nil : maxContentOffsetY
+      return true
+    }
+    if let tail = releasedTailOffsetY,
+       collectionView.contentOffset.y >= tail - workChatFollowEndTolerance {
+      return true
+    }
+    releasedTailOffsetY = nil
+    return false
   }
 
   var distanceFromBottom: CGFloat {
@@ -535,6 +557,8 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     settleWorkItem = nil
     animatingToLatest = false
     lastFingerY = nil
+    readerFingerIsDown = true
+    releasedTailOffsetY = nil
     applyFollowEvent(.userScrollBegin, reason: "drag-begin")
   }
 
@@ -569,7 +593,9 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
       userDrivenPhase: follow.inUserSession,
       following: follow.following
     )
-    applyFollowEvent(.scroll(isAtEnd: isAtEnd), reason: "scroll")
+    if follow.inUserSession {
+      applyFollowEvent(.scroll(isAtEnd: readerIsAtEnd()), reason: "scroll")
+    }
     // Only the reader may move the anchor. A scroll frame produced by UIKit
     // compensating a cell that re-measured is the very thing the anchor exists
     // to undo, so re-sampling on it would adopt the displaced position as the
@@ -595,6 +621,8 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
 
   func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
     if !decelerate { ScrollDiagnostics.shared.scrollEnded(diagnosticsScrollKey) }
+    readerFingerIsDown = false
+    if isAtEnd { releasedTailOffsetY = maxContentOffsetY }
     guard !decelerate else { return }
     scheduleUserScrollSettle()
   }
@@ -629,7 +657,8 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     settleWorkItem = nil
     WorkChatScrollTrace.phase(userDriven: false, raw: reason)
     stableOffsetY = collectionView.contentOffset.y
-    applyFollowEvent(.userScrollEnd(isAtEnd: isAtEnd), reason: reason)
+    applyFollowEvent(.userScrollEnd(isAtEnd: readerIsAtEnd()), reason: reason)
+    releasedTailOffsetY = nil
     liveAnchor = follow.following ? nil : captureAnchor()
     if follow.following {
       followPinNeeded = true
