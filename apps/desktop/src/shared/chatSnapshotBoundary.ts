@@ -9,16 +9,24 @@ export function samePhasedTextItem(a: TextFragment, b: TextFragment): boolean {
     && !!a.itemId && a.itemId === b.itemId;
 }
 
-/** A count limit can cut even a short reply into hundreds of deltas. Keep
- * its prefix when present in the bounded tail. Include intervening command
- * rows only if earlier text actually belongs to this message. */
+function canInterruptReply(event: AgentChatEvent): boolean {
+  return event.type === "activity" || event.type === "command"
+    || event.type === "approval_request" || event.type === "pending_input_resolved"
+    || event.type === "interrupt_receipt";
+}
+
+/** A count limit can land on a delta or on a tool or approval between
+ * deltas. Use the first visible text as the anchor. Extend the bounded
+ * window only if earlier text actually belongs to that same message. */
 export function messageAlignedSnapshotStart(
   events: readonly AgentChatEventEnvelope[],
   start: number,
   maxExtraBytes: number,
   sizeOf: (index: number) => number,
 ): number {
-  const first = events[start]?.event;
+  let anchor = start;
+  while (anchor < events.length && canInterruptReply(events[anchor]!.event)) anchor++;
+  const first = events[anchor]?.event;
   if (first?.type !== "text" || (!first.messageId && !first.itemId)) return start;
   let result = start;
   for (let index = start - 1; index >= 0; index--) {
@@ -29,7 +37,7 @@ export function messageAlignedSnapshotStart(
         ? candidate.messageId === first.messageId
         : !candidate.messageId && candidate.itemId === first.itemId;
       if (!sameId && !samePhasedTextItem(candidate, first)) break;
-    } else if (candidate.type !== "activity" && candidate.type !== "command") {
+    } else if (!canInterruptReply(candidate)) {
       break;
     }
     maxExtraBytes -= sizeOf(index);

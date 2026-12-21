@@ -108,8 +108,10 @@ fragments and canonical text (iOS, web) reconcile them, so:
 > Canonical text is byte-identical to what a renderer draws from the same
 > envelopes. DAEX never invents a character.
 
-- Entries group on `messageId` (else the turn), as every renderer keys. Never
-  split finer (e.g. on Codex's per-message `itemId`), or clients concatenate.
+- Entries group on `messageId`, falling back to item and then turn. In older
+  logs a command can change the local message ID mid-reply. Desktop, web and
+  transcript reads keep the text together when the same Codex turn, item and
+  phase continue across that command.
 - Identified fragments concatenate verbatim, whatever interleaves. Only
   fragments with no provider message fall back to inferring boundaries.
 - `isTranscriptContentEvent` is an allowlist of content types: ephemeral chrome

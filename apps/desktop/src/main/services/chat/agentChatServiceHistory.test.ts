@@ -29,6 +29,7 @@ import {
 import { describe, expect, it, test, vi } from "vitest";
 import { symlinksSupported } from "../../../test/symlinks";
 import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/chatTranscriptRows";
+import { transcriptEntriesFromEnvelopes } from "./chatTranscriptEntries";
 
 describe("createAgentChatService", () => {
   // --------------------------------------------------------------------------
@@ -1823,12 +1824,16 @@ describe("createAgentChatService", () => {
       const options = { maxEvents: 2, maxBytes: 8192, separatePinnedEvents: true };
       const exact = await service.getChatEventHistory(id, options);
       expect(exact.events.map((row) => row.sequence)).toEqual([7, 8]);
-      const opened = await service.getChatEventHistory(id, { ...options, includeLeadingMessage: true });
-      expect(opened.events.map((row) => row.sequence)).toEqual([4, 5, 6, 7, 8]);
-      const replies = collapseChatTranscriptEvents(opened.events).flatMap(({ event }) => event.type === "text" ? [event.text] : []);
-      expect(replies).toEqual(["- One\n- Two."]);
-      expect(opened.pinnedEvents?.map((row) => row.sequence)).toEqual([1]);
-      expect(opened.hasOlderHistory).toBe(true);
+      // The count cut can land on text or on the intervening command itself.
+      for (const maxEvents of [2, 4]) {
+        const opened = await service.getChatEventHistory(id, { ...options, maxEvents, includeLeadingMessage: true });
+        expect(opened.events.map((row) => row.sequence)).toEqual([4, 5, 6, 7, 8]);
+        const replies = collapseChatTranscriptEvents(opened.events).flatMap(({ event }) => event.type === "text" ? [event.text] : []);
+        expect(replies).toEqual(["- One\n- Two."]);
+        expect(transcriptEntriesFromEnvelopes(id, opened.events).map(({ text }) => text)).toEqual(replies);
+        expect(opened.pinnedEvents?.map((row) => row.sequence)).toEqual([1]);
+        expect(opened.hasOlderHistory).toBe(true);
+      }
     });
 
     it("cuts a byte-capped snapshot at the turn boundary and reports old approvals separately", async () => {
