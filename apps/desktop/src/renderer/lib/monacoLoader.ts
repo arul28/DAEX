@@ -1,6 +1,23 @@
 import type * as Monaco from "monaco-editor";
+import { captureError } from "../../shared/sentry/capture";
 import { isInParkedSurface, observeSurfaceUnparked } from "./parkedSurface";
 import { retryableLoad } from "./retryableLoad";
+import { attachWorkerErrorHandlers } from "./workerErrors";
+
+const reportedMonacoWorkerErrors = new Set<string>();
+
+function attachMonacoWorkerErrorHandlers(worker: Worker, label: string): Worker {
+  return attachWorkerErrorHandlers(worker, `Monaco ${label} worker`, (error) => {
+    if (reportedMonacoWorkerErrors.has(label)) return;
+    reportedMonacoWorkerErrors.add(label);
+    captureError(error, {
+      fingerprint: ["monaco", "worker_error", label],
+      tags: { area: "monaco", worker_label: label },
+      level: "warning",
+      handled: true,
+    });
+  });
+}
 
 /**
  * The worker for each Monaco language label. CSS, JSON and HTML run their
@@ -9,23 +26,30 @@ import { retryableLoad } from "./retryableLoad";
  * imported only when a model of that language first needs it.
  */
 async function createMonacoWorker(label: string): Promise<Worker> {
+  let worker: Worker;
   switch (label) {
     case "typescript":
     case "javascript":
-      return new (await import("monaco-editor/esm/vs/language/typescript/ts.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/language/typescript/ts.worker?worker")).default();
+      break;
     case "css":
     case "scss":
     case "less":
-      return new (await import("monaco-editor/esm/vs/language/css/css.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/language/css/css.worker?worker")).default();
+      break;
     case "json":
-      return new (await import("monaco-editor/esm/vs/language/json/json.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/language/json/json.worker?worker")).default();
+      break;
     case "html":
     case "handlebars":
     case "razor":
-      return new (await import("monaco-editor/esm/vs/language/html/html.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/language/html/html.worker?worker")).default();
+      break;
     default:
-      return new (await import("monaco-editor/esm/vs/editor/editor.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/editor/editor.worker?worker")).default();
+      break;
   }
+  return attachMonacoWorkerErrorHandlers(worker, label);
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
   checkKvDbSchemaFingerprintCoverage,
+  checkRendererWorkerErrorHandlers,
   checkLinuxBrowserLists,
   checkNoSubAppSelfInstall,
   checkPackagedAdeCliHelp,
@@ -319,6 +320,40 @@ describe("check-repo-invariants", () => {
       assert.equal(errors.length, 2);
       assert.match(errors.join("\n"), /apps\/ade-cli\/tsup\.config\.ts/);
       assert.match(errors.join("\n"), /extraSchema\.ts/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces renderer Web Worker error handling through attachWorkerErrorHandlers", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write(
+        "apps/desktop/src/renderer/lib/workerErrors.ts",
+        'export function attachWorkerErrorHandlers(w: Worker) { w.addEventListener("error", (e) => { e.preventDefault(); }); w.addEventListener("messageerror", () => {}); return w; }\n',
+      );
+      write(
+        "apps/desktop/src/renderer/good.ts",
+        'import MyWorker from "./foo.worker?worker";\nimport { attachWorkerErrorHandlers } from "./lib/workerErrors";\nattachWorkerErrorHandlers(new MyWorker());\n',
+      );
+      write(
+        "apps/desktop/src/renderer/missing-helper.ts",
+        'const w = new Worker(new URL("./bar.ts", import.meta.url));\nw.onerror = () => {};\ndocument.addEventListener("keydown", (e) => e.preventDefault());\n',
+      );
+      write(
+        "apps/desktop/src/renderer/window-worker.ts",
+        'const w = new window.Worker(new URL("./baz.ts", import.meta.url));\nvoid w;\n',
+      );
+
+      const errors = checkRendererWorkerErrorHandlers(dir);
+      assert.equal(errors.length, 2);
+      assert.match(errors.join("\n"), /missing-helper\.ts.*attachWorkerErrorHandlers/);
+      assert.match(errors.join("\n"), /window-worker\.ts.*attachWorkerErrorHandlers/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

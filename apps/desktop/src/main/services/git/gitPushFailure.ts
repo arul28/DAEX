@@ -21,6 +21,7 @@ export type GitPushFailureKind =
   | "repository_rule"
   | "stale_lease"
   | "non_fast_forward"
+  | "unborn_branch"
   | "hook_declined"
   | "remote_rejected"
   | "permission_denied"
@@ -88,6 +89,19 @@ export function classifyGitPushFailure(
     return {
       kind: "non_fast_forward",
       message: `The remote branch ${branch} has commits this lane does not have. Pull or rebase this lane, then push again.`,
+    };
+  }
+  const missingRefspec = text.match(/src refspec (\S+) does not match any/i)?.[1]?.replace(/^refs\/heads\//, "") ?? null;
+  if (missingRefspec) {
+    const normalizedBranch = (options.branch ?? "").replace(/^refs\/heads\//, "").trim();
+    const mismatchedCustomRef = Boolean(
+      normalizedBranch && missingRefspec !== "HEAD" && missingRefspec !== normalizedBranch,
+    );
+    return {
+      kind: "unborn_branch",
+      message: mismatchedCustomRef
+        ? `The local ref "${missingRefspec}" does not exist or has no commits yet. Check the branch or push refspec, then push again.`
+        : "This branch has no commits yet. Commit first, then push.",
     };
   }
   if (remoteRejectedLower.includes("hook declined")) {
@@ -161,6 +175,7 @@ const USER_FIXABLE_PUSH_FAILURES: ReadonlySet<GitPushFailureKind> = new Set([
   "repository_rule",
   "stale_lease",
   "non_fast_forward",
+  "unborn_branch",
   "hook_declined",
   "permission_denied",
   "auth_failed",
