@@ -34,7 +34,7 @@ export function buildCodePlan(args: string[]): CliPlan {
       throw new CliUsageError("--from is messages, authenticator or any.");
     }
     const timeoutValue = readValue(args, ["--timeout"]);
-    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : 2 * 60_000;
+    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : 2 * 60_000;
     return {
       kind: "execute",
       label: "code wait",
@@ -82,7 +82,7 @@ export function buildMessagesPlan(args: string[]): CliPlan {
         limit,
         ...(from ? { handle: from } : {}),
         ...(chat ? { chatGuid: chat } : {}),
-        ...(sinceValue ? { sinceMs: Date.now() - parseSnoozeDurationMs(sinceValue) } : {}),
+        ...(sinceValue ? { sinceMs: Date.now() - parseSnoozeDurationMs(sinceValue, "--since") } : {}),
       })],
     };
   }

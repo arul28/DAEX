@@ -11898,7 +11898,10 @@ export function createPtyService({
         entry.startupTimer = null;
         if (entry.disposed) return;
         try {
-          pty.write(`${line}\r`);
+          // PowerShell reads a typed line feed as "insert a line above", which
+          // runs a script's lines out of order. A carriage return is Enter.
+          const typed = selectedWindowsShellKind && toolTypeHint === "shell" ? line.replace(/\r?\n/g, "\r") : line;
+          pty.write(`${typed}\r`);
           setRuntimeState(sessionId, "running");
           scheduleIdleTransition(sessionId);
         } catch (err) {

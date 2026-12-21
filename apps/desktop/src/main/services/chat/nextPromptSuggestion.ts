@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 import { clipHead, clipTail } from "../shared/utils";
 import { buildCodexSamplePrompt, type CodexSampleOutcome } from "./codexThreadSample";
 
@@ -284,7 +285,7 @@ export function createNextPromptSuggestion(deps: NextPromptSuggestionDeps): Next
       if (!reply) return;
       const recentUserMessages = facts.entries
         .filter((entry) => entry.role === "user")
-        .map((entry) => (entry.displayText ?? entry.text).trim())
+        .map((entry) => userMessageTextWithReview(entry, MAX_USER_MESSAGE_CHARS).trim())
         .filter(Boolean)
         .slice(-RECENT_USER_MESSAGES);
       pendingTurnBySession.set(sessionId, turnId);

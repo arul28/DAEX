@@ -12,7 +12,7 @@
  * ISO-BMFF `ftyp` brands of HEIF still images and sequences, as libheif reads
  * them. `mif1` / `msf1` are the generic HEIF brands; the rest are HEVC-coded.
  */
-const HEIC_FTYP_BRANDS = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs"]);
+export const HEIC_FTYP_BRANDS: ReadonlySet<string> = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs"]);
 const HEIF_FTYP_BRANDS = new Set(["mif1", "msf1"]);
 
 /** How far into the file an SVG's root element is looked for. */

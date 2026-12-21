@@ -912,6 +912,12 @@ export type ExternalParentRouter = {
    */
   noteExternalChildSettled?(args: { parentSessionId: string; childSessionId: string }): void;
   /**
+   * These chats were deleted here with their subagents: deletes the subagents
+   * they have in other projects of this machine that are open and on other
+   * machines that are awake. Best effort, never waited for.
+   */
+  deleteSubagentsElsewhere?(parentSessionIds: readonly string[]): void;
+  /**
    * The chat on this machine that started `foreignSessionId`, a chat on
    * another machine as it is named here (`remote:<device>:<chat>`), and a
    * lookup of the chats above that one, whichever open scope holds each. Null

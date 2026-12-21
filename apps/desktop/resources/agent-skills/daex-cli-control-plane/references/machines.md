@@ -46,6 +46,16 @@ daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat 
   a file as base64 or `echo` inside shell commands: that takes several shells
   per file. A pushed file that git does not track stays through the next sync;
   one that overwrites a tracked file counts as an edit made there.
+- Uncommitted changes over 16 MiB do not sync. Commit and push them, or carry
+  them over by hand, each command there with `--code as-is`: check that the copy
+  is on your commit (`git rev-parse HEAD`; `git checkout <sha>` if not, after
+  saving work done there), tar the changed files here, `daex files push` the
+  bundle, unpack it (`tar -xzf <bundle>`), and delete there what
+  `git diff --name-only --diff-filter=D HEAD` lists here.
+- That computer runs other people's and other chats' work too. Stop only a
+  process you started, by its PID (`kill <pid>`, `Stop-Process -Id <pid>`).
+  Never stop by name (`pkill -f electron`, `taskkill /IM node.exe`): it ends
+  DAEX and every other chat's processes there.
 - Git moves code between the machines. To keep work you did there, commit and
   push from there (`daex shell start --machine … --code as-is -- git push origin HEAD:<branch>`),
   then pull here.

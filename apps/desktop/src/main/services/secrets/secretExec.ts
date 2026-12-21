@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { augmentProcessPathWithShellAndKnownCliDirs, setPathEnvValue } from "../ai/cliExecutableResolver";
+import { findWindowsGitBash } from "../ai/windowsGitBash";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { resolveWindowsCmdInvocation, shouldUseWindowsCmdWrapper } from "../shared/processExecution";
 import { destroyChildProcessStreams, isWindowsUncLikePath, resolvePathWithinRoot, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
@@ -102,6 +103,25 @@ function cwdWithinAllowedRoots(cwd: string, allowedRoots: readonly string[]): st
   return null;
 }
 
+/**
+ * What a bare `sh` or `bash` runs on Windows: Git for Windows' own. `sh` is not
+ * on PATH there, and the `bash` that is on it is usually the WSL launcher,
+ * which runs in Linux without this environment. Any other command as given.
+ */
+function windowsPosixShell(file: string, env: NodeJS.ProcessEnv): string {
+  const shell = process.platform === "win32" ? /^(sh|bash)(?:\.exe)?$/i.exec(file)?.[1]?.toLowerCase() : undefined;
+  if (!shell) return file;
+  const bash = findWindowsGitBash({ env });
+  if (!bash) {
+    throw new AdeExpectedError(
+      `Could not start ${file}: it comes with Git for Windows, which is not installed here. Install it from https://git-scm.com/download/win, or use PowerShell: daex secrets exec -- powershell -Command '…' (a secret is $env:NAME there).`,
+      "user",
+    );
+  }
+  const sh = path.join(path.dirname(bash), "sh.exe");
+  return shell === "sh" && fs.existsSync(sh) ? sh : bash;
+}
+
 export async function runWithSecrets(input: {
   command: string[];
   stdin?: string;
@@ -116,8 +136,8 @@ export async function runWithSecrets(input: {
   if (stdin !== undefined && Buffer.byteLength(stdin, "utf8") > MAX_EXEC_STDIN_BYTES) {
     throw new AdeExpectedError(`secrets exec stdin must be ${MAX_EXEC_STDIN_BYTES} bytes or fewer.`, "user");
   }
-  const [file, ...args] = input.command;
-  if (!file) throw new AdeExpectedError("Give the command to run after `--`, e.g. `ade secrets exec -- npm run deploy`.", "user");
+  const [requestedFile, ...args] = input.command;
+  if (!requestedFile) throw new AdeExpectedError("Give the command to run after `--`, e.g. `ade secrets exec -- npm run deploy`.", "user");
   // The command runs in the folder the check resolved (links followed), so a
   // link swapped after the check can't move it. Except a mapped drive that
   // resolves to a UNC share: cmd.exe refuses a UNC folder and would run the
@@ -136,6 +156,7 @@ export async function runWithSecrets(input: {
   const names = Object.keys(input.secrets).sort();
   const values = names.map((name) => input.secrets[name]!).filter(Boolean);
   const env: NodeJS.ProcessEnv = { ...(input.baseEnv ?? userCommandEnv()), ...input.secrets };
+  const file = windowsPosixShell(requestedFile, env);
   const invocation = shouldUseWindowsCmdWrapper(file)
     ? resolveWindowsCmdInvocation(file, args, env)
     : { command: file, args, windowsVerbatimArguments: false };

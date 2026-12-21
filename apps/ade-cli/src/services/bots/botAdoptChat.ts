@@ -198,7 +198,7 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     await scope!.hostScout(botId);
     const hostedOn = (await target!.listBotSessions(botId))[0]?.sessionId ?? null;
     if (hostedOn !== newSessionId) throw new Error(`the ${BRAND.BOT_NOUN} is hosted on ${hostedOn ?? "no chat"}`);
-    await source!.deleteSession({ sessionId: args.sessionId });
+    await source!.deleteSession({ sessionId: args.sessionId, keepSubagents: true });
   } catch (error) {
     // The scout and its chat are made; the plain chat stays so nothing is lost.
     deps.logger.warn("bots.adopt_source_kept", { botId, sessionId: args.sessionId, error: errorText(error) });

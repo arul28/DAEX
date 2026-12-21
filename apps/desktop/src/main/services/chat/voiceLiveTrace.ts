@@ -10,6 +10,7 @@
 import type { AgentChatEvent } from "../../../shared/types";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { redactSecretTokens } from "../../../shared/secretTokenShapes";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 
 const MAX_TRACE_ENTRIES = 30;
 const MAX_EDITED_FILES = 24;
@@ -33,6 +34,19 @@ export function scrubVoiceFileContent(raw: string, maxChars = 4_000): string {
     .replace(SECRET_PATTERN, "[redacted]")
     .replace(ENV_ASSIGN_PATTERN, "$1=[redacted]");
   return cutTextAtCodePoint(cleaned, maxChars);
+}
+
+const REVIEW_TAGS = /(<\/?(?:ade-review|comment|quote|note)\b[^>]*>)/;
+
+/**
+ * A written message with its review comments. Scrubbed whole and then cut,
+ * since a cut secret no longer looks like one, and between the review tags, so
+ * a secret that ends a comment does not take the tag after it along.
+ */
+export function scrubVoiceUserMessage(message: { text?: string | null; displayText?: string | null }, maxChars: number): string {
+  const whole = (value: string | null | undefined): string | null =>
+    value == null ? null : value.split(REVIEW_TAGS).map((part) => scrubVoiceFileContent(part, Number.POSITIVE_INFINITY)).join("");
+  return userMessageTextWithReview({ text: whole(message.text), displayText: whole(message.displayText) }, maxChars);
 }
 
 export type VoiceLiveTraceEntry = {

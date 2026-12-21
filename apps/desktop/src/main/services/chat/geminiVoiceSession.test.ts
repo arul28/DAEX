@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Logger } from "../logging/logger";
 import { createGeminiVoiceSessions, type GeminiVoiceChat } from "./geminiVoiceSession";
 import { createVoiceLiveTraceStore } from "./voiceLiveTrace";
+import { formatThreadReviewBlock } from "../../../shared/threadComments";
+import { scrubVoiceUserMessage } from "./voiceLiveTrace";
 
 const tempDirs: string[] = [];
 
@@ -525,5 +527,28 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     expect(silentTexts.some((t) => t.includes("Latest written reply") && t.includes("delete both this lane and chat"))).toBe(true);
 
     await h.sessions.stop({ sessionId: h.chat.session.id, token: started.token, endReason: "user" });
+  });
+});
+
+// This text leaves the machine for the voice provider.
+describe("scrubVoiceUserMessage", () => {
+  const review = (quote: string): string => formatThreadReviewBlock([{
+    messageExcerpt: "Here is the config",
+    anchor: { kind: "text", quote, prefix: "", suffix: "" },
+    body: "rotate this",
+  }])!;
+
+  it("redacts a secret that ends a comment and still sends the comment", () => {
+    const sent = scrubVoiceUserMessage({ text: `${review("API_KEY=hunter2hunter2")}\n\nplease`, displayText: "please" }, 4_000);
+    expect(sent).not.toContain("hunter2");
+    expect(sent).toContain("<note>rotate this</note>");
+    expect(sent.endsWith("please")).toBe(true);
+  });
+
+  it("redacts a quoted secret that the length limit cuts in two", () => {
+    const text = `${review(`PASSWORD="${"correct horse ".repeat(20)}"`)}\n\nplease`;
+    for (let max = 200; max < text.length; max += 7) {
+      expect(scrubVoiceUserMessage({ text, displayText: "please" }, max)).not.toContain("correct horse");
+    }
   });
 });

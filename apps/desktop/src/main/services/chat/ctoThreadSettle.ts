@@ -12,6 +12,7 @@ import type {
   AgentChatSwitchAccountArgs,
   AgentChatSwitchAccountResult,
 } from "../../../shared/types/chat";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 import type { CtoRefreshContextResult } from "../../../shared/types/cto";
 import {
   defaultProviderInstanceId,
@@ -122,7 +123,7 @@ export function createCtoThreadSettle<M extends CtoSettleSession>(deps: CtoThrea
     // message is re-sent at most once (by the message, not its words).
     if (last.metadata?.ctoResend) return null;
     const shown = last.displayText?.trim() || null;
-    const text = last.metadata?.ctoMidTask === true && shown ? shown : last.text.trim();
+    const text = last.metadata?.ctoMidTask === true && shown ? userMessageTextWithReview(last).trim() : last.text.trim();
     const { ctoMidTask: _midTask, ctoResend: _resend, ...metadata } = last.metadata ?? {};
     return {
       text,

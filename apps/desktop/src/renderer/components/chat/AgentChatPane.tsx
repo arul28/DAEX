@@ -19509,6 +19509,7 @@ function AgentChatPaneContent({
         <>
           <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
           <span className="block whitespace-nowrap">Its saved history is removed for good.</span>
+          <span className="block whitespace-nowrap">Its subagents are deleted too.</span>
         </>
       ),
       icon: <Trash size={16} weight="duotone" />,

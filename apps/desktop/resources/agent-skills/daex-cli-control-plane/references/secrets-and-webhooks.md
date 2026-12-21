@@ -31,6 +31,11 @@ daex secrets delete STRIPE_API_KEY       # this project's own secret only
 daex actions list --domain project_secret --text
 ```
 
+`--timeout` is minutes by default; `30s`, `5m` and `1h` also work. On Windows,
+`sh` and `bash` run in Git Bash (`"$NAME"` works), and the command says so if
+Git for Windows is not installed. In PowerShell the variable is `$env:NAME`:
+`daex secrets exec --env NAME -- powershell -Command 'tool --key $env:NAME'`.
+
 **Never ask the user to paste a secret into chat.** When you need a key,
 token, or webhook secret the project does not have yet, ask for it with the
 private secret card:
