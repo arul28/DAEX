@@ -1248,24 +1248,23 @@ export type RemoteWorkReleasedCopy = { projectRoot: string; path: string; reason
  * every copy the chat has here goes (any project): its shells in each copy's
  * project stop first, and one that is still busy is kept for the hourly sweep
  * instead of failing the rest. `keepUnsynced`: a copy holding work nobody
- * pushed stays, as the sweep keeps it. `byLaneId`: the caller named the copy
- * (`remote-work-…`), an id the chat's copies share in every project here, so
- * all of them go too; its shells are left alone, and a busy copy is kept and
- * named instead of failing the rest.
+ * pushed stays, as the sweep keeps it. `everyProject`: as `ended`, but its
+ * shells are left alone (the copy was named by its id, which the chat's copies
+ * in every project here share).
  */
 export async function releaseChatRemoteWork(args: {
   projectRoot: string;
   owner: string;
   ended: boolean;
   keepUnsynced: boolean;
-  byLaneId?: boolean;
+  everyProject?: boolean;
   logger?: RemoteWorkLogger;
   adeHome?: string;
   /** As `remoteWorkCopiesInRepo`'s. */
   sameRepository?: (left: string, right: string) => boolean;
 }): Promise<{ removed: RemoteWorkReleasedCopy[]; kept: RemoteWorkReleasedCopy[] }> {
   const { projectRoot, owner, ended, keepUnsynced, logger } = args;
-  const everyProject = ended || args.byLaneId === true;
+  const everyProject = ended || args.everyProject === true;
   const adeHome = args.adeHome ?? defaultAdeHome();
   const removed: RemoteWorkReleasedCopy[] = [];
   const kept: RemoteWorkReleasedCopy[] = [];

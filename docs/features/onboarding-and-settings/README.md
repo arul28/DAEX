@@ -444,9 +444,10 @@ Renderer components are under `renderer/components/`.
   worktree folds into its project) and refuses any other with
   `project_not_registered`, registering nothing. The CLI prints how to add it
   and never retries on an in-process brain. When an inherited
-  `ADE_PROJECT_ROOT` differs from the current folder's project, every project
-  command says once on stderr which one it uses (`warnInheritedProjectRoot`);
-  with an explicit `--socket` it is refused.
+  `ADE_PROJECT_ROOT` differs from the current folder's project, a project
+  command says once on stderr which one it uses (`warnInheritedProjectRoot`).
+  Not in a folder of no project, and not for `apple` and `expo`, which work on
+  the app in the folder. With an explicit `--socket` it is refused.
 - **A stranded list comes back once.** When `~/.ade` and `~/.daex` are both
   real folders (a move that failed on Windows), the brain at start copies the
   other name's `projects.json` records this list lacks, whole, with their

@@ -59,7 +59,6 @@ import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main
 import { pathIsWithinRoot, samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
 import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
 import { PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
-import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
 import { MAC_DESKTOP_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/macDesktop";
 import { APP_CONTROL_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/appControl";
@@ -623,14 +622,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   if (machine && !cloudLane && machine.split(",").some((entry) => isCloudLaneMachineSelector(entry))) {
     throw new CliUsageError("--machine cloud makes one new computer for one lane: don't list other machines with it.");
   }
-  if (!machine && primary === "shell") {
-    // An id names a copy this computer may hold itself (`remoteWorkCopyDelete.ts`).
-    if (subcommand === "clean" && !kept.some((token) => isRemoteWorkLaneId(token.replace(/^--lane(?:-id)?=/, "")))) {
-      throw new CliUsageError("daex shell clean deletes your code on another machine: add --machine <name>.");
-    }
-    if (commandFlags.has("--wait")) {
-      throw new CliUsageError("--wait is for a command on another machine: add --machine <name>. Here, run the command in your own shell.");
-    }
+  if (!machine && primary === "shell" && commandFlags.has("--wait")) {
+    throw new CliUsageError("--wait is for a command on another machine: add --machine <name>. Here, run the command in your own shell.");
   }
   if (!machine && !allMachines) return parsed;
   return {

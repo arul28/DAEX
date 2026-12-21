@@ -142,7 +142,8 @@ survive between runs. A new copy waits up to 20 s, else answers
   the chat by the id saved with it, lets that chat, a chat above it or the person
   through, and forwards the owner's own `release_remote_work_copy`. Without it,
   the machine that holds the copy decides (`delete_remote_work_copy`): the
-  person, or the chat there that started the owner. Answer: `{ released, removed,
+  person, or a chat there above the owner (the one that started it, or one above
+  that, in any project open there). Answer: `{ released, removed,
   kept? }`; each `kept` copy has its reason (unpushed work without `--force`, a
   command still running) and the CLI exits 1.
 - **The simulator.** `daex apple … --machine <name>` with no `--lane` uses the

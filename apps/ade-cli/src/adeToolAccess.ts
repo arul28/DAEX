@@ -1,3 +1,5 @@
+import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
+
 /**
  * The ADE tools (`ade/actions/call` by tool name, `adeRpcServer.ts`) that only
  * read. Here, apart from the server, so the brain's door for calls from other
@@ -57,7 +59,7 @@ export const MUTATION_ADE_TOOLS: ReadonlySet<string> = new Set([
   // A chat on another machine deleting its own work copy here.
   "release_remote_work_copy",
   // Deleting one chat's work copy by its id (`remote-work-…`): that chat, one above it, or the person.
-  "delete_remote_work_copy",
+  DELETE_REMOTE_WORK_COPY_TOOL,
   // A chat on another machine whose turn ended letting go of the devices it holds here.
   "release_remote_work_devices",
   // A chat on another machine copying a file into or out of its own work copy here.
@@ -126,6 +128,6 @@ export function isAdeToolWrite(name: string): boolean {
  */
 export const CLEANUP_ADE_TOOLS: ReadonlySet<string> = new Set([
   "release_remote_work_copy",
-  "delete_remote_work_copy",
+  DELETE_REMOTE_WORK_COPY_TOOL,
   "release_remote_work_devices",
 ]);

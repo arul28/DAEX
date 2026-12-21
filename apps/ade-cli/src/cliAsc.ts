@@ -442,8 +442,9 @@ export async function runAscCli(
       );
     }
     // `asc web auth …` reports on its own sign-in; every other `web` command needs one.
-    const webCommand = ascArgsUseWebSession(forwardedArgs) && !forwardedArgs.includes("auth");
-    if (webCommand && allowLocalAscLogin && result.exitCode !== 0 && !interrupted) {
+    const [, webSubcommand] = forwardedArgs.filter((arg) => !arg.startsWith("-"));
+    const needsWebSession = ascArgsUseWebSession(forwardedArgs) && webSubcommand !== "auth";
+    if (needsWebSession && allowLocalAscLogin && result.exitCode !== 0 && !interrupted) {
       const status = await readLocalAscWebSessionStatus({ binaryPath, signal: skillsAbort.signal });
       const help = ascWebSessionFailureHelp(status, { hasApiKey: here?.state === "ready" });
       if (help) process.stderr.write(`${BRAND.NAME}: ${help}\n`);

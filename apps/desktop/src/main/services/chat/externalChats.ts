@@ -913,10 +913,13 @@ export type ExternalParentRouter = {
   noteExternalChildSettled?(args: { parentSessionId: string; childSessionId: string }): void;
   /**
    * The chat on this machine that started `foreignSessionId`, a chat on
-   * another machine as it is named here (`remote:<device>:<chat>`). Null when
-   * no chat here started it.
+   * another machine as it is named here (`remote:<device>:<chat>`), and a
+   * lookup of the chats above that one, whichever open scope holds each. Null
+   * when no chat here started it.
    */
-  localParentOfRemoteChild?(foreignSessionId: string): string | null;
+  localLineageOfRemoteChild?(
+    foreignSessionId: string,
+  ): Promise<{ startedBy: string; parentSessionIdFor: (sessionId: string) => string | null } | null>;
 };
 
 /**

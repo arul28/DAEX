@@ -887,7 +887,7 @@ export function parseAscWebAuthStatusJson(
         lastUsed,
         autoSignIn,
         autoSignInPausedUntil,
-        summary: `Local Apple web session expired (${formatShortUtc(expiresAt)}). Run \`asc web auth login\` in your terminal before scheduled review checks.`,
+        summary: `Local Apple web session expired (${formatShortUtc(expiresAt)}). Run \`daex asc web auth login\` in your terminal before scheduled review checks.`,
         checkedAt,
       };
     }
@@ -900,7 +900,7 @@ export function parseAscWebAuthStatusJson(
         lastUsed,
         autoSignIn,
         autoSignInPausedUntil,
-        summary: `Local Apple web session expires in ~${hoursLeft}h (${formatShortUtc(expiresAt)}). Refresh with \`asc web auth login\` before scheduled review checks.`,
+        summary: `Local Apple web session expires in ~${hoursLeft}h (${formatShortUtc(expiresAt)}). Refresh with \`daex asc web auth login\` before scheduled review checks.`,
         checkedAt,
       };
     }
@@ -929,7 +929,7 @@ export function parseAscWebAuthStatusJson(
       lastUsed,
       autoSignIn,
       autoSignInPausedUntil,
-      summary: `Local Apple web session needs re-login (auto sign-in paused until ${formatShortUtc(autoSignInPausedUntil)}). Run \`asc web auth login\` in your terminal.`,
+      summary: `Local Apple web session needs re-login (auto sign-in paused until ${formatShortUtc(autoSignInPausedUntil)}). Run \`daex asc web auth login\` in your terminal.`,
       checkedAt,
     };
   }
@@ -957,7 +957,7 @@ export function parseAscWebAuthStatusJson(
     autoSignInPausedUntil,
     summary: autoSignIn
       ? "No cached local Apple web session (local asc auto sign-in is enabled)."
-      : "No cached local Apple web session. Run `asc web auth login` in your terminal for `daex asc web …` commands.",
+      : "No cached local Apple web session. Run `daex asc web auth login` in your terminal for `daex asc web …` commands.",
     checkedAt,
   };
 }

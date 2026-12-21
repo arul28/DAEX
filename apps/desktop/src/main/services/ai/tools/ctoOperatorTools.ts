@@ -121,6 +121,7 @@ import {
   AGENT_CHAT_PERMISSION_MODE_VALUES,
   AGENT_CHAT_SPAWN_KIND_VALUES,
   CTO_REACTION_EMOJIS,
+  ctoReactionEndsTurn,
   CTO_REACT_TOOL_DESCRIPTION,
   isUnsupportedActiveTurnDispatchModeError,
   type AgentChatSteerResult,
@@ -502,7 +503,6 @@ export type CtoBotToolDeps = {
   now?: () => number;
 };
 
-/** The optional `machine` argument shared by every tool that can reach another machine. */
 /**
  * Told when a tool ended the turn. agy refuses a final message with no text and
  * no tool call as an error, so a model there needs one character to write:
@@ -511,6 +511,7 @@ export type CtoBotToolDeps = {
 const QUIET_END_NOTE =
   "The turn is over: write nothing more. If your harness refuses an empty final message, write only \".\"; it is not shown.";
 
+/** The optional `machine` argument shared by every tool that can reach another machine. */
 const machineArgSchema = z
   .string()
   .trim()
@@ -4853,8 +4854,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       try {
         const result = await deps.reactToMessage({ emoji });
         if (!result.reacted) return { success: false, error: result.note ?? "Not done." };
-        // 👀 promises an answer, so that turn goes on in words.
-        return { success: true, reacted: true, ...(emoji === "👀" ? {} : { note: QUIET_END_NOTE }) };
+        return { success: true, reacted: true, ...(ctoReactionEndsTurn(emoji) ? { note: QUIET_END_NOTE } : {}) };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }

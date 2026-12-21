@@ -204,10 +204,11 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
       const turnId = showableVerdictTurnId(session);
       if (!turnId) continue;
       try {
-        // The setting is this machine's: a chat that runs elsewhere keeps
-        // the verdict its own brain wrote.
+        // The setting is this machine's: a chat another brain runs keeps the
+        // verdict that brain wrote. A moved chat's copy here has no other
+        // writer (the chat there is a new row), so its verdict is hidden too.
         const chat = await deps.agentChatService.getSessionSummary(session.id);
-        if (!chat || chatIdleStateUnknownHere(chat)) continue;
+        if (!chat || chat.runtimeOwnedElsewhere != null) continue;
         deps.sessionService.setSettleNudgeVerdict({
           sessionId: session.id,
           turnId,

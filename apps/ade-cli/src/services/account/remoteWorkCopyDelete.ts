@@ -1,5 +1,7 @@
 import { crossMachineMoveRelation } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { isRemoteWorkLaneId } from "../../../../desktop/src/shared/types/remoteWork";
+import type { AdeRuntime } from "../../bootstrap";
+import { isRecord } from "../../../../desktop/src/shared/agentObservationNormalizers";
 
 /**
  * Deleting one chat's work copy by its id (`daex shell clean remote-work-…`).
@@ -12,27 +14,47 @@ import { isRemoteWorkLaneId } from "../../../../desktop/src/shared/types/remoteW
  */
 export const DELETE_REMOTE_WORK_COPY_TOOL = "delete_remote_work_copy";
 
-/** The copy a call bound for another machine asks to delete, or null for any other call. */
+/** The copy a call bound for another machine asks to delete (`laneId` null when it is no such id), or null for any other call. */
 export function remoteWorkCopyDeleteRequest(
   method: string,
   params: Record<string, unknown>,
-): { laneId: string; force: boolean } | null {
+): { laneId: string | null; force: boolean } | null {
   if (method !== "ade/actions/call" || params.name !== DELETE_REMOTE_WORK_COPY_TOOL) return null;
-  const args = params.arguments && typeof params.arguments === "object" ? params.arguments as Record<string, unknown> : {};
+  const args = isRecord(params.arguments) ? params.arguments : {};
   const laneId = typeof args.laneId === "string" ? args.laneId.trim() : "";
-  return { laneId: isRemoteWorkLaneId(laneId) ? laneId : "", force: args.force === true };
+  return { laneId: isRemoteWorkLaneId(laneId) ? laneId : null, force: args.force === true };
+}
+
+/**
+ * The parent of a chat or agent CLI, whichever of `runtimes` holds it: a chat
+ * can start one in another project, or be started by a scout. A chat knows its
+ * own parent; an agent CLI's is on its row.
+ */
+export function parentSessionLookup(runtimes: readonly AdeRuntime[]): (sessionId: string) => string | null {
+  return (sessionId) => {
+    for (const runtime of runtimes) {
+      const parent = runtime.agentChatService?.getChatParentSessionId(sessionId)
+        ?? runtime.sessionService.get(sessionId)?.orchestrationParentSessionId
+        ?? null;
+      if (parent) return parent;
+    }
+    return null;
+  };
 }
 
 /** Who may delete a chat's copy: that chat, a chat above it (its parent, that one's parent, …), or the person. */
 export function mayDeleteRemoteWorkCopy(args: {
   person: boolean;
   callerChatSessionId: string | null;
-  /** The chat that owns the copy, as this machine knows it; null when it has no chat here. */
-  ownerChatSessionId: string | null;
+  /**
+   * The chat on this machine nearest the copy's owner: the owner itself where
+   * it runs, or the chat that started it where the copy is. Null when there is none.
+   */
+  nearestChatSessionId: string | null;
   parentSessionIdFor: (sessionId: string) => string | null;
 }): boolean {
   if (args.person) return true;
-  return crossMachineMoveRelation(args.callerChatSessionId, args.ownerChatSessionId, args.parentSessionIdFor) !== "other";
+  return crossMachineMoveRelation(args.callerChatSessionId, args.nearestChatSessionId, args.parentSessionIdFor) !== "other";
 }
 
 export const REMOTE_WORK_COPY_NOT_YOURS =

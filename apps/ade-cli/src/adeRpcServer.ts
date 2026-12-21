@@ -75,6 +75,7 @@ import { isRemoteWorkFileOp, REMOTE_WORK_FILE_CHUNK_BYTES, type RemoteWorkFileOp
 import {
   applyRemoteFolderSync,
   findRemoteFolderCopy,
+  findRemoteFolderCopyForLane,
   markRemoteFolderInstalled,
   openRemoteFolderCopy,
   remoteFolderArchiveName,
@@ -444,6 +445,20 @@ function remoteWorkSameRepository(logger: Parameters<typeof getMachineAccountSto
   return (left, right) => sameRepositoryOnThisComputer(left, right, getMachineAccountStores(logger).accountUserId());
 }
 
+/** Deletes a chat's work copies here (`releaseChatRemoteWork`), as the tools answer it. */
+async function releaseRemoteWorkCopies(
+  runtime: AdeRuntime,
+  args: Omit<Parameters<typeof releaseChatRemoteWork>[0], "logger">,
+): Promise<Record<string, unknown>> {
+  try {
+    const { removed, kept } = await releaseChatRemoteWork({ ...args, logger: runtime.logger });
+    return { released: removed.length > 0, removed, ...(kept.length ? { kept } : {}) };
+  } catch (error) {
+    if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error.message, { code: error.code });
+    throw error;
+  }
+}
+
 function withoutIncludeThreadComments(args: Record<string, unknown>): Record<string, unknown> {
   if (!("includeThreadComments" in args)) return args;
   const { includeThreadComments: _notTheUser, ...rest } = args;
@@ -454,8 +469,10 @@ function withoutIncludeThreadComments(args: Record<string, unknown>): Record<str
 const STAMP_OWN_CHAT_ACTIONS: ReadonlySet<string> = new Set(["project_secret.exec", "messages.send"]);
 
 /**
- * Who a Passwords use or `secrets exec` is credited to in Activity. An outside
- * AI app on ADE MCP has no chat, but it is still an agent, never the person.
+ * Who is asking: an agent, or the person at a client of theirs. An outside AI
+ * app on ADE MCP has no chat, but it is still an agent, never the person.
+ * Credits a Passwords use or `secrets exec` in Activity, and decides what only
+ * the person may do (delete any chat's work copy, preview a terminal whole).
  */
 function activityCaller(session: SessionState): "agent" | "person" {
   return isUserClientSession(session) && !session.identity.remoteMcpConnectionId ? "person" : "agent";
@@ -10442,21 +10459,14 @@ async function runTool(args: {
     if (laneId && laneId !== remoteWorkLaneIdFor(owner)) {
       throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
     }
-    try {
-      const { removed, kept } = await releaseChatRemoteWork({
-        projectRoot: runtime.projectRoot,
-        owner,
-        ended,
-        keepUnsynced,
-        byLaneId: Boolean(laneId),
-        logger: runtime.logger,
-        sameRepository: remoteWorkSameRepository(runtime.logger),
-      });
-      return { released: removed.length > 0, removed, ...(kept.length ? { kept } : {}) };
-    } catch (error) {
-      if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error.message, { code: error.code });
-      throw error;
-    }
+    return await releaseRemoteWorkCopies(runtime, {
+      projectRoot: runtime.projectRoot,
+      owner,
+      ended,
+      keepUnsynced,
+      everyProject: Boolean(laneId),
+      sameRepository: remoteWorkSameRepository(runtime.logger),
+    });
   }
 
   if (name === DELETE_REMOTE_WORK_COPY_TOOL) {
@@ -10470,16 +10480,18 @@ async function runTool(args: {
         `The computer you ask from runs a ${BRAND.NAME} too old to delete code here by its id: update it there, then try again.`,
       );
     }
-    const copies = listMachineRemoteWorkCopies(undefined, runtime.logger).filter((copy) => remoteWorkLaneIdFor(copy.owner) === laneId);
-    const copy = copies[0];
+    if (findRemoteFolderCopyForLane(laneId)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidRequest,
+        "That id is a copy of an app folder from another computer. It is deleted by itself after a week with no use.",
+        { code: "folder_copy" },
+      );
+    }
+    const listed = listMachineRemoteWorkCopies(undefined, runtime.logger).find((entry) => remoteWorkLaneIdFor(entry.owner) === laneId);
+    // This project's own list too: the machine's list of projects can lack one.
+    const here = listed ? null : findRemoteWorkCopyForLane(runtime.projectRoot, laneId);
+    const copy = listed ?? (here ? { ...here, projectRoot: runtime.projectRoot } : null);
     if (!copy) {
-      if (findRemoteWorkCopyForLane(runtime.projectRoot, laneId)) {
-        throw new JsonRpcError(
-          JsonRpcErrorCode.invalidRequest,
-          "That id is a copy of an app folder from another computer. It is deleted by itself after a week with no use.",
-          { code: "folder_copy" },
-        );
-      }
       const elsewhere = await runtime.agentChatService?.findRemoteWorkCopyOwner?.(laneId) ?? null;
       throw new JsonRpcError(
         JsonRpcErrorCode.invalidRequest,
@@ -10489,29 +10501,23 @@ async function runTool(args: {
         { code: elsewhere ? "copy_elsewhere" : "copy_not_found" },
       );
     }
+    // The owner runs on another machine: the chats here above it are the one that started it, and those above that.
+    const lineage = await getExternalParentRouter()?.localLineageOfRemoteChild?.(copy.owner) ?? null;
     if (!mayDeleteRemoteWorkCopy({
       person: activityCaller(session) === "person",
       callerChatSessionId: callerChat,
-      // The owner runs on another machine: a chat here is above it only when it started that chat.
-      ownerChatSessionId: getExternalParentRouter()?.localParentOfRemoteChild?.(copy.owner) ?? null,
-      parentSessionIdFor: (sessionId) => directParentSessionId(runtime, sessionId),
+      nearestChatSessionId: lineage?.startedBy ?? null,
+      parentSessionIdFor: lineage?.parentSessionIdFor ?? (() => null),
     })) {
       throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
     }
-    try {
-      const { removed, kept } = await releaseChatRemoteWork({
-        projectRoot: copy.projectRoot,
-        owner: copy.owner,
-        ended: false,
-        keepUnsynced: toolArgs.force !== true,
-        byLaneId: true,
-        logger: runtime.logger,
-      });
-      return { released: removed.length > 0, removed, ...(kept.length ? { kept } : {}) };
-    } catch (error) {
-      if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error.message, { code: error.code });
-      throw error;
-    }
+    return await releaseRemoteWorkCopies(runtime, {
+      projectRoot: copy.projectRoot,
+      owner: copy.owner,
+      ended: false,
+      keepUnsynced: toolArgs.force !== true,
+      everyProject: true,
+    });
   }
 
   if (name === "find_remote_work_copy") {

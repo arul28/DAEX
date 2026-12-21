@@ -190,7 +190,8 @@ daex prs resolve-thread <pr> --thread <id>
 
 Every `daex prs` command that posts text takes `--body "<text>"` or
 `--body-file <path>` (`-` reads stdin), never both: `create`, `body`,
-`comment`, `comment-edit`, `reply`, `review-comment` and `review`. Use the
+`update-description`, `comment`, `comment-edit`, `reply`, `review-comment` and
+`review`. Use the
 file for more than one line, and always on Windows, where `daex.cmd` cuts an
 argument at its first line break.
 

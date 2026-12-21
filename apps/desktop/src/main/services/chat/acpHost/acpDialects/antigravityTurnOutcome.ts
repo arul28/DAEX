@@ -15,8 +15,8 @@
  * Before each prompt ADE notes the last step index; after it, it reads only
  * the newest step the prompt added, read-only, a bounded prefix of its
  * payload (and the few before it when that step is agy's empty-answer
- * refusal: see `endedEmptyAfterToolCall`). A file that is missing, unreadable or not a plain file leaves the
- * turn to the typed signal.
+ * refusal: see `endedEmptyAfterToolCall`). A file that is missing,
+ * unreadable or not a plain file leaves the turn to the typed signal.
  */
 
 import fs from "node:fs";

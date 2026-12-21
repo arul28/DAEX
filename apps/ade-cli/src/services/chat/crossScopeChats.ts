@@ -60,6 +60,7 @@ import { samePathOnPlatform } from "../../../../desktop/src/shared/pathContainme
 import { parseForeignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
 import type { PermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
 import { MachineNotFoundError, errorMessage, isRecord } from "../account/machineBridge";
+import { parentSessionLookup } from "../account/remoteWorkCopyDelete";
 
 /** What one machine sends another to wake a parent there. */
 export type RemoteWakePayload = {
@@ -593,6 +594,15 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
 
   const hasChat = (runtime: AdeRuntime, sessionId: string): boolean =>
     runtime.agentChatService?.permissionLevelOf(sessionId) != null;
+
+  /** Every runtime open on this machine: projects, personal chats, scouts. Never boots one. */
+  const openRuntimes = async (): Promise<AdeRuntime[]> => {
+    const projects = deps.projectRegistry.list().map(async (record) =>
+      (await deps.scopeRegistry.getIfBooted(record.projectId)?.catch(() => null))?.runtime ?? null);
+    const others = [deps.personalChatScope, deps.botsScope].map(async (scope) =>
+      await scope?.peekRuntime()?.catch(() => null) ?? null);
+    return (await Promise.all([...projects, ...others])).filter((runtime): runtime is AdeRuntime => runtime != null);
+  };
 
   /**
    * The runtime holding `sessionId` on this machine. Booted scopes are always
@@ -1167,12 +1177,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   const router: ExternalParentRouter = {
-    localParentOfRemoteChild(foreignSessionId) {
+    async localLineageOfRemoteChild(foreignSessionId) {
       const childSessionId = parseForeignCallerSessionId(foreignSessionId)?.chatSessionId;
       const machineKey = externalChatContext(foreignSessionId)?.machineKey;
       if (!childSessionId || !machineKey) return null;
-      return remoteChildren.find((entry) => entry.childSessionId === childSessionId && entry.machineKey === machineKey)
-        ?.parentChatSessionId ?? null;
+      const startedBy = remoteChildren
+        .find((entry) => entry.childSessionId === childSessionId && entry.machineKey === machineKey)?.parentChatSessionId;
+      return startedBy ? { startedBy, parentSessionIdFor: parentSessionLookup(await openRuntimes()) } : null;
     },
     route(wake, options) {
       const durable = options?.durable === true;

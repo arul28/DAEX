@@ -112,10 +112,10 @@ They say when the Apple web session expired (Apple ends one on its own, so a
 scheduled lookup can fail with no change on your side). Then:
 
 1. Do not retry, and do not report the lookup as empty: it did not run.
-2. Do the part that needs no web session with the API key. `daex asc bundle-ids
-   capabilities list --bundle <BUNDLE_ID>` reads what a bundle ID has enabled; apps,
-   builds, testflight, signing, metadata, iap, reviews, status, validate and publish
-   work too. Only capabilities managed by Apple's web portal have to wait.
+2. Do the part that needs no web session with the API key; the error names the
+   commands that still work. `daex asc bundle-ids capabilities list --bundle
+   <BUNDLE_ID>` reads what a bundle ID has enabled. Only what Apple's web portal
+   manages has to wait.
 3. Ask the person to run `daex asc web auth login` in their own terminal on that
    computer, then run the command again.
 

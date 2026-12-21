@@ -384,7 +384,7 @@ Fix until passing before moving to the next.
 An agent shell carries its own project, lane and chat (`ADE_PROJECT_ROOT`,
 `ADE_WORKSPACE_ROOT`, `ADE_LANE_ID`, `ADE_CHAT_SESSION_ID`) and the installed
 brain's socket. A `daex` run in a fixture folder uses those, not the fixture, and
-writes to the real project (it says so once on stderr). Clear them, and give the
+writes to the real project (inside another repository it says so once on stderr). Clear them, and give the
 fixture its own home, project and socket:
 
 ```bash
@@ -401,7 +401,8 @@ fx --socket "$S" --project-root "$F/project" projects add "$F/project" --text
 fx --socket "$S" --project-root "$F/project" lanes list --text
 ```
 
-- `--socket`, `--role` and `--project-root` go before the command.
+- `--socket`, `--role` and `--project-root` go before the command (`serve` also
+  takes its own `--socket`, the one it listens on).
 - When done, stop that brain by its own PID (check its command line names your
   socket first), then delete `$F`. Never stop a `daex` you did not start.
 - **Keep scratch files in the lane:** `<lane>/.ade/tmp/` is git-ignored, goes away

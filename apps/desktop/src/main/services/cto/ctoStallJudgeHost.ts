@@ -295,10 +295,15 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
     const awaitingInput = Boolean(summary.awaitingInput || summary.pendingInputItemId);
     const card = awaitingInput ? loadedCard(sessionId) : null;
     const savedKey = summary.pendingInputItemId?.trim();
-    // A chat this brain cannot judge may wait on a card only its own brain sees.
-    const pendingKey: string | null | undefined = !awaitingInput ? (deps.idleStateUnknownHere(sessionId) ? undefined : null)
-      : savedKey ? savedKey
-        : card === undefined ? undefined : (card?.key ?? null);
+    let pendingKey: string | null | undefined;
+    if (!awaitingInput) {
+      // A chat this brain cannot judge may wait on a card only its own brain sees.
+      pendingKey = deps.idleStateUnknownHere(sessionId) ? undefined : null;
+    } else if (savedKey) {
+      pendingKey = savedKey;
+    } else {
+      pendingKey = card === undefined ? undefined : card?.key ?? null;
+    }
     const loaded = deps.loadedChat(sessionId);
     const turnActive = summary.status === "active" || Boolean(summary.currentTurnStartedAt) || Boolean(summary.turnAcceptedAt);
     return {
@@ -324,6 +329,8 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
     // Cheap skip before a summary: a chat that has not moved in a day is history.
     const rowSeenMs = Date.parse(row.lastActivityAt ?? row.startedAt ?? "");
     if (Number.isFinite(rowSeenMs) && nowMs - rowSeenMs > HISTORY_MS && !deps.loadedChat(childSessionId)) return null;
+    // Its idle here is a guess, so it is never a stall: the brain that runs it reports for it.
+    if (deps.idleStateUnknownHere(childSessionId)) return null;
     let summary: AgentChatSessionSummary | null;
     try {
       summary = await deps.summary(childSessionId);
@@ -334,8 +341,6 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
     // The seed list outlives takeovers and reparenting. Lineage alone
     // does not mean this Scout is still supervising the chat.
     if (!summary || summary.spawnKind === "peer" || summary.orchestrationParentSessionId?.trim() !== ctoSessionId) return null;
-    // Its idle here is a guess, so it is never a stall: the brain that runs it reports for it.
-    if (deps.idleStateUnknownHere(childSessionId)) return null;
     const basics = childBasics(childSessionId, row, summary);
     const snoozedUntilMs = row.snoozedUntil ? Date.parse(row.snoozedUntil) : Number.NaN;
     const pr = deps.prForLane(summary.laneId);

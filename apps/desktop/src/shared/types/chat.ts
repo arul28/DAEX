@@ -7179,6 +7179,14 @@ export const CHAT_REACTION_EMOJIS: readonly ChatReactionEmoji[] = [
 export const CTO_REACTION_EMOJIS = ["👍", "👀", "✅", "🎉", "❤️", "😂", "😢"] as const;
 export type CtoReactionEmoji = (typeof CTO_REACTION_EMOJIS)[number];
 
+/**
+ * 👀 promises an answer, so the turn goes on: what the look finds may follow
+ * in words. Every other reaction is the whole answer.
+ */
+export function ctoReactionEndsTurn(emoji: CtoReactionEmoji): boolean {
+  return emoji !== "👀";
+}
+
 export const CTO_REACTION_MEANINGS = Object.fromEntries(
   CTO_REACTION_EMOJIS.map((emoji) => [emoji, CHAT_REACTION_MEANINGS[emoji]]),
 ) as Readonly<Record<CtoReactionEmoji, string>>;

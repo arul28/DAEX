@@ -8165,10 +8165,7 @@ function resolveLinearWriteCommand(
   // Everything after `--` is the value as typed, words that look like flags included.
   const literalTail = takeArgsAfterTerminator(args);
   const explicitIssueId = asString(readIssueIdFlag(args));
-  const flagValue = valueFileFlagNames.length
-    ? readTextOrFileOption(args, valueFlagNames, valueFileFlagNames)
-    : readValue(args, valueFlagNames);
-  const explicitValue = asString(flagValue) ?? (literalTail ? asString(literalTail.join(" ")) : null);
+  const explicitValue = asString(readTextOrFileOption(args, valueFlagNames, valueFileFlagNames)) ?? (literalTail ? asString(literalTail.join(" ")) : null);
   const positionals: string[] = [];
   let next = firstPositional(args);
   while (next != null) {
@@ -12826,7 +12823,11 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
   }
   if (sub === "review") {
     const body = readPrText(args) ?? "";
-    const event = readValue(args, ["--event"]) ?? "comment";
+    // GitHub takes these three in capitals and refuses anything else.
+    const event = (readValue(args, ["--event"]) ?? "comment").trim().toUpperCase().replace(/-/g, "_");
+    if (event !== "APPROVE" && event !== "COMMENT" && event !== "REQUEST_CHANGES") {
+      throw new CliUsageError("--event must be approve, comment or request_changes.");
+    }
     const mode = firstPositional(args) ?? "submit";
     if (mode !== "submit")
       throw new CliUsageError("prs review supports submit.");
@@ -13126,8 +13127,9 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
       }
       return remoteWorkCopyDeletePlan(laneId, force);
     }
+    if (!remote) throw new CliUsageError("daex shell clean deletes your code on another machine: add --machine <name>, or name the code by its id (remote-work-<id>).");
     if (force) throw new CliUsageError("--force goes with an id: daex shell clean remote-work-<id> --force. Without one, your code there is deleted whatever it holds.");
-    // Only with --machine (cliMachineTargeting.ts): delete this chat's work copy there.
+    // Delete this chat's work copy on that machine.
     return {
       kind: "execute",
       label: "shell clean",
@@ -28608,6 +28610,7 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   "--item",
   "--item-id",
   "--body-file",
+  "--note-file",
   // `chat read --tool <n>`: a session after it is not its value.
   "--tool",
   "--tool-output",
@@ -31496,9 +31499,11 @@ function inheritedProjectRootConflict(
   explicitSocket: boolean,
 ): { inherited: string; here: string } | null {
   if (options.projectRoot != null) return null;
-  // Only parsed project options confirm an explicit socket. For a socket
-  // inherited from the shell, keep the existing advisory behavior.
+  // Only a parsed project option confirms the project for a typed --socket,
+  // which is refused; anything else only gets the warning.
   if (!explicitSocket) {
+    // In no project at all (a scout's own folder, a temp folder): nothing here to mix up.
+    if (isPlainStandaloneFolder(process.cwd())) return null;
     const argv = process.argv.slice(2);
     if (argv.some((token) => /^--(?:project-root|root|workspace-root)(?:=|$)/.test(token))) return null;
     try {
@@ -31515,20 +31520,26 @@ function inheritedProjectRootConflict(
   return pathsEqual(realpathIfExists(here), realpathIfExists(inherited)) ? null : { inherited, here };
 }
 
+/** How long `machines show --projects` waits for the machine it shows. */
+const SHOWN_MACHINE_PROJECTS_BUDGET_MS = 15_000;
+
+/** The machine `machines show` answered with; null when it answered with none. */
+function shownMachine(values: JsonObject): Record<string, unknown> | null {
+  const shown = unwrapActionEnvelope(values.result);
+  return isRecord(shown) && isRecord(shown.machine) ? shown.machine : null;
+}
+
+const showsThisMachine = (values: JsonObject): boolean => shownMachine(values)?.isThisMachine === true;
+
 /** `machines show --projects`: the machine's answer plus every project it holds, or why that list is missing. */
 function machineShowWithProjects(values: JsonObject): unknown {
   const shown = unwrapActionEnvelope(values.result);
   if (!isRecord(shown) || !isRecord(shown.machine)) return shown;
-  const machineKey = asString(shown.machine.machineKey);
-  const roster = isRecord(values.roster) ? values.roster : {};
-  const row = firstArray(roster, ["machines"]).find((entry) => asString(entry.machineKey) === machineKey);
-  const local = shown.machine.isThisMachine === true;
-  const listed = local ? values.localProjects : row?.projects;
+  const answer = values.projects;
+  // Another machine's list arrives inside its answer (`machines.call`).
+  const listed = isRecord(answer) && "result" in answer ? answer.result : answer;
   if (!Array.isArray(listed)) {
-    const failed = local ? values.localProjects : roster;
-    const reason = (local ? null : asString(row?.note) ?? asString(roster.message))
-      ?? (isRecord(failed) ? asString(failed.error) : null)
-      ?? "the machine did not answer";
+    const reason = (isRecord(answer) ? asString(answer.error) : null) ?? "the machine did not answer";
     return { ...shown, projects: null, projectsNote: reason };
   }
   return {
@@ -31620,11 +31631,23 @@ function buildMachinesPlan(args: string[]): CliPlan {
       machineAutoStart: true,
       steps: [
         accountActionStep("result", "showMachine", { machine: machine.trim() }),
-        // The snapshot names only projects with recent Activity. The roster
-        // reads each other machine's own list, never this machine's.
+        // The snapshot names only projects with recent Activity, so the list is
+        // read from that one machine, which a read never wakes.
         ...(includeProjects ? [
-          { key: "roster", method: "machines.list", params: { includeProjects: true }, optional: true },
-          { key: "localProjects", method: "projects.list", params: {}, optional: true },
+          { key: "projects", method: "projects.list", params: {}, optional: true, skipWhen: (values) => !showsThisMachine(values) },
+          {
+            key: "projects",
+            method: "machines.call",
+            params: (values) => ({
+              machine: shownMachine(values)?.machineKey ?? machine.trim(),
+              scope: { kind: "machine" },
+              request: { method: "projects.list", params: {} },
+              timeoutMs: SHOWN_MACHINE_PROJECTS_BUDGET_MS,
+              wake: false,
+            }),
+            optional: true,
+            skipWhen: showsThisMachine,
+          },
         ] satisfies InvocationStep[] : []),
       ],
       ...(includeProjects ? { shapeResult: machineShowWithProjects } : {}),
@@ -32409,7 +32432,7 @@ async function createConnection(
       conflict,
     );
   }
-  // Every command that uses the project says so, whichever brain (or none) answers it.
+  // Said for any command that uses the project, whichever brain (or none) answers it.
   if (conflict) warnInheritedProjectRoot(conflict);
   /** Why the machine brain was not used, for a live-only call that then has nowhere to go. */
   let machineConnectError: unknown = null;
@@ -48262,6 +48285,17 @@ function readProofWarnings(record: Record<string, unknown>): string[] {
 }
 
 /**
+ * The citation fields of proof that is in the drawer: just filed, `--reuse`d,
+ * or the earlier one a duplicate was refused for. `cite` is one string (the
+ * first citation, null when none of it is a picture or video); `cites` is
+ * always the whole list.
+ */
+function proofCiteFields(citations: readonly unknown[]): { cite: string | null; cites: string[] } {
+  const cites = citations.map(asString).filter((cite): cite is string => cite !== null);
+  return { cite: cites[0] ?? null, cites };
+}
+
+/**
  * Turns a filing command's raw ingest payload into the one thing its caller
  * actually has to read: did a record land, and where.
  *
@@ -48270,17 +48304,6 @@ function readProofWarnings(record: Record<string, unknown>): string[] {
  * has to find it; a JSON blob that merely lacks an `artifacts` array is exactly
  * what went unread when six attaches in a row silently did nothing.
  */
-/**
- * The citation fields every proof result carries, however it ended: filed,
- * `--reuse`d or refused as a duplicate. `cite` is one string (the first
- * citation, null when nothing here can show in an answer); `cites` is always
- * the whole list.
- */
-function proofCiteFields(citations: readonly unknown[]): { cite: string | null; cites: string[] } {
-  const cites = citations.map(asString).filter((cite): cite is string => cite !== null);
-  return { cite: cites[0] ?? null, cites };
-}
-
 function summarizeProofFiling(
   spec: { command: string; verify: boolean },
   values: JsonObject,
