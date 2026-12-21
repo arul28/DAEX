@@ -1,6 +1,7 @@
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
 import type { DictationPreview, VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
 import type { CtoHomeMachineRecord } from "../shared/ctoHomeMachine";
+import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
 import type {
   AgentChatFallbackChainView,
   AgentChatGetFallbackChainArgs,
@@ -4107,14 +4108,26 @@ declare global {
           args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
           pin: OpenProjectBinding,
         ) => Promise<{ cleared: boolean; inheritedProjectGrant?: boolean }>;
-        setPlanPreference?: (
+        setPlanPreference: (
           args: {
-            slot: string;
+            slot: ApplePlanPrefSlot;
             value: string;
             laneId?: string | null;
             label?: string | null;
-            writer?: "device-picker" | "question-card" | "plan-ask-card";
+            writer: ApplePlanWriterKind;
           },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<unknown>;
+        /**
+         * The project's saved Apple preferences (Settings reads `sim_model`). Null when the host has none.
+         * `slots`: the slots the brain stores; absent from an older brain.
+         */
+        getPlanPreferences: (
+          args: { laneId?: string | null } | undefined,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<{ projectDefaults: ApplePlanPrefDefaults; slots?: ApplePlanPrefSlot[] } | null>;
+        clearPlanPreference: (
+          args: { slot: ApplePlanPrefSlot; laneId?: string | null; writer: ApplePlanWriterKind },
           pin?: OpenProjectBinding | null,
         ) => Promise<unknown>;
         renderAck: (args: { requestId: string }, pin: OpenProjectBinding) => Promise<{ ok: boolean }>;

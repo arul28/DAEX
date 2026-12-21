@@ -76,6 +76,27 @@ struct WorkApplePlanCardModel: Hashable {
   var options: [WorkApplePlanOption]
   let canRemember: Bool
   let rememberScopeLabel: String
+  /// The model a new lane simulator will be (`simulatorModel`). Nil from an
+  /// older brain and whenever no option would make a new simulator.
+  var simulatorModel: WorkApplePlanSimulatorModel? = nil
+}
+
+/// One simulator model the person can pick ("iPhone 18 Pro").
+struct WorkApplePlanSimulatorChoice: Hashable {
+  /// The device type identifier the brain stores (`sim_model`).
+  let id: String
+  let label: String
+}
+
+/// "Simulator: iPhone 18 Pro · Change", under the options that make a new simulator.
+struct WorkApplePlanSimulatorModel: Hashable {
+  /// The options the line belongs to.
+  let optionIds: Set<String>
+  /// What a new simulator would be; nil until the person has chosen one for
+  /// this project, and then the main button waits for a pick. Always one of `choices`.
+  let current: WorkApplePlanSimulatorChoice?
+  /// Already ordered by the brain, at most `workApplePlanSimModelChoicesMax`.
+  let choices: [WorkApplePlanSimulatorChoice]
 }
 
 /// The answer keys the brain reads (`APPLE_PLAN_*_QUESTION_ID` in `shared/applePlan.ts`).
@@ -84,6 +105,8 @@ enum WorkApplePlanAnswerKey {
   static let remember = "apple_plan_remember"
   static let spendConfirm = "apple_plan_spend_confirm"
   static let spendConfirmValue = "confirm"
+  /// The simulator model's device type id, sent only with an option in `simulatorModel.optionIds`.
+  static let simModel = "apple_plan_sim_model"
 }
 
 private let workApplePlanIntents: Set<String> = ["preview", "my-iphone", "share", "ship", "test"]
@@ -108,6 +131,28 @@ private func planFlag(_ value: Any?) -> Bool? {
 
 private func planSteps(_ value: Any?, limit: Int) -> [String] {
   Array(((value as? [Any]) ?? []).compactMap(planText).prefix(limit))
+}
+
+private func planSimChoice(_ value: Any?) -> WorkApplePlanSimulatorChoice? {
+  guard let entry = value as? [String: Any], let id = planText(entry["id"]), let label = planText(entry["label"]) else { return nil }
+  return WorkApplePlanSimulatorChoice(id: id, label: label)
+}
+
+/// The most simulator models the line offers (`APPLE_PLAN_SIM_MODEL_CHOICES_MAX`).
+private let workApplePlanSimModelChoicesMax = 40
+
+/// `simulatorModel`, leniently: anything malformed, no options or no choices
+/// means no line, never a lost card. A `current` that isn't `{id, label}`, or
+/// isn't among the offered choices, reads as not chosen yet, as on desktop.
+private func planSimulatorModel(_ value: Any?) -> WorkApplePlanSimulatorModel? {
+  guard let raw = value as? [String: Any] else { return nil }
+  let optionIds = Set(((raw["optionIds"] as? [Any]) ?? []).compactMap(planText))
+  var seen = Set<String>()
+  let choices = Array(((raw["choices"] as? [Any]) ?? []).compactMap(planSimChoice).filter { seen.insert($0.id).inserted }
+    .prefix(workApplePlanSimModelChoicesMax))
+  guard !optionIds.isEmpty, !choices.isEmpty else { return nil }
+  let current = planSimChoice(raw["current"]).flatMap { current in choices.contains { $0.id == current.id } ? current : nil }
+  return WorkApplePlanSimulatorModel(optionIds: optionIds, current: current, choices: choices)
 }
 
 /// Parses `providerMetadata.applePlanChoice`, as `readApplePlanCard` does on
@@ -182,7 +227,8 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
     checklist: checklist,
     options: options,
     canRemember: planTrue(raw["canRemember"]),
-    rememberScopeLabel: planText(raw["rememberScopeLabel"]) ?? "Remember for this workspace"
+    rememberScopeLabel: planText(raw["rememberScopeLabel"]) ?? "Remember for this workspace",
+    simulatorModel: planSimulatorModel(raw["simulatorModel"])
   )
 }
 
@@ -192,7 +238,7 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
 @MainActor
 enum WorkApplePlanPicks {
   /// The team is kept on its own: a team with no ready place has no option to keep.
-  struct Pick { var optionId: String?; var remember: Bool?; var teamId: String? = nil }
+  struct Pick { var optionId: String?; var remember: Bool?; var teamId: String? = nil; var simModelId: String? = nil }
   static var kept: [String: Pick] = [:]
   static func key(requestId: String?, planId: String) -> String { "\(requestId ?? ""):\(planId)" }
 }
@@ -556,6 +602,28 @@ enum WorkApplePlanCardFixtures {
              "unavailable": "Asleep", "setup": ["Wake your MacBook.", "Then tap Check again."]]),
         opt(["id": "check-again", "label": "Check again", "subtitle": "Looks for your Macs again."]),
       ]]
+    case "sim-model", "sim-model-choose":
+      // A new lane simulator: "Simulator: <model> · Change" under the Mac rows,
+      // and with no model chosen yet for this project, a pick before Open.
+      let models: [[String: Any]] = [
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", "label": "iPhone 18 Pro"],
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro-Max", "label": "iPhone 18 Pro Max"],
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPhone-18", "label": "iPhone 18"],
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo", "label": "iPhone Duo"],
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M6-12GB", "label": "iPad Pro 13-inch (M6) with an unusually long name"],
+      ]
+      card = ["planId": "ap_mock_\(variant)", "intent": "preview", "question": "Where should I open your app?",
+              "simulatorModel": [
+                "optionIds": ["peer-mac:studio", "peer-mac:macbook"],
+                "current": variant == "sim-model" ? models[0] as Any : NSNull(),
+                "choices": models,
+              ],
+              "options": [
+                opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Streams here, live.",
+                     "needs": ["Opens in a simulator on your Mac Studio.", "It streams here, so you can tap around."], "eta": "About 1 min", "recommended": true]),
+                opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "A simulator on your MacBook.", "eta": "About 1 min"]),
+                cloudIphone,
+              ]]
     case "legacy":
       // An older brain: no needs, eta, unavailable, setup, checklist or machine key.
       card = ["planId": "ap_mock_legacy", "intent": "preview", "question": "Where should I run the iPhone Simulator?", "options": [

@@ -2318,6 +2318,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   case applePlanShipTeams = "apple-plan-ship-teams"
   case applePlanSetup = "apple-plan-setup"
   case applePlanLegacy = "apple-plan-legacy"
+  /// The simulator model line: a model already chosen, and none chosen yet.
+  case applePlanSimModel = "apple-plan-sim-model"
+  case applePlanSimModelChoose = "apple-plan-sim-model-choose"
   /// The preview card after the brain refused an answer: its options expired.
   case applePlanExpired = "apple-plan-expired"
   case applePlanLink = "apple-plan-link"
@@ -2945,6 +2948,8 @@ struct ADEPreviewScreenHost: View {
     case .applePlanShipTeams: WorkApplePlanCardPreview(variant: "ship-teams")
     case .applePlanSetup: WorkApplePlanCardPreview(variant: "setup")
     case .applePlanLegacy: WorkApplePlanCardPreview(variant: "legacy")
+    case .applePlanSimModel: WorkApplePlanCardPreview(variant: "sim-model")
+    case .applePlanSimModelChoose: WorkApplePlanCardPreview(variant: "sim-model-choose")
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     case .applePlanLink: WorkApplePhoneLinkPreview()
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
@@ -5342,6 +5347,14 @@ struct WorkApplePlanCardPreview: View {
     chatView.onSteerPlainText = { _ in true }
     return NavigationStack { chatView }
   }
+}
+
+#Preview("Apple plan - simulator model") {
+  WorkApplePlanCardPreview(variant: "sim-model")
+}
+
+#Preview("Apple plan - choose a simulator model") {
+  WorkApplePlanCardPreview(variant: "sim-model-choose")
 }
 #endif
 

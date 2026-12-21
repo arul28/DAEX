@@ -139,6 +139,12 @@ export type LaneDeviceRegistryDeps = {
   openProjectDatabase?: ((dbPath: string) => { prepare: (sql: string) => { get: (...params: string[]) => unknown; all: (...params: string[]) => unknown[] }; close: () => void }) | null;
   /** Human name for a lane, used in the device's name. Null falls back to the id. */
   resolveLaneName?: ((laneId: string) => string | null) | null;
+  /**
+   * The simulator model the person chose for this project (the `sim_model`
+   * plan preference), or null. A new lane device starts as it, ahead of the
+   * last-used model; the registry only reads it, never writes it.
+   */
+  readPreferredDeviceType?: (() => string | null) | null;
   /** The lanes DB. Omitted in hosts that have none; the registry then keeps rows in memory. */
   store?: LaneDeviceStore | null;
   /**
@@ -566,6 +572,18 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     }
   };
 
+  const preferredDeviceType = (): string | null => {
+    try {
+      return deps.readPreferredDeviceType?.()?.trim() || null;
+    } catch (error) {
+      // The project's chosen model is unreadable: the last-used model decides.
+      deps.logger.warn?.("apple.preferred_device_type_read_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  };
+
   const dataRoot = (): string => deps.deviceDataRoot?.trim() || appleDeviceDataRoot();
 
   /** Does the project that made this device still use it? See `appleMarkerProjectHolds`. */
@@ -699,6 +717,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       runtime: args.runtime,
       deviceType: args.deviceType,
       from: args.from,
+      preferredDeviceType: preferredDeviceType(),
       lastDeviceType: lastDeviceType(),
     });
     const laneName = laneNameFor(laneId);
@@ -1001,8 +1020,11 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
   const borrowFreeDevice = async (laneId: string): Promise<AppleLaneDevice | null> => {
     const installed = (await deps.listInstalledSimulators()).filter((sim) => sim.isAvailable);
     const ownership = new Map(ownershipFor(installed).map((info) => [info.udid, info]));
-    const preferredType = lastDeviceType();
-    const rank = (sim: AppleInstalledSimulator): number => (preferredType && sim.deviceTypeIdentifier === preferredType ? 0 : 1);
+    const usual = [preferredDeviceType(), lastDeviceType()];
+    const rank = (sim: AppleInstalledSimulator): number => {
+      const at = sim.deviceTypeIdentifier ? usual.indexOf(sim.deviceTypeIdentifier) : -1;
+      return at < 0 ? usual.length : at;
+    };
     const candidates = installed
       .filter((sim) => {
         const info = ownership.get(sim.udid);
@@ -1233,9 +1255,10 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       // The service's own default, so the picker starts where `device-create`
       // with no flags would land.
       let defaultNewDevice: AppleDeviceListResult["defaultNewDevice"] = null;
+      const last = runtimes ? lastDeviceType() : null;
       if (runtimes?.length) {
         try {
-          const spec = pickAppleDeviceSpec({ runtimes, lastDeviceType: lastDeviceType() });
+          const spec = pickAppleDeviceSpec({ runtimes, preferredDeviceType: preferredDeviceType(), lastDeviceType: last });
           defaultNewDevice = { runtime: spec.runtime.identifier, deviceType: spec.deviceType.identifier };
         } catch {
           defaultNewDevice = null;
@@ -1248,7 +1271,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         owners: ownersFor(laneId),
         laneId,
         disk,
-        ...(runtimes ? { runtimes, defaultNewDevice } : {}),
+        ...(runtimes ? { runtimes, defaultNewDevice, lastDeviceType: last } : {}),
         // The storage read asks with `installed: false`; ownership still needs the list.
         ...(args.disk
           ? { ownership: ownershipFor(wantInstalled ? installed : await deps.listInstalledSimulators().catch(() => [])) }

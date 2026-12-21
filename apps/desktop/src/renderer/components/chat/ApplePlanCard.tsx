@@ -6,7 +6,7 @@
  * it or write saved preferences / spend consents on the person's behalf.
  */
 
-import { useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import {
   ArrowClockwise,
   Camera,
@@ -25,10 +25,12 @@ import {
   APPLE_PLAN_OPTION_QUESTION_ID,
   APPLE_PLAN_REPLACED,
   APPLE_PLAN_REMEMBER_QUESTION_ID,
+  APPLE_PLAN_SIM_MODEL_QUESTION_ID,
   APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
   APPLE_PLAN_SPEND_CONFIRM_VALUE,
   type ApplePlanCardMetadata,
   type ApplePlanCardOption,
+  type ApplePlanChoice,
   type ApplePlanTeam,
 } from "../../../shared/applePlan";
 import { BRAND } from "../../../shared/brand";
@@ -37,6 +39,9 @@ import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { withChatPin } from "./chatMachinePin";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { showToast } from "../app/toast/toastStore";
+import { AnchoredMenu } from "../ui/AnchoredMenu";
+import { moveMenuFocus } from "../ui/ContextMenu";
+import { Z_LAYERS } from "../ui/zLayers";
 import { CardError, CardReceipt } from "./composerCardParts";
 import { MachineAvatar, machineFormFactor } from "../remoteTargets/MachineIdentity";
 import { CloudLogo } from "../remoteTargets/cloudBrand";
@@ -257,6 +262,93 @@ function actionLabel(option: ApplePlanCardOption, paid: boolean, intent: string)
   return paid ? `${verb} · ${costText(option)}` : verb;
 }
 
+/**
+ * "Apple team: Acme Inc. · Change" or "Simulator: iPhone 18 Pro · Change": one
+ * pick from a list, the list in a menu under the button. With nothing picked
+ * yet, `placeholder` is itself the button ("Simulator: Choose a model").
+ */
+function PlanPickLine({ label, value, placeholder, choices, onPick, disabled, testid }: {
+  label: string;
+  /** The picked choice's id; null (or one not in `choices`) shows `placeholder`. */
+  value: string | null;
+  placeholder: string;
+  choices: readonly ApplePlanChoice[];
+  onPick: (id: string) => void;
+  disabled: boolean;
+  testid: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLButtonElement | null>(null);
+  const focusRef = useRef<HTMLButtonElement | null>(null);
+  const picked = choices.find((choice) => choice.id === value) ?? null;
+  const shown = open && !disabled;
+  // The menu is hidden for the frame before it is placed, and a hidden item
+  // cannot take focus: move focus to the picked one once it is on screen.
+  useEffect(() => {
+    if (!shown) return;
+    let second = 0;
+    const first = window.requestAnimationFrame(() => {
+      second = window.requestAnimationFrame(() => focusRef.current?.focus());
+    });
+    return () => {
+      window.cancelAnimationFrame(first);
+      window.cancelAnimationFrame(second);
+    };
+  }, [shown]);
+  // A first pick swaps "Choose a model" for "Change": focus lands on whichever button is there after the render.
+  const close = () => {
+    setOpen(false);
+    window.requestAnimationFrame(() => anchorRef.current?.focus());
+  };
+  const onMenuKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape" || event.key === "Tab") {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      return;
+    }
+    moveMenuFocus(event);
+  };
+  const button = (text: string) => (
+    <button ref={anchorRef} type="button" className="ade-apple-plan-pick-line-btn" disabled={disabled}
+      aria-label={picked ? `Change ${label}` : undefined}
+      aria-haspopup="menu" aria-expanded={shown} onClick={() => setOpen((was) => !was)}
+      onKeyDown={(event) => {
+        // Arrow keys on the button open the menu instead of scrolling the chat.
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        event.preventDefault();
+        if (shown) focusRef.current?.focus();
+        else setOpen(true);
+      }}>{text}</button>
+  );
+  return (
+    <div className="ade-apple-plan-pick-line" data-testid={testid}>
+      <span>{label}: {picked ? <strong>{picked.label}</strong> : button(placeholder)}</span>
+      {picked ? (
+        <>
+          <span aria-hidden>·</span>
+          {button("Change")}
+        </>
+      ) : null}
+      <AnchoredMenu open={shown} anchorRef={anchorRef} onClose={() => setOpen(false)} offset={6}
+        zIndex={Z_LAYERS.composerMenu} remeasureKey={choices.length}
+        className="kit-popover ade-apple-plan-pick-line-menu" role="menu" aria-label={label} onKeyDown={onMenuKey}>
+        {choices.map((choice, index) => {
+          const on = choice.id === picked?.id;
+          return (
+            <button key={choice.id} ref={on || (!picked && index === 0) ? focusRef : undefined} type="button"
+              role="menuitemradio" aria-checked={on} tabIndex={-1} className="ade-apple-plan-pick-line-item"
+              onClick={() => { onPick(choice.id); close(); }}>
+              <span>{choice.label}</span>
+              {on ? <Check size={13} weight="bold" aria-hidden /> : null}
+            </button>
+          );
+        })}
+      </AnchoredMenu>
+    </div>
+  );
+}
+
 export function ApplePlanComposer({
   card,
   responding,
@@ -286,7 +378,6 @@ export function ApplePlanComposer({
   const startTeam = allRows.find((opt) => opt.team && opt.recommended && !opt.unavailable)?.team?.id
     ?? allRows.find((opt) => opt.team && !opt.unavailable)?.team?.id ?? teams[0]?.id ?? null;
   const [teamId, setTeamId] = useState<string | null>(startTeam);
-  const [teamMenuOpen, setTeamMenuOpen] = useState(false);
   const team = teams.length > 1 ? teams.find((t) => t.id === teamId) ?? teams[0]! : null;
   const rows = team ? allRows.filter((opt) => !opt.team || opt.team.id === team.id) : allRows;
   const pickable = rows.filter((opt) => !opt.unavailable);
@@ -305,15 +396,23 @@ export function ApplePlanComposer({
   const [rememberChoice, setRememberChoice] = useState(() => card.canRemember && !startsUnticked(selectedOption));
   const rememberScopeValue = /project/i.test(card.rememberScopeLabel) ? "project" : "lane";
   const blockers = (card.checklist ?? []).filter((check) => !check.ok);
+  // A new lane simulator: "Simulator: <model> · Change". With no model yet, the person picks one first.
+  // Track explicit picks separately so confirming an untouched card never overwrites a newer Settings choice.
+  const simModel = card.simulatorModel ?? null;
+  const [pickedModelId, setPickedModelId] = useState<string | null>(null);
+  const displayedModel = simModel?.choices.find((model) => model.id === (pickedModelId ?? simModel.current?.id)) ?? null;
+  const explicitModel = pickedModelId ? simModel?.choices.find((model) => model.id === pickedModelId) ?? null : null;
+  const modelFor = (optionId: string) => (simModel?.optionIds.includes(optionId) ? explicitModel : null);
+  const modelLine = Boolean(simModel && selectedOption && simModel.optionIds.includes(selectedOption.id));
+  const needsModel = modelLine && !displayedModel;
   const question = questionFor(card);
   const narrowQuestion = card.questionNarrow && card.questionNarrow !== question ? card.questionNarrow : null;
   // The ship card keeps one line on what TestFlight is; the others are just the question.
   const explainer = card.intent === "ship" ? card.explainer : null;
   if (/plan expired|options have expired|plan_stale/i.test(error ?? "")) return <RefreshPlan card={card} onDecline={onDecline} responding={responding} />;
 
-  const chooseTeam = (id: string, keepMenuOpen = false) => {
+  const chooseTeam = (id: string) => {
     setTeamId(id);
-    if (!keepMenuOpen) setTeamMenuOpen(false);
     setSetupOpen(null);
     // The same place on the new team stays picked when it can; else that team's first.
     const place = (opt: ApplePlanCardOption | null) => opt?.id.replace(/:team:.*$/, "") ?? "";
@@ -324,15 +423,18 @@ export function ApplePlanComposer({
   };
   const answer = (optionId: string, remember: boolean, spend: boolean) => {
     if (responding) return;
+    const model = modelFor(optionId);
     onAnswer({
       [APPLE_PLAN_OPTION_QUESTION_ID]: optionId,
+      // Only include the simulator model when the person picked or changed it on this card.
+      ...(model ? { [APPLE_PLAN_SIM_MODEL_QUESTION_ID]: model.id } : {}),
       ...(card.canRemember ? { [APPLE_PLAN_REMEMBER_QUESTION_ID]: remember ? rememberScopeValue : "once" } : {}),
       // The button names the price, so pressing it is the spend consent.
       ...(spend ? { [APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID]: APPLE_PLAN_SPEND_CONFIRM_VALUE } : {}),
     });
   };
   const submit = () => {
-    if (!selectedOption || blockers.length) return;
+    if (!selectedOption || blockers.length || needsModel) return;
     answer(selectedOption.id, card.canRemember && rememberChoice, paid);
   };
   const checkButton = (className: string) => checkAgain && !setupOnly ? (
@@ -380,32 +482,8 @@ export function ApplePlanComposer({
 
       <section className="ade-apple-plan-section" aria-label={question}>
         {team ? (
-          <div className="ade-apple-plan-team" data-testid="apple-plan-team">
-            <span>Apple team: <strong>{team.label}</strong></span>
-            <span aria-hidden>·</span>
-            <button type="button" className="ade-apple-plan-team-change" disabled={responding}
-              aria-expanded={teamMenuOpen} onClick={() => setTeamMenuOpen((open) => !open)}>Change</button>
-            {teamMenuOpen ? <span className="ade-apple-plan-team-break" aria-hidden /> : null}
-            {teamMenuOpen ? (
-              <div className="ade-apple-plan-team-menu" role="radiogroup" aria-label="Apple team"
-                onKeyDown={(event) => {
-                  // A radio group: arrows move the pick, one tab stop.
-                  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
-                  if (!step || responding) return;
-                  event.preventDefault();
-                  const at = teams.findIndex((t) => t.id === team.id);
-                  const next = teams[(at + step + teams.length) % teams.length]!;
-                  chooseTeam(next.id, true);
-                  event.currentTarget.querySelectorAll<HTMLButtonElement>("button")[teams.indexOf(next)]?.focus();
-                }}>
-                {teams.map((t) => (
-                  <button key={t.id} type="button" role="radio" aria-checked={t.id === team.id}
-                    tabIndex={t.id === team.id ? 0 : -1}
-                    data-selected={t.id === team.id} disabled={responding} onClick={() => chooseTeam(t.id)}>{t.label}</button>
-                ))}
-              </div>
-            ) : null}
-          </div>
+          <PlanPickLine label="Apple team" value={team.id} placeholder="Choose a team" choices={teams}
+            onPick={chooseTeam} disabled={responding} testid="apple-plan-team" />
         ) : null}
         {card.checklist?.length ? <h4 className="ade-apple-plan-section-title">Where should I build it?</h4> : null}
         <div className="ade-apple-plan-list" role="radiogroup" aria-label={question}>
@@ -480,6 +558,10 @@ export function ApplePlanComposer({
             );
           })}
         </div>
+        {simModel && modelLine ? (
+          <PlanPickLine label="Simulator" value={displayedModel?.id ?? null} placeholder="Choose a model" choices={simModel.choices}
+            onPick={setPickedModelId} disabled={responding} testid="apple-plan-sim-model" />
+        ) : null}
       </section>
 
       <div className="ade-apple-plan-footer">
@@ -503,8 +585,8 @@ export function ApplePlanComposer({
             </button>
           ) : (
             <button type="button" className="ade-apple-plan-primary-btn"
-              disabled={responding || !selectedOption || blockers.length > 0}
-              title={blockers.length ? "Finish the steps above first" : undefined}
+              disabled={responding || !selectedOption || blockers.length > 0 || needsModel}
+              title={blockers.length ? "Finish the steps above first" : needsModel ? "Choose a simulator model first" : undefined}
               onClick={submit} data-testid="apple-plan-confirm">
               {responding ? <SpinnerGap size={13} className="ade-spin" /> : null}
               <span>{selectedOption ? actionLabel(selectedOption, paid, card.intent) : "Continue"}</span>
@@ -588,17 +670,23 @@ export function ApplePlanReceipt({
   // A remembered choice used without asking: one line, and Change reopens the card.
   if (card.receipt) return <RememberedChoice card={card} logo={logo} />;
   const accepted = resolution === "accepted";
-  const rawPicked = ownQuestionValue(answers, APPLE_PLAN_OPTION_QUESTION_ID);
-  const pickedId = Array.isArray(rawPicked) ? rawPicked[0] : rawPicked;
+  // One answer per question; a list answer counts its first value.
+  const answerOf = (questionId: string) => {
+    const raw = ownQuestionValue(answers, questionId);
+    return Array.isArray(raw) ? raw[0] : raw;
+  };
+  const pickedId = answerOf(APPLE_PLAN_OPTION_QUESTION_ID);
   const matched = card.options.find((opt) => opt.id === pickedId);
-  const rawRemember = ownQuestionValue(answers, APPLE_PLAN_REMEMBER_QUESTION_ID);
-  const rememberVal = Array.isArray(rawRemember) ? rawRemember[0] : rawRemember;
+  const rememberVal = answerOf(APPLE_PLAN_REMEMBER_QUESTION_ID);
   const remembered = rememberVal === "lane" || rememberVal === "project" || rememberVal === "yes";
+  const modelId = answerOf(APPLE_PLAN_SIM_MODEL_QUESTION_ID);
+  const model = matched && card.simulatorModel?.optionIds.includes(matched.id)
+    ? card.simulatorModel.choices.find((choice) => choice.id === modelId) ?? null : null;
 
   const after = !accepted
     ? (resolution === "declined" ? "not now" : "closed")
     : matched
-      ? `${cleanOptionTitle(matched.label)}${remembered ? " · remembered" : ""}`
+      ? `${cleanOptionTitle(matched.label)}${model ? ` · ${model.label}` : ""}${remembered ? " · remembered" : ""}`
       : "selected";
 
   return (

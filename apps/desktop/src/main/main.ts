@@ -5969,6 +5969,7 @@ app.whenReady().then(async () => {
         publishLinearLaneCard,
         createComputerUseArtifactBrokerService,
         createIosSimulatorService,
+        readProjectSimModel,
         createMacDesktopService,
         createAndroidEmulatorService,
         sqlAndroidLaneDeviceRepo,
@@ -7867,6 +7868,8 @@ app.whenReady().then(async () => {
       // The lanes DB backs `lane_apple_devices`; without it a lane device is
       // remembered only for the life of the process.
       laneDeviceStore: db,
+      // The model the person chose for this project's new simulators (Settings or the plan card).
+      readPreferredDeviceType: () => readProjectSimModel(db, projectId),
       // The recording halves that live outside the simulator service. Overlay
       // switches are account-synced and reach the main process only through
       // the renderer today, so the recorder's own defaults (both ON) stand

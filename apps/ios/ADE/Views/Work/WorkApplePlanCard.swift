@@ -174,6 +174,8 @@ struct WorkApplePlanCard: View {
   @State private var selectedId: String?
   /// Ship with several Apple teams: the team whose rows show.
   @State private var teamId: String?
+  /// The simulator model the person picked; nil keeps the brain's `current`.
+  @State private var simModelId: String?
   /// Nil until the person touches the box: then the pick's own default holds.
   @State private var rememberChoice: Bool?
   @State private var refreshState: RefreshState = .ready
@@ -213,6 +215,7 @@ struct WorkApplePlanCard: View {
     _selectedId = State(initialValue: kept?.optionId)
     _rememberChoice = State(initialValue: kept?.remember)
     _teamId = State(initialValue: kept?.teamId)
+    _simModelId = State(initialValue: kept?.simModelId)
   }
 
   private static let padding: CGFloat = 16
@@ -246,6 +249,17 @@ struct WorkApplePlanCard: View {
     rememberChoice ?? (card.canRemember && !WorkApplePlanWords.startsUnticked(selected, intent: card.intent))
   }
   private var blocked: Bool { card.checklist.contains { !$0.ok } }
+  /// The simulator line, while the picked option would make a new simulator.
+  private var simLine: WorkApplePlanSimulatorModel? {
+    guard let model = card.simulatorModel, let selected, model.optionIds.contains(selected.id) else { return nil }
+    return model
+  }
+  /// The model a new simulator will be: the person's pick, else the brain's current.
+  private func simChoice(_ model: WorkApplePlanSimulatorModel) -> WorkApplePlanSimulatorChoice? {
+    model.choices.first { $0.id == simModelId } ?? model.current
+  }
+  /// No model chosen for this project yet: the main button waits for one.
+  private var needsSimModel: Bool { simLine.map { simChoice($0) == nil } ?? false }
   /// Nothing can run yet (desktop's rule): the brain sent Check again and every
   /// row, on every team, needs setting up. The main button checks again.
   private var setupOnly: Bool {
@@ -403,6 +417,10 @@ struct WorkApplePlanCard: View {
         if let team { teamLine(team) }
         if !card.checklist.isEmpty { sectionTitle("Where should I build it?") }
         optionList
+        if let simLine {
+          simulatorLine(simLine)
+            .padding(.leading, 4)
+        }
         // A card whose rows are all ready still offers the rescan it was sent with.
         if checkAgain != nil, !rows.contains(where: { $0.unavailable != nil }) {
           checkAgainTextButton
@@ -445,29 +463,40 @@ struct WorkApplePlanCard: View {
 
   /// "Apple team: Acme · Change": one team's rows at a time, as on desktop.
   private func teamLine(_ team: WorkApplePlanTeam) -> some View {
-    HStack(spacing: 6) {
-      (Text("Apple team: ").foregroundStyle(WorkApplePlanInk.ink2) + Text(team.label).foregroundStyle(WorkApplePlanInk.ink).bold())
-        .font(font(13))
-        .oneLine()
-      Text("·").font(font(13)).foregroundStyle(WorkApplePlanInk.ink3).accessibilityHidden(true)
-      ADEMenu {
-        ForEach(teams, id: \.id) { option in
-          Button {
-            chooseTeam(option.id)
-          } label: {
-            if option.id == team.id { Label(option.label, systemImage: "checkmark") } else { Text(option.label) }
-          }
-        }
-      } label: {
-        Text("Change")
-          .font(font(13, .semibold))
-          .underline(true, color: WorkApplePlanInk.live)
-          .foregroundStyle(WorkApplePlanInk.live)
-          .fixedSize()
-      }
-      .disabled(locked)
-      .accessibilityLabel("Change Apple team")
-    }
+    WorkApplePlanPickLine(
+      title: "Apple team",
+      chosen: team,
+      choices: teams,
+      subject: "Apple team",
+      font: font(13),
+      linkFont: font(13, .semibold),
+      disabled: locked,
+      onPick: chooseTeam
+    )
+  }
+
+  /// "Simulator: iPhone 18 Pro · Change", the team line's twin: the model a new
+  /// simulator will be. "Simulator: Choose a model" until the project has one.
+  private func simulatorLine(_ model: WorkApplePlanSimulatorModel) -> some View {
+    let chosen = simChoice(model)
+    return WorkApplePlanPickLine(
+      title: "Simulator",
+      chosen: chosen,
+      choices: model.choices,
+      placeholder: "Choose a model",
+      subject: "simulator model",
+      spoken: chosen.map { "Simulator, \($0.label)" } ?? "Simulator, not chosen yet",
+      font: font(13),
+      linkFont: font(13, .semibold),
+      disabled: locked,
+      onPick: chooseSimModel
+    )
+  }
+
+  private func chooseSimModel(_ id: String) {
+    ADEHaptics.light()
+    simModelId = id
+    keep()
   }
 
   /// The same place on the new team stays picked when it can; else that team's first.
@@ -946,7 +975,7 @@ struct WorkApplePlanCard: View {
       .buttonStyle(.plain)
       .disabled(locked)
 
-      let enabled = !locked && (setupOnly || (selected != nil && !blocked))
+      let enabled = !locked && (setupOnly || (selected != nil && !blocked && !needsSimModel))
       Button {
         guard enabled else { return }
         ADEHaptics.light()
@@ -975,7 +1004,7 @@ struct WorkApplePlanCard: View {
       }
       .buttonStyle(.plain)
       .disabled(!enabled)
-      .accessibilityHint(blocked && !setupOnly ? "Finish the steps above first" : "")
+      .accessibilityHint(setupOnly ? "" : blocked ? "Finish the steps above first" : needsSimModel ? "Choose a simulator model first" : "")
     }
   }
 
@@ -988,7 +1017,7 @@ struct WorkApplePlanCard: View {
   }
 
   private func keep() {
-    WorkApplePlanPicks.kept[pickKey] = .init(optionId: selectedId, remember: rememberChoice, teamId: teamId)
+    WorkApplePlanPicks.kept[pickKey] = .init(optionId: selectedId, remember: rememberChoice, teamId: teamId, simModelId: simModelId)
   }
 
   /// The button's words on one line; on a narrow phone a price that does not
@@ -1028,6 +1057,12 @@ struct WorkApplePlanCard: View {
     }
     // The button names the price, so pressing it is the spend consent.
     if spend { answers[WorkApplePlanAnswerKey.spendConfirm] = .string(WorkApplePlanAnswerKey.spendConfirmValue) }
+    // Only send the simulator model when the person picked or changed it on this card,
+    // so confirming an untouched card never overwrites a newer Settings choice.
+    if let model = card.simulatorModel, model.optionIds.contains(optionId),
+       let pickedId = simModelId, let choice = model.choices.first(where: { $0.id == pickedId }) {
+      answers[WorkApplePlanAnswerKey.simModel] = .string(choice.id)
+    }
     Task {
       // A refused answer keeps the card: give the buttons back.
       if await onAnswer(answers) {

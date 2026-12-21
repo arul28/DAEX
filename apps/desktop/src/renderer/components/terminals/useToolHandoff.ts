@@ -163,15 +163,28 @@ export function useToolHandoff(args: {
     }
   }, [noteToAgent, sessionId]);
 
-  // Set while a tap, not the button, is what took the tool over.
-  const touchTimerRef = useRef<number | null>(null);
-  const endTouchHold = useCallback(() => {
-    if (touchTimerRef.current != null) window.clearTimeout(touchTimerRef.current);
-    touchTimerRef.current = null;
+  /**
+   * Set while a tap, not the button, is what took a tool over: each tool's own
+   * countdown to going back, so a touch on one never stops another's.
+   * `endTouchHold()` with no kind stops them all.
+   */
+  const touchTimersRef = useRef(new Map<ToolHoldKind, number>());
+  /** When each kind's touch timer was last armed, so continuous drags/wheels re-arm at most once a second. */
+  const lastTouchExtendRef = useRef(new Map<ToolHoldKind, number>());
+  const endTouchHold = useCallback((kind?: ToolHoldKind) => {
+    const timers = touchTimersRef.current;
+    for (const [timedKind, timer] of [...timers]) {
+      if (kind && timedKind !== kind) continue;
+      window.clearTimeout(timer);
+      timers.delete(timedKind);
+      lastTouchExtendRef.current.delete(timedKind);
+    }
   }, []);
 
   /** `released`: nobody pressed Done, the tool or chat went away from this window. */
   const handBackKind = useCallback((kind: ToolHoldKind, note?: string | null, released = false) => {
+    // Handed back, however: its touch countdown has nothing left to end.
+    endTouchHold(kind);
     const taken = takenHereRef.current.get(kind);
     // Letting go is of this window's own take-over: with none recorded there is nothing of its to end.
     if (released && !taken) return undefined;
@@ -188,14 +201,15 @@ export function useToolHandoff(args: {
       // Letting go ends only this window's own take-over, never a newer hold.
       ...(released && taken?.holdId ? { holdId: taken.holdId } : {}),
     });
-  }, [sessionId]);
+  }, [endTouchHold, sessionId]);
 
   /** `quiet`: a touch on the picture, which tells the agent nothing (`ToolHold.quiet`). */
   const takeOver = useCallback((tile: CatalogCardView, options: { quiet?: boolean } = {}) => {
     if (!sessionId) return;
     const kind = holdKindForWorkTool(tile.tool);
     if (!kind) return;
-    endTouchHold();
+    // The button keeps what a touch took: no countdown hands it back.
+    endTouchHold(kind);
     // One hold at a time from this window: the tool held before is handed back
     // first, so the agent is never left waiting on a tool nobody watches.
     // A lane-mate's ask for the lane's screen or device is taken as that chat's.
@@ -224,32 +238,44 @@ export function useToolHandoff(args: {
   }, [holds]);
 
   /**
-   * The person touched the device's picture. While the agent uses it
-   * (`agentUses`) that takes it over, so the two do not work on it at once.
+   * The person's input reached the device (`DEVICE_INPUT_EVENT`). While the
+   * agent uses it (`agentUses`) that takes it over, so the two do not work on
+   * it at once; each later input pushes the hand-back a minute on. A take-over
+   * still on its way to the brain counts as taken, so a scroll's stream of
+   * wheels asks once.
    */
-  const touch = useCallback((tile: CatalogCardView, agentUses: boolean) => {
+  const touch = useCallback((tile: CatalogCardView, agentUses: boolean, options?: { continuous?: boolean }) => {
     const kind = holdKindForWorkTool(tile.tool);
-    if (agentUses && kind && !holdsRef.current.get(kind)) takeOver(tile, { quiet: true });
-    else if (touchTimerRef.current == null) return;
-    endTouchHold();
-    touchTimerRef.current = window.setTimeout(() => {
-      touchTimerRef.current = null;
-      if (kind) handBackKind(kind, null, true);
-    }, TOUCH_HOLD_MS);
+    if (!kind) return;
+    const timers = touchTimersRef.current;
+    const needsTakeOver = agentUses && !holdsRef.current.get(kind) && !takenHereRef.current.has(kind);
+    if (needsTakeOver) {
+      takeOver(tile, { quiet: true });
+    } else {
+      if (!timers.has(kind)) return;
+      const last = lastTouchExtendRef.current.get(kind) ?? 0;
+      if (options?.continuous && Date.now() - last < 1_000) return;
+    }
+    endTouchHold(kind);
+    lastTouchExtendRef.current.set(kind, Date.now());
+    timers.set(kind, window.setTimeout(() => {
+      timers.delete(kind);
+      lastTouchExtendRef.current.delete(kind);
+      handBackKind(kind, null, true);
+    }, TOUCH_HOLD_MS));
   }, [endTouchHold, handBackKind, takeOver]);
   // A touch's countdown belongs to the chat it was made in: moving on stops it
   // (that chat's take-over is let go below), so it never ends a later one.
-  useEffect(() => endTouchHold, [endTouchHold, sessionId]);
+  useEffect(() => () => endTouchHold(), [endTouchHold, sessionId]);
 
   /** Hand back the tool on screen (or the one held), with the person's optional note. */
   const handBack = useCallback((note?: string | null) => {
-    endTouchHold();
     const onScreen = holdKindForWorkTool(effectiveTool);
     const kind = onScreen && holdsRef.current.get(onScreen)
       ? onScreen
       : [...holdsRef.current.keys()][0] ?? [...takenHereRef.current.keys()][0] ?? null;
     return kind ? handBackKind(kind, note) : undefined;
-  }, [effectiveTool, endTouchHold, handBackKind]);
+  }, [effectiveTool, handBackKind]);
 
   // Closing the tool's tab, the pane, or moving to another chat hands back
   // what this window took. A hold the agent asked for, or one the phone took,

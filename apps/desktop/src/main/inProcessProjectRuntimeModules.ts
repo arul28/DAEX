@@ -108,6 +108,7 @@ export { createLinearLiveStatusService } from "./services/cto/linearLiveStatusSe
 export { createLinearChatLinkPublisher, publishLinearLaneCard } from "./services/cto/linearLaneCardService";
 export { createComputerUseArtifactBrokerService } from "./services/computerUse/computerUseArtifactBrokerService";
 export { createIosSimulatorService } from "./services/ios/iosSimulatorService";
+export { readProjectSimModel } from "./services/apple/applePlanPrefs";
 export { createMacDesktopService } from "./services/macDesktop/macDesktopService";
 export { createAndroidEmulatorService } from "./services/android/androidEmulatorService";
 export { sqlAndroidLaneDeviceRepo } from "./services/android/androidLaneRelease";
