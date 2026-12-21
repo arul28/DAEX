@@ -812,7 +812,10 @@ decides; the computers only carry it out.
    register call that hands it the wipe. It refuses the
    caller's own key (`cannot_wipe_self`) and a DAEX Cloud computer
    (`cloud_computer`; Delete in DAEX Cloud erases its disk). The confirm dialog
-   copy is `machineWipeConfirmBody` (`shared/machineWipe.ts`).
+   copy is `machineWipeConfirmBody` (`shared/machineWipe.ts`). The iPhone asks
+   with a sheet (`SettingsMachineWipeSheet`) that shows the same
+   `MACHINE_WIPE_REMOVES` and `MACHINE_WIPE_KEEPS` lists;
+   `check-repo-invariants.mjs` keeps the two equal.
 2. The machine gate reads, in its one statement, whether the caller's account
    has an unfinished wipe on the registering key. If so the register answers
    `403 machine_revoked` with `wipe: { nonce }`, before the account-deleted

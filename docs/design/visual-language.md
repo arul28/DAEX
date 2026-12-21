@@ -325,6 +325,11 @@ Visual polish must not cost CPU or GPU while DAEX is idle.
 surface kit and the modern settings primitives. It is flat (no materials,
 glows, gradients or shadows), so it is cheap inside scrolling lists.
 
+A question before an action uses `.alert` with a Cancel button, or a sheet when
+the answer depends on a list (`SettingsMachineWipeSheet`). Never use
+`.confirmationDialog`: iOS 26 draws it as a narrow see-through popover with no
+Cancel. `check-repo-invariants.mjs` refuses it.
+
 | Component | Desktop counterpart |
 |---|---|
 | `adeKitCard()`, `ADEKitCard`, `ADEKitCardHead` | `.kit-card`, `.kit-card-head` (40pt head: icon, label, count, action) |
