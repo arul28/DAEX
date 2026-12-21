@@ -16,22 +16,29 @@ import { scrubString } from "./sentry/scrub";
 /** The local part is capped at the 64 characters an address may have, so a long run is not rescanned. */
 const EMAIL = /[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 
-/** `C:\Users\Ada Lovelace\x`: a Windows account name can hold spaces, so it runs to the next separator. */
-const WINDOWS_HOME = /\b[A-Za-z]:([\\/])\1*Users\1+(?:[^\\/"'`<>,;:\r\n]{1,64}(?=\1)|[^\\/\s"'`<>,;:)\]}]+)/gi;
-/** `/Users/ada`, `/home/ada`, `/mnt/c/Users/ada`, `\\wsl$\Ubuntu\home\ada`. */
-const HOME = /[\\/]{1,4}(?:Users|home)[\\/]{1,4}[^\\/\s"'`<>,;:)\]}]+/g;
 /**
- * `token: 4f9a…` and `API key: 4f9a…` in a CLI's own words. Only a long value
- * with a digit in it: `token: expired` is the fact support needs.
+ * `C:\Users\Ada Lovelace`, any letter case. A Windows account name can hold
+ * spaces and nothing marks its end, so up to three more words go with it.
  */
-const LABELLED_KEY = /(\b(?:token|key)["']?[ \t]*[:=][ \t]*["']?)(?![~/.\\])(?=[^\s"',;&]{0,64}\d)[^\s"',;&]{12,}/gi;
+const WINDOWS_HOME = /\b[A-Za-z]:([\\/])\1*Users\1+[^\\/\s"'`<>,;:)\]}]+(?: (?![A-Za-z]:)[^\\/\s"'`<>,;:)\]}]+){0,3}/gi;
+/**
+ * `/Users/ada`, `/home/ada`, `/mnt/c/Users/Ada Lovelace/x`, `\\wsl$\Ubuntu\home\ada`.
+ * More words belong to the name only when the path goes on after them.
+ */
+const HOME = /[\\/]{1,4}(?:Users|home)[\\/]{1,4}[^\\/\s"'`<>,;:)\]}]+(?:(?: [^\\/\s"'`<>,;:)\]}]+){1,3}(?=[\\/]))?/g;
+/**
+ * `token: 4f9a…` and `API key: abcd…` in a CLI's own words: a value of 12
+ * characters, or of 8 with a digit. A path to a key file and the name of a
+ * variable (`API key: XAI_API_KEY`) stay.
+ */
+const LABELLED_KEY = /(\b(?:token|key)["']?[ \t]*[:=][ \t]*["']?)(?!(?:~|\.{1,2}|[a-z]:)?[\\/][\w.-]+[\\/]|\w+_(?:key|token)(?:\s|$))(?:(?=[^\s"',;&]{0,64}\d)[^\s"',;&]{8,}|[^\s"',;&]{12,})/gi;
 
 /**
  * `XAI_API_KEY: not set`: whether a key is there, never the key. The secret
  * rules would take the word after the colon and leave `[redacted] set`. One
  * group, so a split on it puts these at the odd indexes.
  */
-const KEY_STATUS = /((?:key|token|secret|password|cookie|authorization)[ \t]*[:=][ \t]*(?:not (?:set|found|configured|required)|set|unset|missing|none|ok|valid|invalid|expired|configured|found|present|yes|no|true|false)(?=[.,;)]?(?:\s|$)))/i;
+const KEY_STATUS = /((?:key|token|secret|password|cookie|authorization)[ \t]*[:=][ \t]*(?:not (?:set|found|configured|required)|set|unset|missing|none|ok|valid|invalid|expired|configured|unconfigured|found|present|available|unavailable|authenticated|unauthenticated|yes|no|true|false)(?=[.,;)]?(?:\s|$)))/i;
 
 function scrubSecrets(text: string): string {
   // Command rules first: they read `Authorization: Bearer x` as one value,
@@ -52,13 +59,15 @@ export function scrubSupportText(text: string): string {
     .replace(HOME, "~");
 }
 
+/** The end of a word: a space, or a character of a script that writes without spaces. */
+const LAST_WORD = /([\s\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmr}\p{scx=Mymr}])[^\s\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmr}\p{scx=Mymr}]*$/u;
+
 /**
  * `text` without its last word when a limit cut it: at `limit` or longer, that
- * word can be the first half of a secret, which no pattern can recognise. The
- * word ends at the first character that is not printable ASCII, so text in a
- * script without spaces keeps all of its own.
+ * word can be the first half of a secret, which no pattern can recognise.
  */
 export function dropWordAtLimit(text: string, limit: number): string {
   if (text.length < limit) return text;
-  return text.slice(0, text.search(/[^\x21-\x7e][\x21-\x7e]*$/) + 1);
+  const end = LAST_WORD.exec(text);
+  return end ? text.slice(0, end.index + end[1].length) : "";
 }

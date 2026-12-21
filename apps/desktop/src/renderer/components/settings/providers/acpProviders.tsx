@@ -16,6 +16,7 @@ import React, { useState } from "react";
 import { ArrowsLeftRight, FolderSimple, Key, Terminal, Warning, Wrench } from "@phosphor-icons/react";
 import { COLORS, MONO_FONT, SANS_FONT, outlineButton } from "../../lanes/laneDesignTokens";
 import { ProviderLogo } from "../../shared/ProviderLogos";
+import { scrubSupportText } from "../../../../shared/supportText";
 import { listModelDescriptorsForProvider, providerTierIsPreview } from "../../../../shared/modelRegistry";
 import { ACP_PROVIDER_METADATA } from "../../../../shared/acpProviderMetadata";
 import { SubsectionTitle } from "./providerUi";
@@ -366,7 +367,8 @@ function AcpDiagnostics({ ctx, id }: { ctx: ProvidersViewContext; id: AcpSetting
             overflowWrap: "anywhere",
           }}
         >
-          {diagnostics.doctor.output}
+          {/* An older computer answers with raw output. */}
+          {scrubSupportText(diagnostics.doctor.output)}
         </pre>
       ) : null}
     </div>

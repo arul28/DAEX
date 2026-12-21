@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { oneLineRedacted, redactCommandLine } from "./secretRedaction";
-import { scrubSupportText } from "./supportText";
+import { dropWordAtLimit, scrubSupportText } from "./supportText";
 
 describe("command display redaction", () => {
   it.each([
@@ -43,20 +43,26 @@ describe("copied support text", () => {
       `\u001b[33m${key}\u001b[0m`,
       "XAI_API_KEY: not set",
       `token: ${"4f9a77c0"}1b2e44d0`,
+      `api key: ${"abcdefgh"}ijklmnop`,
+      "API key: XAI_API_KEY",
       "token: expired",
       "Authorization: Bearer abc123",
       `proxy https://ada:${"hunter2"}@proxy.example.test:8080`,
       "signed in as ada@example.test",
       "config /Users/ada/.grok/config.toml",
       "binary C:\\Users\\Ada Lovelace\\.grok\\grok.exe",
+      "cache C:\\users\\ada\\cache",
+      "wsl /mnt/c/Users/Ada Lovelace/.grok",
+      "home C:\\Users\\Ada Lovelace",
       "exit code: 1",
     ].join("\n");
 
     const out = scrubSupportText(doctor);
 
-    for (const secret of [key, "4f9a77c0", "abc123", "hunter2", "ada", "Ada", "Lovelace"]) expect(out).not.toContain(secret);
+    for (const secret of [key, "4f9a77c0", "abcdefgh", "abc123", "hunter2", "ada", "Ada", "Lovelace"]) expect(out).not.toContain(secret);
     for (const fact of [
       "XAI_API_KEY: not set",
+      "API key: XAI_API_KEY",
       "token: expired",
       "proxy.example.test:8080",
       "config ~/.grok/config.toml",
@@ -65,5 +71,10 @@ describe("copied support text", () => {
     ]) expect(out).toContain(fact);
     // The page's text is scrubbed again when the report is made.
     expect(scrubSupportText(out)).toBe(out);
+  });
+
+  it("drops the half of a secret that a limit left, and keeps text without spaces", () => {
+    expect(dropWordAtLimit("my password is gehe\u00efm", 20)).toBe("my password is ");
+    expect(dropWordAtLimit("\u62a5\u544a\u9519\u8bef", 4)).toBe("\u62a5\u544a\u9519\u8bef");
   });
 });
