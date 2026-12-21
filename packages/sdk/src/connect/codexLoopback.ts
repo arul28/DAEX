@@ -62,6 +62,7 @@ export async function signInWithCodexOnThisDevice(options: CodexDeviceSignInOpti
   try {
     // Inside the try, so a refused option still closes the listener.
     const { url, pending } = await startCodexSignIn({ ...options, redirectUri: `http://127.0.0.1:${port}/auth/callback` });
+    if (options.signal?.aborted) throw cancelled();
     const callback = await new Promise<URL>((resolve, reject) => {
       const cleanup = () => {
         clearTimeout(timeout);
@@ -106,9 +107,12 @@ export async function signInWithCodexOnThisDevice(options: CodexDeviceSignInOpti
         return;
       }
       if (options.openBrowser) {
-        void Promise.resolve(options.openBrowser(url)).catch(() => {
-          // The link still reached the host through onUrl.
-        });
+        const openBrowser = options.openBrowser;
+        void Promise.resolve()
+          .then(() => openBrowser(url))
+          .catch(() => {
+            // The link still reached the host through onUrl.
+          });
       }
     });
     return await completeCodexSignIn(pending, callback, { fetch: options.fetch, signal: options.signal });

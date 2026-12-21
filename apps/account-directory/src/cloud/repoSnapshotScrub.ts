@@ -54,18 +54,39 @@ export type SnapshotScrubGateCategory =
 
 export type SnapshotScrubGateReason = SnapshotScrubGateCategory | "multiple";
 
-export type ParsedScrubOutput = {
-  gateOk: boolean;
-  commitSha: string | null;
-  lockfileFingerprint: string | null;
-  branch: string | null;
-  leanPrimary: boolean;
-  reason: string | null;
-  /** Closed leak-class tag for Sentry `failure_reason` (exit 3 / gate failures only). */
-  gateReason: SnapshotScrubGateReason | null;
-  /** Ordered unique closed leak categories detected by the clean-room gate (no raw paths or secrets). */
-  gateCategories: SnapshotScrubGateCategory[];
-};
+export type SnapshotScrubFailureCode =
+  | "gate_failed"
+  | "missing_snapshot_hold"
+  | "no_repo_found"
+  | "git_scrub_failed"
+  | "restore_failed"
+  | "scrub_error";
+
+export type ParsedScrubOutput =
+  | {
+      gateOk: true;
+      commitSha: string | null;
+      lockfileFingerprint: string | null;
+      branch: string | null;
+      leanPrimary: boolean;
+      failureCode: null;
+      reason: null;
+      gateReason: null;
+      gateCategories: [];
+    }
+  | {
+      gateOk: false;
+      commitSha: string | null;
+      lockfileFingerprint: string | null;
+      branch: string | null;
+      leanPrimary: boolean;
+      failureCode: SnapshotScrubFailureCode;
+      reason: string;
+      /** Closed leak-class tag for Sentry `failure_reason` (exit 3 / gate failures only). */
+      gateReason: SnapshotScrubGateReason | null;
+      /** Ordered unique closed leak categories detected by the clean-room gate (no raw paths or secrets). */
+      gateCategories: SnapshotScrubGateCategory[];
+    };
 
 /** Single-quote one shell argument safely. */
 function shellQuote(value: string): string {
@@ -358,9 +379,16 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
   return lines.join("\n");
 }
 
+const SCRUB_EXIT_FAILURES: Readonly<Record<number, { code: SnapshotScrubFailureCode; reason: string }>> = {
+  4: { code: "missing_snapshot_hold", reason: "Image entrypoint lacks brain.snapshot-hold support." },
+  5: { code: "no_repo_found", reason: "No git repository found under home Projects directory." },
+  6: { code: "git_scrub_failed", reason: "Git repository scrub failed." },
+  7: { code: "restore_failed", reason: "Failed to restore scrubbed entries during snapshot cleanup." },
+};
+
 /** Maps raw gate stdout into a closed set of leak categories, never returning raw paths, repo names, cmdlines, or secrets. */
-function classifySnapshotGateCategories(stdout: string): SnapshotScrubGateCategory[] {
-  const match = /^scrub: GATE FAILED: ade=\[([\s\S]*?)\] brain=\[([\s\S]*?)\] leak=\[([\s\S]*?)\]/m.exec(stdout);
+function classifySnapshotGateCategories(stdout: string): [SnapshotScrubGateCategory, ...SnapshotScrubGateCategory[]] {
+  const match = /^scrub: GATE FAILED: ade=\[([^\r\n]*?)\] brain=\[([^\r\n]*?)\] leak=\[([^\r\n]*)\]\r?$/m.exec(stdout);
   if (!match) return ["unknown_leak"];
   const categories = new Set<SnapshotScrubGateCategory>();
   const ade = (match[1] ?? "").trim();
@@ -369,7 +397,7 @@ function classifySnapshotGateCategories(stdout: string): SnapshotScrubGateCatego
   if (ade !== SNAPSHOT_HOLD_MARKER) categories.add("ade_dir");
   if (brain.length > 0) categories.add("brain_running");
   if (leak.length > 0) {
-    for (const token of leak.split(/\s+/)) {
+    for (const token of leak.split(/\s+(?=(?:home|etc|dbus|repo)\/)/)) {
       if (!token) continue;
       if (/^home\/\./.test(token)) {
         categories.add("home_secret");
@@ -391,7 +419,8 @@ function classifySnapshotGateCategories(stdout: string): SnapshotScrubGateCatego
       }
     }
   }
-  return categories.size > 0 ? [...categories] : ["unknown_leak"];
+  const list = [...categories];
+  return list.length > 0 ? [list[0]!, ...list.slice(1)] : ["unknown_leak"];
 }
 
 /** Parses stdout/exitCode from a scrub exec run and verifies the clean-room gate passed. */
@@ -404,27 +433,51 @@ export function parseSnapshotScrubResult(result: { exitCode: number; stdout: str
   const branch = metaMatch?.[3]?.trim() || null;
   const leanPrimary = metaMatch?.[4] === "true";
 
-  let reason: string | null = null;
-  let gateReason: SnapshotScrubGateReason | null = null;
-  let gateCategories: SnapshotScrubGateCategory[] = [];
-  if (!gateOk) {
-    if (result.exitCode === 3 || /^scrub: GATE FAILED:/m.test(stdout)) {
-      gateCategories = classifySnapshotGateCategories(stdout);
-      gateReason = gateCategories.length === 1 ? gateCategories[0]! : "multiple";
-      reason = `Clean-room verification gate failed (${gateCategories.join(", ")}).`;
-    } else if (result.exitCode === 4) {
-      reason = "Image entrypoint lacks brain.snapshot-hold support.";
-    } else if (result.exitCode === 5) {
-      reason = "No git repository found under home Projects directory.";
-    } else if (result.exitCode === 6) {
-      reason = "Git repository scrub failed.";
-    } else if (result.exitCode === 7) {
-      reason = "Failed to restore scrubbed entries during snapshot cleanup.";
-    } else if (result.exitCode === 0) {
-      reason = "Clean-room verification gate marker missing.";
-    } else {
-      reason = `Scrub exited with code ${result.exitCode}.`;
-    }
+  if (gateOk) {
+    return {
+      gateOk: true,
+      commitSha: sha,
+      lockfileFingerprint: lockfile,
+      branch,
+      leanPrimary,
+      failureCode: null,
+      reason: null,
+      gateReason: null,
+      gateCategories: [],
+    };
   }
-  return { gateOk, commitSha: sha, lockfileFingerprint: lockfile, branch, leanPrimary, reason, gateReason, gateCategories };
+
+  if (result.exitCode === 3 || /^scrub: GATE FAILED:/m.test(stdout)) {
+    const gateCategories = classifySnapshotGateCategories(stdout);
+    const gateReason: SnapshotScrubGateReason = gateCategories.length === 1 ? gateCategories[0] : "multiple";
+    return {
+      gateOk: false,
+      commitSha: sha,
+      lockfileFingerprint: lockfile,
+      branch,
+      leanPrimary,
+      failureCode: "gate_failed",
+      reason: `Clean-room verification gate failed (${gateCategories.join(", ")}).`,
+      gateReason,
+      gateCategories,
+    };
+  }
+
+  const mapped = SCRUB_EXIT_FAILURES[result.exitCode];
+  const failureCode: SnapshotScrubFailureCode = mapped?.code ?? "scrub_error";
+  const reason = mapped?.reason
+    ?? (result.exitCode === 0
+      ? "Clean-room verification gate marker missing."
+      : `Scrub exited with code ${result.exitCode}.`);
+  return {
+    gateOk: false,
+    commitSha: sha,
+    lockfileFingerprint: lockfile,
+    branch,
+    leanPrimary,
+    failureCode,
+    reason,
+    gateReason: null,
+    gateCategories: [],
+  };
 }

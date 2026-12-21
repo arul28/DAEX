@@ -99,7 +99,8 @@ export type StepResult =
    * logs `cloud.job_failed` without emitting a duplicate Sentry issue.
    * `code` is a closed code for which failure it was, tagged on the event.
    */
-  | { kind: "fail"; error: string; refused?: true; code?: string; reported?: true }
+  | { kind: "fail"; error: string; code?: string; refused?: true; reported?: never }
+  | { kind: "fail"; error: string; code?: string; reported: true; refused?: never }
   /** Nothing is left to do: `patch` names the end (`done`). */
   | { kind: "end"; patch: JobPatch };
 
@@ -292,7 +293,7 @@ export async function runJob(env: CloudEnv, jobId: string, deps: CloudJobDeps, o
       }
       const after = clock();
       if (result.kind === "fail") {
-        if (result.refused) logCloud("cloud.job_refused", { jobId, job: job.kind, step: job.step, message: result.error });
+        if (result.refused) logCloud("cloud.job_refused", { jobId, job: job.kind, step: job.step, ...(result.code ? { code: result.code } : {}), message: result.error });
         else if (result.reported) logCloud("cloud.job_failed", { jobId, job: job.kind, step: job.step, code: result.code, message: result.error });
         else reportCloudFailure("cloud.job_failed", { jobId, job: job.kind, step: job.step, code: result.code, message: result.error });
         await writeJob(env, jobId, leaseId, after, { patch: kind.failed(job, result.error), step: UNDO_STEP, attempts: 0, nextAt: after });

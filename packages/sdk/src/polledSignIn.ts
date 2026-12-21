@@ -65,6 +65,7 @@ export function createPolledSignIn<E>(
       finish({ status: { ...current, state: "failed", message: error instanceof Error ? error.message : String(error) } });
       return;
     }
+    if (finished) return;
     timer = setTimeout(() => { void poll(); }, delay);
   };
   if (TERMINAL.has(current.state)) void poll();

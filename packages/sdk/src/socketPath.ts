@@ -5,20 +5,20 @@ import path from "node:path";
 import { DaexError } from "./errors.js";
 
 /**
- * POSIX `sun_path` is 104 bytes including NUL (103 UTF-8 bytes) on macOS/BSD
- * and 108 bytes including NUL (107 UTF-8 bytes) on Linux. A unix socket path
- * over the limit fails at `bind()` with EINVAL/ENAMETOOLONG, and an app that
- * puts its DAEX home under a deep Application Support path (or runs with a long
- * sandboxed TMPDIR) hits this easily — so derivation checks byte length and
- * falls back to a short private directory under `/tmp` instead of handing the
- * runtime a path it cannot bind.
+ * Legacy preferred-path cutoff kept at 100 UTF-8 bytes so existing homes in the
+ * 101–107 byte range keep their established socket path across SDK upgrades.
  */
-export const MAX_UNIX_SOCKET_PATH_BYTES = 103;
+export const MAX_UNIX_SOCKET_PATH_BYTES = 100;
+/** POSIX `sun_path` max UTF-8 bytes (excluding NUL): 103 on macOS/BSD, 107 on Linux. */
+export const MAX_MACOS_UNIX_SOCKET_PATH_BYTES = 103;
 export const MAX_LINUX_UNIX_SOCKET_PATH_BYTES = 107;
 
+export function maxUnixSocketPathBytes(platform: "win32"): null;
+export function maxUnixSocketPathBytes(platform: Exclude<NodeJS.Platform, "win32">): number;
+export function maxUnixSocketPathBytes(platform?: NodeJS.Platform): number | null;
 export function maxUnixSocketPathBytes(platform: NodeJS.Platform = process.platform): number | null {
   if (platform === "win32") return null;
-  return platform === "linux" ? MAX_LINUX_UNIX_SOCKET_PATH_BYTES : MAX_UNIX_SOCKET_PATH_BYTES;
+  return platform === "linux" ? MAX_LINUX_UNIX_SOCKET_PATH_BYTES : MAX_MACOS_UNIX_SOCKET_PATH_BYTES;
 }
 
 export function assertUnixSocketPathWithinLimit(
@@ -121,19 +121,46 @@ export function resolveRuntimeSocketPath(
   if (platform === "win32") {
     return `${WINDOWS_PIPE_PREFIX}ade-sdk-${id}`;
   }
-  const limit = maxUnixSocketPathBytes(platform)!;
-  const preferred = path.join(path.resolve(home), "sock", "ade.sock");
-  if (Buffer.byteLength(preferred, "utf8") <= limit) {
+  const limit = maxUnixSocketPathBytes(platform);
+  const preferred = path.posix.join(path.posix.resolve(home), "sock", "ade.sock");
+  if (Buffer.byteLength(preferred, "utf8") <= MAX_UNIX_SOCKET_PATH_BYTES) {
     return preferred;
   }
   const dirSegment = `ade-sdk-${sanitizeIdentitySegment(identity)}`;
-  const tempCandidate = path.join(tempDir, dirSegment, `${id}.sock`);
+  const tempCandidate = path.posix.join(tempDir, dirSegment, `${id}.sock`);
   if (Buffer.byteLength(tempCandidate, "utf8") <= limit) {
     return tempCandidate;
   }
-  const shortCandidate = path.join("/tmp", dirSegment, `${id}.sock`);
+  const shortCandidate = path.posix.join("/tmp", dirSegment, `${id}.sock`);
   assertUnixSocketPathWithinLimit(shortCandidate, platform);
   return shortCandidate;
+}
+
+function assertOwnedSocketDirectory(
+  directory: string,
+  stat: fs.Stats,
+  uid: number | undefined,
+): void {
+  if (stat.isSymbolicLink()) {
+    throw new DaexError(
+      "connect_failed",
+      `The socket directory ${directory} is a symbolic link. ` +
+        `Refusing to bind a DAEX runtime socket through a symlink.`,
+    );
+  }
+  if (!stat.isDirectory()) {
+    throw new DaexError(
+      "connect_failed",
+      `The socket directory path ${directory} exists and is not a directory.`,
+    );
+  }
+  if (typeof uid === "number" && stat.uid !== uid) {
+    throw new DaexError(
+      "connect_failed",
+      `The socket directory ${directory} is owned by uid ${stat.uid}, not by this user (uid ${uid}). ` +
+        `Refusing to bind a DAEX runtime socket in a directory somebody else controls.`,
+    );
+  }
 }
 
 /**
@@ -161,28 +188,8 @@ export async function ensurePrivateSocketDirectory(
   } catch (error) {
     if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw error;
   }
-  const lstat = await fs.promises.lstat(directory);
-  if (lstat.isSymbolicLink()) {
-    throw new DaexError(
-      "connect_failed",
-      `The socket directory ${directory} is a symbolic link. ` +
-        `Refusing to bind a DAEX runtime socket through a symlink.`,
-    );
-  }
-  if (!lstat.isDirectory()) {
-    throw new DaexError(
-      "connect_failed",
-      `The socket directory path ${directory} exists and is not a directory.`,
-    );
-  }
   const uid = process.getuid?.();
-  if (typeof uid === "number" && lstat.uid !== uid) {
-    throw new DaexError(
-      "connect_failed",
-      `The socket directory ${directory} is owned by uid ${lstat.uid}, not by this user (uid ${uid}). ` +
-        `Refusing to bind a DAEX runtime socket in a directory somebody else controls.`,
-    );
-  }
+  assertOwnedSocketDirectory(directory, await fs.promises.lstat(directory), uid);
   const openFlags =
     fs.constants.O_RDONLY |
     (fs.constants.O_DIRECTORY ?? 0) |
@@ -203,19 +210,7 @@ export async function ensurePrivateSocketDirectory(
   }
   try {
     const stat = await handle.stat();
-    if (!stat.isDirectory()) {
-      throw new DaexError(
-        "connect_failed",
-        `The socket directory path ${directory} is not a directory.`,
-      );
-    }
-    if (typeof uid === "number" && stat.uid !== uid) {
-      throw new DaexError(
-        "connect_failed",
-        `The socket directory ${directory} is owned by uid ${stat.uid}, not by this user (uid ${uid}). ` +
-          `Refusing to bind a DAEX runtime socket in a directory somebody else controls.`,
-      );
-    }
+    assertOwnedSocketDirectory(directory, stat, uid);
     if ((stat.mode & 0o077) !== 0) {
       await handle.chmod(0o700);
     }
@@ -246,7 +241,7 @@ function homeId(home: string, platform: NodeJS.Platform, identity: string): stri
   const resolved =
     platform === "win32"
       ? path.win32.resolve(home).replace(/\//g, "\\").toLowerCase()
-      : path.resolve(home);
+      : path.posix.resolve(home);
   // The identity is folded in on Windows ONLY. Named pipes are machine-wide, so
   // two users must never derive one name. POSIX sockets are already separated
   // by the per-user directory above, and adding the uid there would change

@@ -356,6 +356,7 @@ export function createAccountManagement(call: AccountActionCall, assertUsable: (
           }
           delay = Math.min(5_000, delay * 1.5);
         }
+        if (finished) return;
         timer = setTimeout(() => { void poll(); }, delay);
       };
       handles.add(handle);

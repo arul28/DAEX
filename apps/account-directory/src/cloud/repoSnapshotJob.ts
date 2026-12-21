@@ -130,15 +130,6 @@ function withFacts(job: JobRow, patch: Partial<SnapshotJobFacts>): string {
   return JSON.stringify({ ...factsOf(job), ...patch });
 }
 
-function scrubFailureCode(exitCode: number): string {
-  if (exitCode === 4) return "missing_snapshot_hold";
-  if (exitCode === 3) return "gate_failed";
-  if (exitCode === 5) return "no_repo_found";
-  if (exitCode === 6) return "git_scrub_failed";
-  if (exitCode === 7) return "restore_failed";
-  return "scrub_error";
-}
-
 function providerErrorCode(error: unknown, fallback: string): string {
   return error instanceof CloudProviderError ? error.code : fallback;
 }
@@ -417,7 +408,7 @@ async function stepScrub(job: JobRow, ctx: JobContext, params: SnapshotJobParams
 
   const parsed = parseSnapshotScrubResult(execResult);
   if (!parsed.gateOk) {
-    const code = scrubFailureCode(execResult.exitCode);
+    const code = parsed.failureCode;
     const reason = parsed.gateReason ?? code;
     reportCloudFailure(
       "cloud.repo_snapshot_scrub_gate_failed",
@@ -431,7 +422,7 @@ async function stepScrub(job: JobRow, ctx: JobContext, params: SnapshotJobParams
       "cloud",
       parsed.gateCategories.length > 0 ? { gateCategories: parsed.gateCategories } : undefined,
     );
-    return { kind: "fail", error: parsed.reason ?? "Clean-room verification gate failed.", code, reported: true };
+    return { kind: "fail", error: parsed.reason, code, reported: true };
   }
 
   logCloud("cloud.repo_snapshot_scrub_ok", {

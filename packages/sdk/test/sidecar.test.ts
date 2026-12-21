@@ -554,24 +554,30 @@ describe("await timer reference lifecycle", () => {
     });
 
     const baseline = refdTimeouts();
-    let aliveChecks = 0;
+    let signalled = false;
+    let checkedSleep = false;
     let sawRefdTimerDuringSleep = false;
 
     const outcome = await reclaimStaleRuntime({
       home,
       socketPath,
       terminateGraceMs: 500,
-      kill: () => {},
+      kill: () => {
+        signalled = true;
+      },
       processStartedAt: async () => new Date(),
       isAlive: () => {
-        aliveChecks += 1;
-        if (aliveChecks === 2) {
+        if (!signalled) return true;
+        if (!checkedSleep) {
+          checkedSleep = true;
+          const beforeSleep = refdTimeouts();
           // Schedule a microtask after the loop enters `defaultSleep(50)` to verify the timer is ref'd.
           queueMicrotask(() => {
-            if (refdTimeouts() > baseline) sawRefdTimerDuringSleep = true;
+            if (refdTimeouts() > beforeSleep) sawRefdTimerDuringSleep = true;
           });
+          return true;
         }
-        return aliveChecks <= 2;
+        return false;
       },
     });
 
