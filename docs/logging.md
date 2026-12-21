@@ -754,8 +754,8 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
 - Every text node is masked except DAEX's own interface text in regions marked
   `data-ph-unmask` (sidebar tabs, settings titles, `Banner`, toasts, dialog
   headers, error notices); paths, emails, secrets and the names of the person's
-  projects, lanes and branches are starred out even there. Every input is
-  masked.
+  projects, lanes and branches are starred out even there, and a text over
+  4,000 characters is masked whole. Every input is masked.
 - Never recorded: images, video, canvases, frames, webviews, `.xterm`
   terminals, Monaco, and anything marked `data-ph-block`. Autocapture,
   pageviews, console and network capture are off. The page address is reduced
