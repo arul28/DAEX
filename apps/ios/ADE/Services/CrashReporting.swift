@@ -100,10 +100,9 @@ enum CrashReporting {
       }
     }
     // The tags every ADE Sentry project carries (`sentryCommonTags` in
-    // `shared/sentry/config.ts`). `is_internal` is set for Apple's review farm
-    // only; a person's phone has no team-install marker. The OS is Sentry's
-    // own `os` tag. `machine_id` is this app on this phone, the value PostHog
-    // events carry (`DirectPostHogProductAnalyticsSink.machineID`).
+    // `shared/sentry/config.ts`). The OS is Sentry's own `os` tag. `machine_id`
+    // is this app on this phone, the value PostHog events carry
+    // (`DirectPostHogProductAnalyticsSink.machineID`).
     let reportEnvironment = sentryEnvironment(isDevelopmentRun: isDevelopmentRun, releaseChannel: distribution.releaseChannel)
     SentrySDK.configureScope { scope in
       scope.setTag(value: "ios", key: "surface")
@@ -120,6 +119,8 @@ enum CrashReporting {
   }
 
   /// Marks, or stops marking, every later event as one from Apple's review farm.
+  /// `is_internal` means only that here: a person's phone has no team-install
+  /// marker.
   static func setReviewTags() {
     guard didStart else { return }
     let review = ADEAnalyticsReviewContext.current

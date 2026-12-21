@@ -696,9 +696,10 @@ identity and the `ade_mobile_*` namespace so phone use never inflates desktop
 counts. It sends the same account hash in `$identify` after sign-in. Every event
 carries `client: "ios"`, `app_version`, `build_number`, `distribution`,
 `release_channel` and `environment`. `distribution` comes from the receipt's
-name; the file itself is missing on testers' phones. DAEX Beta without
-TestFlight's name counts as Apple's review farm (`review_context`), unless someone
-signed in or connected a computer on that phone. Ceiling: 20 events per UTC day
+name; the file itself is missing on testers' phones. `review_context` marks
+Apple's review farm: a model Apple does not sell (`iPhone99,…`), or DAEX Beta
+without TestFlight's receipt name on a phone where nobody signed in or connected
+a computer. Ceiling: 20 events per UTC day
 (`dailyEventLimit`), with tighter per-event limits. Host-recorded phone
 mutations appear in the `ade_*` namespace with `surface: mobile` under the
 machine's 200-event budget. `PrivacyInfo.xcprivacy` files declare the shipped

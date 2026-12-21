@@ -107,7 +107,7 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
 
   /// Who a beta install belongs to. Testers' phones have TestFlight's receipt
   /// name but no receipt file; requiring the file hid every tester from the
-  /// dashboards for three weeks, and nothing failed.
+  /// dashboards, and nothing failed.
   func testBetaTestersAreNotCountedAsAppleReview() {
     typealias Case = (hardware: String, receipt: String, file: Bool, knownPerson: Bool, isReview: Bool)
     let cases: [Case] = [

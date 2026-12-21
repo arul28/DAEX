@@ -201,7 +201,7 @@ export ADE_POSTHOG_PROJECT_TOKEN_SECRET="${ADE_POSTHOG_PROJECT_TOKEN:-}" ADE_POS
 # --- Main-thread stack -----------------------------------------------------
 log "checking the main thread's stack"
 bash scripts/ci/ios-main-stack.sh >&2 \
-  || fail "a screen needs too much main-thread stack, or did not open: it would crash phones (scripts/ci/ios-main-stack.sh)"
+  || fail "the main-thread stack check stopped the build; its error is above"
 
 # --- Archive and export ----------------------------------------------------
 log "archiving (log: $OUT/archive.log)"

@@ -5,6 +5,7 @@
 # a chat that needed 1042 KB reached testers (Sentry ADE-IOS-3W).
 #
 # It builds the app optimized (unoptimized code needs several times the stack),
+# file by file like the Beta configuration (whole-module needs 18 GB of memory),
 # opens fixture screens on a simulator and reads the peak each one reports
 # (apps/ios/ADE/Services/MainStackMonitor.swift).
 # Both TestFlight scripts (scripts/release-tools/ios-testflight*.sh) run it
@@ -27,16 +28,17 @@ limit_kb=640
 screens=("$@")
 if (( ${#screens[@]} == 0 )); then
   screens=(
-    duo-work duo-work-tools duo-work-new work-list work-list-groups chat-scroll chat-info new-chat
-    duo-shell duo-home hub-composer duo-lanes duo-lane lanes-state
+    duo-work duo-work-tools duo-work-new work-list work-list-groups compact-first chat-info new-chat
+    duo-shell duo-home hub-composer duo-lanes duo-lane-diff lanes-state
     prs-list pr-detail pr-conversation pr-files
     duo-files cto-thread bot-screen
     settings-machines settings-chat duo-cloud activity-hub
   )
 fi
-# The app opens its normal root for a name it does not know, which would pass.
+# For a name it does not know the app shows its normal root or a line of text,
+# which would pass. A fixture's name is a `case` or an enum value.
 for screen in "${screens[@]}"; do
-  grep -rqF --include='*.swift' "\"$screen\"" apps/ios/ADE/Views \
+  grep -rqE --include='*.swift' "\"$screen\"([,:]|\$)" apps/ios/ADE/Views \
     || { echo "::error::No fixture screen named $screen."; exit 1; }
 done
 
@@ -69,7 +71,7 @@ if [[ -z "$app" ]]; then
     -skipMacroValidation -skipPackagePluginValidation \
     COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES \
     ENABLE_PREVIEWS=NO ENABLE_DEBUG_DYLIB=NO \
-    SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=wholemodule \
+    SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=singlefile \
     build) > "$log" 2>&1; then
     grep -E ': error: |^error: ' "$log" | sort -u | head -50 || true
     tail -n 40 "$log"
@@ -84,22 +86,26 @@ xcrun simctl install "$sim" "$app"
 # simctl resolves an output path inside the simulator's own disk.
 out="$(xcrun simctl getenv "$sim" SIMULATOR_SHARED_RESOURCES_DIRECTORY)/tmp/ade-main-stack.txt"
 
-# Prints the screen's peak in KB, or nothing when the app never answered. The
-# peak only grows, so the reading is done once it has held for 4 seconds.
+# Prints the screen's peak in KB, or nothing when the app did not keep
+# answering. The app prints its peak each second, from the main thread; the
+# reading is done once four new lines in a row say the same. An app that crashed
+# or froze prints no new line, so its last one never counts.
 measure() {
-  local last="" held=0 now
+  local last="" held=0 lines=0 now count
   rm -f "$out"
   xcrun simctl launch --terminate-running-process --stdout=/tmp/ade-main-stack.txt "$sim" "$bundle" \
     -adePreviewScreen "$1" -adeReportStack >/dev/null || return 0
   for _ in $(seq 1 30); do
     sleep 1
     [[ -f "$out" ]] || continue
+    count="$(grep -cE '^ADE_MAIN_STACK_KB=[0-9]+$' "$out" || true)"
+    (( count > lines )) || continue
+    lines=$count
     now="$(sed -nE 's/^ADE_MAIN_STACK_KB=([0-9]+)$/\1/p' "$out" | tail -n 1)"
-    if [[ -n "$now" && "$now" == "$last" ]]; then held=$((held + 1)); else held=0; fi
+    if [[ "$now" == "$last" ]]; then held=$((held + 1)); else held=0; fi
     last="$now"
-    (( held >= 4 )) && break
+    if (( held >= 4 )); then echo "$last"; return 0; fi
   done
-  echo "$last"
 }
 
 failed=0
@@ -107,12 +113,12 @@ summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
 printf '### iPhone main-thread stack (limit %s KB of 1008)\n\n| Screen | Peak |\n|---|---|\n' "$limit_kb" >> "$summary"
 for screen in "${screens[@]}"; do
   peak="$(measure "$screen")"
-  # A busy runner can fail one launch; a crash fails both.
+  # A busy runner can fail one reading; a crash fails both.
   [[ -n "$peak" ]] || peak="$(measure "$screen")"
   # 0 is "could not read", never a small stack.
   if [[ -z "$peak" || "$peak" == 0 ]]; then
     failed=1
-    echo "::error::$screen gave no reading: the app crashed, or did not start."
+    echo "::error::$screen gave no steady reading: the app crashed, froze or did not start."
     peak="no reading"
   elif (( peak > limit_kb )); then
     failed=1
@@ -125,4 +131,7 @@ for screen in "${screens[@]}"; do
   echo "| $screen | $peak |" >> "$summary"
 done
 xcrun simctl terminate "$sim" "$bundle" >/dev/null 2>&1 || true
-exit "$failed"
+if (( failed )); then
+  echo "::error::A screen needs too much main-thread stack, or did not open: it would crash phones."
+  exit 1
+fi

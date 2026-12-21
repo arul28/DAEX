@@ -507,7 +507,7 @@ final class LiveActivityService {
         _ = try? await sync.sendPushCommand(
             action: "push.reportLiveActivityToken",
             args: [
-                "deviceId": sync.deviceId,
+                "deviceId": sync.activeHostDeviceId,
                 "activityId": Self.activityId,
                 "token": hex,
             ]

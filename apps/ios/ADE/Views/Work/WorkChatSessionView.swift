@@ -4751,9 +4751,8 @@ struct WorkChatSessionView: View, Equatable {
         }
   }
 
-  /// The other chat sheets (selection, comments, sign-in, model picker, turn
-  /// activity). With `workChatFeedbackAndCovers` in one chain they were a single
-  /// 360 KB stack frame.
+  /// The other chat sheets: selection, comments, sign-in, model picker, turn
+  /// activity.
   fileprivate var workChatSheets: some View {
     WorkChatSessionFeedbackPart(view: { self })
         .onAppear { textSelection.canComment = onCreateThreadComment != nil }
@@ -4870,6 +4869,9 @@ struct WorkChatSessionView: View, Equatable {
   /// thread. See `WorkSessionDestinationContent.body`.
   var body: some View {
     let _ = ScrollDiagnostics.shared.count(.threadViewBody)
+    // A new frame must run this body, not only the parts that read it: a part
+    // that runs alone sees this view's state as it was at the last `body`.
+    let _ = frame?.revision
     WorkChatSessionSheetsPart(view: { self })
   }
 

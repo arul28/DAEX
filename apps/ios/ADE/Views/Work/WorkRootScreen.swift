@@ -3663,27 +3663,9 @@ struct WorkRootListScreen: View, Equatable {
   }
 }
 
-/// `@State` for a large optional value, kept on the heap: the screen is copied
-/// whole into every closure that reads it, and a chat summary alone is 1.6 KB of
-/// each copy. Setting nil over nil changes nothing, like `@State`.
-@propertyWrapper
-struct WorkBoxedState<Value>: DynamicProperty {
-  @State private var box: WorkHeapBoxed<Value>?
-
-  var wrappedValue: Value? {
-    get { box?.wrappedValue }
-    nonmutating set { box = newValue.map { WorkHeapBoxed(wrappedValue: $0) } }
-  }
-
-  var projectedValue: Binding<Value?> {
-    Binding(get: { wrappedValue }, set: { wrappedValue = $0 })
-  }
-}
-
 /// The Work list is built in parts, each a non-generic view that SwiftUI builds
-/// after its parent has returned. As one chain of 40 modifiers it held 520 KB of
-/// the main thread's 1008 KB stack at once (`MainStackMonitor`). The parts own no
-/// state: everything stays with the screen.
+/// after its parent has returned (why: `WorkSessionDestinationContent.body`). The
+/// parts own no state: everything stays with the screen.
 private struct WorkRootListRowsPart: View {
   let screen: () -> WorkRootListScreen
   let duoColumn: Bool

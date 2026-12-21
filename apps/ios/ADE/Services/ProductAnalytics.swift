@@ -207,8 +207,7 @@ enum ADEAnalyticsSignInFailureReason: String, CaseIterable {
 /// App Store (TestFlight only), so an ADE Beta install without TestFlight's
 /// receipt name (`app_store` or `unknown`) is one of them too, unless someone
 /// signed in or connected a computer on it. That exception keeps a tester
-/// countable if Apple changes receipts: builds 10119 to 10225 counted every
-/// tester as Apple, because they also required the receipt file.
+/// countable if Apple changes receipts.
 enum ADEAnalyticsReviewContext: String {
   case appReview = "app_review"
 

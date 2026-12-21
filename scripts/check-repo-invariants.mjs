@@ -920,6 +920,8 @@ export function checkSyncFileBlobFields(root = DEFAULT_ROOT) {
 
 const DEVICE_KEY_REFUSAL_IOS_REL = "apps/ios/ADE/Services/SyncService.swift";
 const DEVICE_KEY_REFUSAL_HOST_REL = "apps/ade-cli/src/services/sync/syncDpop.ts";
+// Fixed here, not read from the app: installed phones keep matching this text.
+const DEVICE_KEY_REFUSAL_MARKER = "security key this machine has on record";
 
 /**
  * The iPhone tells a security key mismatch from other refusals by the host's
@@ -929,19 +931,16 @@ const DEVICE_KEY_REFUSAL_HOST_REL = "apps/ade-cli/src/services/sync/syncDpop.ts"
 export function checkDeviceKeyRefusalText(root = DEFAULT_ROOT) {
   const read = (rel) => {
     const full = path.join(root, rel);
-    return fs.existsSync(full) ? fs.readFileSync(full, "utf8") : null;
+    return fs.existsSync(full) ? fs.readFileSync(full, "utf8") : "";
   };
-  const ios = read(DEVICE_KEY_REFUSAL_IOS_REL);
-  const host = read(DEVICE_KEY_REFUSAL_HOST_REL);
-  if (ios === null || host === null) return [];
-  const marker = ios.match(/^let syncDeviceKeyRefusalMarker = "([^"]+)"/m)?.[1];
-  if (!marker) return [`${DEVICE_KEY_REFUSAL_IOS_REL}: \`syncDeviceKeyRefusalMarker\` is missing; update checkDeviceKeyRefusalText.`];
-  const messages = host.slice(Math.max(0, host.indexOf("function syncDpopFailureMessage(")));
-  if (messages.includes(marker)) return [];
-  return [
-    `${DEVICE_KEY_REFUSAL_HOST_REL}: \`syncDpopFailureMessage\` no longer says "${marker}". ` +
-      `Phones match that text (\`syncDeviceKeyRefusalMarker\`); shipped apps keep the old one, so keep it in the host.`,
-  ];
+  const errors = [];
+  if (!read(DEVICE_KEY_REFUSAL_IOS_REL).includes(`let syncDeviceKeyRefusalMarker = "${DEVICE_KEY_REFUSAL_MARKER}"`)) {
+    errors.push(`${DEVICE_KEY_REFUSAL_IOS_REL}: \`syncDeviceKeyRefusalMarker\` is no longer "${DEVICE_KEY_REFUSAL_MARKER}", the text every host sends.`);
+  }
+  if (!read(DEVICE_KEY_REFUSAL_HOST_REL).split("function syncDpopFailureMessage(")[1]?.includes(DEVICE_KEY_REFUSAL_MARKER)) {
+    errors.push(`${DEVICE_KEY_REFUSAL_HOST_REL}: \`syncDpopFailureMessage\` no longer says "${DEVICE_KEY_REFUSAL_MARKER}". Installed phones match that text, so keep it.`);
+  }
+  return errors;
 }
 
 const KV_DB_SCHEMA_FINGERPRINT_BUILD_REL = "scripts/build/kvDbSchemaFingerprint.ts";

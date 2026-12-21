@@ -444,7 +444,7 @@ final class PushNotificationService: ObservableObject {
 
                 setRegistrationState(.registering)
                 var args: [String: Any] = [
-                    "deviceId": sync.deviceId,
+                    "deviceId": sync.activeHostDeviceId,
                     "bundleId": Self.bundleId,
                     "apsEnvironment": Self.apsEnvironment,
                     "platform": "iOS",
@@ -933,7 +933,7 @@ final class PushNotificationService: ObservableObject {
             return false
         }
         let args: [String: Any] = [
-            "deviceId": sync.deviceId,
+            "deviceId": sync.activeHostDeviceId,
             "prefs": machinePreferences,
         ]
         do {
@@ -992,7 +992,7 @@ final class PushNotificationService: ObservableObject {
         do {
             let raw = try await sync.sendPushCommand(
                 action: "push.getStatus",
-                args: ["deviceId": sync.deviceId]
+                args: ["deviceId": sync.activeHostDeviceId]
             )
             relayStatus = PushRelayStatus(raw)
             relayRefreshError = nil
@@ -1025,7 +1025,7 @@ final class PushNotificationService: ObservableObject {
     /// signed in, preserve the direct account relay registration and aggregate
     /// Live Activity so work on their other machines stays visible.
     func handleUnpair() {
-        let deviceId = SyncService.shared?.deviceId
+        let deviceId = SyncService.shared?.activeHostDeviceId
         let preserveAccountAttention = AccountService.shared.isSignedIn
         Task {
             if let sync = SyncService.shared, let deviceId {

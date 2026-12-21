@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdeAccountStatus, AgentChatEventEnvelope } from "../../shared/types";
 
 type DiskCacheModule = typeof import("./cloudTranscriptDiskCache");
@@ -159,6 +159,12 @@ async function freshWindow(userId: string | null | undefined): Promise<{
 }
 
 describe("cloudTranscriptDiskCache", () => {
+  // Each "window" is a fresh module over one global indexedDB. A real timer an
+  // earlier window left behind would write to the next test's database, and use
+  // up a failure that test planned. So only explicit flushes write here.
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -271,7 +277,6 @@ describe("cloudTranscriptDiskCache", () => {
   });
 
   it("coalesces rapid streaming writes into a single IndexedDB transaction", async () => {
-    vi.useFakeTimers();
     const fake = createFakeIndexedDb();
     vi.stubGlobal("indexedDB", fake.indexedDB);
     const { cache } = await freshWindow("user-a");
@@ -358,10 +363,6 @@ describe("cloudTranscriptDiskCache", () => {
   });
 
   it("degrades gracefully when IndexedDB is unavailable or throws QuotaExceededError", async () => {
-    // Each step loads a fresh module but swaps one global indexedDB. With real
-    // timers, an earlier step's retry timer could fire after the swap and use
-    // up step 4's one-time failure. Only the explicit flushes write here.
-    vi.useFakeTimers();
     // 1. IndexedDB completely absent (Node/hardened browser): hot mirror still works.
     vi.stubGlobal("indexedDB", undefined);
     const noIdb = await freshWindow("user-a");

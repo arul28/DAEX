@@ -518,7 +518,8 @@ the last 12 s; otherwise the phone probes liveness (ping, then 5–12 s by path)
   id but never the DPoP key, so a computer that knows the id with the other
   phone's key refuses it. An account pairing refused that way takes a new id and
   tries once more (`replaceRefusedDeviceId`). Saved pairings keep the id they
-  were made with (`syncPeerMetadata`). The phone matches the host's text
+  were made with, in the hello (`syncPeerMetadata`) and in commands that name the
+  phone (`activeHostDeviceId`). The phone matches the host's text
   (`syncDeviceKeyRefusalMarker`): do not reword it in `syncDpop.ts`.
 - **PIN pairing.** QR payload v3 (`PairingQrPayload.parse`, never a code);
   `pinConfigured: false` steers to generating a PIN; the live

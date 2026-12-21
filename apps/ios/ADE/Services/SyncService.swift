@@ -852,11 +852,18 @@ let syncDeviceKeyRefusalMarker = "security key this machine has on record"
 /// id is copied when an iPhone is set up from another one or from its backup.
 /// So the id belongs to the other phone, and no retry with it can succeed
 /// (see `SyncService.replaceRefusedDeviceId`).
+///
+/// Only an answer to the hello counts (domain `ADE`). A failed identity challenge
+/// (`ADE.AdoptChannel`) carries text from a computer that has not proved who it is.
 func syncComputerRefusedDeviceKey(_ error: Error) -> Bool {
   let nsError = error as NSError
-  return nsError.userInfo["ADEErrorCode"] as? String == "auth_failed"
+  return nsError.domain == "ADE"
+    && nsError.userInfo["ADEErrorCode"] as? String == "auth_failed"
     && nsError.localizedDescription.contains(syncDeviceKeyRefusalMarker)
 }
+
+/// The keychain refused the phone's new device id (`replaceRefusedDeviceId`).
+private struct SyncDeviceIdNotSavedError: Error {}
 
 /// A machine the phone could not reach in time (asleep, switched off, on
 /// another network) is an outcome the connection card already explains, not
@@ -9738,24 +9745,38 @@ final class SyncService: ObservableObject {
   }
 
   /// Takes a new device id when a computer refused this phone's security key
-  /// for the current one. Answers whether it did, so the pairing can try again.
+  /// for `refusedId`. Answers whether the phone has another id now, so the
+  /// pairing can try again.
   ///
   /// Two phones share an id after one was set up from the other. Each computer
   /// then knows the id with the key of whichever phone paired first, and refuses
   /// the other one for good. Pairings this phone already has keep working: each
   /// hello names the id its pairing was made with (`syncPeerMetadata`).
-  func replaceRefusedDeviceId(after error: Error) -> Bool {
-    guard syncComputerRefusedDeviceKey(error), !replacedRefusedDeviceId, !deviceIdIsProvisional else { return false }
+  func replaceRefusedDeviceId(_ refusedId: String, after error: Error) -> Bool {
+    guard syncComputerRefusedDeviceKey(error) else { return false }
+    // A pairing with another computer replaced it while this one ran.
+    if deviceId != refusedId { return true }
+    guard !replacedRefusedDeviceId, !deviceIdIsProvisional else { return false }
+    // Stored first: the next launch goes back to whatever id the keychain has.
+    let ownId = UUID().uuidString.lowercased()
+    guard keychain.saveDeviceId(ownId) else {
+      syncServiceDeviceIdLog.error("device_id.replace_failed reason=keychain_write")
+      CrashReporting.capture(SyncDeviceIdNotSavedError(), context: ["area": "device_id"])
+      return false
+    }
     replacedRefusedDeviceId = true
-    deviceId = UUID().uuidString.lowercased()
-    UserDefaults.standard.set(deviceId, forKey: legacyDeviceIdKey)
-    keychain.saveDeviceId(deviceId)
+    deviceId = ownId
+    UserDefaults.standard.set(ownId, forKey: legacyDeviceIdKey)
     syncServiceDeviceIdLog.notice("device_id.replaced reason=key_refused")
     CrashReporting.breadcrumb("device_id", message: "replaced after a computer refused its key")
     // The account's notifications are registered per device id.
-    Task { await PushNotificationService.shared.enableIfPaired() }
+    Task { await PushNotificationService.shared.resumeAccountRegistrationIfAuthorized() }
     return true
   }
+
+  /// The id the connected computer knows this phone by: the one this pairing was
+  /// made with. `deviceId` may have been replaced since (`replaceRefusedDeviceId`).
+  var activeHostDeviceId: String { activeHostProfile?.pairedDeviceId ?? deviceId }
 
   /// Reads the device id again after a launch that could not read it, and
   /// keeps the stored one. Answers whether the id is durable now.
@@ -10642,6 +10663,8 @@ final class SyncService: ObservableObject {
     var scheduled: SyncConnectionRaceScheduledCandidate
     var route: AccountAdoptionRoute
     var task: URLSessionWebSocketTask
+    /// The id this pairing was made with. `deviceId` may have changed since.
+    var pairedDeviceId: String
     var helloPayload: [String: Any]
     var negotiatedReadyV2: Bool
   }
@@ -10927,8 +10950,11 @@ final class SyncService: ObservableObject {
     }
   }
 
+  /// `deviceId` is one value for the whole exchange: the live one can change
+  /// while this waits (`replaceRefusedDeviceId`).
   private func performAccountAdoptionHello(
     transport: AdoptionCandidateTransport,
+    deviceId: String,
     route: AccountAdoptionRoute,
     expectedHostIdentity: String,
     signingPublicKey: Curve25519.Signing.PublicKey?,
@@ -11023,9 +11049,12 @@ final class SyncService: ObservableObject {
       payload: [
         // Next to the primary the adoption socket is a roster peer: it closes
         // once the pairing is saved, so the host must not start a replica.
-        "peer": rosterPeer
-          ? self.fleetPeerMetadata(connectionAttempt: connectionAttempt)
-          : self.currentPeerMetadata(connectionAttempt: connectionAttempt),
+        "peer": syncPeerMetadata(
+          rosterPeer
+            ? self.fleetPeerMetadata(connectionAttempt: connectionAttempt)
+            : self.currentPeerMetadata(connectionAttempt: connectionAttempt),
+          matching: auth
+        ),
         "auth": auth,
       ],
       timeoutNanoseconds: connectAttemptBudget.overallNanoseconds,
@@ -11219,8 +11248,10 @@ final class SyncService: ObservableObject {
           guard let self else { return false }
           return self.isCurrentConnectAttempt(connectAttemptGeneration) && !Task.isCancelled
         }
+        let pairedDeviceId = deviceId
         let raw = try await performAccountAdoptionHello(
           transport: transport,
+          deviceId: pairedDeviceId,
           route: route,
           expectedHostIdentity: expectedHostIdentity,
           signingPublicKey: signingPublicKey,
@@ -11239,6 +11270,7 @@ final class SyncService: ObservableObject {
           scheduled: candidate,
           route: route,
           task: candidateTask,
+          pairedDeviceId: pairedDeviceId,
           helloPayload: helloPayload,
           negotiatedReadyV2: awaitsRelayReadyV2
         )
@@ -11251,11 +11283,8 @@ final class SyncService: ObservableObject {
     }
   }
 
-  /// Races every adoption route at once, the way the paired reconnect path
-  /// already does. The serial version paid a socket open plus a 3s identity
-  /// challenge per route before moving on, so on cellular — where no direct
-  /// route can ever succeed — the user watched 10-20s of dead time before relay
-  /// was even dialed.
+  /// One adoption race, run again when the phone took a new device id
+  /// (`replaceRefusedDeviceId`).
   private func raceAccountAdoptionCandidates(
     _ candidates: [SyncConnectionRaceScheduledCandidate],
     routesByEndpoint: [SyncConnectionEndpointAttempt: AccountAdoptionRoute],
@@ -11270,7 +11299,7 @@ final class SyncService: ObservableObject {
     while true {
       let attemptedDeviceId = deviceId
       do {
-        let winner = try await runAccountAdoptionRace(
+        return try await runAccountAdoptionRace(
           candidates,
           routesByEndpoint: routesByEndpoint,
           expectedHostIdentity: expectedHostIdentity,
@@ -11281,16 +11310,17 @@ final class SyncService: ObservableObject {
           connectAttemptGeneration: connectAttemptGeneration,
           rosterPeer: rosterPeer
         )
-        if deviceId == attemptedDeviceId { return winner }
-        winner.task.cancel(with: .goingAway, reason: nil)
       } catch let failure as AccountAdoptionRaceFailure {
-        // The id also changes under this race when another computer's pairing
-        // replaced it: a pairing made with the old one is no use now.
-        guard deviceId != attemptedDeviceId || replaceRefusedDeviceId(after: failure.underlying) else { throw failure }
+        guard replaceRefusedDeviceId(attemptedDeviceId, after: failure.underlying) else { throw failure }
       }
     }
   }
 
+  /// Races every adoption route at once, the way the paired reconnect path
+  /// already does. The serial version paid a socket open plus a 3s identity
+  /// challenge per route before moving on, so on cellular — where no direct
+  /// route can ever succeed — the user watched 10-20s of dead time before relay
+  /// was even dialed.
   private func runAccountAdoptionRace(
     _ candidates: [SyncConnectionRaceScheduledCandidate],
     routesByEndpoint: [SyncConnectionEndpointAttempt: AccountAdoptionRoute],
@@ -11384,9 +11414,7 @@ final class SyncService: ObservableObject {
           syncConnectLog.info(
             "ADE_SYNC_TRACE adoption race failure error=\(syncLogErrorSummary(error), privacy: .public)"
           )
-          // An impostor host, a revoked authorization, or a superseded attempt
-          // all describe the ATTEMPT. Everything else — including a route this
-          // build cannot negotiate — only describes its own route.
+          // Ends every route, not only this one.
           if syncAccountAdoptionFailureIsFatal(error) {
             try await drainAndCancel(&group)
             throw fail(error)
@@ -11592,6 +11620,7 @@ final class SyncService: ObservableObject {
   /// the device-bound secret and the machine's saved profile.
   private func accountAdoptionPrepared(
     rawHello raw: Any,
+    pairedDeviceId: String,
     machine: AccountMachine,
     expectedHostIdentity: String,
     routes: AccountMachineRoutes,
@@ -11605,7 +11634,7 @@ final class SyncService: ObservableObject {
     }
     guard let pairedSecret = syncResolveAccountHelloPairedSecret(
       payload: payload,
-      expectedDeviceId: deviceId,
+      expectedDeviceId: pairedDeviceId,
       storedSecret: storedPairedSecret(forHostIdentity: expectedHostIdentity)
     ) else {
       throw NSError(
@@ -11621,7 +11650,7 @@ final class SyncService: ObservableObject {
       siteId: syncNonEmpty(brain["siteId"] as? String),
       port: routes.preferredDirectPort ?? route.endpoint.port,
       authKind: "paired",
-      pairedDeviceId: deviceId,
+      pairedDeviceId: pairedDeviceId,
       lastRemoteDbVersion: 0,
       lastHostDeviceId: expectedHostIdentity,
       lastSuccessfulAddress: route.endpoint.address,
@@ -11886,6 +11915,7 @@ final class SyncService: ObservableObject {
         prepare: { raw in
           try self.accountAdoptionPrepared(
             rawHello: raw,
+            pairedDeviceId: winner.pairedDeviceId,
             machine: machine,
             expectedHostIdentity: expectedHostIdentity,
             routes: machineRoutes,
@@ -11908,7 +11938,7 @@ final class SyncService: ObservableObject {
             connectedHost: route.endpoint.address,
             port: prepared.profile.port,
             authKind: "paired",
-            pairedDeviceId: self.deviceId,
+            pairedDeviceId: winner.pairedDeviceId,
             expectedHostIdentity: expectedHostIdentity,
             connectAttemptGeneration: generation,
             negotiatedReadyV2: winner.negotiatedReadyV2
@@ -29699,7 +29729,7 @@ final class SyncService: ObservableObject {
         }
 
         if let peer = (dict["connectedPeers"] as? [[String: Any]])?.first(where: {
-          $0["deviceId"] as? String == activeHostProfile?.pairedDeviceId ?? deviceId
+          $0["deviceId"] as? String == activeHostDeviceId
         }) {
           let latencyMs = (peer["latencyMs"] as? NSNumber)?.intValue
           let syncLag = (peer["syncLag"] as? NSNumber)?.intValue
@@ -37093,6 +37123,7 @@ extension SyncService {
         prepare: { raw in
           try self.accountAdoptionPrepared(
             rawHello: raw,
+            pairedDeviceId: winner.pairedDeviceId,
             machine: machine,
             expectedHostIdentity: expectedHostIdentity,
             routes: machineRoutes,
