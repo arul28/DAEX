@@ -53,6 +53,7 @@ import {
   type ExternalSessionRecovery,
 } from "../../../shared/types/externalSessions";
 import { BRAND } from "../../../shared/brand";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { resolveCodexComputerUseMcpConfig } from "../../utils/codexComputerUse";
 import { resolveTrackedCliUserMcp } from "../mcp/trackedCliUserMcp";
@@ -214,6 +215,11 @@ const PROJECT_SCOPE_DISCOVERY_LIMIT = 200;
 const MAX_RESCUED_COPY_ORIGINALS = 25;
 
 type ImportedSessionRef = NonNullable<ExternalSessionSummary["importedSessionRef"]>;
+
+/** A recovery that DAEX refuses is an answer the caller can act on, not a fault to report. */
+function recoveryRefusal(message: string): AdeExpectedError {
+  return new AdeExpectedError(message, "user");
+}
 
 function providerSet(raw: ExternalSessionProvider[] | undefined): ExternalSessionProvider[] {
   if (!Array.isArray(raw) || raw.length === 0) return PROVIDERS;
@@ -918,18 +924,18 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
    */
   const listRecoverable = async (rawArgs: ExternalSessionListArgs): Promise<ExternalSessionSummary[]> => {
     if (rawArgs.scope === "all") {
-      throw new Error("A recovery reads this project's sessions only. Leave `scope` out.");
+      throw recoveryRefusal("A recovery reads this project's sessions only. Leave `scope` out.");
     }
     const providers = rawArgs.providers?.length
       ? providerSet(rawArgs.providers)
       : [...EXTERNAL_SESSION_RECOVERY_PROVIDERS];
     if (!providers.length || providers.some((provider) => !EXTERNAL_SESSION_RECOVERY_PROVIDERS.has(provider))) {
-      throw new Error(`Recovery works for ${[...EXTERNAL_SESSION_RECOVERY_PROVIDERS].join(", ")} sessions only.`);
+      throw recoveryRefusal(`Recovery works for ${[...EXTERNAL_SESSION_RECOVERY_PROVIDERS].join(", ")} sessions only.`);
     }
     const parentSessionId = rawArgs.parentSessionId?.trim() || null;
     const sessionId = rawArgs.sessionId?.trim() || null;
     if ((parentSessionId || sessionId) && providers.length !== 1) {
-      throw new Error("Name one provider with `sessionId` or `parentSessionId`.");
+      throw recoveryRefusal("Name one provider with `sessionId` or `parentSessionId`.");
     }
     if (parentSessionId) validateExternalSessionId(providers[0]!, parentSessionId);
     if (sessionId) validateRecoverySessionId(providers[0]!, sessionId);
@@ -996,7 +1002,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
 
   const list = async (rawArgs: ExternalSessionListArgs = {}): Promise<ExternalSessionSummary[]> => {
     if (rawArgs.recover === true) return listRecoverable(rawArgs);
-    if (rawArgs.parentSessionId) throw new Error("`parentSessionId` needs `recover: true`.");
+    if (rawArgs.parentSessionId) throw recoveryRefusal("`parentSessionId` needs `recover: true`.");
     const hasRequestedSessionId = rawArgs.sessionId != null;
     const requestedSessionId = rawArgs.sessionId?.trim() || null;
     if (hasRequestedSessionId && !requestedSessionId) return [];
@@ -1522,11 +1528,11 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       logger: args.logger,
     });
     if (!found || found.id !== sessionId) {
-      throw new Error(`No ${provider} session '${sessionId}' that ${BRAND.NAME} started was found in this project.`);
+      throw recoveryRefusal(`No ${provider} session '${sessionId}' that ${BRAND.NAME} started was found in this project.`);
     }
     const enforceLaneScopeCwd = importArgs.enforceLaneScopeCwd?.trim();
     if (enforceLaneScopeCwd && (!found.cwd || !pathContains(realishPath(enforceLaneScopeCwd), realishPath(found.cwd)))) {
-      throw new Error("External session import is not permitted for this lane.");
+      throw recoveryRefusal("External session import is not permitted for this lane.");
     }
     const parentSessionId = found.recoveryOrigin?.parentSessionId ?? null;
     const lineageIds = provider === "claude" && !parentSessionId ? await claudeConversationIds(found) : found.lineageIds;
@@ -1541,10 +1547,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       const chatSummary = ref.kind === "chat" ? await importer.getSessionSummary?.(ref.sessionId) ?? null : null;
       // A caller bound to one lane learns only that the session is taken.
       if (enforceLaneScopeCwd && chatSummary?.laneId !== laneId) {
-        throw new Error(`This session is already open in ${BRAND.NAME}, in another lane.`);
+        throw recoveryRefusal(`This session is already open in ${BRAND.NAME}, in another lane.`);
       }
       if (!chatSummary) {
-        throw new Error(`This session is already open in ${BRAND.NAME} as ${ref.kind === "cli" ? "terminal" : "chat"} '${ref.sessionId}'.`);
+        throw recoveryRefusal(`This session is already open in ${BRAND.NAME} as ${ref.kind === "cli" ? "terminal" : "chat"} '${ref.sessionId}'.`);
       }
       return {
         kind: "chat",
@@ -1561,12 +1567,12 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       };
     }
     if (recovery.deletedChatId) {
-      throw new Error(
+      throw recoveryRefusal(
         `This chat is in Recently deleted. Reopen it from there: \`daex chat deleted reopen ${recovery.deletedChatId}\`.`,
       );
     }
     if (!recovery.fork) {
-      throw new Error(`The transcript of this ${provider} session cannot be read, so it cannot be recovered.`);
+      throw recoveryRefusal(`The transcript of this ${provider} session cannot be read, so it cannot be recovered.`);
     }
 
     const { liveHandles } = await sharedListInputs();
@@ -1578,15 +1584,15 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       requestedCwd: laneCwd,
     });
     const rejection = importRejectionReason(summary, { target: "chat", mode, laneId });
-    if (rejection) throw new Error(rejection);
+    if (rejection) throw recoveryRefusal(rejection);
     if (mode === "resume" && summary.possiblyActive) {
-      throw new Error("This session is still open somewhere. Close it there first, or import it with mode \"fork\".");
+      throw recoveryRefusal("This session is still open somewhere. Close it there first, or import it with mode \"fork\".");
     }
 
     let parentChatSessionId: string | null = null;
     if (parentSessionId) {
       if (mode !== "fork") {
-        throw new Error("A subagent's session does not run again on its own. Import it with mode \"fork\" for a chat with its history.");
+        throw recoveryRefusal("A subagent's session does not run again on its own. Import it with mode \"fork\" for a chat with its history.");
       }
       // The parent chat can hold a newer file of the same Claude conversation.
       const parentRef = recovery.parentSessionRef ?? (provider === "claude"
@@ -1597,7 +1603,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           }).ref
         : null);
       if (!parentRef) {
-        throw new Error(`No ${BRAND.NAME} chat holds the parent session '${parentSessionId}'. Recover the parent first, then this child.`);
+        throw recoveryRefusal(`No ${BRAND.NAME} chat holds the parent session '${parentSessionId}'. Recover the parent first, then this child.`);
       }
       parentChatSessionId = parentRef.sessionId;
       // The child belongs where it ran, or beside its parent. When the lane it
@@ -1605,15 +1611,15 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       const parentLaneId = args.sessionService.list({ limit: null })
         .find((session) => session.id === parentChatSessionId)?.laneId ?? null;
       if (enforceLaneScopeCwd && parentLaneId !== laneId) {
-        throw new Error("The chat of this subagent's parent is in another lane, so this lane cannot link to it.");
+        throw recoveryRefusal("The chat of this subagent's parent is in another lane, so this lane cannot link to it.");
       }
       // An agent may not give the CTO or a scout a child; `chat.setParent` refuses it too.
       if (enforceLaneScopeCwd && (await importer.getSessionSummary?.(parentChatSessionId))?.identityKey) {
-        throw new Error(`The parent of this subagent is a ${BRAND.NAME} scout. Recover it from your own terminal.`);
+        throw recoveryRefusal(`The parent of this subagent is a ${BRAND.NAME} scout. Recover it from your own terminal.`);
       }
       const homeLaneId = summary.home?.kind === "lane" ? summary.home.laneId : null;
       if (homeLaneId && laneId !== homeLaneId && laneId !== parentLaneId) {
-        throw new Error(`This subagent ran in lane '${homeLaneId}'. Import it there${
+        throw recoveryRefusal(`This subagent ran in lane '${homeLaneId}'. Import it there${
           parentLaneId && homeLaneId !== parentLaneId ? `, or in its parent's lane '${parentLaneId}'` : ""}.`);
       }
     }
@@ -1675,9 +1681,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
   ): Promise<ExternalSessionImportResult> => {
     if (importArgs.recover === true) {
       if (!EXTERNAL_SESSION_RECOVERY_PROVIDERS.has(importArgs.provider)) {
-        throw new Error(`Recovery works for ${[...EXTERNAL_SESSION_RECOVERY_PROVIDERS].join(", ")} sessions only.`);
+        throw recoveryRefusal(`Recovery works for ${[...EXTERNAL_SESSION_RECOVERY_PROVIDERS].join(", ")} sessions only.`);
       }
-      if (importArgs.target !== "chat") throw new Error("A recovery brings a session back as a chat: use target \"chat\".");
+      if (importArgs.target !== "chat") throw recoveryRefusal("A recovery brings a session back as a chat: use target \"chat\".");
       const sessionId = validateRecoverySessionId(importArgs.provider, importArgs.sessionId);
       // One at a time for each provider: two ids can be one conversation (a
       // Claude continuation, a copied subagent), and only the run itself finds out.
