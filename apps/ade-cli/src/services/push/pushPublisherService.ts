@@ -3161,13 +3161,17 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     async handleUnregister(deviceId: string): Promise<void> {
       await inDeviceOrder(deviceId, async () => {
         // First here: this computer sends only to phones it still lists, so the
-        // alerts stop now even when the relay cannot be reached.
-        deps.store.removeDevice(deviceId);
-        lastSentBadgeByDevice.delete(deviceId);
+        // alerts stop now even when the relay cannot be reached. And the relay
+        // even when this computer cannot save it: either one stops the alerts.
         try {
-          await deps.relayClient.unregisterDevice(deviceId);
-        } catch (error) {
-          logWarn("push.unregister_failed", error);
+          deps.store.removeDevice(deviceId);
+        } finally {
+          lastSentBadgeByDevice.delete(deviceId);
+          try {
+            await deps.relayClient.unregisterDevice(deviceId);
+          } catch (error) {
+            logWarn("push.unregister_failed", error);
+          }
         }
       });
     },

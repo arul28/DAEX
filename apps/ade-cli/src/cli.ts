@@ -37122,10 +37122,11 @@ async function runServe(
     ]).then(async ([{ peekSharedPushPublisherService, resolvePushRelayStateFile }, { createPushRegistrationStore }]) => {
       const filePath = resolvePushRelayStateFile(layout.secretsDir);
       const publisher = peekSharedPushPublisherService(filePath);
-      for (const deviceId of deviceIds) {
+      // All at once: one phone's slow relay answer must not keep the next one's alerts coming.
+      await Promise.all(deviceIds.map(async (deviceId) => {
         if (publisher) await publisher.handleUnregister(deviceId);
         else createPushRegistrationStore({ filePath, logger: headlessProjectLogger }).removeDevice(deviceId);
-      }
+      }));
     }).catch((error: unknown) => {
       headlessProjectLogger.warn("push.unregister_revoked_device_failed", {
         error: error instanceof Error ? error.message : String(error),
