@@ -124,6 +124,6 @@ export function tierChangeAndroidNote(input: {
  */
 export function tierChangeDiskOnlyWait(resting: boolean): string {
   return resting
-    ? "It wakes for a few minutes and uses credits while it is on. A disk can't shrink later."
+    ? "It starts and uses credits while it is on. A disk can't shrink later."
     : "It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later.";
 }

@@ -288,7 +288,7 @@ struct CloudDiskParts: View {
 func cloudDiskGrowBody(awake: Bool) -> String {
   awake
     ? "It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later."
-    : "It wakes for a few minutes and uses credits while it is on. A disk can't shrink later."
+    : "It starts and uses credits while it is on. A disk can't shrink later."
 }
 
 /// The disk sizes a computer can grow to: each step above `currentGb` up to

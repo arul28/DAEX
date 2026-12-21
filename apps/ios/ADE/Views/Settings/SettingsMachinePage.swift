@@ -271,14 +271,14 @@ struct SettingsMachineWipeSheet: View {
     "\(Brand.name) sign-in, API keys and pairing",
     "Chats, CTO memory, logs and caches",
     "Personal chats and their folders",
-    "AI sign-ins copied from your account",
+    "AI sign-ins saved by \(Brand.name)",
     "In-app browser sign-ins",
   ]
 
   static let keeps = [
     "Repos, lane folders and unpushed commits",
     "Templates, skills and workflows",
-    "AI sign-ins made on that computer",
+    "AI sign-ins made outside \(Brand.name)",
     "The \(Brand.name) app",
   ]
 

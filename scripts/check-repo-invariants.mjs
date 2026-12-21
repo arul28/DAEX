@@ -1081,7 +1081,7 @@ export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
       if (entry.isDirectory()) walk(full);
       else if (entry.name.endsWith(".swift")) {
         const text = fs.readFileSync(full, "utf8");
-        if (!text.includes("confirmationDialog") || !/\bconfirmationDialog\(/.test(withoutComments(text))) continue;
+        if (!text.includes("confirmationDialog") || !/\bconfirmationDialog\s*\(/.test(withoutComments(text))) continue;
         errors.push(`${path.relative(root, full)}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
       }
     }
