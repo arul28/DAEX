@@ -34,8 +34,23 @@ import {
 import { isCodesignDetritusError } from "../ios/appleTestRun";
 import type { Logger } from "../logging/logger";
 import { isPathInside } from "../shared/pathCompare";
-import { appRecordChecks, isPlaceholderBundleId, type AscAppRecordLookup } from "../appStoreConnect/ascAppRecordLookup";
+import {
+  appRecordChecks,
+  isPlaceholderBundleId,
+  type AscAppRecordLookup,
+  type AscSigningAnswer,
+  type AscSigningQuestion,
+} from "../appStoreConnect/ascAppRecordLookup";
 import { appIconCheck, CHECK_ORDER, dryRunPreflightResult, infoPlistCheck, labeled, SKIPPED_DIRS, type PreflightEntry } from "./appleReleasePreflight";
+import {
+  applicationTargets,
+  iosBuildSetting,
+  literalTeamId,
+  readXcodeProject,
+  releaseConfiguration,
+  XCODE_APPLICATION_PRODUCT_TYPE,
+  type XcodeTarget,
+} from "./xcodeProjectFile";
 
 /**
  * Local & peer Mac signed App Store / TestFlight release engine
@@ -92,7 +107,7 @@ export type AppleLocalReleaseDeps = {
    * registered and is there an app record for it (`lookupAscAppRecord`).
    * Without it those lines say "not checked", never a pass.
    */
-  lookupAppRecord?: (credential: AppStoreConnectVaultCredential, bundleId: string, signal?: AbortSignal) => Promise<AscAppRecordLookup>;
+  lookupAppRecord?: (credential: AppStoreConnectVaultCredential, bundleId: string, options: { signal?: AbortSignal } & AscSigningQuestion) => Promise<AscAppRecordLookup>;
 };
 
 export type AppleLocalReleaseErrorCode =
@@ -105,6 +120,7 @@ export type AppleLocalReleaseErrorCode =
   | "project_not_found"
   | "several_projects"
   | "needs_bundle_id"
+  | "no_signing_team"
   | "needs_cocoapods"
   | "deps_install_failed"
   | "prebuild_failed"
@@ -573,29 +589,32 @@ function pickScheme(schemes: readonly string[], containerPath: string): string |
 
 /**
  * Parse target-specific `xcodebuild -showBuildSettings` output and prefer the
- * application `.app` target rather than the first dependency/framework target.
+ * iPhone application target: never a framework or an extension (which Xcode
+ * may print first), and never an App Clip or a watch app while the app is there.
  */
 export function parseApplicationBuildSettings(stdout: string, preferredScheme?: string | null): Record<string, string> {
   const blocks: Array<{ target: string | null; settings: Record<string, string> }> = [];
   let current: { target: string | null; settings: Record<string, string> } = { target: null, settings: {} };
   for (const line of stdout.split(/\r?\n/)) {
-    const header = /^Build settings for action .+ and target (.+):$/.exec(line.trim());
+    // Xcode quotes a target name with a space in it.
+    const header = /^Build settings for action .+ and target "?(.+?)"?:$/.exec(line.trim());
     if (header) {
       if (Object.keys(current.settings).length > 0) blocks.push(current);
       current = { target: header[1]!.trim(), settings: {} };
       continue;
     }
-    const match = /^\s*([A-Z0-9_]+)\s*=\s*(.*)$/.exec(line);
+    // Any case: Xcode's Info.plist settings end in the plist key (`INFOPLIST_KEY_ITSAppUsesNonExemptEncryption`).
+    const match = /^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$/.exec(line);
     if (match && !(match[1]! in current.settings)) {
       current.settings[match[1]!] = match[2]!.trim();
     }
   }
   if (Object.keys(current.settings).length > 0) blocks.push(current);
   if (blocks.length === 0) return {};
-  const isApp = (b: { settings: Record<string, string> }) =>
-    b.settings.WRAPPER_EXTENSION === "app"
-    || b.settings.PRODUCT_TYPE === "com.apple.product-type.application";
-  const appBlocks = blocks.filter(isApp);
+  const iphoneApps = blocks.filter((b) => b.settings.PRODUCT_TYPE === XCODE_APPLICATION_PRODUCT_TYPE
+    && !/^(?:watch|appletv|xr|macosx)/.test(b.settings.PLATFORM_NAME ?? ""));
+  const appBlocks = iphoneApps.length > 0 ? iphoneApps : blocks.filter((b) =>
+    b.settings.WRAPPER_EXTENSION === "app" || b.settings.PRODUCT_TYPE === XCODE_APPLICATION_PRODUCT_TYPE);
   if (appBlocks.length > 0) {
     if (preferredScheme) {
       const exact = appBlocks.find(
@@ -606,6 +625,33 @@ export function parseApplicationBuildSettings(stdout: string, preferredScheme?: 
     return appBlocks[0]!.settings;
   }
   return blocks[0]!.settings;
+}
+
+/**
+ * `xcodebuild` overrides that rename the app's own target and nothing else.
+ *
+ * A plain `PRODUCT_BUNDLE_IDENTIFIER=…` reaches every target of the build, so
+ * a widget, a clip or a share extension took the app's ID and Apple refused
+ * the app. Here each target looks up a setting named after itself: only the
+ * app's exists, and the others keep the ID they have.
+ */
+export function appBundleIdOverride(appTarget: string, bundleId: string): string[] {
+  return [
+    `DAEX_BUNDLE_ID_${appTarget}=${bundleId}`,
+    "PRODUCT_BUNDLE_IDENTIFIER=$(DAEX_BUNDLE_ID_$(TARGET_NAME):default=$(inherited))",
+  ];
+}
+
+/**
+ * The app target as the project file has it, for when `xcodebuild` would not
+ * print its settings. A workspace's own projects sit beside it.
+ */
+function appTargetOnDisk(container: XcodeContainer, scheme: string | null): XcodeTarget | null {
+  const projects = container.flag === "-project" ? [container.path]
+    : fs.readdirSync(path.dirname(container.path)).filter((name) => name.endsWith(".xcodeproj"))
+      .map((name) => path.join(path.dirname(container.path), name));
+  const apps = projects.flatMap((project) => applicationTargets(readXcodeProject(project) ?? { targets: [], allSettings: [] }));
+  return apps.find((target) => target.name === scheme || target.productName === scheme) ?? (apps.length === 1 ? apps[0]! : null);
 }
 
 /**
@@ -848,10 +894,20 @@ function collectSigningConflictWarnings(appDir: string, root: string): string[] 
   return warnings;
 }
 
+/** Why a release with no Developer Team ID stops, and the one flag that fixes it. */
+function noSigningTeamMessage(projectKind: "expo" | "xcode", apple: AscSigningAnswer["developerTeam"] = null): string {
+  const pass = apple
+    ? `pass --team-id ${apple.id} (${apple.source === "certificate" ? "the team on your Apple certificates" : "your bundle ID's App ID prefix, which is the team ID except on some older accounts"})`
+    : `pass --team-id (\`${BRAND.CLI} apple plan ship\` finds it, or see developer.apple.com › Membership)`;
+  return projectKind === "expo"
+    ? `This Expo app doesn't name its Apple team. Add ios.appleTeamId to app.json, or ${pass}.`
+    : `No Apple team set for signing. Pick one in Xcode (Signing & Capabilities), or ${pass}.`;
+}
+
 async function hasExportComplianceDeclared(
   appDir: string,
   infoPlistRelPath: string | null,
-  containerPath: string | null,
+  sourceRoot: string,
 ): Promise<boolean> {
   const appJson = await readJsonOrNull<{ expo?: { ios?: { infoPlist?: Record<string, unknown>; config?: { usesNonExemptEncryption?: unknown } } } }>(
     path.join(appDir, "app.json"),
@@ -863,8 +919,7 @@ async function hasExportComplianceDeclared(
     return true;
   }
   if (infoPlistRelPath) {
-    const baseDir = containerPath ? path.dirname(containerPath) : appDir;
-    const plistPath = path.isAbsolute(infoPlistRelPath) ? infoPlistRelPath : path.resolve(baseDir, infoPlistRelPath);
+    const plistPath = path.resolve(sourceRoot, infoPlistRelPath);
     const content = await fs.promises.readFile(plistPath, "utf8").catch(() => null);
     if (content && /<key>\s*ITSAppUsesNonExemptEncryption\s*<\/key>/u.test(content)) {
       return true;
@@ -1335,11 +1390,37 @@ async function runAppleLocalReleaseSerialized(
   const bundleId = explicitBundleId ?? settings.PRODUCT_BUNDLE_IDENTIFIER ?? discovered.bundleIdentifier ?? null;
   const version = settings.MARKETING_VERSION ?? null;
   const buildNumber = explicitBuildNumber ?? settings.CURRENT_PROJECT_VERSION ?? null;
-  const teamId = explicitTeamId ?? (settings.DEVELOPMENT_TEAM?.trim() || null);
+  const settingsRead = Object.keys(settings).length > 0;
+  const diskApp = !settingsRead && container ? appTargetOnDisk(container, scheme) : null;
+  const diskTeam = diskApp ? literalTeamId(iosBuildSetting(releaseConfiguration(diskApp)?.settings ?? {}, "DEVELOPMENT_TEAM")) : null;
+  const appJson = projectKind === "expo"
+    ? await readJsonOrNull<{ expo?: { version?: unknown; icon?: unknown; ios?: { buildNumber?: unknown; icon?: unknown; appleTeamId?: unknown } } }>(path.join(appDir, "app.json"))
+    : null;
+  const expoTeam = typeof appJson?.expo?.ios?.appleTeamId === "string" ? appJson.expo.ios.appleTeamId.trim() || null : null;
+  const declaredTeam = settings.DEVELOPMENT_TEAM?.trim() || diskTeam || expoTeam;
+  const teamId = explicitTeamId ?? declaredTeam;
+  // Without a team Xcode can't sign: say so now, as the dry run does, not
+  // after the archive has built. (An Expo app whose settings Xcode would not
+  // print may still get its team from app.config, so its archive decides.)
+  if (!dryRun && !teamId && (projectKind === "xcode" || settingsRead)) {
+    throw new AppleLocalReleaseError(noSigningTeamMessage(projectKind), "no_signing_team");
+  }
   const infoPlistFile = settings.INFOPLIST_FILE ?? null;
+  // A relative INFOPLIST_FILE is relative to the app target's SRCROOT (its project's folder), not the workspace.
+  const sourceRoot = settings.SRCROOT?.trim() || settings.PROJECT_DIR?.trim() || (container ? path.dirname(container.path) : appDir);
   // A generated Info.plist declares it in build settings (`INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO`).
   const hasExportCompliance = Boolean(settings.INFOPLIST_KEY_ITSAppUsesNonExemptEncryption?.trim())
-    || await hasExportComplianceDeclared(appDir, infoPlistFile, container?.path ?? null);
+    || await hasExportComplianceDeclared(appDir, infoPlistFile, sourceRoot);
+
+  // `--bundle-id` names the app; its extensions keep their own IDs.
+  const appTarget = settings.TARGET_NAME?.trim() || diskApp?.name || null;
+  const renamesApp = Boolean(explicitBundleId && explicitBundleId !== settings.PRODUCT_BUNDLE_IDENTIFIER);
+  if (renamesApp && container && !appTarget) {
+    failOrThrow("bundleId", new AppleLocalReleaseError(
+      "Couldn't tell which target is the app, so --bundle-id can't be applied. Set the bundle ID on the app target in Xcode, then release without --bundle-id.",
+      "invalid_args",
+    ));
+  }
 
   const exportDestination: "upload" | "export" = exportOnly ? "export" : "upload";
 
@@ -1357,7 +1438,7 @@ async function runAppleLocalReleaseSerialized(
     ...(args.clean ? ["clean"] : []),
     "archive",
     ...(teamId ? [`DEVELOPMENT_TEAM=${teamId}`] : []),
-    ...(explicitBundleId ? [`PRODUCT_BUNDLE_IDENTIFIER=${explicitBundleId}`] : []),
+    ...(renamesApp && appTarget ? appBundleIdOverride(appTarget, explicitBundleId!) : []),
     ...(explicitBuildNumber ? [`CURRENT_PROJECT_VERSION=${explicitBuildNumber}`] : []),
   ];
 
@@ -1375,9 +1456,6 @@ async function runAppleLocalReleaseSerialized(
       teamName: credential?.teamName ?? null,
     };
     const generatedByPrebuild = projectKind === "expo" && needsPrebuild;
-    const appJson = projectKind === "expo"
-      ? await readJsonOrNull<{ expo?: { version?: unknown; icon?: unknown; ios?: { buildNumber?: unknown; icon?: unknown; appleTeamId?: unknown } } }>(path.join(appDir, "app.json"))
-      : null;
     if (!checks.some((entry) => entry.id === "scheme")) {
       check(scheme
         ? { id: "scheme", status: "pass", detail: `${scheme} (${configuration}).` }
@@ -1385,6 +1463,8 @@ async function runAppleLocalReleaseSerialized(
           ? { id: "scheme", status: "skip", detail: "Made by expo prebuild during the release." }
           : { id: "scheme", status: "fail", detail: `Could not determine an Xcode scheme for ${container?.path ?? appDir}. Pass --scheme <name>.` });
     }
+    // The team Apple has for this key, asked only when the project names none.
+    let appleAnswer: AscSigningAnswer["developerTeam"] = null;
     if (!checks.some((entry) => entry.id === "bundleId")) {
       if (!bundleId) {
         check({ id: "bundleId", status: generatedByPrebuild ? "skip" : "fail", detail: generatedByPrebuild ? "Set by app.config at prebuild." : "No PRODUCT_BUNDLE_IDENTIFIER found. Set it in Xcode or pass --bundle-id." });
@@ -1397,8 +1477,9 @@ async function runAppleLocalReleaseSerialized(
       } else {
         // Asked of Apple, read-only: a bundle ID or app that isn't there is never a pass.
         const lookup = deps.lookupAppRecord
-          ? await deps.lookupAppRecord(credential, bundleId, deps.signal)
+          ? await deps.lookupAppRecord(credential, bundleId, { signal: deps.signal, developerTeam: !teamId })
           : { state: "unchecked" as const, reason: "this computer can't ask App Store Connect", keyRefused: false };
+        appleAnswer = lookup.state === "unchecked" ? null : lookup.developerTeam ?? null;
         const teamLabel = credential.teamName ? `team ${credential.teamName}` : "the connected team";
         const decided = appRecordChecks(lookup, bundleId, teamLabel);
         const ascIndex = checks.findIndex((entry) => entry.id === "appStoreConnect");
@@ -1415,31 +1496,25 @@ async function runAppleLocalReleaseSerialized(
     check(marketingVersion
       ? { id: "version", status: "pass", detail: `${marketingVersion} (${plannedBuild ?? `build number picked at upload`}).` }
       : { id: "version", status: "warn", detail: "No MARKETING_VERSION (or expo.version) found; Xcode will use its default. Set the version you want testers to see." });
-    const appleTeamId = typeof appJson?.expo?.ios?.appleTeamId === "string" ? appJson.expo.ios.appleTeamId : null;
     const dynamicExpoConfig = generatedByPrebuild && EXPO_DYNAMIC_CONFIG_FILES.some((name) => fs.existsSync(path.join(appDir, name)));
-    const declaredTeam = settings.DEVELOPMENT_TEAM?.trim() || appleTeamId || null;
-    if (!teamId && !appleTeamId && dynamicExpoConfig) {
+    if (!teamId && dynamicExpoConfig) {
       // app.config.* may set the team; only prebuild can say.
       check({ id: "developmentTeam", status: "skip", detail: "Set by app.config at prebuild; pass --team-id to pin it." });
-    } else check(teamId || appleTeamId
-      ? {
-        id: "developmentTeam",
-        status: explicitTeamId && declaredTeam && explicitTeamId !== declaredTeam ? "warn" : "pass",
-        detail: explicitTeamId && declaredTeam && explicitTeamId !== declaredTeam
-          ? `--team-id ${explicitTeamId} overrides the project's DEVELOPMENT_TEAM ${declaredTeam}; make sure the App Store Connect key belongs to ${explicitTeamId}.`
-          : `DEVELOPMENT_TEAM ${teamId ?? appleTeamId}.`,
-      }
-      : {
-        id: "developmentTeam",
-        status: "fail",
-        detail: projectKind === "expo"
-          ? "This Expo app doesn't name its Apple team. Add ios.appleTeamId to app.json, or pass --team-id. Your agent can look the team ID up for you (developer.apple.com › Membership)."
-          : "No Apple team set for signing. Pick one in Xcode (Signing & Capabilities), or pass --team-id. Your agent can look the team ID up for you (developer.apple.com › Membership).",
-      });
+    } else {
+      const overridden = Boolean(explicitTeamId && declaredTeam && explicitTeamId !== declaredTeam);
+      check(teamId
+        ? {
+          id: "developmentTeam",
+          status: overridden ? "warn" : "pass",
+          detail: overridden
+            ? `--team-id ${explicitTeamId} overrides the project's DEVELOPMENT_TEAM ${declaredTeam}; make sure the App Store Connect key belongs to ${explicitTeamId}.`
+            : `DEVELOPMENT_TEAM ${teamId}.`,
+        }
+        : { id: "developmentTeam", status: "fail", detail: noSigningTeamMessage(projectKind, appleAnswer) });
+    }
     check(await infoPlistCheck({
       appDir,
-      // A relative INFOPLIST_FILE is relative to the app target's SRCROOT (its project's folder), not the workspace.
-      sourceRoot: settings.SRCROOT?.trim() || settings.PROJECT_DIR?.trim() || (container ? path.dirname(container.path) : appDir),
+      sourceRoot,
       infoPlistFile,
       generated: generatedByPrebuild || settings.GENERATE_INFOPLIST_FILE === "YES",
     }));

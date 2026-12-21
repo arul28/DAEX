@@ -41,7 +41,7 @@ import {
   applePlanPriceKey,
   APPLE_PLAN_UNPRICED,
 } from "../../../shared/applePlan";
-import { isPlaceholderBundleId, type AscAppRecordLookup } from "../appStoreConnect/ascAppRecordLookup";
+import { isPlaceholderBundleId, type AscAppRecordLookup, type AscSigningQuestion } from "../appStoreConnect/ascAppRecordLookup";
 import { BRAND } from "../../../shared/brand";
 import { quoteShellArg } from "../../../shared/shell";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -58,6 +58,16 @@ import { evaluateCloudPhoneOperationEligibility, type CloudPhoneEligibilityFacts
 import { ENTITLEMENT_WARNING_TEMPLATES } from "./appDropShareProvider";
 import { appIconCheck } from "./appleReleasePreflight";
 import { readJsonOrNull } from "../expo/expoProjectDetect";
+import {
+  applicationTargets,
+  iosBuildSetting,
+  iphoneApplicationTargets,
+  literalBundleId,
+  literalTeamId,
+  readXcodeProject,
+  releaseConfiguration,
+  type XcodeProjectFile,
+} from "./xcodeProjectFile";
 import { APPLE_WORKSPACE_ESCAPE_MESSAGE, applePlanWorkspace, appleWorkspacePath, isNetworkPath, resolveAppleNamedFolder } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
 import {
@@ -137,6 +147,7 @@ export type RawAscFact = {
   defaultTeamName?: string | null;
   role?: string | null;
   storage?: MobilePlanFacts["asc"]["storage"];
+  allowLocalAscLogin?: boolean;
   teams?: Array<{ id: string; name: string | null }>;
 };
 
@@ -176,7 +187,7 @@ export type ApplePlanResolverDeps = {
     answers: Record<string, string[]>;
   }) => Promise<void> | void) | null;
   /** Ship plans: is there an App Store Connect app for this bundle ID (read-only)? */
-  lookupAscAppRecord?: ((input: { bundleId: string; teamId: string | null }) => Promise<AscAppRecordLookup>) | null;
+  lookupAscAppRecord?: ((input: { bundleId: string; teamId: string | null } & AscSigningQuestion) => Promise<AscAppRecordLookup>) | null;
   /** This machine's memory stress. A free local run is picked without a card only when it is "ok". */
   readMemoryStress?: (() => Promise<MachineMemoryStressLevel | null>) | null;
   /** This computer's Expo CLI sign-in; null when it can't be told. */
@@ -824,10 +835,15 @@ function previewOrTestSteps(input: {
     const { machineTarget: machine, label, cli } = input.target;
     // A peer receives a work copy, with its own lane and absolute paths.
     // A trailing slash distinguishes an app folder from an Xcode container.
-    const peerProject = input.explicitSubpath ? ["--project", `${input.explicitSubpath}/`] : [];
+    const peerProject = input.explicitSubpath
+      ? ["--project", `${input.explicitSubpath.split(path.sep).join("/").replace(/\/+$/, "")}/`] : [];
     if (input.intent === "test") {
+      // The same project and scheme this computer would test, so the other Mac
+      // doesn't pick between several. A generated project (XcodeGen) may not be
+      // in the copy it receives: it gets the folder and makes its own.
+      const exact = input.app.xcodeGenSpec ? [] : localTestProjectFlags(input.app, input.workspaceRoot);
       return [
-        { label: `Run tests on ${label}`, argv: [...cli, "apple", "test", "--machine", machine, ...peerProject, "--text"] },
+        { label: `Run tests on ${label}`, argv: [...cli, "apple", "test", "--machine", machine, ...(exact.length ? exact : peerProject), "--text"] },
       ];
     }
     if (isExpo) {
@@ -1185,6 +1201,15 @@ export function resolveMobilePlan(input: {
     const message = "Select an Xcode app project or XcodeGen spec for this Swift package.";
     return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
       block: { code: "missing_xcode_project", message, nextSteps: [] } });
+  }
+  // DAEX lists what it can launch or test from this file: with none readable
+  // the run would only fail later, on every computer.
+  if (facts.app.xcodeProjectUnreadable && !facts.app.xcodeGenSpec && (intent === "preview" || intent === "test")
+    && facts.app.stack !== "expo-go-compatible" && facts.app.stack !== "native-expo") {
+    const name = facts.app.xcodeProjectPath ? path.posix.basename(facts.app.xcodeProjectPath) : "The Xcode project";
+    const message = `${name} can't be read. Its project.pbxproj may be cut off or hold a merge conflict.`;
+    return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
+      block: { code: "unreadable_xcode_project", message, nextSteps: ["Fix project.pbxproj (look for <<<<<<< lines) so Xcode opens the project, then plan again."] } });
   }
   const wakeableCloudMacs = facts.fleet.peers.filter((p) => p.isCloudMac && (p.online || p.wakeable));
   const localReady = isLocalMacReady(facts.host.readiness);
@@ -1936,6 +1961,22 @@ export function resolveMobilePlan(input: {
         ]),
       });
   }
+  // The Team ID Xcode signs with: the project's own, else the one Apple has
+  // for the App Store Connect team that uploads.
+  const developerTeams = facts.asc.developerTeams ?? {};
+  const signingTeams = Object.values(developerTeams);
+  const appleAnswered = facts.asc.appRecord === "found" || facts.asc.appRecord === "missing";
+  if (connected && facts.app.release?.developmentTeam === null && appleAnswered) {
+    checklist.push(signingTeams.length
+      ? { id: "signing-team", label: signingTeams.length === 1 ? `Signs with Apple team ${signingTeams[0]!.id}` : "Apple signing teams found", ok: true }
+      : {
+        id: "signing-team", label: "No Apple team set for signing.", ok: false, fixLabel: "Fix it for me",
+        fixOptionId: fix("fix-signing-team", "signing-team", "Set the Apple team that signs", [planShipAgain], [
+          `The project names no team and Apple's answer had none. ${facts.asc.appRecord === "missing" ? "Create the app first: that gives its bundle ID a team, and the next check finds it. Otherwise ask" : "Ask"} `
+            + `the person for their ten-character Team ID (developer.apple.com › Membership), then set ${expoApp ? "expo.ios.appleTeamId in app.json" : "DEVELOPMENT_TEAM on each target"}. Never guess one or reuse another project's.`,
+        ]),
+      });
+  }
   if (connected && bundleOk && facts.asc.appRecord) {
     const record = facts.asc.appRecord;
     // Several teams: the team this record was read for, by name.
@@ -1946,7 +1987,13 @@ export function resolveMobilePlan(input: {
       : record === "missing"
         ? {
           id: "app-record", label: "App isn’t in App Store Connect yet.", ok: false, fixLabel: "Set it up for me",
-          fixOptionId: fix("fix-asc-app", "app-record", "Create the app in App Store Connect", [
+          // Creating the app needs the computer's own asc login, which only the person can turn on.
+          fixOptionId: facts.asc.allowLocalAscLogin === false ? fix("fix-asc-app", "app-record", "Allow local asc login, then create the app", [planShipAgain], [
+            `Nothing can be created yet: "Use this ${facts.host.platform === "darwin" ? "Mac" : "computer"}'s local asc login" is off, and only the person can turn it on. `
+              + "Give them this link, daex://settings/integrations.appstore (Settings › Integrations › App Store Connect), and wait for them. "
+              + "Then plan again: this line's fix creates the app.",
+            "Or they can create the app themselves at appstoreconnect.apple.com › Apps › +.",
+          ]) : fix("fix-asc-app", "app-record", "Create the app in App Store Connect", [
             // The web session creates under whichever team it has selected: with several, check it first.
             ...(recordTeamName ? [{ label: `Check the Apple web session is on ${recordTeamName}`, argv: ["daex", "asc", "web", "auth", "status"] }] : []),
             { label: `Create the App Store Connect app record for ${bundleId}`, argv: ["daex", "asc", "web", "apps", "create", "--name", appName, "--bundle-id", bundleId!, "--sku", bundleId!.replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 40)] },
@@ -2002,6 +2049,9 @@ export function resolveMobilePlan(input: {
   if (blocked) caveats.unshift("Not while any readiness line is open: nothing uploads until every line is ok.");
   if (facts.app.existingTooling.easJson) caveats.push("Found eas.json. This release uses App Store Connect directly.");
   if (facts.app.existingTooling.matchfile) caveats.push("Found a Fastlane Matchfile in this repository.");
+  for (const id of facts.asc.appGroupsOff ?? []) {
+    caveats.push(`${id} uses App Groups, but App Groups is off for it at Apple. The upload may fail to sign; turn it on for that ID (developer.apple.com › Identifiers).`);
+  }
   // The cloud release runner shares the XcodeGen step with the unsigned
   // builder. A Mac release still needs an existing project or workspace.
   const destinations: Array<{ id: string; name: string; machine: string | null; machineKey: string | null; off: { unavailable: string; setup: string[] } | null }> = [
@@ -2044,10 +2094,12 @@ export function resolveMobilePlan(input: {
           : record === "key-refused"
             ? { unavailable: "Key refused", setup: ["Open Settings › Integrations.", "Reconnect App Store Connect.", "Then ask me again."] }
             : { unavailable: "Couldn’t check", setup: ["Couldn’t reach App Store Connect.", "Then ask me again."] };
+      const developerTeam = signTeam ? developerTeams[signTeam] : undefined;
       const argv = [
         ...(machine ? peerCli : ["daex"]), "apple", "release", "--upload",
         ...(machine ? ["--machine", machine] : laneFlags(laneId)), ...pathFlags(explicitSubpath),
-        ...(!cloud && team.id ? ["--team", team.id] : []), "--text",
+        ...(!cloud && team.id ? ["--team", team.id] : []),
+        ...(developerTeam ? ["--team-id", developerTeam.id] : []), "--text",
       ];
       shipOptions.push({
         id: multiple ? `${destination.id}:team:${team.id}` : destination.id,
@@ -2069,6 +2121,8 @@ export function resolveMobilePlan(input: {
         ...(destination.machineKey ? { machineKey: destination.machineKey } : {}),
         ...(destination.off ?? teamOff ?? recordOff ?? {}),
         caveats: [...caveats, ...(cloudBuilder && !cloudAllowed ? [cloudNote] : []),
+          ...(developerTeam?.source === "app-id-prefix"
+            ? [`Team ID ${developerTeam.id} is the bundle ID's App ID prefix. On an older Apple account the two can differ: check developer.apple.com › Membership if signing finds no such team.`] : []),
           ...(machine && !cloud ? ["Verify the selected App Store Connect key is available on the destination Mac."] : [])],
         requires: ["Apple Developer signing and App Store Connect upload access"],
         steps: [{ label: `Archive, sign and upload to TestFlight with ${teamLabel}`, argv }],
@@ -2287,34 +2341,98 @@ async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack, bundl
   return readNativeReleaseFacts(appRoot, bundleId);
 }
 
+/** The app target that ships as `bundleId`, or the project's only iPhone app when no ID is known. */
+function releaseAppTarget(project: XcodeProjectFile, bundleId: string | null) {
+  const apps = applicationTargets(project);
+  const settingsOf = (target: (typeof apps)[number]) => releaseConfiguration(target)?.settings ?? {};
+  if (bundleId) return apps.find((target) => iosBuildSetting(settingsOf(target), "PRODUCT_BUNDLE_IDENTIFIER") === bundleId) ?? null;
+  const iphone = iphoneApplicationTargets(project);
+  return iphone.length === 1 ? iphone[0]! : null;
+}
+
+/** A path build setting (`INFOPLIST_FILE`, `CODE_SIGN_ENTITLEMENTS`) on disk; null when a variable hides it. */
+function settingPath(projectDir: string, value: string): string | null {
+  const file = value.replace(/^\$[({](?:SRCROOT|PROJECT_DIR)[)}]\//, "");
+  return file.includes("$") ? null : path.resolve(projectDir, file);
+}
+
 /**
  * Whether the app's own target (by its bundle ID) declares Apple's encryption
  * answer, in its build settings or its Info.plist: a sibling target's answer
  * is not the release's. Null when the target or its plist can't be read.
  */
-async function appTargetDeclaresEncryption(files: string[], bundleId: string, inheritable: boolean): Promise<boolean | null> {
-  // Missing from the target and its plist: no answer, unless an .xcconfig may hand it down (unknown then).
-  const missing = inheritable ? null : false;
-  for (const file of files.filter((name) => path.basename(name) === "project.pbxproj")) {
-    const text = await fs.promises.readFile(file, "utf8").catch(() => "");
-    const blocks = [...text.matchAll(/buildSettings = \{([^}]*)\};\s*name = "?([^";]+)"?;/g)]
-      .map((match) => ({ settings: match[1]!, name: match[2]! }))
-      .filter((block) => new RegExp(`PRODUCT_BUNDLE_IDENTIFIER = "?${bundleId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"?;`).test(block.settings));
-    if (!blocks.length) continue;
-    const release = blocks.filter((block) => /release/i.test(block.name));
-    const projectDir = path.dirname(path.dirname(file));
-    for (const block of release.length ? release : blocks) {
-      if (/ITSAppUsesNonExemptEncryption/.test(block.settings)) continue;
-      const plist = block.settings.match(/INFOPLIST_FILE = "?([^";]+)"?;/)?.[1]?.replace(/^\$[({]SRCROOT[)}]\//, "");
-      if (!plist) return missing;
-      if (plist.includes("$")) return null;
-      const plistText = await fs.promises.readFile(path.resolve(projectDir, plist), "utf8").catch(() => null);
-      if (plistText == null) return null;
-      if (!/ITSAppUsesNonExemptEncryption/.test(plistText)) return missing;
-    }
-    return true;
+async function appTargetDeclaresEncryption(projects: DiskProject[], bundleId: string, inheritable: boolean): Promise<boolean | null> {
+  for (const { dir, project } of projects) {
+    const target = releaseAppTarget(project, bundleId);
+    const configuration = target ? releaseConfiguration(target) : null;
+    if (!configuration) continue;
+    if (Object.entries(configuration.settings).some(([key, value]) => /ITSAppUsesNonExemptEncryption/.test(key) && value)) return true;
+    // Missing from the target and its plist: no answer, unless an .xcconfig may hand it down (unknown then).
+    const missing = inheritable || configuration.unreadConfigFile ? null : false;
+    const plist = iosBuildSetting(configuration.settings, "INFOPLIST_FILE");
+    if (!plist) return missing;
+    const file = settingPath(dir, plist);
+    const text = file ? await fs.promises.readFile(file, "utf8").catch(() => null) : null;
+    if (text == null) return null;
+    return /ITSAppUsesNonExemptEncryption/.test(text) ? true : missing;
   }
   return null;
+}
+
+type DiskProject = { dir: string; project: XcodeProjectFile };
+
+/** Every Xcode project under `root` this can read, dependency folders skipped. */
+async function readDiskProjects(root: string): Promise<DiskProject[]> {
+  const files = await findReleaseFiles(root, (name) => name === "project.pbxproj");
+  return files.flatMap((file) => {
+    const container = path.dirname(file);
+    const project = readXcodeProject(container);
+    return project ? [{ dir: path.dirname(container), project }] : [];
+  });
+}
+
+/**
+ * What signing the app needs, read from the project each time (Windows too):
+ * its Developer Team ID, and the bundle IDs of the targets that use App
+ * Groups. `team` is null when the project names none, and undefined when
+ * something here can't show it (an app.config, an .xcconfig out of the repo).
+ */
+async function readSigningFacts(appRoot: string, stack: AppleAppStack, bundleId: string | null): Promise<{ team: string | null | undefined; appGroupBundleIds: string[] }> {
+  const expo = stack === "expo-go-compatible" || stack === "native-expo";
+  const projects = await readDiskProjects(appRoot);
+  const appGroupBundleIds = new Set<string>();
+  let team: string | null | undefined;
+  for (const { dir, project } of projects) {
+    const app = releaseAppTarget(project, bundleId);
+    if (!app) continue;
+    const configuration = releaseConfiguration(app);
+    const written = iosBuildSetting(configuration?.settings ?? {}, "DEVELOPMENT_TEAM");
+    team = literalTeamId(written) ?? (written || !configuration || configuration.unreadConfigFile ? undefined : null);
+    for (const target of project.targets) {
+      const settings = releaseConfiguration(target)?.settings ?? {};
+      const id = literalBundleId(iosBuildSetting(settings, "PRODUCT_BUNDLE_IDENTIFIER"));
+      const entitlements = iosBuildSetting(settings, "CODE_SIGN_ENTITLEMENTS");
+      const file = entitlements ? settingPath(dir, entitlements) : null;
+      if (!id || !file) continue;
+      const text = await fs.promises.readFile(file, "utf8").catch(() => "");
+      if (/com\.apple\.security\.application-groups/.test(text)) appGroupBundleIds.add(id);
+    }
+    break;
+  }
+  if (expo) {
+    const appJson = await readJsonOrNull<{ expo?: { ios?: { appleTeamId?: unknown } } }>(path.join(appRoot, "app.json"));
+    const named = appJson?.expo?.ios?.appleTeamId;
+    const dynamic = ["app.config.js", "app.config.ts", "app.config.cjs", "app.config.mjs"].some((name) => fs.existsSync(path.join(appRoot, name)));
+    // A committed ios/ project signs with its own team; without one, prebuild writes app.json's.
+    if (!team) team = (typeof named === "string" ? literalTeamId(named) : null) ?? (dynamic || (projects.length && team === undefined) ? undefined : null);
+  } else if (!projects.length) {
+    // XcodeGen: the team is plain text in the spec, or a file or variable this doesn't follow.
+    const spec = await fs.promises.readFile(path.join(appRoot, "project.yml"), "utf8").catch(() => null);
+    const written = spec ? [...spec.matchAll(/^\s*["']?DEVELOPMENT_TEAM["']?\s*:\s*["']?([^"'\s#]*)/gm)].map((match) => match[1]!) : [];
+    team = written.length && new Set(written).size === 1 ? literalTeamId(written[0]) ?? undefined
+      : spec && !written.length && !/^\s*(?:configFiles|include)\s*:/m.test(spec) ? null : undefined;
+  }
+  return { team, appGroupBundleIds: [...appGroupBundleIds] };
 }
 
 async function readNativeReleaseFacts(projectRoot: string, bundleId: string | null = null): Promise<NonNullable<MobilePlanFacts["app"]["release"]>> {
@@ -2323,19 +2441,27 @@ async function readNativeReleaseFacts(projectRoot: string, bundleId: string | nu
   let declared = false;
   let inheritable = false;
   const iconNames = new Set<string>();
+  const projects = await readDiskProjects(projectRoot);
   // .xcconfig files the project names but the scan didn't read (outside its folder, say).
   const scannedConfigs = new Set(files.filter((file) => file.endsWith(".xcconfig")).map((file) => path.basename(file)));
   let unscannedConfig = false;
   for (const file of files) {
     const text = await fs.promises.readFile(file, "utf8").catch(() => "");
     if (path.basename(file) === "project.pbxproj" || file.endsWith(".xcconfig")) {
-      for (const match of text.matchAll(/([^\s"=;]+\.xcconfig)\b/g)) if (!scannedConfigs.has(path.basename(match[1]!))) unscannedConfig = true;
+      for (const match of text.matchAll(/([^\s"=;<>]+\.xcconfig)\b/g)) if (!scannedConfigs.has(path.basename(match[1]!))) unscannedConfig = true;
     }
     if (/ITSAppUsesNonExemptEncryption/.test(text)) {
       declared = true;
       if (file.endsWith(".xcconfig")) inheritable = true;
     }
+    if (path.basename(file) === "project.pbxproj") continue;
     for (const match of text.matchAll(/ASSETCATALOG_COMPILER_APPICON_NAME\s*[:=]\s*"?([^";\s]+)"?/g)) iconNames.add(match[1]!);
+  }
+  for (const { project } of projects) {
+    for (const settings of project.allSettings) {
+      const name = settings.ASSETCATALOG_COMPILER_APPICON_NAME?.trim();
+      if (name) iconNames.add(name);
+    }
   }
   // Xcode's default set is AppIcon. A name built from variables, or targets
   // that disagree, leave the icon line unknown rather than guessed.
@@ -2347,7 +2473,7 @@ async function readNativeReleaseFacts(projectRoot: string, bundleId: string | nu
   // Declared somewhere: it counts only once it's the app target's own answer.
   // A setting that may come from an unread .xcconfig is unknown, never missing.
   const exportComplianceDeclared = !declared ? (unscannedConfig ? null : false)
-    : bundleId ? await appTargetDeclaresEncryption(files, bundleId, inheritable || unscannedConfig) : null;
+    : bundleId ? await appTargetDeclaresEncryption(projects, bundleId, inheritable || unscannedConfig) : null;
   return { exportComplianceDeclared, appIconPresent: icon ? icon.status === "pass" : null };
 }
 
@@ -3098,6 +3224,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         defaultTeamName: ascRaw.defaultTeamName ?? null,
         role: ascRaw.role ?? null,
         storage: ascRaw.storage,
+        ...(ascRaw.allowLocalAscLogin !== undefined ? { allowLocalAscLogin: ascRaw.allowLocalAscLogin } : {}),
         teams: ascRaw.teams,
         multiTeamUnbound: ascRaw.connected && teamCount > 1 && !ascRaw.boundTeamId,
       },
@@ -3144,14 +3271,20 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         ...(lookupTeam ? [lookupTeam] : []),
         ...((facts.asc.teams?.length ?? 0) > 1 ? facts.asc.teams!.map((team) => team.id) : []),
       ])];
-      const lookup = (teamId: string) => appRecordCache.read(JSON.stringify([account, teamId, bundleId]),
-        () => deps.lookupAscAppRecord!({ bundleId: bundleId!, teamId }),
+      const signing = await readSigningFacts(appFact.root, appFact.stack, bundleId || null).catch(() => null);
+      // Apple is asked for the team only when the project names none.
+      const question: AscSigningQuestion = {
+        ...(signing?.team === null ? { developerTeam: true } : {}),
+        ...(signing && signing.appGroupBundleIds.length > 0 ? { appGroupBundleIds: signing.appGroupBundleIds } : {}),
+      };
+      const lookup = (teamId: string) => appRecordCache.read(JSON.stringify([account, teamId, bundleId, question]),
+        () => deps.lookupAscAppRecord!({ bundleId: bundleId!, teamId, ...question }),
         { state: "unchecked", reason: "couldn't reach App Store Connect", keyRefused: false }).then((snap) => snap.value);
       const [release, records] = await Promise.all([
         readReleaseDiskFacts(appFact.root, appFact.stack, appFact.bundleIdentifier?.trim() || null).catch(() => null),
         canLookup ? Promise.all(teamIds.map(lookup)) : Promise.resolve([]),
       ]);
-      if (release) facts.app.release = release;
+      if (release) facts.app.release = { ...release, ...(signing?.team !== undefined ? { developmentTeam: signing.team } : {}) };
       const recordState = (record: (typeof records)[number]) => record.state === "found" ? "found" as const
         : record.state === "no_app" ? "missing" as const : record.keyRefused ? "key-refused" as const : "unchecked" as const;
       const byTeam = Object.fromEntries(teamIds.map((teamId, index) => [teamId, records[index]]).filter(([, record]) => record)
@@ -3161,6 +3294,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         facts.asc.appRecordTeamId = lookupTeam;
       }
       if (teamIds.length > 1 && records.length) facts.asc.appRecordByTeam = byTeam;
+      const answered = records.map((record, index) => ({ teamId: teamIds[index]!, record }))
+        .flatMap(({ teamId, record }) => record.state === "unchecked" ? [] : [{ teamId, record }]);
+      const developerTeams = answered.flatMap(({ teamId, record }) => record.developerTeam ? [[teamId, record.developerTeam] as const] : []);
+      if (developerTeams.length) facts.asc.developerTeams = Object.fromEntries(developerTeams);
+      // Warned about for the team that ships it; another team's Apple account doesn't hold these IDs.
+      const shipping = answered.find(({ teamId, record }) => teamId === lookupTeam || (!lookupTeam && record.state === "found"));
+      if (shipping?.record.appGroupsOff?.length) facts.asc.appGroupsOff = shipping.record.appGroupsOff;
     }
 
     const planResult = resolveMobilePlan({

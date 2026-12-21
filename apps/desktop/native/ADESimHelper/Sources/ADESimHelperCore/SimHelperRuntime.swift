@@ -862,13 +862,13 @@ public actor SimHelperRuntime {
         // Adaptive early-exit settle: exits as soon as 2 consecutive
         // post-change frames stabilize (~50–100 ms for snappy taps) or
         // 3 distinct post-change frames confirm an active push animation,
-        // while still allowing up to 400 ms for delayed transitions.
+        // while still allowing up to 800 ms for an app that answers late.
         var payload: [String: Any] = ["tapped": true, "tapsPerformed": tapCount]
         if let before = beforeStamp?.hash {
             let effect = await pollEffect(
                 session: session,
                 before: before,
-                budgetMs: InputEffectPoller.defaultBudgetMs,
+                budgetMs: InputEffectPoller.defaultTapBudgetMs,
                 settleMs: 0,
                 adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
                 allowActiveTransitionExit: false,

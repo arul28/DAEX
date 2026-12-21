@@ -9,6 +9,8 @@ import {
 } from "../builtInBrowser/webInput";
 import { pageGuard, settleDomPage, settlePage, validatePageGuardValue } from "../builtInBrowser/builtInBrowserSettle";
 import { normalizeDomSettleQuietMs } from "../cua/watch/domSettle";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { isProgrammingError } from "../../../shared/sentry/expectedFailure";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -997,9 +999,6 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     input: AppControlAgentWaitArgs,
   ): Promise<boolean> => {
     const loadState = input.loadState ?? null;
-    if (loadState != null && !["domcontentloaded", "load", "network-idle"].includes(loadState)) {
-      throw new Error("App Control wait loadState must be domcontentloaded, load, or network-idle.");
-    }
     const result = await evaluateAgentDom(client, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       allowAmbiguousText: true,
@@ -1031,23 +1030,32 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
   const agentWait = async (input: AppControlAgentWaitArgs): Promise<AppControlAgentActionResult> =>
     runAgentAction("wait", input, async (client, session) => {
       if (!hasElementTarget(input) && !stringOrNull(input.url) && !input.loadState) {
-        throw new Error("App Control wait requires selector, text, testId, elementIndex, handle, url, or loadState.");
+        throw new AdeExpectedError("App Control wait requires selector, text, testId, elementIndex, handle, url, or loadState.", "user");
+      }
+      if (input.loadState != null && !["domcontentloaded", "load", "network-idle"].includes(input.loadState)) {
+        throw new AdeExpectedError("App Control wait loadState must be domcontentloaded, load, or network-idle.", "user");
       }
       const timeoutMs = normalizeWaitTimeoutMs(input.timeoutMs);
       const startedAt = Date.now();
       const deadline = startedAt + timeoutMs;
-      let lastError: string | null = null;
+      let lastError: unknown = null;
       for (;;) {
         try {
           if (await agentWaitConditionMatched(client, session, input)) return;
+          // Only a check still failing at the deadline is worth naming.
+          lastError = null;
         } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
+          lastError = error;
         }
         const now = Date.now();
         if (now >= deadline) break;
         await delay(Math.min(agentWaitPollIntervalMs(now - startedAt), Math.max(1, deadline - now)));
       }
-      throw new Error(lastError ?? `Timed out waiting for the App Control condition after ${timeoutMs}ms.`);
+      // A bug in the check itself keeps its stack; anything else is the
+      // caller's answer, and no stack goes with it.
+      if (isProgrammingError(lastError)) throw lastError;
+      const failed = lastError ? ` The last check failed: ${lastError instanceof Error ? lastError.message : String(lastError)}` : "";
+      throw new AdeExpectedError(`Not there yet: timed out after ${timeoutMs} ms.${failed} Try a longer --timeout-ms.`, "user");
     });
 
   const settle = async (input: AppControlSettleArgs = {}): Promise<AppControlSettleResult> => {
