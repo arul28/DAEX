@@ -22,7 +22,8 @@ The one source of truth for `terminal_sessions` rows. Pure persistence: it
 spawns and streams nothing.
 
 - `mapRow()` normalizes `resumeMetadata` (`{ provider, targetKind, targetId, launch }` plus lineage; legacy `target` accepted) and derives `resumeCommand`.
-- `list` (200 newest by default; `settledLimit` caps settled rows), `get`, `create` (a `running` row), `updateMeta` (recomputes the resume command when its inputs change), `end` (nulls `pty_id`), `deleteSession` (emits `reason: "deleted"`).
+- `list` returns the 200 newest sessions by default. Work pages with `settledLimit` choose unsettled sessions by latest output (or start time if there is no output), then fill remaining space with up to `settledLimit` settled sessions. The combined page still displays newest starts first.
+- `get`, `create` (a `running` row), `updateMeta` (recomputes the resume command when its inputs change), `end` (nulls `pty_id`), `deleteSession` (emits `reason: "deleted"`).
 - `reattach` resets a row to `running` for a resume, keeping identity, lane, transcript and metadata.
 - `reopen` (from any non-running status) and `repairStaleDetachOnActivity` (from `detached` only, called by the activity writers `setLastOutputPreview` / `touchSessionActivity`). See [Stale-detached repair](README.md#stale-detached-repair).
 - `reconcileStaleRunningSessions` takes live and known owner identities from the machine-local `runtime_processes` table: a crashed local owner's rows detach; an unknown owner (another machine) is kept. Fresh rows get a 2-minute grace (`STALE_RUNNING_SESSION_FRESH_ACTIVITY_GRACE_MS`).

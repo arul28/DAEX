@@ -184,16 +184,17 @@ describe("chat launch stand-ins", () => {
   const realRow = { id: "launch-1", laneId: "lane-launch-1", title: "Real", startedAt: "2026-09-22T10:00:01.000Z" } as TerminalSessionSummary;
 
   it("lists a pending chat under its reserved id until the real row arrives", () => {
-    const merged = mergeChatLaunchRows([], [optimistic("launch-1")]);
+    const pending = { snapshot: optimistic("launch-1") };
+    const merged = mergeChatLaunchRows([], [pending]);
     expect(merged).toHaveLength(1);
     expect(merged[0]).toMatchObject({ id: "launch-1", laneId: "lane-launch-1", laneName: "Fix Login Redirect" });
 
-    const withReal = mergeChatLaunchRows([realRow], [optimistic("launch-1")]);
+    const withReal = mergeChatLaunchRows([realRow], [pending]);
     expect(withReal).toEqual([realRow]);
-    expect(mergeChatLaunchRows([], [optimistic("launch-1")], new Set(["launch-1"]))).toEqual([]);
+    expect(mergeChatLaunchRows([], [pending], new Set(["launch-1"]))).toEqual([]);
     const cancelled = optimistic("launch-1", { phase: "cancelled" });
     expect(selectRosterChatLaunches([{ snapshot: cancelled, binding: BINDING_A, bindingKey: BINDING_A.key }], BINDING_A.key, new Set())).toEqual([]);
-    expect(mergeChatLaunchRows([], [optimistic("launch-1", { sessionCreated: true })])).toHaveLength(1);
+    expect(mergeChatLaunchRows([], [{ snapshot: optimistic("launch-1", { sessionCreated: true }) }])).toHaveLength(1);
     // Once the chat exists and the agent runs, the host's row takes over; the stand-in bridges
     // until the host lists the chat or the reads end it (see chatLaunchAwaitsHostRow).
     const started = optimistic("launch-1", { sessionCreated: true, agentStarted: true, phase: "completed" });
@@ -202,19 +203,34 @@ describe("chat launch stand-ins", () => {
     expect(selectRosterChatLaunches(bridging, BINDING_A.key, new Set())).toHaveLength(1);
   });
 
-  it("ends a started chat's bridge on two reads that began after its start and did not list it", () => {
+  it("keeps a started chat outside the Work page until its host confirms it is gone", async () => {
     applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, sequence: 1 }));
     applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, agentStarted: true, phase: "completed", sequence: 2 }));
     const at = getChatLaunchEntry("launch-1")?.pendingEndedAtMs ?? Number.NaN;
-    const listed = () => selectRosterChatLaunches(chatLaunchRowSourcesNow(), BINDING_A.key, new Set()).length === 1;
+    const roster = () => selectRosterChatLaunches(chatLaunchRowSourcesNow(), BINDING_A.key, new Set());
+    const finished = { ...realRow, status: "completed", runtimeState: "idle", settledAt: "2026-09-22T10:03:00.000Z" };
     // A read from before the start, another binding's read, and a read that listed the chat do not count.
-    noteChatLaunchSourceRead(BINDING_A.key, at, new Set());
-    noteChatLaunchSourceRead(BINDING_B.key, at + 1, new Set());
-    noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set(["launch-1"]));
-    noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set());
-    expect(listed()).toBe(true);
-    noteChatLaunchSourceRead(BINDING_A.key, at + 2, new Set());
-    expect(listed()).toBe(false);
+    const get = vi.fn().mockResolvedValueOnce(finished).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(null);
+    vi.stubGlobal("ade", { sessions: { get } });
+    try {
+      await noteChatLaunchSourceRead(BINDING_A.key, at, new Set());
+      await noteChatLaunchSourceRead(BINDING_B.key, at + 1, new Set());
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set(["launch-1"]));
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set());
+      expect(get).not.toHaveBeenCalled();
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 2, new Set());
+      expect(get).toHaveBeenCalledWith("launch-1", BINDING_A, { authoritative: true });
+      expect(mergeChatLaunchRows([], roster())).toEqual([finished]);
+      expect(mergeChatLaunchRows([realRow], roster())).toEqual([realRow]);
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 3, new Set());
+      expect(get).toHaveBeenCalledTimes(1);
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 31_000, new Set());
+      expect(mergeChatLaunchRows([], roster())).toEqual([finished]);
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 62_000, new Set());
+      expect(mergeChatLaunchRows([], roster())).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("lists launches of this binding and of the same project on another machine only", () => {
@@ -228,7 +244,7 @@ describe("chat launch stand-ins", () => {
       BINDING_A.key,
       new Set([BINDING_B.key]),
     );
-    expect(selected.map((launch) => launch.launchId)).toEqual(["mine", "studio"]);
+    expect(selected.map((source) => source.snapshot.launchId)).toEqual(["mine", "studio"]);
   });
 
   it("renders the prompt, the setup card and queued messages until the transcript has them", () => {

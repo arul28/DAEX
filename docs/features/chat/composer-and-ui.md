@@ -203,7 +203,11 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
 - **Foreground chat:** the sidebar row, prompt bubble and setup card appear in
   the same frame. Sends during setup go to `chatLaunch.queueMessage` in typing
   order. Once the chat exists, stand-ins yield to real rows (the card becomes
-  the `ade_card` `lane_setup` row, `cardId` `lane-setup:<launchId>`).
+  the `ade_card` `lane_setup` row, `cardId` `lane-setup:<launchId>`). If two
+  post-launch Work reads omit the chat, DAEX checks its ID on the hosting
+  computer. Work shows the returned status until the chat appears on the page.
+  A failed lookup keeps the last known row. A confirmed deletion or archive
+  removes it. Rechecks are limited to one per 30 seconds.
 - **Setup card:** stages, Start now (during environment), Cancel; on failure
   Retry, Start anyway, Delete. Cancel/Delete confirm, delete the lane and chat,
   and put the prompt back in the composer. A cancel never applies to a launch

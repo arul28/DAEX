@@ -869,8 +869,8 @@ describe("sessionService resume metadata", () => {
 
   it.each([
     ["any tool", {}],
-    ["chats only", { toolTypes: ["codex-chat" as const] }],
-  ])("settledLimit keeps an older working chat ahead of newer settled ones (%s)", async (_label, filter) => {
+    ["chats only", { toolTypes: ["codex-chat" as const, "claude-chat" as const] }],
+  ])("settledLimit keeps an older working chat ahead of newer settled or idle ones (%s)", async (_label, filter) => {
     const projectRoot = makeProjectRoot("ade-session-service-");
     const dbPath = path.join(projectRoot, ".ade", "ade.db");
     const db = await openFreshKvDb(dbPath, createLogger() as any);
@@ -901,6 +901,19 @@ describe("sessionService resume metadata", () => {
     // The settled cap holds on its own when the page has room.
     expect(service.list({ ...filter, limit: 10, settledLimit: 2, includeArchived: false }).map((row) => row.id))
       .toEqual(["newest-live", "settled-3", "settled-2", "coordinator"]);
+
+    // Idle imports have no settled timestamp. Exercise both the per-tool
+    // cutoff and the second cutoff after merging different tools.
+    chat("idle", "2026-03-17T04:00:00.000Z");
+    chat("other-provider", "2026-03-17T05:00:00.000Z");
+    db.run("update terminal_sessions set tool_type = 'claude-chat' where id = 'other-provider'");
+    db.run("update terminal_sessions set last_output_at = ? where id = 'coordinator'", ["2026-03-17T06:00:00.000Z"]);
+    const page = { ...filter, limit: 2, includeArchived: false };
+    expect(service.list(page).map((row) => row.id)).toEqual(["other-provider", "idle"]);
+    expect(service.list({ ...page, excludeSettledSubagents: true }).map((row) => row.id))
+      .toEqual(["other-provider", "idle"]);
+    expect(service.list({ ...page, settledLimit: 1, excludeSettledSubagents: true }).map((row) => row.id))
+      .toEqual(["other-provider", "coordinator"]);
 
     activeDisposers.push(async () => db.close());
   });
