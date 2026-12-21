@@ -16,8 +16,7 @@ name: iOS TestFlight
 # iOS changes from the next one. A weekly schedule also checks freshness so
 # TestFlight never silently expires even if desktop betas pause.
 #
-# TestFlight archives the iOS app itself on xcode-27, so it does not gate on
-# ios-main.yml (which is manual-dispatch only).
+# TestFlight archives the iOS app itself on xcode-27.
 #
 # It never fails or blocks the desktop beta. The feed does not wait for it,
 # the TestFlight step and its job continue on error, and a failure opens (or
@@ -198,9 +197,8 @@ jobs:
           chmod +x "$bin/asc"
           echo "$bin" >> "$GITHUB_PATH"
 
-      # Reuse main's SwiftPM package cache (same path and key as
-      # ios-build-test/action.yml) so TestFlight builds skip cloning ClerkKit,
-      # Sentry, PostHog, etc. from GitHub.
+      # Reuse SwiftPM package cache if present so TestFlight builds skip
+      # cloning ClerkKit, Sentry, PostHog, etc. from GitHub.
       - name: Restore SwiftPM package cache
         uses: actions/cache/restore@v6
         with:

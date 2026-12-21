@@ -804,8 +804,7 @@ web chips. A `Chip` carries a canonical `token` and a display `label`.
 - Sent messages render through `splitTextIntoChipParts` (`ChipText.tsx`).
 - `daex://` / `ade://` links go through `deeplinks.ts`.
 - Folders are chips (pointers), never attachments.
-- iOS ports the model and is held to `shared/__fixtures__/chipCases.json` (the
-  `test-ios` CI gate watches that folder).
+- iOS ports the model and is held to `shared/__fixtures__/chipCases.json`.
 
 ### How a chip looks
 
