@@ -849,6 +849,13 @@ seven days old, and trimmed log tails in which a line repeated five or more
 times keeps only its newest copy. The upload sends `machineId` beside
 `installId`, so a report can be found from a Sentry event or a PostHog machine.
 
+Text a person copies for support ("Copy diagnostics" on a provider's page, the
+details of a failed sign-in) goes through `scrubSupportText`
+(`apps/desktop/src/shared/supportText.ts`): no secrets, email addresses or home
+folder, while the rest of a path stays (`~/.grok`). Text bound for a report is
+scrubbed first and cut to its limit after (`scrubFreeTextThenCut`), because half
+a secret no longer matches its pattern.
+
 ## Consent and kill switches
 
 - Product analytics and automatic diagnostic reports are on by default on every

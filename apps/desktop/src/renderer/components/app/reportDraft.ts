@@ -4,6 +4,7 @@ import type {
   DiagnosticsManualSendResult,
   DiagnosticsPreparedReport,
 } from "../../../shared/types/diagnostics";
+import { dropWordAtLimit, scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 
 /**
@@ -108,7 +109,7 @@ export function createReportDraft(
     if (!bridge.send || !prepared || (state.phase !== "ready" && state.phase !== "send_failed")) return;
     const mine = ++generation;
     set({ phase: "sending", result: null });
-    const note = bridge.noteAvailable ? state.note.trim().slice(0, prepared.noteMaxChars) : "";
+    const note = bridge.noteAvailable ? noteAsSent(state.note, prepared.noteMaxChars) : "";
     let result: DiagnosticsManualSendResult;
     try {
       result = await bridge.send(prepared.id, note ? { userMessage: note } : undefined);
@@ -151,6 +152,17 @@ export function createReportDraft(
 
 export function useReportDraftState(draft: ReportDraft): ReportDraftState {
   return useSyncExternalStore(draft.subscribe, draft.getState, draft.getState);
+}
+
+/**
+ * The note as DAEX sends it, and as the preview shows it: secrets, email
+ * addresses and paths removed, then cut to the room the report leaves. Main
+ * (`sentry/userFeedback.ts`) and the web client run the same scrub again. The
+ * note field stops a paste at its limit, so a note that long loses its last word.
+ */
+export function noteAsSent(note: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  return scrubFreeTextThenCut(dropWordAtLimit(note, maxChars).trim(), maxChars).slice(0, maxChars);
 }
 
 /** Whether "Try again" can help after this failure. */

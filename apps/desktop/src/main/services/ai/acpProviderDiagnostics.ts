@@ -15,6 +15,8 @@
 
 import { ACP_CHAT_PROVIDERS, isAcpChatProvider, type AcpChatProvider } from "../../../shared/types/chat";
 import type { AcpProviderDiagnostics } from "../../../shared/types/config";
+import { dropWordAtLimit } from "../../../shared/sentry/scrub";
+import { scrubSupportText } from "../../../shared/supportText";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { spawnAsync } from "../shared/utils";
 import { grokConfigHome } from "../shared/providerConfigHomes";
@@ -65,7 +67,7 @@ function configHomeFor(provider: AcpChatProvider, env: NodeJS.ProcessEnv): strin
 function firstVersionLine(stdout: string, stderr: string): string | null {
   const text = `${stdout}\n${stderr}`;
   for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
+    const trimmed = scrubSupportText(line).trim();
     if (trimmed.length) return trimmed.slice(0, 120);
   }
   return null;
@@ -156,7 +158,10 @@ export async function collectAcpProviderDiagnostics(
     cwd: args.cwd,
     env: spawnEnv,
   });
-  const output = `${doctor.stdout}${doctor.stderr}`.trim();
+  // Scrubbed before it leaves this function: the page shows it, and every copy
+  // and report is made from it. A stream at the cap ends in a cut word.
+  const [stdout, stderr] = [doctor.stdout, doctor.stderr].map((text) => dropWordAtLimit(text, DOCTOR_MAX_OUTPUT_BYTES));
+  const output = scrubSupportText(`${stdout}${stderr}`).trim();
   return {
     ...result,
     doctor: {
@@ -169,36 +174,4 @@ export async function collectAcpProviderDiagnostics(
           : "No output.",
     },
   };
-}
-
-/**
- * The copyable diagnostic report for one provider.
- *
- * Plain text on purpose: it is pasted into a GitHub issue, and every line has
- * to survive that trip. Absent facts say "unknown" rather than disappearing —
- * a missing line reads as "not checked", which is a different claim.
- */
-export function formatAcpProviderDiagnosticsReport(
-  diagnostics: AcpProviderDiagnostics,
-  extra?: { status?: string | null },
-): string {
-  const lines = [
-    `provider: ${diagnostics.provider}`,
-    `status: ${extra?.status?.trim() || "unknown"}`,
-    `version: ${diagnostics.version ?? `unknown (${diagnostics.versionError ?? "no detail"})`}`,
-    `binary: ${diagnostics.binaryPath ?? "not found"} (${diagnostics.binarySource})`,
-    `config home: ${diagnostics.configHome ?? "n/a"}`,
-    `last auth probe: ${diagnostics.lastProbe
-      ? `${diagnostics.lastProbe.state}${diagnostics.lastProbe.message ? ` — ${diagnostics.lastProbe.message}` : ""}`
-      : "not run"}`,
-    `checked at: ${diagnostics.checkedAt}`,
-  ];
-  if (diagnostics.doctor) {
-    lines.push(
-      "",
-      `$ ${diagnostics.doctor.command}  (exit ${diagnostics.doctor.exitCode ?? "none"})`,
-      diagnostics.doctor.output,
-    );
-  }
-  return lines.join("\n");
 }
