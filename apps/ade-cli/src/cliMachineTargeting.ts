@@ -592,7 +592,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     if (!usesWorkCopy) throw new CliUsageError("--no-code runs in an empty folder there, not a lane: leave out --lane.");
     if (codeChosen) throw new CliUsageError(`--no-code has no code to ready: leave out ${codeChosen}.`);
     if (machineClone) throw new CliUsageError("--no-code needs no repository there: leave out --clone.");
-    if (!terminatorArgs?.length && !commandFlags.has("-c") && !commandFlags.has("--command")) {
+    if (!terminatorArgs?.length && !["-c", "--command", "--script-file", "--stdin"].some((flag) => commandFlags.has(flag))) {
       throw new CliUsageError(
         "--no-code runs one command: daex shell start --machine <name> --no-code [--wait] -- <command>. "
           + 'For a line with shell syntax use -c "<line>" in place of --: that machine\'s own shell runs it (PowerShell on Windows).',

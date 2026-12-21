@@ -63,6 +63,7 @@ import type { ChatTerminalPreviewResult, ChatTerminalSession } from "../../../sh
 import type { McpRegistryServer, McpRegistryState } from "../../../shared/mcpRegistry";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { BRAND } from "../../../shared/brand";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 import { accountMachineDisplayName } from "../../../shared/accountDirectory";
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import type { BotRegistryParse, BotSummary } from "../../../shared/types/bots";
@@ -792,7 +793,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
         .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
         .sort((a, b) => entries.indexOf(a) - entries.indexOf(b));
       const lines = picked.map(
-        (entry) => `${entry.role}: ${(entry.displayText || entry.text || "").trim()}`,
+        (entry) => `${entry.role}: ${userMessageTextWithReview(entry).trim()}`,
       );
       // Truncation is renderChatMentionBlock's job (it is the single owner of
       // the cap and of CRLF normalization); this path only bounds the read.

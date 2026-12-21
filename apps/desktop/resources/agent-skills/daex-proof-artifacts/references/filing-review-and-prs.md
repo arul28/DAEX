@@ -2,11 +2,11 @@
 
 ## 1. Allowed import roots & caller directory
 
-`daex proof attach <file> --caption "…" --text` only imports from:
+`daex proof attach <file> --caption "…" --text` imports any file from:
 - Project root, lane worktree, `.ade/artifacts`, `.ade/cache`, `.ade/tmp`
 - OS temp dir (`$TMPDIR` on macOS/Linux; `%TEMP%` / `$env:TEMP` on Windows), POSIX `/tmp` (`/private/tmp`), and `~/.agent-browser`
 
-Anywhere else (`~/Desktop`, `~/Downloads`, `/Volumes/Dev/scratch`) is refused — save scratch files straight into `.ade/cache` or `$TMPDIR`. `.ade/secrets` is always denied (checked after symlink resolution).
+From anywhere else on this computer (`~/Desktop`, `/Volumes/Dev/scratch`) it takes only a real picture or video (PNG, JPEG, WebP, GIF, HEIC, AVIF, MP4, MOV, WebM, up to 512 MiB), judged by its contents, and copies it in. A log or archive, a link, a network share, and a folder with credentials or agent data (`.ssh`, `.env*`, `.ade`, `.daex`, `.claude`, …) are refused. `proof ingest` and `proof attach --machine` take only the folders above. `.ade/secrets` is always denied (checked after symlink resolution).
 
 - You don't need to `cd` into the lane worktree (`DAEX_WORKSPACE_ROOT` / `DAEX_LANE_ID` resolve it). For an app outside your lane (e.g. `/tmp/x/my-app`), pass `--project-root` to `daex apple proof` from your chat; if a shell has no lane, save with `--no-proof --out /tmp/shot.png` and `daex proof attach` from your lane's chat.
 

@@ -531,6 +531,8 @@ import { createThreadCommentService, isThreadCommentSessionId, type ThreadCommen
 import {
   prependThreadReview,
   splitLeadingThreadReview,
+  userMessageTextWithReview,
+  visibleRowWithReview,
   type ChatThreadComment,
   type ChatThreadCommentCreateArgs,
   type ChatThreadCommentDeleteArgs,
@@ -1775,6 +1777,7 @@ import {
 import type { MachinePowerSource } from "../../../../../ade-cli/src/services/power/machinePowerMonitor";
 import { createHostSleepChipTracker, sessionTurnInFlight } from "./hostSleepChipTracker";
 import { ChatWakeDeferredError, createChatWaitRegistry, type ChatWaitRegistry } from "./chatWaitRegistry";
+import { runWithConcurrency } from "../../../shared/concurrency";
 import { createCtoStallJudgeHost, type CtoStallJudgeHost } from "../cto/ctoStallJudgeHost";
 import { bindFollowTools, createCtoChatFollows, type CtoChatFollows } from "../cto/ctoChatFollows";
 import type { CtoFollowChatsDeps } from "../ai/tools/ctoFollowTools";
@@ -8264,6 +8267,12 @@ const CLAUDE_SCHEDULE_CANCEL_CONFIRM_MS = 30_000;
 const DELETE_SCHEDULE_CANCEL_TIMEOUT_MS = CLAUDE_SCHEDULE_CANCEL_CONFIRM_MS + 15_000;
 /** Past the sum of a provider's own interrupt, archive and close limits. */
 const DELETE_DISPOSE_TIMEOUT_MS = 60_000;
+/** How long a delete waits for its subagents to go first; past it they finish going behind it. */
+const DELETE_SUBAGENTS_TIMEOUT_MS = 45_000;
+/** Subagents deleted at the same time. */
+const DELETE_SUBAGENTS_AT_ONCE = 4;
+/** A turn that is stopping can still start one more subagent, so the list is read again. */
+const DELETE_SUBAGENTS_MAX_PASSES = 3;
 /** Long: the transcript is the chat's history, and only a disk that stopped answering takes this. */
 const DELETE_TRANSCRIPT_FLUSH_TIMEOUT_MS = 30_000;
 /** OpenCode session ids carry the `ses_` prefix its identifier scheme assigns. */
@@ -31553,6 +31562,7 @@ export function createAgentChatService(args: {
     try {
       const created = await createSessionInternal({
         laneId: managed.session.laneId,
+        workGroup: sessionService.get(managed.session.id)?.workGroup,
         provider: managed.session.provider,
         model: managed.session.model,
         ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
@@ -34259,9 +34269,7 @@ export function createAgentChatService(args: {
       const entries = await readTranscript(targetSessionId, clamped);
       return entries.slice(-clamped).map((entry) => ({
         role: entry.role,
-        text: typeof (entry.displayText ?? entry.text) === "string"
-          ? (entry.displayText ?? entry.text).slice(0, 1_000)
-          : "",
+        text: entry.role === "user" ? userMessageTextWithReview(entry, 1_000) : (entry.text ?? "").slice(0, 1_000),
       }));
     },
     messageOtherChat: async (targetSessionId, text) => {
@@ -63075,7 +63083,7 @@ export function createAgentChatService(args: {
     parentSessionId: string,
     reason: string,
   ): void => {
-    reconcileOrphanedSubagent(child);
+    reconcileOrphanedSubagent(child, { lastReportUndelivered: true });
     if (child.deleted || childHasNoticeStatus(child, "spawn_parent_gone")) return;
     logger.info("agent_chat.spawn_completion_parent_gone", {
       childSessionId: child.session.id,
@@ -63144,6 +63152,9 @@ export function createAgentChatService(args: {
     }
   }
 
+  /** Subagents being deleted with their parent: nothing gives one a new parent on its way out. */
+  const goingWithParent = new Set<string>();
+
   /** The child `relinkToLiveAncestor` is relinking, while it asks the ancestry (a synchronous call). */
   let relinkingChild: { childSessionId: string; goneParentSessionId: string } | null = null;
 
@@ -63197,6 +63208,15 @@ export function createAgentChatService(args: {
     return relinkScoutSession({ scouts, chatProjectScope, ancestorBotIds });
   };
 
+  const liveAncestorFor = (child: ManagedChatSession, goneParentSessionId: string): LiveAncestor | null => {
+    relinkingChild = { childSessionId: child.session.id, goneParentSessionId };
+    try {
+      return childAncestry.nearestLiveAncestor(goneParentSessionId, child.session.id);
+    } finally {
+      relinkingChild = null;
+    }
+  };
+
   /**
    * Point a child whose parent is gone for good at its nearest live ancestor
    * (or the project's CTO), so this report and every later one go there. The
@@ -63230,13 +63250,7 @@ export function createAgentChatService(args: {
       });
       return { sessionId: moved.movedChatId, goneTitle: "", movedChat: true };
     }
-    relinkingChild = { childSessionId: child.session.id, goneParentSessionId };
-    let ancestor: LiveAncestor | null;
-    try {
-      ancestor = childAncestry.nearestLiveAncestor(goneParentSessionId, child.session.id);
-    } finally {
-      relinkingChild = null;
-    }
+    const ancestor = liveAncestorFor(child, goneParentSessionId);
     if (!ancestor) return null;
     child.session.orchestrationParentSessionId = ancestor.sessionId;
     child.pendingRelinkNote = relinkedReportNote(ancestor.goneTitle);
@@ -63364,7 +63378,61 @@ export function createAgentChatService(args: {
     return managed.session;
   };
 
-  const reconcileOrphanedSubagent = (managed: ManagedChatSession): void => {
+  /**
+   * An orphan with no news: it rests after a finished turn, waits on nobody
+   * and has nothing armed to go on. A turn that ends with the parent gone
+   * relinks the child itself (`reportChildSpawnEnded`), so one still pointing
+   * at the gone parent reported its last turn while the parent was here.
+   */
+  const orphanRestsReported = (managed: ManagedChatSession): boolean => {
+    const { id, status } = managed.session;
+    if (status !== "idle" || runtimeMidTurn(managed) || hasLivePendingInput(managed)) return false;
+    if (totalBackgroundWork(runtimeBackgroundWork(managed.runtime ?? null)) > 0) return false;
+    if (managed.usageLimitResume || managed.fallbackChainHeldReportTurnId || reportContinuation(id)) return false;
+    const row = sessionService.get(id);
+    if (!row || row.attentionRequestedAt || row.lastTurnFailedAt) return false;
+    const history = mergeEnvelopeStreams(readTranscriptEnvelopes(managed), eventHistoryBySession.get(id) ?? []);
+    for (let index = history.length - 1; index >= 0; index -= 1) {
+      const event = history[index]!.event;
+      // A message no turn answered yet.
+      if (event.type === "user_message") return false;
+      if (event.type === "done") {
+        return event.status === "completed" && !childHasDeliveryFailureNotice(managed, event.turnId);
+      }
+    }
+    return false;
+  };
+
+  /** Orphans being settled now. */
+  const settlingOrphans = new Set<string>();
+
+  /**
+   * A finished orphan that would go to the CTO is filed away instead: the CTO
+   * did not start it, and everything it said was already reported. It is
+   * relinked if it ever runs again. One the person took back out of Settled
+   * is not filed a second time.
+   */
+  const settleReportedOrphan = (managed: ManagedChatSession, goneParentSessionId: string): boolean => {
+    const { id } = managed.session;
+    if (settlingOrphans.has(id)) return true;
+    if (sessionService.get(id)?.settleOverride === "active") return false;
+    if (getExternalParentRouter() && movedChatOfDeletedCopy(goneParentSessionId)) return false;
+    const ancestor = liveAncestorFor(managed, goneParentSessionId);
+    if (!ancestor || sessionIdentityKeyNow(ancestor.sessionId) !== "cto") return false;
+    settlingOrphans.add(id);
+    void Promise.resolve(sessionService.settleSession(id, { source: "operator" }))
+      .then(
+        (settled) => logger.info("agent_chat.reported_orphan_settled", { sessionId: id, goneParentSessionId, settled }),
+        (error: unknown) => logger.warn("agent_chat.reported_orphan_settle_failed", { sessionId: id, error: getErrorMessage(error) }),
+      )
+      .finally(() => settlingOrphans.delete(id));
+    return true;
+  };
+
+  const reconcileOrphanedSubagent = (
+    managed: ManagedChatSession,
+    options: { lastReportUndelivered?: boolean } = {},
+  ): void => {
     const parentSessionId = managed.session.orchestrationParentSessionId?.trim() || "";
     if (!parentSessionId || parentSessionId === managed.session.id) return;
     if (managed.session.spawnKind !== "subagent") return;
@@ -63372,10 +63440,25 @@ export function createAgentChatService(args: {
     // A parent in another project or on another machine is not an orphan's
     // parent: the brain's router still reaches it (`externalChats`).
     if (externalParentReachable(parentSessionId)) return;
+    // On its way out with the parent, or filed away already.
+    if (goingWithParent.has(managed.session.id)) return;
+    if (sessionService.get(managed.session.id)?.settledAt) return;
+    const reported = !options.lastReportUndelivered && orphanRestsReported(managed);
+    if (reported && settleReportedOrphan(managed, parentSessionId)) return;
     // The nearest live chat above the gone parent (or the project's CTO)
     // takes its reports; only a child with nobody left above it stops
     // reporting.
-    if (relinkToLiveAncestor(managed, parentSessionId)) return;
+    const relinked = relinkToLiveAncestor(managed, parentSessionId);
+    if (relinked) {
+      // The old parent heard its last turn, so the stall judge does not wake the CTO for it.
+      if (reported) {
+        ctoKitFor(ctoKitKeyOfCtoSession(relinked.sessionId))?.host.noteChildReportDelivered({
+          ctoSessionId: relinked.sessionId,
+          childSessionId: managed.session.id,
+        });
+      }
+      return;
+    }
     applySpawnKindChange({
       sessionId: managed.session.id,
       spawnKind: "peer",
@@ -65403,7 +65486,7 @@ export function createAgentChatService(args: {
     // A put-away (archived) parent is not gone: it still gets the report and
     // keeps its children, so unarchiving it brings nothing back to fix. A chat
     // being deleted itself is not relinked on its way out.
-    if (spawnKind === "subagent" && source !== "delete" && parentGoneForGood(parentSessionId)) {
+    if (spawnKind === "subagent" && source !== "delete" && !goingWithParent.has(childSessionId) && parentGoneForGood(parentSessionId)) {
       const ancestor = relinkToLiveAncestor(child, parentSessionId);
       if (ancestor) parentSessionId = ancestor.sessionId;
     }
@@ -67794,6 +67877,7 @@ export function createAgentChatService(args: {
         title: sourceTitle,
         ...(context.model ? { sourceModel: context.model } : {}),
       }, undefined, { forceReplay: cliTargetLaneChanged, differentLane: cliTargetLaneChanged });
+      if (row.workGroup) sessionService.setWorkGroup(imported.chatSessionId, row.workGroup);
       // The import creates the chat with the project's defaults. An agent may
       // not start a chat with more access than its own, so cap it before
       // anything (the handoff note) runs in it, as chat creation does.
@@ -67822,6 +67906,7 @@ export function createAgentChatService(args: {
     const brief = cliHandoffBrief(row, context, targetDescriptor);
     const created = await createSessionInternal({
       laneId: targetLaneId,
+      workGroup: row.workGroup,
       ...(args.runtimeActor ? { runtimeActor: args.runtimeActor } : {}),
       provider: targetProvider,
       model: targetModel,
@@ -68175,6 +68260,7 @@ export function createAgentChatService(args: {
     const inheritedAccess = ended && args.permissionMode ? undefined : managed.session;
     const created = await createSessionInternal({
       laneId: targetLaneId,
+      workGroup: current.workGroup,
       ...(parent ? { orchestrationParentSessionId: parent, spawnKind: managed.session.spawnKind, refuseFreeModelUnderParent: true } : {}),
       ...(args.runtimeActor ? { runtimeActor: args.runtimeActor } : {}),
       provider: targetProvider,
@@ -69467,6 +69553,7 @@ export function createAgentChatService(args: {
       targetModelId: targetDescriptor.id,
       adeHome: resolveMachineAdeDir(),
     });
+    const sourceWorkGroup = sessionService.get(sourceSessionId)?.workGroup;
     const capsule: AgentChatCrossMachineHandoffCapsule = {
       version: 1,
       handoffId,
@@ -69482,6 +69569,7 @@ export function createAgentChatService(args: {
         branchRef,
         headSha,
         originUrl,
+        ...(sourceWorkGroup ? { workGroup: sourceWorkGroup } : {}),
         ...(managed.session.orchestrationParentSessionId?.trim()
           ? {
             orchestrationParentSessionId: managed.session.orchestrationParentSessionId.trim(),
@@ -69915,6 +70003,7 @@ export function createAgentChatService(args: {
         branchRef,
         headSha,
         originUrl,
+        ...(row.workGroup ? { workGroup: row.workGroup } : {}),
         ...(parentId ? { orchestrationParentSessionId: parentId, spawnKind: metadata?.spawnKind ?? "subagent" } : {}),
       },
       sourceLane: batchMove?.sourceLane ?? { laneId: lane.id, parentLaneId: null, name: sourceLaneName },
@@ -70660,6 +70749,7 @@ export function createAgentChatService(args: {
       provider,
       model,
       modelId: descriptor.id,
+      workGroup: normalizeSessionWorkGroup(restoreArgs.capsule?.source.workGroup),
       title: restoreArgs.title?.trim() || null,
       sessionProfile: "workflow",
       ...(target
@@ -71150,6 +71240,8 @@ export function createAgentChatService(args: {
       parent,
     });
     if (launched.notice) notices.push(launched.notice);
+    const arrivedGroup = normalizeSessionWorkGroup(capsule.source.workGroup);
+    if (arrivedGroup) sessionService.setWorkGroup(sessionId, arrivedGroup);
     crossMachineDestination.persistHandoffRecord({
       ...args.record,
       state: "complete",
@@ -71453,6 +71545,7 @@ export function createAgentChatService(args: {
         provider: targetProvider,
         model: targetModel,
         modelId: targetDescriptor.id,
+        workGroup: normalizeSessionWorkGroup(capsule.source.workGroup),
         title: capsule.source.title ? `Handoff · ${capsule.source.title}` : `Handoff · ${capsule.source.laneName}`,
         sessionProfile: "workflow",
         reasoningEffort: pickHandoffReasoningEffort(targetDescriptor, capsule.target.reasoningEffort),
@@ -77022,8 +77115,9 @@ export function createAgentChatService(args: {
    * Used by the staging path and by the drain's restore-on-throw, so the two
    * cannot describe the same row differently — they already had, with `text`
    * holding submitted text in one and visible text in the other. Cursor's
-   * convention is the visible text IN `text` (no separate `displayText`); one
-   * emitter still owns the event shape, so this only maps the row to it.
+   * convention is the visible text IN `text` (a `displayText` only beside
+   * review comments); one emitter still owns the event shape, so this only
+   * maps the row to it.
    */
   const emitQueuedCursorSteerRow = (
     managed: ManagedChatSession,
@@ -77033,7 +77127,7 @@ export function createAgentChatService(args: {
     const { displayText, ...rest } = row;
     emitSteerUserRow(
       managed,
-      { ...rest, text: displayText ?? row.text },
+      { ...rest, ...visibleRowWithReview(row.text, displayText ?? row.text) },
       "queued",
       runtime.activeTurnId ?? undefined,
     );
@@ -81127,7 +81221,7 @@ export function createAgentChatService(args: {
     const earlier = managed.recentConversationEntries
       .filter((entry) => entry.turnId !== turnId)
       .slice(-6)
-      .map((entry) => `${entry.role === "user" ? "User" : "You"}: ${(entry.role === "user" ? entry.displayText ?? entry.text : entry.text).trim().slice(0, 2_000)}`);
+      .map((entry) => `${entry.role === "user" ? "User" : "You"}: ${entry.role === "user" ? userMessageTextWithReview(entry, 2_000).trim() : entry.text.trim().slice(0, 2_000)}`);
     emitPreparedUserMessage(managed, {
       text: args.userText?.trim() || question, displayText, attachments: args.attachments, contextAttachments: args.contextAttachments,
       metadata: args.metadata, turnId, onDispatched: args.onDispatched,
@@ -84688,10 +84782,10 @@ export function createAgentChatService(args: {
           preparedSteer.submittedText,
           preparedSteer.resolvedAttachments,
         );
-        // Pi's row carries the visible text in `text`, with no `displayText`.
+        // Pi's row carries the visible text in `text`, under any review comments.
         const piSteer = {
           steerId,
-          text: preparedSteer.visibleText,
+          ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
           attachments: preparedSteer.attachments,
           contextAttachments: preparedSteer.contextAttachments,
           ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
@@ -84938,7 +85032,7 @@ export function createAgentChatService(args: {
           // Folded into the running turn by Muse at its next model call.
           const steerRow = {
             steerId,
-            text: preparedSteer.visibleText,
+            ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
             attachments: preparedSteer.attachments,
             contextAttachments: preparedSteer.contextAttachments,
             ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
@@ -84986,7 +85080,7 @@ export function createAgentChatService(args: {
         });
         emitChatEvent(managed, {
           type: "user_message",
-          text: preparedSteer.visibleText,
+          ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
           ...(preparedSteer.attachments.length ? { attachments: preparedSteer.attachments } : {}),
           ...(preparedSteer.contextAttachments.length ? { contextAttachments: preparedSteer.contextAttachments } : {}),
           ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
@@ -85167,7 +85261,7 @@ export function createAgentChatService(args: {
         if (dispatchMode === "inline") {
           const droidSteer = {
             steerId,
-            text: preparedSteer.visibleText,
+            ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
             attachments: [],
             contextAttachments: preparedSteer.contextAttachments,
             ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
@@ -85217,7 +85311,7 @@ export function createAgentChatService(args: {
         });
         emitChatEvent(managed, {
           type: "user_message",
-          text: preparedSteer.visibleText,
+          ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
           ...(preparedSteer.contextAttachments.length ? { contextAttachments: preparedSteer.contextAttachments } : {}),
           ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
           steerId,
@@ -85486,8 +85580,8 @@ export function createAgentChatService(args: {
         // start the queued message (its `turn/started`) before this resolves.
         runtime.queuedSteerRowsBySteerId.set(steerId, {
           steerId,
-          text: preparedSteer.visibleText,
           displayText: preparedSteer.visibleText,
+          ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
           ...(preparedSteer.submittedText !== preparedSteer.visibleText ? { providerText: preparedSteer.submittedText } : {}),
           attachments: preparedSteer.attachments,
           contextAttachments: preparedSteer.contextAttachments,
@@ -85514,7 +85608,7 @@ export function createAgentChatService(args: {
         if (submissionId) runtime.queuedSubmissionBySteerId.set(steerId, submissionId);
         emitChatEvent(managed, {
           type: "user_message",
-          text: preparedSteer.visibleText,
+          ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
           ...(preparedSteer.attachments.length ? { attachments: preparedSteer.attachments } : {}),
           ...(preparedSteer.contextAttachments.length ? { contextAttachments: preparedSteer.contextAttachments } : {}),
           ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
@@ -85559,8 +85653,8 @@ export function createAgentChatService(args: {
       const acceptedSteer: AcceptedCodexSteer = {
         steerId,
         turnId: deliveredTurnId,
-        text: preparedSteer.visibleText,
         displayText: preparedSteer.visibleText,
+        ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
         ...(preparedSteer.submittedText !== preparedSteer.visibleText ? { providerText: preparedSteer.submittedText } : {}),
         attachments: preparedSteer.attachments,
         contextAttachments: preparedSteer.contextAttachments,
@@ -89315,6 +89409,7 @@ export function createAgentChatService(args: {
         provider: managed.session.provider,
         model: managed.session.model,
         ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
+        workGroup: row?.workGroup,
         title: row?.title ? `${row.title} (recovered)` : undefined,
         sessionProfile: managed.session.sessionProfile,
         reasoningEffort: managed.session.reasoningEffort,
@@ -96918,10 +97013,12 @@ export function createAgentChatService(args: {
             return;
           }
           const source = managed.session;
-          const sourceTitle = sessionService.get(source.id)?.title?.trim();
+          const sourceRow = sessionService.get(source.id);
+          const sourceTitle = sourceRow?.title?.trim();
           const created = await createSessionInternal({
             sessionId: record.implementationSessionId,
             laneId: source.laneId,
+            workGroup: sourceRow?.workGroup,
             provider: "codex",
             model: source.model,
             modelId: source.modelId,
@@ -99227,8 +99324,8 @@ export function createAgentChatService(args: {
     // each is stopped (when this runtime owns its PTY) and its row is ARCHIVED —
     // never deleted, so output survives — because the lane list must not keep
     // rows pretending the chat is still there, and the sweeper that cleans up
-    // agent shells stops seeing a row the moment its owner is gone. Child chats
-    // are deliberately untouched: a child chat is work, not a tool.
+    // agent shells stops seeing a row the moment its owner is gone. The chat's
+    // subagents went before it (`deleteSessionAndSubagents`).
     try {
       const attachedShellIds = sessionService.listAttachedShellIds(trimmedSessionId);
       for (const shellId of attachedShellIds) {
@@ -99268,6 +99365,136 @@ export function createAgentChatService(args: {
       logger.warn("agent_chat.on_deleted_failed", { sessionId: trimmedSessionId, error: getErrorMessage(error) });
     }
     return { recoverable };
+  };
+
+  /**
+   * The subagents a chat (or an agent CLI) here started, by its id. A peer, a
+   * taken-over chat, a scout's or the CTO's chat, and a chat that continues on
+   * another machine are work of their own, so a delete never follows them.
+   */
+  const subagentIdsOf = (parentSessionId: string): string[] => {
+    const candidates = new Set<string>(sessionService.listIndexedSubagentIds?.(parentSessionId) ?? []);
+    for (const managed of managedSessions.values()) {
+      if (managed.session.orchestrationParentSessionId?.trim() === parentSessionId) candidates.add(managed.session.id);
+    }
+    return [...candidates].filter((id) => {
+      if (id === parentSessionId || managedSessions.get(id)?.deleted) return false;
+      const row = sessionService.get(id);
+      // The chat's own state decides; the index only names candidates.
+      const lineage = isChatToolType(row?.toolType) ? managedSessions.get(id)?.session ?? readPersistedState(id) : row;
+      return lineage?.spawnKind === "subagent"
+        && lineage.orchestrationParentSessionId?.trim() === parentSessionId
+        && !sessionIdentityKeyNow(id)
+        && !readCrossMachineMove(id);
+    });
+  };
+
+  /** Every subagent below the chat, by level: its own first, then theirs. */
+  const subagentLevelsBelow = (rootSessionId: string): string[][] => {
+    const unindexed = sessionService.listMissingSpawnLineageSessionIds?.() ?? [];
+    if (unindexed.length) sessionService.upsertSpawnLineage?.(readSpawnLineage(unindexed));
+    const seen = new Set([rootSessionId]);
+    const levels: string[][] = [];
+    for (let level = [rootSessionId]; level.length;) {
+      level = level.flatMap(subagentIdsOf).filter((id) => !seen.has(id) && Boolean(seen.add(id)));
+      if (level.length) levels.push(level);
+    }
+    return levels;
+  };
+
+  /**
+   * Deletes every subagent below the chat, deepest first, so what is left
+   * when one fails still has its parent. A failed one never stops the rest.
+   * Answers the ids that went.
+   */
+  const deleteSubagentsBelow = async (rootSessionId: string): Promise<string[]> => {
+    const gone: string[] = [];
+    const tried = new Set<string>();
+    for (let pass = 0; pass < DELETE_SUBAGENTS_MAX_PASSES; pass += 1) {
+      const levels = subagentLevelsBelow(rootSessionId)
+        .map((level) => level.filter((id) => !tried.has(id)))
+        .filter((level) => level.length > 0);
+      if (!levels.length) break;
+      const ids = levels.flat();
+      for (const id of ids) {
+        tried.add(id);
+        goingWithParent.add(id);
+      }
+      try {
+        for (const level of levels.reverse()) {
+          await runWithConcurrency(level, DELETE_SUBAGENTS_AT_ONCE, async (id) => {
+            // Its last report tells a parent on its way out; it must not wake it.
+            const child = managedSessions.get(id);
+            if (child) child.stoppedByParentStopAt = Date.now();
+            try {
+              await deleteSessionOnce({ sessionId: id });
+              gone.push(id);
+            } catch (error) {
+              logger.warn("agent_chat.subagent_delete_failed", { sessionId: id, rootSessionId, error: getErrorMessage(error) });
+            }
+          });
+        }
+      } finally {
+        for (const id of ids) goingWithParent.delete(id);
+      }
+    }
+    return gone;
+  };
+
+  /** A delete the person asked for, per chat: a second request joins the first. */
+  const deletesUnderWay = new Map<string, Promise<AgentChatDeleteResult>>();
+  const deleteSessionOnce = (args: AgentChatDeleteArgs): Promise<AgentChatDeleteResult> => {
+    const id = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
+    const underWay = deletesUnderWay.get(id);
+    if (underWay) return underWay;
+    const work = deleteSession(args, { remember: true });
+    if (!id) return work;
+    deletesUnderWay.set(id, work);
+    const forget = (): void => { deletesUnderWay.delete(id); };
+    work.then(forget, forget);
+    return work;
+  };
+
+  /**
+   * The delete a person asks for: the chat, and every subagent below it. The
+   * CTO's and a scout's chat keep theirs (the scout goes on in a new chat),
+   * and so does the copy left by a chat that moved to another machine, which
+   * its subagents still report to. Each deleted chat is in Recently deleted.
+   */
+  const deleteSessionAndSubagents = async (args: AgentChatDeleteArgs): Promise<AgentChatDeleteResult> => {
+    const id = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
+    if (!id || args.keepSubagents || !sessionService.get(id) || sessionIdentityKeyNow(id) || readCrossMachineMove(id)) {
+      return await deleteSessionOnce(args);
+    }
+    let gone: string[] = [];
+    try {
+      const root = managedSessions.get(id);
+      if (root && (root.session.status === "active" || runtimeMidTurn(root)) && subagentIdsOf(id).length > 0) {
+        // Its own turn stops first, so it neither starts more nor reacts to the ones that go.
+        await awaitDeleteStep(id, "stop_with_subagents", stopRequested({ sessionId: id, mode: "stop_and_clear_and_background" }));
+      }
+    } catch (error) {
+      logger.warn("agent_chat.stop_before_delete_failed", { sessionId: id, error: getErrorMessage(error) });
+    }
+    try {
+      const below = await awaitDeleteStep(id, "subagents", deleteSubagentsBelow(id), DELETE_SUBAGENTS_TIMEOUT_MS);
+      if (below.finished) gone = below.value;
+    } catch (error) {
+      logger.warn("agent_chat.subagents_delete_failed", { sessionId: id, error: getErrorMessage(error) });
+    }
+    const result = await deleteSessionOnce(args);
+    // Best effort, behind the delete: subagents in other projects and on other machines.
+    getExternalParentRouter()?.deleteSubagentsElsewhere?.([id, ...gone]);
+    return result;
+  };
+
+  /** Subagents here of chats deleted in another project of this machine. */
+  const deleteSubagentsOfDeletedParents = async (parentSessionIds: readonly string[]): Promise<void> => {
+    for (const parentSessionId of parentSessionIds) {
+      if (sessionService.get(parentSessionId)) continue;
+      const gone = await deleteSubagentsBelow(parentSessionId);
+      if (gone.length) getExternalParentRouter()?.deleteSubagentsElsewhere?.(gone);
+    }
   };
 
   const archiveSession = async (args: AgentChatArchiveArgs = {} as AgentChatArchiveArgs): Promise<void> => {
@@ -108955,7 +109182,8 @@ ${schedule.prompt}`
     rerunLastTurn,
     codexFuzzyFileSearch,
     dispose,
-    deleteSession: (deleteArgs: AgentChatDeleteArgs) => deleteSession(deleteArgs, { remember: true }),
+    deleteSession: deleteSessionAndSubagents,
+    deleteSubagentsOfDeletedParents,
     listDeletedChats: (listArgs?: DeletedChatListArgs) => deletedChats.list(listArgs),
     findDeletedChat: (id: string) => deletedChats.find(id),
     getDeletedChatDetail: (detailArgs: DeletedChatDetailArgs) => deletedChats.detail(detailArgs),
@@ -109091,7 +109319,7 @@ ${schedule.prompt}`
       const child = managedSessions.get(input.childSessionId) ?? (() => {
         try { return ensureManagedSession(input.childSessionId); } catch { return null; }
       })();
-      if (!child || child.deleted) return;
+      if (!child || child.deleted || goingWithParent.has(input.childSessionId)) return;
       const router = getExternalParentRouter();
       if (
         input.reason === "parent_gone"

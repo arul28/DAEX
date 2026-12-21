@@ -1517,6 +1517,30 @@ describe("createAgentChatService", () => {
       );
     });
 
+    it("deletes a chat's subagents at every depth and leaves independent chats alone", async () => {
+      const { service } = createService();
+      const chat = (parentId?: string, spawnKind?: "subagent" | "peer") => service.createSession({
+        laneId: "lane-1",
+        provider: "claude",
+        model: "sonnet",
+        ...(parentId ? { orchestrationParentSessionId: parentId, spawnKind } : {}),
+      });
+      const root = await chat();
+      const child = await chat(root.id, "subagent");
+      const grandchild = await chat(child.id, "subagent");
+      const peer = await chat(root.id, "peer");
+      const unrelated = await chat();
+
+      await service.deleteSession({ sessionId: root.id });
+
+      for (const gone of [root, child, grandchild]) {
+        expect(await service.getSessionSummary(gone.id)).toBeNull();
+      }
+      for (const kept of [peer, unrelated]) {
+        expect((await service.getSessionSummary(kept.id))?.sessionId).toBe(kept.id);
+      }
+    });
+
     it("converts an orphaned subagent to a peer when the parent is gone", async () => {
       const { service } = createService();
       const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
@@ -1527,7 +1551,7 @@ describe("createAgentChatService", () => {
         orchestrationParentSessionId: parent.id,
         spawnKind: "subagent",
       });
-      await service.deleteSession({ sessionId: parent.id });
+      await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
 
       const summary = await service.getSessionSummary(child.id);
       expect(summary?.spawnKind).toBe("peer");
@@ -1796,7 +1820,7 @@ describe("createAgentChatService", () => {
         orchestrationParentSessionId: parent.id,
         spawnKind: "subagent",
       });
-      await service.deleteSession({ sessionId: parent.id });
+      await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
 
       const dismissed = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
       expect(dismissed.spawnKind).toBe("peer");
@@ -1956,7 +1980,7 @@ describe("createAgentChatService", () => {
         },
       });
       await turnStarted;
-      await service.deleteSession({ sessionId: parent.id });
+      await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
       releaseTurn();
       await turn;
 

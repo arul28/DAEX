@@ -42,6 +42,7 @@ import { activeTurnDispatchModes } from "../../../shared/types/chat";
 import { applySteerOrder, steerNoticeMovesSteer } from "../../../shared/steerOrder";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { BRAND } from "../../../shared/brand";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 import type { Logger } from "../logging/logger";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { pathsEqual } from "../shared/pathCompare";
@@ -316,7 +317,10 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       rawThread = chat.recentConversationEntries
         .map((entry) => ({
           role: entry.role,
-          text: scrubVoiceFileContent(entry.displayText?.trim() || entry.text.trim(), HISTORY_ENTRY_CHARS).trim(),
+          text: scrubVoiceFileContent(
+            entry.role === "user" ? userMessageTextWithReview(entry, HISTORY_ENTRY_CHARS) : entry.text.trim(),
+            HISTORY_ENTRY_CHARS,
+          ).trim(),
         }))
         .filter((entry) => entry.text.length > 0);
     }
@@ -738,7 +742,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
   ): void => {
     if (event.metadata?.voiceInput?.realtimeSessionId === session.token) return;
     if (event.deliveryState === "failed" || event.deliveryState === "unprocessed") return;
-    const written = event.displayText?.trim() || event.text?.trim() || "";
+    const written = userMessageTextWithReview(event, MAX_UNFOLLOWED_RELAY_CHARS).trim();
     if (!written) return;
     const cleaned = scrubVoiceTraceText(written, MAX_UNFOLLOWED_RELAY_CHARS);
     if (!cleaned) return;

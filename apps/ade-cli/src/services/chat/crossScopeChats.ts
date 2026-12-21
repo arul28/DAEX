@@ -59,6 +59,8 @@ import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { samePathOnPlatform } from "../../../../desktop/src/shared/pathContainment";
 import { parseForeignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
 import type { PermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
+import type { MachineCallScope } from "../account/agentMachineBridge";
+import { remoteActionResult } from "../account/agentRemoteRpc";
 import { MachineNotFoundError, errorMessage, isRecord } from "../account/machineBridge";
 import { parentSessionLookup } from "../account/remoteWorkCopyDelete";
 
@@ -100,6 +102,14 @@ export type CrossScopeChatsDeps = {
   } | null;
   /** Deliver to another machine; absent on a brain with no machine bridge. */
   deliverRemote?: ((machineKey: string, payload: RemoteWakePayload) => Promise<ExternalWakeDeliveryResult>) | null;
+  /** Runs one request on another machine for a chat here; never wakes a sleeping one. */
+  callRemote?: ((input: {
+    machineKey: string;
+    scope: MachineCallScope;
+    method: string;
+    params: Record<string, unknown>;
+    callerChatSessionId: string;
+  }) => Promise<unknown>) | null;
   stateDir: string;
   /**
    * This brain's own endpoint. Brains that share one home each keep their own
@@ -1176,7 +1186,48 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       });
   };
 
+  /**
+   * Deletes a subagent on another machine whose parent here was deleted. That
+   * machine's own record decides: a chat since made a peer, taken over or
+   * given another parent stays. Its brain takes the subagents below it along.
+   */
+  const deleteRemoteSubagent = async (child: RemoteChildRecord): Promise<void> => {
+    const callRemote = deps.callRemote;
+    if (!callRemote) return;
+    const { machineKey, childSessionId: sessionId, parentChatSessionId } = child;
+    const located = await callRemote({
+      machineKey, scope: { kind: "machine" }, method: "chats.locate", params: { sessionId }, callerChatSessionId: parentChatSessionId,
+    });
+    const scope = isRecord(located) && isRecord(located.scope) ? located.scope : null;
+    if (scope?.kind !== "project" || typeof scope.projectId !== "string") return;
+    const selector = scope.projectId;
+    const act = async (action: string) => remoteActionResult(await callRemote({
+      machineKey,
+      scope: { kind: "project", selector },
+      method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "chat", action, args: { sessionId } } },
+      callerChatSessionId: parentChatSessionId,
+    }));
+    const summary = await act("getSessionSummary");
+    const parent = typeof summary?.orchestrationParentSessionId === "string" ? summary.orchestrationParentSessionId : null;
+    if (summary?.spawnKind !== "subagent" || parseForeignCallerSessionId(parent)?.chatSessionId !== parentChatSessionId) return;
+    await act("deleteSession");
+    logger?.info("cross_scope_chats.remote_subagent_deleted", { machineKey, childSessionId: sessionId, parentChatSessionId });
+  };
+
   const router: ExternalParentRouter = {
+    deleteSubagentsElsewhere(parentSessionIds) {
+      const parents = new Set(parentSessionIds);
+      const remote = remoteChildren.filter((entry) => parents.has(entry.parentChatSessionId));
+      const warn = (step: string) => (error: unknown): void => {
+        logger?.warn("cross_scope_chats.subagent_delete_failed", { step, parentSessionIds: [...parents], error: errorMessage(error) });
+      };
+      void openRuntimes()
+        .then((runtimes) => Promise.all(runtimes.map((runtime) =>
+          runtime.agentChatService?.deleteSubagentsOfDeletedParents([...parents]).catch(warn("other_project")))))
+        .catch(warn("other_project"));
+      for (const child of remote) void deleteRemoteSubagent(child).catch(warn("other_machine"));
+    },
     async localLineageOfRemoteChild(foreignSessionId) {
       const childSessionId = parseForeignCallerSessionId(foreignSessionId)?.chatSessionId;
       const machineKey = externalChatContext(foreignSessionId)?.machineKey;

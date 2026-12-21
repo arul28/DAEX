@@ -62,6 +62,7 @@ import { readVoiceCatalog, startCodexVoiceHost, type CodexVoiceHost } from "./co
 import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
 import { codexServerSupportsAccountVoiceSettings, type CodexAppServerVersion } from "./codexAppServerFeatures";
 import { BRAND } from "../../../shared/brand";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 import { markExpected } from "../../../shared/expectedError";
 
 const ANSWER_TIMEOUT_MS = 20_000;
@@ -757,7 +758,7 @@ export function createCodexVoiceSessions<
     const history = chat.recentConversationEntries
       .slice(-HISTORY_ENTRIES)
       .map((entry) => {
-        const text = (entry.displayText ?? entry.text).trim();
+        const text = (entry.role === "user" ? userMessageTextWithReview(entry, HISTORY_ENTRY_CHARS) : entry.text).trim();
         return {
           role: entry.role,
           text: text.length > HISTORY_ENTRY_CHARS ? `${text.slice(0, HISTORY_ENTRY_CHARS)}…` : text,

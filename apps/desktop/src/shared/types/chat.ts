@@ -5845,6 +5845,8 @@ export type AgentChatCrossMachineHandoffCapsule = {
     spawnKind?: AgentChatSpawnKind;
     /** Preserve explicit takeover when the parent link moves. */
     reportingTakenOver?: true;
+    /** The Workstream Group the chat is filed in. Absent on older sources and for an ungrouped chat. */
+    workGroup?: SessionWorkGroup;
   };
   /** Original source lane identity. Optional for compatibility with v1 peers. */
   sourceLane?: {
@@ -8397,6 +8399,8 @@ export type AgentChatDisposeArgs = {
 
 export type AgentChatDeleteArgs = {
   sessionId: string;
+  /** Leave the chat's subagents alone: the chat goes on as another one (it became a scout's chat). */
+  keepSubagents?: boolean;
 };
 
 /** A chat's (or a tracked CLI's) name, lane, and the chat that started it: what a deleted chat leaves behind. */

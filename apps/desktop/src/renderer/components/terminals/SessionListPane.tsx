@@ -546,6 +546,43 @@ function countUnexcluded(
 }
 
 /**
+ * A lane's own top-level rows: neither nested under a parent nor drawn in a
+ * Workstream Group, which shows its chats in the group instead of the lane.
+ * Feed it the unfiltered roster, so a search never changes the count.
+ */
+function countLaneOwnRows(
+  sessions: readonly TerminalSessionSummary[],
+  excluded: ReadonlySet<string>,
+): number {
+  let count = 0;
+  for (const session of sessions) {
+    if (!session.workGroup && !excluded.has(session.id)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Which quiet shelf a fully quiet lane files into, by its own rows. A lane
+ * whose rows are all in groups draws nothing itself, but it still needs a
+ * shelf: with none it would count as an inbox lane and hold its same-branch
+ * siblings there. That lane alone is filed by its grouped rows.
+ */
+function quietShelfForRows(
+  snoozed: readonly TerminalSessionSummary[],
+  settled: readonly TerminalSessionSummary[],
+  excluded: ReadonlySet<string>,
+): "snoozed" | "settled" | null {
+  let snoozedRows = countLaneOwnRows(snoozed, excluded);
+  let settledRows = countLaneOwnRows(settled, excluded);
+  if (snoozedRows + settledRows === 0) {
+    snoozedRows = countUnexcluded(snoozed, excluded);
+    settledRows = countUnexcluded(settled, excluded);
+  }
+  if (snoozedRows + settledRows === 0) return null;
+  return settledRows > snoozedRows ? "settled" : "snoozed";
+}
+
+/**
  * Whether a row files on the Settled shelf. A pin outranks settling, as it
  * does for a lane: a pinned chat stays up in the active run.
  */
@@ -2894,10 +2931,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       }
       // The primary lane folds like any lane, but never moves to a quiet shelf.
       if (row.lane.laneType === "primary") return null;
-      const snoozedRows = countUnexcluded(fullQuiet.snoozed, excluded);
-      const settledRows = countUnexcluded(fullQuiet.settled, excluded);
-      if (snoozedRows + settledRows === 0) return null;
-      return settledRows > snoozedRows ? "settled" : "snoozed";
+      return quietShelfForRows(fullQuiet.snoozed, fullQuiet.settled, excluded);
     })();
     return { row, compositeLaneId, quiet, fullQuiet, nesting, fullNesting, shelf, focusStatus: focus.status, focusFailed: focus.failed };
   }), [
@@ -3032,15 +3066,12 @@ export const SessionListPane = React.memo(function SessionListPane({
       // is exactly the fixed landmark this lane is supposed to be.
       if (laneById.get(laneId)?.laneType === "primary") continue;
       if (roster.length === 0 || !isLaneQuiet(laneId)) continue;
-      let snoozedRows = 0;
-      let settledRows = 0;
-      for (const session of roster) {
-        if (unfilteredNesting.excludedTopLevelIds.has(session.id)) continue;
-        if (unfilteredQuietBuckets.settled.has(session.id)) settledRows += 1;
-        else if (unfilteredQuietBuckets.snoozed.has(session.id)) snoozedRows += 1;
-      }
-      if (snoozedRows + settledRows === 0) continue;
-      map.set(laneId, settledRows > snoozedRows ? "settled" : "snoozed");
+      const shelf = quietShelfForRows(
+        roster.filter((session) => unfilteredQuietBuckets.snoozed.has(session.id)),
+        roster.filter((session) => unfilteredQuietBuckets.settled.has(session.id)),
+        unfilteredNesting.excludedTopLevelIds,
+      );
+      if (shelf) map.set(laneId, shelf);
     }
     return map;
   }, [foldedLaneIds, isLaneQuiet, laneById, unfilteredNesting.excludedTopLevelIds, unfilteredQuietBuckets, unfilteredSessionsByLane, workPinnedLaneIdSet]);
@@ -3085,7 +3116,7 @@ export const SessionListPane = React.memo(function SessionListPane({
    * divider/card/divider/card with the lane name usually duplicating the chat
    * title. The lone card carries the lane identity instead (`showLaneIdentity`).
    *
-   * Four rules keep the threshold from jittering:
+   * Five rules keep the threshold from jittering:
    *   1. It reads the UNFILTERED roster, so the column does not reshape while
    *      the user types in search — same precedent as `isLaneQuiet`.
    *   2. It counts TOP-LEVEL rows only. A chat with filed shells or subagents is
@@ -3094,6 +3125,9 @@ export const SessionListPane = React.memo(function SessionListPane({
    *      the card's drag gesture is already claimed by the work-grid DnD.
    *   4. A pending handoff placeholder counts as a second row, so a lane does
    *      not lose its header for the second it takes the real session to land.
+   *   5. A chat in a Workstream Group is drawn in the group, not here, so it
+   *      does not count. Read from `session.workGroup`, never from the filtered
+   *      `groupedSessionIds`, for the same reason as rule 1.
    * A pinned lane also keeps its header — the pin glyph lives there — and so
    * does a lane on an unreachable machine, whose folded-shut group treatment has
    * nowhere else to live. The lane's machine does NOT force a header: rows
@@ -3114,7 +3148,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     const isHeaderlessRoster = (
       roster: readonly TerminalSessionSummary[],
       excluded: ReadonlySet<string>,
-    ): boolean => countUnexcluded(roster, excluded) === 1;
+    ): boolean => countLaneOwnRows(roster, excluded) === 1;
     for (const lane of orderedLanes) {
       if (workPinnedLaneIdSet.has(lane.id)) continue;
       if ((unfilteredHandoffCountByLaneId.get(lane.id) ?? 0) > 0) continue;

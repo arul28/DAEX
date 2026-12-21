@@ -400,7 +400,8 @@ function patchTooLargeError(allowNoCode = false): CliUsageError {
     ? "Pass --no-code if the command does not need repo files, or --code as-is to reuse the remote copy without syncing."
     : "Pass --code as-is to reuse the remote copy without syncing.";
   return new CliUsageError(
-    `The uncommitted changes are over ${REMOTE_WORK_MAX_PATCH_BYTES / (1024 * 1024)} MiB. Commit and push them, then run the command again. ${hint}`,
+    `The uncommitted changes are over ${REMOTE_WORK_MAX_PATCH_BYTES / (1024 * 1024)} MiB. Commit and push them, then run the command again. ${hint} `
+    + "Or carry them over yourself: tar the changed files, copy the bundle with daex files push --machine <name> (up to 256 MiB per file), and unpack it there with --code as-is.",
   );
 }
 

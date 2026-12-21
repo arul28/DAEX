@@ -2227,11 +2227,20 @@ written after, since the notice is the dedupe anchor.
   queue drop pending wakes for that child while preserving sibling reports.
   Subsequent turns close the existing card without copying the new reply.
   A question waiting on a machine-name lookup rechecks the reporting link.
-- **Parent gone:** a subagent reports to the nearest live ancestor, up to the
+- **Parent deleted:** deleting a chat deletes its subagents too, at every depth
+  and deepest first (`deleteSessionAndSubagents` in `agentChatService.ts`),
+  within 45 seconds. Independent chats it started (`peer`) stay, and so do all
+  subagents of a CTO, a scout, or the copy a move left behind. Subagents on
+  another machine are deleted when that machine is awake. Undo and Recently
+  deleted bring back one chat, not its subagents.
+- **Parent gone:** a subagent that outlived its parent (its delete failed, or
+  its machine was asleep) reports to the nearest live ancestor, up to the
   project's CTO (`childAncestry.ts`; deleted links in
   `.ade/cache/chat-sessions/deleted-parent-links.json`, 90 days). It is relinked
   with a `spawn_parent_relinked` notice. With nothing above, it is demoted to
-  peer with one `spawn_parent_gone` notice.
+  peer with one `spawn_parent_gone` notice. One that already reported its last
+  turn and would fall to the CTO is settled instead, so the CTO is not woken
+  for it.
 - **Delivery failure:** the outbox retries for 24 h before noting it on the
   child; every completion logs `agent_chat.spawn_completion_routed`.
 - **Through the account queue:** before a DAEX Cloud computer rests, reports

@@ -5,6 +5,7 @@ import type {
   AgentChatReplayForkDisclosure,
 } from "../../../shared/types/chat";
 import { isParentVisibleTranscriptEnvelope, canonicalSteerRows, steerReachedModel } from "../../../shared/chatTranscript";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 
 /**
  * Cross-provider (and native-fork-unsupported) transcript replay.
@@ -333,7 +334,7 @@ function compactEventText(event: AgentChatEvent, outputRef = ""): string | null 
 function eventText(event: AgentChatEvent): string | null {
   switch (event.type) {
     case "user_message": {
-      const text = nonEmpty(event.displayText) ?? nonEmpty(event.text);
+      const text = nonEmpty(userMessageTextWithReview(event));
       // An attachment's bytes do not travel; its name does, so the new model
       // knows the message had one (and an image-only message still replays).
       const attached = (event.attachments ?? [])

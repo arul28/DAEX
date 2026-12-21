@@ -1,4 +1,5 @@
 import { BRAND } from "./brand";
+import { INHERITED_PROVIDER_HOME_ENV_KEYS } from "./parentAgentEnv";
 /**
  * Terminal watch: a chat asks ADE to wake it when an ADE terminal prints
  * something new, instead of polling `ade terminal read`.
@@ -63,6 +64,8 @@ export type TerminalWatchArgs = {
   command?: string | null;
   /** Lane for `command`; defaults to the chat's lane. */
   laneId?: string | null;
+  /** For `command`: the provider account homes of the shell that asked. Any other variable is dropped. */
+  env?: Record<string, string> | null;
   /** Wake only on lines containing this text (case-insensitive); `|` separates alternatives. */
   match?: string | null;
   /** How long the watch lives: minutes as a number, or `30m`, `2h`, `1d`. */
@@ -109,8 +112,18 @@ function argsRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+function providerHomeEnv(value: unknown): Record<string, string> | null {
+  const record = argsRecord(value);
+  const entries = INHERITED_PROVIDER_HOME_ENV_KEYS.flatMap((key): Array<[string, string]> => {
+    const home = record[key];
+    return typeof home === "string" && home.trim() ? [[key, home.trim()]] : [];
+  });
+  return entries.length ? Object.fromEntries(entries) : null;
+}
+
 export function readTerminalWatchArgs(value: unknown): TerminalWatchArgs {
   const record = argsRecord(value);
+  const env = providerHomeEnv(record.env);
   const lifetime = record.lifetime;
   if (lifetime != null && typeof lifetime !== "string" && typeof lifetime !== "number") {
     throw new Error("Terminal watch 'lifetime' must be minutes or a duration such as 30m.");
@@ -122,6 +135,7 @@ export function readTerminalWatchArgs(value: unknown): TerminalWatchArgs {
     ptyId: optionalText(record, "ptyId"),
     command: optionalText(record, "command"),
     laneId: optionalText(record, "laneId"),
+    ...(env ? { env } : {}),
     match: optionalText(record, "match"),
     lifetime: lifetime ?? null,
     ...(armedBy === "agent" || armedBy === "user" ? { armedBy } : {}),

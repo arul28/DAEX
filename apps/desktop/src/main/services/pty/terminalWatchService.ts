@@ -738,6 +738,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
             chatSessionId,
             title: command.length > 60 ? `${command.slice(0, 57)}…` : command,
             startupCommand: command,
+            ...(args.env ? { env: args.env } : {}),
             toolType: "shell",
             tracked: true,
             cols: 120,
