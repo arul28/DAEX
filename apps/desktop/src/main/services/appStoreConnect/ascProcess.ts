@@ -178,6 +178,29 @@ export function ascArgsUseWebSession(args: readonly string[]): boolean {
 }
 
 /**
+ * What to say after an `asc web …` command failed because this computer's Apple
+ * web session is gone, or null when the session is fine (the failure is the
+ * command's own) or could not be read. `asc` alone reports only a 401 or a
+ * missing session, which a scheduled run reads as a broken lookup.
+ */
+export function ascWebSessionFailureHelp(
+  status: AppStoreConnectLocalWebSessionStatus,
+  options: { hasApiKey: boolean },
+): string | null {
+  if (status.state !== "expired" && status.state !== "not_signed_in") return null;
+  const expired = status.state === "expired";
+  return [
+    expired
+      ? "The Apple web session on this computer expired, so `daex asc web …` commands fail until the person signs in again."
+      : "This computer has no Apple web session, so `daex asc web …` commands fail until the person signs in.",
+    options.hasApiKey
+      ? "Commands that use the App Store Connect API key still work: apps, builds, testflight, bundle-ids (and its capabilities), signing, metadata, screenshots, iap, reviews, status, validate, publish."
+      : "Commands without `web` use an App Store Connect API key, not this session: connect one with `daex integrations connect appstore`.",
+    `To sign in, the person runs this in their own terminal on this computer: daex asc web auth login${expired ? "" : " --apple-id <Apple Account email>"}`,
+  ].join("\n");
+}
+
+/**
  * Subcommands that need the raw `.p8` key material locally (e.g., to hand an
  * ephemeral key to `xcodebuild -allowProvisioningUpdates`, sign builds, or
  * print a fresh token via `asc auth token`), plus web-session / non-REST flows.
@@ -864,7 +887,7 @@ export function parseAscWebAuthStatusJson(
         lastUsed,
         autoSignIn,
         autoSignInPausedUntil,
-        summary: `Local Apple web session expired (${formatShortUtc(expiresAt)}). Run \`asc web auth login\` in your terminal before scheduled review checks.`,
+        summary: `Local Apple web session expired (${formatShortUtc(expiresAt)}). Run \`daex asc web auth login\` in your terminal before scheduled review checks.`,
         checkedAt,
       };
     }
@@ -877,7 +900,7 @@ export function parseAscWebAuthStatusJson(
         lastUsed,
         autoSignIn,
         autoSignInPausedUntil,
-        summary: `Local Apple web session expires in ~${hoursLeft}h (${formatShortUtc(expiresAt)}). Refresh with \`asc web auth login\` before scheduled review checks.`,
+        summary: `Local Apple web session expires in ~${hoursLeft}h (${formatShortUtc(expiresAt)}). Refresh with \`daex asc web auth login\` before scheduled review checks.`,
         checkedAt,
       };
     }
@@ -906,7 +929,22 @@ export function parseAscWebAuthStatusJson(
       lastUsed,
       autoSignIn,
       autoSignInPausedUntil,
-      summary: `Local Apple web session needs re-login (auto sign-in paused until ${formatShortUtc(autoSignInPausedUntil)}). Run \`asc web auth login\` in your terminal.`,
+      summary: `Local Apple web session needs re-login (auto sign-in paused until ${formatShortUtc(autoSignInPausedUntil)}). Run \`daex asc web auth login\` in your terminal.`,
+      checkedAt,
+    };
+  }
+  // `asc` checks the session with Apple before it answers. An expired one comes
+  // back as `authenticated: false` that still names its Apple Account and has no
+  // expiry date; a computer that never signed in names none.
+  if (typeof rec.appleId === "string" && rec.appleId.trim()) {
+    return {
+      state: "expired",
+      authenticated: false,
+      expiresAt,
+      lastUsed,
+      autoSignIn,
+      autoSignInPausedUntil,
+      summary: "Local Apple web session expired. Run `daex asc web auth login` in your terminal to sign in again.",
       checkedAt,
     };
   }
@@ -919,7 +957,7 @@ export function parseAscWebAuthStatusJson(
     autoSignInPausedUntil,
     summary: autoSignIn
       ? "No cached local Apple web session (local asc auto sign-in is enabled)."
-      : "No cached local Apple web session. Run `asc web auth login` in your terminal for `daex asc web …` commands.",
+      : "No cached local Apple web session. Run `daex asc web auth login` in your terminal for `daex asc web …` commands.",
     checkedAt,
   };
 }

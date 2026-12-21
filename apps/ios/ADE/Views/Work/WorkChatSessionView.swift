@@ -539,6 +539,7 @@ func workChatShouldContinueAutomaticOlderHistory(
 }
 
 struct WorkChatSummaryRenderContext: Equatable {
+  let currentTurnId: String?
   let compactionIdleMode: String
   /// Idle time after which the chat's prompt cache is gone: the lifetime Claude wrote, or an hour when unknown.
   let compactFirstIdleSeconds: TimeInterval
@@ -618,6 +619,7 @@ struct WorkChatSummaryRenderContext: Equatable {
   var remoteDevices: [WorkRemoteWorkDevice] = []
 
   init(_ summary: AgentChatSessionSummary?, parentTitle: String? = nil) {
+    self.currentTurnId = summary?.status == "active" ? summary?.currentTurnId : nil
     guard let summary else {
       self.compactionIdleMode = "ask"
       self.compactFirstIdleSeconds = 3600

@@ -2048,6 +2048,12 @@ describe("createAgentChatService", () => {
       ]);
       expect(page.startOffset).toBe(0);
       expect(page.hasMore).toBe(false);
+
+      const largeChild = { ...subagentEnvelope, event: { type: "text", text: "x".repeat(128_000) } };
+      fs.appendFileSync(transcriptFile, JSON.stringify(largeChild) + "\n");
+      const snapshot = await service.getChatEventHistory(session.id, { maxBytes: 4096 });
+      expect(snapshot.events.map((entry) => entry.sequence)).toEqual([1]);
+      expect(snapshot.tailEndOffset).toBe(fs.statSync(transcriptFile).size);
     });
 
     it("answers a window around a sequence and the newer page after it, with cursors both ways", async () => {

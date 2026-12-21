@@ -211,6 +211,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Stops live view state, releases the drawer session, and clears related simulator work.
   The device stays on. To power the lane's device off, use "apple stop".
+  The answer lists what still uses the device (a recording, a live view someone
+  watches, a test, a build, a lease) and what ends each one.
   Aliases: teardown, end, end-session.
 
   Shutdown carries the caller's chat session ($DAEX_CHAT_SESSION_ID or
@@ -1045,7 +1047,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   failing test with its file, line and message, xcodebuild's own failure lines
   as it printed them, then the log and result bundle paths. --json carries the
   same list as failures: [{test, file, line, message}]; an XCTest name there
-  (ADETests/SyncTests/testX) is what --only takes.
+  (ADETests/SyncTests/testX) is what --only takes. A test that crashes counts
+  as failed; --json names each one in crashedTests.
 
     $ daex apple test --scheme ${BRAND.NAME} --text
     $ daex apple test --target <id> --only ADETests/SyncTests --text
@@ -1171,9 +1174,11 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   a ${BRAND.NAME} device becomes an extra in its place, an attached simulator is
   detached back to the user.
 
-  Refused (APPLE_LANE_DEVICE_BUSY) while the old device streams, records, runs
-  tests or a launch, or another chat holds the lane's lease; and while another
-  chat drives the lane's device, like stop.
+  Ends the old device's live view and this chat's automatic recording itself,
+  and says so. Refused (APPLE_LANE_DEVICE_BUSY) while tests, a launch, an
+  install, another recording or another chat's lease use the old device: the
+  error lists them all and what ends each. Also refused while another chat
+  drives the lane's device, like stop.
 
     $ daex apple device-promote --device <udid|name> --text
 

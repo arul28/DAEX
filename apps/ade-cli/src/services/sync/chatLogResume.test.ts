@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
+import { readChatTranscriptEventsSince, readFileBackedChatSnapshot, readSubscribedTranscriptHistoryPage } from "./syncChatTranscriptReads";
 import { readChatEventsAfterSequence, readTurnAlignedTranscriptTail } from "./chatLogResume";
 
 const SESSION = "chat-log";
@@ -27,6 +28,57 @@ function row(sequence: number | null, event: Record<string, unknown>, extra: Par
 const text = (sequence: number, size = 0) => row(sequence, { type: "text", text: `t${sequence}${"x".repeat(size)}` });
 
 describe("readChatEventsAfterSequence", () => {
+  it("isolates child rows across file-backed subscriptions while preserving physical cursors", async () => {
+    const hidden = (seq: number) => row(seq, { type: "text", text: "private" }, { provenance: { targetKind: "codex_subagent" } });
+    const prefix = text(1) + hidden(2);
+    const content = prefix + text(3) + hidden(4);
+    fs.writeFileSync(file, content);
+    const args = { transcriptPath: file, sessionId: SESSION, maxBytes: 4096 };
+    for (const chatLogV2 of [false, true]) {
+      const snapshot = await readFileBackedChatSnapshot({ ...args, chatLogV2, logger: { warn: () => {} }, logPrefix: "test" });
+      expect(snapshot.events.map((event) => event.sequence)).toEqual([1, 3]);
+    }
+    const end = Buffer.byteLength(content);
+    for (const beforeSequence of [null, 5]) {
+      const page = await readSubscribedTranscriptHistoryPage({ ...args, beforeOffset: end, beforeSequence });
+      expect(page.events.map((event) => event.sequence)).toEqual([1, 3]);
+      expect(page.envelopeStartOffsets).toEqual([0, Buffer.byteLength(prefix)]);
+    }
+    const live = await readChatTranscriptEventsSince(file, Buffer.byteLength(text(1)), null);
+    expect(live.events.map((event) => event.sequence)).toEqual([3]);
+    expect(live.nextOffset).toBe(end);
+    expect(await readChatEventsAfterSequence({ ...args, sinceSequence: 3 })).toMatchObject({ status: "ok", events: [], maxSequence: 4 });
+
+    const oversized = text(1) + row(2, { type: "text", text: "x".repeat(128_000) }, { provenance: { targetKind: "codex_subagent" } });
+    fs.writeFileSync(file, oversized);
+    for (const chatLogV2 of [false, true]) {
+      const snapshot = await readFileBackedChatSnapshot({ ...args, chatLogV2, logger: { warn: () => {} }, logPrefix: "test" });
+      expect(snapshot.events.map((event) => event.sequence)).toEqual([1]);
+      expect(snapshot.transcriptSize).toBe(Buffer.byteLength(oversized));
+      expect(snapshot.tailStartOffset).toBe(0);
+    }
+    // A private suffix longer than a request can scan still yields a usable
+    // byte cursor. Following it must reach the parent without leaking a row.
+    const deep = text(1) + oversized.slice(text(1).length).repeat(4);
+    fs.writeFileSync(file, deep);
+    let cursor = Buffer.byteLength(deep);
+    const visible: number[] = [];
+    for (let step = 0; step < 5 && cursor > 0; step++) {
+      const page = await readSubscribedTranscriptHistoryPage({ ...args, beforeOffset: cursor, beforeSequence: null });
+      if (!step) expect(page).toMatchObject({ events: [], hasMore: true });
+      expect(page.startOffset).toBeLessThan(cursor);
+      cursor = page.startOffset;
+      visible.push(...page.events.map((event) => event.sequence!));
+    }
+    expect(visible).toEqual([1]);
+
+    fs.writeFileSync(file, oversized.slice(text(1).length));
+    for (const chatLogV2 of [false, true]) {
+      const empty = await readFileBackedChatSnapshot({ ...args, chatLogV2, logger: { warn: () => {} }, logPrefix: "test" });
+      expect(empty).toMatchObject({ events: [], tailStartOffset: 0, truncated: false, hasOlderHistory: false });
+    }
+  });
+
   it("returns every persisted event after the client's last sequence, in order, skipping unsequenced rows", async () => {
     fs.writeFileSync(file, [
       text(1), text(2), text(3),

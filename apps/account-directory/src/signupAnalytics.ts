@@ -472,7 +472,10 @@ export async function handleSignupAnalyticsRequest(
     // After the promo step. A failed write asks Clerk to deliver again, like the steps above; the outbox key keeps
     // the report to one.
     try {
-      await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, signupClientIp(payload), signupUserAgent(payload), createdAtMs);
+      // One-step sign-in made this account from here (Clerk's Backend API), so the request Clerk saw was this
+      // Worker's own: its address and user agent are not the person's.
+      const madeHere = trustedSignupMethod(payload.data?.private_metadata) !== null;
+      await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, madeHere ? null : signupClientIp(payload), madeHere ? null : signupUserAgent(payload), createdAtMs);
     } catch (error) {
       reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
       return json(502, { error: "gravity_report_failed" });

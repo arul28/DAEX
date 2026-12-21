@@ -1,0 +1,50 @@
+name: iOS cache warm
+
+# Keeps main's SwiftPM (`spm-v1-*`) and DerivedData (`ios-dd-v2-*`) caches warm
+# without running ADETests, so opt-in `ios-ci` PR builds stay incremental and
+# GitHub's 7-day cache TTL never wipes them between iOS merges.
+#
+# Never cancels an in-progress warmer (`cancel-in-progress: false`), because
+# cancelling midway leaves main with no saved cache at all.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/ios/**
+      - .github/actions/ios-build-test/**
+      - scripts/ci/ios-*
+  schedule:
+    # Twice weekly (Monday & Thursday 06:17 UTC) so GitHub's 7-day cache
+    # eviction never expires spm-v1-* or ios-dd-v2-* on main.
+    - cron: "17 6 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-cache-warm
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    runs-on: xcode-27
+    # Build-only warm (`run-tests: false`): cold compile is ~13 min on xcode-27
+    # (the 35-60 min budget on test jobs covers simulator boot + ADETests).
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      # Deletes the cache entries that this run's save replaces.
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build and warm caches
+        uses: ./.github/actions/ios-build-test
+        with:
+          save-caches: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          run-tests: "false"
+          github-token: ${{ github.token }}

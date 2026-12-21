@@ -92,7 +92,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     status = preview.status
     stream.contentPixelSize = CGSize(width: 1206, height: 2622)
     stream.health.frameDecoded(at: Date())
-    stream.speed = preview.speed
+    stream.speedStore.update(preview.speed)
     mode = preview.mode
   }
   #endif
@@ -243,7 +243,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     guard let syncService, syncService.supportsAppleDeviceStatus(laneId: laneId) else { return }
     guard let next = try? await syncService.fetchAppleDeviceStatus(laneId: laneId) else { return }
     let previousUdid = status?.device?.udid
-    status = next
+    if status != next { status = next }
     let booted = appleDeviceIsBooted(next)
     // A pose belongs to the device it came from: another one (perhaps rigid)
     // must not be drawn or folded a Duo's way until its own stream says so.
@@ -266,7 +266,7 @@ final class AppleDeviceViewerModel: ObservableObject {
       endControl(notice: "\(owner) took the simulator. You're watching.")
     }
     // Down with no live picture: present the clean Start placeholder.
-    if !booted, next.device != nil, health.phase != .streaming, stream.started {
+    if !deviceOff, !booted, next.device != nil, health.phase != .streaming, stream.started {
       deviceOff = true
     }
     // It booted (from this phone's Start or on the Mac): connect immediately.

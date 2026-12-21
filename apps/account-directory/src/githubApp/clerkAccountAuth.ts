@@ -1,3 +1,4 @@
+import { decodeGravityAttribution } from "../../../desktop/src/shared/gravityAttribution";
 import { CLERK_USERS_URL } from "../cloud/email";
 import { logGithubApp } from "../logging";
 import type { GithubAppEnv } from "./grants";
@@ -27,7 +28,7 @@ type ClerkMatchedUser = {
   lockedOrBanned: boolean;
 };
 
-const SIGNUP_META_SLUG_FIELDS: readonly [keyof Omit<GithubAppSignupMeta, "anonId">, string][] = [
+const SIGNUP_META_SLUG_FIELDS: readonly [keyof Omit<GithubAppSignupMeta, "anonId" | "gravity" | "gravityMeasure">, string][] = [
   ["surface", "daex_signup_surface"],
   ["source", "daex_signup_source"],
   ["entry", "daex_signup_entry"],
@@ -112,6 +113,8 @@ export function sanitizeSignupMeta(raw: unknown): GithubAppSignupMeta | null {
   if (typeof record.anonId === "string" && ANON_ID.test(record.anonId.trim())) {
     out.anonId = record.anonId.trim();
   }
+  if (typeof record.gravity === "string" && decodeGravityAttribution(record.gravity, Date.now())) out.gravity = record.gravity;
+  if (record.gravityMeasure === true) out.gravityMeasure = true;
   return Object.keys(out).length > 0 ? out : null;
 }
 
@@ -123,6 +126,9 @@ function clerkUnsafeMetadata(meta: GithubAppSignupMeta | null): Record<string, s
     if (value) out[clerkKey] = value;
   }
   if (meta.anonId) out.daex_signup_anon_id = meta.anonId;
+  // Read by the Clerk webhook (`reportGravitySignup`), which checks both again.
+  if (meta.gravity) out.daex_gr = meta.gravity;
+  if (meta.gravityMeasure) out.daex_gm = "1";
   return Object.keys(out).length > 0 ? out : undefined;
 }
 

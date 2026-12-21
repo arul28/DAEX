@@ -146,7 +146,10 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   restarting (`brainRestartLoop.ts`), a brain freeze with a named cause
   (`brainStallProfiler.ts`), the first `runtime-failed` health transition per
   provider and kind (`providerRuntimeHealth.ts`), DAEX Cloud server failures
-  (`reportCloudFailure`, `apps/account-directory/src/cloud/store.ts`), failures
+  (`reportCloudFailure`, `apps/account-directory/src/cloud/store.ts`; an outage
+  that ends by itself is only a log line until it lasts: three failed cron
+  ticks in a row (`readForTick`), or five failures close together, then one
+  event each 30 minutes (`reportOutage`: Gravity, GitHub's sign-in limit)), failures
   of the new-device sign-in email the account server sends itself
   (`cloud.new_device_email_*`, `apps/account-directory/src/newDeviceEmail.ts`;
   it never sends the address or the device), Traffic Cop failures
@@ -763,7 +766,13 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
   events so recordings link to events; `$session_id` is omitted whenever replay is
   off or opted out, and cleared immediately on opt-out or sign-out.
 - iOS (`apps/ios/ADE/Services/SessionReplay.swift`, main app only) records
-  screenshot-based replay with every text, input and image masked.
+  screenshot-based replay with every text, input and image masked. It records
+  only while the app is active: recording stops inside `willResignActive` and
+  resumes on `didBecomeActive`, because SwiftUI traps when a late frame is drawn
+  in the background. One `/flags` answer serves 30 minutes of activations.
+- To stop replay on iOS only, create the flag `session-replay-ios-disabled` as
+  true. An iPhone reads it at its next activation once its last answer is
+  30 minutes old, or at the next launch. An absent or false flag changes nothing.
 - The marketing site (`marketingReplay.ts`) keeps public page text and records
   heatmaps while its analytics preference is on.
 - DAEX's own people are never recorded: the flag `session-replay-real-users` is

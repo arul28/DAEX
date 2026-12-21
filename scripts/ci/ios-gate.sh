@@ -34,7 +34,7 @@ set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CI_FILE=".github/workflows/ci.yml"
 IOS_JOBS="ios-gate test-ios"
-IOS_PATHS='^(apps/ios/|apps/desktop/src/shared/__fixtures__/|apps/desktop/src/shared/attention/[^/]+\.cases\.json$|\.github/actions/ios-|\.github/workflows/ios-main\.yml$|scripts/ci/(changed-files\.sh|ios-))'
+IOS_PATHS='^(apps/ios/|apps/desktop/src/shared/__fixtures__/|apps/desktop/src/shared/attention/[^/]+\.cases\.json$|\.github/actions/ios-|\.github/workflows/ios-(main|label|cache-warm)\.yml$|scripts/ci/(changed-files\.sh|ios-))'
 YAML_ANCHOR_OR_ALIAS='[:-][[:space:]]+[&*][A-Za-z0-9_-]+'
 
 decide() {

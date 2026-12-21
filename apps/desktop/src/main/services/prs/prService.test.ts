@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createPrChatWatchStore } from "./prChatWatchStore";
 import { createPrWatchService } from "./prWatchService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 
@@ -3058,6 +3059,8 @@ describe("prService.refresh", () => {
       id: "pr-ok",
       githubPrNumber: 90,
       title: "Fresh #90",
+      // PR Watch sees a push by it.
+      headSha: "sha-90",
     }));
     expect(logger.warn).toHaveBeenCalledWith("prs.refresh_failed", {
       prId: "pr-bad",
@@ -3243,6 +3246,44 @@ describe("prService.getChecks", () => {
     // the account's entire hourly quota. A total failure must be visible.
     const { service } = buildChecksService({ status: true, checkRuns: true });
     await expect(service.getChecks("pr-checks")).rejects.toThrow(/HTTP 50\d/);
+  });
+
+  it("reads the head's checks over GraphQL when REST is out of its own quota, and not when a limit covers both", async () => {
+    let refusal = "API rate limit exceeded for user ID 1.";
+    const graphqlCalls: unknown[] = [];
+    const githubService = makeGithubService({
+      apiRequest: vi.fn(async (args: { path: string }) => {
+        if (args.path !== "/graphql") throw new GitHubRateLimitError(refusal, null);
+        graphqlCalls.push(args);
+        const run = (databaseId: number, runNumber: number, conclusion: string) => ({
+          __typename: "CheckRun", databaseId, name: "unit", status: "COMPLETED", conclusion, detailsUrl: `https://ci.test/${databaseId}`,
+          startedAt: "2026-12-20T00:00:00Z", completedAt: "2026-12-20T00:01:00Z",
+          checkSuite: { databaseId, app: { slug: "github-actions" }, workflowRun: { runNumber, event: "pull_request", workflow: { databaseId: 7 } } },
+        });
+        return { data: { data: { repository: { pullRequest: { baseRefName: "main", commits: { nodes: [{ commit: { oid: "head-sha", statusCheckRollup: { contexts: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            run(1, 10, "CANCELLED"), run(2, 11, "SUCCESS"),
+            { __typename: "StatusContext", context: "deploy", state: "PENDING", targetUrl: "https://deploy.test", createdAt: "2026-12-20T00:00:00Z" },
+            { __typename: "StatusContext", context: "never-reported", state: "EXPECTED", targetUrl: null, createdAt: null },
+          ],
+        } } } }] } } } } } };
+      }),
+    });
+    const row = makePrRow({ id: "pr-checks", github_pr_number: 90 });
+    const db = makeMockDb();
+    db.get.mockImplementation((sql: string, params: unknown[]) => (String(sql).includes("from pull_requests") && params[0] === row.id ? row : null));
+    db.all.mockImplementation(() => []);
+    const { service } = buildService({ db, githubService });
+    // The cancelled run a newer run of the same workflow replaced is not a failure.
+    expect((await service.getChecks("pr-checks")).map(({ name, status, conclusion, detailsUrl, appSlug }) => ({ name, status, conclusion, detailsUrl, appSlug }))).toEqual([
+      { name: "unit", status: "completed", conclusion: "success", detailsUrl: "https://ci.test/2", appSlug: "github-actions" },
+      { name: "deploy", status: "in_progress", conclusion: null, detailsUrl: "https://deploy.test", appSlug: "commit_status" },
+    ]);
+    refusal = "You have exceeded a secondary rate limit.";
+    const asked = graphqlCalls.length;
+    await expect(service.getChecks("pr-checks")).rejects.toThrow(/secondary rate limit/);
+    expect(graphqlCalls).toHaveLength(asked);
   });
 
 });
@@ -5843,7 +5884,8 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
             refreshing.resolve();
             return delayed.promise;
           },
-          getChecks: async () => [], getComments: async () => [comment, inline],
+          getHeadChecks: async () => ({ headSha: null, checks: [], complete: true, source: "rest", mergeConflicts: null }), readComments: async () => ({ comments: [comment, inline], complete: true }),
+          getReviewThreadStates: async () => [],
           getReviews: async () => [{ reviewer: "daex", reviewerAvatarUrl: null, state: "commented", body: null, submittedAt: posted }],
         },
         messageSession, emitPrEvent: () => {},
@@ -5890,6 +5932,137 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
       const stopped = await service.setChatWatch({ prId: ghId, sessionId: "chat-1", mode: null });
       expect(stopped).toMatchObject({ prId: "pr-77", status: "stopped" });
       expect(await service.getChatWatches({ sessionId: "chat-1" })).toEqual([]);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PR Watch news that waited for a busy chat", () => {
+  it.each(["watch", "ship"] as const)("%s: tells only what is still true when the turn ends", async (mode) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-pr-held-news-"));
+    const db = await openFreshKvDb(path.join(tmpDir, "ade.db"), makeLogger() as never);
+    try {
+      db.run(
+        "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('proj-1', ?, 'widgets', 'main', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')",
+        [tmpDir],
+      );
+      const store = createPrChatWatchStore({ db, projectId: "proj-1", logger: makeLogger() as never });
+      let now = Date.parse(store.arm({ prId: "pr-9", sessionId: "chat-1", mode, armedBy: "agent", headSha: "head-1" }).startedAt);
+
+      const pr: Record<string, unknown> = {
+        id: "pr-9", githubPrNumber: 9, githubUrl: "https://github.com/acme/widgets/pull/9", title: "Widgets", laneId: "lane-1",
+        repoOwner: "acme", repoName: "widgets", state: "open", baseBranch: "main", headBranch: "feat", headSha: "head-1", checksStatus: "failing", mergeConflicts: true,
+      };
+      const check = (name: string, conclusion: string) => ({ name, status: "completed", conclusion, detailsUrl: null, startedAt: null, completedAt: null, appSlug: "github-actions" });
+      let checks = [check("unit", "failure"), check("lint", "failure")];
+      const inline = (id: string, author: string, authorIsBot: boolean) => ({
+        id: `review:${id}`, author, authorIsBot, authorAvatarUrl: null, source: "review", body: `Finding ${id}`,
+        createdAt: new Date(now + 1000).toISOString(), updatedAt: new Date(now + 1000).toISOString(), path: "a.ts", line: 1, url: null,
+      });
+      let comments = [
+        inline("open", "coderabbitai", true), inline("resolved", "coderabbitai", true), inline("moved", "coderabbitai", true),
+        inline("handled", "coderabbitai", true), inline("deleted", "coderabbitai", true), inline("person-moved", "teammate", false),
+      ];
+      let threads: Array<{ isResolved: boolean; isOutdated: boolean; commentNodeIds: string[] }> = [];
+      let checksHead = "head-1";
+      let githubDown = false;
+      let commentsDown = false;
+      let busy = true;
+      // Each wake's rows, as the chat's card shows them.
+      const told: string[][] = [];
+      const watcher = createPrWatchService({
+        logger: makeLogger() as never,
+        sessionService: { get: () => ({ toolType: "claude-chat" }) },
+        getChatLiveness: async () => ({ status: busy ? "active" : "idle" }),
+        prService: {
+          chatWatchStore: store,
+          listAll: () => [{ ...pr }] as never,
+          refresh: async () => [{ ...pr }] as never,
+          getHeadChecks: async () => {
+            if (githubDown) throw new Error("GitHub is down");
+            return { headSha: checksHead, checks: checks as never, complete: true, source: "rest", mergeConflicts: null };
+          },
+          readComments: async () => {
+            if (githubDown || commentsDown) throw new Error("GitHub is down");
+            return { comments: comments as never, complete: true };
+          },
+          getReviews: async () => [],
+          getReviewThreadStates: async () => threads,
+          getMergeQueueRemoval: async () => {
+            if (githubDown) throw new Error("GitHub is down");
+            return { id: "q1", createdAt: new Date(now).toISOString(), reason: "manual" };
+          },
+        },
+        messageSession: async (args) => {
+          const { card } = args.metadata!.prWatchWake as { card: { rows: Array<{ text: string; detail?: string | null }> } };
+          told.push(card.rows.map((row) => row.detail ?? row.text).sort());
+        },
+        emitPrEvent: () => {},
+        now: () => now,
+      });
+      const pass = async () => { now += 60_000; await watcher.evaluate({ force: true }); };
+      try {
+        await pass();
+        expect(told).toEqual([]);
+
+        // The agent's own turn fixes most of it before it ends.
+        Object.assign(pr, { mergeConflicts: false });
+        checks = [check("unit", "success"), check("lint", "failure")];
+        comments = comments.filter((comment) => comment.id !== "review:deleted").map((comment) => comment.id === "review:handled"
+          ? { ...comment, body: `${comment.body}\n\n✅ Addressed in commit abc1234`, updatedAt: new Date(now + 1000).toISOString() }
+          : comment);
+        threads = [
+          { isResolved: true, isOutdated: false, commentNodeIds: ["resolved"] },
+          { isResolved: false, isOutdated: true, commentNodeIds: ["moved"] },
+          { isResolved: false, isOutdated: true, commentNodeIds: ["person-moved"] },
+        ];
+        busy = false;
+        githubDown = true;
+        await pass();
+        // What GitHub can't confirm waits, and a resting Cloud computer stays awake for it.
+        expect(told).toEqual([]);
+        expect(watcher.nextDeadlineAt()).toBe(now + 60_000);
+        githubDown = false;
+        await pass();
+        expect(told).toEqual([["Finding open", "Finding person-moved", "lint", "someone removed it by hand"]]);
+        expect(watcher.nextDeadlineAt()).toBeNull();
+        await pass();
+        expect(told).toHaveLength(1);
+
+        // Fixed is not forgotten: the same check failing again is news.
+        checks = [check("unit", "failure"), check("lint", "failure")];
+        await pass();
+        expect(told.slice(1)).toEqual([["unit"]]);
+
+        // A push the PR row shows only after its checks do, with an outage between:
+        // its failures are told once, and the old commit's "passing" never.
+        Object.assign(pr, { checksStatus: "passing" });
+        checksHead = "head-2";
+        await pass();
+        githubDown = true;
+        await pass();
+        githubDown = false;
+        now += 15 * 60_000;
+        await pass();
+        Object.assign(pr, { headSha: "head-2", checksStatus: "failing" });
+        await pass();
+        expect(told.slice(2)).toEqual([["lint", "unit"]]);
+
+        // Green, with a comment GitHub won't hand over yet: Ship must not say only "passed".
+        checks = [check("unit", "success"), check("lint", "success")];
+        pr.checksStatus = "passing";
+        comments = [...comments, inline("late", "coderabbitai", true)];
+        commentsDown = true;
+        await pass();
+        expect(told.slice(3)).toEqual(mode === "watch" ? [["All required checks passed"]] : []);
+        commentsDown = false;
+        await pass();
+        expect(told.slice(3).flat().sort()).toEqual(["All required checks passed", "Finding late"]);
+      } finally {
+        watcher.dispose();
+      }
     } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

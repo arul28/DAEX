@@ -32,23 +32,23 @@ function makeSession(sessionId: string): { dir: string; db: TestDatabase } {
   tempDirs.push(dir);
   fs.mkdirSync(path.join(dir, "conversations"), { recursive: true });
   const db = new DatabaseSync(path.join(dir, "conversations", `${sessionId}.db`));
-  db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)");
+  db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)");
   return { dir, db };
 }
 
-function addStep(db: TestDatabase, index: number, type: number, text = ""): void {
-  db.prepare("INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)")
-    .run(index, type, new TextEncoder().encode(text));
+function addStep(db: TestDatabase, index: number, type: number, text = "", status = DONE): void {
+  db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)")
+    .run(index, type, status, new TextEncoder().encode(text));
 }
 
 /** Takes the check before the turn, then adds the turn's steps and reads the outcome. */
-async function outcomeFor(steps: Array<[type: number, text: string]>) {
+async function outcomeFor(steps: Array<[type: number, text: string, status?: number]>) {
   const sessionId = crypto.randomUUID();
   const { dir, db } = makeSession(sessionId);
   try {
     addStep(db, 0, 14, "user turn");
     const check = await watchAntigravityTurnOutcome({ sessionId }, dir);
-    steps.forEach(([type, text], index) => addStep(db, index + 1, type, text));
+    steps.forEach(([type, text, status], index) => addStep(db, index + 1, type, text, status));
     return await check({ stopReason: "end_turn" });
   } finally {
     db.close();
@@ -60,6 +60,10 @@ async function outcomeFor(steps: Array<[type: number, text: string]>) {
 
 const PLANNER = 15;
 const ERROR = 17;
+const TOOL_CALL = 132;
+const DONE = 3;
+const FAILED = 7;
+const EMPTY = "Agent execution terminated due to error.\nmodel output must contain either output text or tool calls, these cannot both be empty, please try again";
 
 describe("antigravityTurnOutcome", () => {
   it("resumes a 404 that arrives after the model answered, in the Go form", async () => {
@@ -152,6 +156,19 @@ describe("antigravityTurnOutcome", () => {
     const failure = await outcomeFor([[PLANNER, "Working."], [ERROR, error]]);
 
     expect(failure).toMatchObject({ kind: "usage_limit", message: "You have reached your Antigravity quota for this period.", retryable: true });
+  });
+
+  it("ends a turn cleanly when the model says nothing after a finished tool call, and fails any other empty answer", async () => {
+    expect(await outcomeFor([[PLANNER, ""], [TOOL_CALL, "noReply"], [ERROR, EMPTY], [ERROR, EMPTY]])).toBeNull();
+
+    for (const steps of [
+      [[ERROR, EMPTY]],
+      [[PLANNER, "I will look."], [ERROR, EMPTY]],
+      [[TOOL_CALL, "read_file", FAILED], [ERROR, EMPTY]],
+      [[TOOL_CALL, "noReply"], [ERROR, "Error 500, Message: Internal error., Status: INTERNAL"], [ERROR, EMPTY]],
+    ] as Array<Array<[number, string, number?]>>) {
+      expect(await outcomeFor(steps)).toMatchObject({ kind: "provider_error" });
+    }
   });
 
   it("keeps an unparseable error generic and non-retryable", async () => {

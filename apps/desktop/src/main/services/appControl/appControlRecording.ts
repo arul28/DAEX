@@ -481,7 +481,11 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
       return refuse(laneId, "screencast", new AppControlRecordingError(
         APP_CONTROL_RECORDING_NEEDS_DESKTOP_CODE,
         `Recording App Control on this machine needs the ${BRAND.NAME} desktop app open on this machine. `
-          + `Open ${BRAND.NAME} here, then start the recording again.`,
+          + `Open ${BRAND.NAME} here, then start the recording again.`
+          // A Linux machine with no display (a cloud computer, a server) runs the app on the lane's screen.
+          + (platform === "linux"
+            ? ` If the app runs on this lane's own screen, record that screen instead: ${BRAND.CLI} screen record start --caption "<what it shows>" --text, then ${BRAND.CLI} screen record stop --text.`
+            : ""),
       ), args.chatSessionId);
     }
     const key = appControlRecordingKey(laneId);

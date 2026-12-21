@@ -1060,6 +1060,23 @@ export function webGravityAttribution(): string | null {
 }
 
 /**
+ * This page's address for the person's real browser ("Open in Chrome", "Copy
+ * link" in an in-app browser, which has its own storage): the kept ad click
+ * was taken off the address bar when it arrived, so it goes along again, under
+ * the same consent, Global Privacy Control and region checks. A browser that
+ * may not measure passes its "no" instead, as daex.dev's links do. The other
+ * browser checks its own consent and region before it keeps the click. Never
+ * `?daex_gt=`: only a link daex.dev made lifts an earlier "no".
+ */
+export function webBrowserHandoffHref(): string {
+  const url = new URL(window.location.href);
+  const gravity = webGravityAttribution();
+  if (gravity) url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, gravity);
+  else if (!gravityAllowed()) url.searchParams.set(GRAVITY_MEASURE_PARAM, "0");
+  return url.href;
+}
+
+/**
  * Asks this origin's `/_r` (`public/_worker.js`) once per browser session
  * whether the visitor is in the US or Canada, the only places DAEX reports a
  * sign-up to Gravity without an ad click. Production on DAEX's own web origin

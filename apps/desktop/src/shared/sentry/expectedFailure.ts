@@ -123,6 +123,10 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /The project database is no longer available at its original location/,
   /\bproject_data_missing: /,
   /\bProject folder not found: /,
+  /\bProject root is not a directory: /,
+  // Older hosts and Electron IPC can lose the typed stale-turn refusal.
+  /\bThis stalled Codex turn is no longer active\.$/,
+  /\bThis recovery turn does not belong to the active chat session\.$/,
   // A Mac with the Command Line Tools but no Xcode.
   SIMCTL_MISSING,
   // The machine itself is out of processes or disk.

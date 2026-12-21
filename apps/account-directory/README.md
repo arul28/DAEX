@@ -1607,7 +1607,7 @@ and the client secret never leave the Worker.
 | `POST /github/app/sign-in` | desktop, CLI, web, phone | Starts a connect and returns the GitHub URL and its `connectMode` (below). 10 per account per 10 minutes. |
 | `POST /github/app/auth/start` | web, phone (unauthenticated) | Starts 1-step "Continue with GitHub" (`src/githubApp/accountAuthRoutes.ts`): creates a `flow_kind = 'account_auth'` row, returns `authorizeUrl` (`install` or `authorize` mode) + `redeemSecret`. Requires a trusted web `returnTo` or iOS scheme; IP rate-limited. |
 | `POST /github/app/auth/redeem` | web, phone (unauthenticated) | Atomically claims a confirmed `account_auth` row matching both `redeemSecret` and the callback's one-time `callbackCode`, resolves/creates the Clerk account (`src/githubApp/clerkAccountAuth.ts`, blocking 2FA bypass and locked accounts), mints a single-use Clerk sign-in ticket, saves the `github_app_grants` row, and returns the ticket. IP rate-limited. |
-| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 60 minutes), exchanges the code. For `connect`, asks the person to confirm (`POST`, 10 minutes) unless the GitHub user is Clerk-verified for the account. For `account_auth`, seals the GitHub tokens under `status = 'confirming'` (cleaned up by cron if abandoned) and redirects ONLY to the verified client target with a one-time `code` (`callbackCode`). Desktop and CLI get a page; the phone gets `ade://github/connected?...` or `ade://github/auth?...`; the web gets its `returnTo` with `githubSignIn`/`githubAuth`, `status`, `setup`, and (for `account_auth`) `code`. |
+| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 60 minutes; a GitHub limit gives it back, below), exchanges the code. For `connect`, asks the person to confirm (`POST`, 10 minutes) unless the GitHub user is Clerk-verified for the account. For `account_auth`, seals the GitHub tokens under `status = 'confirming'` (cleaned up by cron if abandoned) and redirects ONLY to the verified client target with a one-time `code` (`callbackCode`). Desktop and CLI get a page; the phone gets `ade://github/connected?...` or `ade://github/auth?...`; the web gets its `returnTo` with `githubSignIn`/`githubAuth`, `status`, `setup`, and (for `account_auth`) `code`. |
 | `GET /github/app/sign-in/:id` | the client that started it | `pending`, `done`, `failed` or `expired`, with `setupAction` and `connectMode`. Another account gets 404. |
 | `POST /github/app/token` | every signed-in client | The access token and `useForSec`. Renews it when due. 120 per account per hour. |
 | `GET /github/app/status` | every signed-in client | Connected or not, the state, and the GitHub login. No token. |
@@ -1659,7 +1659,17 @@ Which GitHub page a connect opens (`connectMode`):
 - Each step is one server-side `ade_github_app_connect` (`started`,
   `returned`, `connected`; `connect_mode`, `status`, `setup_action`). A failed
   callback is a Sentry warning tagged with its kind, client, connect mode and
-  setup action, never a code, state or token.
+  setup action, never a code, state or token. A person who presses Cancel, at
+  GitHub or on the confirm page, is only logged (`sign_in_cancelled`).
+- GitHub can limit the code exchange (429), since every Worker shares its
+  addresses. A wait of up to 5 s is waited out in the callback, then the code
+  is exchanged once more. For a longer one, or a second 429, the sign-in goes
+  back to `pending` and every client's browser gets a "GitHub is temporarily
+  busy" page. Its Try again button loads the same address, so the state and
+  GitHub's unused code (good for 10 minutes) finish the sign-in. A wait of over
+  9 minutes, or more than 10 tries, ends the sign-in as failed. Each wait is
+  logged (`sign_in_waits_for_github`); Sentry hears of five sign-ins that had to
+  wait within an hour, at most once every 30 minutes.
 
 Renewal with one writer:
 

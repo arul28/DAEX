@@ -3265,6 +3265,7 @@ function parseAgentChatRecoverTurnArgs(value: Record<string, unknown>): AgentCha
   return {
     sessionId: requireString(value.sessionId, "chat.recoverTurn requires sessionId."),
     turnId: requireString(value.turnId, "chat.recoverTurn requires turnId."),
+    ...(typeof value.provider === "string" && value.provider.trim() ? { provider: value.provider.trim() } : {}),
     action,
   };
 }

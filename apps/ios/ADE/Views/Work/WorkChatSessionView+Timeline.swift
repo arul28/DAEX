@@ -760,6 +760,8 @@ extension WorkChatSessionView {
         card: card,
         sessionId: card.recoverySessionId ?? session.id,
         enabled: isLive,
+        hostTurnId: chatSummaryContext.currentTurnId,
+        hostProvider: chatSummaryContext.provider,
         // The chat's own model, when the card is about this chat's provider
         // (a subagent's mirrored card names its provider instead).
         modelLabel: workTurnHealthModelLabel(card: card, chat: chatSummaryContext, sessionId: session.id),

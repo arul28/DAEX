@@ -8,7 +8,7 @@ import {
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { ADE_DEEPLINK_SCHEME, buildDeeplink, isValidRepoRelativePath, type DeeplinkEnvelope, type DeeplinkOwnership } from "../../../shared/deeplinks";
-import { parseAgentChatTranscript } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../../shared/chatTranscript";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import type { LaneSummary } from "../../../shared/types/lanes";
 import type { GitBranchSummary, GitCommitSummary } from "../../../shared/types/git";
@@ -1094,7 +1094,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       nextStateObj: SessionSourceState
     ): { cursor: number; docSeq: number } => {
       const current = ctx.getSource();
-      const envelopes = parseAgentChatTranscript(buf.toString("utf8"));
+      const envelopes = parseAgentChatTranscript(buf.toString("utf8")).filter(isParentVisibleTranscriptEnvelope);
       let docSeq = current.docSeq;
       const nextCursor = current.cursor + buf.length;
       const nextState = serializeSessionSourceState(nextStateObj);
@@ -2126,6 +2126,12 @@ export function createSearchService(deps: SearchServiceDeps) {
         backfillComplete = false;
         backfillStarted = false;
         startBackfill();
+      }).catch((error: unknown) => {
+        // A locked stale database must stay closed, but a later drain or
+        // rebuild must be able to open it after the lock is released.
+        logger?.warn("search.rebuild_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
       });
       return { started: true };
     },

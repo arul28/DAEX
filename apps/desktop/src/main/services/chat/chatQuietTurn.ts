@@ -1,5 +1,6 @@
 import type {
   AgentChatEvent,
+  AgentChatEventEnvelope,
   AgentChatRecoverCodexTurnArgs,
   AgentChatRecoverCodexTurnResult,
   AgentChatRecoverTurnArgs,
@@ -7,6 +8,7 @@ import type {
   AgentChatTurnRecoveryAction,
 } from "../../../shared/types";
 import { CODEX_RECOVERY_ACTION_BY_TURN_ACTION } from "../../../shared/types";
+import { recoveryHealthKey, STALE_TURN_CODE, turnHealthKey } from "../../../shared/chatTranscript";
 import { BRAND } from "../../../shared/brand";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -26,6 +28,10 @@ import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, ty
  */
 
 type TurnHealthEvent = Extract<AgentChatEvent, { type: "turn_health" }>;
+
+export function staleTurnError(message: string): AdeExpectedError {
+  return Object.assign(new AdeExpectedError(message, "user"), { code: STALE_TURN_CODE });
+}
 
 export type QuietTurnReason =
   | "no_output"
@@ -204,6 +210,55 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     deps.persistChatState(managed);
   };
 
+  const unresolvedCards = (sessionId: string, entries: readonly AgentChatEventEnvelope[]) => {
+    const open = new Map<string, TurnHealthEvent>();
+    for (const { event } of entries) {
+      if (event.type === "turn_health" && event.supportedActions?.length) {
+        open.set(turnHealthKey(event, sessionId), event);
+      } else if ((event.type === "turn_recovery" || event.type === "codex_turn_recovery")
+        && event.state === "recovered" && event.action !== "resume_turn") {
+        const key = recoveryHealthKey(event, sessionId, open.values());
+        if (key) open.delete(key);
+      }
+    }
+    return open;
+  };
+
+  // A restart loses the watchdog's posted set, but both copies of a quiet
+  // card survive. Repair each transcript independently on load: never open or
+  // write into another chat just because its id appears in this transcript.
+  const reconcilePersistedCards = (
+    managed: TManaged,
+    entries: readonly AgentChatEventEnvelope[],
+    mayReconcile: (sessionId: string) => boolean,
+  ): void => {
+    const sessionId = managed.session.id;
+    const open = unresolvedCards(sessionId, entries);
+    if (!open.size || !mayReconcile(sessionId)) return;
+    for (const card of open.values()) {
+      const sourceSessionId = card.sourceSessionId?.trim() || sessionId;
+      if (sourceSessionId !== sessionId && !mayReconcile(sourceSessionId)) continue;
+      const owner = deps.getManaged(sourceSessionId);
+      if (owner && !owner.deleted && owner.session.provider === card.provider && deps.turnRunning(owner)) {
+        const watch = watchdog.get(sourceSessionId);
+        if (!watch || watch.turnId === card.turnId) continue;
+      }
+      if (recoveriesInFlight.has(`${sourceSessionId}:${card.turnId}`)) continue;
+      deps.emitChatEvent(managed, {
+        type: "turn_recovery",
+        sourceSessionId,
+        provider: card.provider,
+        turnId: card.turnId,
+        state: "recovered",
+        automatic: true,
+        action: "wait",
+        at: nowIso(),
+        recoveryCount: card.recoveryCount,
+        message: `${providerDisplayLabel(card.provider, "The agent")}'s turn ended.`,
+      });
+    }
+  };
+
   /** Remember a posted key for this chat; false when it was already posted. */
   const markPosted = (sessionId: string, key: string): boolean => {
     const posted = cardTurnIds.get(sessionId) ?? new Set<string>();
@@ -375,7 +430,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
    */
   const runRecovery = async <T>(sessionId: string, turnId: string, busyMessage: string, run: () => Promise<T>): Promise<T> => {
     const key = `${sessionId}:${turnId}`;
-    if (recoveriesInFlight.has(key)) throw new Error(busyMessage);
+    if (recoveriesInFlight.has(key)) throw new AdeExpectedError(busyMessage, "user");
     recoveriesInFlight.add(key);
     dropCard(sessionId, turnId);
     try {
@@ -421,6 +476,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     const emitTo = (target: TManaged): void => {
       deps.emitChatEvent(target, {
         type: "turn_recovery",
+        sourceSessionId: managed.session.id,
         provider: managed.session.provider,
         turnId: args.turnId,
         action,
@@ -433,6 +489,8 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       if (managed.session.provider !== "codex" || action !== "restart_resume") return;
       deps.emitChatEvent(target, {
         type: "codex_turn_recovery",
+        sourceSessionId: managed.session.id,
+        provider: managed.session.provider,
         turnId: args.turnId,
         action: "restart_resume_thread",
         state: args.state,
@@ -480,14 +538,14 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     { sessionId, turnId, action }: AgentChatRecoverTurnArgs,
   ): Promise<AgentChatRecoverTurnResult> => {
     const normalizedTurnId = turnId.trim();
-    if (!normalizedTurnId) throw new Error("Turn recovery requires a turn id.");
+    if (!normalizedTurnId) throw new AdeExpectedError("Turn recovery requires a turn id.", "user");
     const name = providerDisplayLabel(managed.session.provider, "The agent");
     if (!deps.turnRunning(managed) || watchdog.get(sessionId)?.turnId !== normalizedTurnId) {
       // The turn ended between the prompt and the click: a normal race, not a fault.
-      throw new AdeExpectedError(`This ${name} turn is no longer running.`, "user");
+      throw staleTurnError(`This ${name} turn is no longer running.`);
     }
     if (action !== "wait" && action !== "restart_resume") {
-      throw new Error(`${name} turns offer Restart or Keep waiting.`);
+      throw new AdeExpectedError(`${name} turns offer Restart or Keep waiting.`, "user");
     }
     return await runRecovery(sessionId, normalizedTurnId, `A recovery action is already running for this ${name} turn.`, async () => {
       if (action === "wait") {
@@ -522,6 +580,9 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     managed: TManaged,
     args: AgentChatRecoverTurnArgs,
   ): Promise<AgentChatRecoverTurnResult> => {
+    if (args.provider && args.provider !== managed.session.provider) {
+      throw staleTurnError("This turn belongs to a previous provider.");
+    }
     if (args.action === "resume_turn") {
       if (!deps.resumeTurn) {
         const name = providerDisplayLabel(managed.session.provider, "The agent");
@@ -558,6 +619,8 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   return {
     /** The shared quiet watchdog (`chatQuietWatchdog.ts`), fed from the chat's event stream. */
     watchdog,
+    unresolvedCards,
+    reconcilePersistedCards,
     postCard,
     runRecovery,
     waitAgain,

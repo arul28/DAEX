@@ -52,7 +52,7 @@ import {
   type HostSleepNoticeShape,
 } from "../../../shared/hostSleepNotice";
 import { isLegacyProviderRetryNotice } from "../../../shared/providerRetryPresentation";
-import { isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
+import { recoveryHealthKey, turnHealthKey, isParentVisibleTranscriptEnvelope, isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import {
   dropRedundantSpawnWakeDividers,
   foldSpawnWakeDividers,
@@ -647,7 +647,7 @@ export type TurnHealthRecoveryEvent = Extract<AgentChatEvent, { type: "turn_reco
  * then becomes its own receipt. `supportedActions` on `health` are the only
  * source of its buttons.
  *
- * Row keys: `turn-health:<turnId>:<detectedAt>` (a later silence in the same
+ * Row keys: `turn-health:<owner,provider,turn>:<detectedAt>` (a later silence in the same
  * turn, after the card was answered, gets a row of its own) and
  * `turn-resumable:<turnId>`. A chat has at most one Resume offer: a newer one
  * replaces it, and a withdrawn one goes unless an action already left a
@@ -2909,7 +2909,8 @@ function dropUnansweredQuietCard(
   turnId: string,
 ): void {
   const index = findTurnHealthCardIndex(rows, context, `health:${turnId}`, (card) =>
-    card.turnId === turnId && card.health.type === "turn_health" && (!card.recovery || card.recovery.state === "failed"));
+    card.turnId === turnId && card.health.type === "turn_health"
+    && (card.health.sourceSessionId?.trim() || envelope.sessionId) === envelope.sessionId && (!card.recovery || card.recovery.state === "failed"));
   if (index == null) return;
   const removed = rows[index]?.event;
   removeTurnHealthCardRow(rows, context, index);
@@ -3620,6 +3621,7 @@ export function appendCollapsedChatTranscriptEvent(
 ): void {
   const { event } = envelope;
 
+  if (!isParentVisibleTranscriptEnvelope(envelope)) return;
   // `api_retry` is a live provider-health signal, not durable transcript
   // content. Its compact replacement is emitted on the activity stream.
   if (event.type === "api_retry") return;
@@ -3878,23 +3880,35 @@ export function appendCollapsedChatTranscriptEvent(
     const turnKey = event.turnId.trim();
     // The card the action was taken on shows its progress and becomes its
     // receipt; the Codex alias of a neutral receipt adds nothing to it.
-    const cardIndex = event.type === "turn_recovery"
-      ? findTurnHealthCardIndex(rows, context, event.action === "resume_turn" ? "resumable" : `health:${turnKey}`, (card) =>
-          card.turnId === turnKey && (event.action === "resume_turn") === (card.health.type === "turn_resumable"))
-      : findTurnHealthCardIndex(rows, context, `health:${turnKey}`, (card) => card.turnId === turnKey && card.health.type === "turn_health");
+    const resume = event.action === "resume_turn";
+    const identity = event.sourceSessionId?.trim()
+      ? turnHealthKey(event, envelope.sessionId)
+      : recoveryHealthKey(event, envelope.sessionId, rows.flatMap(({ event: row }) =>
+          row.type === "turn_health_card" && (row.health.type === "turn_resumable") === resume ? [row.health] : []));
+    const cardIndex = identity == null ? null : findTurnHealthCardIndex(
+      rows, context, resume ? "resumable" : `health:${identity}`,
+      (card) => (card.health.type === "turn_resumable") === resume && turnHealthKey(card.health, envelope.sessionId) === identity,
+    );
     if (cardIndex != null) {
       const card = rows[cardIndex]!;
-      if (event.type === "turn_recovery" && card.event.type === "turn_health_card") {
-        rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery: event } };
+      if (card.event.type === "turn_health_card") {
+        if (event.type === "codex_turn_recovery" && card.event.recovery) return;
+        const recovery: TurnHealthRecoveryEvent = event.type === "turn_recovery" ? event : {
+          ...event, type: "turn_recovery", provider: "codex", action: "restart_resume", recoveryCount: 1,
+        };
+        rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery } };
         // A restart that failed while a question waits in its turn: the card
         // would offer Restart on a turn that only waits on the person. It
         // goes; the failure stays in the turn's details.
-        if (event.state === "failed" && card.event.health.type === "turn_health" && context?.openInputItemsByTurn.get(turnKey)?.size) {
+        if (event.state === "failed" && card.event.health.type === "turn_health"
+          && (card.event.health.sourceSessionId?.trim() || envelope.sessionId) === envelope.sessionId && context?.openInputItemsByTurn.get(turnKey)?.size) {
           dropUnansweredQuietCard(rows, envelope, rowKey, context, turnKey);
         }
       }
       return;
     }
+    // A mirrored receipt outside its card window is not part of the parent turn.
+    if (event.sourceSessionId?.trim() && event.sourceSessionId.trim() !== envelope.sessionId) return;
     upsertTurnDetailsRow(rows, envelope, rowKey, context, turnKey || null, (details) => (
       // Provider-neutral receipts are canonical when a legacy alias arrives too.
       event.type === "codex_turn_recovery" && details.recovery?.type === "turn_recovery"
@@ -3913,16 +3927,19 @@ export function appendCollapsedChatTranscriptEvent(
     // recover): the open card already says it waits and the chat row says
     // Needs you, so it is not drawn again.
     if (event.reason === "waiting_on_input" && event.supportedActions.length === 0) {
-      dropUnansweredQuietCard(rows, envelope, rowKey, context, event.turnId.trim());
+      if ((event.sourceSessionId?.trim() || envelope.sessionId) === envelope.sessionId) {
+        dropUnansweredQuietCard(rows, envelope, rowKey, context, event.turnId.trim());
+      }
       return;
     }
     const turnKey = event.turnId.trim();
-    const lookup = `health:${turnKey}`;
+    const identity = turnHealthKey(event, envelope.sessionId);
+    const lookup = `health:${identity}`;
     // A card not yet acted on (or whose action failed) takes the newer
     // reading in place; one already settled stays as its receipt, and the
     // new silence gets a card of its own.
     const openIndex = findTurnHealthCardIndex(rows, context, lookup, (card) =>
-      card.turnId === turnKey && card.health.type === "turn_health" && card.recovery?.state !== "recovered");
+      card.health.type === "turn_health" && turnHealthKey(card.health, envelope.sessionId) === identity && card.recovery?.state !== "recovered");
     if (openIndex != null) {
       const card = rows[openIndex]!;
       if (card.event.type === "turn_health_card") {
@@ -3936,7 +3953,7 @@ export function appendCollapsedChatTranscriptEvent(
     }
     context?.stalledRowIndexByTurn.set(lookup, rows.length);
     rows.push({
-      key: `turn-health:${turnKey}:${event.detectedAt}`,
+      key: `turn-health:${identity}:${event.detectedAt}`,
       timestamp: envelope.timestamp,
       event: { type: "turn_health_card", turnId: turnKey, health: event, recovery: null },
     });

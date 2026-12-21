@@ -2,6 +2,7 @@ import type * as PdfjsModule from "pdfjs-dist";
 import type { PDFDocumentProxy, PDFWorker } from "pdfjs-dist";
 import { retryableLoad } from "../../../../lib/retryableLoad";
 import { captureError } from "../../../../../shared/sentry/capture";
+import { attachWorkerErrorHandlers } from "../../../../lib/workerErrors";
 
 /**
  * Lazy pdf.js loader with worker wiring (mirrors the Monaco loader pattern).
@@ -52,11 +53,15 @@ const runtime = retryableLoad(async (): Promise<PdfRuntime> => {
     for (const listener of listeners) listener(failure);
     listeners.clear();
   };
-  worker.addEventListener("error", (event) => {
-    event.preventDefault();
-    fail(event.message ? `The PDF reader stopped: ${event.message}` : "The PDF reader stopped.");
+  attachWorkerErrorHandlers(worker, "The PDF reader", (error, kind) => {
+    fail(
+      kind === "messageerror"
+        ? "The PDF reader sent a reply that could not be read."
+        : error.message
+          ? `The PDF reader stopped: ${error.message}`
+          : "The PDF reader stopped.",
+    );
   });
-  worker.addEventListener("messageerror", () => fail("The PDF reader sent a reply that could not be read."));
   const onWorkerFailed = (listener: (error: Error) => void) => {
     if (failure) {
       listener(failure);

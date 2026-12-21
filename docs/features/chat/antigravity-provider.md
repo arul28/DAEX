@@ -261,6 +261,10 @@ before each prompt and reads only the newest new step after it
   continue.", or a Gemini API spend cap or depleted prepaid credits) fails with
   a usage-limit card in agy's words and no auto-resume, since waiting does not
   fix it.
+- agy refuses a final answer with no text and no tool call. Right after a
+  completed tool call that is how a scout ends a turn on purpose (`noReply`,
+  `react`), so the turn ends clean (`endedEmptyAfterToolCall`). With no
+  completed tool call before it, the turn still fails.
 - Other API errors fail the turn with the agent's message. An unreadable log
   leaves the turn as answered.
 

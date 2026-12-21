@@ -3074,6 +3074,8 @@ export type AgentChatEvent =
     }
   | {
       type: "codex_turn_recovery";
+      sourceSessionId?: string;
+      provider?: string;
       turnId: string;
       action: "restart_resume_thread";
       state: "recovering" | "recovered" | "failed";
@@ -3083,11 +3085,13 @@ export type AgentChatEvent =
     }
   | {
       type: "turn_recovery";
+      sourceSessionId?: string;
       provider: string;
       turnId: string;
       action: AgentChatTurnRecoveryAction;
       state: "recovering" | "recovered" | "failed";
       message: string;
+      /** Automatic recovered wait receipts close a notice without a user action. */
       automatic: boolean;
       at: string;
       recoveryCount: number;
@@ -4064,8 +4068,9 @@ export type AgentChatRuntimeOwnerRef = {
 
 /**
  * Another machine this chat ran commands on (`ade shell start --machine`):
- * the project there and the shells it started. Live only, kept by the chat's
- * own brain; a restart forgets it.
+ * the project there and the shells it started. Kept by the chat's own brain
+ * and saved with the chat, so a restart still knows it; an agent CLI in a
+ * terminal has no saved chat, and its record is live only.
  */
 export type AgentChatRemoteWorkUse = {
   machineKey: string;
@@ -4258,6 +4263,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; null when no turn is running. */
   currentTurnStartedAt?: string | null;
+  /** Live runtime identity for quiet cards whose start is outside the loaded window. */
+  currentTurnId?: string | null;
   /** Other machines this chat ran commands on; see `AgentChatRemoteWorkUse`. */
   remoteWork?: AgentChatRemoteWorkUse[] | null;
   /** The tools this chat uses now (`shared/sessionToolUse.ts`); the header's marks. Absent when none. */
@@ -7172,6 +7179,14 @@ export const CHAT_REACTION_EMOJIS: readonly ChatReactionEmoji[] = [
 export const CTO_REACTION_EMOJIS = ["👍", "👀", "✅", "🎉", "❤️", "😂", "😢"] as const;
 export type CtoReactionEmoji = (typeof CTO_REACTION_EMOJIS)[number];
 
+/**
+ * 👀 promises an answer, so the turn goes on: what the look finds may follow
+ * in words. Every other reaction is the whole answer.
+ */
+export function ctoReactionEndsTurn(emoji: CtoReactionEmoji): boolean {
+  return emoji !== "👀";
+}
+
 export const CTO_REACTION_MEANINGS = Object.fromEntries(
   CTO_REACTION_EMOJIS.map((emoji) => [emoji, CHAT_REACTION_MEANINGS[emoji]]),
 ) as Readonly<Record<CtoReactionEmoji, string>>;
@@ -7991,6 +8006,8 @@ export function isUnsupportedAgentChatRecoveryActionError(error: unknown): boole
 }
 
 export type AgentChatRecoverTurnArgs = {
+  /** Refuse an old card after a provider switch. */
+  provider?: string;
   sessionId: string;
   turnId: string;
   action: AgentChatTurnRecoveryAction;

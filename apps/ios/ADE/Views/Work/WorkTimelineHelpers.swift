@@ -500,6 +500,7 @@ private func combineWorkChatEventSignature(_ event: WorkChatEvent, into hasher: 
     hasher.combine(receipt.automatic)
     hasher.combine(receipt.at)
     combineOptional(receipt.provider, into: &hasher)
+    combineOptional(receipt.sourceSessionId, into: &hasher)
     hasher.combine(receipt.recoveryCount)
     hasher.combine(receipt.providerNeutral)
     combineOptional(turnId, into: &hasher)
@@ -4134,6 +4135,26 @@ private func workResolvedInlineItemIds(from transcript: [WorkChatEnvelope]) -> S
   return ids
 }
 
+// A mirrored child may use the same turn id as its parent or a sibling.
+// Old receipts have no source: only infer it from a single matching owner.
+private struct WorkRecoveryAlias: Hashable {
+  let owner: String
+  let turn: String
+  let resume: Bool
+}
+
+private struct WorkRecoveryKey: Hashable {
+  let owner: String
+  let provider: String
+  let turn: String
+  let resume: Bool
+
+  // Legacy Codex twins cannot identify the neutral row's provider.
+  var alias: WorkRecoveryAlias { WorkRecoveryAlias(owner: owner, turn: turn, resume: resume) }
+
+  var id: String { [owner, provider, turn, resume ? "resume" : "quiet"].joined(separator: "\u{0}") }
+}
+
 func buildWorkEventCards(
   from transcript: [WorkChatEnvelope],
   suppressedItemIds: Set<String> = [],
@@ -4152,7 +4173,15 @@ func buildWorkEventCards(
   // A turn-health card an action already settled (`recovered`) gives way to
   // its receipt; a card the turn raised after that (Keep waiting, then quiet
   // again) is a new one and stays.
-  var lastRecoveredIndexByTurn: [String: Int] = [:]
+  var lastRecoveredIndexByTurn: [WorkRecoveryKey: Int] = [:]
+  var recoveryKeys: [Int: WorkRecoveryKey] = [:]
+  var healthKeys = Set<WorkRecoveryKey>()
+  // Siblings and unrelated events can interleave between a neutral row and
+  // its legacy twin. A health row never suppresses a recovery receipt.
+  var neutralHealth = Set<WorkRecoveryAlias>()
+  var neutralReceipts = Set<WorkRecoveryAlias>()
+  var liveTurnId: String?
+  var endedTurns = terminalDoneTurnIds
   // An open card (a question or an approval) after a quiet card of its turn:
   // the agent is not stuck, so a quiet card nobody acted on goes and its
   // Restart cannot end a turn that only waits on the person (desktop
@@ -4161,7 +4190,7 @@ func buildWorkEventCards(
   var lastOpenCardIndexByTurn: [String: Int] = [:]
   var openItemsByTurn: [String: [(itemId: String, index: Int)]] = [:]
   var resolvedIndexByItemId: [String: Int] = [:]
-  var latestRecoveryByTurn: [String: (index: Int, failed: Bool)] = [:]
+  var latestRecoveryByTurn: [WorkRecoveryKey: (index: Int, failed: Bool)] = [:]
   // The chat's one live Resume offer (`turn_resumable`): a newer offer
   // replaces it, a withdrawal ends it.
   var liveResumableTurnId: String? = nil
@@ -4174,14 +4203,44 @@ func buildWorkEventCards(
        let turnId = normalizedWorkTurnId(turnId) {
       resumeProgressByTurn[turnId] = receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
-    if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
-       receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "recovered",
-       let turnId = normalizedWorkTurnId(turnId) {
-      lastRecoveredIndexByTurn[turnId] = index
-    }
-    if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
-       let turnId = normalizedWorkTurnId(turnId) {
-      latestRecoveryByTurn[turnId] = (index, receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed")
+    switch envelope.event {
+    case .status(let status, _, let turnId):
+      if status == "started", envelope.statusSilentTurn != true {
+        liveTurnId = normalizedWorkTurnId(turnId)
+      } else if let turn = normalizedWorkTurnId(turnId),
+                ["completed", "failed", "interrupted", "cancelled", "canceled", "ended"].contains(status.lowercased()) {
+        endedTurns.insert(turn)
+        if liveTurnId == turn { liveTurnId = nil }
+      }
+    case .codexTurnStalled(_, _, let turnId, let source, let context):
+      guard let turn = normalizedWorkTurnId(turnId) else { break }
+      let owner = normalizedWorkTurnId(source) ?? envelope.sessionId
+      let key = WorkRecoveryKey(owner: owner, provider: context.provider ?? "codex", turn: turn, resume: context.resumableReason != nil)
+      if context.providerNeutral {
+        neutralHealth.insert(key.alias)
+      } else if neutralHealth.contains(key.alias) { break }
+      healthKeys.insert(key)
+      recoveryKeys[index] = key
+    case .codexTurnRecovery(_, let receipt, let turnId):
+      guard let turn = normalizedWorkTurnId(turnId) else { break }
+      let provider = receipt.provider ?? "codex"
+      let resume = receipt.action == "resume_turn"
+      var owner = normalizedWorkTurnId(receipt.sourceSessionId)
+      if owner == nil {
+        let matches = healthKeys.filter { $0.provider == provider && $0.turn == turn && $0.resume == resume }
+        if matches.count > 1 { break }
+        owner = matches.first?.owner
+      }
+      let key = WorkRecoveryKey(owner: owner ?? envelope.sessionId, provider: provider, turn: turn, resume: resume)
+      if receipt.providerNeutral {
+        neutralReceipts.insert(key.alias)
+      } else if neutralReceipts.contains(key.alias) { break }
+      recoveryKeys[index] = key
+      let state = receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if state == "recovered" { lastRecoveredIndexByTurn[key] = index }
+      latestRecoveryByTurn[key] = (index, state == "failed")
+    default:
+      break
     }
     switch envelope.event {
     case .approvalRequest(_, _, let itemId, let turnId), .structuredQuestion(_, _, let itemId, let turnId):
@@ -4268,10 +4327,11 @@ func buildWorkEventCards(
     }
     if case .codexTurnStalled(_, _, let turnId, _, let context) = envelope.event,
        let turnId = normalizedWorkTurnId(turnId) {
-      if let recoveredAt = lastRecoveredIndexByTurn[turnId], recoveredAt > envelopeIndex { continue }
-      if context.resumableReason == nil,
+      guard let key = recoveryKeys[envelopeIndex] else { continue }
+      if let recoveredAt = lastRecoveredIndexByTurn[key], recoveredAt > envelopeIndex { continue }
+      if context.resumableReason == nil, key.owner == envelope.sessionId,
          let openAt = lastOpenCardIndexByTurn[turnId], openAt > envelopeIndex {
-        let latest = latestRecoveryByTurn[turnId]
+        let latest = latestRecoveryByTurn[key]
         let unacted = latest.map { $0.index < envelopeIndex } ?? true
         // A failed restart: before the open card came, or while a question of
         // the turn was open at that moment (its receipt stays as its own row).
@@ -4285,17 +4345,25 @@ func buildWorkEventCards(
       if context.resumableReason != nil, turnId != liveResumableTurnId,
          resumeProgressByTurn[turnId] != "recovering", resumeProgressByTurn[turnId] != "failed" { continue }
     }
+    if case .codexTurnRecovery(_, _, let turn) = envelope.event,
+       normalizedWorkTurnId(turn) != nil, recoveryKeys[envelopeIndex] == nil { continue }
     guard var card = eventCard(
       for: envelope,
       resolutionByItemId: resolutionByItemId,
-      signInRecovered: signInRecoveredIds.contains(envelope.id)
+      signInRecovered: signInRecoveredIds.contains(envelope.id),
+      recoveryKey: recoveryKeys[envelopeIndex]?.id
     ) else { continue }
     card.turnId = card.turnId ?? workTurnId(for: envelope.event)
+    if let key = recoveryKeys[envelopeIndex] {
+      card.recoveryIdentity = key.id
+      card.recoveryMirrored = key.owner != envelope.sessionId
+    }
     if card.kind == "codexRecovery", card.recoveryContext?.resumableReason == nil,
        let turnId = normalizedWorkTurnId(card.recoveryTurnId) {
-      // Its own turn's end, from this transcript; a subagent's turn never
-      // ends here, so its mirrored card keeps its actions.
-      card.recoveryTurnEnded = terminalDoneTurnIds.contains(turnId)
+      // A mirror is informational: only the owning transcript proves a live turn.
+      card.recoveryTurnStarted = liveTurnId == turnId
+      card.recoveryTurnEnded = card.recoveryMirrored || endedTurns.contains(turnId)
+        || (liveTurnId != nil && liveTurnId != turnId)
     }
     if let existing = byId[card.id], let merged = mergedWorkEventCard(existing, with: card) {
       var merged = merged
@@ -5231,7 +5299,8 @@ func eventCard(
   for envelope: WorkChatEnvelope,
   resolutionByItemId: [String: String] = [:],
   /// A signed-out line whose chat worked again after it (`workSignInRecoveredIds`).
-  signInRecovered: Bool = false
+  signInRecovered: Bool = false,
+  recoveryKey: String? = nil
 ) -> WorkEventCardModel? {
   switch envelope.event {
     case .activity:
@@ -5783,8 +5852,8 @@ func eventCard(
     case .codexTurnStalled(let message, let recoveryOptions, let turnId, let sourceSessionId, let context):
       return WorkEventCardModel(
         id: context.resumableReason != nil
-          ? "turn-resumable:\(envelope.sessionId):\(turnId ?? "unknown")"
-          : "turn-health:\(envelope.sessionId):\(turnId ?? "unknown")",
+          ? "turn-resumable:\(recoveryKey ?? turnId ?? "unknown")"
+          : "turn-health:\(recoveryKey ?? turnId ?? "unknown")",
         kind: "codexRecovery",
         title: "Recovery",
         icon: "exclamationmark.triangle",
@@ -5804,9 +5873,11 @@ func eventCard(
         ? workChatSurfaceProviderName(receipt.provider)
         : "Codex"
       return WorkEventCardModel(
-        id: "codex-recovery-receipt:\(envelope.sessionId):\(turnId ?? "unknown")",
+        id: "codex-recovery-receipt:\(recoveryKey ?? turnId ?? "unknown")",
         kind: "codexRecoveryReceipt",
-        title: workTurnRecoveryReceiptTitle(action: receipt.action, state: normalizedState, providerName: providerName),
+        title: receipt.automatic && receipt.action == "wait" && normalizedState == "recovered"
+          ? "Quiet notice closed"
+          : workTurnRecoveryReceiptTitle(action: receipt.action, state: normalizedState, providerName: providerName),
         icon: normalizedState == "recovered"
           ? "checkmark.circle.fill"
           : normalizedState == "failed"
@@ -6240,7 +6311,8 @@ func workAttachTurnRecoveryProgress(order: inout [String], byId: inout [String: 
     guard let cardId = order.last(where: { candidate in
       guard let card = byId[candidate],
             card.kind == "codexRecovery",
-            normalizedWorkTurnId(card.recoveryTurnId) == turnId else { return false }
+            normalizedWorkTurnId(card.recoveryTurnId) == turnId,
+            card.recoveryIdentity == receiptCard.recoveryIdentity else { return false }
       return (card.recoveryContext?.resumableReason != nil) == resume
     }), var card = byId[cardId] else { continue }
     receipt.message = receiptCard.body

@@ -162,7 +162,7 @@ import {
 import { isChatMentionTokenBody } from "../../../shared/chatMentions";
 import { rememberMentionSuggestionLabels } from "./mentionChipLabels";
 import { searchComposerPullRequests } from "./composerPrSearch";
-import { parseAgentChatTranscript } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript, STALE_TURN_CODE } from "../../../shared/chatTranscript";
 import {
   captureAgentChatHistoryArrivalWatermark,
   agentChatEventIdentityKey,
@@ -1410,6 +1410,8 @@ function coalesceSubagentEventEnvelopes(envelopes: AgentChatEventEnvelope[]): Ag
   return output;
 }
 
+// This view is already scoped to the requested child. Its presentation rows
+// keep the thread and timestamp metadata, without the parent storage marker.
 function buildSubagentEventHistory(args: {
   sessionId: string | null;
   subagentId: string;
@@ -1478,7 +1480,6 @@ function buildSubagentEventHistory(args: {
         messageId: `subagent:${args.subagentId}:spawn-prompt`,
         threadId: args.subagentId,
         role: "user",
-        targetKind: "codex_subagent",
         ...provenanceTime(time),
       },
     });
@@ -1503,7 +1504,6 @@ function buildSubagentEventHistory(args: {
         messageId,
         threadId: args.subagentId,
         role: entry.message.type === "user" ? "user" : "agent",
-        targetKind: "codex_subagent",
         ...provenanceTime(time),
       },
     });
@@ -1523,7 +1523,6 @@ function buildSubagentEventHistory(args: {
       provenance: {
         threadId: args.subagentId,
         role: "agent",
-        targetKind: "codex_subagent",
         ...provenanceTime(time),
       },
     });
@@ -1541,7 +1540,6 @@ function buildSubagentEventHistory(args: {
       provenance: {
         threadId: args.subagentId,
         role: "agent",
-        targetKind: "codex_subagent",
         ...provenanceTime(time),
       },
     });
@@ -11617,7 +11615,7 @@ function AgentChatPaneContent({
             }
           }
           if (snapshot?.events?.length || snapshot?.sessionId === sessionId) {
-            parsed = (snapshot.events ?? []).filter((entry) => entry.sessionId === sessionId);
+            parsed = (snapshot.events ?? []).filter((entry) => entry.sessionId === sessionId && isParentVisibleTranscriptEnvelope(entry));
             usedSnapshotPath = true;
             snapshotHistoryCursor = resolveSnapshotHistoryCursor(snapshot);
           }
@@ -11647,7 +11645,7 @@ function AgentChatPaneContent({
           maxBytes: CHAT_HISTORY_READ_MAX_BYTES,
           raw: true
         }, chatPin));
-        parsed = parseAgentChatTranscript(raw).filter((entry) => entry.sessionId === sessionId);
+        parsed = parseAgentChatTranscript(raw).filter((entry) => entry.sessionId === sessionId && isParentVisibleTranscriptEnvelope(entry));
         // This read has no byte positions. The next one starts over in full,
         // so it can set the paging position again.
         historyResumeBySessionRef.current.delete(sessionId);
@@ -13302,6 +13300,7 @@ function AgentChatPaneContent({
           ? subscribeWhenChatApiReady(
               () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
               (api) => api.onEvent((envelope) => {
+                if (!isParentVisibleTranscriptEnvelope(envelope)) return;
                 if (envelope.event.type === "session_meta_updated" && envelope.event.historyInvalidated) {
                   invalidateRecentChatHistoryEvents(retainedBinding.key, envelope.sessionId);
                 }
@@ -14027,6 +14026,7 @@ function AgentChatPaneContent({
       // filtering so an event for a sibling chat still proves the stream is up.
       lastEventReceivedAtMsRef.current = Date.now();
       recoveryLoopWakeRef.current?.();
+      if (!isParentVisibleTranscriptEnvelope(envelope)) return;
       const optimistic = optimisticOutgoingMessageRef.current;
       if (
         optimistic?.sessionId === envelope.sessionId
@@ -22314,11 +22314,14 @@ function AgentChatPaneContent({
    */
   const handleQuietTurnRecovery = useCallback(
     async (args: AgentChatRecoverTurnArgs): Promise<AgentChatRecoverTurnResult> => {
+      if (args.sessionId !== selectedSessionIdRef.current) {
+        throw Object.assign(new Error("This chat is no longer selected."), { code: STALE_TURN_CODE });
+      }
       const pin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current);
       try {
         return await withChatPin(pin, (chatPin) => agentChatApiRef.current.recoverTurn(args, chatPin));
       } catch (error) {
-        const legacy = args.action === "resume_turn" || isBoundScopePaneRef.current
+        const legacy = args.action === "resume_turn" || args.provider !== "codex" || isBoundScopePaneRef.current
           ? null
           : CODEX_RECOVERY_ACTION_BY_TURN_ACTION[args.action];
         if (!legacy || !isUnsupportedAgentChatRecoveryActionError(error)) throw error;
@@ -24708,9 +24711,7 @@ function AgentChatPaneContent({
     ? "Restoring this project's selected machine."
     : showDraftLaunchControls && !adeCloudMode && !draftExecutionBinding
       ? "Reconnect the selected machine project or choose another machine before attaching files."
-      : draftAttachmentTransferPending
-        ? "Moving attached images to the selected machine."
-        : draftAttachmentTransferBlockedReason;
+      : draftAttachmentTransferBlockedReason;
   /**
    * The tools drive the composer's machine directly now that every
    * `iosSimulator.*` / `appControl.*` call carries a pin, so a machine that is
@@ -27191,6 +27192,7 @@ function AgentChatPaneContent({
             cursorRuntime={composerCloudRuntime}
             modelRuntimePin={activeComposerRuntimeBinding}
             attachmentPersistenceUnavailableReason={draftAttachmentUnavailableReason}
+            attachmentTransferPending={draftAttachmentTransferPending}
             onUseThisComputer={draftMachineRecoveryAvailable
               ? useThisComputerForDraft
               : undefined}
@@ -28249,6 +28251,7 @@ function AgentChatPaneContent({
                           : (turnActive || launchStartingFirstTurn || closingInputStartedAtMs != null || (sendStarting && !cloudWakingSince && !cloudQueueWait))
                             && selectedSession?.status !== "ended"}
                         sessionTurnActive={composerTurnActive}
+                        hostTurnId={renderedSession?.currentTurnId}
                         fallbackTurnStartedAtMs={subagentView ? null : (launchFirstTurnStartedAtMs ?? closingInputStartedAtMs)}
                         trailing={sponsoredSlot}
                         // A send waking the computer, or messages the account's
@@ -28360,7 +28363,7 @@ function AgentChatPaneContent({
                         onCancelQueuedMessage={!subagentView && selectedSessionId ? listCancelQueuedMessage : undefined}
                         onRestoreCancelledQueue={!subagentView && selectedSessionId ? listRestoreCancelledQueue : undefined}
                         onApproval={handleListApproval}
-                        onQuietTurnRecovery={handleQuietTurnRecovery}
+                        onQuietTurnRecovery={subagentView || selectedDetachedFromTail || renderedSessionId !== selectedSessionId ? undefined : handleQuietTurnRecovery}
                         onRecoverContinuity={chatScope ? undefined : recoverContinuity}
                         isScoutContinuity={isScoutContinuity}
                         onRunUnprocessedMessage={handleRunUnprocessedMessage}

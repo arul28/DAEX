@@ -1630,6 +1630,15 @@ the only caller of `inference.trygravity.ai`.
   suspended account reaches Sentry (`cloud.free_models.gravity_refused`)
   and reads as unavailable; Gravity's words pass only for a request it found
   wrong.
+- **Gravity down:** three failures in a row (a 5xx, no answer, or a stream
+  that never starts) pause Gravity for a minute: calls that may use DAEX's own
+  key go there first, so other chats don't wait on it. A call that key can't
+  take still tries Gravity. Any answer from Gravity ends the streak and the
+  pause. Each failure is logged, but Sentry hears only of five within five
+  minutes, at most once every 30 minutes (`reportOutage`). Gravity's own 429s
+  count toward that alert, not toward the pause. The counts are
+  `cloud_settings` rows (`free_models_gravity_*`), since Worker isolates share
+  no memory.
 - **Ads:** a chat the proxy served in the last day gets ads on any plan
   and machine (`POST /cloud/sponsored/ad` with `instanceId: null`), under the
   DAEX Free Models yes and countries instead of the Free plan's, with their
@@ -2835,7 +2844,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   the personal chats' scheduled work, scheduled sends (drafts), automation
   crons, chat waits' deadlines, chat notify webhooks' retries and PR watches'
   deadlines (Ship's review-bot grace, the no-CI warning, a merge notice to
-  retry) (`readMachineNextScheduledWakeAt`). A timer due within 5 minutes (6 on a
+  retry, a pass GitHub did not answer in full) (`readMachineNextScheduledWakeAt`). A timer due within 5 minutes (6 on a
   Mac, so it never stops just to start again) keeps it awake. A timer more
   than 10 minutes past due is stuck, and it does not keep the computer awake
   (`CLOUD_OVERDUE_TIMER_IGNORE_MS`). A scheduled send held because its chat

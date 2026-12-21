@@ -2033,6 +2033,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var lastTurnInterrupted: Bool? = nil
   /// Start of the currently active provider turn; nil when no turn is running.
   var currentTurnStartedAt: String? = nil
+  /// The live host's recovery target when the start is outside the snapshot.
+  var currentTurnId: String? = nil
   var idleSinceAt: String?
   var startedAt: String
   var endedAt: String?
@@ -2192,6 +2194,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.capabilityMode == rhs.capabilityMode,
       lhs.status == rhs.status,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
+      lhs.currentTurnId == rhs.currentTurnId,
       lhs.idleSinceAt == rhs.idleSinceAt,
       lhs.startedAt == rhs.startedAt,
       lhs.endedAt == rhs.endedAt,
@@ -6197,7 +6200,8 @@ enum AgentChatEvent: Decodable, Equatable {
     state: String,
     message: String,
     automatic: Bool,
-    at: String
+    at: String,
+    sourceSessionId: String? = nil
   )
   case turnRecovery(
     provider: String,
@@ -6207,7 +6211,8 @@ enum AgentChatEvent: Decodable, Equatable {
     message: String,
     automatic: Bool,
     at: String,
-    recoveryCount: Int
+    recoveryCount: Int,
+    sourceSessionId: String? = nil
   )
   case codexThreadDeleted(threadId: String, turnId: String?)
   case systemNotice(noticeKind: AgentChatNoticeKind, message: String, detail: RemoteJSONValue?, turnId: String?, steerId: String?)
@@ -7159,7 +7164,8 @@ extension AgentChatEvent {
         state: try container.decode(String.self, forKey: .state),
         message: try container.decode(String.self, forKey: .message),
         automatic: try container.decode(Bool.self, forKey: .automatic),
-        at: try container.decode(String.self, forKey: .at)
+        at: try container.decode(String.self, forKey: .at),
+        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
       )
     case "turn_recovery":
       self = .turnRecovery(
@@ -7170,7 +7176,8 @@ extension AgentChatEvent {
         message: try container.decode(String.self, forKey: .message),
         automatic: try container.decodeIfPresent(Bool.self, forKey: .automatic) ?? false,
         at: try container.decode(String.self, forKey: .at),
-        recoveryCount: try container.decodeIfPresent(Int.self, forKey: .recoveryCount) ?? 0
+        recoveryCount: try container.decodeIfPresent(Int.self, forKey: .recoveryCount) ?? 0,
+        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
       )
     case "codex_thread_deleted":
       self = .codexThreadDeleted(
