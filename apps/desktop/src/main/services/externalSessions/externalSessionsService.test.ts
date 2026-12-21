@@ -9,7 +9,7 @@ import type {
   AgentChatSessionSummary,
   PtyCreateArgs,
 } from "../../../shared/types";
-import { createExternalSessionsService } from "./externalSessionsService";
+import { createExternalSessionsService, type ExternalChatRecoverySource } from "./externalSessionsService";
 import { createImportedSessionStore, importedSessionsPath } from "./importedSessionStore";
 import { transplantClaudeSession } from "./claudeSessionTransplant";
 import type * as ProviderSessionHandlesModule from "./providerSessionHandles";
@@ -696,5 +696,98 @@ describe("account-aware import", () => {
 
     expect(fs.existsSync(path.join(acctB, "projects"))).toBe(false);
     expect(create).not.toHaveBeenCalled();
+  });
+});
+
+describe("recovery of sessions whose chat is gone", () => {
+  it("brings a Claude session and its subagent back once each, linked, into a rebuilt lane", async () => {
+    const homeDir = path.join(root, "home");
+    const projectRoot = path.join(root, "repo");
+    const newLaneCwd = path.join(projectRoot, ".ade", "worktrees", "work-new");
+    // The lane both ran in was removed: its folder is not on disk.
+    const oldLaneCwd = path.join(projectRoot, ".ade", "worktrees", "work-old");
+    fs.mkdirSync(newLaneCwd, { recursive: true });
+    const parentId = "aaaaaaaa-1111-4111-8111-111111111111";
+    const childId = `${parentId}:a1b2c3d4e5f60718`;
+    const slugDir = path.join(homeDir, ".claude", "projects", claudeProjectSlugForCwd(oldLaneCwd));
+    const turn = (sessionId: string, text: string) => [
+      { type: "user", uuid: `${text}-u`, entrypoint: "sdk-ts", sessionId, cwd: oldLaneCwd, timestamp: "2026-12-01T10:00:00.000Z", message: { role: "user", content: text } },
+      { type: "assistant", uuid: `${text}-a`, entrypoint: "sdk-ts", sessionId, cwd: oldLaneCwd, timestamp: "2026-12-01T10:01:00.000Z", message: { role: "assistant", content: [{ type: "text", text: "done" }] } },
+    ];
+    writeJsonl(path.join(slugDir, `${parentId}.jsonl`), turn(parentId, "lead the work"));
+    const subagents = path.join(slugDir, parentId, "subagents");
+    writeJsonl(path.join(subagents, "agent-a1b2c3d4e5f60718.jsonl"), turn(parentId, "check the parser"));
+    // In the parent's folder, but its own records name another session.
+    writeJsonl(path.join(subagents, "agent-a9999999999999999.jsonl"), turn("bbbbbbbb-2222-4222-8222-222222222222", "not a child"));
+
+    const chats: Array<{ id: string; laneId: string; toolType: "claude-chat"; archivedAt: string | null; resumeMetadata: null }> = [];
+    const recoverExternalChatSession = vi.fn(async (_args: { externalSessionId: string }, _source: ExternalChatRecoverySource) => {
+      const chatSessionId = `chat-${chats.length + 1}`;
+      // Archived: such a chat must still count as the session's holder.
+      chats.push({ id: chatSessionId, laneId: "lane-new", toolType: "claude-chat", archivedAt: "2026-12-02T10:00:00.000Z", resumeMetadata: null });
+      return {
+        chatSessionId,
+        chatSummary: { ...makeImportedChatSummary(chatSessionId), laneId: "lane-new" },
+        providerTargetId: `copy-of-${chatSessionId}`,
+        historyPartial: null,
+      };
+    });
+    const service = createExternalSessionsService({
+      projectRoot,
+      homeDir,
+      env: { HOME: homeDir, ADE_HOME: path.join(root, "ade-home") },
+      laneService: {
+        list: () => [
+          { id: "lane-main", name: "Primary", branchRef: "refs/heads/main", color: null, laneType: "primary", worktreePath: projectRoot },
+          { id: "lane-new", name: "Work", branchRef: "refs/heads/work", color: null, laneType: "worktree", worktreePath: newLaneCwd },
+        ],
+        getLaneWorktreePath: () => newLaneCwd,
+      },
+      sessionService: { list: () => chats as never, listClaudeSessionPointers: () => [] },
+      ptyService: { create: vi.fn() },
+      logger: makeLogger(),
+      chatImporter: {
+        importExternalChatSession: vi.fn(),
+        recoverExternalChatSession,
+        getSessionSummary: async (id: string) => ({ ...makeImportedChatSummary(id), laneId: "lane-new" }),
+      },
+    });
+    const recover = (sessionId: string) => service.importExternalSession({
+      recover: true, provider: "claude", sessionId, laneId: "lane-new", target: "chat", mode: "fork",
+    });
+
+    await expect(service.list({ providers: ["claude"] })).resolves.toEqual([]);
+    const [parent] = await service.list({ recover: true, providers: ["claude"] });
+    expect(parent).toMatchObject({ id: parentId, home: { kind: "removed-lane" }, recovery: { resume: false, fork: "session" } });
+    const children = await service.list({ recover: true, providers: ["claude"], parentSessionId: parentId });
+    expect(children.map((child) => child.id)).toEqual([childId]);
+
+    // No chat holds the parent yet, so there is nothing to link the child to.
+    await expect(recover(childId)).rejects.toThrow(/Recover the parent first/);
+    expect(recoverExternalChatSession).not.toHaveBeenCalled();
+
+    // Two calls at once: one chat, and a caller bound to another lane gets its own refusal, not the first one's chat.
+    const [first, second, otherLane] = await Promise.allSettled([
+      recover(parentId),
+      recover(parentId),
+      service.importExternalSession({
+        recover: true, provider: "claude", sessionId: parentId, laneId: "lane-new", target: "chat", mode: "fork", enforceLaneScopeCwd: newLaneCwd,
+      }),
+    ]);
+    expect(first).toMatchObject({ value: { chatSessionId: "chat-1", recovery: { created: true, restored: "session" } } });
+    expect(second).toMatchObject({ value: { chatSessionId: "chat-1", recovery: { created: false } } });
+    expect(otherLane).toMatchObject({ status: "rejected", reason: { message: expect.stringMatching(/not permitted/) } });
+
+    await expect(recover(childId)).resolves.toMatchObject({
+      chatSessionId: "chat-2",
+      recovery: { created: true, restored: "history", parentSessionId: "chat-1" },
+    });
+    await expect(recover(childId)).resolves.toMatchObject({ chatSessionId: "chat-2", recovery: { created: false } });
+    expect(recoverExternalChatSession).toHaveBeenCalledTimes(2);
+    expect(recoverExternalChatSession.mock.calls[1]![1]).toMatchObject({
+      parentChatSessionId: "chat-1",
+      replay: true,
+      record: { sourcePath: path.join(subagents, "agent-a1b2c3d4e5f60718.jsonl") },
+    });
   });
 });

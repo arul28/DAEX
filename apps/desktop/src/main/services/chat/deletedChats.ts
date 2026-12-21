@@ -23,6 +23,7 @@ import {
 import type { AdeDb } from "../state/kvDb";
 import { providerPointersFromChatRecord } from "../externalSessions/liveChatProviderRefs";
 import { isWellFormedExternalSessionId } from "../externalSessions/sessionIds";
+import type { DeletedChatSessionRef } from "../externalSessions/externalSessionsService";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { hasTable, openReadOnlyDatabase } from "../projects/readOnlySqlite";
@@ -455,6 +456,25 @@ function listDeletedChatRows(db: DeletedChatsDb): DeletedChatRow[] {
       order by d.deleted_at desc limit ?`,
     [LIST_LIMIT],
   ).filter((row) => isExternalProvider(row.externalProvider));
+}
+
+/**
+ * The provider sessions behind deleted chats, for a recovery: one the list
+ * still offers is reopened from there, and one the person removed from the
+ * list is not offered again. DAEX's own cleanups and reopened rows say nothing
+ * about what the person wants, so they are left out.
+ */
+function deletedChatSessionRefs(db: DeletedChatsDb): DeletedChatSessionRef[] {
+  return db.all<{ id: string; provider: string; externalId: string; hiddenReason: string | null }>(
+    `select id, external_provider as provider, external_id as externalId, hidden_reason as hiddenReason
+       from deleted_chats d
+      where d.external_id <> '' and (d.hidden_at is null or d.hidden_reason = 'removed') and ${CHAT_GONE_SQL}`,
+  ).map((row) => ({
+    provider: row.provider,
+    externalId: row.externalId,
+    deletedChatId: row.id,
+    removed: row.hiddenReason === "removed",
+  }));
 }
 
 /**
@@ -1116,7 +1136,13 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
     }
   };
 
-  return { remember, rememberCli, list, detail, reopen, reopenWithRestoredLane, remove, find };
+  /** See {@link deletedChatSessionRefs}. Reads only: it does not run the Claude backfill. */
+  const sessionRefs = (): DeletedChatSessionRef[] => {
+    const db = deps.db();
+    return db ? deletedChatSessionRefs(db) : [];
+  };
+
+  return { remember, rememberCli, list, sessionRefs, detail, reopen, reopenWithRestoredLane, remove, find };
 }
 
 export type DeletedChatsService = ReturnType<typeof createDeletedChatsService>;

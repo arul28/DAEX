@@ -3,6 +3,7 @@ import {
   antigravityConversationsDir,
   readAntigravityConversationMeta,
   readAntigravityMessageWindow,
+  readAntigravitySteps,
   type AntigravityConversationMeta,
   type AntigravityMessageWindow,
 } from "../chat/acpHost/acpDialects/antigravitySessionLog";
@@ -36,7 +37,8 @@ import {
  *
  * Left out: a subagent's conversation (it opens with its parent's message),
  * and a conversation ADE's own chat opened (its system prompt is ADE's
- * guidance). A live ADE chat is also matched by its session id.
+ * guidance). A live ADE chat is also matched by its session id. A `recovery`
+ * finds exactly those instead (`recoverAntigravitySessions`).
  */
 function antigravityCliDirFor(args: ExternalSessionDiscoveryArgs): string {
   return path.join(resolveHomeDir(args), ".gemini", "antigravity-cli");
@@ -167,14 +169,97 @@ function buildAntigravityRecord(
   });
 }
 
+/** How many parents up a subagent's proof that DAEX started it may sit. */
+const MAX_RECOVERY_ANCESTORS = 8;
+
+/**
+ * The conversations DAEX's own chats ran, for a recovery. A chat's
+ * conversation carries DAEX's guidance as its system prompt. A subagent's
+ * carries none, so its chain of parents must lead to one that does; each link
+ * is what agy recorded, and each parent's log must still be here.
+ */
+async function recoverAntigravitySessions(
+  args: ExternalSessionDiscoveryArgs,
+  lookupId: string | null,
+  limit: number,
+): Promise<ExternalSessionDiscoveryRecord[]> {
+  const parentId = args.recovery?.parentSessionId ?? null;
+  const metaOf = (id: string): AntigravityConversationMeta | undefined => {
+    const checked = safeLookupId(id);
+    const [candidate] = checked ? listAntigravityCandidates(args, checked) : [];
+    return candidate ? cachedLog(candidate).meta : undefined;
+  };
+  const daexStarted = (meta: AntigravityConversationMeta): boolean => {
+    let current: AntigravityConversationMeta | undefined = meta;
+    for (let depth = 0; current && depth <= MAX_RECOVERY_ANCESTORS; depth += 1) {
+      if (startsWithAdeGuidance(current.systemPrompt)) return true;
+      if (!current.parentConversationId) return false;
+      current = metaOf(current.parentConversationId);
+    }
+    return false;
+  };
+  const records: ExternalSessionDiscoveryRecord[] = [];
+  let reads = 0;
+  const candidates = listAntigravityCandidates(args, lookupId).sort((left, right) => right.mtimeMs - left.mtimeMs);
+  for (const candidate of candidates) {
+    if (records.length >= limit) break;
+    if (args.recovery?.isHeld?.(candidate.id)) continue;
+    if (!isCached(candidate) && ++reads % READS_PER_YIELD === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const log = cachedLog(candidate);
+    const meta = log.meta;
+    if (!meta || !cwdIsInScope(normalizeProviderCwd(meta.workspace), args.scopeRoots)) continue;
+    if (!lookupId && (parentId ? meta.parentConversationId !== parentId : meta.isSubagent)) continue;
+    // A subagent with no recorded parent cannot be linked to one.
+    if (meta.isSubagent && !meta.parentConversationId) continue;
+    if (!daexStarted(meta)) continue;
+    // The normal builder reads the window; a subagent's log can hold no user message at all.
+    const topLevelView: CachedLog = { ...log, meta: { ...meta, isSubagent: false } };
+    const built = buildAntigravityRecord(candidate, topLevelView, args.scopeRoots, true);
+    log.window ??= topLevelView.window;
+    const record = built ?? (meta.isSubagent ? antigravityChildRecord(candidate, meta) : null);
+    if (record) records.push({ ...record, recoveryOrigin: { startedBy: "daex", parentSessionId: meta.parentConversationId } });
+  }
+  return records;
+}
+
+/** A subagent's log that opens with its parent's message, which is its prompt. */
+function antigravityChildRecord(
+  candidate: AntigravityCandidate,
+  meta: AntigravityConversationMeta,
+): ExternalSessionDiscoveryRecord {
+  const opening = readAntigravitySteps(candidate.file, -1, 1)?.[0];
+  const prompt = opening?.kind === "message" ? opening.content || opening.title : null;
+  const summary = summarizeNeutralRecords("antigravity", {
+    head: prompt ? compact([neutralRecord("user", prompt, null)]) : [],
+    tail: [],
+    all: null,
+  });
+  return acpDiscoveryRecord({
+    provider: "antigravity",
+    id: candidate.id,
+    cwd: normalizeProviderCwd(meta.workspace),
+    title: null,
+    preview: summary.preview,
+    messages: summary.messages,
+    createdAt: meta.createdAtMs,
+    updatedAt: candidate.mtimeMs || null,
+    messageCount: null,
+    launch: null,
+    filePath: candidate.file,
+    sourceMtimeMs: candidate.mtimeMs,
+    sizeBytes: candidate.size,
+  });
+}
+
 /** Lists agy conversations from the CLI's own on-disk store. */
 export async function discoverAntigravitySessions(
   args: ExternalSessionDiscoveryArgs = {},
 ): Promise<ExternalSessionDiscoveryRecord[]> {
   const lookupId = safeLookupId(args.sessionId);
   if (lookupId === false) return [];
-  const candidates = listAntigravityCandidates(args, lookupId);
   const limit = normalizeExternalSessionLimit(args.limit);
+  if (args.recovery) return recoverAntigravitySessions(args, lookupId, limit);
+  const candidates = listAntigravityCandidates(args, lookupId);
   const read = (candidate: AntigravityCandidate) => antigravityRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true);
   if (!lookupId) {
     // Fill the cache newest first, the way the collection below reads, and
