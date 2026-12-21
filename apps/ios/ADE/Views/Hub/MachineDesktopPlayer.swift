@@ -21,7 +21,7 @@ struct MachineDesktopPlayer: View {
   @State private var display: MachineDisplaySession.Display
   let fileLimits: MachineDesktopFileLimits?
   let service: SyncService
-  let onStopped: () -> Void
+  let onSwitchScreen: () -> Void
   let close: () -> Void
   #if DEBUG
   let preview: MachineDesktopPlayerPreview?
@@ -29,7 +29,6 @@ struct MachineDesktopPlayer: View {
   @State private var previewControlling: Bool
   @State private var previewInputMode: MacDesktopInputMode
   @State private var previewClosePrompt: MachineDesktopUnsavedWorkPrompt?
-  @State private var previewCloseIntent: MachineDesktopExitIntent?
   @State private var previewNotice: String?
   #endif
 
@@ -53,8 +52,8 @@ struct MachineDesktopPlayer: View {
   @State private var failure: String?
   @State private var busy = false
   @State private var railKeyboardOn = false
-  @State private var railDeckHidden = false
   @State private var railShortcutsOpen = false
+  @State private var laptopCombinedPad = false
 
   init(
     target: MachineDesktopTarget,
@@ -63,7 +62,7 @@ struct MachineDesktopPlayer: View {
     display: MachineDisplaySession.Display,
     fileLimits: MachineDesktopFileLimits?,
     service: SyncService,
-    onStopped: @escaping () -> Void,
+    onSwitchScreen: @escaping () -> Void,
     close: @escaping () -> Void
   ) {
     self.target = target
@@ -72,7 +71,7 @@ struct MachineDesktopPlayer: View {
     _display = State(initialValue: display)
     self.fileLimits = fileLimits
     self.service = service
-    self.onStopped = onStopped
+    self.onSwitchScreen = onSwitchScreen
     self.close = close
     let routingKey = workRemoteLaneId(machineKey: target.host.key, laneId: target.id)
     _lease = StateObject(wrappedValue: MacDesktopControlHolder(machineDesktop: target))
@@ -97,7 +96,7 @@ struct MachineDesktopPlayer: View {
   init(
     preview: MachineDesktopPlayerPreview,
     service: SyncService,
-    onStopped: @escaping () -> Void,
+    onSwitchScreen: @escaping () -> Void,
     close: @escaping () -> Void
   ) {
     let target = MachineDesktopTarget(host: .init(key: "preview-\(preview.desktop.sessionId)"), id: preview.desktop.sessionId)
@@ -109,7 +108,7 @@ struct MachineDesktopPlayer: View {
     _display = State(initialValue: display)
     self.fileLimits = preview.sampleFileLimits
     self.service = service
-    self.onStopped = onStopped
+    self.onSwitchScreen = onSwitchScreen
     self.close = close
     self.preview = preview
     _lease = StateObject(wrappedValue: MacDesktopControlHolder(machineDesktop: target))
@@ -221,36 +220,34 @@ struct MachineDesktopPlayer: View {
 
   private var chromeInControlHalf: Bool { duo.fold.frame != nil }
 
-  /// True on iPhone Duo surfaces with a dedicated right safe gutter (inner
-  /// flat/book landscape, cover upright, cover landscape). False on laptop fold
-  /// and non-Duo iPhones/iPads.
-  private func usesVerticalRightRail(size: CGSize, safe: EdgeInsets) -> Bool {
-    guard !duo.fold.isStacked, safe.trailing >= 44 else { return false }
-    return duo.hasFold || size.height >= size.width || safe.leading < 20
+  private var activeLaptopMode: MacDesktopLaptopMode {
+    MacDesktopLaptopModeLogic.activeMode(
+      keyboardOn: railKeyboardOn,
+      inputMode: inputMode.wrappedValue,
+      combinedPad: laptopCombinedPad
+    )
   }
 
-  /// Vertical clearance inside the right rail so buttons never touch the
-  /// Duo's clock or Wi-Fi ring.
-  private func railClockClearance(size: CGSize, safe: EdgeInsets) -> CGFloat {
-    if size.height < 480 && size.width > size.height {
-      return max(6, safe.top)
-    }
-    if !duo.hasFold && size.height > size.width {
-      return min(182, (size.height * 0.275).rounded())
-    }
-    return min(132, max(116, (size.height * 0.18).rounded()))
+  private func selectLaptopMode(_ mode: MacDesktopLaptopMode) {
+    MacDesktopLaptopModeLogic.apply(
+      mode,
+      inputMode: inputMode,
+      keyboardOn: $railKeyboardOn,
+      combinedPad: $laptopCombinedPad
+    )
   }
 
   var body: some View {
-    GeometryReader { root in
-      let safe = root.safeAreaInsets
-      let totalSize = CGSize(
-        width: root.size.width + safe.leading + safe.trailing,
-        height: root.size.height + safe.top + safe.bottom
-      )
-      let rightRail = usesVerticalRightRail(size: totalSize, safe: safe)
-      ZStack {
-        Color.black.ignoresSafeArea()
+    ZStack {
+      Color.black.ignoresSafeArea()
+      GeometryReader { root in
+        let safe = root.safeAreaInsets
+        let totalSize = CGSize(
+          width: root.size.width + safe.leading + safe.trailing,
+          height: root.size.height + safe.top + safe.bottom
+        )
+        let rightRail = MacDesktopChromeLayout.usesVerticalRightRail(size: totalSize, safe: safe, duo: duo)
+        let isLaptop = duo.fold.isStacked
         HStack(spacing: 0) {
           VStack(spacing: 0) {
             if !rightRail && !chromeInControlHalf {
@@ -267,20 +264,22 @@ struct MachineDesktopPlayer: View {
               .frame(width: safe.trailing)
           }
         }
-        // The Duo rail already keeps the controls out of the system bar.
-        // Extend the pad to the bottom edge, still respecting the keyboard.
-        .ignoresSafeArea(.container, edges: rightRail || duo.fold.isStacked ? .all : [.top, .leading, .trailing])
+        .ignoresSafeArea(
+          isLaptop ? .all : .container,
+          edges: .all
+        )
       }
+      .ignoresSafeArea(.keyboard, edges: .bottom)
     }
     .preferredColorScheme(.dark)
-    .statusBarHidden(duo.fold.isStacked)
-    .persistentSystemOverlays(duo.fold.isStacked ? .hidden : .automatic)
+    .statusBarHidden(true)
+    .persistentSystemOverlays(duo.fold.isStacked || isControlling ? .hidden : .automatic)
     .onAppear {
       guard !isPreview else { return }
       controller.attach(lease: lease, fleet: fleet, scenePhase: phase) {
         install?.cancel()
         resetLocalViewerState()
-        onStopped()
+        close()
       }
     }
     .onChange(of: phase) { _, next in
@@ -355,6 +354,10 @@ struct MachineDesktopPlayer: View {
             }
           }
         }
+        .onReceive(controller.session.$soundError.compactMap { $0 }) { error in
+          failure = error
+          controller.session.soundError = nil
+        }
         .onReceive(controller.session.$phase.removeDuplicates()) { newPhase in
           guard !isPreview else { return }
           // A missing frame does not end the display or its control lease.
@@ -374,25 +377,6 @@ struct MachineDesktopPlayer: View {
             guard !isPreview, desktop.kind == "physical", width != nil, height != nil else { return }
             refreshGeometry(controller.session)
         }
-
-      if !rightRail && !chromeInControlHalf && !isControlling && isPlaying && canControl {
-        Button { takeControl() } label: {
-          HStack(spacing: 6) {
-            Image(systemName: "hand.point.up.left.fill")
-              .font(.system(size: 13, weight: .semibold))
-            Text(lease.busy ? "Taking control…" : "Take control")
-              .font(.caption.weight(.semibold))
-          }
-          .foregroundStyle(.white)
-          .padding(.horizontal, 16)
-          .frame(height: 36)
-          .background(ADEColor.accent.opacity(0.92), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(lease.busy || actionBusy)
-        .padding(.bottom, 12)
-        .accessibilityIdentifier("MachineDesktopPlayer.BottomTakeControl")
-      }
     }
   }
 
@@ -418,11 +402,10 @@ struct MachineDesktopPlayer: View {
       cornerRadius: 0,
       insets: stageInsets,
       trailingDeckSafeInset: 0,
-      hidesTouchDock: rightRail,
-      railHandlesChrome: rightRail,
       externalKeyboardOn: $railKeyboardOn,
-      externalDeckHidden: $railDeckHidden,
       externalShortcutsOpen: $railShortcutsOpen,
+      externalLaptopCombinedPad: $laptopCombinedPad,
+      laptopHeaderHandlesModes: duo.fold.isStacked,
       showsControlHalfWhenWatching: chromeInControlHalf,
       onTap: {},
       previewControlling: isPreview ? previewControlling : nil,
@@ -454,11 +437,10 @@ struct MachineDesktopPlayer: View {
       cornerRadius: 0,
       insets: stageInsets,
       trailingDeckSafeInset: 0,
-      hidesTouchDock: rightRail,
-      railHandlesChrome: rightRail,
       externalKeyboardOn: $railKeyboardOn,
-      externalDeckHidden: $railDeckHidden,
       externalShortcutsOpen: $railShortcutsOpen,
+      externalLaptopCombinedPad: $laptopCombinedPad,
+      laptopHeaderHandlesModes: duo.fold.isStacked,
       showsControlHalfWhenWatching: chromeInControlHalf,
       onTap: {},
       controlHalfHeader: {
@@ -482,7 +464,6 @@ struct MachineDesktopPlayer: View {
   // MARK: - Chrome delegation
 
   private var chromeModel: MachineDesktopPlayerChromeModel {
-    let isTouch = inputMode.wrappedValue == .touch
     let isBook = !duo.fold.isStacked && duo.fold.frame != nil
     return MachineDesktopPlayerChromeModel(
       name: name,
@@ -497,39 +478,27 @@ struct MachineDesktopPlayer: View {
       actionBusy: actionBusy,
       sendingFile: fileSend.isSending,
       canSendFile: canSendFile,
-      isTouchMode: isTouch,
       isBookFold: isBook,
-      keyboardOn: railKeyboardOn,
-      deckHidden: railDeckHidden,
+      laptopMode: activeLaptopMode,
       onClose: { handleClose() },
       onSwitchDisplay: { handleSwitchDisplay() },
       onTakeControl: { takeControl() },
       onStopControl: { stopControl() },
-      onToggleInputMode: {
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-          inputMode.wrappedValue = isTouch ? .trackpad : .touch
-          if isTouch { railDeckHidden = false }
-        }
-      },
-      onToggleKeyboard: { railKeyboardOn.toggle() },
       onOpenShortcuts: { railShortcutsOpen = true },
-      onToggleDeckHidden: {
-        if !railDeckHidden { railKeyboardOn = false }
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { railDeckHidden.toggle() }
-      },
+      onSelectLaptopMode: { selectLaptopMode($0) },
       onSendFile: { triggerFileSend() },
       onOpenApp: { handleOpenApp($0) },
-      onStopFromMenu: { handleStopFromMenu() }
+      onStopFromMenu: { handleStopFromMenu() },
+      soundSession: isLocked || !isPlaying ? nil : activeSession
     )
   }
 
   private func verticalActionRail(safe: EdgeInsets, totalSize: CGSize) -> some View {
-    let topPad = railClockClearance(size: totalSize, safe: safe)
+    let topPad = MacDesktopChromeLayout.railClockClearance(size: totalSize, safe: safe, duo: duo)
     return MachineDesktopVerticalRail(
       model: chromeModel,
       topPad: topPad,
-      availableHeight: max(0, totalSize.height - topPad - safe.bottom),
-      isLandscape: totalSize.width > totalSize.height
+      availableHeight: max(0, totalSize.height - topPad - safe.bottom)
     )
   }
 
@@ -540,7 +509,7 @@ struct MachineDesktopPlayer: View {
   private func chromeBar(inControlHalf: Bool, safe: EdgeInsets) -> some View {
     MachineDesktopHorizontalBar(
       model: chromeModel,
-      topPad: duo.fold.isStacked ? 0 : safe.top,
+      topPad: inControlHalf || duo.hasFold ? 0 : safe.top,
       leadingPad: inControlHalf ? 10 : max(10, safe.leading),
       trailingPad: max(10, safe.trailing)
     )
@@ -549,49 +518,15 @@ struct MachineDesktopPlayer: View {
   // MARK: - Watching half (folded Duo while watching)
 
   private var watchingHalfPanel: some View {
-    VStack(spacing: 14) {
-      Spacer(minLength: 0)
-      VStack(spacing: 4) {
-        Text(isLocked ? "\(name) is locked" : isPlaying ? "Watching \(displayTitle)" : displayTitle)
-          .font(.headline)
-          .foregroundStyle(.white)
-        Text(isLocked
-             ? "Unlock \(name) to control it from this device."
-             : isPlaying ? "Take control to use touch, trackpad, and keyboard." : "Waiting for the picture…")
-          .font(.subheadline)
-          .foregroundStyle(.white.opacity(0.62))
-          .multilineTextAlignment(.center)
-      }
-      .padding(.horizontal, 24)
-
-      HStack(spacing: 10) {
-        if canControl && isPlaying {
-          Button { takeControl() } label: {
-            Label(lease.busy ? "Taking control…" : "Take control", systemImage: "hand.point.up.left.fill")
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(.white)
-              .padding(.horizontal, 18)
-              .frame(height: 44)
-              .background(ADEColor.accent, in: Capsule())
-          }
-          .buttonStyle(.plain)
-          .disabled(lease.busy || actionBusy)
-        }
-        Button { handleSwitchDisplay() } label: {
-          Label("Switch display", systemImage: "rectangle.on.rectangle")
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.white.opacity(0.9))
-            .padding(.horizontal, 16)
-            .frame(height: 44)
-            .background(Color.white.opacity(0.10), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(closeBusy)
-      }
-      Spacer(minLength: 0)
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Color(red: 0.075, green: 0.078, blue: 0.086))
+    MacDesktopWatchingHalfPanel(
+      title: isLocked ? "\(name) is locked" : isPlaying ? "Watching \(displayTitle)" : displayTitle,
+      subtitle: isLocked
+        ? "Unlock \(name) to control it from this device."
+        : isPlaying ? "Take control to use touch, trackpad, and keyboard." : "Waiting for the picture…",
+      primaryTitle: (canControl && isPlaying) ? (lease.busy ? "Taking control…" : "Take control") : nil,
+      primaryDisabled: lease.busy || actionBusy,
+      onPrimary: (canControl && isPlaying) ? { takeControl() } : nil
+    )
   }
 
   // MARK: - Status banner (below chrome bar, never covers controls)
@@ -694,7 +629,6 @@ struct MachineDesktopPlayer: View {
       case .leaveViewerOnly:
         close()
       case .confirmUnsavedWork(let prompt):
-        previewCloseIntent = .explicitClose
         previewClosePrompt = prompt
       }
       return
@@ -710,14 +644,14 @@ struct MachineDesktopPlayer: View {
   private func handleSwitchDisplay() {
     #if DEBUG
     if isPreview {
-      onStopped()
+      onSwitchScreen()
       return
     }
     #endif
     controller.switchDisplay {
       install?.cancel()
       resetLocalViewerState()
-      onStopped()
+      onSwitchScreen()
     }
   }
 
@@ -730,7 +664,6 @@ struct MachineDesktopPlayer: View {
         hostConnected: true,
         windows: preview.openWindows
       ) {
-        previewCloseIntent = .stopDisplay
         previewClosePrompt = prompt
       }
       return
@@ -742,16 +675,13 @@ struct MachineDesktopPlayer: View {
   private func confirmEndDisplay() {
     #if DEBUG
     if isPreview {
-      let intent = previewCloseIntent ?? .stopDisplay
       previewClosePrompt = nil
-      previewCloseIntent = nil
-      if intent == .explicitClose { close() } else { onStopped() }
+      close()
       return
     }
     #endif
     controller.confirmEndDisplay(
       onClosed: { install?.cancel(); resetLocalViewerState(); close() },
-      onStopped: { install?.cancel(); resetLocalViewerState(); onStopped() },
       onFailure: { failure = $0 }
     )
   }
@@ -760,7 +690,6 @@ struct MachineDesktopPlayer: View {
     #if DEBUG
     if isPreview {
       previewClosePrompt = nil
-      previewCloseIntent = nil
       close()
       return
     }
@@ -776,7 +705,6 @@ struct MachineDesktopPlayer: View {
     #if DEBUG
     if isPreview {
       previewClosePrompt = nil
-      previewCloseIntent = nil
       return
     }
     #endif

@@ -303,6 +303,7 @@ struct AppControlViewer: View {
       // publisher a drop and reconnect under an open menu could coalesce
       // into no change, and the stream would not restart.
       .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { _ in updateLifecycle() }
+      .onChange(of: syncService.isLaneMachineConnected(laneId: laneId)) { _, _ in updateLifecycle() }
       .onChange(of: isLiveCapable) { _, _ in updateLifecycle() }
   }
 
@@ -363,8 +364,8 @@ struct AppControlViewer: View {
         .frame(width: area.width, height: area.height)
       }
       AppControlStageMessage(
-        isPreview: isPreview, supported: syncService.supportsAppControlStream,
-        hasApp: appControl != nil, loaded: loaded, connected: syncService.connectionState == .connected,
+        isPreview: isPreview, supported: syncService.supportsAppControlStream(laneId: laneId),
+        hasApp: appControl != nil, loaded: loaded, connected: syncService.isLaneMachineConnected(laneId: laneId),
         subscribed: session != nil, mirror: mirror, isLive: isLive, reconnect: reconnect
       )
       .frame(width: area.width, height: area.height)
@@ -563,7 +564,7 @@ struct AppControlViewer: View {
   /// Why Take control cannot be offered now, or nil when it can.
   private var controlBlocker: String? {
     if isPreview { return nil }
-    guard syncService.supportsAppControlInput else {
+    guard syncService.supportsAppControlInput(laneId: laneId) else {
       return "Update \(Brand.name) on \(machineName) to control this app from here."
     }
     guard isLive else { return "The app isn't attached." }
@@ -669,7 +670,7 @@ struct AppControlViewer: View {
           Button("Reload without cache", systemImage: "arrow.clockwise.circle") { reload(ignoreCache: true) }
             .disabled(working.contains("reload"))
         }
-      } else if !syncService.supportsAppControlInput, !isPreview, appControl != nil {
+      } else if !syncService.supportsAppControlInput(laneId: laneId), !isPreview, appControl != nil {
         Text("Update \(Brand.name) on \(machineName) to control this app from here.")
       }
     }
@@ -708,15 +709,15 @@ struct AppControlViewer: View {
   private var menuTitle: String { "App on \(machineName)" }
 
   private var offersInspect: Bool {
-    isPreview || (session != nil && syncService.supportsViewerRemoteAction("appControl.inspectPoint"))
+    isPreview || (session != nil && syncService.laneCommandDescriptor("appControl.inspectPoint", laneId: laneId)?.policy.allowsPhone == true)
   }
 
-  private var supportsWindows: Bool { isPreview || syncService.supportsAppControlWindows }
-  private var supportsReload: Bool { isPreview || syncService.supportsAppControlReload }
+  private var supportsWindows: Bool { isPreview || syncService.supportsAppControlWindows(laneId: laneId) }
+  private var supportsReload: Bool { isPreview || syncService.supportsAppControlReload(laneId: laneId) }
   private var supportsResize: Bool {
-    (isPreview || syncService.supportsAppControlResize) && pageSize?.supported == true
+    (isPreview || syncService.supportsAppControlResize(laneId: laneId)) && pageSize?.supported == true
   }
-  private var supportsLogs: Bool { isPreview || syncService.supportsAppControlLogs }
+  private var supportsLogs: Bool { isPreview || syncService.supportsAppControlLogs(laneId: laneId) }
 
   private func showControls(_ shown: Bool) {
     withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)) { controlsShown = shown }
@@ -835,7 +836,7 @@ struct AppControlViewer: View {
   }
 
   private func loadWindows() async {
-    guard !isPreview, syncService.supportsAppControlWindows, let target = controlTarget else { return }
+    guard !isPreview, syncService.supportsAppControlWindows(laneId: laneId), let target = controlTarget else { return }
     guard let result = try? await syncService.appControlWindows(
       laneId: target.session.laneId,
       subscriptionId: target.session.subscriptionId
@@ -890,12 +891,12 @@ struct AppControlViewer: View {
   // MARK: - Data
 
   private var isLiveCapable: Bool {
-    syncService.supportsAppControlStream && appControl != nil
+    syncService.supportsAppControlStream(laneId: laneId) && appControl != nil
   }
 
   /// Keeps the last good state on a failed read.
   private func refresh() async {
-    guard syncService.supportsWorkToolsState else {
+    guard syncService.supportsWorkToolsState(laneId: laneId) else {
       loaded = true
       return
     }
@@ -903,14 +904,14 @@ struct AppControlViewer: View {
     guard !Task.isCancelled else { return }
     appControl = next.appControl
     loaded = true
-    if hostPlatform == nil, syncService.supportsViewerRemoteAction("appControl.status"),
+    if hostPlatform == nil, syncService.laneCommandDescriptor("appControl.status", laneId: laneId)?.policy.allowsPhone == true,
        let status = try? await syncService.appControlStatus(laneId: laneId) {
       hostPlatform = status.platform
     }
     if let session {
       switch session.phase {
       case .ended, .failed:
-        if isLiveCapable, scenePhase == .active, syncService.connectionState == .connected {
+        if isLiveCapable, scenePhase == .active, syncService.isLaneMachineConnected(laneId: laneId) {
           Task { await session.start(using: syncService) }
         }
       default: break
@@ -923,15 +924,11 @@ struct AppControlViewer: View {
     let shouldRun = isLiveCapable
       && inspect == nil
       && scenePhase == .active
-      && syncService.connectionState == .connected
+      && syncService.isLaneMachineConnected(laneId: laneId)
     if shouldRun {
       guard session == nil else { return }
       // Distinct from the card's id so the two cannot unsubscribe each other.
-      let next = mountAppControlLiveSession(
-        laneId: laneId,
-        subscriptionId: workLiveStreamSubscriptionId(deviceId: syncService.deviceId, kind: "app-control-viewer", laneId: laneId),
-        using: syncService
-      )
+      let next = AppControlLiveSession(laneId: laneId)
       session = next
       Task { await next.start(using: syncService) }
     } else {
@@ -949,15 +946,11 @@ struct AppControlViewer: View {
     pageSize = nil
   }
 
-  /// Subscribes again on the same session, as the poll does after an end.
+  /// A repeated subscribe with the same id would reuse the stalled stream.
   private func reconnect() {
-    guard isLiveCapable, syncService.connectionState == .connected else { return }
-    guard let session else {
-      updateLifecycle()
-      return
-    }
-    control.end()
-    Task { await session.start(using: syncService) }
+    guard isLiveCapable, syncService.isLaneMachineConnected(laneId: laneId) else { return }
+    stopSession()
+    updateLifecycle()
   }
 
   // MARK: - Inspect

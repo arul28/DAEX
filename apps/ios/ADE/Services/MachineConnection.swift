@@ -503,6 +503,7 @@ final class MachineConnection {
   private func closeSocket(reason: String) {
     if socket != nil {
       socketCloseCount += 1
+      syncService?.resetAppControlStreamHandlers(machineKey: machineKey)
       for sessionId in chatScopes.keys { chatStreamTraces[sessionId, default: ChatStreamTrace()].socketClosesWhileSubscribed += 1 }
       if !chatScopes.isEmpty {
         CrashReporting.breadcrumb("chat.stream", message: "fleet socket closed", data: [
@@ -696,6 +697,12 @@ final class MachineConnection {
       await handleChatSnapshot(payload, generation: frameGeneration)
     case "chat_event":
       await handleChatEvent(payload, generation: frameGeneration)
+    case "appControl.streamFrame":
+      syncService?.receiveAppControlFrame(payload, machineKey: machineKey) { receipt in
+        _ = send(type: "appControl.streamAck", requestId: nil, payload: receipt)
+      }
+    case "appControl.streamEnded":
+      syncService?.receiveAppControlEnded(payload, machineKey: machineKey)
     case "macDesktop.streamRecord":
       await syncService?.receiveRemoteMacDesktopRecord(
         payload, machineKey: machineKey,

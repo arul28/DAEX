@@ -22,7 +22,9 @@ struct MachineDesktopHost: Hashable {
     let action = "machineDesktop.\(operation)"
     // An install runs apt-get update, the packages, then a browser on the
     // computer, each allowed 10 minutes there: wait for all three.
-    let installs = operation == "setup" && args["allowPrompt"] as? Bool == true
+    let installs = operation == "setup"
+      && args["allowPrompt"] as? Bool == true
+      && args["kind"] as? String != "physical"
     // The Windows helper types one character at a time and waits up to 120 s.
     // Keep the input queue waiting for that call before sending the next key.
     let typing = operation == "input" && (args["call"] as? [String: Any])?["kind"] as? String == "type"
@@ -55,6 +57,21 @@ struct MachineDesktopHost: Hashable {
     let raw = try await call("setup", ["allowPrompt": install], using: service)
     return try service.decode(raw, as: MachineDesktopSetup.self)
   }
+
+  /// macOS physical screen permission prompt (`screenRecording` or `accessibility`).
+  /// Called only on explicit user tap; returns the updated physical capability.
+  @MainActor
+  func requestPhysicalPermission(
+    _ permission: MachinePhysicalPermission,
+    using service: SyncService
+  ) async throws -> MachineDisplayOptions.Availability {
+    let raw = try await call("setup", [
+      "kind": "physical",
+      "allowPrompt": true,
+      "permission": permission.rawValue
+    ], using: service)
+    return try service.decode(raw, as: MachineDisplayOptions.Availability.self)
+  }
 }
 
 private struct MachineDesktopSetup: Decodable {
@@ -85,7 +102,7 @@ struct MachineDesktopTarget: Hashable {
   @MainActor
   func subscribe(_ subscription: String, using service: SyncService) async throws -> MacDesktopStreamSubscribeResult {
     let raw = try await call("streamSubscribe", [
-      "subscriptionId": subscription, "acknowledgements": true,
+      "subscriptionId": subscription, "acknowledgements": true, "highRefresh": true,
       "viewerLabel": MacDesktopLiveSession.defaultViewerLabel()
     ], using: service)
     return try service.decode(raw, as: MacDesktopStreamSubscribeResult.self)
@@ -118,12 +135,14 @@ struct MachineDesktopTarget: Hashable {
   }
 
   @MainActor
-  func input(_ event: [String: Any], using service: SyncService) async throws {
+  func input(_ event: [String: Any], using service: SyncService) async throws -> (elapsed: Double, finished: Double?)? {
     guard let kind = event["kind"] as? String, var args = event["args"] as? [String: Any] else {
       throw DesktopFailure("Unrecognized input.")
     }
     for key in ["laneId", "mode", "silent"] { args.removeValue(forKey: key) }
-    _ = try await call("input", ["call": ["kind": kind, "args": args]], using: service)
+    let reply = try await call("input", ["call": ["kind": kind, "args": args], "timing": true], using: service)
+    guard let values = reply as? [String: Any], let elapsed = values["hostInputMs"] as? NSNumber else { return nil }
+    return (elapsed.doubleValue, (values["hostFinishedMs"] as? NSNumber)?.doubleValue)
   }
 }
 
@@ -137,20 +156,99 @@ struct MachineDisplaySession: Decodable, Identifiable {
   var id: String { sessionId }
 }
 
+enum MachinePhysicalPermission: String, Equatable, Hashable {
+  case screenRecording
+  case accessibility
+
+  var displayName: String {
+    switch self {
+    case .screenRecording: return "Screen Recording"
+    case .accessibility: return "Accessibility"
+    }
+  }
+}
+
 struct MachineDisplayOptions: Decodable {
   struct Availability: Decodable {
     let supported: Bool
     let reason: String?
     let enabled, control, setupRequired, fitSupported: Bool?
     let targets: [String]?
+    var missingPermissions: [String]? = nil
+    var canRequestPermissions: Bool? = nil
     /// This computer takes a file from this phone.
     var sendFile: MachineDesktopFileLimits? = nil
+
+    var missingPhysicalPermissions: [MachinePhysicalPermission] {
+      (missingPermissions ?? []).compactMap(MachinePhysicalPermission.init(rawValue:))
+    }
+
+    var needsScreenRecording: Bool {
+      missingPhysicalPermissions.contains(.screenRecording)
+    }
+
+    var needsAccessibility: Bool {
+      missingPhysicalPermissions.contains(.accessibility)
+    }
+
+    var isLocked: Bool {
+      reason?.localizedCaseInsensitiveContains("locked") == true
+    }
+
+    /// Screen Recording blocks viewing; when only Accessibility is missing,
+    /// viewing stays allowed. Legacy hosts fall back to `setupRequired`.
+    var blocksPhysicalViewing: Bool {
+      if needsScreenRecording { return true }
+      if needsAccessibility { return false }
+      return setupRequired == true
+    }
+
+    /// Offered only on Mac when the host supports prompting for this missing
+    /// permission and sharing has not been explicitly revoked (`enabled == false`).
+    func requestablePermission(
+      for permission: MachinePhysicalPermission,
+      platform: SettingsMachinePlatform
+    ) -> MachinePhysicalPermission? {
+      guard platform == .mac,
+            supported,
+            enabled == true,
+            canRequestPermissions == true,
+            !isLocked,
+            missingPhysicalPermissions.contains(permission) else {
+        return nil
+      }
+      return permission
+    }
+
+    func isPermissionSatisfied(
+      _ permission: MachinePhysicalPermission,
+      platform: SettingsMachinePlatform
+    ) -> Bool {
+      guard platform == .mac, supported, enabled == true, !isLocked else { return false }
+      switch permission {
+      case .screenRecording:
+        return !blocksPhysicalViewing
+      case .accessibility:
+        return !needsAccessibility && control == true
+      }
+    }
   }
   let platform: String?
   let sessions: [MachineDisplaySession]
   let maxSessions: Int
   let idleTimeoutMs: Int
   let `private`, physical: Availability
+
+  func replacingPhysical(_ next: Availability) -> MachineDisplayOptions {
+    MachineDisplayOptions(
+      platform: platform,
+      sessions: sessions,
+      maxSessions: maxSessions,
+      idleTimeoutMs: idleTimeoutMs,
+      private: `private`,
+      physical: next
+    )
+  }
 
   /// What the extra/temporary display action can do now.
   enum PrivateState: Equatable {
@@ -191,6 +289,15 @@ struct MachineDesktopRoom: Equatable {
   var size: CGSize = .zero
   /// The active fold, in the same space.
   var fold: CGRect?
+  var laptopPanel: CGSize?
+
+  /// Match the actual upper panel in laptop posture. The desktop stays fixed
+  /// for the share, so showing the keyboard never moves the desktop.
+  var screenFit: (width: Int, height: Int) {
+    guard let panel = laptopPanel, panel.width >= 960, panel.height >= 600 else { return fit }
+    let scale = min(1, 1920 / panel.width, 1440 / panel.height)
+    return (Self.even(panel.width * scale, in: 960...1920), Self.even(panel.height * scale, in: 600...1440))
+  }
 
   /// One point on this device shows this much of a desktop point at best:
   /// 13-point text then reads at about 10.
@@ -259,6 +366,10 @@ enum MachineDesktopSetupOutcome {
 /// and starting/switching displays.
 @MainActor
 enum MachineDesktopOperations {
+  static let permissionRecheckInterval: Duration = .seconds(2.5)
+  static let permissionRecheckWindow: TimeInterval = 90
+  static let permissionRecheckMaxAttempts = 36
+
   static func runSetup(
     host: MachineDesktopHost,
     service: SyncService,
@@ -292,7 +403,8 @@ enum MachineDesktopOperations {
     let result = try service.decode(raw, as: MachineDisplayOptions.self)
     guard !Task.isCancelled else { throw CancellationError() }
     if result.physical.supported, result.physical.enabled == true,
-       result.physical.setupRequired != true, result.physical.targets?.isEmpty == false {
+       !result.physical.blocksPhysicalViewing, result.physical.targets?.isEmpty == false,
+       !result.physical.isLocked {
       let response = try await host.call("targets", using: service)
       guard !Task.isCancelled else { throw CancellationError() }
       let decodedTargets = try service.decode(response, as: MachineDisplayTargets.self)
@@ -338,6 +450,12 @@ enum MachineDesktopOperations {
         args["fit"] = ["width": fit.width, "height": fit.height]
       }
     }
+    if kind == "physical", source == "display", options?.physical.fitSupported == true,
+       options?.physical.control == true, options?.physical.needsAccessibility != true {
+      let fit = room.screenFit
+      args["resolution"] = "fit"
+      args["fit"] = ["width": fit.width, "height": fit.height]
+    }
     if let source, let id {
       args["target"] = ["type": source, "id": id] as [String: Any]
       args["viewerLabel"] = MacDesktopLiveSession.defaultViewerLabel()
@@ -355,7 +473,7 @@ enum MachineDesktopOperations {
 /// Embedded single-entry screen section for the unified per-computer page.
 /// Opens the real main display (or resumes an active session, or adds on a
 /// headless/non-physical host) directly into the viewer; secondary displays,
-/// App window, and Add display live in the Displays selector inside the viewer.
+/// and individual windows are available in the viewer.
 struct MachineScreensSection: View {
   let machine: SettingsMachine
   let service: SyncService
@@ -363,6 +481,9 @@ struct MachineScreensSection: View {
   var viewportFold: CGRect? = nil
   /// Incremented by the host page's pull-to-refresh or Refresh action.
   var refreshToken: Int = 0
+  var returnToListOnClose = false
+  @Environment(\.dismiss) private var dismissMachine
+  @Environment(\.scenePhase) private var scenePhase
   #if DEBUG
   var previewScenario: MachineScreensPreviewScenario? = nil
   #endif
@@ -380,16 +501,30 @@ struct MachineScreensSection: View {
   @State private var starting = false
   @State private var settingUp = false
   @State private var remedy: MachineScreensRemedy?
+  @State private var requestingPermission: MachinePhysicalPermission?
+  @State private var waitingForPermission: MachinePhysicalPermission?
+  @State private var permissionWaitDeadline: Date?
+  @State private var pendingOpenAfterGrant = false
+  @State private var permissionRequestTask: Task<Void, Never>?
+  @State private var permissionRecheckTask: Task<Void, Never>?
 
   #if DEBUG
   private var isPreview: Bool { previewScenario != nil }
   #endif
 
+  @Environment(\.displayScale) private var displayScale
+  @Environment(\.duoLayout) private var duo
+
   private var room: MachineDesktopRoom {
     let fallbackSize = viewportSize.width > 0 && viewportSize.height > 0
       ? viewportSize
       : CGSize(width: 393, height: 852)
-    return MachineDesktopRoom(size: fallbackSize, fold: viewportFold)
+    var room = MachineDesktopRoom(size: fallbackSize, fold: viewportFold)
+    // The player covers the whole window, even when Settings is in a narrow column.
+    if case .stacked(let hinge) = duo.fold {
+      room.laptopPanel = CGSize(width: hinge.width * displayScale, height: hinge.midY.rounded() * displayScale)
+    }
+    return room
   }
 
   private var effectiveHost: MachineDesktopHost? {
@@ -405,9 +540,8 @@ struct MachineScreensSection: View {
     let viewerOpen = (machineViewerRequest ?? $localViewerRequest).wrappedValue != nil
     VStack(alignment: .leading, spacing: 0) {
       if let failure {
-        ADEFlatInlineNotice(
+        MachineScreenFailureNotice(
           message: failure,
-          tint: ADEColor.danger,
           retry: host.map { host in { Task { await load(host) } } }
         )
         .padding(.bottom, 12)
@@ -436,6 +570,32 @@ struct MachineScreensSection: View {
       guard !viewerOpen, let host = effectiveHost else { return }
       await load(host)
     }
+    .onChange(of: viewerOpen) { _, isOpen in
+      if isOpen {
+        permissionRequestTask?.cancel()
+        permissionRequestTask = nil
+        requestingPermission = nil
+        clearPermissionWait(clearPendingOpen: true)
+      }
+    }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .background {
+        permissionRecheckTask?.cancel()
+        permissionRecheckTask = nil
+        return
+      }
+      guard phase == .active, isPageActive, !viewerOpen, let host else { return }
+      if let waiting = waitingForPermission {
+        if let deadline = permissionWaitDeadline, Date() < deadline {
+          startPermissionRecheck(host: host, permission: waiting, deadline: deadline, immediate: true)
+          return
+        }
+        clearPermissionWait(clearPendingOpen: true)
+      }
+      guard options?.physical.supported == true,
+            targets == nil || options?.physical.control == false || options?.physical.needsAccessibility == true else { return }
+      Task { await load(host) }
+    }
     .sheet(item: $remedy) { item in
       MachineScreensRemedySheet(remedy: item) {
         remedy = nil
@@ -444,14 +604,17 @@ struct MachineScreensSection: View {
         }
       }
     }
-    .fullScreenCover(item: $localViewerRequest) { request in
+    .fullScreenCover(item: $localViewerRequest, onDismiss: {
+      if returnToListOnClose { dismissMachine() }
+    }) { request in
       request.content { localViewerRequest = nil }
     }
   }
 
   private func openViewer(_ item: MachineDisplaySession?, host: MachineDesktopHost) {
     let presentation = machineViewerRequest ?? $localViewerRequest
-    presentation.wrappedValue = MachineViewerRequest { close in
+    let returnToList: (() -> Void)? = returnToListOnClose ? { dismissMachine() } : nil
+    presentation.wrappedValue = MachineViewerRequest(returnToList: returnToList) { close in
       viewerSheet(initial: item, host: host, close: close)
     }
   }
@@ -485,21 +648,30 @@ struct MachineScreensSection: View {
     let active = candidates.filter { $0.state == "running" && $0.display != nil }
     if let running = active.first(where: { $0.kind == "physical" }) ?? active.first {
       let title = MachineScreensCopy.sessionDisplayTitle(running, platform: platform)
-      let detailParts = ["Resume", title, running.viewOnly == true ? "View only" : nil].compactMap { $0 }
-      MachineOpenScreenButton(
-        title: "Open screen",
-        symbol: running.kind == "physical" ? "display" : "rectangle.on.rectangle",
-        detail: detailParts.joined(separator: " · "),
-        busy: starting
-      ) {
-        openViewer(running, host: host)
+      let isViewOnly = running.kind == "physical"
+        && (running.viewOnly == true || options.physical.control == false || (platform == .mac && options.physical.needsAccessibility))
+      let detailParts = ["Resume", title, isViewOnly ? "View only" : nil].compactMap { $0 }
+      VStack(alignment: .leading, spacing: 6) {
+        MachineOpenScreenButton(
+          title: "Open screen",
+          symbol: running.kind == "physical" ? "display" : "rectangle.on.rectangle",
+          detail: detailParts.joined(separator: " · "),
+          busy: starting
+        ) {
+          openViewer(running, host: host)
+        }
+        if isViewOnly {
+          physicalViewOnlyHint(options, host: host, platform: platform)
+        }
       }
     } else if !candidates.isEmpty {
       MachineOpenScreenButton(title: "Open screen", detail: "Starting…", busy: true) {}
     } else if platform == .mac || options.physical.supported {
       if let targets {
         if let main = targets.mainDisplay {
-          let detail = options.physical.control == false ? "\(main.name) · View only" : main.name
+          let detail = options.physical.fitSupported == true && options.physical.control == true
+            ? "\(main.name) · May resize while you watch"
+            : "\(main.name) · \(main.width) × \(main.height)"
           VStack(alignment: .leading, spacing: 6) {
             MachineOpenScreenButton(
               title: "Open screen",
@@ -511,38 +683,37 @@ struct MachineScreensSection: View {
                 await start(host, kind: "physical", source: "display", id: main.id, generation: generation)
               }
             }
-            if options.physical.control == false {
-              viewOnlyHint(options.physical.reason ?? "")
+            if options.physical.control == false || (platform == .mac && options.physical.needsAccessibility) {
+              physicalViewOnlyHint(options, host: host, platform: platform)
             }
           }
         } else {
           // Headless host (no physical display attached): allow adding a temporary
           // display directly when ready, or surface why it is blocked.
-          headlessOrPrivateEntry(options, host: host, platform: platform, headless: true)
-        }
-      } else if options.privateState == .ready && options.maxSessions > 0 {
-        // A Mac can offer a temporary monitor while access to its own screens
-        // is off. Keep both choices in Displays and wait for an explicit pick.
-        MachineOpenScreenButton(
-          title: "Open screen",
-          detail: options.physical.supported ? "Set up screen sharing or add a display" : "Add a temporary display",
-          busy: starting
-        ) {
-          openViewer(nil, host: host)
+          if targets.windows.isEmpty {
+            headlessOrPrivateEntry(options, host: host, platform: platform, headless: true)
+          } else {
+            MachineOpenScreenButton(title: "Choose a window", symbol: "macwindow") {
+              openViewer(nil, host: host)
+            }
+          }
         }
       } else if options.physical.supported {
-        let status = MachineScreensCopy.physicalStatus(options.physical, machineName: machine.title)
-        ADEFlatSectionHeader("Screen")
-          .padding(.bottom, 4)
-        MachineBlockedScreenRow(
-          machine: machine,
-          symbol: options.physical.reason?.localizedCaseInsensitiveContains("locked") == true ? "lock" : "display",
-          title: "This Mac’s screens",
-          line: status.line,
-          actionLabel: status.actionLabel,
-          accentAction: status.accentAction
+        let hint = MachineScreensCopy.screenHint(options.physical, platform: platform)
+        let requestable = options.physical.requestablePermission(for: .screenRecording, platform: platform)
+        MachineScreenHint(
+          title: hint.title,
+          detail: hint.detail,
+          loading: loading,
+          actionTitle: requestable != nil ? MachineScreensCopy.openSettingsActionTitle : nil,
+          actionBusy: requestingPermission == .screenRecording,
+          actionStatus: waitingForPermission == .screenRecording
+            ? MachineScreensCopy.waitingForPermissionStatus(.screenRecording) : nil,
+          action: requestable.map { permission in
+            { requestPermission(permission, host: host, openOnGrant: true) }
+          }
         ) {
-          remedy = status.remedy
+          Task { await load(host) }
         }
       } else {
         ADEFlatSectionHeader("Screen")
@@ -558,6 +729,26 @@ struct MachineScreensSection: View {
     }
   }
 
+  private func physicalViewOnlyHint(
+    _ options: MachineDisplayOptions,
+    host: MachineDesktopHost,
+    platform: SettingsMachinePlatform
+  ) -> some View {
+    let requestable = options.physical.requestablePermission(for: .accessibility, platform: platform)
+    return MachineScreenHint(
+      title: "View only",
+      detail: MachineScreensCopy.controlHint(options.physical, platform: platform),
+      loading: loading,
+      actionTitle: requestable != nil ? MachineScreensCopy.openSettingsActionTitle : nil,
+      actionBusy: requestingPermission == .accessibility,
+      actionStatus: waitingForPermission == .accessibility
+        ? MachineScreensCopy.waitingForPermissionStatus(.accessibility) : nil,
+      action: requestable.map { permission in
+        { requestPermission(permission, host: host, openOnGrant: false) }
+      }
+    ) { Task { await load(host) } }
+  }
+
   @ViewBuilder
   private func headlessOrPrivateEntry(
     _ options: MachineDisplayOptions,
@@ -571,13 +762,13 @@ struct MachineScreensSection: View {
       let detail: String = {
         if headless { return "No monitor attached · temporary display · closes after \(idleMins) min away" }
         switch platform {
-        case .windows: return "Windows desktop · closes after \(idleMins) min away"
+        case .windows: return "Closes after \(idleMins) min away"
         case .linux: return "Virtual display · closes after \(idleMins) min away"
         case .mac, .unknown: return "Temporary display · closes after \(idleMins) min away"
         }
       }()
       MachineOpenScreenButton(
-        title: "Open screen",
+        title: platform == .windows ? "Open separate desktop" : "Open screen",
         symbol: "rectangle.badge.plus",
         detail: detail,
         busy: starting
@@ -651,48 +842,220 @@ struct MachineScreensSection: View {
     }
   }
 
-  private func viewOnlyHint(_ reason: String) -> some View {
-    let hintLine = reason.localizedCaseInsensitiveContains("accessibility")
-      ? "View only — allow Accessibility on this Mac to control"
-      : "View only — turn on control at this Mac to click or type"
-    return HStack(spacing: 8) {
-      Text(hintLine)
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-      Spacer(minLength: 8)
-      Button("How to allow") {
-        remedy = MachineScreensCopy.physicalControlRemedy(machineName: machine.title, reason: reason)
-      }
-      .font(.footnote.weight(.semibold))
-      .foregroundStyle(ADEColor.accentText)
-      .buttonStyle(.plain)
-      .frame(minHeight: 44)
-    }
-  }
-
   private func load(_ host: MachineDesktopHost) async {
     guard !loading else { return }
     failure = nil
     loading = true
-    defer { loading = false }
+    var fetchedResult: (options: MachineDisplayOptions, targets: MachineDisplayTargets?)?
     do {
       #if DEBUG
       if let previewScenario {
         let sample = previewScenario.fixture(for: machine)
         options = sample.options
         targets = sample.targets
+        loading = false
         return
       }
       #endif
       let fetched = try await MachineDesktopOperations.fetchCapabilities(host: host, service: service)
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled else {
+        loading = false
+        return
+      }
       options = fetched.options
       targets = fetched.targets
+      fetchedResult = fetched
     } catch {
+      loading = false
       guard !Task.isCancelled else { return }
       targets = nil
       failure = error.localizedDescription
+      return
+    }
+    loading = false
+    if let fetchedResult {
+      handleCapabilitiesUpdated(fetchedResult, host: host)
+    }
+  }
+
+  private func requestPermission(
+    _ permission: MachinePhysicalPermission,
+    host: MachineDesktopHost,
+    openOnGrant: Bool
+  ) {
+    let viewerOpen = (machineViewerRequest ?? $localViewerRequest).wrappedValue != nil
+    guard isPageActive, !viewerOpen, effectiveHost == host, requestingPermission == nil else { return }
+    permissionRequestTask?.cancel()
+    permissionRecheckTask?.cancel()
+    permissionRecheckTask = nil
+    failure = nil
+    if openOnGrant {
+      pendingOpenAfterGrant = true
+      permissionWaitDeadline = Date().addingTimeInterval(MachineDesktopOperations.permissionRecheckWindow)
+    }
+
+    #if DEBUG
+    if isPreview {
+      waitingForPermission = permission
+      permissionWaitDeadline = Date().addingTimeInterval(MachineDesktopOperations.permissionRecheckWindow)
+      return
+    }
+    #endif
+
+    requestingPermission = permission
+    permissionRequestTask = Task {
+      defer {
+        if requestingPermission == permission { requestingPermission = nil }
+      }
+      do {
+        let updated = try await host.requestPhysicalPermission(permission, using: service)
+        let viewerOpenNow = (machineViewerRequest ?? $localViewerRequest).wrappedValue != nil
+        guard !Task.isCancelled, isPageActive, !viewerOpenNow, effectiveHost == host else { return }
+        if let current = options {
+          options = current.replacingPhysical(updated)
+        }
+        let platform = options.map { MachineScreensCopy.normalizedPlatform($0, machine: machine) } ?? machine.platform
+        if updated.isPermissionSatisfied(permission, platform: platform) {
+          if requestingPermission == permission { requestingPermission = nil }
+          clearPermissionWait(clearPendingOpen: false)
+          await load(host)
+          return
+        }
+        if updated.requestablePermission(for: permission, platform: platform) != nil {
+          let deadline = Date().addingTimeInterval(MachineDesktopOperations.permissionRecheckWindow)
+          waitingForPermission = permission
+          permissionWaitDeadline = deadline
+          startPermissionRecheck(host: host, permission: permission, deadline: deadline, immediate: false)
+        } else {
+          clearPermissionWait(clearPendingOpen: true)
+        }
+      } catch {
+        guard !Task.isCancelled, isPageActive, effectiveHost == host else { return }
+        let code = (error as NSError).userInfo["ADEErrorCode"] as? String
+        let platform = options.map { MachineScreensCopy.normalizedPlatform($0, machine: machine) } ?? machine.platform
+        if code == "MACHINE_DESKTOP_SETUP_REQUIRED",
+           options?.physical.requestablePermission(for: permission, platform: platform) != nil {
+          let deadline = permissionWaitDeadline.flatMap { $0 > Date() ? $0 : nil }
+            ?? Date().addingTimeInterval(MachineDesktopOperations.permissionRecheckWindow)
+          waitingForPermission = permission
+          permissionWaitDeadline = deadline
+          startPermissionRecheck(host: host, permission: permission, deadline: deadline, immediate: false)
+          return
+        }
+        clearPermissionWait(clearPendingOpen: true)
+        failure = error.localizedDescription
+      }
+    }
+  }
+
+  private func startPermissionRecheck(
+    host: MachineDesktopHost,
+    permission: MachinePhysicalPermission,
+    deadline: Date,
+    immediate: Bool
+  ) {
+    permissionRecheckTask?.cancel()
+    permissionRecheckTask = Task {
+      var consecutiveErrors = 0
+      for attempt in 0..<MachineDesktopOperations.permissionRecheckMaxAttempts {
+        if attempt > 0 || !immediate {
+          do {
+            try await Task.sleep(for: MachineDesktopOperations.permissionRecheckInterval)
+          } catch {
+            return
+          }
+        }
+        guard !Task.isCancelled else { return }
+        let viewerOpen = (machineViewerRequest ?? $localViewerRequest).wrappedValue != nil
+        guard isPageActive, !viewerOpen, scenePhase == .active, effectiveHost == host,
+              waitingForPermission == permission else {
+          return
+        }
+        guard Date() < deadline else {
+          clearPermissionWait(clearPendingOpen: true)
+          return
+        }
+        if loading || requestingPermission != nil { continue }
+        // Wait quietly if the Mac is restarting DAEX after a macOS TCC grant.
+        if !host.connected(service) { continue }
+        do {
+          let fetched = try await MachineDesktopOperations.fetchCapabilities(host: host, service: service)
+          guard !Task.isCancelled else { return }
+          let viewerOpenNow = (machineViewerRequest ?? $localViewerRequest).wrappedValue != nil
+          guard isPageActive, !viewerOpenNow, effectiveHost == host,
+                waitingForPermission == permission else {
+            return
+          }
+          consecutiveErrors = 0
+          options = fetched.options
+          targets = fetched.targets
+          failure = nil
+          handleCapabilitiesUpdated(fetched, host: host)
+          if waitingForPermission != permission { return }
+        } catch {
+          guard !Task.isCancelled else { return }
+          consecutiveErrors += 1
+          if consecutiveErrors >= 4 {
+            clearPermissionWait(clearPendingOpen: true)
+            return
+          }
+        }
+      }
+      if waitingForPermission == permission {
+        clearPermissionWait(clearPendingOpen: true)
+      }
+    }
+  }
+
+  private func handleCapabilitiesUpdated(
+    _ fetched: (options: MachineDisplayOptions, targets: MachineDisplayTargets?),
+    host: MachineDesktopHost
+  ) {
+    let platform = MachineScreensCopy.normalizedPlatform(fetched.options, machine: machine)
+    if let waited = waitingForPermission {
+      if fetched.options.physical.isPermissionSatisfied(waited, platform: platform) {
+        clearPermissionWait(clearPendingOpen: false)
+      } else if fetched.options.physical.requestablePermission(for: waited, platform: platform) == nil {
+        clearPermissionWait(clearPendingOpen: true)
+      }
+    }
+    guard pendingOpenAfterGrant else { return }
+    if let deadline = permissionWaitDeadline, Date() >= deadline {
+      pendingOpenAfterGrant = false
+      permissionWaitDeadline = nil
+      return
+    }
+    let viewerOpen = (machineViewerRequest ?? $localViewerRequest).wrappedValue != nil
+    guard isPageActive, !viewerOpen, effectiveHost == host else { return }
+    if fetched.options.physical.isPermissionSatisfied(.screenRecording, platform: platform) {
+      pendingOpenAfterGrant = false
+      permissionWaitDeadline = nil
+      if let running = fetched.options.sessions.first(where: {
+        $0.kind == "physical" && $0.state == "running" && $0.display != nil
+      }) {
+        openViewer(running, host: host)
+      } else if let main = fetched.targets?.mainDisplay {
+        beginLaunch(host: host) { generation in
+          await start(host, kind: "physical", source: "display", id: main.id, generation: generation)
+        }
+      }
+    } else if fetched.options.physical.enabled == false
+      || !fetched.options.physical.supported
+      || fetched.options.physical.isLocked {
+      pendingOpenAfterGrant = false
+      permissionWaitDeadline = nil
+    }
+  }
+
+  private func clearPermissionWait(clearPendingOpen: Bool) {
+    permissionRecheckTask?.cancel()
+    permissionRecheckTask = nil
+    waitingForPermission = nil
+    if clearPendingOpen {
+      pendingOpenAfterGrant = false
+      permissionWaitDeadline = nil
+    } else if !pendingOpenAfterGrant {
+      permissionWaitDeadline = nil
     }
   }
 
@@ -709,6 +1072,10 @@ struct MachineScreensSection: View {
     launchGeneration &+= 1
     launchTask?.cancel()
     launchTask = nil
+    permissionRequestTask?.cancel()
+    permissionRequestTask = nil
+    requestingPermission = nil
+    clearPermissionWait(clearPendingOpen: true)
     if starting || settingUp {
       starting = false
       settingUp = false
@@ -727,6 +1094,10 @@ struct MachineScreensSection: View {
     let allowWhileLoading = false
     #endif
     guard allowWhileLoading || !loading else { return }
+    permissionRequestTask?.cancel()
+    permissionRequestTask = nil
+    requestingPermission = nil
+    clearPermissionWait(clearPendingOpen: true)
     launchTask?.cancel()
     launchGeneration &+= 1
     let generation = launchGeneration
@@ -812,22 +1183,44 @@ struct MachineScreensSection: View {
     loading = true
     starting = true
     failure = nil
-    defer {
-      if launchGeneration == generation {
-        loading = false
-        starting = false
-      }
-    }
+    var needsPermissionRefresh = false
+    var launchError: String?
     do {
       let item = try await MachineDesktopOperations.startSession(
         host: host, service: service, options: options, room: room,
         kind: kind, source: source, id: id
       )
+      if launchGeneration == generation {
+        loading = false
+        starting = false
+      }
       guard ownsLaunch(generation, host: host) else { return }
       openViewer(item, host: host)
+      return
     } catch {
+      if launchGeneration == generation {
+        loading = false
+        starting = false
+      }
       guard ownsLaunch(generation, host: host) else { return }
-      failure = error.localizedDescription
+      let code = (error as NSError).userInfo["ADEErrorCode"] as? String
+      if kind == "physical", code == "MACHINE_DESKTOP_SETUP_REQUIRED" {
+        needsPermissionRefresh = true
+      }
+      launchError = error.localizedDescription
+    }
+    if needsPermissionRefresh {
+      await load(host)
+      guard ownsLaunch(generation, host: host) else { return }
+      if failure == nil, options?.physical.blocksPhysicalViewing == true,
+         options?.physical.enabled == true, options?.physical.supported == true {
+        pendingOpenAfterGrant = true
+        permissionWaitDeadline = Date().addingTimeInterval(MachineDesktopOperations.permissionRecheckWindow)
+      } else if failure == nil {
+        failure = launchError
+      }
+    } else {
+      failure = launchError
     }
   }
 }

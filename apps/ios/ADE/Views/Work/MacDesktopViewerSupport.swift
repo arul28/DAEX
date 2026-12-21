@@ -346,6 +346,9 @@ final class MacDesktopTakeoverInput: ObservableObject {
   var onPointerMoved: (@MainActor (MacDesktopPoint) -> Void)?
 
   private var sender: MacDesktopInputSender?
+  var orderedClicks = false {
+    didSet { sender?.orderedClicks = orderedClicks }
+  }
   private weak var holder: MacDesktopControlHolder?
   private var trackpad = MacDesktopTrackpadInterpreter()
   private var scroll = MacDesktopScrollAccumulator()
@@ -360,7 +363,7 @@ final class MacDesktopTakeoverInput: ObservableObject {
   func configure(laneId: String, holder: MacDesktopControlHolder, send: @escaping @MainActor (String, [String: Any]) async throws -> Void) {
     guard sender == nil else { return }
     self.holder = holder
-    let sender = MacDesktopInputSender(laneId: laneId, controllerId: holder.token, holder: holder, send: send)
+    let sender = MacDesktopInputSender(laneId: laneId, controllerId: holder.token, holder: holder, orderedClicks: orderedClicks, send: send)
     sender.onDownWentOut = { [weak self] in self?.relay.downWentOut() }
     sender.onDownAnswered = { [weak self] error in
       guard let self else { return }
@@ -402,6 +405,7 @@ final class MacDesktopTakeoverInput: ObservableObject {
       pressCancelled()
     }
     hardwareModifiers = []
+    latched = []
   }
 
   /// Discard unsent input before lifting a button that may already be down.

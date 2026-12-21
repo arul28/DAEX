@@ -11,11 +11,13 @@ struct MachineDesktopActionsMenu: View {
   let onOpen: (String) -> Void
   var onSwitchDisplay: (() -> Void)? = nil
   let onStop: () -> Void
+  var soundSession: MacDesktopLiveSession? = nil
 
   var body: some View {
     ADEMenu {
+      if let soundSession { MachineDesktopSoundAction(session: soundSession) }
       if let onSwitchDisplay {
-        Button("Switch display", systemImage: "rectangle.on.rectangle", action: onSwitchDisplay)
+        Button("Switch screen…", systemImage: "rectangle.on.rectangle", action: onSwitchDisplay)
       }
       if isPrivate {
         Section("Open on \(name)") {
@@ -27,9 +29,8 @@ struct MachineDesktopActionsMenu: View {
           Button("Send a file", systemImage: "square.and.arrow.up", action: onSendFile)
             .disabled(sending)
         }
-        Button("End display", systemImage: "stop.circle", role: .destructive, action: onStop)
       } else {
-        Button("Stop sharing", systemImage: "stop.circle", role: .destructive, action: onStop)
+        Button("Stop sharing for everyone…", systemImage: "stop.circle", role: .destructive, action: onStop)
       }
     } label: {
       Image(systemName: "ellipsis")
@@ -43,6 +44,21 @@ struct MachineDesktopActionsMenu: View {
     .buttonStyle(.plain)
     .accessibilityLabel("Display actions")
     .accessibilityIdentifier("MachineDesktopPlayer.MoreMenu")
+  }
+}
+
+private struct MachineDesktopSoundAction: View {
+  @ObservedObject var session: MacDesktopLiveSession
+
+  var body: some View {
+    if session.soundState != .unavailable {
+      let playing = session.soundState == .playing
+      Button(playing ? "Mute Mac audio" : "Play Mac audio",
+             systemImage: playing ? "speaker.slash" : "speaker.wave.2") {
+        Task { await session.toggleSound() }
+      }
+      .disabled(session.soundState == .changing || session.phase != .live)
+    }
   }
 }
 

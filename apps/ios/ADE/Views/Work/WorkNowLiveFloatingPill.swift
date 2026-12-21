@@ -135,13 +135,13 @@ func workNowLiveSnapshot(
           chip: chip
         ))
       }
-    case .appControl(let appName, let live):
+    case .appControl(let live):
       activeTabs.insert(.appControl)
       if live {
         streams.append(WorkNowLiveStreamItem(
           id: chip.id,
           kind: .appControl(laneId: chip.remote?.laneId ?? ""),
-          title: appName.isEmpty ? "App Control" : appName,
+          title: chip.remote.map { "App Control · \($0.machineName)" } ?? "App Control",
           statusText: "Live",
           symbolName: "macwindow",
           isAgentActive: false,

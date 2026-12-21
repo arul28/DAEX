@@ -7,7 +7,7 @@ import UIKit
 /// (`appControl.streamSubscribe`, `macDesktop.streamSubscribe`).
 let workLiveStreamSubscriptionIdMaxLength = 128
 
-/// This phone's id for one live stream (App Control, Mac Desktop) of one lane.
+/// This phone's id for one desktop stream of one lane.
 /// The readable `ios-<device>-<kind>-<lane>` when it fits; a lane id that
 /// makes it too long (a lane on another machine) gets a fixed-length hash of
 /// it instead. Either way it is the same for a subscribe and its unsubscribe,
@@ -101,14 +101,16 @@ final class AppControlLiveSession: ObservableObject {
 
   private var lastSeq = -1
   private var isStarting = false
+  private var stopped = false
   /// Bumped by every stop so a subscribe in flight cannot land on a session
   /// that was torn down while it waited.
   private var generation = 0
 
-  init(laneId: String, subscriptionId: String, viewerLabel: String?) {
+  init(laneId: String) {
     self.laneId = laneId
-    self.subscriptionId = subscriptionId
-    self.viewerLabel = viewerLabel
+    // A late unsubscribe from a previous card or viewer must never end this one.
+    subscriptionId = "ios-app-control-\(UUID().uuidString)"
+    viewerLabel = MacDesktopLiveSession.defaultViewerLabel()
   }
 
   /// The picture's shape. A desktop app window is usually wider than tall, so
@@ -123,14 +125,19 @@ final class AppControlLiveSession: ObservableObject {
   var hasFrame: Bool { image != nil }
 
   func start(using service: SyncService) async {
-    guard !isStarting else { return }
+    guard !isStarting, !stopped else { return }
+    service.registerAppControlStream(
+      laneId: laneId, subscriptionId: subscriptionId,
+      onFrame: { [weak self] frame in self?.consume(frame) },
+      onEnded: { [weak self] ended in self?.noteEnded(ended) }
+    )
     isStarting = true
     defer { isStarting = false }
     generation += 1
     let token = generation
     lastSeq = -1
     shownFrame = nil
-    if image == nil { phase = .connecting }
+    phase = .connecting
     do {
       let reply = try await service.appControlStreamSubscribe(
         laneId: laneId,
@@ -138,14 +145,11 @@ final class AppControlLiveSession: ObservableObject {
         viewerLabel: viewerLabel
       )
       guard token == generation else {
-        // Stopped while the subscribe was in flight. The unsubscribe sent then
-        // reached the host before this subscription existed there, so it
-        // would stream to nobody. Release it, unless a newer view already
-        // registered the same id and now shares it.
-        if !service.isAppControlStreamRegistered(subscriptionId: subscriptionId),
-           service.connectionState == .connected {
+        // Stop may have reached the host before this subscription existed.
+        // Each viewer has its own id, so releasing it twice is safe.
+        if service.isLaneMachineConnected(laneId: laneId) {
           let id = subscriptionId
-          Task { try? await service.appControlStreamUnsubscribe(subscriptionId: id) }
+          Task { [laneId] in try? await service.appControlStreamUnsubscribe(laneId: laneId, subscriptionId: id) }
         }
         return
       }
@@ -154,7 +158,7 @@ final class AppControlLiveSession: ObservableObject {
         pictureHeight = height
       }
       controlCapabilities = reply.control
-      if phase != .live { phase = .waitingForFrame }
+      if phase == .connecting { phase = .waitingForFrame }
     } catch {
       guard token == generation else { return }
       phase = .failed(Self.message(for: error))
@@ -163,12 +167,14 @@ final class AppControlLiveSession: ObservableObject {
 
   /// Safe to call twice and before a start completed.
   func stop(using service: SyncService) {
+    guard !stopped else { return }
+    stopped = true
     generation += 1
     isStarting = false
     service.unregisterAppControlStream(subscriptionId: subscriptionId)
-    if service.connectionState == .connected, service.supportsAppControlStream {
+    if service.isLaneMachineConnected(laneId: laneId), service.supportsAppControlStream(laneId: laneId) {
       let id = subscriptionId
-      Task { try? await service.appControlStreamUnsubscribe(subscriptionId: id) }
+      Task { [laneId] in try? await service.appControlStreamUnsubscribe(laneId: laneId, subscriptionId: id) }
     }
     phase = .idle
     image = nil
@@ -209,29 +215,8 @@ final class AppControlLiveSession: ObservableObject {
       return "Live App Control isn't available from this machine."
     }
     return macDesktopVisibleMessage(nsError.localizedDescription, code: nsError.userInfo["ADEErrorCode"] as? String)
-      ?? "Couldn't reach App Control on your Mac. Try again."
+      ?? "Couldn't reach App Control on this computer. Try again."
   }
-}
-
-/// A session registered for frames and end notices. The caller's id keeps the
-/// card and the full-screen viewer from unsubscribing each other.
-@MainActor
-func mountAppControlLiveSession(
-  laneId: String,
-  subscriptionId: String,
-  using syncService: SyncService
-) -> AppControlLiveSession {
-  let session = AppControlLiveSession(
-    laneId: laneId,
-    subscriptionId: subscriptionId,
-    viewerLabel: MacDesktopLiveSession.defaultViewerLabel()
-  )
-  syncService.registerAppControlStream(
-    subscriptionId: session.subscriptionId,
-    onFrame: { [weak session] frame in session?.consume(frame) },
-    onEnded: { [weak session] ended in session?.noteEnded(ended) }
-  )
-  return session
 }
 
 /// Frames flow only while the app is attached over CDP.
@@ -289,7 +274,7 @@ struct AppControlWaitingLine: View {
       case .waitingForFrame:
         if live {
           ProgressView().tint(onDark ? .white : nil)
-          Text("Waiting for the app to draw…")
+          Text("Waiting for the first picture…")
         } else {
           Image(systemName: "macwindow").foregroundStyle(ADEColor.textMuted)
           Text("The app isn't attached.")
@@ -450,6 +435,7 @@ struct AppControlStageMessage: View {
   let mirror: AppControlSessionSnapshot
   let isLive: Bool
   let reconnect: () -> Void
+  @State private var waitingTooLong = false
 
   @ViewBuilder
   var body: some View {
@@ -472,7 +458,13 @@ struct AppControlStageMessage: View {
     } else if !mirror.hasFrame || mirror.offersReconnect {
       VStack(spacing: 12) {
         AppControlWaitingLine(phase: mirror.phase, live: isLive, onDark: true)
-        if mirror.offersReconnect {
+          .task(id: mirror.phase) {
+            waitingTooLong = false
+            guard mirror.phase == .waitingForFrame else { return }
+            try? await Task.sleep(for: .seconds(8))
+            if !Task.isCancelled { waitingTooLong = true }
+          }
+        if mirror.offersReconnect || (waitingTooLong && mirror.phase == .waitingForFrame) {
           Button {
             ADEHaptics.light()
             reconnect()

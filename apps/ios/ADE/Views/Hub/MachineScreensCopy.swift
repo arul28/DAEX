@@ -29,6 +29,14 @@ enum MachineScreensCopy {
     return machine.platform
   }
 
+  // Older hosts return the raw driver message, sometimes wrapped in an RPC error.
+  static func isPrivateWindowsSessionBusy(_ message: String) -> Bool {
+    message.localizedCaseInsensitiveContains("Another private Windows session is signed in")
+      || message.contains("WINDOWS_DESKTOP_HELD")
+  }
+
+  static let privateWindowsSessionBusy = "The separate Windows desktop is in use. Try again when that session ends."
+
   static func idleMinutes(_ options: MachineDisplayOptions) -> Int {
     max(1, options.idleTimeoutMs / 60_000)
   }
@@ -66,107 +74,50 @@ enum MachineScreensCopy {
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 
-  /// Concise 1-line status + action label + remedy sheet for a Mac's real screens
-  /// when they cannot be listed yet (sharing off, permission missing, locked).
-  static func physicalStatus(
-    _ physical: MachineDisplayOptions.Availability,
-    machineName: String
-  ) -> (line: String, actionLabel: String, accentAction: Bool, remedy: MachineScreensRemedy) {
-    let reason = physical.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let lower = reason.lowercased()
+  static let openSettingsActionTitle = "Open Settings on Mac"
 
-    if physical.enabled == false {
-      return (
-        line: "Off on this Mac — turn on there to view or control",
-        actionLabel: "Set up",
-        accentAction: true,
-        remedy: MachineScreensRemedy(
-          title: "Share \(machineName)’s screens",
-          summary: "For privacy, sharing your Mac’s real screens is always turned on at the Mac with Touch ID or your password. You can stop sharing from the Mac at any time.",
-          steps: [
-            "Open Terminal on \(machineName) and run one of the commands below.",
-            "Approve the Touch ID or password prompt on your Mac.",
-            "Come back here and tap Refresh."
-          ],
-          commands: [
-            .init(label: "View and control", command: "daex machines share-screen on --control"),
-            .init(label: "View only", command: "daex machines share-screen on")
-          ]
-        )
-      )
-    }
-
-    if physical.setupRequired == true || lower.contains("screen recording") {
-      return (
-        line: "Needs Screen Recording permission on this Mac",
-        actionLabel: "How to fix",
-        accentAction: true,
-        remedy: MachineScreensRemedy(
-          title: "Allow Screen Recording",
-          summary: "macOS requires Screen Recording permission before \(Brand.name) can show \(machineName)’s screens.",
-          steps: [
-            "On \(machineName), open System Settings → Privacy & Security → Screen & System Audio Recording.",
-            "Turn on \(Brand.name).",
-            "To click and type too, turn on \(Brand.name) under Privacy & Security → Accessibility.",
-            "Come back here and tap Refresh."
-          ]
-        )
-      )
-    }
-
-    if lower.contains("locked") {
-      return (
-        line: "This Mac is locked — unlock it there first",
-        actionLabel: "How to fix",
-        accentAction: false,
-        remedy: MachineScreensRemedy(
-          title: "Unlock \(machineName)",
-          summary: "\(machineName) is locked right now, so its screen cannot be viewed or controlled.",
-          steps: [
-            "Unlock \(machineName) at the keyboard or with Touch ID.",
-            "Come back here and tap Refresh."
-          ]
-        )
-      )
-    }
-
-    let short = shorten(reason, fallback: "Screens aren’t available on this Mac right now")
-    return (
-      line: short,
-      actionLabel: "How to fix",
-      accentAction: false,
-      remedy: MachineScreensRemedy(
-        title: "Screens unavailable",
-        summary: reason.isEmpty ? "This Mac isn’t sharing its screens right now." : reason,
-        steps: ["Check \(Brand.name) on \(machineName), then tap Refresh."]
-      )
-    )
+  static func waitingForPermissionStatus(_ permission: MachinePhysicalPermission) -> String {
+    "Waiting for \(permission.displayName) on the Mac…"
   }
 
-  static func physicalControlRemedy(machineName: String, reason: String) -> MachineScreensRemedy {
+  /// The host decides whether a physical display can be opened. Keep the next
+  /// step beside the screen action instead of sending the phone to a setup sheet.
+  static func screenHint(
+    _ physical: MachineDisplayOptions.Availability,
+    platform: SettingsMachinePlatform
+  ) -> (title: String, detail: String) {
+    let reason = physical.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let lower = reason.lowercased()
-    if lower.contains("accessibility") {
-      return MachineScreensRemedy(
-        title: "Allow control on \(machineName)",
-        summary: "You can watch \(machineName)’s screens now. To click and type, allow Accessibility in macOS settings.",
-        steps: [
-          "On \(machineName), open System Settings → Privacy & Security → Accessibility.",
-          "Turn on \(Brand.name).",
-          "Come back here and tap Refresh."
-        ]
-      )
+    if physical.isLocked {
+      return ("Screen locked", "Unlock the computer to view its screen.")
     }
-    return MachineScreensRemedy(
-      title: "Allow control on \(machineName)",
-      summary: "Screen sharing on \(machineName) is currently set to view only. Turn on control at the Mac with Touch ID or your password.",
-      steps: [
-        "Run this command in Terminal on \(machineName):",
-        "Approve the Touch ID or password prompt on your Mac, then tap Refresh."
-      ],
-      commands: [
-        .init(label: "View and control", command: "daex machines share-screen on --control")
-      ]
-    )
+    if platform == .windows, lower.contains("console") || lower.contains("disconnected") || lower.contains("remote desktop") {
+      return ("Screen unavailable", "Sign in directly on the PC and open \(Brand.name) there.")
+    }
+    if physical.enabled == false {
+      return ("Screen sharing off", "On this \(platform == .windows ? "PC" : "Mac"), open \(Brand.name) → Connections → Phone → Screen Sharing.")
+    }
+    if platform == .mac, physical.needsScreenRecording || physical.setupRequired == true || lower.contains("screen recording") {
+      if physical.requestablePermission(for: .screenRecording, platform: platform) != nil {
+        return ("Screen Recording required", "Allow \(Brand.name) in System Settings on the Mac to view its screen.")
+      }
+      return ("Screen Recording required", "On the Mac, allow \(Brand.name) in System Settings → Privacy & Security → Screen & System Audio Recording.")
+    }
+    return ("Screen unavailable", reason.isEmpty ? "Check the connection to this computer." : reason)
+  }
+
+  static func controlHint(
+    _ physical: MachineDisplayOptions.Availability,
+    platform: SettingsMachinePlatform
+  ) -> String {
+    if platform == .mac,
+       physical.needsAccessibility || physical.reason?.localizedCaseInsensitiveContains("accessibility") == true {
+      if physical.requestablePermission(for: .accessibility, platform: platform) != nil {
+        return "You can view now. Allow Accessibility for \(Brand.name) in System Settings on the Mac to control it."
+      }
+      return "To control the Mac, allow \(Brand.name) in System Settings → Privacy & Security → Accessibility."
+    }
+    return "On the computer, open \(Brand.name) → Connections → Phone → Screen Sharing and choose View and Control."
   }
 
   /// Concise 1-line status + action label + remedy sheet for an extra/temporary
@@ -182,14 +133,29 @@ enum MachineScreensCopy {
 
     switch platform {
     case .windows:
-      if lower.contains("remote desktop") || lower.contains("console") {
+      if lower.contains("locked") {
+        return (
+          line: "This PC is locked — unlock it there first",
+          actionLabel: "How to fix",
+          accentAction: false,
+          remedy: MachineScreensRemedy(
+            title: "Unlock \(machineName)",
+            summary: "\(machineName) is locked right now.",
+            steps: [
+              "Unlock \(machineName) at the PC.",
+              "Come back here and tap Refresh."
+            ]
+          )
+        )
+      }
+      if lower.contains("disconnected") || lower.contains("remote desktop") || lower.contains("console") {
         return (
           line: "Open \(Brand.name) on this PC",
           actionLabel: "How to fix",
           accentAction: false,
           remedy: MachineScreensRemedy(
             title: "Open \(Brand.name) locally",
-            summary: "\(Brand.name) is running in Remote Desktop or another Windows session. To start a separate desktop for your phone, \(Brand.name) needs to run on the PC’s own screen.",
+            summary: "\(Brand.name) is running in a disconnected or remote session. Sign in on the PC itself to share its desktop.",
             steps: [
               "Sign in directly on the PC with its keyboard and screen.",
               "Open \(Brand.name) there.",
@@ -229,29 +195,14 @@ enum MachineScreensCopy {
           )
         )
       }
-      if lower.contains("locked") {
+      if isPrivateWindowsSessionBusy(trimmed) || lower.contains("another lane") || lower.contains("using") || lower.contains("busy") {
         return (
-          line: "This PC is locked — unlock it there first",
-          actionLabel: "How to fix",
-          accentAction: false,
-          remedy: MachineScreensRemedy(
-            title: "Unlock \(machineName)",
-            summary: "\(machineName) is locked right now.",
-            steps: [
-              "Unlock \(machineName) at the PC.",
-              "Come back here and tap Refresh."
-            ]
-          )
-        )
-      }
-      if lower.contains("another lane") || lower.contains("using") || lower.contains("busy") {
-        return (
-          line: "Another session is already using this PC’s desktop",
+          line: "The separate Windows desktop is in use",
           actionLabel: "Details",
           accentAction: false,
           remedy: MachineScreensRemedy(
             title: "Windows desktop is busy",
-            summary: "Windows can run one separate desktop session at a time on \(machineName). Stop the other running session first, then tap Refresh."
+            summary: privateWindowsSessionBusy
           )
         )
       }
@@ -503,8 +454,91 @@ struct MachineChoiceLabel: View {
   }
 }
 
-/// Primary single-entry button on the computer page ("Open screen"), matching
-/// `SettingsMachinePrimaryButton` with an inline spinner while starting.
+/// Refresh only checks capabilities. It cannot free an occupied Windows session.
+struct MachineScreenFailureNotice: View {
+  let message: String
+  var retry: (() -> Void)?
+
+  var body: some View {
+    if MachineScreensCopy.isPrivateWindowsSessionBusy(message) {
+      Label(MachineScreensCopy.privateWindowsSessionBusy, systemImage: "info.circle")
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+    } else {
+      ADEFlatInlineNotice(message: message, tint: ADEColor.danger, retry: retry)
+    }
+  }
+}
+
+/// Shared between the machine page and the screen picker.
+struct MachineScreenHint: View {
+  let title: String
+  let detail: String
+  let loading: Bool
+  var actionTitle: String? = nil
+  var actionBusy = false
+  var actionStatus: String? = nil
+  var action: (() -> Void)? = nil
+  let refresh: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(alignment: .center, spacing: 12) {
+        VStack(alignment: .leading, spacing: 5) {
+          Text(title).font(.headline).foregroundStyle(ADEColor.textPrimary)
+          Text(detail)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        Button(action: refresh) {
+          Group {
+            if loading { ProgressView() }
+            else { Image(systemName: "arrow.clockwise").font(.body.weight(.semibold)) }
+          }
+          .frame(width: 44, height: 44)
+          .background(ADEColor.accent.opacity(0.10), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(ADEColor.accentText)
+        .accessibilityLabel("Refresh screen access")
+        .disabled(loading || actionBusy)
+      }
+
+      if let actionTitle, let action {
+        VStack(alignment: .leading, spacing: 8) {
+          Button(action: action) {
+            HStack(spacing: 6) {
+              if actionBusy {
+                ProgressView().controlSize(.small)
+              } else {
+                Image(systemName: "gearshape")
+              }
+              Text(actionTitle)
+            }
+          }
+          .buttonStyle(ADEKitButtonStyle(tone: .accent, adaptive: true))
+          .disabled(actionBusy || loading)
+
+          if let actionStatus {
+            HStack(spacing: 6) {
+              ProgressView().controlSize(.mini)
+              Text(actionStatus)
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+        }
+      }
+    }
+    .padding(16)
+    .background(ADEColor.surfaceBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+  }
+}
+
 struct MachineOpenScreenButton: View {
   let title: String
   var symbol = "display"
@@ -513,39 +547,39 @@ struct MachineOpenScreenButton: View {
   let action: () -> Void
 
   var body: some View {
-    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
     Button(action: action) {
-      HStack(spacing: 12) {
-        Group {
-          if busy {
-            ProgressView()
-              .tint(.white)
-          } else {
-            Image(systemName: symbol)
-              .font(.body.weight(.semibold))
+      VStack(alignment: .leading, spacing: 18) {
+        HStack {
+          Image(systemName: symbol)
+            .font(.system(size: 32, weight: .medium))
+          Spacer()
+          Group {
+            if busy { ProgressView().tint(.white) }
+            else { Image(systemName: "arrow.up.right").font(.title3.weight(.semibold)) }
           }
+          .frame(width: 40, height: 40)
+          .background(.white.opacity(0.19), in: Circle())
         }
-        .frame(width: 32, height: 32)
-        .background(Color.white.opacity(0.2), in: Circle())
         .accessibilityHidden(true)
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 4) {
           Text(busy ? "Opening screen…" : title)
-            .font(.body.weight(.semibold))
+            .font(.title2.bold())
           if let detail, !busy {
-            Text(detail)
-              .font(.caption)
-              .foregroundStyle(Color.white.opacity(0.86))
+            Text(detail).font(.subheadline).foregroundStyle(.white.opacity(0.93))
           }
         }
-        .lineLimit(2)
+        .fixedSize(horizontal: false, vertical: true)
         .multilineTextAlignment(.leading)
-        Spacer(minLength: 0)
       }
-      .foregroundStyle(Color.white)
-      .padding(.horizontal, 11)
-      .padding(.vertical, 8)
-      .frame(maxWidth: .infinity, minHeight: SettingsMachinePrimaryButton.minHeight, alignment: .leading)
-      .background(ADEColor.accent, in: shape)
+      .foregroundStyle(.white)
+      .padding(20)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        LinearGradient(colors: [ADEColor.accent, ADEColor.accent.mix(with: .black, by: 0.32)],
+                       startPoint: .topTrailing, endPoint: .bottomLeading),
+        in: shape
+      )
       .contentShape(shape)
     }
     .buttonStyle(ADEPressableCardStyle())
@@ -597,6 +631,9 @@ struct MachineBlockedScreenRow: View {
         }
         .fixedSize()
       }
+      .padding(14)
+      .background(ADEColor.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(ADEColor.accent.opacity(0.16)))
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -627,11 +664,10 @@ enum MachineScreensPreviewScenario: Equatable {
   static func defaultFor(_ machine: SettingsMachine) -> MachineScreensPreviewScenario {
     switch machine.platform {
     case .windows:
-      return .windowsRemoteDesktopBlocked
+      return .windowsReady
     case .linux:
       return .linuxNeedsSetup
     case .mac, .unknown:
-      if machine.title.localizedCaseInsensitiveContains("Studio") { return .macSharingOff }
       return .macReady
     }
   }
@@ -639,6 +675,7 @@ enum MachineScreensPreviewScenario: Equatable {
   func fixture(for machine: SettingsMachine) -> (options: MachineDisplayOptions, targets: MachineDisplayTargets?) {
     switch self {
     case .macReady:
+      let desktop = machine.symbol == "desktopcomputer"
       return (
         options: .init(
           platform: "darwin", sessions: [], maxSessions: 2, idleTimeoutMs: 900_000,
@@ -647,7 +684,8 @@ enum MachineScreensPreviewScenario: Equatable {
         ),
         targets: .init(
           displays: [
-            .init(id: 1, width: 1728, height: 1117, name: "Built-in Display", primary: true),
+            .init(id: 1, width: desktop ? 5120 : 1728, height: desktop ? 1440 : 1117,
+                  name: desktop ? "Ultrawide" : "Built-in Display", primary: true),
             .init(id: 2, width: 2560, height: 1440, name: "Studio Display", primary: false)
           ],
           windows: [
@@ -670,7 +708,17 @@ enum MachineScreensPreviewScenario: Equatable {
         options: .init(
           platform: "darwin", sessions: [], maxSessions: 2, idleTimeoutMs: 900_000,
           private: .init(supported: true, reason: "Allow Screen Recording and Accessibility for DAEX on this Mac first.", enabled: nil, control: nil, setupRequired: true, fitSupported: true, targets: nil),
-          physical: .init(supported: true, reason: "Allow Screen Recording for DAEX in System Settings on that Mac.", enabled: true, control: true, setupRequired: true, fitSupported: nil, targets: ["display", "window"])
+          physical: .init(
+            supported: true,
+            reason: "Allow Screen Recording for DAEX in System Settings on that Mac.",
+            enabled: true,
+            control: true,
+            setupRequired: true,
+            fitSupported: nil,
+            targets: ["display", "window"],
+            missingPermissions: ["screenRecording"],
+            canRequestPermissions: true
+          )
         ),
         targets: nil
       )
@@ -699,7 +747,7 @@ enum MachineScreensPreviewScenario: Equatable {
             reason: "\(Brand.name) is running in a Remote Desktop or other session, not on this PC's console, so it cannot start a private screen.",
             enabled: nil, control: nil, setupRequired: false, fitSupported: false, targets: nil
           ),
-          physical: .init(supported: false, reason: "Sharing a computer's own screen works only on a Mac for now.", enabled: false, control: false, setupRequired: false, fitSupported: nil, targets: [])
+          physical: .init(supported: true, reason: "Sign in at this PC’s console.", enabled: false, control: false, setupRequired: false, fitSupported: nil, targets: ["display"])
         ),
         targets: nil
       )
@@ -717,9 +765,12 @@ enum MachineScreensPreviewScenario: Equatable {
         options: .init(
           platform: "win32", sessions: [], maxSessions: 1, idleTimeoutMs: 900_000,
           private: .init(supported: true, reason: nil, enabled: nil, control: nil, setupRequired: false, fitSupported: true, targets: nil),
-          physical: .init(supported: false, reason: nil, enabled: false, control: false, setupRequired: false, fitSupported: nil, targets: [])
+          physical: .init(supported: true, reason: nil, enabled: true, control: true, setupRequired: false, fitSupported: nil, targets: ["display"])
         ),
-        targets: nil
+        targets: .init(
+          displays: [.init(id: 1, width: 2560, height: 1440, name: "Main Display", primary: true)],
+          windows: []
+        )
       )
     case .linuxNeedsSetup:
       return (

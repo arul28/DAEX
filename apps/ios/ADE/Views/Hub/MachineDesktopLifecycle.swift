@@ -187,27 +187,15 @@ enum MachineDesktopClosePolicy {
         openApps: openApps
       ))
     case .stopDisplay:
-      if !isPrivate {
-        return .confirmUnsavedWork(MachineDesktopUnsavedWorkPrompt(
-          title: "Stop sharing for everyone?",
-          message: "This ends the current share on every device. To leave just this viewer, use Close.",
-          endActionTitle: "Stop sharing",
-          keepRunningActionTitle: nil,
-          openApps: []
-        ))
+      if isPrivate {
+        return decide(isPrivate: true, intent: .explicitClose, hostConnected: hostConnected, windows: windows)
       }
-      let openApps = uniqueAppNames(from: windows)
-      let message = unsavedWorkMessage(
-        openApps: openApps,
-        hasWindows: windows?.isEmpty == false,
-        windowsKnown: windows != nil
-      )
       return .confirmUnsavedWork(MachineDesktopUnsavedWorkPrompt(
-        title: "End this temporary display?",
-        message: message,
-        endActionTitle: "End display",
+        title: "Stop sharing for everyone?",
+        message: "This disconnects every viewer. Use × to disconnect just this device.",
+        endActionTitle: "Stop sharing",
         keepRunningActionTitle: nil,
-        openApps: openApps
+        openApps: []
       ))
     }
   }
@@ -271,7 +259,6 @@ final class MachineDesktopPlayerController: ObservableObject {
   @Published private(set) var hostConnected: Bool
   @Published private(set) var isBackgrounded = false
   @Published var closePrompt: MachineDesktopUnsavedWorkPrompt?
-  @Published private(set) var closePromptIntent: MachineDesktopExitIntent?
   @Published private(set) var isBusy = false
 
   /// True while the player is in the foreground (active or briefly inactive)
@@ -415,72 +402,38 @@ final class MachineDesktopPlayerController: ObservableObject {
         self.teardown()
         onDismiss()
       case .confirmUnsavedWork(let prompt):
-        self.closePromptIntent = .explicitClose
         self.closePrompt = prompt
       }
     }
   }
 
-  /// Menu "Stop desktop" / "Stop sharing": queries open windows on a temporary
-  /// display so the confirmation names open apps before ending it.
+  /// A shared physical screen can have other viewers. Only an explicit
+  /// confirmation may disconnect them. Temporary displays use requestClose.
   func requestStopFromMenu() {
-    guard !isBusy else { return }
-    if !isPrivate {
-      if case .confirmUnsavedWork(let prompt) = MachineDesktopClosePolicy.decide(
-        isPrivate: false,
-        intent: .stopDisplay,
-        hostConnected: currentRoute().isConnected,
-        windows: nil
-      ) {
-        closePromptIntent = .stopDisplay
-        closePrompt = prompt
-      }
-      return
-    }
-    isBusy = true
-    exitTask?.cancel()
-    exitTask = Task { [weak self] in
-      guard let self else { return }
-      let windows = await self.fetchOpenWindows()
-      guard !Task.isCancelled else {
-        self.isBusy = false
-        return
-      }
-      self.isBusy = false
-      if case .confirmUnsavedWork(let prompt) = MachineDesktopClosePolicy.decide(
-        isPrivate: true,
-        intent: .stopDisplay,
-        hostConnected: self.currentRoute().isConnected,
-        windows: windows
-      ) {
-        self.closePromptIntent = .stopDisplay
-        self.closePrompt = prompt
-      }
+    guard !isBusy, !isPrivate else { return }
+    if case .confirmUnsavedWork(let prompt) = MachineDesktopClosePolicy.decide(
+      isPrivate: false, intent: .stopDisplay, hostConnected: currentRoute().isConnected, windows: nil
+    ) {
+      closePrompt = prompt
     }
   }
 
   func confirmEndDisplay(
     onClosed: @escaping () -> Void,
-    onStopped: @escaping () -> Void,
     onFailure: @escaping (String) -> Void
   ) {
-    let intent = closePromptIntent ?? .stopDisplay
     closePrompt = nil
-    closePromptIntent = nil
-    let finish = intent == .explicitClose ? onClosed : onStopped
-    endDisplay(onFinished: finish, onFailure: onFailure)
+    endDisplay(onFinished: onClosed, onFailure: onFailure)
   }
 
   func confirmKeepRunning(onDismiss: @escaping () -> Void) {
     closePrompt = nil
-    closePromptIntent = nil
     teardown()
     onDismiss()
   }
 
   func dismissClosePrompt() {
     closePrompt = nil
-    closePromptIntent = nil
   }
 
   /// Leaves the viewer back to the display chooser without ending the display
@@ -488,7 +441,6 @@ final class MachineDesktopPlayerController: ObservableObject {
   func switchDisplay(onSwitch: @escaping () -> Void) {
     guard !isBusy else { return }
     closePrompt = nil
-    closePromptIntent = nil
     teardown()
     onSwitch()
   }

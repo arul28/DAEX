@@ -1,6 +1,155 @@
 import AVFoundation
+import OSLog
 import SwiftUI
 import UIKit
+
+/// Aggregate elapsed milliseconds only. No event contents, positions or device names.
+private struct DesktopTiming {
+  private var since = ProcessInfo.processInfo.systemUptime
+  private var totals = SIMD3<Double>.zero
+  private var samples: [SIMD3<Double>] = []
+
+  @discardableResult
+  mutating func record(_ label: String, _ a: Double, _ b: Double, _ c: Double) -> Bool {
+    let sample = SIMD3(a, b, c)
+    totals += sample
+    samples.append(sample)
+    let count = samples.count
+    guard count >= 512 || ProcessInfo.processInfo.systemUptime - since >= 5 else { return false }
+    let mean = totals / Double(count)
+    let sorted = (0..<3).map { column in samples.map { $0[column] }.sorted() }
+    func percentile(_ percent: Int) -> String {
+      let index = (count * percent - 1) / 100
+      return sorted.map { String(format: "%.2f", $0[index]) }.joined(separator: "/")
+    }
+    let line = String(format: "%@ samples=%d meanMs=%.2f/%.2f/%.2f p50Ms=%@ p95Ms=%@",
+                      label, count, mean.x, mean.y, mean.z, percentile(50), percentile(95))
+    Logger(subsystem: Bundle.main.bundleIdentifier ?? "DAEX", category: "DesktopTiming").info("\(line, privacy: .public)")
+    self = DesktopTiming()
+    return true
+  }
+}
+
+/// First video packet sent after a completed input and accepted by the phone's
+/// display layer. This does not establish that the pixels changed or were shown.
+/// Match on the host clock and measure elapsed time only on the phone clock.
+private struct InputFrameTiming {
+  private typealias Stamp = (hostMs: Double, phone: TimeInterval)
+  private var frames: [Stamp] = []
+  private var pending: [Stamp] = []
+  private var timing = DesktopTiming()
+
+  mutating func input(hostMs: Double, queuedAt: TimeInterval) {
+    guard hostMs.isFinite else { return }
+    // Video can precede the reply on the phone. Don't count a later frame
+    // if the first matching one may already have aged out of the history.
+    if let first = frames.first, frames.count == 64, first.hostMs > hostMs { return }
+    let event = (hostMs, queuedAt)
+    if let frame = frames.first(where: { $0.hostMs > hostMs }) {
+      match(event, frame)
+    } else {
+      if pending.count == 128 { pending.removeFirst() }
+      pending.append(event)
+    }
+  }
+
+  mutating func fed(hostMs: Double, at now: TimeInterval) {
+    guard hostMs.isFinite else { return }
+    let frame = (hostMs, now)
+    if frames.count == 64 { frames.removeFirst() }
+    frames.append(frame)
+    for event in pending where hostMs > event.hostMs { match(event, frame) }
+    pending.removeAll { hostMs > $0.hostMs || now - $0.phone > 5 }
+  }
+
+  private mutating func match(_ event: Stamp, _ frame: Stamp) {
+    let total = (frame.phone - event.phone) * 1000
+    let wait = frame.hostMs - event.hostMs
+    guard total >= wait, total <= 5000 else { return }
+    timing.record("input to next feed total/host wait/remainder", total, wait, total - wait)
+  }
+}
+
+enum MacDesktopAudioPacket {
+  static func decode(_ data: Data, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+    guard !data.isEmpty, data.count <= 4800, data.count.isMultiple(of: 2),
+          let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(data.count / 2)),
+          let channel = buffer.floatChannelData?[0] else { return nil }
+    buffer.frameLength = buffer.frameCapacity
+    data.withUnsafeBytes { bytes in
+      for frame in 0..<Int(buffer.frameLength) {
+        let sample = bytes.loadUnaligned(fromByteOffset: frame * 2, as: Int16.self)
+        channel[frame] = Float(Int16(littleEndian: sample)) / 32768
+      }
+    }
+    return buffer
+  }
+}
+
+/// Audio is independent of the video sequence. Only an opted-in full-display
+/// subscription instantiates a player. Bound the queue to 120 ms so slow
+/// delivery cannot turn into a growing delay behind the cursor.
+@MainActor
+private final class MacDesktopSound {
+  private let engine = AVAudioEngine()
+  private let player = AVAudioPlayerNode()
+  private var queuedFrames = 0
+  private var generation = 0
+  private var activated = false
+  private let format: AVAudioFormat
+
+  init() throws {
+    guard let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1) else {
+      throw CocoaError(.coderInvalidValue)
+    }
+    self.format = format
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: format)
+    let session = AVAudioSession.sharedInstance()
+    if session.category != .playAndRecord && session.category != .record {
+      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+      try session.setActive(true)
+      activated = true
+    }
+    do { try engine.start() } catch {
+      stop()
+      throw error
+    }
+  }
+
+  func enqueue(_ data: Data) throws {
+    guard let buffer = MacDesktopAudioPacket.decode(data, format: format) else { return }
+    if !engine.isRunning {
+      generation += 1
+      player.stop()
+      queuedFrames = 0
+      try engine.start()
+    }
+    let frames = Int(buffer.frameLength)
+    guard queuedFrames + frames <= 2880 else { return }
+    queuedFrames += frames
+    let token = generation
+    player.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        guard let self, token == self.generation else { return }
+        self.queuedFrames -= frames
+      }
+    }
+    if !player.isPlaying && queuedFrames >= 720 { player.play() }
+  }
+
+  func stop() {
+    generation += 1
+    player.stop()
+    engine.stop()
+    queuedFrames = 0
+    let session = AVAudioSession.sharedInstance()
+    if activated && session.category == .playback && session.categoryOptions.contains(.mixWithOthers) {
+      try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    activated = false
+  }
+}
 
 /// One lane's live-view subscription and its decoder.
 ///
@@ -51,6 +200,54 @@ final class MacDesktopLiveSession: ObservableObject {
   @Published private(set) var hasFrame = false
   @Published private(set) var pictureWidth: Int?
   @Published private(set) var pictureHeight: Int?
+
+  enum SoundState { case unavailable, muted, changing, playing }
+  @Published private(set) var soundState: SoundState = .unavailable
+  @Published var soundError: String?
+  private var sound: MacDesktopSound?
+  @Published private(set) var cursorSubscription: String?
+  @Published private(set) var orderedInput = false
+  private var playback = DesktopTiming()
+  private var inputTiming = DesktopTiming()
+  private var inputFrames = InputFrameTiming()
+
+  private func resetSound() {
+    sound?.stop()
+    sound = nil
+    soundState = .unavailable
+    soundError = nil
+  }
+
+  func toggleSound() async {
+    guard let machineDesktop, let service, phase == .live,
+          soundState == .muted || soundState == .playing else { return }
+    let enable = soundState == .muted
+    let id = subscriptionId
+    let token = generation
+    soundState = .changing
+    soundError = nil
+    sound?.stop()
+    sound = nil
+    do {
+      let raw = try await machineDesktop.call("streamSubscribe", [
+        "subscriptionId": id, "systemAudioEnabled": enable
+      ], using: service)
+      guard generation == token, soundState == .changing else { return }
+      let response = try service.decode(raw, as: MacDesktopStreamSubscribeResult.self)
+      guard response.systemAudioEnabled == enable else { throw CocoaError(.coderInvalidValue) }
+      if enable { sound = try MacDesktopSound() }
+      soundState = enable ? .playing : .muted
+    } catch {
+      guard generation == token, soundState == .changing else { return }
+      // A lost reply may mean the host enabled audio. Explicitly turn it off.
+      _ = try? await machineDesktop.call("streamSubscribe", [
+        "subscriptionId": id, "systemAudioEnabled": false
+      ], using: service)
+      guard generation == token, soundState == .changing else { return }
+      soundState = .muted
+      soundError = "Mac audio is unavailable. Check the connection and try again."
+    }
+  }
 
   private let feeder = H264SampleBufferFeeder()
   private var isStarting = false
@@ -118,6 +315,7 @@ final class MacDesktopLiveSession: ObservableObject {
   func start(using service: SyncService) async {
     guard !isStarting else { return }
     self.service = service
+    resetSound()
     isStarting = true
     retryTask?.cancel()
     retryTask = nil
@@ -176,6 +374,9 @@ final class MacDesktopLiveSession: ObservableObject {
         pictureWidth = width
         pictureHeight = height
       }
+      orderedInput = reply.orderedInput == true
+      cursorSubscription = reply.canSetCursor == true ? requestedId : nil
+      if machineDesktop != nil && reply.systemAudioAvailable == true { soundState = .muted }
       subscribed()
     } catch {
       guard token == generation else { return }
@@ -269,6 +470,7 @@ final class MacDesktopLiveSession: ObservableObject {
   }
 
   private func resetStream(using service: SyncService, phase: Phase) {
+    resetSound()
     generation += 1
     isStarting = false
     firstFrameMissed = false
@@ -279,6 +481,11 @@ final class MacDesktopLiveSession: ObservableObject {
     retryPolicy.reset()
     service.unregisterMacDesktopStream(subscriptionId: subscriptionId)
     // A late subscribe reply cleans up its original id, never the resumed stream.
+    cursorSubscription = nil
+    orderedInput = false
+    playback = DesktopTiming()
+    inputTiming = DesktopTiming()
+    inputFrames = InputFrameTiming()
     subscriptionId = UUID().uuidString
     subscriptionRequested = false
     self.phase = phase
@@ -323,6 +530,17 @@ final class MacDesktopLiveSession: ObservableObject {
     switch record.kind {
     case .config:
       noteConfig(record.data)
+    case .audio:
+      guard soundState == .playing else { return }
+      do { try sound?.enqueue(record.data) } catch {
+        sound?.stop()
+        sound = nil
+        Task { [weak self] in
+          guard let self, self.subscriptionId == record.subscriptionId, self.soundState == .playing else { return }
+          await self.toggleSound()
+          if self.subscriptionId == record.subscriptionId { self.soundError = "Mac audio playback stopped." }
+        }
+      }
     case .frame:
       noteFrame(record)
     }
@@ -330,6 +548,7 @@ final class MacDesktopLiveSession: ObservableObject {
 
   func noteEnded(_ ended: MacDesktopStreamEnded) {
     guard ended.subscriptionId == subscriptionId else { return }
+    resetSound()
     switch ended.reason {
     case "unsubscribed":
       if !isStarting {
@@ -370,9 +589,26 @@ final class MacDesktopLiveSession: ObservableObject {
     }
   }
 
+  func noteInput(queuedMs: Double, started: TimeInterval, hostMs: Double, finishedMs: Double?) {
+    let roundTripMs = (ProcessInfo.processInfo.systemUptime - started) * 1000
+    inputTiming.record("input queue/rpc/host", queuedMs, roundTripMs, hostMs)
+    if let finishedMs {
+      inputFrames.input(hostMs: finishedMs, queuedAt: started - queuedMs / 1000)
+    }
+  }
+
   private func noteFrame(_ record: MacDesktopStreamRecord) {
+    let start = ProcessInfo.processInfo.systemUptime
     switch feeder.feed(annexB: record.data, keyframe: record.keyframe, seq: record.seq) {
     case .enqueued:
+      if record.receivedAt > 0 {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let sent = record.hostSentMs { inputFrames.fed(hostMs: sent, at: now) }
+        if playback.record("video receive-to-feed/feed/total", (start - record.receivedAt) * 1000,
+                           (now - start) * 1000, (now - record.receivedAt) * 1000) {
+          feeder.reportPlayback()
+        }
+      }
       retryPolicy.frameDecoded(at: Date())
       if !hasFrame {
         hasFrame = true

@@ -608,7 +608,12 @@ func macDesktopWireModifiers(_ flags: UIKeyModifierFlags) -> [String] {
 
 // MARK: - Ordered sender
 
-/// Every takeover input goes through here, one call at a time and in order.
+/// Hover moves can overlap while awaiting replies. When `orderedClicks` is on
+/// (for an ordered transport that serializes per connection), ordinary absolute
+/// clicks can also start once prior plain hovers have been submitted and drop
+/// any redundant pending trailing plain hover, while still waiting for earlier
+/// barriers and blocking subsequent input until they finish. Held motion and
+/// all other actions still wait for previous calls to complete.
 ///
 /// Pointer moves coalesce to the latest point, and back-to-back scrolls the
 /// same way and typed text merge, so a slow link sends less rather than
@@ -622,7 +627,9 @@ final class MacDesktopInputSender {
   private let laneId: String
   private let controllerId: String
   private weak var holder: MacDesktopControlHolder?
-  private let queue = LiveInputQueue<MacDesktopControlEvent>()
+  // Six slots sustain 60 Hz over roughly 100 ms of round-trip latency.
+  private let queue = LiveInputQueue<MacDesktopControlEvent>(maxPipelinedInFlight: 6)
+  var orderedClicks: Bool
   private let send: @MainActor (String, [String: Any]) async throws -> Void
   /// Bumped by `cancelAll`, so an answer from before it reports nothing.
   private var generation = 0
@@ -638,25 +645,53 @@ final class MacDesktopInputSender {
     laneId: String,
     controllerId: String,
     holder: MacDesktopControlHolder,
+    orderedClicks: Bool = false,
     send: @escaping @MainActor (String, [String: Any]) async throws -> Void
   ) {
     self.laneId = laneId
     self.controllerId = controllerId
     self.holder = holder
+    self.orderedClicks = orderedClicks
     self.send = send
   }
 
   func enqueue(_ event: MacDesktopControlEvent) {
     guard holder?.controlling == true else { return }
     let replacesPrevious: Bool
-    if case .move = event { replacesPrevious = true } else { replacesPrevious = false }
-    queue.enqueue(event, replacesPrevious: replacesPrevious, merge: Self.merge, send: { [weak self] next in
+    let isOrdinaryClick: Bool
+    switch event {
+    case .move:
+      replacesPrevious = true
+      isOrdinaryClick = false
+    case .click, .press:
+      replacesPrevious = false
+      isOrdinaryClick = true
+    default:
+      replacesPrevious = false
+      isOrdinaryClick = false
+    }
+    // The press relay updates the holder synchronously between gestures.
+    let noHeldButton = holder?.pressOutstanding == false
+    let hover = replacesPrevious && noHeldButton
+    let orderedClick = orderedClicks && isOrdinaryClick && noHeldButton
+    let queuedAt = ProcessInfo.processInfo.systemUptime
+    queue.enqueue(
+      event,
+      replacesPrevious: replacesPrevious,
+      pipelineable: hover,
+      followsPipelined: orderedClick,
+      discardsTrailingPipelined: orderedClick,
+      merge: Self.merge,
+      send: { [weak self] next in
       guard let self else { return }
       guard self.holder?.controlling == true else {
         self.cancelAll()
         return
       }
-      let call = MacDesktopControlWire.call(laneId: self.laneId, controllerId: self.controllerId, event: next)
+      var call = MacDesktopControlWire.call(laneId: self.laneId, controllerId: self.controllerId, event: next)
+      if self.holder?.machineDesktop != nil {
+        call["queueMs"] = (ProcessInfo.processInfo.systemUptime - queuedAt) * 1000
+      }
       let generation = self.generation
       let isDown: Bool
       let isHeld: Bool

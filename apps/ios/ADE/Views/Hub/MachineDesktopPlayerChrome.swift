@@ -1,12 +1,47 @@
 import SwiftUI
 
-/// Chrome surfaces for `MachineDesktopPlayer`:
+/// Shared Duo right-rail posture rules used by `MachineDesktopPlayer` and
+/// fullscreen `MacDesktopViewer`.
+enum MacDesktopChromeLayout {
+  /// True on iPhone Duo surfaces with a dedicated right safe gutter (inner
+  /// flat/book landscape, cover upright, cover landscape). False on laptop fold
+  /// and non-Duo iPhones/iPads.
+  static func usesVerticalRightRail(size: CGSize, safe: EdgeInsets, duo: DuoLayout) -> Bool {
+    guard !duo.fold.isStacked, safe.trailing >= 44 else { return false }
+    return duo.hasFold || size.height >= size.width || safe.leading < 20
+  }
+
+  /// Vertical clearance inside the right rail so buttons never touch the
+  /// Duo's clock or Wi-Fi ring.
+  static func railClockClearance(size: CGSize, safe: EdgeInsets, duo: DuoLayout) -> CGFloat {
+    if size.height < 480 && size.width > size.height {
+      return max(6, safe.top)
+    }
+    if !duo.hasFold && size.height > size.width {
+      return min(182, (size.height * 0.275).rounded())
+    }
+    return min(132, max(116, (size.height * 0.18).rounded()))
+  }
+}
+
+/// Chrome surfaces shared by `MachineDesktopPlayer` and `MacDesktopViewer`:
 /// - `MachineDesktopVerticalRail`: compact vertical action rail living inside
 ///   the existing iPhone Duo right safe gutter under the clock (zero 2nd inset).
-/// - `MachineDesktopLaptopStrip`: compact control strip embedded at the top of
-///   the laptop fold's right keys column so the trackpad fills the full left half.
-/// - `MachineDesktopHorizontalBar`: compact top bar for non-Duo iPhones & iPads.
+/// - `MachineDesktopLaptopStrip`: unified full-width control and one-tap input
+///   mode strip at the top of the laptop fold's lower half, below the hinge.
+/// - `MachineDesktopHorizontalBar`: compact top bar for non-Duo iPhones, iPads,
+///   and embedded Work thread panes.
 struct MachineDesktopPlayerChromeModel {
+  struct SecondaryAction {
+    let systemImage: String
+    let title: String
+    let caption: String?
+    let accessibilityLabel: String
+    let identifier: String
+    let disabled: Bool
+    let action: () -> Void
+  }
+
   let name: String
   let displayTitle: String
   let isTemporaryDisplay: Bool
@@ -19,31 +54,41 @@ struct MachineDesktopPlayerChromeModel {
   let actionBusy: Bool
   let sendingFile: Bool
   let canSendFile: Bool
-  let isTouchMode: Bool
   let isBookFold: Bool
-  let keyboardOn: Bool
-  let deckHidden: Bool
+  let laptopMode: MacDesktopLaptopMode
+  var showsClose: Bool = true
+  var closeAccessibilityLabel: String? = nil
+  var closeIdentifier: String = "MachineDesktopPlayer.Close"
+  var secondaryAction: SecondaryAction? = nil
+  var showsInputControls: Bool = true
+  var isRecording: Bool = false
+  var controlDisabled: Bool = false
 
   let onClose: () -> Void
   let onSwitchDisplay: () -> Void
   let onTakeControl: () -> Void
   let onStopControl: () -> Void
-  let onToggleInputMode: () -> Void
-  let onToggleKeyboard: () -> Void
   let onOpenShortcuts: () -> Void
-  let onToggleDeckHidden: () -> Void
+  let onSelectLaptopMode: (MacDesktopLaptopMode) -> Void
   let onSendFile: () -> Void
   let onOpenApp: (String) -> Void
   let onStopFromMenu: () -> Void
+  var soundSession: MacDesktopLiveSession? = nil
+
+  var flatMode: MacDesktopLaptopMode { laptopMode == .combined ? .trackpad : laptopMode }
+  var showsModes: Bool { isControlling && isPlaying && showsInputControls }
+  var resolvedCloseLabel: String {
+    closeAccessibilityLabel ?? (isTemporaryDisplay ? "Close temporary display" : "Disconnect and return to Machines")
+  }
 }
 
 // MARK: - Duo vertical action rail
 
-struct MachineDesktopVerticalRail: View {
+struct MachineDesktopVerticalRail<ActionsMenu: View>: View {
   let model: MachineDesktopPlayerChromeModel
   let topPad: CGFloat
   let availableHeight: CGFloat
-  let isLandscape: Bool
+  @ViewBuilder var actionsMenu: () -> ActionsMenu
 
   var body: some View {
     let tight = availableHeight < 370
@@ -51,25 +96,29 @@ struct MachineDesktopVerticalRail: View {
     let buttonSize: CGFloat = tight ? 32 : 36
     let gap: CGFloat = tight ? 5 : 8
     VStack(spacing: gap) {
-      railButton(
-        systemImage: "xmark",
-        caption: nil,
-        size: buttonSize,
-        label: model.isTemporaryDisplay ? "Close temporary display" : "Close viewer",
-        identifier: "MachineDesktopPlayer.Close",
-        action: model.onClose
-      )
-      .disabled(model.closeBusy)
+      if model.showsClose {
+        railButton(
+          systemImage: "xmark",
+          caption: nil,
+          size: buttonSize,
+          label: model.resolvedCloseLabel,
+          identifier: model.closeIdentifier,
+          action: model.onClose
+        )
+        .disabled(model.closeBusy)
+      }
 
-      railButton(
-        systemImage: "rectangle.on.rectangle",
-        caption: showLabels ? "Displays" : nil,
-        size: buttonSize,
-        label: "Switch display",
-        identifier: "MachineDesktopPlayer.SwitchDisplay",
-        action: model.onSwitchDisplay
-      )
-      .disabled(model.closeBusy)
+      if let secondary = model.secondaryAction {
+        railButton(
+          systemImage: secondary.systemImage,
+          caption: showLabels ? secondary.caption : nil,
+          size: buttonSize,
+          label: secondary.accessibilityLabel,
+          identifier: secondary.identifier,
+          action: secondary.action
+        )
+        .disabled(secondary.disabled)
+      }
 
       if model.isLocked {
         Image(systemName: "lock.fill")
@@ -79,82 +128,42 @@ struct MachineDesktopVerticalRail: View {
           .accessibilityLabel("Screen locked")
       }
 
-      if model.isControlling || (model.isPlaying && model.canControl) {
-        verticalWatchControlSwitch(tight: tight)
+      if model.isControlling || (!model.isBookFold && model.isPlaying && model.canControl) {
+        MachineDesktopControlButton(model: model, compact: true)
       }
 
-      if model.isControlling && model.isPlaying {
+      if model.showsModes {
         Rectangle()
           .fill(Color.white.opacity(0.10))
           .frame(width: 24, height: 0.5)
-          .padding(.vertical, 1)
 
-        // One-tap Touch ↔ Trackpad toggle right in the rail.
-        railButton(
-          systemImage: model.isTouchMode ? "rectangle.and.hand.point.up.left" : "hand.point.up.left",
-          caption: showLabels ? (model.isTouchMode ? "Trackpad" : "Touch") : nil,
-          size: buttonSize,
-          tint: .white.opacity(0.92),
-          label: model.isTouchMode ? "Switch to Trackpad" : "Switch to Touch",
-          identifier: "MachineDesktopRail.ModeToggle",
-          action: model.onToggleInputMode
-        )
-
-        railButton(
-          systemImage: model.keyboardOn ? "keyboard.chevron.compact.down" : "keyboard",
-          caption: nil,
-          size: buttonSize,
-          highlighted: model.keyboardOn,
-          label: model.keyboardOn ? "Hide keyboard" : "Show keyboard",
-          identifier: "MacDesktopDeck.Keyboard",
-          action: model.onToggleKeyboard
-        )
-
-        if model.isTouchMode || model.deckHidden {
+        ForEach([MacDesktopLaptopMode.touch, .trackpad, .keyboard]) { mode in
+          railButton(
+            systemImage: mode.systemImage,
+            caption: showLabels ? mode.title : nil,
+            size: buttonSize,
+            highlighted: model.flatMode == mode,
+            label: mode.accessibilityLabel,
+            identifier: "MacDesktopRail.\(mode.rawValue)",
+            action: { model.onSelectLaptopMode(mode) }
+          )
+        }
+        if model.flatMode != .trackpad && !model.isBookFold {
           railButton(
             systemImage: "command",
             caption: showLabels ? "Keys" : nil,
             size: buttonSize,
-            label: "More shortcuts and keys",
+            label: "Shortcuts and keys",
             identifier: "MacDesktopDeck.MoreShortcuts",
             action: model.onOpenShortcuts
-          )
-        } else if !model.isBookFold {
-          railButton(
-            systemImage: isLandscape ? "chevron.right" : "chevron.down",
-            caption: nil,
-            size: buttonSize,
-            label: "Hide controls",
-            identifier: "MacDesktopDeck.Hide",
-            action: model.onToggleDeckHidden
-          )
-        }
-
-        if !model.isTouchMode && model.deckHidden && !model.isBookFold {
-          railButton(
-            systemImage: "rectangle.bottomhalf.inset.filled",
-            caption: nil,
-            size: buttonSize,
-            highlighted: true,
-            label: "Show controls",
-            identifier: "MacDesktopStage.ShowControls",
-            action: model.onToggleDeckHidden
           )
         }
       }
 
       Spacer(minLength: 2)
 
-      MachineDesktopActionsMenu(
-        name: model.name,
-        isPrivate: model.isTemporaryDisplay,
-        sending: model.sendingFile,
-        onSendFile: model.canSendFile ? model.onSendFile : nil,
-        onOpen: model.onOpenApp,
-        onSwitchDisplay: model.onSwitchDisplay,
-        onStop: model.onStopFromMenu
-      )
-      .disabled(model.actionBusy)
+      actionsMenu()
+        .disabled(model.actionBusy)
     }
     .padding(.top, topPad)
     .padding(.bottom, tight ? 6 : 12)
@@ -202,82 +211,18 @@ struct MachineDesktopVerticalRail: View {
     .accessibilityIdentifier(identifier)
   }
 
-  private func verticalWatchControlSwitch(tight: Bool) -> some View {
-    let w: CGFloat = tight ? 32 : 36
-    let cellH: CGFloat = tight ? 27 : 30
-    return VStack(spacing: 2) {
-      Button {
-        guard model.isControlling else { return }
-        ADEHaptics.light()
-        model.onStopControl()
-      } label: {
-        Image(systemName: model.isControlling ? "eye" : "eye.fill")
-          .font(.system(size: tight ? 12 : 13, weight: .semibold))
-          .foregroundStyle(model.isControlling ? Color.white.opacity(0.68) : Color.black)
-          .frame(width: w - 4, height: cellH)
-          .background(model.isControlling ? Color.clear : Color.white.opacity(0.92), in: Capsule())
-      }
-      .buttonStyle(.plain)
-      .disabled(model.actionBusy)
-      .accessibilityLabel(model.isControlling ? "Stop control" : "Watching")
-      .accessibilityAddTraits(model.isControlling ? [] : .isSelected)
-      .accessibilityIdentifier("MachineDesktopPlayer.Watch")
-
-      Button {
-        guard !model.isControlling else { return }
-        ADEHaptics.light()
-        model.onTakeControl()
-      } label: {
-        Group {
-          if model.isControlBusy {
-            ProgressView().controlSize(.mini).tint(.white)
-          } else {
-            Image(systemName: model.isControlling ? "hand.point.up.left.fill" : "hand.point.up.left")
-              .font(.system(size: tight ? 12 : 13, weight: .semibold))
-          }
-        }
-        .foregroundStyle(model.isControlling ? Color.white : Color.white.opacity(0.74))
-        .frame(width: w - 4, height: cellH)
-        .background(model.isControlling ? ADEColor.accent : Color.clear, in: Capsule())
-      }
-      .buttonStyle(.plain)
-      .disabled(model.isControlBusy || model.actionBusy)
-      .accessibilityLabel(model.isControlling ? "Controlling" : "Take control")
-      .accessibilityAddTraits(model.isControlling ? .isSelected : [])
-      .accessibilityIdentifier("MachineDesktopPlayer.Control")
-    }
-    .padding(2)
-    .background(Color.white.opacity(0.10), in: Capsule())
-    .frame(minWidth: 44)
-    .contentShape(Rectangle())
-  }
 }
 
-// MARK: - Laptop compact action strip
-
-struct MachineDesktopLaptopStrip: View {
-  let model: MachineDesktopPlayerChromeModel
-
-  var body: some View {
-    HStack(spacing: 6) {
-      Button { model.onClose() } label: {
-        Image(systemName: "xmark")
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(.white.opacity(0.9))
-          .frame(width: 32, height: 32)
-          .background(Color.white.opacity(0.10), in: Circle())
-      }
-      .buttonStyle(.plain)
-      .disabled(model.closeBusy)
-      .accessibilityLabel(model.isTemporaryDisplay ? "Close temporary display" : "Close viewer")
-      .accessibilityIdentifier("MachineDesktopPlayer.Close")
-
-      MachineDesktopSwitchDisplayButton(disabled: model.closeBusy, action: model.onSwitchDisplay)
-      Spacer(minLength: 4)
-      if model.isControlling || (model.isPlaying && model.canControl) {
-        MachineDesktopWatchControlPill(model: model)
-      }
-
+extension MachineDesktopVerticalRail where ActionsMenu == MachineDesktopActionsMenu {
+  init(
+    model: MachineDesktopPlayerChromeModel,
+    topPad: CGFloat,
+    availableHeight: CGFloat
+  ) {
+    self.model = model
+    self.topPad = topPad
+    self.availableHeight = availableHeight
+    self.actionsMenu = {
       MachineDesktopActionsMenu(
         name: model.name,
         isPrivate: model.isTemporaryDisplay,
@@ -285,87 +230,220 @@ struct MachineDesktopLaptopStrip: View {
         onSendFile: model.canSendFile ? model.onSendFile : nil,
         onOpen: model.onOpenApp,
         onSwitchDisplay: model.onSwitchDisplay,
-        onStop: model.onStopFromMenu
+        onStop: model.onStopFromMenu,
+        soundSession: model.soundSession
       )
-      .disabled(model.actionBusy)
     }
-    .frame(height: 36)
   }
 }
 
-// MARK: - Horizontal top bar (non-Duo iPhone / iPad)
+// MARK: - Laptop lower-half chrome & one-tap mode strip
 
-struct MachineDesktopHorizontalBar: View {
+struct MachineDesktopLaptopStrip<ActionsMenu: View>: View {
+  let model: MachineDesktopPlayerChromeModel
+  @ViewBuilder var actionsMenu: () -> ActionsMenu
+
+  var body: some View {
+    HStack(spacing: 6) {
+      if model.showsClose {
+        Button { model.onClose() } label: {
+          Image(systemName: "xmark")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.9))
+            .frame(width: 32, height: 32)
+            .background(Color.white.opacity(0.10), in: Circle())
+            .frame(minWidth: 34, minHeight: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.closeBusy)
+        .accessibilityLabel(model.resolvedCloseLabel)
+        .accessibilityIdentifier(model.closeIdentifier)
+      }
+
+      if let secondary = model.secondaryAction {
+        MachineDesktopSecondaryActionButton(action: secondary)
+      }
+
+      Spacer(minLength: 4)
+
+      if model.showsModes {
+        MacDesktopLaptopModePicker(
+          selected: model.laptopMode,
+          onSelect: model.onSelectLaptopMode
+        )
+        .layoutPriority(1)
+      } else {
+        statusTitle
+      }
+
+      Spacer(minLength: 4)
+
+      if model.isLocked && model.isControlling {
+        Image(systemName: "lock.fill")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(ADEColor.warning)
+          .frame(width: 24, height: 32)
+          .accessibilityLabel("Screen locked")
+      }
+
+      if model.isControlling {
+        MachineDesktopControlButton(model: model, compact: true)
+      }
+
+      actionsMenu()
+        .disabled(model.actionBusy)
+    }
+    .padding(.horizontal, 12)
+    .frame(height: 44)
+    .background(Color(red: 0.055, green: 0.058, blue: 0.068))
+    .overlay(alignment: .bottom) {
+      Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.5)
+    }
+  }
+
+  private var statusTitle: some View {
+    HStack(spacing: 6) {
+      if model.isLocked {
+        Image(systemName: "lock.fill")
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundStyle(ADEColor.warning)
+      } else if model.isRecording {
+        Circle()
+          .fill(ADEColor.danger)
+          .frame(width: 6, height: 6)
+      } else if model.isControlling {
+        Circle()
+          .fill(ADEColor.accent)
+          .frame(width: 6, height: 6)
+      }
+      Text(model.name)
+        .font(.system(size: 13.5, weight: .semibold))
+        .foregroundStyle(.white)
+        .lineLimit(1)
+      Text("·")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(.white.opacity(0.35))
+      Text(model.isLocked ? "Screen locked" : model.displayTitle)
+        .font(.system(size: 12.5, weight: .medium))
+        .foregroundStyle(model.isLocked ? ADEColor.warning : .white.opacity(0.64))
+        .lineLimit(1)
+    }
+    .minimumScaleFactor(0.84)
+  }
+}
+
+extension MachineDesktopLaptopStrip where ActionsMenu == MachineDesktopActionsMenu {
+  init(model: MachineDesktopPlayerChromeModel) {
+    self.model = model
+    self.actionsMenu = {
+      MachineDesktopActionsMenu(
+        name: model.name,
+        isPrivate: model.isTemporaryDisplay,
+        sending: model.sendingFile,
+        onSendFile: model.canSendFile ? model.onSendFile : nil,
+        onOpen: model.onOpenApp,
+        onSwitchDisplay: model.onSwitchDisplay,
+        onStop: model.onStopFromMenu,
+        soundSession: model.soundSession
+      )
+    }
+  }
+}
+
+// MARK: - Horizontal top bar (non-Duo iPhone / iPad / embedded Work pane)
+
+struct MachineDesktopHorizontalBar<ActionsMenu: View>: View {
   let model: MachineDesktopPlayerChromeModel
   let topPad: CGFloat
   let leadingPad: CGFloat
   let trailingPad: CGFloat
+  @ViewBuilder var actionsMenu: () -> ActionsMenu
 
   var body: some View {
     HStack(spacing: 6) {
-      Button { model.onClose() } label: {
-        Image(systemName: "xmark")
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(.white.opacity(0.9))
-          .frame(width: 32, height: 32)
-          .background(Color.white.opacity(0.10), in: Circle())
-          .frame(minWidth: 34, minHeight: 40)
-          .contentShape(Rectangle())
+      if model.showsClose {
+        Button { model.onClose() } label: {
+          Image(systemName: "xmark")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.9))
+            .frame(width: 32, height: 32)
+            .background(Color.white.opacity(0.10), in: Circle())
+            .frame(minWidth: 34, minHeight: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.closeBusy)
+        .accessibilityLabel(model.resolvedCloseLabel)
+        .accessibilityIdentifier(model.closeIdentifier)
       }
-      .buttonStyle(.plain)
-      .disabled(model.closeBusy)
-      .accessibilityLabel(model.isTemporaryDisplay ? "Close temporary display" : "Close viewer")
-      .accessibilityIdentifier("MachineDesktopPlayer.Close")
 
-      VStack(alignment: .leading, spacing: 1) {
-        Text(model.name)
-          .font(.system(size: 14, weight: .semibold))
-          .foregroundStyle(.white)
-          .lineLimit(1)
-          .minimumScaleFactor(0.84)
-        HStack(spacing: 4) {
-          if model.isLocked {
-            Image(systemName: "lock.fill")
-              .font(.system(size: 9, weight: .semibold))
-              .foregroundStyle(ADEColor.warning)
-            Text("Screen locked")
-              .font(.system(size: 11, weight: .medium))
-              .foregroundStyle(ADEColor.warning)
-              .lineLimit(1)
-              .minimumScaleFactor(0.84)
-          } else {
-            if model.isControlling {
-              Circle().fill(ADEColor.accent).frame(width: 5.5, height: 5.5)
+      if model.showsModes {
+        Spacer(minLength: 0)
+        MacDesktopLaptopModePicker(
+          selected: model.flatMode,
+          laptop: false,
+          onSelect: model.onSelectLaptopMode
+        )
+        .layoutPriority(1)
+      } else {
+        VStack(alignment: .leading, spacing: 1) {
+          Text(model.name)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.84)
+          HStack(spacing: 4) {
+            if model.isLocked {
+              Image(systemName: "lock.fill")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(ADEColor.warning)
+              Text("Screen locked")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(ADEColor.warning)
+                .lineLimit(1)
+                .minimumScaleFactor(0.84)
+            } else {
+              if model.isRecording {
+                Circle().fill(ADEColor.danger).frame(width: 5.5, height: 5.5)
+              } else if model.isControlling {
+                Circle().fill(ADEColor.accent).frame(width: 5.5, height: 5.5)
+              }
+              Text(model.displayTitle)
+                .font(.system(size: 11))
+                .foregroundStyle(model.isControlling ? ADEColor.accent : .white.opacity(0.64))
+                .lineLimit(1)
+                .minimumScaleFactor(0.84)
             }
-            Text(model.displayTitle)
-              .font(.system(size: 11))
-              .foregroundStyle(model.isControlling ? ADEColor.accent : .white.opacity(0.64))
-              .lineLimit(1)
-              .minimumScaleFactor(0.84)
           }
         }
+        .frame(minWidth: 60, alignment: .leading)
       }
-      .frame(minWidth: 88, alignment: .leading)
-      .layoutPriority(1)
 
       Spacer(minLength: 4)
 
-      MachineDesktopSwitchDisplayButton(disabled: model.closeBusy, action: model.onSwitchDisplay)
-
-      if model.isControlling || (model.isPlaying && model.canControl) {
-        MachineDesktopWatchControlPill(model: model)
+      if let secondary = model.secondaryAction {
+        MachineDesktopSecondaryActionButton(action: secondary)
       }
 
-      MachineDesktopActionsMenu(
-        name: model.name,
-        isPrivate: model.isTemporaryDisplay,
-        sending: model.sendingFile,
-        onSendFile: model.canSendFile ? model.onSendFile : nil,
-        onOpen: model.onOpenApp,
-        onSwitchDisplay: model.onSwitchDisplay,
-        onStop: model.onStopFromMenu
-      )
-      .disabled(model.actionBusy)
+      if model.showsModes && model.flatMode != .trackpad && !model.isBookFold {
+        Button(action: model.onOpenShortcuts) {
+          Image(systemName: "command")
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 32, height: 32)
+            .background(Color.white.opacity(0.10), in: Circle())
+            .frame(minHeight: 40)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Shortcuts and keys")
+      }
+      if model.isControlling || (!model.isBookFold && model.isPlaying && model.canControl) {
+        MachineDesktopControlButton(model: model, compact: false)
+      }
+
+      actionsMenu()
+        .disabled(model.actionBusy)
     }
     .padding(.leading, leadingPad)
     .padding(.trailing, trailingPad)
@@ -378,16 +456,108 @@ struct MachineDesktopHorizontalBar: View {
   }
 }
 
-private struct MachineDesktopSwitchDisplayButton: View {
-  let disabled: Bool
-  let action: () -> Void
+extension MachineDesktopHorizontalBar where ActionsMenu == MachineDesktopActionsMenu {
+  init(
+    model: MachineDesktopPlayerChromeModel,
+    topPad: CGFloat,
+    leadingPad: CGFloat,
+    trailingPad: CGFloat
+  ) {
+    self.model = model
+    self.topPad = topPad
+    self.leadingPad = leadingPad
+    self.trailingPad = trailingPad
+    self.actionsMenu = {
+      MachineDesktopActionsMenu(
+        name: model.name,
+        isPrivate: model.isTemporaryDisplay,
+        sending: model.sendingFile,
+        onSendFile: model.canSendFile ? model.onSendFile : nil,
+        onOpen: model.onOpenApp,
+        onSwitchDisplay: model.onSwitchDisplay,
+        onStop: model.onStopFromMenu,
+        soundSession: model.soundSession
+      )
+    }
+  }
+}
+
+// MARK: - Shared folded watching half panel
+
+struct MacDesktopWatchingHalfPanel: View {
+  let title: String
+  let subtitle: String
+  var primaryTitle: String? = nil
+  var primarySystemImage: String = "hand.point.up.left.fill"
+  var primaryDisabled: Bool = false
+  var onPrimary: (() -> Void)? = nil
+  var secondaryTitle: String? = nil
+  var secondarySystemImage: String = "rectangle.on.rectangle"
+  var secondaryDisabled: Bool = false
+  var onSecondary: (() -> Void)? = nil
 
   var body: some View {
-    Button { ADEHaptics.light(); action() } label: {
+    VStack(spacing: 14) {
+      Spacer(minLength: 0)
+      VStack(spacing: 4) {
+        Text(title)
+          .font(.headline)
+          .foregroundStyle(.white)
+        Text(subtitle)
+          .font(.subheadline)
+          .foregroundStyle(.white.opacity(0.62))
+          .multilineTextAlignment(.center)
+      }
+      .padding(.horizontal, 24)
+
+      HStack(spacing: 10) {
+        if let primaryTitle, let onPrimary {
+          Button {
+            ADEHaptics.light()
+            onPrimary()
+          } label: {
+            Label(primaryTitle, systemImage: primarySystemImage)
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.white)
+              .padding(.horizontal, 18)
+              .frame(height: 44)
+              .background(ADEColor.accent, in: Capsule())
+          }
+          .buttonStyle(.plain)
+          .disabled(primaryDisabled)
+        }
+        if let secondaryTitle, let onSecondary {
+          Button {
+            ADEHaptics.light()
+            onSecondary()
+          } label: {
+            Label(secondaryTitle, systemImage: secondarySystemImage)
+              .font(.subheadline.weight(.medium))
+              .foregroundStyle(.white.opacity(0.9))
+              .padding(.horizontal, 16)
+              .frame(height: 44)
+              .background(Color.white.opacity(0.10), in: Capsule())
+          }
+          .buttonStyle(.plain)
+          .disabled(secondaryDisabled)
+        }
+      }
+      Spacer(minLength: 0)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(MacDesktopDeckStyle.panel)
+  }
+}
+
+private struct MachineDesktopSecondaryActionButton: View {
+  let action: MachineDesktopPlayerChromeModel.SecondaryAction
+
+  var body: some View {
+    Button { ADEHaptics.light(); action.action() } label: {
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 5) {
-          Image(systemName: "rectangle.on.rectangle").font(.system(size: 11.5, weight: .semibold))
-          Text("Displays").font(.caption.weight(.semibold)).lineLimit(1)
+          Image(systemName: action.systemImage).font(.system(size: 11.5, weight: .semibold))
+          Text(action.title).font(.caption.weight(.semibold)).lineLimit(1)
         }
         .fixedSize()
         .foregroundStyle(.white.opacity(0.9))
@@ -395,7 +565,7 @@ private struct MachineDesktopSwitchDisplayButton: View {
         .frame(height: 32)
         .background(Color.white.opacity(0.10), in: Capsule())
 
-        Image(systemName: "rectangle.on.rectangle")
+        Image(systemName: action.systemImage)
           .font(.system(size: 13, weight: .semibold))
           .foregroundStyle(.white.opacity(0.9))
           .frame(width: 32, height: 32)
@@ -405,60 +575,42 @@ private struct MachineDesktopSwitchDisplayButton: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .disabled(disabled)
-    .accessibilityLabel("Switch display")
-    .accessibilityIdentifier("MachineDesktopPlayer.SwitchDisplay")
+    .disabled(action.disabled)
+    .accessibilityLabel(action.accessibilityLabel)
+    .accessibilityIdentifier(action.identifier)
   }
 }
 
-private struct MachineDesktopWatchControlPill: View {
+/// Offer the action the viewer can take, without a second inactive button.
+private struct MachineDesktopControlButton: View {
   let model: MachineDesktopPlayerChromeModel
+  let compact: Bool
 
   var body: some View {
-    HStack(spacing: 2) {
-      Button {
-        guard model.isControlling else { return }
-        ADEHaptics.light()
-        model.onStopControl()
-      } label: {
-        Image(systemName: model.isControlling ? "eye" : "eye.fill")
-          .font(.system(size: 12.5, weight: .semibold))
-          .foregroundStyle(model.isControlling ? Color.white.opacity(0.68) : Color.black)
-          .frame(width: 30, height: 28)
-          .background(model.isControlling ? Color.clear : Color.white.opacity(0.92), in: Capsule())
-      }
-      .buttonStyle(.plain)
-      .disabled(model.actionBusy)
-      .accessibilityLabel(model.isControlling ? "Stop control" : "Watching")
-      .accessibilityAddTraits(model.isControlling ? [] : .isSelected)
-      .accessibilityIdentifier("MachineDesktopPlayer.Watch")
-
-      Button {
-        guard !model.isControlling else { return }
-        ADEHaptics.light()
-        model.onTakeControl()
-      } label: {
-        Group {
-          if model.isControlBusy {
-            ProgressView().controlSize(.mini).tint(.white)
-          } else {
-            Image(systemName: model.isControlling ? "hand.point.up.left.fill" : "hand.point.up.left")
-              .font(.system(size: 12.5, weight: .semibold))
-          }
+    let active = model.isControlling
+    Button {
+      ADEHaptics.light()
+      if active { model.onStopControl() } else { model.onTakeControl() }
+    } label: {
+      HStack(spacing: 5) {
+        if model.isControlBusy {
+          ProgressView().controlSize(.mini).tint(.white)
+        } else {
+          Image(systemName: active ? "eye" : "hand.point.up.left.fill")
         }
-        .foregroundStyle(model.isControlling ? Color.white : Color.white.opacity(0.74))
-        .frame(width: 30, height: 28)
-        .background(model.isControlling ? ADEColor.accent : Color.clear, in: Capsule())
+        if !active && !compact { Text("Take control").lineLimit(1) }
       }
-      .buttonStyle(.plain)
-      .disabled(model.isControlBusy || model.actionBusy)
-      .accessibilityLabel(model.isControlling ? "Controlling" : "Take control")
-      .accessibilityAddTraits(model.isControlling ? .isSelected : [])
-      .accessibilityIdentifier("MachineDesktopPlayer.Control")
+      .font(.system(size: 13, weight: .semibold))
+      .foregroundStyle(.white)
+      .padding(.horizontal, active || compact ? 0 : 10)
+      .frame(minWidth: 32, minHeight: 32)
+      .background(active ? Color.white.opacity(0.10) : ADEColor.accent, in: Capsule())
+      .frame(minHeight: 40)
+      .contentShape(Rectangle())
     }
-    .padding(2)
-    .background(Color.white.opacity(0.10), in: Capsule())
-    .frame(minHeight: 40)
-    .contentShape(Rectangle())
+    .buttonStyle(.plain)
+    .disabled(model.isControlBusy || model.actionBusy || (!active && model.controlDisabled))
+    .accessibilityLabel(active ? "Stop control and watch" : "Take control")
+    .accessibilityIdentifier(active ? "MachineDesktopPlayer.Watch" : "MachineDesktopPlayer.Control")
   }
 }

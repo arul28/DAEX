@@ -1322,13 +1322,14 @@ struct WorkSessionDestinationView: View {
           let desktop = isRemote ? toolsRelay.remoteRead?(resolvedLane)?.macDesktop : seed.macDesktop
           resolvedSeed = .macDesktop(desktop)
         case .app:
-          resolvedSeed = .appControl(seed.appControl)
+          let app = isRemote ? toolsRelay.remoteRead?(resolvedLane)?.appControl : seed.appControl
+          resolvedSeed = .appControl(app)
         }
         return AnyView(
           Group {
             if kind == .screen, !isRemote, !seed.macDesktopStream, !syncService.supportsMacDesktopStream(laneId: resolvedLane) {
               WorkToolsSheet(laneId: resolvedLane, tool: .macDesktop, embedded: true)
-            } else if kind == .app, !isRemote, !seed.appControlStream, !syncService.supportsAppControlStream {
+            } else if kind == .app, !isRemote, !seed.appControlStream, !syncService.supportsAppControlStream(laneId: resolvedLane) {
               WorkToolsSheet(laneId: resolvedLane, tool: .appControl, embedded: true)
             } else {
               duoLiveStageSlot(resolvedSeed, targetLaneId: resolvedLane)

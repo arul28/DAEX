@@ -232,8 +232,8 @@ final class DuoWorkPaneModel: ObservableObject {
         seed: DuoToolSeed(
           appleStatus: read?.apple,
           macDesktop: read?.macDesktop,
-          appControl: nil,
-          appControlStream: false,
+          appControl: read?.appControl,
+          appControlStream: read?.appControl != nil,
           macDesktopStream: macDesktopStream,
           androidStatus: read?.android
         ),

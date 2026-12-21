@@ -1,35 +1,157 @@
 import SwiftUI
 import UIKit
 
+// MARK: - Duo laptop posture input modes
+
+/// The four one-tap input modes for the iPhone Duo laptop posture.
+enum MacDesktopLaptopMode: String, CaseIterable, Identifiable {
+  /// Full-lower-area precision trackpad.
+  case trackpad
+  /// Software keyboard in the lower half with quick keys above it.
+  case keyboard
+  /// Trackpad paired with modifiers, essential keys, and shortcut buttons.
+  case combined
+  /// Direct finger touch on the top desktop, with keys and shortcuts below.
+  case touch
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .trackpad: return "Trackpad"
+    case .keyboard: return "Keyboard"
+    case .combined: return "Pad + Keys"
+    case .touch: return "Touch"
+    }
+  }
+
+  var systemImage: String {
+    switch self {
+    case .trackpad: return "rectangle.and.hand.point.up.left"
+    case .keyboard: return "keyboard"
+    case .combined: return "rectangle.split.2x1"
+    case .touch: return "hand.point.up.left"
+    }
+  }
+
+  var accessibilityLabel: String {
+    switch self {
+    case .trackpad: return "Full trackpad"
+    case .keyboard: return "Keyboard"
+    case .combined: return "Trackpad and shortcuts"
+    case .touch: return "Direct touch"
+    }
+  }
+}
+
+/// Shared resolution and one-tap transition rules for Duo laptop input modes
+/// across `MachineDesktopPlayer`, `MacDesktopViewer`, and `MacDesktopTakeoverStage`.
+enum MacDesktopLaptopModeLogic {
+  static func activeMode(
+    keyboardOn: Bool,
+    inputMode: MacDesktopInputMode,
+    combinedPad: Bool
+  ) -> MacDesktopLaptopMode {
+    if keyboardOn { return .keyboard }
+    if inputMode == .touch { return .touch }
+    return combinedPad ? .combined : .trackpad
+  }
+
+  static func apply(
+    _ mode: MacDesktopLaptopMode,
+    inputMode: Binding<MacDesktopInputMode>,
+    keyboardOn: Binding<Bool>,
+    combinedPad: Binding<Bool>
+  ) {
+    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+      switch mode {
+      case .trackpad:
+        combinedPad.wrappedValue = false
+        inputMode.wrappedValue = .trackpad
+        keyboardOn.wrappedValue = false
+      case .keyboard:
+        keyboardOn.wrappedValue.toggle()
+      case .combined:
+        combinedPad.wrappedValue = true
+        inputMode.wrappedValue = .trackpad
+        keyboardOn.wrappedValue = false
+      case .touch:
+        inputMode.wrappedValue = .touch
+        keyboardOn.wrappedValue = false
+      }
+    }
+  }
+}
+
+/// Keep the same hit areas and selection across the top bar and fold strip.
+struct MacDesktopLaptopModePicker: View {
+  let selected: MacDesktopLaptopMode
+  var laptop = true
+  let onSelect: (MacDesktopLaptopMode) -> Void
+
+  var body: some View {
+    ViewThatFits(in: .horizontal) {
+      row(width: 100, icons: true, labels: true)
+      row(width: 78, icons: false, labels: true)
+      row(width: 44, icons: true, labels: false)
+      row(width: 32, icons: true, labels: false)
+    }
+    .padding(2)
+    .background(Color.white.opacity(0.09), in: Capsule())
+  }
+
+  private func row(width: CGFloat, icons: Bool, labels: Bool) -> some View {
+    let modes: [MacDesktopLaptopMode] = laptop ? MacDesktopLaptopMode.allCases : [.touch, .trackpad, .keyboard]
+    return HStack(spacing: 2) {
+      ForEach(modes) { mode in
+        let active = selected == mode
+        Button {
+          guard !active || mode == .keyboard else { return }
+          ADEHaptics.light()
+          onSelect(mode)
+        } label: {
+          HStack(spacing: 4) {
+            if icons { Image(systemName: mode.systemImage) }
+            if labels { Text(mode.title).lineLimit(1).minimumScaleFactor(0.9) }
+          }
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(active ? Color.black : Color.white.opacity(0.78))
+          .frame(width: width, height: 30)
+          .background(active ? Color.white.opacity(0.94) : Color.clear, in: Capsule())
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(mode.accessibilityLabel)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier("MacDesktopLaptop.Mode.\(mode.rawValue)")
+      }
+    }
+  }
+}
+
 // MARK: - The control deck
 
 /// The control deck under (or beside) the picture.
 ///
-/// One quiet graphite panel. Touch mode stays minimal (or zero-dock on Duo
-/// where the right rail hosts mode/keyboard/shortcuts). Trackpad mode keeps
-/// the pad tall and places only essential controls inline, with a dedicated
-/// Shortcuts & Keys sheet for everything else so no button is ever clipped.
+/// The mode switcher lives in the shared viewer toolbar. The deck contains
+/// only the active input surface and its keys.
 struct MacDesktopInputDeck: View {
   @ObservedObject var input: MacDesktopTakeoverInput
   let family: MacDesktopHostFamily
-  @Binding var inputMode: MacDesktopInputMode
   @Binding var speed: MacDesktopPointerSpeed
   @Binding var keyboardOn: Bool
   var compact: Bool
-  var isTouchBar: Bool = false
   var trailing: Bool
   var laptopSplit: Bool = false
-  var bookFold: Bool = false
-  /// True when the Duo right action rail already hosts Keyboard and Hide.
-  var railHandlesChrome: Bool = false
   /// Extra trailing safe-area clearance (only when no outer vertical rail owns it).
   var trailingContentInset: CGFloat = 0
-  /// Optional compact header placed at the top of the laptop split's right column
-  /// so the trackpad on the left spans 100% of the bottom half height.
-  var laptopRightHeader: AnyView? = nil
+  /// Active one-tap input mode when in Duo laptop posture.
+  var laptopMode: MacDesktopLaptopMode = .trackpad
+  /// True when the laptop lower-half chrome bar already hosts `MacDesktopLaptopModePicker`.
+  var laptopHeaderHandlesModes: Bool = false
+  var onSelectLaptopMode: ((MacDesktopLaptopMode) -> Void)? = nil
   var onOpenShortcuts: () -> Void
   var onSendText: () -> Void
-  var onHide: (() -> Void)?
 
   private var sideInset: CGFloat { trailing ? 8 : MacDesktopDeckStyle.inset }
   private var trailingEdgePadding: CGFloat {
@@ -39,10 +161,14 @@ struct MacDesktopInputDeck: View {
   var body: some View {
     GeometryReader { proxy in
       Group {
-        if isTouchBar {
-          touchDockBody(size: proxy.size)
-        } else if laptopSplit && !compact && proxy.size.width >= 460 {
-          laptopSplitBody(size: proxy.size)
+        if laptopSplit {
+          laptopDeckBody(size: proxy.size)
+        } else if trailing && compact {
+          companionKeysPanel(
+            size: proxy.size,
+            hintSymbol: keyboardOn ? "keyboard" : "hand.point.up.left",
+            hintText: keyboardOn ? "Use these keys with the keyboard below" : "Touch the desktop directly · Pinch to zoom"
+          )
         } else if trailing {
           trailingColumnBody(size: proxy.size)
         } else {
@@ -53,123 +179,94 @@ struct MacDesktopInputDeck: View {
     }
     .background(MacDesktopDeckStyle.panel)
     .overlay(alignment: trailing ? .leading : .top) {
-      Rectangle()
-        .fill(Color.white.opacity(0.08))
-        .frame(width: trailing ? 0.5 : nil, height: trailing ? nil : 0.5)
-    }
-  }
-
-  // MARK: - Slim flat Touch bar (non-Duo portrait/landscape)
-
-  private func touchDockBody(size: CGSize) -> some View {
-    HStack(spacing: 8) {
-      labeledModePicker(compact: size.width < 360)
-      Spacer(minLength: 4)
-      if size.width >= 560 {
-        HStack(spacing: 6) {
-          ForEach(Array(family.modifiers.prefix(2)), id: \.self) { modifier in
-            MacDesktopModifierToggle(
-              label: family.label(modifier),
-              name: family.accessibilityName(modifier),
-              on: input.latched.contains(modifier)
-            ) { input.toggle(modifier) }
-          }
-          MacDesktopKeyButton(key: .escape, action: { input.key("escape") }, repeatAction: {})
-          MacDesktopKeyButton(key: family == .mac ? .returnKey : .enter, action: { input.key("return") }, repeatAction: {})
-        }
-      }
-      moreShortcutsButton(showTitle: size.width >= 330, title: "Shortcuts", expands: false)
-      if !railHandlesChrome {
-        keyboardButton
-        if let onHide { hideDeckButton(onHide) }
+      if !laptopSplit {
+        Rectangle()
+          .fill(Color.white.opacity(0.08))
+          .frame(width: trailing ? 0.5 : nil, height: trailing ? nil : 0.5)
       }
     }
-    .padding(.horizontal, MacDesktopDeckStyle.inset)
-    .frame(width: size.width, height: size.height, alignment: .center)
   }
-
-  // MARK: - Portrait / bottom layout (Trackpad or Keyboard-up or Laptop Touch)
 
   private func bottomDeckBody(size: CGSize) -> some View {
-    let innerWidth = max(0, size.width - MacDesktopDeckStyle.inset * 2)
-    let inlineSpeed = !railHandlesChrome && inputMode == .trackpad && !compact && innerWidth >= 326
+    let width = max(0, size.width - MacDesktopDeckStyle.inset * 2)
     return VStack(spacing: MacDesktopDeckStyle.rowGap) {
-      if !railHandlesChrome {
-        toolbar(
-          availableWidth: innerWidth,
-          includeHide: onHide != nil,
-          includeKeyboard: true,
-          inlineSpeed: inlineSpeed
-        )
-        .padding(.horizontal, MacDesktopDeckStyle.inset)
-      }
-
       if !compact {
-        MacDesktopTrackpadPad(
-          input: input,
-          glow: input.glow,
-          cornerSpeed: inlineSpeed ? nil : $speed
-        )
-        .frame(maxHeight: .infinity)
-        .padding(.horizontal, MacDesktopDeckStyle.inset)
+        MacDesktopTrackpadPad(input: input, glow: input.glow, cornerSpeed: $speed)
+          .frame(maxHeight: .infinity)
+          .padding(.horizontal, MacDesktopDeckStyle.inset)
       }
-
-      if laptopSplit && compact && size.height >= 200 {
-        adaptiveWrappedPanel(
-          columns: size.width >= 520 ? 8 : 4,
-          shortcutColumns: size.width >= 520 ? 4 : 2,
-          showAllKeys: true
-        )
-        .padding(.horizontal, MacDesktopDeckStyle.inset)
-      } else if keyboardOn {
-        keysScrollStrip
+      if keyboardOn {
+        keyboardShelf(size: size)
       } else {
-        fittedKeysRow(width: innerWidth)
-          .padding(.horizontal, MacDesktopDeckStyle.inset)
-        fittedShortcutsStrip(width: innerWidth)
-          .padding(.horizontal, MacDesktopDeckStyle.inset)
+        fittedKeysRow(width: width).padding(.horizontal, MacDesktopDeckStyle.inset)
+        fittedShortcutsStrip(width: width).padding(.horizontal, MacDesktopDeckStyle.inset)
       }
     }
     .padding(.vertical, MacDesktopDeckStyle.verticalPadding)
+    .frame(maxHeight: .infinity, alignment: .center)
+  }
+
+  @ViewBuilder
+  private func keyboardShelf(size: CGSize) -> some View {
+    let width = max(0, size.width - MacDesktopDeckStyle.inset * 2)
+    let available = max(0, size.height - MacDesktopDeckStyle.verticalPadding * 2)
+    if available >= 120 {
+      let twoRows = available >= 156
+      let count: CGFloat = twoRows ? 4 : 3
+      let height = floor((available - (count - 1) * 6) / count)
+      VStack(spacing: 6) {
+        modifiersRow
+        laptopEssentialKeysBlock(twoRows: twoRows, rowGap: 6)
+        keyboardShortcuts(width: width, height: height)
+      }
+      .environment(\.desktopKeyHeight, height)
+      .padding(.horizontal, MacDesktopDeckStyle.inset)
+    } else {
+      quickKeys(width: width)
+      if available >= 78 {
+        keyboardShortcuts(width: width, height: 32)
+          .padding(.horizontal, MacDesktopDeckStyle.inset)
+      }
+    }
+  }
+
+  private func keyboardShortcuts(width: CGFloat, height: CGFloat) -> some View {
+    HStack(spacing: 6) {
+      ForEach(MacDesktopShortcut.list(for: family).prefix(width >= 520 ? 6 : 4)) { shortcut in
+        MacDesktopDeckChip(systemImage: shortcut.symbol, title: shortcut.title,
+                           compact: width < 410, expands: true, rowHeight: height) {
+          input.shortcut(shortcut)
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func quickKeys(width: CGFloat) -> some View {
+    if width >= (family == .mac ? 500 : 568) {
+      fittedKeysRow(width: width)
+        .padding(.horizontal, MacDesktopDeckStyle.inset)
+    } else {
+      keysScrollStrip
+    }
   }
 
   // MARK: - Landscape / Book trailing column (Tall Trackpad + tight aligned footer)
 
   private func trailingColumnBody(size: CGSize) -> some View {
     let contentWidth = max(0, size.width - sideInset - trailingEdgePadding)
-    let showSpeedInline = !railHandlesChrome && inputMode == .trackpad && !compact && contentWidth >= 304
     let isShort = size.height < 430
     let fitsSecondKeyRow = size.height >= 540
     let fitsTwoShortcutRows = size.height >= 450
     return VStack(spacing: isShort ? 6 : MacDesktopDeckStyle.rowGap) {
-      if !railHandlesChrome {
-        toolbar(
-          availableWidth: contentWidth,
-          includeHide: onHide != nil,
-          includeKeyboard: true,
-          inlineSpeed: showSpeedInline
-        )
-      }
-
-      if !compact {
-        MacDesktopTrackpadPad(
-          input: input,
-          glow: input.glow,
-          cornerSpeed: showSpeedInline ? nil : $speed
-        )
+      MacDesktopTrackpadPad(input: input, glow: input.glow, cornerSpeed: $speed)
         .frame(minHeight: isShort ? 156 : 220, maxHeight: .infinity)
-      }
-
-      if compact {
-        adaptiveWrappedPanel(columns: 4, shortcutColumns: contentWidth >= 210 ? 2 : 1, showAllKeys: true)
-      } else {
-        VStack(spacing: 6) {
-          modifiersRow
-          if !isShort {
-            essentialKeysBlock(twoRows: fitsSecondKeyRow)
-          }
-          compactShortcutsBlock(twoRows: fitsTwoShortcutRows, width: contentWidth)
+      VStack(spacing: 6) {
+        modifiersRow
+        if !isShort {
+          essentialKeysBlock(twoRows: fitsSecondKeyRow)
         }
+        compactShortcutsBlock(twoRows: fitsTwoShortcutRows, width: contentWidth)
       }
     }
     .padding(.leading, sideInset)
@@ -177,134 +274,512 @@ struct MacDesktopInputDeck: View {
     .padding(.vertical, isShort ? 6 : MacDesktopDeckStyle.verticalPadding)
   }
 
-  // MARK: - Laptop fold split (Full-height Trackpad left ~58%, controls + keys right ~42%)
+  // MARK: - Duo laptop posture deck (Trackpad / Keyboard / Combined / Direct Touch)
 
-  private func laptopSplitBody(size: CGSize) -> some View {
-    let controlsHeight = size.height
-    // Grow the four shortcut rows together when the full laptop deck fits.
-    let shortcutHeight = min(44, MacDesktopDeckStyle.control + max(0, controlsHeight - 462) / 4)
-    let leftWidth = (size.width * 0.58).rounded()
-    let rightWidth = max(0, size.width - leftWidth - 1)
-    let rightInnerWidth = max(0, rightWidth - 20)
-    return HStack(spacing: 0) {
-      // Full-height trackpad on the left — zero top chrome stealing its height.
-      MacDesktopTrackpadPad(
-        input: input,
-        glow: input.glow,
-        cornerSpeed: $speed
+  private func laptopDeckBody(size: CGSize) -> some View {
+    let showsInlineModes = !laptopHeaderHandlesModes && onSelectLaptopMode != nil && size.height >= 40
+    let modeBarHeight: CGFloat = showsInlineModes ? 44 : 0
+    let bodyHeight = max(0, size.height - modeBarHeight)
+    return VStack(spacing: 0) {
+      if showsInlineModes, let onSelectLaptopMode {
+        HStack {
+          Spacer(minLength: 0)
+          MacDesktopLaptopModePicker(selected: laptopMode, onSelect: onSelectLaptopMode)
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, MacDesktopDeckStyle.inset)
+        .frame(height: modeBarHeight)
+        .fixedSize(horizontal: false, vertical: true)
+        .layoutPriority(2)
+        .overlay(alignment: .bottom) {
+          Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.5)
+        }
+      }
+
+      if bodyHeight > 0 {
+        switch laptopMode {
+        case .trackpad:
+          laptopFullTrackpadBody(size: CGSize(width: size.width, height: bodyHeight))
+        case .keyboard:
+          laptopKeyboardBody(size: CGSize(width: size.width, height: bodyHeight))
+        case .combined:
+          laptopCombinedBody(size: CGSize(width: size.width, height: bodyHeight))
+        case .touch:
+          laptopDirectTouchBody(size: CGSize(width: size.width, height: bodyHeight))
+        }
+      }
+    }
+    .frame(width: size.width, height: size.height, alignment: .top)
+  }
+
+  private func laptopFullTrackpadBody(size: CGSize) -> some View {
+    MacDesktopTrackpadPad(
+      input: input,
+      glow: input.glow,
+      cornerSpeed: $speed
+    )
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .padding(size.height >= 160 ? 10 : 6)
+    .frame(width: size.width, height: size.height)
+  }
+
+  @ViewBuilder
+  private func laptopKeyboardBody(size: CGSize) -> some View {
+    let innerWidth = max(0, size.width - MacDesktopDeckStyle.inset * 2)
+    if size.height < 40 {
+      Color.clear
+        .frame(width: size.width, height: size.height)
+    } else if size.height < 176 {
+      // Software keyboard fills the lower portion; sit quick keys cleanly above it.
+      VStack(spacing: 6) {
+        quickKeys(width: innerWidth)
+        if size.height >= 86 {
+          fittedShortcutsStrip(width: innerWidth)
+            .padding(.horizontal, MacDesktopDeckStyle.inset)
+        }
+      }
+      .padding(.vertical, 4)
+      .frame(width: size.width, height: size.height, alignment: .center)
+    } else {
+      // Hardware or undocked keyboard: use the full lower deck for keys and shortcuts.
+      companionKeysPanel(
+        size: size,
+        hintSymbol: "keyboard",
+        hintText: "Keyboard active · Tap modifiers, keys, or shortcuts below"
       )
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .padding(10)
-      .frame(width: leftWidth, height: size.height)
+    }
+  }
+
+  @ViewBuilder
+  private func laptopCombinedBody(size: CGSize) -> some View {
+    if size.width >= 460 && size.height >= 180 {
+      let leftWidth = (size.width * 0.58).rounded()
+      let rightWidth = max(0, size.width - leftWidth - 1)
+      let pad: CGFloat = 10
+      let rightInnerWidth = max(0, rightWidth - pad * 2)
+      let innerHeight = max(0, size.height - pad * 2)
+      let twoKeyRows = innerHeight >= 230
+      let keyRows = 1 + (twoKeyRows ? 2 : 1)
+      let rowGap: CGFloat = innerHeight >= 280 ? 7 : 6
+      let sectionGap: CGFloat = innerHeight >= 280 ? 11 : 7
+      let maxShortcutRows = min(5, max(1, (MacDesktopShortcut.list(for: family).count / 2) + 1))
+      let rowHeightFor: (Int) -> CGFloat = { sRows in
+        let rows = keyRows + sRows
+        let gaps = CGFloat(max(0, rows - 2)) * rowGap + sectionGap
+        return floor((innerHeight - gaps) / CGFloat(rows))
+      }
+      let shortcutRows = (1...maxShortcutRows).last(where: { rowHeightFor($0) >= 36 }) ?? 1
+      let rowHeight = max(32, min(52, rowHeightFor(shortcutRows)))
+
+      HStack(spacing: 0) {
+        MacDesktopTrackpadPad(
+          input: input,
+          glow: input.glow,
+          cornerSpeed: $speed
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(pad)
+        .frame(width: leftWidth, height: size.height)
+
+        Rectangle()
+          .fill(Color.white.opacity(0.08))
+          .frame(width: 0.5)
+
+        VStack(spacing: 0) {
+          VStack(spacing: rowGap) {
+            modifiersRow
+            laptopEssentialKeysBlock(twoRows: twoKeyRows, rowGap: rowGap)
+          }
+
+          Rectangle()
+            .fill(Color.white.opacity(0.08))
+            .frame(height: 0.5)
+            .frame(height: sectionGap)
+
+          laptopCombinedShortcutsBlock(
+            rowCount: shortcutRows,
+            width: rightInnerWidth,
+            rowHeight: rowHeight,
+            rowGap: rowGap
+          )
+        }
+        .environment(\.desktopKeyHeight, rowHeight)
+        .padding(pad)
+        .frame(width: rightWidth, height: size.height, alignment: .center)
+      }
+    } else {
+      let innerWidth = max(0, size.width - MacDesktopDeckStyle.inset * 2)
+      VStack(spacing: 6) {
+        if size.height >= 160 {
+          MacDesktopTrackpadPad(input: input, glow: input.glow, cornerSpeed: $speed)
+            .frame(maxHeight: .infinity)
+            .padding(.horizontal, MacDesktopDeckStyle.inset)
+        }
+        fittedKeysRow(width: innerWidth)
+          .padding(.horizontal, MacDesktopDeckStyle.inset)
+        if size.height >= 96 {
+          fittedShortcutsStrip(width: innerWidth)
+            .padding(.horizontal, MacDesktopDeckStyle.inset)
+        }
+      }
+      .padding(.vertical, 8)
+      .frame(width: size.width, height: size.height, alignment: .top)
+    }
+  }
+
+  private func laptopDirectTouchBody(size: CGSize) -> some View {
+    companionKeysPanel(
+      size: size,
+      hintSymbol: "hand.point.up.left",
+      hintText: "Touch the desktop above directly · Pinch with two fingers to zoom"
+    )
+  }
+
+  @ViewBuilder
+  private func companionKeysPanel(size: CGSize, hintSymbol: String, hintText: String) -> some View {
+    let wide = size.width >= 520
+    let shortcutColumns = wide ? 4 : 2
+    let vPad: CGFloat = size.height >= 260 ? 10 : 8
+    let innerWidth = max(0, size.width - MacDesktopDeckStyle.inset * 2)
+    let innerHeight = max(0, size.height - vPad * 2)
+    let showHint = innerHeight >= 210
+    let showSectionLabels = innerHeight >= 295
+    let twoKeyRows = innerHeight >= 235
+    let keyRows = 1 + (twoKeyRows ? 2 : 1)
+    let rowGap: CGFloat = innerHeight >= 310 ? 8 : 6
+    let colGap: CGFloat = wide ? 8 : 6
+    let sectionGap: CGFloat = showSectionLabels ? 10 : 8
+    let hintBlockHeight: CGFloat = showHint ? 22 : 0
+    let labelsBlockHeight: CGFloat = showSectionLabels ? 36 : 0
+    let allShortcuts = MacDesktopShortcut.list(for: family)
+    let maxShortcutRows = min(
+      wide ? 3 : 6,
+      max(1, Int(ceil(Double(allShortcuts.count + 2) / Double(shortcutColumns))))
+    )
+    let rowHeightFor: (Int) -> CGFloat = { sRows in
+      let rows = keyRows + sRows
+      let innerRowGaps = CGFloat(max(0, keyRows - 1) + max(0, sRows - 1)) * rowGap
+      let chrome = hintBlockHeight + labelsBlockHeight + sectionGap + innerRowGaps
+      return floor((innerHeight - chrome) / CGFloat(rows))
+    }
+    let shortcutRows = (1...maxShortcutRows).last(where: { rowHeightFor($0) >= 34 }) ?? 1
+    let rawRowHeight = rowHeightFor(shortcutRows)
+    let needsScroll = rawRowHeight < 32
+    let rowHeight = max(34, min(54, rawRowHeight))
+    let tileWidth = (innerWidth - CGFloat(shortcutColumns - 1) * colGap) / CGFloat(shortcutColumns)
+    let showChord = tileWidth >= (family == .mac ? 136 : 175)
+
+    let content = VStack(alignment: .leading, spacing: 0) {
+      if showHint {
+        HStack(spacing: 6) {
+          Image(systemName: hintSymbol)
+            .font(.system(size: 11.5, weight: .semibold))
+          Text(hintText)
+            .font(.caption)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+        }
+        .foregroundStyle(.white.opacity(0.56))
+        .frame(maxWidth: .infinity, alignment: .center)
+        .frame(height: 16)
+        .padding(.bottom, 6)
+      }
+
+      if showSectionLabels {
+        laptopSectionHeader("Modifiers & Keys")
+          .frame(height: 13, alignment: .leading)
+          .padding(.bottom, 5)
+      }
+
+      VStack(spacing: rowGap) {
+        modifiersRow
+        laptopCompanionKeyRows(twoRows: twoKeyRows, wide: wide, rowGap: rowGap)
+      }
 
       Rectangle()
         .fill(Color.white.opacity(0.08))
-        .frame(width: 0.5)
+        .frame(height: 0.5)
+        .frame(height: sectionGap)
 
-      VStack(spacing: controlsHeight >= 420 ? 12 : 8) {
-        if let laptopRightHeader {
-          laptopRightHeader
+      if showSectionLabels {
+        laptopSectionHeader("Shortcuts & Actions")
+          .frame(height: 13, alignment: .leading)
+          .padding(.bottom, 5)
+      }
+
+      laptopCompanionShortcutRows(
+        rowCount: shortcutRows,
+        columns: shortcutColumns,
+        rowHeight: rowHeight,
+        rowGap: rowGap,
+        colGap: colGap,
+        showChord: showChord
+      )
+    }
+    .environment(\.desktopKeyHeight, rowHeight)
+    .padding(.horizontal, MacDesktopDeckStyle.inset)
+    .padding(.vertical, vPad)
+
+    if needsScroll {
+      ScrollView(.vertical, showsIndicators: false) {
+        content
+      }
+      .frame(width: size.width, height: size.height, alignment: .top)
+    } else {
+      content
+        .frame(width: size.width, height: size.height, alignment: .center)
+    }
+  }
+
+  private func laptopSectionHeader(_ title: String) -> some View {
+    Text(title.uppercased())
+      .font(.system(size: 10, weight: .semibold))
+      .tracking(0.6)
+      .foregroundStyle(.white.opacity(0.42))
+      .lineLimit(1)
+  }
+
+  @ViewBuilder
+  private func laptopEssentialKeysBlock(twoRows: Bool, rowGap: CGFloat) -> some View {
+    let deleteKey: MacDesktopDeckKey = family == .mac ? .delete : .backspace
+    let enterKey: MacDesktopDeckKey = family == .mac ? .returnKey : .enter
+    if twoRows {
+      VStack(spacing: rowGap) {
+        HStack(spacing: 6) {
+          ForEach([MacDesktopDeckKey.escape, .tab, .left, .up]) { key in
+            MacDesktopKeyButton(key: key, expands: true, action: { input.key(key.key) }, repeatAction: { input.repeatKey(key.key) })
+          }
         }
         HStack(spacing: 6) {
-          labeledModePicker(compact: rightInnerWidth < 250)
-          Spacer(minLength: 4)
-          keyboardButton
+          ForEach([MacDesktopDeckKey.down, .right, deleteKey, enterKey]) { key in
+            MacDesktopKeyButton(key: key, expands: true, action: { input.key(key.key) }, repeatAction: { input.repeatKey(key.key) })
+          }
         }
-        .frame(height: MacDesktopDeckStyle.control)
-
-        Spacer(minLength: 0)
-        modifiersRow
-        essentialKeysBlock(twoRows: controlsHeight >= 280)
-        Spacer(minLength: 0)
-        compactShortcutsBlock(
-          twoRows: controlsHeight >= 250, width: rightInnerWidth,
-          extraRows: controlsHeight >= 420 ? 2 : (controlsHeight >= 365 ? 1 : 0),
-          rowHeight: shortcutHeight
-        )
       }
-      .environment(\.desktopKeyHeight, controlsHeight >= 435 ? 48 : 34)
-      .padding(10)
-      .frame(width: rightWidth, height: size.height)
+    } else {
+      HStack(spacing: 6) {
+        ForEach([MacDesktopDeckKey.escape, .tab, deleteKey, enterKey]) { key in
+          MacDesktopKeyButton(key: key, expands: true, action: { input.key(key.key) }, repeatAction: { input.repeatKey(key.key) })
+        }
+      }
     }
   }
 
-  // MARK: - Toolbar (always-labeled Touch | Trackpad)
-
-  private func toolbar(
-    availableWidth: CGFloat,
-    includeHide: Bool,
-    includeKeyboard: Bool,
-    inlineSpeed: Bool
+  @ViewBuilder
+  private func laptopCombinedShortcutsBlock(
+    rowCount: Int,
+    width: CGFloat,
+    rowHeight: CGFloat,
+    rowGap: CGFloat
   ) -> some View {
-    HStack(spacing: 6) {
-      labeledModePicker(compact: availableWidth < 275)
-      if inlineSpeed {
-        MacDesktopSpeedMenu(speed: $speed, showTitle: availableWidth >= 248, compactCorner: false)
+    let all = MacDesktopShortcut.list(for: family)
+    if rowCount <= 1 {
+      let tight = width < 245
+      let pair = primaryShortcuts
+      HStack(spacing: 6) {
+        MacDesktopDeckChip(systemImage: pair.copy.symbol, title: pair.copy.title, compact: tight, expands: true, rowHeight: rowHeight) {
+          input.shortcut(pair.copy)
+        }
+        MacDesktopDeckChip(systemImage: pair.paste.symbol, title: pair.paste.title, compact: tight, expands: true, rowHeight: rowHeight) {
+          input.shortcut(pair.paste)
+        }
+        moreShortcutsButton(showTitle: true, title: "More", compact: tight, expands: true, rowHeight: rowHeight)
       }
-      Spacer(minLength: 2)
-      if includeKeyboard { keyboardButton }
-      if includeHide, let onHide { hideDeckButton(onHide) }
+    } else {
+      let pairCount = max(1, min(rowCount - 1, all.count / 2))
+      VStack(spacing: rowGap) {
+        ForEach(0..<pairCount, id: \.self) { row in
+          let first = all[row * 2]
+          let second = all[row * 2 + 1]
+          HStack(spacing: 6) {
+            MacDesktopDeckChip(systemImage: first.symbol, title: first.title, expands: true, rowHeight: rowHeight) {
+              input.shortcut(first)
+            }
+            MacDesktopDeckChip(systemImage: second.symbol, title: second.title, expands: true, rowHeight: rowHeight) {
+              input.shortcut(second)
+            }
+          }
+        }
+        HStack(spacing: 6) {
+          MacDesktopDeckChip(systemImage: "text.bubble", title: "Send text", expands: true, rowHeight: rowHeight, action: onSendText)
+          moreShortcutsButton(showTitle: true, title: "More…", expands: true, rowHeight: rowHeight)
+        }
+      }
     }
-    .frame(height: MacDesktopDeckStyle.control)
   }
 
-  private func labeledModePicker(compact: Bool) -> some View {
-    HStack(spacing: 2) {
-      modeSegment(.touch, systemImage: compact ? nil : "hand.point.up.left", title: "Touch", compact: compact)
-      modeSegment(.trackpad, systemImage: compact ? nil : "rectangle.and.hand.point.up.left", title: "Trackpad", compact: compact)
+  @ViewBuilder
+  private func laptopCompanionKeyRows(twoRows: Bool, wide: Bool, rowGap: CGFloat) -> some View {
+    if twoRows {
+      let actionKeys: [MacDesktopDeckKey] = family == .mac
+        ? [.escape, .tab, .delete, .returnKey]
+        : [.escape, .tab, .backspace, .forwardDelete, .enter]
+      let navigationKeys: [MacDesktopDeckKey] = family == .mac
+        ? [.left, .up, .down, .right]
+        : [.home, .end, .left, .up, .down, .right]
+      VStack(spacing: rowGap) {
+        HStack(spacing: 6) {
+          ForEach(actionKeys) { key in
+            MacDesktopKeyButton(key: key, expands: true, action: { input.key(key.key) }, repeatAction: { input.repeatKey(key.key) })
+          }
+        }
+        HStack(spacing: 6) {
+          ForEach(navigationKeys) { key in
+            MacDesktopKeyButton(key: key, expands: true, action: { input.key(key.key) }, repeatAction: { input.repeatKey(key.key) })
+          }
+        }
+      }
+    } else {
+      let deleteKey: MacDesktopDeckKey = family == .mac ? .delete : .backspace
+      let enterKey: MacDesktopDeckKey = family == .mac ? .returnKey : .enter
+      let keys: [MacDesktopDeckKey] = wide
+        ? [.escape, .tab, .left, .up, .down, .right, deleteKey, enterKey]
+        : [.escape, .tab, deleteKey, enterKey]
+      HStack(spacing: 6) {
+        ForEach(keys) { key in
+          MacDesktopKeyButton(key: key, expands: true, action: { input.key(key.key) }, repeatAction: { input.repeatKey(key.key) })
+        }
+      }
     }
-    .padding(2)
-    .background(Color.white.opacity(0.09), in: Capsule())
   }
 
-  private func modeSegment(
-    _ mode: MacDesktopInputMode,
-    systemImage: String?,
+  private enum LaptopCompanionAction: Identifiable {
+    case shortcut(MacDesktopShortcut)
+    case sendText
+    case more
+
+    var id: String {
+      switch self {
+      case .shortcut(let s): return "shortcut-\(s.id)"
+      case .sendText: return "action-send-text"
+      case .more: return "action-more"
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func laptopCompanionShortcutRows(
+    rowCount: Int,
+    columns: Int,
+    rowHeight: CGFloat,
+    rowGap: CGFloat,
+    colGap: CGFloat,
+    showChord: Bool
+  ) -> some View {
+    let totalSlots = max(columns, rowCount * columns)
+    let reserveActions = totalSlots >= 4 ? 2 : 1
+    let shortcuts = Array(MacDesktopShortcut.list(for: family).prefix(max(0, totalSlots - reserveActions)))
+    let items: [LaptopCompanionAction] = {
+      var list = shortcuts.map(LaptopCompanionAction.shortcut)
+      if reserveActions == 2 { list.append(.sendText) }
+      list.append(.more)
+      return list
+    }()
+    let rows = stride(from: 0, to: items.count, by: columns).map { start in
+      Array(items[start..<min(start + columns, items.count)])
+    }
+    VStack(spacing: rowGap) {
+      ForEach(Array(rows.enumerated()), id: \.offset) { _, rowItems in
+        HStack(spacing: colGap) {
+          ForEach(rowItems) { item in
+            switch item {
+            case .shortcut(let shortcut):
+              let badge = showChord ? laptopChordBadge(shortcut) : nil
+              laptopActionTile(
+                symbol: shortcut.symbol,
+                title: shortcut.title,
+                chord: badge,
+                leadingAligned: showChord,
+                prominent: false,
+                rowHeight: rowHeight
+              ) { input.shortcut(shortcut) }
+            case .sendText:
+              laptopActionTile(
+                symbol: "text.bubble",
+                title: "Send text",
+                chord: nil,
+                leadingAligned: showChord,
+                prominent: false,
+                rowHeight: rowHeight,
+                action: onSendText
+              )
+            case .more:
+              laptopActionTile(
+                symbol: "command",
+                title: "More…",
+                chord: nil,
+                leadingAligned: showChord,
+                prominent: true,
+                rowHeight: rowHeight,
+                action: onOpenShortcuts
+              )
+              .accessibilityLabel("More shortcuts and keys")
+              .accessibilityIdentifier("MacDesktopDeck.MoreShortcuts")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private func laptopActionTile(
+    symbol: String,
     title: String,
-    compact: Bool
+    chord: String?,
+    leadingAligned: Bool,
+    prominent: Bool,
+    rowHeight: CGFloat,
+    action: @escaping () -> Void
   ) -> some View {
-    let selected = inputMode == mode
-    return Button {
-      guard !selected else { return }
-      ADEHaptics.light()
-      withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-        inputMode = mode
-      }
-    } label: {
-      HStack(spacing: 4) {
-        if let systemImage {
-          Image(systemName: systemImage).font(.system(size: 11, weight: .semibold))
+    Button { ADEHaptics.light(); action() } label: {
+      HStack(spacing: 6) {
+        Image(systemName: symbol)
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(.white.opacity(prominent ? 0.92 : 0.84))
+        Text(title)
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(.white.opacity(prominent ? 0.94 : 0.88))
+          .lineLimit(1)
+          .minimumScaleFactor(0.82)
+        if let chord {
+          Spacer(minLength: 4)
+          Text(chord)
+            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+            .foregroundStyle(.white.opacity(0.42))
+            .lineLimit(1)
         }
-        Text(title).font(.system(size: compact ? 11.5 : 12, weight: .semibold)).lineLimit(1)
       }
-      .fixedSize()
-      .foregroundStyle(selected ? Color.black : Color.white.opacity(0.76))
-      .padding(.horizontal, compact ? 9 : 10)
-      .frame(height: MacDesktopDeckStyle.control - 4)
-      .background(selected ? Color.white.opacity(0.94) : Color.clear, in: Capsule())
+      .padding(.horizontal, 10)
+      .frame(
+        maxWidth: .infinity,
+        minHeight: rowHeight,
+        maxHeight: rowHeight,
+        alignment: leadingAligned ? .leading : .center
+      )
+      .background(
+        Color.white.opacity(prominent ? 0.11 : 0.075),
+        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 11, style: .continuous)
+          .strokeBorder(Color.white.opacity(prominent ? 0.14 : 0.08), lineWidth: 0.5)
+      )
     }
     .buttonStyle(.plain)
-    .accessibilityLabel(title)
-    .accessibilityAddTraits(selected ? .isSelected : [])
-    .accessibilityIdentifier("MacDesktopDeck.Mode.\(mode.rawValue)")
   }
 
-  private var keyboardButton: some View {
-    MacDesktopDeckIconButton(
-      systemImage: keyboardOn ? "keyboard.chevron.compact.down" : "keyboard",
-      on: keyboardOn
-    ) { keyboardOn.toggle() }
-    .accessibilityLabel(keyboardOn ? "Hide keyboard" : "Show keyboard")
-    .accessibilityIdentifier("MacDesktopDeck.Keyboard")
-  }
-
-  private func hideDeckButton(_ action: @escaping () -> Void) -> some View {
-    MacDesktopDeckIconButton(systemImage: trailing ? "chevron.right" : "chevron.down", on: false) {
-      keyboardOn = false
-      action()
-    }
-    .accessibilityLabel("Hide controls")
-    .accessibilityIdentifier("MacDesktopDeck.Hide")
+  private func laptopChordBadge(_ shortcut: MacDesktopShortcut) -> String? {
+    let mods = shortcut.modifiers.compactMap { MacDesktopModifierKey(rawValue: $0) }.map { family.label($0) }
+    let keyLabel: String = {
+      switch shortcut.key {
+      case "space": return "Space"
+      case "tab": return "Tab"
+      case "escape": return "Esc"
+      default: return shortcut.key.uppercased()
+      }
+    }()
+    let joined = (mods + [keyLabel]).joined(separator: family == .mac ? "" : "+")
+    return joined.count <= 7 ? joined : nil
   }
 
   // MARK: - Essential keys & focused shortcuts (zero cutoffs, zero orphans)
@@ -355,28 +830,18 @@ struct MacDesktopInputDeck: View {
 
   @ViewBuilder
   private func compactShortcutsBlock(
-    twoRows: Bool, width: CGFloat, extraRows: Int = 0, rowHeight: CGFloat = MacDesktopDeckStyle.control
+    twoRows: Bool, width: CGFloat
   ) -> some View {
     let pair = primaryShortcuts
     if twoRows {
       VStack(spacing: 6) {
         HStack(spacing: 6) {
-          MacDesktopDeckChip(systemImage: pair.copy.symbol, title: pair.copy.title, expands: true, rowHeight: rowHeight) { input.shortcut(pair.copy) }
-          MacDesktopDeckChip(systemImage: pair.paste.symbol, title: pair.paste.title, expands: true, rowHeight: rowHeight) { input.shortcut(pair.paste) }
-        }
-        if extraRows > 0 {
-          let shortcuts = MacDesktopShortcut.list(for: family).dropFirst(2).prefix(2 * extraRows)
-          LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 2), spacing: 6) {
-            ForEach(shortcuts) { shortcut in
-              MacDesktopDeckChip(systemImage: shortcut.symbol, title: shortcut.title, expands: true, rowHeight: rowHeight) {
-                input.shortcut(shortcut)
-              }
-            }
-          }
+          MacDesktopDeckChip(systemImage: pair.copy.symbol, title: pair.copy.title, expands: true) { input.shortcut(pair.copy) }
+          MacDesktopDeckChip(systemImage: pair.paste.symbol, title: pair.paste.title, expands: true) { input.shortcut(pair.paste) }
         }
         HStack(spacing: 6) {
-          MacDesktopDeckChip(systemImage: "text.bubble", title: "Send text", expands: true, rowHeight: rowHeight, action: onSendText)
-          moreShortcutsButton(showTitle: true, title: "More…", expands: true, rowHeight: rowHeight)
+          MacDesktopDeckChip(systemImage: "text.bubble", title: "Send text", expands: true, action: onSendText)
+          moreShortcutsButton(showTitle: true, title: "More…", expands: true)
         }
       }
     } else {
@@ -449,31 +914,6 @@ struct MacDesktopInputDeck: View {
     .frame(height: 38)
   }
 
-  private func adaptiveWrappedPanel(columns: Int, shortcutColumns: Int, showAllKeys: Bool) -> some View {
-    let keyGrid = Array(repeating: GridItem(.flexible(), spacing: 6), count: max(1, columns))
-    let chipGrid = Array(repeating: GridItem(.flexible(), spacing: 6), count: max(1, shortcutColumns))
-    let pair = primaryShortcuts
-    return ScrollView(.vertical, showsIndicators: false) {
-      VStack(alignment: .leading, spacing: 8) {
-        modifiersRow
-        if showAllKeys {
-          LazyVGrid(columns: keyGrid, spacing: 6) {
-            ForEach(family.keys) { key in
-              MacDesktopKeyButton(key: key, expands: true, action: { input.key(key.key) }, repeatAction: { input.repeatKey(key.key) })
-            }
-          }
-        }
-        LazyVGrid(columns: chipGrid, spacing: 6) {
-          MacDesktopDeckChip(systemImage: pair.copy.symbol, title: pair.copy.title, expands: true) { input.shortcut(pair.copy) }
-          MacDesktopDeckChip(systemImage: pair.paste.symbol, title: pair.paste.title, expands: true) { input.shortcut(pair.paste) }
-          MacDesktopDeckChip(systemImage: "text.bubble", title: "Send text", expands: true, action: onSendText)
-          moreShortcutsButton(showTitle: true, title: "More…", expands: true)
-        }
-      }
-      .padding(.bottom, 2)
-    }
-  }
-
   private func moreShortcutsButton(
     showTitle: Bool, title: String, compact: Bool = false, expands: Bool,
     rowHeight: CGFloat = MacDesktopDeckStyle.control
@@ -501,7 +941,7 @@ private extension EnvironmentValues {
   @Entry var desktopKeyHeight: CGFloat = 34
 }
 
-private enum MacDesktopDeckStyle {
+enum MacDesktopDeckStyle {
   static let control: CGFloat = 32
   static let inset: CGFloat = 12
   static let stripMargin: CGFloat = 14
@@ -852,23 +1292,6 @@ private struct MacDesktopDeckChip: View {
       .frame(maxWidth: expands ? .infinity : nil, minHeight: rowHeight, maxHeight: rowHeight)
       .background(Color.white.opacity(0.07), in: Capsule())
       .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
-    }
-    .buttonStyle(.plain)
-  }
-}
-
-private struct MacDesktopDeckIconButton: View {
-  let systemImage: String
-  let on: Bool
-  let action: () -> Void
-
-  var body: some View {
-    Button { ADEHaptics.light(); action() } label: {
-      Image(systemName: systemImage)
-        .font(.system(size: 13.5, weight: .semibold))
-        .foregroundStyle(on ? Color.black : Color.white.opacity(0.86))
-        .frame(width: 32, height: MacDesktopDeckStyle.control)
-        .background(on ? Color.white.opacity(0.94) : Color.white.opacity(0.09), in: Capsule())
     }
     .buttonStyle(.plain)
   }

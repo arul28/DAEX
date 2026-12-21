@@ -147,7 +147,7 @@ func workDrawerResolveTarget(
     case .ios: supports = dev.simulator
     case .android: supports = dev.android
     case .screen: supports = dev.desktop
-    case .app: supports = false
+    case .app: supports = dev.appControl
     }
     guard supports else { continue }
     if let remoteLane = syncService.registerRemoteWorkCopyLane(dev), !remoteLane.isEmpty {
@@ -1453,7 +1453,7 @@ struct WorkAppControlDeviceToolTabView: View {
           subtitle: "Pick a connected computer from the Source menu above to stream App Control."
         )
       case .lane(let targetLane, _, _):
-        if hintMatchesTarget(targetLane), syncService?.supportsAppControlStream == true {
+        if hintMatchesTarget(targetLane), syncService?.supportsAppControlStream(laneId: targetLane) == true {
           #if DEBUG
           let preview: AppControlViewerPreview? = {
             if case .appControl(let p)? = WorkSessionDestinationView.fixtureStagePreview(.appControl) { return p }

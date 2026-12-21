@@ -745,6 +745,8 @@ enum DuoHomePreviews {
     case "duo-ssh": return AnyView(DuoConnectFixtures.gate(sheet: .ssh))
     case "duo-connect": return AnyView(DuoConnectFixtures.gate(sheet: .connect))
     case "duo-settings-machines": return AnyView(SettingsMachinesPreviewHost())
+    case "duo-machine-permission": return AnyView(SettingsMachinesPreviewHost(showsMacPermissionPage: true))
+    case "duo-machine-sharing-off": return AnyView(SettingsMachinesPreviewHost(showsSharingOffPage: true))
     default: return nil
     }
   }

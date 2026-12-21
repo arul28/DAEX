@@ -4882,8 +4882,14 @@ final class SyncService: ObservableObject {
   private let macDesktopStreamDecodeQueue = MacDesktopStreamDecodeQueue()
   /// Live-view consumers for pushed `appControl.streamFrame` /
   /// `appControl.streamEnded`, keyed by the subscription id the phone minted.
-  private var appControlStreamFrameHandlers: [String: (AppControlStreamFrame) -> Void] = [:]
-  private var appControlStreamEndedHandlers: [String: (AppControlStreamEnded) -> Void] = [:]
+  private struct AppStreamConsumer {
+    let token = UUID()
+    let machineKey: String?  // nil denotes the focused socket
+    let laneId: String
+    let onFrame: (AppControlStreamFrame) -> Void
+    let onEnded: (AppControlStreamEnded) -> Void
+  }
+  private var appStreamConsumers: [String: AppStreamConsumer] = [:]
   @Published private(set) var pendingOperationCount = 0
 
   /// Writes only a change: a `@Published` write publishes even when equal.
@@ -22467,9 +22473,10 @@ final class SyncService: ObservableObject {
     guard let dict = payload as? [String: Any], let envelope = MacDesktopStreamRecordEnvelope(dict),
           macDesktopStreamMachineKeys[envelope.subscriptionId] == machineKey else { return }
     guard isCurrent() else { return }
+    let receivedAt = ProcessInfo.processInfo.systemUptime
     if let receipt = envelope.acknowledgement { acknowledge(receipt) }
     let task = macDesktopStreamDecodeQueue.decode(subscriptionId: envelope.subscriptionId) {
-      Data(base64Encoded: envelope.base64Data).map { MacDesktopStreamRecord(envelope: envelope, data: $0) }
+      Data(base64Encoded: envelope.base64Data).map { MacDesktopStreamRecord(envelope: envelope, data: $0, receivedAt: receivedAt) }
     }
     guard let record = await task.value, isCurrent(),
           macDesktopStreamMachineKeys[record.subscriptionId] == machineKey else { return }
@@ -22487,14 +22494,14 @@ final class SyncService: ObservableObject {
   /// Whether this host can push the lane's App Control frames. There is no
   /// feature bit: the host registers the command only when it built the frame
   /// fan-out, so the advertisement alone is the answer.
-  var supportsAppControlStream: Bool {
-    supportsViewerRemoteAction("appControl.streamSubscribe")
-      && supportsViewerRemoteAction("appControl.streamUnsubscribe")
+  func supportsAppControlStream(laneId: String) -> Bool {
+    laneAllowsViewer("appControl.streamSubscribe", laneId: laneId)
+      && laneAllowsViewer("appControl.streamUnsubscribe", laneId: laneId)
   }
 
   /// The lane's App Control session and whether frames are flowing.
   func appControlStatus(laneId: String) async throws -> AppControlSyncStatus {
-    try requireAppControlStreamAction("appControl.status")
+    try requireAppControlStreamAction("appControl.status", laneId: laneId)
     let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     return try decode(
       try await sendCommand(
@@ -22515,7 +22522,7 @@ final class SyncService: ObservableObject {
     viewerLabel: String? = nil,
     maxFps: Int? = nil
   ) async throws -> AppControlStreamSubscribeResult {
-    try requireAppControlStreamAction("appControl.streamSubscribe")
+    try requireAppControlStreamAction("appControl.streamSubscribe", laneId: laneId)
     let trimmedLane = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedSubscription = subscriptionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedLane.isEmpty, !trimmedSubscription.isEmpty else {
@@ -22533,7 +22540,8 @@ final class SyncService: ObservableObject {
         action: "appControl.streamSubscribe",
         args: args,
         disconnectOnTimeout: false,
-        attemptedLiveFailurePolicy: .preserveForManualRetry
+        attemptedLiveFailurePolicy: .preserveForManualRetry,
+        queueWhenOffline: false
       ),
       as: AppControlStreamSubscribeResult.self
     )
@@ -22541,44 +22549,73 @@ final class SyncService: ObservableObject {
 
   /// Drops this viewer's subscription. Best-effort: a closed socket already
   /// released it on the host.
-  func appControlStreamUnsubscribe(subscriptionId: String) async throws {
-    try requireAppControlStreamAction("appControl.streamUnsubscribe")
+  func appControlStreamUnsubscribe(laneId: String, subscriptionId: String) async throws {
+    try requireAppControlStreamAction("appControl.streamUnsubscribe", laneId: laneId)
     let trimmed = subscriptionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
     _ = try await sendCommand(
       action: "appControl.streamUnsubscribe",
-      args: ["subscriptionId": trimmed],
+      args: ["laneId": laneId, "subscriptionId": trimmed],
       disconnectOnTimeout: false,
-      attemptedLiveFailurePolicy: .preserveForManualRetry
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
     )
   }
 
   /// One consumer per subscription id. A second registration replaces the
   /// first, so a rebuilt view cannot leave a stale closure behind.
   func registerAppControlStream(
+    laneId: String,
     subscriptionId: String,
     onFrame: @escaping (AppControlStreamFrame) -> Void,
     onEnded: @escaping (AppControlStreamEnded) -> Void
   ) {
-    appControlStreamFrameHandlers[subscriptionId] = onFrame
-    appControlStreamEndedHandlers[subscriptionId] = onEnded
+    let remote = workParseRemoteLaneId(laneId)
+    let key = remote?.machineKey
+    appStreamConsumers[subscriptionId] = AppStreamConsumer(
+      machineKey: key == focusedMachineKey ? nil : key,
+      laneId: remote?.laneId ?? laneId,
+      onFrame: onFrame, onEnded: onEnded
+    )
   }
 
   func unregisterAppControlStream(subscriptionId: String) {
-    appControlStreamFrameHandlers.removeValue(forKey: subscriptionId)
-    appControlStreamEndedHandlers.removeValue(forKey: subscriptionId)
+    appStreamConsumers.removeValue(forKey: subscriptionId)
   }
 
-  /// True while a view has this subscription id registered for frames.
-  func isAppControlStreamRegistered(subscriptionId: String) -> Bool {
-    appControlStreamFrameHandlers[subscriptionId] != nil
+  /// Acknowledge on the receiving socket even if the viewer just closed.
+  /// A JPEG can finish decoding after a reconnect reuses the subscription id.
+  @discardableResult
+  func receiveAppControlFrame(
+    _ payload: Any, machineKey: String?, acknowledge: ([String: Any]) -> Void
+  ) -> Task<Void, Never>? {
+    guard let dict = payload as? [String: Any],
+          let envelope = AppControlStreamFrameEnvelope(dict) else { return nil }
+    if let receipt = envelope.acknowledgement { acknowledge(receipt) }
+    let id = envelope.subscriptionId
+    guard let consumer = appStreamConsumers[id], consumer.machineKey == machineKey,
+          envelope.laneId == nil || envelope.laneId == consumer.laneId else { return nil }
+    let token = consumer.token
+    return Task { [weak self] in
+      let frame = await Task.detached(priority: .userInitiated) {
+        AppControlStreamFrame.decode(envelope)
+      }.value
+      guard let frame, let current = self?.appStreamConsumers[id], current.token == token else { return }
+      current.onFrame(frame)
+    }
+  }
+
+  func receiveAppControlEnded(_ payload: Any, machineKey: String?) {
+    guard let dict = payload as? [String: Any], let ended = AppControlStreamEnded(dict),
+          let consumer = appStreamConsumers[ended.subscriptionId], consumer.machineKey == machineKey else { return }
+    consumer.onEnded(ended)
   }
 
   /// Whether this host lets the phone act on the app it watches. The host
   /// advertises the command only from the version that has it, and only to a
   /// controller; without it the viewer stays watch only.
-  var supportsAppControlInput: Bool {
-    supportsAppControlStream && supportsViewerRemoteAction("appControl.input")
+  func supportsAppControlInput(laneId: String) -> Bool {
+    supportsAppControlStream(laneId: laneId) && laneAllowsViewer("appControl.input", laneId: laneId)
   }
 
   /// One tap, scroll, text or key into the app behind a live subscription.
@@ -22591,7 +22628,7 @@ final class SyncService: ObservableObject {
     frame: AppControlFrameRef,
     event: AppControlInputEvent
   ) async throws {
-    try requireAppControlStreamAction("appControl.input")
+    try requireAppControlStreamAction("appControl.input", laneId: laneId)
     _ = try await sendCommand(
       action: "appControl.input",
       args: [
@@ -22610,27 +22647,27 @@ final class SyncService: ObservableObject {
 
   /// Whether this host lists the watched app's windows and switches between
   /// them for a controller. Older hosts register neither.
-  var supportsAppControlWindows: Bool {
-    supportsAppControlInput
-      && supportsViewerRemoteAction("appControl.windows")
-      && supportsViewerRemoteAction("appControl.switchWindow")
+  func supportsAppControlWindows(laneId: String) -> Bool {
+    supportsAppControlInput(laneId: laneId)
+      && laneAllowsViewer("appControl.windows", laneId: laneId)
+      && laneAllowsViewer("appControl.switchWindow", laneId: laneId)
   }
 
-  var supportsAppControlReload: Bool {
-    supportsAppControlInput && supportsViewerRemoteAction("appControl.reload")
+  func supportsAppControlReload(laneId: String) -> Bool {
+    supportsAppControlInput(laneId: laneId) && laneAllowsViewer("appControl.reload", laneId: laneId)
   }
 
-  var supportsAppControlResize: Bool {
-    supportsAppControlInput && supportsViewerRemoteAction("appControl.resizeWindow")
+  func supportsAppControlResize(laneId: String) -> Bool {
+    supportsAppControlInput(laneId: laneId) && laneAllowsViewer("appControl.resizeWindow", laneId: laneId)
   }
 
-  var supportsAppControlLogs: Bool {
-    supportsAppControlStream && supportsViewerRemoteAction("appControl.logs")
+  func supportsAppControlLogs(laneId: String) -> Bool {
+    supportsAppControlStream(laneId: laneId) && laneAllowsViewer("appControl.logs", laneId: laneId)
   }
 
   /// The watched app's windows. Needs this phone's live subscription on the lane.
   func appControlWindows(laneId: String, subscriptionId: String) async throws -> AppControlWindowsResult {
-    try requireAppControlStreamAction("appControl.windows")
+    try requireAppControlStreamAction("appControl.windows", laneId: laneId)
     return try decode(
       try await sendCommand(
         action: "appControl.windows",
@@ -22651,7 +22688,7 @@ final class SyncService: ObservableObject {
     sessionId: String,
     targetId: String
   ) async throws -> AppControlWindowsResult {
-    try requireAppControlStreamAction("appControl.switchWindow")
+    try requireAppControlStreamAction("appControl.switchWindow", laneId: laneId)
     return try decode(
       try await sendCommand(
         action: "appControl.switchWindow",
@@ -22668,7 +22705,7 @@ final class SyncService: ObservableObject {
   /// Reloads the app's page. Never queued: a reload replayed later would land
   /// on an app nobody is looking at.
   func appControlReload(laneId: String, subscriptionId: String, sessionId: String, ignoreCache: Bool) async throws {
-    try requireAppControlStreamAction("appControl.reload")
+    try requireAppControlStreamAction("appControl.reload", laneId: laneId)
     _ = try await sendCommand(
       action: "appControl.reload",
       args: ["laneId": laneId, "subscriptionId": subscriptionId, "sessionId": sessionId, "ignoreCache": ignoreCache],
@@ -22686,7 +22723,7 @@ final class SyncService: ObservableObject {
     sessionId: String,
     size: CGSize?
   ) async throws -> AppControlResizeWindowResult {
-    try requireAppControlStreamAction("appControl.resizeWindow")
+    try requireAppControlStreamAction("appControl.resizeWindow", laneId: laneId)
     var args: [String: Any] = ["laneId": laneId, "subscriptionId": subscriptionId, "sessionId": sessionId]
     if let size {
       args["width"] = Int(size.width.rounded())
@@ -22710,7 +22747,7 @@ final class SyncService: ObservableObject {
   /// The app's recent console lines and failed requests. URL queries never
   /// leave the host.
   func appControlLogs(laneId: String, subscriptionId: String, sessionId: String) async throws -> AppControlLogsResult {
-    try requireAppControlStreamAction("appControl.logs")
+    try requireAppControlStreamAction("appControl.logs", laneId: laneId)
     return try decode(
       try await sendCommand(
         action: "appControl.logs",
@@ -22723,13 +22760,17 @@ final class SyncService: ObservableObject {
     )
   }
 
-  private func resetAppControlStreamHandlers() {
-    appControlStreamFrameHandlers.removeAll()
-    appControlStreamEndedHandlers.removeAll()
+  func resetAppControlStreamHandlers(machineKey: String? = nil) {
+    for (id, consumer) in appStreamConsumers where consumer.machineKey == machineKey {
+      unregisterAppControlStream(subscriptionId: id)
+      if let ended = AppControlStreamEnded(["subscriptionId": id, "reason": "connection_closed"]) {
+        consumer.onEnded(ended)
+      }
+    }
   }
 
-  private func requireAppControlStreamAction(_ action: String) throws {
-    guard supportsViewerRemoteAction(action) else {
+  private func requireAppControlStreamAction(_ action: String, laneId: String) throws {
+    guard laneAllowsViewer(action, laneId: laneId) else {
       throw NSError(
         domain: "ADE",
         code: 17,
@@ -28337,13 +28378,14 @@ final class SyncService: ObservableObject {
       guard let dict = payload as? [String: Any],
             let envelope = MacDesktopStreamRecordEnvelope(dict) else { break }
       guard isCurrentConnectionGeneration(generation), macDesktopStreamMachineKeys[envelope.subscriptionId] == nil else { break }
+      let receivedAt = ProcessInfo.processInfo.systemUptime
       // Acknowledge delivery on this socket before the base64 and video decoders, as on web.
       if let receipt = envelope.acknowledgement {
         sendEnvelope(type: "macDesktop.streamAck", requestId: nil, payload: receipt)
       }
       let decodeTask = macDesktopStreamDecodeQueue.decode(subscriptionId: envelope.subscriptionId) {
         Data(base64Encoded: envelope.base64Data).map {
-          MacDesktopStreamRecord(envelope: envelope, data: $0)
+          MacDesktopStreamRecord(envelope: envelope, data: $0, receivedAt: receivedAt)
         }
       }
       let record = await decodeTask.value
@@ -28356,31 +28398,13 @@ final class SyncService: ObservableObject {
       guard macDesktopStreamMachineKeys[ended.subscriptionId] == nil else { break }
       macDesktopStreamEndedHandlers[ended.subscriptionId]?(ended)
     case "appControl.streamFrame":
-      // A JPEG, not a video stream: each frame stands alone. The decode runs
-      // off the main actor and is not awaited, so a large frame never holds up
-      // the socket. Frames can then land out of order; the live session drops
-      // any frame older than the one it shows.
-      guard let dict = payload as? [String: Any],
-            let envelope = AppControlStreamFrameEnvelope(dict) else { break }
       guard isCurrentConnectionGeneration(generation) else { break }
-      // Acknowledge delivery on this socket before checking the viewer handler or
-      // decoding, so a closing viewer's in-flight frame cannot stall sibling
-      // streams sharing the connection's ACK window if unsubscribe is delayed.
-      if let receipt = envelope.acknowledgement {
+      receiveAppControlFrame(payload, machineKey: nil) { receipt in
         sendEnvelope(type: "appControl.streamAck", requestId: nil, payload: receipt)
       }
-      guard appControlStreamFrameHandlers[envelope.subscriptionId] != nil else { break }
-      Task { [weak self] in
-        let frame = await Task.detached(priority: .userInitiated) {
-          AppControlStreamFrame.decode(envelope)
-        }.value
-        guard let self, self.isCurrentConnectionGeneration(generation), let frame else { return }
-        self.appControlStreamFrameHandlers[frame.subscriptionId]?(frame)
-      }
     case "appControl.streamEnded":
-      guard let dict = payload as? [String: Any],
-            let ended = AppControlStreamEnded(dict) else { break }
-      appControlStreamEndedHandlers[ended.subscriptionId]?(ended)
+      guard isCurrentConnectionGeneration(generation) else { break }
+      receiveAppControlEnded(payload, machineKey: nil)
     case "heartbeat":
       if let dict = payload as? [String: Any], (dict["kind"] as? String) == "ping" {
         sendEnvelope(type: "heartbeat", requestId: requestId, payload: [
