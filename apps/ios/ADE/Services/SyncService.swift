@@ -6036,11 +6036,8 @@ final class SyncService: ObservableObject {
   private let workSessionListLimit = 200
   private let workHistoryPageSize = 120
   private let workHistoryMaxReadsPerAction = 5
-  /// Bounded steady-state SQLite unarchived read budget (800), expanded only
-  /// when the user explicitly pages or hydrates more sessions so paged rows
-  /// are never truncated while normal refreshes never full-scan SQLite.
-  private var workUnarchivedFetchLimit: Int {
-    max(800, workSessionListLimit + workExtraRetainedSessions.count + 64)
+  private var retainedWorkSessionIds: [String] {
+    Array(workExtraRetainedSessions.keys)
   }
   /// The host's `toolUse` and `currentTurnStartedAt` for each session, kept
   /// out of the database for the reason `sessionParentIdentityKeys` is: both
@@ -15973,8 +15970,8 @@ final class SyncService: ObservableObject {
   }
 
   func fetchSessions() async throws -> [TerminalSessionSummary] {
-    let unarchivedLimit = workUnarchivedFetchLimit
-    let rows = await readDatabaseOffMain { $0.fetchSessions(unarchivedLimit: unarchivedLimit) }
+    let retainedIds = retainedWorkSessionIds
+    let rows = await readDatabaseOffMain { $0.fetchSessions(retaining: retainedIds) }
     return overlayLocalSessions(rows)
   }
 
@@ -15994,16 +15991,16 @@ final class SyncService: ObservableObject {
     archivedLanes: [LaneSummary]
   ) {
     let database = self.database
-    let read: (Int) async -> (
+    let read: ([String]) async -> (
       sessions: [TerminalSessionSummary],
       lanes: [LaneSummary],
       pullRequests: [PullRequestListItem],
       archivedLanes: [LaneSummary]
-    ) = { unarchivedLimit in
+    ) = { retainedIds in
       await Task.detached(priority: .userInitiated) {
         let allLanes = database.fetchLanes(includeArchived: true)
         return (
-          sessions: database.fetchSessions(unarchivedLimit: unarchivedLimit),
+          sessions: database.fetchSessions(retaining: retainedIds),
           lanes: allLanes.filter { $0.archivedAt == nil },
           pullRequests: database.fetchPullRequestListItems(),
           archivedLanes: allLanes.filter { $0.archivedAt != nil }
@@ -16011,10 +16008,10 @@ final class SyncService: ObservableObject {
       }.value
     }
     let accountGeneration = accountDataGeneration
-    var rows = await read(workUnarchivedFetchLimit)
+    var rows = await read(retainedWorkSessionIds)
     // An account change during the read reset the replica: these rows are
     // the former account's. Read the new replica instead.
-    if accountGeneration != accountDataGeneration { rows = await read(workUnarchivedFetchLimit) }
+    if accountGeneration != accountDataGeneration { rows = await read(retainedWorkSessionIds) }
     return (overlayLocalSessions(rows.sessions), rows.lanes, rows.pullRequests, rows.archivedLanes)
   }
 
@@ -16036,7 +16033,7 @@ final class SyncService: ObservableObject {
   /// Safe from a render path — the bump is debounced, and the pass it triggers
   /// re-prunes, finds nothing, and stops.
   private func localSessions() -> [TerminalSessionSummary] {
-    overlayLocalSessions(database.fetchSessions(unarchivedLimit: workUnarchivedFetchLimit))
+    overlayLocalSessions(database.fetchSessions(retaining: retainedWorkSessionIds))
   }
 
   /// `localSessions()` for rows already read from the database.
@@ -16122,9 +16119,9 @@ final class SyncService: ObservableObject {
 
   /// Apply a `work.listSessions` answer asked for at tick `stamp`. Each chat
   /// it speaks for takes its marks unless a newer source (a roster update or a
-  /// list asked for later) already spoke for that chat. A full list also
-  /// speaks for the chats it leaves out: their marks go, under the same rule.
-  /// A head list (`partial`) speaks only for its own rows.
+  /// list asked for later) already spoke for that chat. A full refresh drops
+  /// omitted marks except for explicitly retained history. A partial list
+  /// speaks only for its own rows.
   func ingestSessionToolUse(from sessions: [TerminalSessionSummary], stamp: Int, partial: Bool) {
     var next = sessionToolUseOverlay
     var named = Set<String>()
@@ -16141,7 +16138,7 @@ final class SyncService: ObservableObject {
       }
     }
     if !partial {
-      for chatId in sessionToolUseOverlay.keys where !named.contains(chatId) {
+      for chatId in sessionToolUseOverlay.keys where !named.contains(chatId) && workExtraRetainedSessions[chatId] == nil {
         guard (sessionToolUseStamps[chatId] ?? 0) < stamp else { continue }
         sessionToolUseStamps[chatId] = stamp
         next.removeValue(forKey: chatId)
@@ -16457,9 +16454,11 @@ final class SyncService: ObservableObject {
     workLoadingMoreSessionsToken += 1
     let requestToken = workLoadingMoreSessionsToken
     workEvictedDuringPage.removeAll()
+    var needsProjectionReload = false
     workLoadingMoreSessions = true
     defer {
       if workLoadingMoreSessionsToken == requestToken {
+        if needsProjectionReload { localStateRevision += 1 }
         workLoadingMoreSessions = false
         workEvictedDuringPage.removeAll()
       }
@@ -16492,6 +16491,7 @@ final class SyncService: ObservableObject {
         } else {
           return
         }
+        let toolUseStamp = nextSessionToolUseTick()
         let raw = try await sendCommand(
           action: "work.listSessions", args: args,
           targetProjectId: scope.projectId, targetProjectRootPath: scope.rootPath,
@@ -16519,7 +16519,7 @@ final class SyncService: ObservableObject {
         }
         let eligible = page.filter { $0.archivedAt == nil && (mixed || $0.settledAt != nil) }
         let ids = eligible.map(\.id)
-        let presence = await readDatabaseOffMain { $0.fetchSessionPresence(ids: ids) }
+        var presence = await readDatabaseOffMain { $0.fetchSessionPresence(ids: ids) }
         guard stillCurrent() else { return }
         var missing = eligible.filter { presence[$0.id] == nil && !workEvictedDuringPage.contains($0.id) }
         if !missing.isEmpty {
@@ -16527,15 +16527,22 @@ final class SyncService: ObservableObject {
           // Lane hydration can yield to a newer head refresh or a delete.
           // Check again immediately before this one-page write.
           let now = database.fetchSessionPresence(ids: missing.map(\.id))
+          presence.merge(now) { _, newer in newer }
           missing.removeAll { now[$0.id] != nil || workEvictedDuringPage.contains($0.id) }
           if !missing.isEmpty {
             try database.replaceTerminalSessions(missing, expectedProjectId: scope.projectId, pruneAbsent: false)
           }
         }
-        for row in eligible where presence[row.id] != true && !workEvictedDuringPage.contains(row.id) {
+        let retained = eligible.filter { presence[$0.id] != true && !workEvictedDuringPage.contains($0.id) }
+        for row in retained {
           recordRetainedWorkSessionMeta(id: row.id, meta: RetainedWorkSessionMeta(row))
         }
-        if !missing.isEmpty { localStateRevision += 1 }
+        // The page can expose already-replicated rows and live tool marks
+        // without writing anything to SQLite. Publish once per load action.
+        if !retained.isEmpty {
+          ingestSessionToolUse(from: retained, stamp: toolUseStamp, partial: true)
+          needsProjectionReload = true
+        }
         if mixed {
           workHistoryCursor = before
           workHistoryExhausted = page.count < limit
@@ -35474,7 +35481,7 @@ extension SyncService {
     guard activeProjectId != nil else { return nil }
     return buildActiveProjectLocalRoster(
       lanes: database.fetchLanes(includeArchived: false),
-      sessionRows: database.fetchSessions(unarchivedLimit: workUnarchivedFetchLimit)
+      sessionRows: database.fetchSessions(retaining: retainedWorkSessionIds)
     )
   }
 
@@ -35484,9 +35491,9 @@ extension SyncService {
   /// new one.
   func buildActiveProjectLocalRosterOffMain() async -> RemoteRosterProject? {
     guard let projectId = activeProjectId else { return nil }
-    let unarchivedLimit = workUnarchivedFetchLimit
+    let retainedIds = retainedWorkSessionIds
     let rows = await readDatabaseOffMain { database in
-      (lanes: database.fetchLanes(includeArchived: false), sessions: database.fetchSessions(unarchivedLimit: unarchivedLimit))
+      (lanes: database.fetchLanes(includeArchived: false), sessions: database.fetchSessions(retaining: retainedIds))
     }
     guard activeProjectId == projectId else { return nil }
     return buildActiveProjectLocalRoster(lanes: rows.lanes, sessionRows: rows.sessions)

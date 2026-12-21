@@ -1069,7 +1069,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // separate walk of all history, starting at null (the newest creation).
   const historyBeforeRef = useRef<WorkHistoryCursor | null | undefined>(undefined);
   const historyUnsupportedRef = useRef(false);
-  const historyRequestRef = useRef<symbol | null>(null);
+  // Capture authoritative changes while a page is in flight, including
+  // removals before React commits the new list. A metadata change alone
+  // must never disqualify a row whose cursor we are about to pass.
+  const historyRequestRef = useRef<Map<string, TerminalSessionSummary | null> | null>(null);
+  const updateRetainedRow = useCallback((id: string, fresh: TerminalSessionSummary | null) => {
+    historyRequestRef.current?.set(id, fresh);
+    const retained = olderLocalRowsRef.current;
+    if (!fresh) retained.delete(id);
+    else if (retained.has(id)) retained.set(id, fresh);
+  }, []);
   const localSettledExhaustedRef = useRef(false);
   const [hasMoreLocalSettled, setHasMoreLocalSettled] = useState(false);
   const [loadingMoreLocalSettled, setLoadingMoreLocalSettled] = useState(false);
@@ -2312,8 +2321,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         for (const [sessionId, entry] of olderLocal) {
           const refreshed = rowById.get(sessionId);
           if (refreshed) {
-            if (historyBeforeRef.current !== undefined) olderLocal.set(sessionId, refreshed);
-            else olderLocal.delete(sessionId);
+            // Either cursor may already have passed this row. Retain the
+            // current version if it moves outside the head again.
+            olderLocal.set(sessionId, refreshed);
           } else {
             rows.push(entry);
             rowById.set(sessionId, entry);
@@ -2339,6 +2349,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
                 return;
               }
               pendingHydratedRevalidationIdsRef.current.delete(verifyId);
+              updateRetainedRow(verifyId, fresh && !fresh.archivedAt ? fresh : null);
               if (!fresh || fresh.archivedAt) {
                 hydratedLocalSessionsRef.current.delete(verifyId);
                 setHostSessions((prev) => prev.filter((item) => item.id !== verifyId));
@@ -2425,7 +2436,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         void refresh({ showLoading: false, force: true }).catch(() => {});
       }
     }
-  }, [appStore, bumpSessionHydrationGen]);
+  }, [appStore, bumpSessionHydrationGen, updateRetainedRow]);
 
   const upsertOptimisticChatSession = useCallback((session: AgentChatSession) => {
     const laneName = lanes.find((lane) => lane.id === session.laneId)?.name ?? session.laneId;
@@ -3034,15 +3045,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
     const unsubscribe = window.ade.sessions.onChanged((event) => {
       const changedId = event?.sessionId?.trim();
-      if (changedId && event.reason === "deleted") {
-        bumpSessionHydrationGen(changedId);
-      }
       const inHydrated = Boolean(changedId && hydratedLocalSessionsRef.current.has(changedId));
       const inOlderPage = Boolean(changedId && olderLocalRowsRef.current.has(changedId));
       const knownInHost = Boolean(
         changedId
         && (inHydrated || inOlderPage || sessionsRef.current.some((session) => session.id === changedId)),
       );
+      if (changedId && event.reason === "deleted") {
+        bumpSessionHydrationGen(changedId);
+        updateRetainedRow(changedId, null);
+      }
       if (changedId) {
         burstIds.add(changedId);
         if (burstResetTimer == null) {
@@ -3065,7 +3077,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         if (event.reason === "deleted") {
           hostSessionMutationRevRef.current += 1;
           hydratedLocalSessionsRef.current.delete(changedId);
-          olderLocalRowsRef.current.delete(changedId);
           removeSessionListCacheRow(hostPin, changedId);
           setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
           return;
@@ -3085,7 +3096,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             hostSessionMutationRevRef.current += 1;
             if (!fresh || fresh.archivedAt) {
               hydratedLocalSessionsRef.current.delete(changedId);
-              olderLocalRowsRef.current.delete(changedId);
+              updateRetainedRow(changedId, null);
               removeSessionListCacheRow(hostPin, changedId);
               setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
               return;
@@ -3099,10 +3110,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             if (inHydrated && hydratedLocalSessionsRef.current.has(changedId)) {
               touchLruMapEntry(hydratedLocalSessionsRef.current, decorated.id, decorated, MAX_HYDRATED_SESSIONS_PER_SCOPE);
             }
-            if (inOlderPage && olderLocalRowsRef.current.has(changedId)) {
-              if (decorated.settledAt || historyBeforeRef.current !== undefined) olderLocalRowsRef.current.set(decorated.id, decorated);
-              else olderLocalRowsRef.current.delete(decorated.id);
-            }
+            updateRetainedRow(changedId, decorated);
             patchSessionListCacheRow(hostPin, fresh);
             setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
             if (settledTransitionOnSubagent) {
@@ -3124,7 +3132,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         if (event.reason === "deleted") {
           hostSessionMutationRevRef.current += 1;
           hydratedLocalSessionsRef.current.delete(changedId);
-          olderLocalRowsRef.current.delete(changedId);
           setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
         } else if (typeof window.ade?.sessions?.get === "function") {
           const requestedStateKey = projectStateKeyRef.current;
@@ -3142,7 +3149,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               hostSessionMutationRevRef.current += 1;
               if (!fresh || fresh.archivedAt) {
                 hydratedLocalSessionsRef.current.delete(changedId);
-                olderLocalRowsRef.current.delete(changedId);
+                updateRetainedRow(changedId, null);
                 setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
                 return;
               }
@@ -3150,10 +3157,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               if (inHydrated && hydratedLocalSessionsRef.current.has(changedId)) {
                 touchLruMapEntry(hydratedLocalSessionsRef.current, decorated.id, decorated, MAX_HYDRATED_SESSIONS_PER_SCOPE);
               }
-              if (inOlderPage && olderLocalRowsRef.current.has(changedId)) {
-                if (decorated.settledAt || historyBeforeRef.current !== undefined) olderLocalRowsRef.current.set(decorated.id, decorated);
-                else olderLocalRowsRef.current.delete(decorated.id);
-              }
+              updateRetainedRow(changedId, decorated);
               setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
             })
             .catch((error) => {
@@ -3172,7 +3176,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       if (burstResetTimer != null) window.clearTimeout(burstResetTimer);
       unsubscribe();
     };
-  }, [bumpSessionHydrationGen, listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
+  }, [bumpSessionHydrationGen, listShown, markSessionListDirtyOrRefresh, tabCopyPinKey, updateRetainedRow]);
 
   useEffect(() => {
     return () => {
@@ -3801,9 +3805,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     clearChatCompanionUiState(sessionId);
     bumpSessionHydrationGen(sessionId);
     hydratedLocalSessionsRef.current.delete(sessionId);
-    olderLocalRowsRef.current.delete(sessionId);
+    updateRetainedRow(sessionId, null);
     setHostSessions((prev) => prev.filter((session) => session.id !== sessionId));
-  }, [bumpSessionHydrationGen]);
+  }, [bumpSessionHydrationGen, updateRetainedRow]);
 
   /**
    * Route an imported external session into the Work surface. Mirrors the
@@ -3954,9 +3958,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const requestedPinKey = hostPin.key;
       const requestedAccount = accountReadStamp();
       const startedPagingEpoch = localSettledPagingEpochRef.current;
-      const startedHydrationGen = new Map(sessionHydrationGenRef.current);
-      const token = Symbol();
-      historyRequestRef.current = token;
+      const changes = new Map<string, TerminalSessionSummary | null>();
+      historyRequestRef.current = changes;
       setLoadingMoreLocalSettled(true);
       const stillCurrent = () => projectStateKeyRef.current === requestedStateKey
         && tabCopyPinRef.current?.key === requestedPinKey
@@ -3989,12 +3992,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             setHasMoreLocalSettled(cursor != null);
             return;
           }
-          const currentById = new Map(sessionsRef.current.map((row) => [row.id, row]));
-          for (const row of page.overlap) {
-            if ((sessionHydrationGenRef.current.get(row.id) ?? 0) !== (startedHydrationGen.get(row.id) ?? 0)) continue;
-            olderLocalRowsRef.current.set(row.id, currentById.get(row.id) ?? row);
-          }
-          rows = page.rows;
+          rows = [...page.overlap, ...page.rows];
           historyBeforeRef.current = page.next;
           exhausted = !page.next;
         } else if (cursor) {
@@ -4009,10 +4007,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           localSettledCursorRef.current = next;
         } else return;
 
-        const added = rows.filter((row) => !knownIds.has(row.id)
-          && (sessionHydrationGenRef.current.get(row.id) ?? 0) === (startedHydrationGen.get(row.id) ?? 0));
+        const currentById = new Map(sessionsRef.current.map((row) => [row.id, row]));
+        const added: TerminalSessionSummary[] = [];
+        for (const row of rows) {
+          const current = currentById.get(row.id);
+          const latest = changes.has(row.id) ? changes.get(row.id) : current ?? row;
+          if (!latest || latest.archivedAt) continue;
+          olderLocalRowsRef.current.set(row.id, latest);
+          if (!current) added.push(latest);
+        }
         if (added.length) {
-          for (const row of added) olderLocalRowsRef.current.set(row.id, row);
           // A refresh or event may have delivered a newer copy during the read.
           setHostSessions((prev) => mergeSessionsByStartedAtDesc(added, prev));
         }
@@ -4023,7 +4027,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           level: "warning", handled: true, fingerprint: ["work", "load-more-local-settled-sessions"],
         });
       }).finally(() => {
-        if (historyRequestRef.current === token) {
+        if (historyRequestRef.current === changes) {
           historyRequestRef.current = null;
           setLoadingMoreLocalSettled(false);
         }

@@ -2360,8 +2360,8 @@ final class DatabaseService {
     return decodeJson(raw, as: [GitFileHistoryEntry].self)
   }
 
-  func fetchSessions(unarchivedLimit: Int = 800) -> [TerminalSessionSummary] {
-    withReadLock { fetchSessionsLocked(unarchivedLimit: unarchivedLimit) }
+  func fetchSessions(retaining ids: [String] = []) -> [TerminalSessionSummary] {
+    withReadLock { fetchSessionsLocked(retaining: ids) }
   }
 
   func fetchSession(id sessionId: String) -> TerminalSessionSummary? {
@@ -2432,12 +2432,20 @@ final class DatabaseService {
     return result
   }
 
-  private func fetchSessionsLocked(unarchivedLimit: Int = 800) -> [TerminalSessionSummary] {
+  private func fetchSessionsLocked(retaining ids: [String] = []) -> [TerminalSessionSummary] {
     guard let projectId = currentProjectIdLocked() else { return [] }
-    let effectiveUnarchivedLimit = max(1, unarchivedLimit)
-    // Partition the read budget so cached archived rows can never displace
-    // live or settled Work rows out of the projection, while bounding steady-
-    // state reads and expanding only for explicitly paged sessions.
+    // A settled page can jump far past the newest 800 rows. Select the
+    // requested IDs exactly, even if the replica already held those rows.
+    // One bound JSON array avoids both a variable-count limit and a new
+    // prepared statement per page. UNION deduplicates overlap with the head.
+    let retained = ids.isEmpty ? "" : """
+          union
+          select s.id
+            from json_each(?2) requested
+            join terminal_sessions s on s.id = requested.value
+            join lanes l on l.id = s.lane_id
+           where l.project_id = ?1 and s.archived_at is null
+      """
     let sql = """
       select s.id, s.lane_id, coalesce(nullif(s.lane_name, ''), l.name, s.lane_id), s.pty_id, s.tracked, s.pinned, s.manually_named, s.goal, s.tool_type,
              s.title, s.status, s.started_at, s.ended_at, s.exit_code, s.transcript_path,
@@ -2451,16 +2459,17 @@ final class DatabaseService {
             select s.id
               from terminal_sessions s
               join lanes l on l.id = s.lane_id
-             where l.project_id = ? and s.archived_at is null
+             where l.project_id = ?1 and s.archived_at is null
              order by s.started_at desc
-             limit ?
+             limit 800
           )
+          \(retained)
           union all
           select id from (
             select s.id
               from terminal_sessions s
               join lanes l on l.id = s.lane_id
-             where l.project_id = ? and s.archived_at is not null
+             where l.project_id = ?1 and s.archived_at is not null
              order by s.started_at desc
              limit 500
           )
@@ -2472,8 +2481,9 @@ final class DatabaseService {
 
     return query(sql, bind: { [self] statement in
       try self.bindText(projectId, to: statement, index: 1)
-      sqlite3_bind_int64(statement, 2, Int64(effectiveUnarchivedLimit))
-      try self.bindText(projectId, to: statement, index: 3)
+      if !ids.isEmpty {
+        try self.bindText(try self.encodeJsonString(ids), to: statement, index: 2)
+      }
     }) { statement in
       sessionRow(from: statement)
     }.map(terminalSessionSummary(from:))
