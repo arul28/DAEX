@@ -4869,8 +4869,8 @@ struct WorkChatSessionView: View, Equatable {
   /// thread. See `WorkSessionDestinationContent.body`.
   var body: some View {
     let _ = ScrollDiagnostics.shared.count(.threadViewBody)
-    // A new frame must run this body, not only the parts that read it: a part
-    // that runs alone sees this view's state as it was at the last `body`.
+    // Read here too, so a new frame runs this body and not only its parts (see
+    // `WorkSessionDestinationContent.body`).
     let _ = frame?.revision
     WorkChatSessionSheetsPart(view: { self })
   }

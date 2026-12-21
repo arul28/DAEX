@@ -5,7 +5,6 @@
 # a chat that needed 1042 KB reached testers (Sentry ADE-IOS-3W).
 #
 # It builds the app optimized (unoptimized code needs several times the stack),
-# file by file like the Beta configuration (whole-module needs 18 GB of memory),
 # opens fixture screens on a simulator and reads the peak each one reports
 # (apps/ios/ADE/Services/MainStackMonitor.swift).
 # Both TestFlight scripts (scripts/release-tools/ios-testflight*.sh) run it
@@ -16,13 +15,15 @@
 #
 # IOS_SIM_ID          simulator to use (default: its own, deleted at the end)
 # IOS_STACK_DD        build folder (default: a temporary one)
+# IOS_STACK_SWIFT_MODE  singlefile, as DAEX Beta ships (default), or
+#                     wholemodule, as the normal app ships (needs 18 GB of memory)
 # IOS_STACK_APP       a built ADE.app to measure instead of building one
 # IOS_CLONED_SOURCE_PACKAGES_DIR  shared Swift packages folder
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 # Below the 800 KB at which a phone reports itself: a real chat holds more than
-# a fixture does. The largest screen needed 448 KB when this was set.
+# a fixture does. The largest screen needed 480 KB when this was set.
 limit_kb=640
 
 screens=("$@")
@@ -71,7 +72,7 @@ if [[ -z "$app" ]]; then
     -skipMacroValidation -skipPackagePluginValidation \
     COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES \
     ENABLE_PREVIEWS=NO ENABLE_DEBUG_DYLIB=NO \
-    SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=singlefile \
+    SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE="${IOS_STACK_SWIFT_MODE:-singlefile}" \
     build) > "$log" 2>&1; then
     grep -E ': error: |^error: ' "$log" | sort -u | head -50 || true
     tail -n 40 "$log"

@@ -70,7 +70,7 @@ if [ -z "$existing" ]; then
   fi
   if [ ! -s "$OUT/ADE.ipa" ]; then
     log "checking the main thread's stack"
-    bash scripts/ci/ios-main-stack.sh
+    IOS_STACK_SWIFT_MODE=wholemodule bash scripts/ci/ios-main-stack.sh
     with_secrets ADE_POSTHOG_PROJECT_TOKEN ADE_POSTHOG_HOST -- bash scripts/release-tools/ios-archive.sh "$MV" "$BN" "$OUT" \
       || { echo "the archive step failed (logs: $OUT/archive.log, $OUT/export.log)"; exit 1; }
     [ -s "$OUT/ADE.ipa" ] || { echo "the archive step made no IPA (logs: $OUT/archive.log, $OUT/export.log)"; exit 1; }

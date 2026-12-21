@@ -3056,6 +3056,10 @@ struct WorkSessionDestinationContent: View {
   ///   has 8 MB, so this never shows there.
   /// Each part is a small non-generic view that SwiftUI builds after its parent
   /// has returned, so neither the types nor the stack frames add up.
+  ///
+  /// A part must not be the only reader of an observed value. When it runs alone
+  /// it still gets this view as it was at the last `body`, so read the value in
+  /// `body` too (here `threadFrameRevision` does that).
   var body: some View {
     Group {
       if let duoPane {
