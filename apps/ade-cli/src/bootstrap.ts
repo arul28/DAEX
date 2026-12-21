@@ -4518,7 +4518,7 @@ export async function createAdeRuntime(args: {
             sessionId: async () => (await chatServiceForCtoCopy.listBotSessions(projectScoutId))[0]?.sessionId ?? null,
             logger,
           }),
-          replaceRoutines: (routines) => chatServiceForCtoCopy.replaceCtoRoutines(routines, projectScoutId),
+          replaceRoutines: (routines, recoveryKey) => chatServiceForCtoCopy.replaceCtoRoutines(routines, projectScoutId, recoveryKey),
           importConversation: async ({ copy, fromHome }) => {
             const link = readScoutsLink();
             const botId = scoutIdNow();

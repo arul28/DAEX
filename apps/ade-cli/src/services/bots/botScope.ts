@@ -475,7 +475,7 @@ export class BotsScope implements BotsScopeHandle {
           logger: this.options.logger,
         }),
         onRecovery: (outcome) => reportScoutRecovery(runtime.productAnalyticsService, outcome),
-        replaceRoutines: (routines) => chat.replaceCtoRoutines(routines, botId),
+        replaceRoutines: (routines, recoveryKey) => chat.replaceCtoRoutines(routines, botId, recoveryKey),
         ...(link.importConversation
           ? {
             importConversation: async ({ copy, fromHome }) => {

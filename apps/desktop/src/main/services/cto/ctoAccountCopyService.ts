@@ -196,8 +196,8 @@ export type CtoAccountCopyServiceArgs = {
     >>;
   /** The CTO thread's tail and routines, read when a copy is written. */
   readSources: () => Promise<CtoAccountCopySources>;
-  /** Re-creates routines on this machine's CTO thread, replacing the ones it had. Null: the thread doesn't exist yet. */
-  replaceRoutines: (routines: CtoAccountCopyRoutine[]) => Promise<boolean>;
+  /** A move replaces old routines. A recovery key makes retries additive. False until a thread exists. */
+  replaceRoutines: (routines: CtoAccountCopyRoutine[], recoveryKey?: string) => Promise<boolean>;
   /** Imports the moved scout's full conversation transcript into this home's chat session. */
   importConversation?: (args: {
     copy: CtoAccountCopy;
@@ -397,7 +397,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   const carriedRoutinesPath = path.join(ctoDir, "carried-routines.json");
   /** The last copy from another machine this one took: its owner and when it was saved. */
   const takenCopyPath = path.join(ctoDir, "account-copy-taken.json");
-  type RecoveryProgress = { savedAt: string; owner: string; completed: string[] };
+  type RecoveryProgress = { savedAt: string; owner: string; completed: string[]; conversation?: CtoConversationImportResult };
   const recoveryPath = path.join(ctoDir, "account-copy-recovery.json");
   let recoveryHeld = false;
   let reportedHold = false;
@@ -864,6 +864,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
 
   const routineHoldReason = (): string | null => {
     if (!homeIsHereNow()) return "The CTO lives on another computer now, and its routines run there.";
+    if (fs.existsSync(recoveryPath)) return "Routines will resume when recovery finishes.";
     if (!moveInLanded()) return "The CTO is still arriving from its old home; its routines run once it has.";
     return null;
   };
@@ -911,7 +912,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       progress.completed.push(step);
       writeJson(recoveryPath, progress);
     };
-    if (done("memory")) return finishRestore(copy, home, fromHome);
+    if (done("memory")) return finishRestore(copy, home, fromHome, progress);
     // The backups travel as the CTO chat's fallback chain; a copy from an
     // older build carries its backup list instead, which becomes that chain.
     const { fallbackModels: legacyBackups, ...portable } = copy.identity;
@@ -1008,18 +1009,19 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       restoredAt: new Date(now()).toISOString(),
       tail: copy.tail,
     });
-    writeJson(carriedRoutinesPath, { routines: copy.routines });
+    if (!progress) writeJson(carriedRoutinesPath, { routines: copy.routines });
     markDone("memory");
-    return finishRestore(copy, home, fromHome);
+    return finishRestore(copy, home, fromHome, progress);
   };
 
   const finishRestore = async (
     copy: CtoAccountCopy,
     home: CtoHomeMachineRecord | null,
-    fromHome?: CtoAdoptFromHomeHint | null,
+    fromHome: CtoAdoptFromHomeHint | null | undefined,
+    progress?: RecoveryProgress,
   ): Promise<CtoConversationImportResult | null> => {
-    let imported: CtoConversationImportResult = { outcome: "none", imported: 0, totalEvents: 0 };
-    if (args.importConversation) {
+    let imported: CtoConversationImportResult = progress?.conversation ?? { outcome: "none", imported: 0, totalEvents: 0 };
+    if (args.importConversation && !progress?.conversation) {
       try {
         imported = await args.importConversation({ copy, home, fromHome });
         // Once the full verbatim transcript lives in this home's chat session,
@@ -1040,12 +1042,26 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       const expectedConversation = !confirmedEmptySource
         && Boolean(copy.sourceChat?.sessionId || fromHome?.sessionId || copy.tail.trim());
       if (imported.outcome === "none" && expectedConversation) {
-        logger.warn("cto.account_copy_transcript_missing_retry", {
-          hasSourceChat: Boolean(copy.sourceChat?.sessionId || fromHome?.sessionId),
-          tailChars: copy.tail.length,
-        });
-        return null;
+        // A wiped local home has no remote peer to retry. Keep the raw
+        // carried tail available even when it contains no parseable turns.
+        if (!progress || copy.sourceChat?.cloudInstanceId || home?.cloudInstanceId || args.cloudInstanceId?.() || isAdeCloudComputer()) {
+          logger.warn("cto.account_copy_transcript_missing_retry", {
+            hasSourceChat: Boolean(copy.sourceChat?.sessionId || fromHome?.sessionId),
+            tailChars: copy.tail.length,
+          });
+          return null;
+        }
+        logger.warn("cto.account_copy_local_transcript_unavailable", { hasTail: Boolean(copy.tail) });
       }
+      if (progress) {
+        progress.conversation = imported;
+        writeJson(recoveryPath, progress);
+      }
+    }
+    if (progress && copy.routines.length) {
+      // Keep the recovery marker until every routine lands. It holds the
+      // scheduler and prevents an incomplete list from replacing the copy.
+      if (!await args.replaceRoutines(copy.routines, copy.savedAt).catch(() => false)) return null;
     }
     writeJson(takenCopyPath, {
       ownerDeviceId: copy.ownerDeviceId,
@@ -1057,7 +1073,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       ...(imported.sourceMachineKey ? { sourceMachineKey: imported.sourceMachineKey } : {}),
       ...(imported.sourceSessionId ? { sourceSessionId: imported.sourceSessionId } : {}),
     });
-    await applyCarriedRoutines();
+    if (!progress) await applyCarriedRoutines();
     await args.startFreshThread?.().catch((error: unknown) => {
       logger.warn("cto.account_copy_fresh_thread_failed", { error: error instanceof Error ? error.message : String(error) });
     });

@@ -69,7 +69,7 @@ function createMachine(
   deviceId: string,
   account: ReturnType<typeof createAccount>,
   settings?: CtoAccountCopySettings,
-  recovery?: Pick<CtoAccountCopyServiceArgs, "importConversation" | "onRecovery">,
+  recovery?: Partial<Pick<CtoAccountCopyServiceArgs, "importConversation" | "onRecovery" | "replaceRoutines">>,
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `ade-cto-copy-${deviceId}-`));
   const adeDir = path.join(root, ".ade");
@@ -87,7 +87,6 @@ function createMachine(
     settings: settings ?? account.settingsView(),
     deviceId: () => deviceId,
     deviceName: () => `${deviceId} laptop`,
-    ...recovery,
     ctoState: {
       getIdentity: () => identity,
       updateIdentity: (patch) => { identity = { ...identity, ...patch } as CtoIdentity; },
@@ -96,6 +95,7 @@ function createMachine(
     ctoMemory: memory,
     readSources: async () => ({ ...sources, fallbackChain: chain.here }),
     replaceRoutines: async (routines) => { sources.routines = routines; return true; },
+    ...recovery,
     threadIsBusy: async () => false,
     logger: silent,
     now: () => clock,
@@ -152,6 +152,7 @@ describe("ctoAccountCopyService across machines", () => {
     original.memory.trackWork("Restore the list");
     original.sources.sourceChat = { sessionId: "old" };
     original.sources.tail = "Original tail";
+    original.sources.routines = [{ title: "Check", prompt: "Check builds", cron: "0 9 * * *" }];
     await original.service.save("turn_ended");
     const saved = account.copy();
 
@@ -164,11 +165,16 @@ describe("ctoAccountCopyService across machines", () => {
     expect(partial.memory.readNotes("project")).toContain("Local changes");
 
     let ready = false;
+    const routineAttempts: Array<string | undefined> = [];
     const outcomes: string[] = [];
     const rebuilt = createMachine(original.deviceId, account, undefined, {
       importConversation: async () => {
         if (!ready) throw new Error("offline");
-        return { outcome: "tail", imported: 1, totalEvents: 1 };
+        return { outcome: "none", imported: 0, totalEvents: 0 };
+      },
+      replaceRoutines: async (_routines, key) => {
+        routineAttempts.push(key);
+        return routineAttempts.length > 1;
       },
       onRecovery: (outcome) => { outcomes.push(outcome); },
     });
@@ -182,6 +188,15 @@ describe("ctoAccountCopyService across machines", () => {
     expect(account.copy()).toEqual(saved);
     ready = true;
     await rebuilt.service.save("turn_ended");
+    expect(rebuilt.service.routineHoldReason()).toBeTruthy();
+    expect(rebuilt.service.isTakenForCurrentHome()).toBe(false);
+    expect(account.copy()).toEqual(saved);
+    ready = false; // The routine retry must not re-import the transcript.
+    await rebuilt.service.save("session_ready");
+    expect(routineAttempts).toEqual([saved!.savedAt, saved!.savedAt]);
+    expect(rebuilt.service.routineHoldReason()).toBeNull();
+    expect(rebuilt.service.carriedTail()?.tail).toBe("Original tail");
+    expect(rebuilt.service.takenRecord()?.transcript).toBe("none");
     expect(rebuilt.memory.readNotes("project")).toContain("Edited during outage");
     expect(rebuilt.service.isTakenForCurrentHome()).toBe(true);
     expect(outcomes).toEqual(["failed", "completed"]);
