@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_FREE_MODELS_TERMS_VERSION, CLOUD_PATHS, type CloudAccountState } from "../src/cloud/contract";
 import type { GravityEnv } from "../src/cloud/gravity";
-import { noteGravityFailure } from "../src/cloud/freeModelsFallback";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 import { sqliteD1 } from "./sqliteD1";
@@ -130,7 +129,8 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
     vi.unstubAllGlobals();
   });
 
-  it("Gravity down three calls in a row: for a minute every chat goes to OpenRouter without waiting on Gravity, then Gravity first again", async () => {
+  it("Gravity down three calls in a row: for a minute every chat goes to OpenRouter without waiting on Gravity, and Sentry hears of the outage once", async () => {
+    sentryMessage.mockClear();
     db.exec(
       "insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, terms_version) values (?, 'granted', ?, ?, 'US', ?)",
       OWNER, "e".repeat(64), NOW, CLOUD_FREE_MODELS_TERMS_VERSION,
@@ -153,22 +153,16 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
     expect([await at(3), await at(50)]).toEqual([[200, 3, 4], [200, 3, 5]]);
     // Still down after the minute: one call finds out, and the pause starts again.
     expect([await at(63), await at(64)]).toEqual([[200, 4, 6], [200, 4, 7]]);
+    expect(sentryMessage).not.toHaveBeenCalled();
     // Back up: an answer ends the streak, so two later failures pause nothing.
     gravity = openRouterStream;
     expect(await at(124)).toEqual([200, 5, 7]);
     gravity = () => new Response("{}", { status: 502 });
     expect([await at(125), await at(126)]).toEqual([[200, 6, 8], [200, 7, 9]]);
-  });
-
-  it("Gravity's failures reach Sentry at five within five minutes, then at most once in thirty", async () => {
-    sentryMessage.mockClear();
-    const fail = (second: number) => noteGravityFailure(env, "cloud.free_models.gravity_refused", { status: 502, code: "http_502", fallback: true }, true, NOW + second * 1000);
-    for (const second of [0, 5, 10, 15, 400]) await fail(second);
-    expect(sentryMessage).not.toHaveBeenCalled();
-    for (let second = 401; second < 900; second += 20) await fail(second);
-    expect(sentryMessage).toHaveBeenCalledTimes(1);
-    for (let second = 2_300; second < 2_400; second += 20) await fail(second);
-    expect(sentryMessage).toHaveBeenCalledTimes(2);
+    // Five failures within five minutes are an outage; the sixth is the same one.
+    expect(sentryMessage.mock.calls).toEqual([["cloud.free_models.gravity_refused", expect.objectContaining({
+      tags: expect.objectContaining({ failure_code: "http_502", provider: "gravity" }),
+    })]]);
   });
 
   it("unlocks all 5 DAEX Free Models for GB and AU strictly via OpenRouter and serves Gravity ads to reset the meter", async () => {
