@@ -1599,8 +1599,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     setPlanPreference: {
       publicKeys: ["slot", "value", "laneId", "label", "writer"],
-      description: "Save a synced Apple routing preference (user-only: desktop device picker or human question card; refused to agents).",
-      input: "object { slot: string, value: string, laneId?: string, label?: string, writer?: 'device-picker' | 'question-card' | 'plan-ask-card' }",
+      description: "Save a synced Apple routing preference (user-only: desktop device picker, human question card or Settings; refused to agents).",
+      input: "object { slot: string, value: string, laneId?: string, label?: string, writer?: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     clearPlanPreference: {

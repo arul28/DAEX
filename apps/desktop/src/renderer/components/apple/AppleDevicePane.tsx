@@ -38,7 +38,7 @@ import {
 import { AppleDeviceLoadingCard, type AppleLoadingStage } from "./AppleDeviceLoadingCard";
 import { AppleDevicePicker } from "./AppleDevicePicker";
 import { showToast } from "../app/toast/toastStore";
-import { adeCloudCloudComputersNow, adeCloudLaneComputerForMachine } from "../../state/adeCloudLaneIndex";
+import { adeCloudCloudComputersNow, adeCloudLaneComputerForMachine, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import { cloudConnectionMachineKey } from "../../state/cloudSavedChats";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
@@ -363,6 +363,9 @@ function AppleDevicePaneOnMachine({
     runtimePinRef,
     onError: onStreamError,
   });
+  // The computer the video comes from, for "no video is arriving" (null: this one).
+  const runtimeMachineLabel = useMachineLabelForBinding(runtimePin);
+  const videoMachineName = runtimePin.kind === "remote" ? runtimeMachineLabel : null;
 
   const state: AppleDeviceState = resolveAppleDeviceState({
     supported: status ? status.supported : true,
@@ -1358,7 +1361,12 @@ function AppleDevicePaneOnMachine({
     : state === "video-lost"
       ? (
         <AppleDeviceNoticeStrip
-          sentence="Video stopped."
+          // Connected, and no frame on this try: the video never started, it did not stop.
+          sentence={stream.state === "stalled" && stream.url != null && !stream.videoArrived
+            ? videoMachineName
+              ? `Connected to ${videoMachineName}, but no video is arriving.`
+              : "No video is arriving from the simulator."
+            : "Video stopped."}
           actionLabel="Reconnect"
           onAction={() => stream.reconnect()}
         />

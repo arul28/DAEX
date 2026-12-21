@@ -2236,7 +2236,10 @@ export type AppleLaneDeviceFamily = "iphone" | "ipad" | "watch";
 export type AppleInstalledSimulator = {
   udid: string;
   name: string;
+  /** Display name (`iOS 27.1`); two installed runtimes can share it. */
   runtime: string;
+  /** The exact CoreSimulator runtime key (`com.apple.CoreSimulator.SimRuntime.iOS-27-1`), when known. */
+  runtimeIdentifier?: string | null;
   state: string;
   isAvailable: boolean;
   family: AppleLaneDeviceFamily;
@@ -2317,8 +2320,9 @@ export const APPLE_DEVICE_IS_EXTRA_CODE = "APPLE_DEVICE_IS_EXTRA";
  *
  * Nothing is copied. `runtime` and `deviceType` choose what the device runs;
  * `from` is a short way to say "the same model and runtime as this installed
- * simulator". Defaults: the newest installed iOS runtime, and the device type
- * this project used last, else the newest iPhone that runtime supports.
+ * simulator". Defaults: the device type this project used last, on the newest
+ * installed iOS runtime that runs it; else the newest iOS runtime and the
+ * newest iPhone it supports. See `pickAppleDeviceSpec`.
  */
 export type AppleDeviceCreateArgs = {
   laneId?: string | null;
@@ -2969,6 +2973,8 @@ export type AppleDeviceListResult = {
   runtimes?: AppleInstalledRuntime[] | null;
   /** Where the Create control starts: the service's own default runtime and model. With `runtimes`. */
   defaultNewDevice?: AppleNewDeviceSpec | null;
+  /** The device type this project made its last lane device from (`apple:last-device-type`). With `runtimes`. */
+  lastDeviceType?: string | null;
   /**
    * Who each installed simulator belongs to, from lane rows and ADE's marker
    * files. Present with `disk`, because the storage view is what reads it.
@@ -3061,8 +3067,10 @@ export type AppleDeviceDetachArgs = {
  *
  * The lane's old device is kept installed: an ADE device becomes an extra in
  * the promoted one's place, and an attached simulator is detached back to the
- * user. Refused with `APPLE_LANE_DEVICE_BUSY` while the old device streams,
- * records, runs tests or a launch, or another holder has the lane's lease.
+ * user. It ends the old device's live view and the caller's own automatic
+ * recording itself. Refused with `APPLE_LANE_DEVICE_BUSY` while the old device
+ * runs tests, a launch or an install, makes a manual recording or another
+ * chat's recording, or another chat has the lane's lease.
  */
 export type AppleDevicePromoteArgs = {
   laneId?: string | null;

@@ -23,6 +23,8 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../ios/laneDeviceRegistry.ts` | One device per lane: create, attach, takeover, extras, the cleanup pass (`reconcile`), `releaseLaneAppleDevice`. |
 | `.../ios/laneDeviceRows.ts`, `appleDeviceMarker.ts`, `laneDeviceRelease.ts` | `lane_apple_devices` / extra rows, the ownership marker, ending a lane on disk. |
 | `.../ios/laneDeviceLifecycle.ts` | `deviceDetach`, `deviceDelete`, takeover release, `deviceDeleteInstalled`; one teardown order. |
+| `.../ios/laneBusyReasons.ts` | Everything using a lane's device right now, each with what ends it; `shutdown` reports the list, `devicePromote` ends the passive part and refuses for the rest. |
+| `.../ios/xcresultTestSummary.ts` | A test run's verdict read from its `.xcresult` bundle, so a test whose process died counts as failed. |
 | `.../ios/laneDeviceMaintenance.ts` | Background cleanup timer, idle power-off, the shared activity file. |
 | `.../ios/simulatorPower.ts` | The one place DAEX boots or powers off a simulator. |
 | `.../ios/simulatorMemoryReclaim.ts` | Pure memory-guard rules (`classifySimulatorForMemoryReclaim`) and the "a tool uses this device" check. |
@@ -205,16 +207,36 @@ ticked. The ship card carries a checklist from real release state (Apple
 account, a real bundle ID, the app record in App Store Connect via
 `lookupAppRecord`, export compliance, app icon); each open line has a
 one-change fix, and no upload is accepted while a line is open.
+A preview, test or Stream to DAEX Mobile whose lane has no device yet carries
+a "Simulator: <model> · Change" line under the routes on this Mac's simulator
+(`simulatorModel`: the project's
+chosen model, else its last-used one, while a runtime runs it; the models this
+Mac's iOS runtimes run, iPhones then iPads). With no model yet the card asks
+even where it would have run on its own (only for an interactive `--ask`), and
+Send stays off until a model is picked. The pick (`apple_plan_sim_model`) is
+checked against the installed models and saved as the project's `sim_model`
+preference whatever "Use this next time" says; a missing or unknown one saves
+nothing. A remembered route's receipt names the model a new device will be.
+Settings › Apple Development › Default simulator sets or clears the same
+preference.
 
 ## Per-lane devices
 
 A lane gets no device until asked (the pane, or an agent's `launch`,
 `open-device`, `start`, `test`, `device-create`). The first ask runs
 `simctl create` from an installed runtime, named `ADE · <lane>`. Nothing is
-copied from another simulator. Defaults: the newest installed iOS runtime and
-the project's last device type (KV `apple:last-device-type`), else the newest
-iPhone. A model named with no runtime gets the newest installed runtime that
-runs it. Errors: `APPLE_NO_INSTALLED_SIMULATORS`, `APPLE_RUNTIME_NOT_INSTALLED`.
+copied from another simulator. Defaults: the model the person chose for the
+project (the `sim_model` plan preference), else its last device type (KV
+`apple:last-device-type`), each on the newest installed iOS runtime that runs
+it; when none does, the newest iOS runtime and the first iPhone it lists. An
+agent's `--device-type` or `--from` wins for that one device and never changes
+the chosen model. A model
+named with no runtime gets the newest installed runtime that runs it. `--from`
+copies a simulator's model and its runtime by exact identifier. A runtime named
+by name or version that two installed runtimes share resolves to the one that
+runs the model; at an equal version the runtime that runs more models sorts
+first (`pickAppleDeviceSpec`). Errors: `APPLE_NO_INSTALLED_SIMULATORS`,
+`APPLE_RUNTIME_NOT_INSTALLED`.
 A lane may instead `device-attach` a simulator the user names.
 
 `origin` on the row is `created` (DAEX's), `clone` (older DAEX device, treated
@@ -241,10 +263,13 @@ re-adopted as an extra), and they end with the lane.
   (`ios_simulator.installApp`), which builds once into the lane's DerivedData.
   One xcodebuild runs per lane DerivedData at a time (`APPLE_BUILD_BUSY`).
 - `daex apple device-promote --device <id>` makes an extra the lane's device,
-  keeping what is installed on it. Refused with `APPLE_LANE_DEVICE_BUSY` while
-  the old device streams, records, tests, launches, or another chat holds the
-  lane's lease. The old device becomes an extra (DAEX's) or is detached
-  (attached).
+  keeping what is installed on it. It ends the old device's live view and the
+  caller's own automatic recording itself. Refused with
+  `APPLE_LANE_DEVICE_BUSY` while the old device runs tests, a launch or an
+  install, makes a manual recording or another chat's recording, or another
+  chat holds the lane's lease; the error names each reason and what ends it
+  (`laneBusyReasons.ts`). The old device becomes an extra (DAEX's) or is
+  detached (attached).
 - `device-attach` refuses an extra (`APPLE_DEVICE_IS_EXTRA`).
 
 ### Device leases
@@ -668,7 +693,9 @@ row in [the performance baseline](../../perf/macos-baseline.md#brain-and-service
 Over the tunnel relay the Mac's config and keyframe can arrive before the
 brain's `{t:"ready"}`; the relay buffers them (up to 4 MiB per pipe). The phone
 redials transient closes up to three times; web and bound desktops ask for a new
-stream up to three times, then show "Video stopped." with Reconnect.
+stream up to three times, then show "Video stopped." with Reconnect ("No video
+is arriving", naming the remote computer, when no frame came since the viewer
+started asking).
 
 ### The phone: watch and control
 

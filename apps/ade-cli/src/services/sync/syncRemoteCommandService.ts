@@ -8048,6 +8048,26 @@ function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrati
     const store = createApplePlanPrefsStore({ db: args.db ?? null });
     return store.setPreference({ projectId, laneId, slot, value, label }, { writer });
   });
+  // Settings › Apple Development's "Default simulator" reads and clears the project's model from a web tab.
+  register("apple.getPlanPreferences", { viewerAllowed: true }, async (payload) => {
+    const record = isRecord(payload) ? payload : {};
+    const projectId = args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
+    return createApplePlanPrefsStore({ db: args.db ?? null }).getPreferences({ projectId, laneId: asTrimmedString(record.laneId) ?? null });
+  });
+  register("apple.clearPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const record = isRecord(payload) ? payload : {};
+    const slot = record.slot;
+    if (!isApplePlanPrefSlot(slot)) {
+      throw new Error(`apple.clearPlanPreference requires a valid slot (got ${String(slot)}).`);
+    }
+    const writer = parseHumanWriterKind(record.writer);
+    if (!writer) {
+      throw new Error("apple.clearPlanPreference requires a human writer.");
+    }
+    const projectId = args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
+    const store = createApplePlanPrefsStore({ db: args.db ?? null });
+    return store.clearPreference({ projectId, laneId: asTrimmedString(record.laneId) ?? null, slot }, { writer });
+  });
 
   const service = args.appleDeviceService;
   if (!service) return;

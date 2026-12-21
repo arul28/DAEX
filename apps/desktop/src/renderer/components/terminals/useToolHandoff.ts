@@ -224,12 +224,15 @@ export function useToolHandoff(args: {
   }, [holds]);
 
   /**
-   * The person touched the device's picture. While the agent uses it
-   * (`agentUses`) that takes it over, so the two do not work on it at once.
+   * The person's input reached the device (`DEVICE_INPUT_EVENT`). While the
+   * agent uses it (`agentUses`) that takes it over, so the two do not work on
+   * it at once; each later input pushes the hand-back a minute on. A take-over
+   * still on its way to the brain counts as taken, so a scroll's stream of
+   * wheels asks once.
    */
   const touch = useCallback((tile: CatalogCardView, agentUses: boolean) => {
     const kind = holdKindForWorkTool(tile.tool);
-    if (agentUses && kind && !holdsRef.current.get(kind)) takeOver(tile, { quiet: true });
+    if (agentUses && kind && !holdsRef.current.get(kind) && !takenHereRef.current.has(kind)) takeOver(tile, { quiet: true });
     else if (touchTimerRef.current == null) return;
     endTouchHold();
     touchTimerRef.current = window.setTimeout(() => {

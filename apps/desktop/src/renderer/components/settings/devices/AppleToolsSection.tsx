@@ -14,7 +14,9 @@ import { showToast } from "../../app/toast/toastStore";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { confirmRemoval, XCODE_APP_STORE_URL } from "../../apple/AppleRuntimesSection";
 import { readRuntimesUntilGone, showRuntimeRemoval } from "../../apple/appleStorageNotices";
-import { ModernSection } from "../primitives";
+import { ModernSection, SettingsSelect } from "../primitives";
+import { useSettingsProjectPin } from "../ProjectCopyScope";
+import { appleSimulatorModelChoices } from "../../../../shared/appleRuntimeVersions";
 import { DevToolsSpaceBar, readyTotal, type SpaceSegment } from "./DevToolsSpaceBar";
 import { DevToolRow, DevToolsListSection, LIST_PREVIEW, ListSkeleton, PartError, RowAction, ShowAll, SizeCell, useDevToolHues } from "./devToolsList";
 import { captureDevToolsCleanup } from "./devToolsAnalytics";
@@ -121,6 +123,7 @@ export function AppleToolsSection({
         </div>
       </ModernSection>
 
+      <DefaultSimulatorBlock storage={storage} machineName={machineName} />
       <SimulatorsBlock storage={storage} pin={pin} />
       <RuntimesBlock storage={storage} pin={pin} />
       <BuildDataBlock storage={storage} pin={pin} />
@@ -196,6 +199,94 @@ function XcodeCard({ storage, pin }: { storage: DevToolsStorage; pin: OpenProjec
         </button>
       ) : null}
     </div>
+  );
+}
+
+/* ── Default simulator ───────────────────────────────────────────────── */
+
+const AUTOMATIC_MODEL = "";
+
+/**
+ * The model this project's new lane simulators start as (the `sim_model`
+ * plan preference, synced with the project). A project setting: hidden when
+ * the page's machine has no copy of this project to answer it.
+ */
+function DefaultSimulatorBlock({ storage, machineName }: { storage: DevToolsStorage; machineName: string }) {
+  const pin = useSettingsProjectPin();
+  const api = window.ade?.iosSimulator;
+  if (!pin || !api?.getPlanPreferences || !api.setPlanPreference || !api.clearPlanPreference) return null;
+  return <DefaultSimulatorPicker storage={storage} machineName={machineName} pin={pin} />;
+}
+
+function DefaultSimulatorPicker({ storage, machineName, pin }: { storage: DevToolsStorage; machineName: string; pin: OpenProjectBinding }) {
+  const api = window.ade.iosSimulator;
+  // undefined while it loads; null when Automatic.
+  const [saved, setSaved] = React.useState<{ value: string; label: string | null } | null | undefined>(undefined);
+  const [busy, setBusy] = React.useState(false);
+  const pinRef = React.useRef(pin);
+  pinRef.current = pin;
+  const pinKey = pin.key;
+  React.useEffect(() => {
+    let cancelled = false;
+    setSaved(undefined);
+    void Promise.resolve(api.getPlanPreferences?.(undefined, pinRef.current))
+      .then((prefs) => {
+        const pref = prefs?.projectDefaults?.sim_model;
+        if (!cancelled) setSaved(pref ? { value: pref.value, label: pref.label } : null);
+      })
+      .catch(() => { if (!cancelled) setSaved(null); });
+    return () => { cancelled = true; };
+  }, [api, pinKey]);
+
+  const runtimes = storage.runtimes.data?.runtimes ?? null;
+  const models = React.useMemo(() => appleSimulatorModelChoices(runtimes ?? [], Number.POSITIVE_INFINITY), [runtimes]);
+  const missing = saved && runtimes && !models.some((model) => model.id === saved.value) ? saved : null;
+  const options = [
+    { value: AUTOMATIC_MODEL, label: "Automatic" },
+    ...(missing ? [{ value: missing.value, label: `${missing.label ?? missing.value} (not installed on ${machineName})` }] : []),
+    ...models.map((model) => ({ value: model.id, label: model.label })),
+    // Not read yet: the saved model still shows as it was saved.
+    ...(saved && !runtimes ? [{ value: saved.value, label: saved.label ?? saved.value }] : []),
+  ];
+
+  const choose = async (value: string) => {
+    const model = models.find((entry) => entry.id === value) ?? null;
+    if (value !== AUTOMATIC_MODEL && !model) return;
+    setBusy(true);
+    try {
+      if (model) {
+        await api.setPlanPreference?.({ slot: "sim_model", value: model.id, label: model.label, laneId: null, writer: "settings" }, pin);
+        setSaved({ value: model.id, label: model.label });
+      } else {
+        await api.clearPlanPreference?.({ slot: "sim_model", laneId: null, writer: "settings" }, pin);
+        setSaved(null);
+      }
+    } catch (err) {
+      showToast({ id: "apple-settings-default-sim", tone: "error", title: "Couldn't save the default simulator", message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModernSection
+      group={GROUP}
+      anchor="apple-default-simulator"
+      title="Default simulator"
+      hint="New simulators in this project start as this model. Automatic uses the last one used, else the newest iPhone."
+      actions={
+        <SettingsSelect
+          ariaLabel="Default simulator"
+          value={saved?.value ?? AUTOMATIC_MODEL}
+          options={options}
+          disabled={busy || saved === undefined}
+          onChange={(value) => void choose(value)}
+          style={{ maxWidth: 260 }}
+        />
+      }
+    >
+      {null}
+    </ModernSection>
   );
 }
 

@@ -20,7 +20,7 @@ import {
  *
  * Security & CRR integrity guarantees:
  * - Only human-initiated writers (`plan-ask-card`, `question-card`,
- *   `device-picker`) may mutate preferences or spend consents. Missing/invalid
+ *   `device-picker`, `settings`) may mutate preferences or spend consents. Missing/invalid
  *   writers or `agentCaller: true` are strictly refused here in addition to the
  *   RPC / actionPolicy `ADE_ACTION_USER_ONLY` gate.
  * - Both CRR tables pack their mutable fields into a single atomic JSON column
@@ -72,6 +72,7 @@ const VALID_WRITERS: ReadonlySet<string> = new Set<ApplePlanWriterKind>([
   "plan-ask-card",
   "question-card",
   "device-picker",
+  "settings",
 ]);
 
 export function parseHumanWriterKind(raw: unknown): ApplePlanWriterKind | null {
@@ -81,7 +82,7 @@ export function parseHumanWriterKind(raw: unknown): ApplePlanWriterKind | null {
 export class ApplePlanPreferenceWriteDeniedError extends Error {
   readonly code = "agent_pref_write_denied";
 
-  constructor(message = "Only a person (via a question card or the Apple device picker) can save Apple routing preferences or spend consent.") {
+  constructor(message = "Only a person (via a question card, the Apple device picker or Settings) can save Apple routing preferences or spend consent.") {
     super(message);
     this.name = "ApplePlanPreferenceWriteDeniedError";
   }
@@ -103,6 +104,9 @@ function assertHumanWriter(auth: ApplePlanPrefWriteAuth | null | undefined): App
 function laneScopeOf(laneId: string | null | undefined): string {
   return typeof laneId === "string" ? laneId.trim() : "";
 }
+
+/** Slots kept per project only: a lane id is ignored for them. */
+const PROJECT_ONLY_SLOTS: ReadonlySet<ApplePlanPrefSlot> = new Set<ApplePlanPrefSlot>(["sim_model"]);
 
 function normalizeProjectId(projectId: string | null | undefined): string {
   const trimmed = typeof projectId === "string" ? projectId.trim() : "";
@@ -251,7 +255,7 @@ export function createApplePlanPrefsStore(deps: {
       throw new Error("Project database is unavailable; cannot save Apple routing preference.");
     }
     const projectId = normalizeProjectId(input.projectId);
-    const laneScope = laneScopeOf(input.laneId);
+    const laneScope = PROJECT_ONLY_SLOTS.has(input.slot) ? "" : laneScopeOf(input.laneId);
     const label = typeof input.label === "string" && input.label.trim() ? input.label.trim() : null;
     const updatedAt = now().toISOString();
     const price = typeof input.price === "string" && input.price.trim() ? input.price.trim() : null;
@@ -291,7 +295,7 @@ export function createApplePlanPrefsStore(deps: {
     }
     if (!deps.db) return { cleared: false };
     const projectId = normalizeProjectId(input.projectId);
-    const laneScope = laneScopeOf(input.laneId);
+    const laneScope = PROJECT_ONLY_SLOTS.has(input.slot) ? "" : laneScopeOf(input.laneId);
     deps.db.run(
       "delete from apple_plan_preferences where project_id = ? and lane_scope = ? and slot = ?",
       [projectId, laneScope, input.slot],
@@ -474,3 +478,16 @@ export function createApplePlanPrefsStore(deps: {
 }
 
 export type ApplePlanPrefsStore = ReturnType<typeof createApplePlanPrefsStore>;
+
+/**
+ * The simulator model the person chose for this project (`sim_model`), or
+ * null. What a new lane device starts as, ahead of the last-used model.
+ */
+export function readProjectSimModel(db: ApplePlanPrefsDb | null | undefined, projectId: string | null | undefined): string | null {
+  if (!db) return null;
+  try {
+    return createApplePlanPrefsStore({ db }).getPreferences({ projectId }).projectDefaults.sim_model?.value ?? null;
+  } catch {
+    return null;
+  }
+}

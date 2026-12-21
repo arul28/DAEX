@@ -140,6 +140,12 @@ export type AppleDeviceStream = {
   /** True once any frame has been decoded. Set once, not per frame. */
   hasFrame: boolean;
   /**
+   * A frame of this device arrived since the viewer last started asking for
+   * it (mounted, came back into view, Reconnect). The automatic reconnects
+   * keep it: they are the same try. False is "connected, nothing drawn".
+   */
+  videoArrived: boolean;
+  /**
    * Tells listeners about each decoded frame without a React render. A state
    * bumped per frame re-rendered the whole pane (rail, menus, toolbar) at the
    * stream's frame rate; the 3D presenter is the only thing that needs every
@@ -193,6 +199,8 @@ export function useAppleDeviceStream({
   const [dial, setDial] = useState(0);
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [hasFrame, setHasFrame] = useState(false);
+  /** The device the last frame was of, since the viewer last started asking (`videoArrived`). */
+  const [videoOf, setVideoOf] = useState<string | null>(null);
   const frameListenersRef = useRef(new Set<() => void>());
   const frames = useMemo<AppleFrameFeed>(() => ({
     subscribe(listener) {
@@ -255,6 +263,7 @@ export function useAppleDeviceStream({
   const failureRef = useRef<string | null>(null);
   useEffect(() => {
     failureRef.current = null;
+    setVideoOf(null);
   }, [deviceUdid]);
 
   // Before, a viewer whose capture ended kept a dead address — a frozen
@@ -279,6 +288,7 @@ export function useAppleDeviceStream({
 
   const reconnect = useCallback(() => {
     forget();
+    setVideoOf(null);
     failureRef.current = null;
     setError(null);
     redial();
@@ -323,6 +333,7 @@ export function useAppleDeviceStream({
       setState(hidden ? "paused" : "idle");
       setUrl(null);
       setToken(null);
+      setVideoOf(null);
       releaseLease({ laneId, chatSessionId });
       return;
     }
@@ -454,6 +465,7 @@ export function useAppleDeviceStream({
     forget();
     setError(null);
     setHasFrame(true);
+    setVideoOf(deviceUdidRef.current);
     for (const listener of frameListenersRef.current) listener();
     setState((current) => (current === "live" ? current : "live"));
   }, [forget]);
@@ -585,6 +597,7 @@ export function useAppleDeviceStream({
     error,
     chip,
     hasFrame,
+    videoArrived: videoOf != null && videoOf === deviceUdid,
     frames,
     streamStatus,
     handleReaderStatus,

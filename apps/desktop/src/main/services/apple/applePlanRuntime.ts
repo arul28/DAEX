@@ -25,6 +25,7 @@ import { resolveProjectKeysForRoot } from "./appleLocalRelease";
 import { discoverPhysicalDevices } from "./applePhysicalDevice";
 import { normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
+import type { AppleDeviceListResult } from "../../../shared/types/iosSimulator";
 import { memoryPressureReader } from "../machineStats/memoryPressure";
 import { readExpoCliAccount } from "../expo/expoCliAccount";
 import {
@@ -62,6 +63,8 @@ export type ApplePlanRuntimeHost = {
       laneDevice?: { udid?: string | null } | null;
       xcode?: { version?: string | null; firstLaunchPending?: boolean } | null;
     }>;
+    /** With `runtimes`: the installed runtimes, their models, and the last-used model. */
+    deviceList?(args: { installed?: boolean; runtimes?: boolean }): Promise<Pick<AppleDeviceListResult, "runtimes" | "lastDeviceType">>;
   } | null;
   agentChatService?: {
     getDeviceSources?(args: { sessionId?: string }): ChatDeviceSourcesResult | null;
@@ -443,6 +446,13 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     // A free local run is only the obvious pick while this machine has room.
     readMemoryStress: async () => (await memoryPressureReader().get()).level,
     readExpoAccount: () => readExpoCliAccount(),
+    // The models this Mac's runtimes run, for the card's simulator line.
+    readSimulatorModels: host.iosSimulatorService?.deviceList
+      ? async () => {
+        const list = await host.iosSimulatorService!.deviceList!({ installed: false, runtimes: true }).catch(() => null);
+        return list?.runtimes?.length ? { runtimes: list.runtimes, lastDeviceType: list.lastDeviceType ?? null } : null;
+      }
+      : null,
   });
 
   const requireValidHumanWriter = (record: Record<string, unknown>) => {

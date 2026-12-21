@@ -7,6 +7,7 @@ import { cn } from "../ui/cn";
 import { isInParkedSurface, observeSurfaceUnparked } from "../../lib/parkedSurface";
 import { deviceEaseFactor, createDeviceOrbit, type DeviceOrbit } from "./deviceOrbit";
 import { createDeviceRenderPass, type DeviceRenderer } from "./deviceRenderPass";
+import { noteDeviceInput } from "./deviceInputSignal";
 import type { DeviceOrientation } from "../../../shared/types/deviceOrientation";
 import {
   deviceInputSize,
@@ -824,6 +825,7 @@ function createViewer(
         pointerMode = "input";
         lastInputHit = hit;
         motion.hold(true, now);
+        noteDeviceInput(canvas);
         props.onDeviceInput({ phase: "begin", ...hit });
         invalidate();
         return "input";
@@ -840,6 +842,7 @@ function createViewer(
         const hit = screenPoint(nx, ny, true);
         if (hit) {
           lastInputHit = hit;
+          noteDeviceInput(canvas, { continuous: true });
           getProps().onDeviceInput({ phase: "move", ...hit });
         }
         return;
@@ -1024,6 +1027,7 @@ export function Device3DView(props: Device3DViewProps) {
           interactive: propsRef.current.interactive,
         });
         if (intent === "scroll" && point && scroll) {
+          noteDeviceInput(target, { continuous: true });
           scroll({ ...point, deltaX: event.deltaX * unit, deltaY: event.deltaY * unit });
           return;
         }
@@ -1043,6 +1047,8 @@ export function Device3DView(props: Device3DViewProps) {
         // A caller may take the pinch (the Duo's hinge); otherwise it is the zoom.
         if (!propsRef.current.onPinchScale?.(gestureScale, scale)) {
           next.zoomBy(Math.log(scale / gestureScale));
+        } else if (propsRef.current.interactive) {
+          noteDeviceInput(target, { continuous: true });
         }
         gestureScale = scale;
       };
@@ -1169,6 +1175,7 @@ export function Device3DView(props: Device3DViewProps) {
       altKey: event.altKey,
     })) {
       event.preventDefault();
+      noteDeviceInput(event.currentTarget);
     }
   }, []);
 
@@ -1189,7 +1196,6 @@ export function Device3DView(props: Device3DViewProps) {
     <div ref={hostRef} className={cn("relative h-full w-full min-h-0 min-w-0", props.className)}>
       <canvas
         ref={canvasRef}
-        data-device-picture=""
         tabIndex={props.interactive ? 0 : -1}
         aria-label={props.ariaLabel}
         role="application"

@@ -983,8 +983,10 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Apple device: device-create
 
   Makes a new, empty device for this lane from an installed runtime. Nothing
-  is copied from another simulator. Defaults: the newest installed iOS runtime,
-  and the device type this project used last, else the newest iPhone.
+  is copied from another simulator. Defaults: the model chosen for this
+  project (Settings or the plan card), else the device type it used last, on
+  the newest installed iOS runtime that runs it; else the newest iOS runtime
+  and its newest iPhone. --device-type is for this device only.
   ${BRAND.NAME} deletes the device, and all its data, when the lane is archived or
   deleted. Never downloads a runtime: APPLE_NO_INSTALLED_SIMULATORS when none
   is installed, APPLE_RUNTIME_NOT_INSTALLED when the one you named is not.

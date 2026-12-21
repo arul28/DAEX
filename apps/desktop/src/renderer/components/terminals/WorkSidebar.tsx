@@ -8,7 +8,6 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
-  type SyntheticEvent,
 } from "react";
 import type { LaneDiffMode } from "../../../shared/types";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
@@ -64,6 +63,7 @@ import { agentActivityLine, useWorkToolCatalog } from "./useWorkToolCatalog";
 import { useWorkToolCatalogState } from "./useWorkToolCatalogState";
 import { useToolHandoff } from "./useToolHandoff";
 import { heldFrameStyle } from "./toolHoldUi";
+import { DEVICE_INPUT_EVENT } from "../device/deviceInputSignal";
 import {
   DEVICE_KIND_ORDER,
   DEVICE_KINDS,
@@ -725,14 +725,22 @@ export function WorkSidebar({
   const barMode: PanelBarMode = !openHold && openTile?.agentNow ? "agent" : "free";
   const openHeld = openHold?.phase === "held";
   const { takeOver, touch } = handoff;
-  // A simulator answers the first tap, scroll or key, and from then on the agent waits.
-  const onDeviceTouch = (event: SyntheticEvent<HTMLElement>) => {
-    if (!openTile?.kind || !panelChatSessionId) return;
-    if (!(event.target as Element).closest?.("[data-device-picture]")) return;
-    // The agent works in short calls: between two of them the device is still its own.
-    const act = activityByTool[DEVICE_KINDS[openTile.kind].activity];
-    touch(openTile, turnRunning && act != null && (act.running || Date.now() - act.at < AGENT_DEVICE_USE_MS));
-  };
+  // A device answers the first tap, scroll or key that reaches it, and from
+  // then on the agent waits. Only input the device views actually forward
+  // counts (`DEVICE_INPUT_EVENT`): turning or zooming the 3D body, or a
+  // picture with no live video, leaves the agent alone.
+  const [toolFrame, setToolFrame] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const kind = openTile?.kind;
+    if (!toolFrame || !openTile || !kind || !panelChatSessionId) return;
+    const onDeviceInput = () => {
+      // The agent works in short calls: between two of them the device is still its own.
+      const act = activityByTool[DEVICE_KINDS[kind].activity];
+      touch(openTile, turnRunning && act != null && (act.running || Date.now() - act.at < AGENT_DEVICE_USE_MS));
+    };
+    toolFrame.addEventListener(DEVICE_INPUT_EVENT, onDeviceInput);
+    return () => toolFrame.removeEventListener(DEVICE_INPUT_EVENT, onDeviceInput);
+  }, [activityByTool, openTile, panelChatSessionId, toolFrame, touch, turnRunning]);
   const takeOverOpenTile = useCallback(() => { if (openTile) takeOver(openTile); }, [openTile, takeOver]);
   const panelBar = openTile ? (
     <WorkToolPanelBar
@@ -756,14 +764,11 @@ export function WorkSidebar({
     <div className="flex h-full min-h-0 flex-col">
       {panelBar}
       <div
+        ref={setToolFrame}
         className="min-h-0 flex-1"
         // The person has it: the tool sits in a frame of its own colour.
         style={openHeld && openTile ? heldFrameStyle(openTile.color) : undefined}
         data-tool-held={openHeld ? "" : undefined}
-        onPointerDownCapture={onDeviceTouch}
-        onWheelCapture={onDeviceTouch}
-        // Tab only moves the focus past the picture.
-        onKeyDownCapture={(event) => { if (event.key !== "Tab") onDeviceTouch(event); }}
       >
         <CloudToolGate
           tool={effectiveTool}

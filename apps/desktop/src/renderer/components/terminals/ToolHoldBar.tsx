@@ -70,7 +70,13 @@ export function ToolHoldBar({
           {holdElapsedText(hold?.takenAt ?? hold?.startedAt, nowMs)}
         </span>
         <span className="min-w-[8rem] flex-1 truncate font-sans text-[12px] text-fg/70" title={hold?.reason ?? undefined}>
-          {hold?.reason ? hold.reason : `The agent can't touch the ${noun} until you hand it back.`}
+          {hold?.reason
+            ? hold.reason
+            // A touch's hold on a device (`useToolHandoff.touch`) goes back on its
+            // own. A quiet screen hold is the copilot's brake, which does not.
+            : hold?.quiet && (hold.kind === "ios" || hold.kind === "android")
+              ? `The agent waits while you use the ${noun}. It goes back a minute after your last touch.`
+              : `The agent can't touch the ${noun} until you hand it back.`}
         </span>
         {/* Wraps under the status in a narrow pane; the button never leaves the row. */}
         <div className="flex min-w-0 flex-[1_1_17rem] items-center gap-1.5">
@@ -136,7 +142,10 @@ export function ToolHoldBar({
           type="button"
           className={WORK_TOOL_CHROME_CHIP}
           onClick={onTakeOver}
-          title={`Use the ${noun} yourself. The agent's actions on it are paused until you hand it back.`}
+          // Idle, the person can already use it: a take-over only keeps the agent off.
+          title={agentIdle
+            ? `Optional. Keeps the agent off the ${noun} until you hand it back.`
+            : `Use the ${noun} yourself. The agent's actions on it are paused until you hand it back.`}
           data-testid={`${testIdPrefix}-take-over`}
         >
           <HandGrabbing size={13} weight="fill" />

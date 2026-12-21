@@ -12029,11 +12029,21 @@ const adeBridge = {
         value: string;
         laneId?: string | null;
         label?: string | null;
-        writer?: "device-picker" | "question-card" | "plan-ask-card";
+        writer?: "device-picker" | "question-card" | "plan-ask-card" | "settings";
       },
       pin?: OpenProjectBinding | null,
     ): Promise<unknown> =>
       callIosSimulatorActionOr(pin, "setPlanPreference", { args }, async () => null),
+    getPlanPreferences: (
+      args: { laneId?: string | null } | undefined,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ projectDefaults: Partial<Record<import("../shared/applePlan").ApplePlanPrefSlot, import("../shared/applePlan").ApplePlanPreference>> } | null> =>
+      callIosSimulatorActionOr(pin, "getPlanPreferences", { args: args ?? {} }, async () => null),
+    clearPlanPreference: (
+      args: { slot: string; laneId?: string | null; writer: "device-picker" | "question-card" | "plan-ask-card" | "settings" },
+      pin?: OpenProjectBinding | null,
+    ): Promise<unknown> =>
+      callIosSimulatorActionOr(pin, "clearPlanPreference", { args }, async () => null),
     /**
      * The helper's own scroll gesture, by viewport direction.
      *

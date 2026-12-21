@@ -10,8 +10,11 @@ import {
 } from "./laneDeviceRegistry";
 import {
   appleDeviceDataRoot,
+  appleInstalledSimulatorsFrom,
   appleDeviceFamily,
   parseAppleDeviceDiskUsage,
+  parseAppleInstalledRuntimes,
+  parseSimctlDevices,
   pickAppleDeviceSpec,
 } from "./appleSimulatorCatalog";
 import { appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, endLaneDeviceRow, releaseLaneAppleDevice } from "./laneDeviceRelease";
@@ -164,6 +167,65 @@ describe("laneDeviceRegistry pure helpers", () => {
     expect(() => pickAppleDeviceSpec({ runtimes: [watchRuntime] })).toThrowError(
       expect.objectContaining({ code: APPLE_NO_INSTALLED_SIMULATORS_CODE }),
     );
+  });
+
+  describe("with a model-specific runtime beside standard ones (Xcode 27.2 simctl shape)", () => {
+    const type = (identifier: string, name: string) => ({ identifier: `com.apple.CoreSimulator.SimDeviceType.${identifier}`, name, productFamily: "iPhone" });
+    const STANDARD_TYPES = [type("iPhone-18-Pro", "iPhone 18 Pro"), type("iPhone-18-Pro-Max", "iPhone 18 Pro Max"), type("iPhone-17-Pro", "iPhone 17 Pro")];
+    const DUO = type("iPhone-Duo", "iPhone Duo");
+    const IOS_27_0 = { identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", name: "iOS 27.0", version: "27.0", buildversion: "24A434", platform: "iOS", isAvailable: true, supportedDeviceTypes: STANDARD_TYPES };
+    const IOS_27_2_DUO = { identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4", name: "iOS 27.2", version: "27.2", buildversion: "24B91014", platform: "iOS", isAvailable: true, supportedDeviceTypes: [DUO] };
+    // The standard runtime of the same version, beside the model-specific one: same name and version, its own identifier.
+    const IOS_27_2 = { ...IOS_27_0, identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2", name: "iOS 27.2", version: "27.2", buildversion: "24B90" };
+    const mac = (...runtimes: object[]) => parseAppleInstalledRuntimes(JSON.stringify({ runtimes }));
+    const pick = (input: Omit<Parameters<typeof pickAppleDeviceSpec>[0], "runtimes">, runtimes: AppleInstalledRuntime[]) => {
+      const spec = pickAppleDeviceSpec({ ...input, runtimes });
+      return [spec.runtime.identifier, spec.deviceType.name];
+    };
+
+    it("keeps the remembered model on the newest runtime that runs it", () => {
+      const runtimes = mac(IOS_27_0, IOS_27_2_DUO);
+      // Scored by `version`: 27.2 is newest; the identifier's "iPhone19-4" plays no part.
+      expect(runtimes.map((runtime) => runtime.identifier)).toEqual([IOS_27_2_DUO.identifier, IOS_27_0.identifier]);
+      expect(pick({ lastDeviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro" }, runtimes)).toEqual([IOS_27_0.identifier, "iPhone 17 Pro"]);
+      expect(pick({ lastDeviceType: DUO.identifier }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      // Nothing remembered, or nothing installed runs it: the newest runtime and the first iPhone it lists.
+      expect(pick({}, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      expect(pick({ lastDeviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-99" }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      // The person's chosen model ranks before the last-used one, after an explicit one; one nothing runs falls through.
+      const pro18 = STANDARD_TYPES[0]!.identifier;
+      expect(pick({ preferredDeviceType: pro18, lastDeviceType: DUO.identifier }, runtimes)).toEqual([IOS_27_0.identifier, "iPhone 18 Pro"]);
+      expect(pick({ preferredDeviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-99", lastDeviceType: STANDARD_TYPES[2]!.identifier }, runtimes)).toEqual([IOS_27_0.identifier, "iPhone 17 Pro"]);
+      expect(pick({ preferredDeviceType: pro18, deviceType: DUO.identifier }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      expect(pick({ preferredDeviceType: pro18, runtime: IOS_27_0.identifier }, runtimes)).toEqual([IOS_27_0.identifier, "iPhone 18 Pro"]);
+    });
+
+    it("copies a simulator's exact runtime and resolves a shared name by the model", () => {
+      // simctl prints the model-specific runtime first; the one that runs more models sorts first.
+      const runtimes = mac(IOS_27_2_DUO, IOS_27_0, IOS_27_2);
+      expect(runtimes.map((runtime) => runtime.identifier)).toEqual([IOS_27_2.identifier, IOS_27_2_DUO.identifier, IOS_27_0.identifier]);
+      const installed = appleInstalledSimulatorsFrom(parseSimctlDevices(JSON.stringify({
+        devices: {
+          [IOS_27_2_DUO.identifier]: [
+            { udid: "DUO-1", name: "My Duo", state: "Shutdown", isAvailable: true, deviceTypeIdentifier: DUO.identifier },
+            { udid: "DUO-2", name: "Old Duo", state: "Shutdown", isAvailable: true },
+          ],
+          [IOS_27_2.identifier]: [{ udid: "PRO-1", name: "My Pro", state: "Shutdown", isAvailable: true, deviceTypeIdentifier: STANDARD_TYPES[2]!.identifier }],
+        },
+      })));
+      // The hardware suffix is not part of the name: both read "iOS 27.2", as simctl names the runtimes.
+      expect(installed.map((sim) => sim.runtime)).toEqual(["iOS 27.2", "iOS 27.2", "iOS 27.2"]);
+      expect(pick({ installed, from: "My Pro" }, runtimes)).toEqual([IOS_27_2.identifier, "iPhone 17 Pro"]);
+      expect(pick({ installed, from: "My Duo" }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      // No model to go by: the identifier alone decides, not the same-named runtime that sorts first.
+      expect(pick({ installed, from: "DUO-2" }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      // Named by name or version only: the one that runs the model, whatever the order.
+      const withoutIds = installed.map((sim) => ({ ...sim, runtimeIdentifier: null }));
+      expect(pick({ installed: withoutIds, from: "My Pro" }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 17 Pro"]);
+      expect(pick({ installed: withoutIds, from: "My Duo" }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      expect(pick({ runtime: "27.2", deviceType: "iPhone 18 Pro" }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 18 Pro"]);
+      expect(() => pickAppleDeviceSpec({ runtimes, runtime: "iOS 27.2", deviceType: "iPad Air" })).toThrow(/Device type iPad Air/);
+    });
   });
 
   it("names a lane device and suffixes a collision", () => {

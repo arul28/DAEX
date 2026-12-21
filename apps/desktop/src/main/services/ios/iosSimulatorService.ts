@@ -774,6 +774,8 @@ type CreateIosSimulatorServiceArgs = {
    * refusing to create one.
    */
   laneDeviceStore?: LaneDeviceStore | null;
+  /** The simulator model the person chose for this project (`sim_model`), read when a lane device is made. */
+  readPreferredDeviceType?: (() => string | null) | null;
   /** Unit 2C's recording service. Defaults to the inert stub. */
   recordingService?: SimRecordingService | null;
   /**
@@ -3862,6 +3864,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }
     },
     resolveLaneName: args.resolveLaneName ?? null,
+    readPreferredDeviceType: args.readPreferredDeviceType ?? null,
     store: args.laneDeviceStore ?? null,
     projectRoot: args.projectRoot,
     onDevicesChanged: () => {

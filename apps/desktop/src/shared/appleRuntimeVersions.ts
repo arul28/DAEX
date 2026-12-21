@@ -38,3 +38,33 @@ export function newestAppleRuntimeRunning<T extends Pick<AppleRuntimeEntry, "run
   }
   return best;
 }
+
+/**
+ * The iPhone and iPad models a Mac's installed iOS runtimes run, as a
+ * "which simulator model" list: iPhones first, then iPads; the newest runtime
+ * first and each runtime's own order inside it; each model once. No model is
+ * named, skipped or moved by any rule of its own.
+ */
+export function appleSimulatorModelChoices(
+  runtimes: ReadonlyArray<Pick<AppleRuntimeEntry, "platform" | "version" | "deviceTypes">>,
+  max = 40,
+): Array<{ id: string; label: string }> {
+  const ios = runtimes
+    .map((runtime, index) => ({ runtime, index }))
+    .filter(({ runtime }) => runtime.platform === "iOS")
+    .sort((a, b) => (appleRuntimeScore(b.runtime.version) - appleRuntimeScore(a.runtime.version))
+      || (b.runtime.deviceTypes.length - a.runtime.deviceTypes.length) || (a.index - b.index))
+    .map(({ runtime }) => runtime);
+  const seen = new Set<string>();
+  const out: Array<{ id: string; label: string }> = [];
+  for (const family of ["iphone", "ipad"] as const) {
+    for (const runtime of ios) {
+      for (const type of runtime.deviceTypes) {
+        if (type.family !== family || seen.has(type.identifier)) continue;
+        seen.add(type.identifier);
+        out.push({ id: type.identifier, label: type.name });
+      }
+    }
+  }
+  return out.slice(0, Math.max(0, max));
+}

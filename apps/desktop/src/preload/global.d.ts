@@ -4113,8 +4113,19 @@ declare global {
             value: string;
             laneId?: string | null;
             label?: string | null;
-            writer?: "device-picker" | "question-card" | "plan-ask-card";
+            writer?: "device-picker" | "question-card" | "plan-ask-card" | "settings";
           },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<unknown>;
+        /** The project's saved Apple preferences (Settings reads `sim_model`). Null when the host has none. */
+        getPlanPreferences?: (
+          args: { laneId?: string | null } | undefined,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<{
+          projectDefaults: Partial<Record<import("../shared/applePlan").ApplePlanPrefSlot, import("../shared/applePlan").ApplePlanPreference>>;
+        } | null>;
+        clearPlanPreference?: (
+          args: { slot: string; laneId?: string | null; writer: "device-picker" | "question-card" | "plan-ask-card" | "settings" },
           pin?: OpenProjectBinding | null,
         ) => Promise<unknown>;
         renderAck: (args: { requestId: string }, pin: OpenProjectBinding) => Promise<{ ok: boolean }>;

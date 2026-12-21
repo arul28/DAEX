@@ -1205,6 +1205,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Apple Development",
   },
   {
+    id: "apple.default-simulator",
+    label: "Default simulator",
+    keywords: ["apple", "ios", "iphone", "ipad", "simulator", "model", "device type", "default", "new simulator", "sim_model"],
+    tab: "apple",
+    anchor: "apple-default-simulator",
+    // The project's own choice, synced with it (`sim_model`), not this computer's.
+    scope: "account-repo",
+    web: "machine",
+    group: "Apple Development",
+  },
+  {
     id: "apple.simulators",
     label: "Simulators",
     keywords: ["apple", "ios", "iphone", "ipad", "simulator", "simulators", "coresimulator", "delete", "leftover"],
