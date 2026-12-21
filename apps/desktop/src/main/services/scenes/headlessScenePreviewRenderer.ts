@@ -52,7 +52,8 @@ import {
   type PreviewState,
 } from "./scenePreviewDocument";
 
-const STARTUP_TIMEOUT_MS = 10_000;
+/** A cold first start on a busy machine takes over 10 s. The hard deadline still caps the whole render. */
+const STARTUP_TIMEOUT_MS = 20_000;
 const LINUX_SANDBOX_ERROR_PATTERN = /no usable sandbox|suid sandbox|setuid|user namespace|clone.*eperm|sandbox.*failed/i;
 
 export type HeadlessScenePreviewDeps = {
