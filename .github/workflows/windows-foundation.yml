@@ -45,6 +45,32 @@ jobs:
         with:
           node-version: 24
 
+      - name: Check Windows Temp under a DAEX user profile and a checkout
+        if: matrix.group == 'ade-cli'
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { spawnSync } from "node:child_process";
+          import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+          const profile = mkdtempSync(join(tmpdir(), "daex-profile-"));
+          const temp = join(profile, "AppData", "Local", "Temp");
+          mkdirSync(temp, { recursive: true });
+          mkdirSync(join(profile, ".ade"));
+          writeFileSync(join(profile, ".ade", "ade.db"), "");
+          const check = () => spawnSync(process.execPath, ["scripts/check-test-temp.mjs"], {
+            encoding: "utf8", env: { ...process.env, USERPROFILE: profile, TEMP: temp, TMP: temp },
+          });
+          const allowed = check();
+          assert.equal(allowed.status, 0, allowed.stderr);
+          mkdirSync(join(profile, ".git"));
+          const blocked = check();
+          assert.equal(blocked.status, 1);
+          assert.match(blocked.stderr, /Tests refused:/);
+          NODE
+
       # Caches the installed node_modules, not npm's download cache: on
       # Windows the slow part of `npm ci` is writing ~100k files, which took
       # desktop 4.5-6 minutes even with every tarball already downloaded.
