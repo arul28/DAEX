@@ -12,12 +12,6 @@ on:
   # branch impossible. Dispatching by ref produces the same check runs on
   # the same SHA, so the release gate stays honest rather than relaxed.
   workflow_dispatch:
-    inputs:
-      run_ios:
-        description: Run the Xcode iOS build and ADETests (opt-in to avoid saturating the 5-slot macOS pool).
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -290,7 +284,7 @@ jobs:
           echo "TYPECHECK_CLI_PID=$!" >> "$GITHUB_ENV"
       - name: Test release runtime archive, packaging, cloud Mac update, and docs-validator guards
         if: ${{ !cancelled() }}
-        run: node --test infra/ade-cloud-mac/update.test.mjs apps/ade-cli/scripts/build-runtime-npm-packages.test.mjs apps/ade-cli/scripts/bundle-packages-gate.test.mjs apps/ade-cli/scripts/install-runtime-rollback.test.mjs apps/ade-cli/scripts/native-archive-verification.test.mjs apps/ade-cli/scripts/native-deps-entry-filter.test.mjs apps/ade-cli/scripts/notarize-static-runtime.test.mjs apps/ade-cli/scripts/package-native-deps.crsqlite.test.mjs apps/ade-cli/scripts/probe-runtime-crsqlite.test.mjs apps/ade-cli/scripts/verify-runtime-package-contents.test.mjs apps/desktop/scripts/mac-runtime-archive-mode.test.mjs apps/desktop/scripts/packaged-ade-cli-resources.test.mjs apps/desktop/scripts/runtime-fetched-tool-packages.test.mjs apps/desktop/scripts/runtime-resource-targets.test.mjs apps/desktop/scripts/windows-release-contract.test.mjs scripts/build/asciiBundleSource.test.mjs scripts/build/sharedNodeBuiltins.test.mjs scripts/ci/test-shards.test.mjs scripts/ci/ios-gate.test.mjs scripts/channelVersion.test.mjs scripts/channelSignIdentity.test.mjs scripts/check-package-licenses.test.mjs scripts/check-repo-invariants.test.mjs scripts/check-source-nul-bytes.test.mjs scripts/check-test-hygiene.test.mjs scripts/dev-shared.test.mjs scripts/lane-context.test.mjs scripts/release-pipeline.test.mjs scripts/release-tools/layers/build-signed-layers.test.mjs scripts/ship-poll.test.mjs scripts/validate-docs.test.mjs scripts/validate-platform-gates.test.mjs
+        run: node --test infra/ade-cloud-mac/update.test.mjs apps/ade-cli/scripts/build-runtime-npm-packages.test.mjs apps/ade-cli/scripts/bundle-packages-gate.test.mjs apps/ade-cli/scripts/install-runtime-rollback.test.mjs apps/ade-cli/scripts/native-archive-verification.test.mjs apps/ade-cli/scripts/native-deps-entry-filter.test.mjs apps/ade-cli/scripts/notarize-static-runtime.test.mjs apps/ade-cli/scripts/package-native-deps.crsqlite.test.mjs apps/ade-cli/scripts/probe-runtime-crsqlite.test.mjs apps/ade-cli/scripts/verify-runtime-package-contents.test.mjs apps/desktop/scripts/mac-runtime-archive-mode.test.mjs apps/desktop/scripts/packaged-ade-cli-resources.test.mjs apps/desktop/scripts/runtime-fetched-tool-packages.test.mjs apps/desktop/scripts/runtime-resource-targets.test.mjs apps/desktop/scripts/windows-release-contract.test.mjs scripts/build/asciiBundleSource.test.mjs scripts/build/sharedNodeBuiltins.test.mjs scripts/ci/test-shards.test.mjs scripts/channelVersion.test.mjs scripts/channelSignIdentity.test.mjs scripts/check-package-licenses.test.mjs scripts/check-repo-invariants.test.mjs scripts/check-source-nul-bytes.test.mjs scripts/check-test-hygiene.test.mjs scripts/dev-shared.test.mjs scripts/lane-context.test.mjs scripts/release-pipeline.test.mjs scripts/release-tools/layers/build-signed-layers.test.mjs scripts/ship-poll.test.mjs scripts/validate-docs.test.mjs scripts/validate-platform-gates.test.mjs
       - name: "ade-cli: typecheck"
         if: ${{ !cancelled() }}
         run: |
@@ -1045,128 +1039,6 @@ jobs:
       actions: write
     uses: ./.github/workflows/windows-foundation.yml
 
-  # ── iOS build + unit tests (opt-in) ───────────────────────────────────
-  # GitHub's free OSS plan caps macOS concurrency at 5 runners total across the
-  # repo, and compiling the full Xcode iOS target takes 35–60 min cold on the
-  # 3-vCPU / 7 GB xcode-27 VM — saturating all 5 slots and queueing main's
-  # macOS native-helper and runtime-binary jobs for hours.
-  #
-  # Therefore test-ios is opt-in (matching windows-foundation):
-  # - pull_request: runs only when the PR carries the `ios-ci` label AND
-  #   scripts/ci/ios-gate.sh says iOS inputs changed (and no earlier pass
-  #   exists for the same fingerprint). Adding `ios-ci` to an already-open PR
-  #   triggers ios-label.yml immediately (mirroring windows-label.yml).
-  # - workflow_dispatch: runs only when `inputs.run_ios` is true.
-  # - push to main: skips here (use ios-main.yml workflow_dispatch on demand).
-  #
-  # test-ios always RUNS (ci-pass treats "skipped" as failure), but when
-  # ios-gate says no it exits success at once on Ubuntu without touching a
-  # macOS runner.
-  ios-gate:
-    runs-on: ubuntu-latest
-    outputs:
-      run: ${{ steps.decide.outputs.run }}
-      pass-key: ${{ steps.fingerprint.outputs.key }}
-    steps:
-      - name: Check whether iOS CI is opted in
-        id: opt_in
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          HAS_IOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ios-ci') }}
-          INPUT_RUN_IOS: ${{ inputs.run_ios }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" && "$HAS_IOS_LABEL" == "true" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_RUN_IOS" == "true" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping iOS: opt-in only (add the ios-ci PR label or dispatch with run_ios=true)."
-          fi
-
-      - uses: actions/checkout@v7
-        if: steps.opt_in.outputs.enabled == 'true'
-        with:
-          # Depth 2 keeps the PR merge commit's parents available, so the
-          # gate can diff the merge against its base parent.
-          fetch-depth: 2
-          persist-credentials: false
-
-      - name: Decide whether iOS is affected
-        id: gate
-        if: steps.opt_in.outputs.enabled == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          scripts/ci/ios-gate.sh >> "$GITHUB_OUTPUT"
-
-      - name: Fingerprint the iOS inputs
-        id: fingerprint
-        if: steps.opt_in.outputs.enabled == 'true' && steps.gate.outputs.run == 'true' && github.event_name == 'pull_request'
-        run: echo "key=ios-pass-v1-$(scripts/ci/ios-gate.sh --fingerprint)" >> "$GITHUB_OUTPUT"
-
-      - name: Look for an earlier pass with the same iOS inputs
-        id: earlier-pass
-        if: steps.fingerprint.outputs.key != ''
-        uses: actions/cache/restore@v6
-        with:
-          path: .ios-pass
-          key: ${{ steps.fingerprint.outputs.key }}
-          lookup-only: true
-
-      - name: Decide
-        id: decide
-        env:
-          ENABLED: ${{ steps.opt_in.outputs.enabled }}
-          AFFECTED: ${{ steps.gate.outputs.run }}
-          EARLIER_PASS: ${{ steps.earlier-pass.outputs.cache-hit }}
-        run: |
-          if [[ "$ENABLED" != "true" ]]; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          elif [[ "$AFFECTED" == "true" && "$EARLIER_PASS" == "true" ]]; then
-            echo "Skipping iOS: an earlier run of this pull request passed test-ios with the same iOS inputs."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=$AFFECTED" >> "$GITHUB_OUTPUT"
-          fi
-
-  test-ios:
-    needs: ios-gate
-    # Skipped iOS work still reports success here (ci-pass treats "skipped" as
-    # failure), but on a cheap Ubuntu runner instead of a macOS one.
-    runs-on: ${{ needs.ios-gate.outputs.run == 'true' && 'xcode-27' || 'ubuntu-latest' }}
-    timeout-minutes: 60
-    steps:
-      - name: iOS not affected
-        if: needs.ios-gate.outputs.run != 'true'
-        run: echo "ios-gate decided this run does not build iOS; its log says why."
-
-      - uses: actions/checkout@v7
-        if: needs.ios-gate.outputs.run == 'true'
-        with:
-          # xcodebuild executes PR-controlled build phases; it never needs
-          # authenticated git, so don't leave the token in .git/config.
-          persist-credentials: false
-
-      # A pull request restores main's caches and saves none.
-      - name: Build and test
-        if: needs.ios-gate.outputs.run == 'true'
-        uses: ./.github/actions/ios-build-test
-
-      # Record the pass for this pull request's later runs (see ios-gate).
-      - name: Record the pass
-        if: needs.ios-gate.outputs.run == 'true' && needs.ios-gate.outputs.pass-key != ''
-        shell: bash
-        run: mkdir -p .ios-pass && echo "$GITHUB_SHA" > .ios-pass/sha
-      - name: Save the pass
-        if: needs.ios-gate.outputs.run == 'true' && needs.ios-gate.outputs.pass-key != ''
-        uses: actions/cache/save@v6
-        with:
-          path: .ios-pass
-          key: ${{ needs.ios-gate.outputs.pass-key }}
-
   # ── Gate: all jobs must pass ──────────────────────────────────────────
   ci-pass:
     if: always()
@@ -1189,7 +1061,6 @@ jobs:
       - native-helpers-gate
       - native-helpers
       - windows-foundation
-      - test-ios
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs passed
