@@ -124,6 +124,8 @@ export type PrWatchChange =
 /** What the agent was last told, plus the news Ship is still holding. */
 export type PrWatchState = {
   headSha: string | null;
+  /** The PR row's head when the checks last named a newer one: the row had not caught up with a push. */
+  staleRowHeadSha?: string | null;
   /**
    * When a head pushed after the watch began was first seen; Ship's review-bot
    * grace counts from here. Null for the head the watch started on: its bots
@@ -664,7 +666,7 @@ export function evaluatePrWatch(args: {
 
   return {
     changes,
-    incomplete: args.checks === null || args.remarks === null || unverified.length > 0,
+    incomplete: !checksComplete || args.remarks === null || unverified.length > 0,
     next: {
       headSha,
       headSeenAt,

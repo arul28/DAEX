@@ -7010,7 +7010,7 @@ export function createPrService({
     return { state: combined.state, statuses: [...combined.statuses] };
   };
 
-  /** Every page: GitHub lists the newest first, so on a big head an early failure is on a later page. */
+  /** Every page: in practice GitHub lists the newest first, so on a big head an early failure is on a later page. */
   const fetchCheckRuns = async (repo: GitHubRepoRef, sha: string): Promise<any[]> => {
     const runs = await readCache.shared(repo, `checkRuns:${sha}`, () => fetchAllPages<any>({
       path: `/repos/${repo.owner}/${repo.name}/commits/${sha}/check-runs`,

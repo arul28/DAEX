@@ -125,8 +125,8 @@ const parsedMs = (iso: string | null | undefined): number | null => {
 
 /**
  * When a pass next has news to give that no PR change brings, from the
- * watch's state alone: the no-CI warning (only while the rollup has not
- * settled on passing or failing, as `evaluatePrWatch` requires) and Ship's
+ * watch's state alone: the no-CI warning (never after a pass, and only while
+ * the rollup says neither, as `evaluatePrWatch` requires) and Ship's
  * review-bot grace while it holds news.
  */
 function prWatchStateDeadlineAt(
@@ -139,7 +139,7 @@ function prWatchStateDeadlineAt(
   const deadlines: number[] = [];
   const noChecksSince = parsedMs(state.noChecksSince);
   if (
-    noChecksSince !== null && !state.checksSeen && !state.noChecksTold
+    noChecksSince !== null && !state.passed && !state.checksSeen && !state.noChecksTold
     && pr.checksStatus !== "passing" && pr.checksStatus !== "failing"
   ) {
     deadlines.push(noChecksSince + PR_WATCH_NO_CHECKS_GRACE_MS);
@@ -160,8 +160,6 @@ type WatchMemory = {
   lastDetailAtMs: number;
   lastPrUpdatedAt: string | null;
   lastHeadSha: string | null;
-  /** The row's head while the checks named another: the row had not caught up with a push. */
-  staleRowHeadSha: string | null;
   deliveryFailures: number;
   /** Since when GitHub left every pass with the chat idle incomplete; null after a full one. */
   incompleteSinceMs: number | null;
@@ -416,7 +414,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
 
   const memoryOf = (record: PrChatWatchRecord): WatchMemory => {
     const mem = memory.get(record.id)
-      ?? { lastDetailAtMs: 0, lastPrUpdatedAt: null, lastHeadSha: null, staleRowHeadSha: null, deliveryFailures: 0, incompleteSinceMs: null };
+      ?? { lastDetailAtMs: 0, lastPrUpdatedAt: null, lastHeadSha: null, deliveryFailures: 0, incompleteSinceMs: null };
     memory.set(record.id, mem);
     return mem;
   };
@@ -508,12 +506,14 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     mem.lastDetailAtMs = nowMs;
     mem.lastPrUpdatedAt = pr.updatedAt;
     mem.lastHeadSha = rowHeadSha;
-    if (headChecks?.headSha) mem.staleRowHeadSha = headChecks.headSha === rowHeadSha ? null : rowHeadSha;
 
     // The checks name the commit they ran on, and the PR row can lag it by a
     // push. With no checks read, a row known to lag is no reason to go back
     // from the commit the watch is on: its news would be told twice.
-    const rowLags = !terminal && rowHeadSha !== null && rowHeadSha === mem.staleRowHeadSha;
+    const staleRowHeadSha = headChecks?.headSha
+      ? (headChecks.headSha === rowHeadSha ? null : rowHeadSha)
+      : record.state.staleRowHeadSha ?? null;
+    const rowLags = !terminal && rowHeadSha !== null && rowHeadSha === staleRowHeadSha;
     const headSha = headChecks?.headSha ?? (rowLags ? record.state.headSha : null) ?? rowHeadSha;
     // What the row says counts only for the commit and the pass it was read in.
     const rowIsCurrent = rowRead && headSha === rowHeadSha;
@@ -571,6 +571,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       nowMs,
     });
 
+    evaluated.next.staleRowHeadSha = staleRowHeadSha;
     evaluated.next.inlineDigests = inlineDigests;
     evaluated.next.botSummaryDigests = comments !== null && headSha
       ? botSummaryDigests
@@ -724,7 +725,10 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     // A dispose during that await closes the store this pass reads next.
     if (disposed) return;
     if (pauseUntil > now()) {
-      await Promise.all(allActive.filter((record) => record.state.held.length > 0).map(noteSkippedPass));
+      // Only these wait for a pass; the account server watches the rest for a resting computer.
+      await Promise.all(allActive
+        .filter((record) => record.state.held.length > 0 || (isUnmappedPrId(record.prId) && !unmappedPrs.has(record.prId)))
+        .map(noteSkippedPass));
       return;
     }
     const { prIds } = options;
@@ -890,13 +894,13 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         if (pr.state === "merged" || pr.state === "closed") {
           // Still live on a merged or closed PR: its last wake has not been delivered.
           at = retryAt;
-        } else if (pr.headSha && pr.headSha !== record.state.headSha && pr.headSha !== mem?.lastHeadSha) {
+        } else if (!waitOver && pr.headSha && pr.headSha !== record.state.headSha && pr.headSha !== mem?.lastHeadSha) {
           at = retryAt;
         } else if (incompleteForMs !== null && !waitOver) {
           // The next pass may have news once GitHub answers. The account server doesn't know of it.
           at = retryAt;
         } else {
-          // Past the wait, a deadline already missed would hold the computer awake for as long as GitHub is down.
+          // Past the wait, a deadline already missed gives no more time.
           at = prWatchStateDeadlineAt(record, pr, nowMs, waitOver ? Math.max(minAt ?? nowMs, nowMs) : minAt);
         }
         if (at !== null && (minAt == null || at >= minAt) && (soonest === null || at < soonest)) soonest = at;
