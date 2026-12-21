@@ -1,0 +1,382 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { adeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
+import { BRAND } from "../../../shared/brand";
+import { checkProjectFolderName } from "../../../shared/projectFolderName";
+import type { CreateProjectInput, CreateProjectResult } from "../../../shared/types";
+import { useAccountStatus } from "../../lib/account";
+import { extractError } from "../../lib/format";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import {
+  createHostedProject,
+  getDefaultProjectsFolder,
+  localComputerNoun,
+  repoSlugFromProjectName,
+  validateGithubOwner,
+  validateGithubRepoName,
+} from "../../lib/projectActions";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { noteAccountProjectChange } from "../../state/accountProjectListClient";
+import { useAppStore } from "../../state/appStore";
+
+export type ProjectCreationVisibility = "private" | "public";
+
+export type UseProjectCreationArgs = {
+  /** Machine target id when creating on a remote computer, or null for this desktop / web. */
+  targetId?: string | null;
+  machineName?: string;
+  unavailableReason?: string | null;
+  getDefaultParentDir?: () => Promise<string>;
+  createProject?: (input: CreateProjectInput) => Promise<CreateProjectResult & { projectId?: string }>;
+  onCreated: (result: CreateProjectResult & { displayName: string; projectId?: string }) => Promise<void> | void;
+  onBusyChange?: (busy: boolean) => void;
+};
+
+function joinParentAndName(parentDir: string, name: string): string {
+  const cleanParent = parentDir.replace(/[\\/]+$/, "");
+  if (!cleanParent) return name;
+  const separator = cleanParent.includes("\\") ? "\\" : "/";
+  return `${cleanParent}${separator}${name}`;
+}
+
+export function useProjectCreation({
+  targetId = null,
+  unavailableReason = null,
+  getDefaultParentDir,
+  createProject,
+  onCreated,
+  onBusyChange,
+}: UseProjectCreationArgs) {
+  const webMode = isWebClientMode();
+  const { status: accountStatus, loading: accountLoading } = useAccountStatus();
+  const githubApp = useGithubAccountApp();
+
+  const [name, setName] = useState("");
+  const [customRepoSlug, setCustomRepoSlug] = useState<string | null>(null);
+  const [editingSlug, setEditingSlug] = useState(false);
+
+  // Publish to GitHub defaults ON when GitHub is connected, OFF when disconnected,
+  // resolved once per draft so late refreshes never flip a user-touched choice.
+  const [publishToGithub, setPublishToGithubState] = useState(false);
+  const publishTouchedRef = useRef(false);
+  const publishInitializedRef = useRef(false);
+  const [githubStatusChecked, setGithubStatusChecked] = useState(false);
+  const [githubWriteLogin, setGithubWriteLogin] = useState<string | null>(null);
+  const [githubConnected, setGithubConnected] = useState(false);
+  const [owner, setOwner] = useState("");
+  const [visibility, setVisibility] = useState<ProjectCreationVisibility>("private");
+
+  // Desktop-only: keep strictly local until published. Signed-out desktop locks ON.
+  const desktopSignedOut = !webMode && !accountLoading && !accountStatus.signedIn;
+  const [keepLocalOnlyState, setKeepLocalOnlyState] = useState(false);
+  const keepLocalOnly = !webMode && !publishToGithub && (desktopSignedOut || keepLocalOnlyState);
+
+  const [parentDir, setParentDir] = useState("");
+  const [parentDirLoading, setParentDirLoading] = useState(!webMode);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
+  const [pendingConnectPublish, setPendingConnectPublish] = useState(false);
+
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+  useEffect(() => {
+    onBusyChangeRef.current?.(pending);
+  }, [pending]);
+  useEffect(() => () => onBusyChangeRef.current?.(false), []);
+
+  // Load default parent folder for Desktop / remote machine creation.
+  const loadDefaultParentRef = useRef(getDefaultParentDir);
+  loadDefaultParentRef.current = getDefaultParentDir;
+  useEffect(() => {
+    if (webMode && !targetId) {
+      setParentDirLoading(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setParentDirLoading(true);
+    const read = async () => {
+      const fromSetting = await getDefaultProjectsFolder(targetId);
+      if (fromSetting) return fromSetting;
+      const fallbackFn = loadDefaultParentRef.current ?? window.ade?.project?.getDefaultParentDir;
+      if (typeof fallbackFn === "function") {
+        return fallbackFn().catch(() => "");
+      }
+      return "";
+    };
+    void read()
+      .then((dir) => {
+        if (!cancelled && dir) setParentDir(dir);
+      })
+      .finally(() => {
+        if (!cancelled) setParentDirLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetId, webMode]);
+
+  // Probe GitHub connection once per draft to set the default toggle & owner login.
+  const githubAppLogin = githubApp.status?.githubLogin ?? null;
+  useEffect(() => {
+    let cancelled = false;
+    const probe = async () => {
+      let connected = githubApp.connected;
+      let login: string | null = githubAppLogin;
+      if (typeof window.ade?.github?.getStatus === "function") {
+        try {
+          const status = await window.ade.github.getStatus();
+          if (status?.connected) {
+            connected = true;
+            login = status.writeUserLogin || status.userLogin || login;
+          }
+        } catch {
+          // Keep account-app fact on failure.
+        }
+      }
+      if (cancelled) return;
+      setGithubConnected(connected);
+      setGithubWriteLogin(login);
+      if (login) {
+        setOwner((current) => current || login || "");
+      }
+      setGithubStatusChecked(true);
+      if (!publishInitializedRef.current && !publishTouchedRef.current) {
+        publishInitializedRef.current = true;
+        setPublishToGithubState(connected);
+      }
+      if (connected && pendingConnectPublish) {
+        setPendingConnectPublish(false);
+        publishTouchedRef.current = true;
+        setPublishToGithubState(true);
+        setKeepLocalOnlyState(false);
+      }
+    };
+    void probe();
+    const unsub = window.ade?.github?.onStatusChanged?.(() => void probe());
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+  }, [githubApp.connected, githubAppLogin, pendingConnectPublish]);
+
+  const setPublishToGithub = useCallback((next: boolean) => {
+    publishTouchedRef.current = true;
+    if (next && !githubConnected) {
+      setPendingConnectPublish(true);
+      connectGithubForCloud("repo_picker");
+      return;
+    }
+    setPublishToGithubState(next);
+    if (next) setKeepLocalOnlyState(false);
+  }, [githubConnected]);
+
+  const handleConnectGithub = useCallback(() => {
+    setPendingConnectPublish(true);
+    connectGithubForCloud("repo_picker");
+  }, []);
+
+  const setKeepLocalOnly = useCallback((next: boolean) => {
+    if (desktopSignedOut) return;
+    setKeepLocalOnlyState(next);
+  }, [desktopSignedOut]);
+
+  const trimmedName = name.trim();
+  const folderCheck = useMemo(() => checkProjectFolderName(trimmedName), [trimmedName]);
+  const derivedSlug = useMemo(() => repoSlugFromProjectName(trimmedName), [trimmedName]);
+  const repoSlug = (customRepoSlug ?? derivedSlug).trim();
+  const repoSlugDiffers = Boolean(trimmedName && repoSlug && repoSlug !== trimmedName);
+
+  const nameError = useMemo(() => {
+    if (!trimmedName) return "Enter a project name.";
+    if (!folderCheck.ok) return folderCheck.problem;
+    return null;
+  }, [folderCheck, trimmedName]);
+
+  const repoNameError = useMemo(() => {
+    if (!publishToGithub) return null;
+    return validateGithubRepoName(repoSlug);
+  }, [publishToGithub, repoSlug]);
+
+  const ownerError = useMemo(() => {
+    if (!publishToGithub) return null;
+    const effectiveOwner = owner.trim() || githubWriteLogin || "";
+    if (!effectiveOwner) return null;
+    return validateGithubOwner(effectiveOwner);
+  }, [githubWriteLogin, owner, publishToGithub]);
+
+  const previewPath = useMemo(() => {
+    if (webMode && !targetId) return "";
+    if (!parentDir) return trimmedName;
+    return trimmedName ? joinParentAndName(parentDir, trimmedName) : parentDir;
+  }, [parentDir, targetId, trimmedName, webMode]);
+
+  const storageHelperText = useMemo(() => {
+    if (publishToGithub) {
+      return visibility === "public"
+        ? "Anyone can see this project and its history."
+        : "Only people you give access to can see this repository.";
+    }
+    if (keepLocalOnly) {
+      return `Code stays on this ${localComputerNoun()} only. Nothing is uploaded until you publish to GitHub.`;
+    }
+    return `Synced privately across your ${BRAND.NAME} devices. Publish to GitHub anytime.`;
+  }, [keepLocalOnly, publishToGithub, visibility]);
+
+  const canSubmit = !pending
+    && !unavailableReason
+    && !nameError
+    && !repoNameError
+    && !ownerError
+    && (webMode || !parentDirLoading);
+
+  const submitLabel = pending
+    ? "Creating..."
+    : publishToGithub && visibility === "public"
+      ? "Create public repository"
+      : "Create project";
+
+  const submit = useCallback(async () => {
+    setSubmitAttempted(true);
+    if (!canSubmit) return;
+    setPending(true);
+    setError(null);
+    try {
+      // Web (no local folder required): create hosted project on account directory.
+      if (webMode && !targetId) {
+        const created = await createHostedProject({
+          name: trimmedName,
+          initialSeed: true,
+        });
+        noteAccountProjectChange({ added: created.project });
+        const store = useAppStore.getState();
+        const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, {
+          accountProjectId: created.project.id,
+          displayName: created.project.name || trimmedName,
+          gitOriginUrl: created.remoteUrl,
+          iconDataUrl: null,
+        });
+        await store.openAdeCloudProject(requested);
+        const cloudBinding = adeCloudBinding(requested);
+        if (publishToGithub && typeof window.ade?.github?.publishCurrentProject === "function") {
+          const effectiveOwner = owner.trim() || githubWriteLogin || undefined;
+          await window.ade.github.publishCurrentProject({
+            name: repoSlug || trimmedName,
+            ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+            isPrivate: visibility === "private",
+          }, cloudBinding);
+        }
+        await onCreated({
+          rootPath: cloudBinding.rootPath,
+          displayName: created.project.name || trimmedName,
+          projectId: created.project.id,
+        });
+        return;
+      }
+
+      // Desktop (or remote machine target): optionally provision private synced remote first.
+      let daexRemoteUrl: string | undefined;
+      if (!publishToGithub && !keepLocalOnly && !desktopSignedOut) {
+        try {
+          const hosted = await createHostedProject({
+            name: trimmedName,
+            initialSeed: false,
+          });
+          noteAccountProjectChange({ added: hosted.project });
+          daexRemoteUrl = hosted.remoteUrl;
+        } catch {
+          // Account registration retryable later; never discard the created local project.
+        }
+      }
+
+      const createLocal = createProject ?? window.ade.project.createLocal;
+      const effectiveParent = parentDir.trim()
+        || (await getDefaultProjectsFolder(targetId))
+        || (await window.ade.project.getDefaultParentDir().catch(() => ""));
+      if (!effectiveParent) {
+        setError("Choose a folder for the new project.");
+        return;
+      }
+      const createdLocal = await createLocal({
+        name: trimmedName,
+        parentDir: effectiveParent,
+        initialCommit: true,
+        ...(daexRemoteUrl ? { daexRemoteUrl } : {}),
+      });
+      const createdResult = { ...createdLocal, displayName: trimmedName };
+
+      if (publishToGithub && typeof window.ade?.github?.publishCurrentProject === "function") {
+        // Open project so publishCurrentProject binds to the new folder, then create on GitHub.
+        await onCreated(createdResult);
+        const activeBinding = useAppStore.getState().projectBinding;
+        if (activeBinding) {
+          const effectiveOwner = owner.trim() || githubWriteLogin || undefined;
+          await window.ade.github.publishCurrentProject({
+            name: repoSlug || trimmedName,
+            ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+            isPrivate: visibility === "private",
+          }, activeBinding);
+        }
+        return;
+      }
+
+      await onCreated(createdResult);
+    } catch (cause) {
+      setError(extractError(cause) || `${BRAND.NAME} couldn't create the project.`);
+    } finally {
+      setPending(false);
+    }
+  }, [
+    canSubmit,
+    createProject,
+    desktopSignedOut,
+    githubWriteLogin,
+    keepLocalOnly,
+    onCreated,
+    owner,
+    parentDir,
+    publishToGithub,
+    repoSlug,
+    targetId,
+    trimmedName,
+    visibility,
+    webMode,
+  ]);
+
+  return {
+    webMode,
+    name,
+    setName,
+    repoSlug,
+    setCustomRepoSlug,
+    editingSlug,
+    setEditingSlug,
+    repoSlugDiffers,
+    publishToGithub,
+    setPublishToGithub,
+    githubStatusChecked,
+    githubConnected,
+    githubWriteLogin,
+    handleConnectGithub,
+    owner,
+    setOwner,
+    visibility,
+    setVisibility,
+    keepLocalOnly,
+    setKeepLocalOnly,
+    desktopSignedOut,
+    parentDir,
+    setParentDir,
+    parentDirLoading,
+    previewPath,
+    storageHelperText,
+    nameError: submitAttempted ? nameError : null,
+    repoNameError: submitAttempted ? repoNameError : null,
+    ownerError: submitAttempted ? ownerError : null,
+    error,
+    pending,
+    canSubmit,
+    submitLabel,
+    submit,
+  };
+}

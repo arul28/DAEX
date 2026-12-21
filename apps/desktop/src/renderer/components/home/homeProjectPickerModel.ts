@@ -51,10 +51,36 @@ export type HomePickerPersonalItem = {
   id: "personal";
 };
 
+export type HomePickerNewItem = {
+  kind: "new";
+  id: "new";
+  /** Optional explicit project name; blank means name automatically from the first prompt. */
+  name: string;
+  /** Whether to publish directly to GitHub on creation. */
+  publishToGithub: boolean;
+  /** Desktop-only: keep files only on this computer until published. */
+  keepLocalOnly: boolean;
+  /** Selected GitHub owner when `publishToGithub` is true. */
+  owner?: string | null;
+  /** Repository visibility when `publishToGithub` is true (always defaults private). */
+  visibility?: "private" | "public";
+};
+
+export const DEFAULT_HOME_NEW_PROJECT_SELECTION: HomePickerNewItem = {
+  kind: "new",
+  id: "new",
+  name: "",
+  publishToGithub: false,
+  keepLocalOnly: false,
+  owner: null,
+  visibility: "private",
+};
+
 export type HomePickerSelection =
   | HomePickerProjectItem
   | HomePickerLocalFolderItem
-  | HomePickerPersonalItem;
+  | HomePickerPersonalItem
+  | HomePickerNewItem;
 
 export type HomeProjectPickerGroups = {
   machineItems: HomePickerProjectItem[];
@@ -94,7 +120,8 @@ export function homeProjectPicksFor(
     if (location !== row.group.primary) addCopy(location.summary, location.reachable);
   }
   const gitOriginUrl = row.rp.gitOriginUrl ?? row.rp.remote?.gitOriginUrl;
-  if (row.kind === "account" && gitOriginUrl) {
+  const isLocalOnlyAccountRow = !gitOriginUrl || gitOriginUrl.startsWith("local:");
+  if (row.kind === "account" && !isLocalOnlyAccountRow) {
     const binding = adeCloudBinding({
       accountProjectId: row.key,
       displayName: row.group.displayName,
@@ -229,8 +256,8 @@ export function sameProjectRow(a: HomePickerSelection | null, b: HomePickerSelec
   return leftRepo != null && leftRepo === githubIdentityOf(b);
 }
 
-export function homePickerPlaceholder(args: { webMode: boolean; hasOwnComputer: boolean }): string {
-  return args.webMode && !args.hasOwnComputer ? "Pick a GitHub repo" : "Pick a project";
+export function homePickerPlaceholder(_args?: { webMode: boolean; hasOwnComputer: boolean }): string {
+  return "Pick a project";
 }
 
 export function canShowNoProjectOption(args: { webMode: boolean; hasOnlineWebMachine: boolean }): boolean {

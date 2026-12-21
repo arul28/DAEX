@@ -74,6 +74,8 @@ export function buildAccountCloudDraftStart(input: {
   sizeChoice: "default" | "picked";
   /** `mac` only when the person picked a Mac for this start. */
   os?: "linux" | "mac";
+  /** Checkout mode ("primary" for Main checkout or "new-lane"). */
+  checkoutMode?: "primary" | "new-lane";
 }): StartAccountCloudChat {
   const { create, message } = input.chat;
   const { instanceId: _instanceId, presetId: _presetId, presetSnapshot: _presetSnapshot, credentialId: _credentialId, ...portable } = create;
@@ -104,6 +106,7 @@ export function buildAccountCloudDraftStart(input: {
     ...(isCloudTierId(input.sizeId) ? { sizeId: input.sizeId } : {}),
     sizeChoice: input.sizeChoice,
     ...(input.os === "mac" ? { os: "mac" as const } : {}),
+    ...(input.checkoutMode ? { checkoutMode: input.checkoutMode } : {}),
     lane: cloudLaunchLaneFields(input.laneName, input.laneConfig),
     launch,
   };

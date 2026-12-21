@@ -11,6 +11,7 @@ import type { PublishProjectResult } from "../../../shared/types";
 import { extractCodeFromMessage, parseCodedErrorMessage } from "../../lib/codedError";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { extractError } from "../../lib/format";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus";
 import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY } from "../../../shared/types";
@@ -22,7 +23,6 @@ import "./PublishToGitHubDialog.css";
 import { useOnlineCopyPins } from "../../state/repositoryScope";
 import { BRAND } from "../../../shared/brand";
 import { githubStatusHasWriteCredential } from "../../lib/githubIntegrationStatus";
-import { showToast } from "../app/toast/toastStore";
 
 const GITHUB_CLASSIC_TOKEN_NEW_URL =
   `https://github.com/settings/tokens/new?description=${BRAND.NAME}%20desktop%20PR%20workflows&scopes=repo,workflow`;
@@ -37,7 +37,7 @@ export type PublishToGitHubDialogProps = {
   copyToNames?: readonly string[];
 };
 
-type PublishError = { code: string; message: string };
+type PublishError = { code: string; message: string; manageUrl?: string | null };
 type TokenError = { message: string; kind: NoticeKind };
 
 type NameValidation = { ok: true } | { ok: false; reason: string };
@@ -132,7 +132,6 @@ export function PublishToGitHubDialog({
   onOpenChange,
   defaultRepoName,
   onPublished,
-  copyToNames = [],
 }: PublishToGitHubDialogProps) {
   // Publish is offered for a project with no GitHub remote, which has one
   // copy: the tab's. Every call goes to that copy's machine.
@@ -225,6 +224,20 @@ export function PublishToGitHubDialog({
           .catch(() => null);
         if (status) setStoreUnreadable(status.credentialStoreUnreadable === true);
         setConnectMode(true);
+      } else if (code === "github_app_repo_create_needs_approval") {
+        const rawErr = err as { manageUrl?: unknown; detail?: { manageUrl?: unknown } } | null;
+        const rawManageUrl = typeof rawErr?.manageUrl === "string"
+          ? rawErr.manageUrl
+          : typeof rawErr?.detail?.manageUrl === "string"
+            ? rawErr.detail.manageUrl
+            : null;
+        const parsedMsg = parseCodedErrorMessage(err).message || "";
+        const urlInMsg = /https:\/\/github\.com\/[^\s)]+/i.exec(parsedMsg)?.[0] ?? null;
+        setError({
+          code,
+          message: "Approve repository creation on GitHub",
+          manageUrl: rawManageUrl ?? urlInMsg ?? "https://github.com/settings/installations",
+        });
       } else if (code === "github_app_cannot_create_repo") {
         setError({
           code,
@@ -288,21 +301,20 @@ export function PublishToGitHubDialog({
         return;
       }
       const writeSource = status.writeAuthSource ?? status.authSource;
-      const hasNonAppWrite = Boolean(
+      const hasRepoCreateWrite = Boolean(
         status.connected
-        && githubStatusHasWriteCredential(status)
         && writeSource !== "none"
         && writeSource !== "app"
-        && writeSource !== "account_app",
+        && (writeSource === "account_app" || githubStatusHasWriteCredential(status)),
       );
-      if (hasNonAppWrite) {
+      if (hasRepoCreateWrite) {
         const login = publishLogin(status);
         if (login) setOwner((current) => (current.trim() ? current : login));
         setConnectMode(false);
         return;
       }
       setTokenError({
-        message: "No GitHub CLI sign-in with write access found yet. Run gh auth login in a terminal, then check again.",
+        message: "No GitHub sign-in with repository creation access found yet. Connect GitHub, run gh auth login, or paste a token.",
         kind: "hint",
       });
     } catch (err) {
@@ -323,18 +335,9 @@ export function PublishToGitHubDialog({
     onOpenChange(false);
   }, [onOpenChange]);
 
-  // Closing before it published drops the copies that waited on it: say so,
-  // once, instead of letting them vanish.
   const closeUnpublished = useCallback((next: boolean) => {
-    if (!next && !success && copyToNames.length > 0) {
-      showToast({
-        tone: "info",
-        title: "Copies not made",
-        message: `Publish to GitHub to copy it to ${copyToNames.join(", ")}.`,
-      });
-    }
     onOpenChange(next);
-  }, [copyToNames, onOpenChange, success]);
+  }, [onOpenChange]);
 
   // The repair lives in the Connections panel, which is a header popover — this
   // modal has to get out of its way first.
@@ -414,8 +417,8 @@ export function PublishToGitHubDialog({
         detail: "Creating a new repository needs the GitHub CLI. Run gh auth login (repo and workflow scopes) on this computer, then check again.",
       },
       cli_or_pat: {
-        title: "Use the GitHub CLI or a token",
-        detail: "Creating a new repository needs the GitHub CLI or a personal access token. Run gh auth login on this computer, or paste a token below.",
+        title: "Connect GitHub to publish",
+        detail: `Connect ${BRAND.NAME} for GitHub for one-click publishing, or use the GitHub CLI (gh auth login) or a personal access token below.`,
       },
     }[connectView];
     const notConnectedBanner = (
@@ -455,11 +458,17 @@ export function PublishToGitHubDialog({
     } else {
       actions = [
         {
-          label: "Save token",
+          label: tokenDraft.trim().length > 0 ? "Save token" : "Connect GitHub",
           variant: "solid",
-          icon: <Key size={12} weight="bold" />,
-          onClick: () => void handleSaveToken(),
-          disabled: tokenDraft.trim().length === 0 || checkingGh,
+          icon: tokenDraft.trim().length > 0 ? <Key size={12} weight="bold" /> : <GithubLogo size={13} weight="fill" />,
+          onClick: () => {
+            if (tokenDraft.trim().length > 0) {
+              void handleSaveToken();
+            } else {
+              connectGithubForCloud("repo_picker");
+            }
+          },
+          disabled: checkingGh,
           busy: tokenSaving,
         },
         {
@@ -481,7 +490,7 @@ export function PublishToGitHubDialog({
         open={open}
         onOpenChange={closeUnpublished}
         title="Connect GitHub"
-        description="Creating a new repository needs the GitHub CLI or a personal access token."
+        description="Connect GitHub, use the GitHub CLI, or paste a personal access token."
         icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
         size="md"
         focusKey="connect"
@@ -563,9 +572,7 @@ export function PublishToGitHubDialog({
       open={open}
       onOpenChange={closeUnpublished}
       title="Publish to GitHub"
-      description={copyToNames.length > 0
-        ? `Push it to GitHub so ${copyToNames.join(", ")} can get a copy.`
-        : "Create a repository and push this project to it."}
+      description="All committed branches and tags will be published. Your chats and lanes stay here."
       icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
       size="md"
       focusKey="form"
@@ -574,7 +581,7 @@ export function PublishToGitHubDialog({
       actions={[
         {
           // A stable label keeps the button (keyed on it) in place; `busy` shows progress.
-          label: "Publish",
+          label: isPrivate ? "Publish to GitHub" : "Publish publicly",
           variant: "solid",
           onClick: () => void handleSubmit(),
           disabled: !canSubmit && !pending,
@@ -704,7 +711,38 @@ export function PublishToGitHubDialog({
             }}
           />
         ) : null}
-        {error?.code === "github_app_cannot_create_repo" ? (
+        {error?.code === "github_app_repo_create_needs_approval" ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "publish-github-app-needs-approval",
+              tone: "info",
+              report: false,
+              title: "Approve repository creation on GitHub",
+              detail: `Grant repository creation permission to ${BRAND.NAME} for GitHub, then click Check again, or use the gh CLI or a personal access token.`,
+              actions: [
+                {
+                  label: "Approve on GitHub",
+                  variant: "primary",
+                  href: error.manageUrl || "https://github.com/settings/installations",
+                },
+                {
+                  label: "Check again",
+                  variant: "secondary",
+                  onClick: () => void handleSubmit(),
+                },
+                {
+                  label: githubCliOnly ? "Use GitHub CLI" : "Use gh CLI or token",
+                  variant: "secondary",
+                  onClick: () => {
+                    setError(null);
+                    setConnectMode(true);
+                  },
+                },
+              ],
+            }}
+          />
+        ) : error?.code === "github_app_cannot_create_repo" ? (
           <Banner
             layout="inline"
             model={{

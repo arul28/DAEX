@@ -57,6 +57,22 @@ export function githubDisconnectedStatus(): GitHubStatus {
   };
 }
 
+/**
+ * Fallback returned when the web bridge is slow or unreachable: carries
+ * `repo: null` and a network authFailure so UI surfaces treat GitHub status as
+ * unknown rather than flashing disconnected nags.
+ */
+export function githubUnknownStatus(): GitHubStatus {
+  return {
+    ...githubDisconnectedStatus(),
+    authFailure: {
+      kind: "network",
+      message: "GitHub status is still loading.",
+      retryAt: null,
+    },
+  };
+}
+
 /** The `window.ade.github` namespace as the web client implements it. */
 export function createGithubNamespace(deps: {
   call: <T>(action: string, args: unknown, fallback: T | (() => T | Promise<T>), idempotent?: boolean) => Promise<T>;
@@ -64,7 +80,7 @@ export function createGithubNamespace(deps: {
 }): Record<string, unknown> {
   const { call } = deps;
   return {
-    getStatus: (opts?: unknown) => call("github.getStatus", opts, githubDisconnectedStatus()),
+    getStatus: (opts?: unknown) => call("github.getStatus", opts, githubUnknownStatus()),
     getRemoteStatus: (opts?: unknown) => call("github.getRemoteStatus", opts, { repo: null, hasOrigin: false }),
     setToken: async () => githubDisconnectedStatus(),
     clearToken: async () => githubDisconnectedStatus(),

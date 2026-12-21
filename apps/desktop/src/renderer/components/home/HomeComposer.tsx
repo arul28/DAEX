@@ -47,6 +47,13 @@ import { buildChatAppearanceRootStyle, ChatChromeTintContext } from "../chat/cha
 import { chatAccentForRenderedChat, chatSurfaceVars } from "../chat/chatSurfaceTheme";
 import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { DraftMachinePicker, type DraftMachineOption } from "../chat/DraftMachinePicker";
+import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
+import { cloudCatalogOf, cloudHoursLeftMilli } from "../../../shared/adeCloud";
+import { cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudUnitWords } from "../../../shared/cloudUnitWords";
+import { cloudAdsViewOf, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
+import { cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac";
+import { localComputerNoun } from "../../lib/projectActions";
 import { SceneFrost } from "../../scene/SceneFrost";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
@@ -107,9 +114,11 @@ function laneChoiceKey(choice: HomeLaneChoice): string {
   return typeof choice === "string" ? choice : `lane:${choice.laneId}`;
 }
 
-function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLanes, disabled, onChange }: {
+function LanePicker({ value, cloud, allowPrimaryOnCloud = false, lanes, lanesLoading, lanesFailed, onRetryLanes, disabled, onChange }: {
   value: HomeLaneChoice;
   cloud: boolean;
+  /** True when Cloud supports Main checkout (e.g. brand-new project). */
+  allowPrimaryOnCloud?: boolean;
   /** The project's other lanes on the chosen computer, newest first. */
   lanes: readonly LaneSummary[];
   /** The lanes are being read (a first read or a retry). */
@@ -121,17 +130,17 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
   onChange: (value: HomeLaneChoice) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const showPrimary = !cloud || allowPrimaryOnCloud;
   const baseOptions: Array<{ value: HomeLaneChoice; label: string; detail: string | null; icon: typeof GitFork; color?: string | null }> = [
-    { value: "new-lane", label: "New lane", detail: "New branch and worktree", icon: GitFork },
-    // On DAEX Cloud every chat runs in its own lane; hide Primary there.
-    ...(cloud
-      ? []
-      : [{
+    ...(showPrimary
+      ? [{
           value: "primary" as HomeLaneChoice,
           label: PRIMARY_LANE_DISPLAY_NAME,
-          detail: "The project's current checkout",
+          detail: "The project's main checkout",
           icon: GitBranch,
-        }]),
+        }]
+      : []),
+    { value: "new-lane", label: "New lane", detail: "New branch and worktree", icon: GitFork },
   ];
   const laneOptions: typeof baseOptions = lanes.map((lane) => {
     const branch = lane.branchRef.replace(/^refs\/heads\//, "");
@@ -150,17 +159,16 @@ function LanePicker({ value, cloud, lanes, lanesLoading, lanesFailed, onRetryLan
   const selectedKey = laneChoiceKey(value);
   const current = options.find((option) => laneChoiceKey(option.value) === selectedKey) ?? options[0];
   const Icon = current.icon;
-  // Progressive disclosure: on Cloud with no existing lanes, there is only one
-  // valid choice ("New lane"). Show a calm self-explanatory chip instead of a
-  // single-option dropdown.
-  if (cloud && lanes.length === 0 && !lanesLoading && !lanesFailed) {
+  // Progressive disclosure: on Cloud with no existing lanes and primary disallowed,
+  // show a calm chip instead of a single-option dropdown.
+  if (cloud && !allowPrimaryOnCloud && lanes.length === 0 && !lanesLoading && !lanesFailed) {
     return (
       <span
         className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 font-sans text-[11.5px] font-medium text-muted-fg"
         title="Each lane gets its own git branch and workspace"
       >
         <GitFork size={13} aria-hidden className="shrink-0 opacity-75" />
-        <span className="truncate">New lane · own branch</span>
+        <span className="truncate">New lane - own branch</span>
       </span>
     );
   }
@@ -243,19 +251,20 @@ function resolveHomeDefaultModel(args: {
   freeModels: CloudFreeModelsFacts | null | undefined;
   webMode: boolean;
   isCloudTarget: boolean;
+  preferFreeDefault?: boolean;
   /** The chosen computer's DAEX, when it is another one: an older one lacks the newest free model. */
   computerVersion: string | null;
 }): string {
-  const { seedModelId, recents, aiStatus, freeModels, webMode, isCloudTarget, computerVersion } = args;
+  const { seedModelId, recents, aiStatus, freeModels, webMode, isCloudTarget, preferFreeDefault = false, computerVersion } = args;
   // Until this computer's model status is read, there is no default: a
   // made-up one (the app's default) would show a model nobody signed in to,
-  // and send it. The box says "Loading models…" meanwhile.
+  // and send it. The box says "Loading models..." meanwhile.
   if (!aiStatus && !isCloudTarget) return "";
   const availableIds = aiStatus?.availableModelIds ?? [];
   const availableSet = availableIds.length > 0 ? new Set(availableIds) : null;
   const nothingSignedIn = aiStatus?.freeModels?.nothingSignedIn === true;
 
-  if (nothingSignedIn || (webMode && isCloudTarget && availableIds.length === 0)) {
+  if (preferFreeDefault || nothingSignedIn || (webMode && isCloudTarget && availableIds.length === 0)) {
     const daexFreeIds = ADE_FREE_DEFAULT_MODEL_IDS.filter((id) => computerRunsAdeFreeModel(id, computerVersion));
     const listedIds = [...new Set([...availableIds, ...daexFreeIds])];
     const cloudPick = cloudChatFreeDefaultModelId({ freeModels: freeModels ?? null, listedModelIds: listedIds });
@@ -267,8 +276,8 @@ function resolveHomeDefaultModel(args: {
       );
       if (localFree) return localFree;
     }
-    // The fallback free model only when it is listed; else Work's free-model draft picks.
-    return listedIds.includes(FREE_MODEL_FALLBACK_DEFAULT_ID) ? FREE_MODEL_FALLBACK_DEFAULT_ID : "";
+    if (listedIds.includes(FREE_MODEL_FALLBACK_DEFAULT_ID)) return FREE_MODEL_FALLBACK_DEFAULT_ID;
+    if (!preferFreeDefault) return "";
   }
 
   // The account's last launch: the model a new Work chat opens on.
@@ -414,7 +423,9 @@ export default function HomeComposer({
   // The destination whose model status could not be read after every try.
   const [aiStatusFailedScope, setAiStatusFailedScope] = useState<string | null>(null);
   const [machine, setMachine] = useState<HomeMachineChoice | null>(null);
-  const [laneChoice, setLaneChoice] = useState<HomeLaneChoice>("new-lane");
+  const [laneChoice, setLaneChoice] = useState<HomeLaneChoice>(() => (selected?.kind === "new" ? "primary" : "new-lane"));
+  const [cloudTierId, setCloudTierId] = useState<CloudTierId>("small");
+  const [cloudOs, setCloudOs] = useState<CloudComputerOs>("linux");
   const [modelChoice, setModelChoice] = useState<{
     id: string;
     options: ModelPickerSelection;
@@ -449,14 +460,27 @@ export default function HomeComposer({
   }, []);
 
   const picks = useMemo<HomeExecutionPick[]>(() => {
-    if (!selected || selected.kind === "personal") return [];
+    if (!selected || selected.kind === "personal" || selected.kind === "new") return [];
     if (selected.kind === "project") return selected.picks;
     return [{ kind: "local", rootPath: selected.rootPath, binding: localBindingFromRecent(selected) }];
   }, [selected]);
+  const isNewProject = selected?.kind === "new";
+  // When switching into a fresh New project intent, default to Main checkout and Small Linux.
+  const prevSelectedKindRef = useRef<HomePickerSelection["kind"] | null>(selected?.kind ?? null);
+  useEffect(() => {
+    const prev = prevSelectedKindRef.current;
+    prevSelectedKindRef.current = selected?.kind ?? null;
+    if (selected?.kind === "new" && prev !== "new") {
+      setLaneChoice("primary");
+      setCloudTierId("small");
+      setCloudOs("linux");
+    }
+  }, [selected?.kind]);
   const {
     cloudPickOfProject,
     projectOrigin,
     projectOnGithub,
+    projectOnDaex,
     syntheticCloudChosen,
     pick,
     isCloudTarget,
@@ -464,27 +488,36 @@ export default function HomeComposer({
     retryAccountAdd,
   } = useHomeCloudTarget({ selected, picks, machine, setMachine });
   const personal = selected?.kind === "personal";
+  const newProjectLocalChosen = isNewProject
+    && !webMode
+    && (selected.keepLocalOnly || (machine?.project === selected.id && machine.key === "home-new-local"));
+  const effectiveIsCloudTarget = isNewProject ? !newProjectLocalChosen : isCloudTarget;
   const pickKey = pick ? homePickKey(pick) : null;
   useEffect(() => {
     if (selected) setSendHint(null);
   }, [selected, pickKey]);
   const github = useGithubAccountApp();
   const githubCliOnly = useGithubConnectMode().mode === "cli_only";
-  const cloudCatalog = useCloudModelCatalog(isCloudTarget).catalog;
-  const cloudModels = useMemo(() => (isCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, isCloudTarget]);
+  const cloudCatalog = useCloudModelCatalog(effectiveIsCloudTarget).catalog;
+  const cloudModels = useMemo(() => (effectiveIsCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, effectiveIsCloudTarget]);
   const destinationBinding = pick?.binding ?? null;
   const destinationScopeKey = destinationBinding?.key ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
-  const computerVersion = useRemoteTargetVersion(!isCloudTarget && destinationBinding?.kind === "remote" ? destinationBinding.targetId : null);
+  const computerVersion = useRemoteTargetVersion(!effectiveIsCloudTarget && destinationBinding?.kind === "remote" ? destinationBinding.targetId : null);
   // Ignore status belonging to a previous destination while the new machine loads.
   const aiStatus = aiStatusEntry?.scopeKey === destinationScopeKey ? aiStatusEntry.status : null;
-  const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
+  const cloudAccount = useCloudAccount(!webMode || effectiveIsCloudTarget);
+  const availableCloudTiers = useMemo(() => cloudTiers(cloudCatalogOf(cloudAccount)), [cloudAccount]);
+  const cloudWords = useMemo(() => cloudUnitWords(cloudAccount), [cloudAccount]);
+  const cloudHoursLeft = useMemo(() => (cloudAccount ? cloudHoursLeftMilli(cloudAccount) : null), [cloudAccount]);
+  const cloudPriced = useMemo(() => (cloudAccount && cloudPricingOf(cloudAccount) ? { view: cloudAdsViewOf(cloudAccount) } : null), [cloudAccount]);
+  const cloudMacOffer = useMemo(() => (cloudAccount ? cloudMacOfferOf(cloudAccount) : null), [cloudAccount]);
   // DAEX Cloud picked while the account can't start a lane (most often a free
   // plan whose credits wait for GitHub): Work's own tray above the box, with
   // its one-click way out. The typed draft and files stay; Send unlocks once
   // the account reads again.
   const cloudNotice = useMemo(
-    () => (isCloudTarget ? adeCloudAccountBlock(cloudAccount, { newLane: true, personMessage: true }) : null),
-    [cloudAccount, isCloudTarget],
+    () => (effectiveIsCloudTarget ? adeCloudAccountBlock(cloudAccount, { newLane: true, sizeId: cloudTierId, personMessage: true, os: cloudOs }) : null),
+    [cloudAccount, cloudOs, cloudTierId, effectiveIsCloudTarget],
   );
 
   // The project's lanes on the chosen computer, for the lane menu. DAEX Cloud
@@ -585,10 +618,11 @@ export default function HomeComposer({
     aiStatus,
     freeModels: cloudAccount?.freeModels ?? null,
     webMode,
-    isCloudTarget,
+    isCloudTarget: effectiveIsCloudTarget,
+    preferFreeDefault: isNewProject,
     computerVersion,
-  }), [aiStatus, cloudAccount?.freeModels, computerVersion, isCloudTarget, launchDefaults?.modelId, recents, webMode]);
-  const effectiveModelId = modelChoice?.id ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
+  }), [aiStatus, cloudAccount?.freeModels, computerVersion, effectiveIsCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
+  const effectiveModelId = modelChoice?.id ?? (effectiveIsCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);
   const descriptor = resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey);
@@ -618,13 +652,18 @@ export default function HomeComposer({
     modelDefault: reasoningDescriptor?.defaultReasoningEffort ?? null,
   });
   const fastMode = fastAllowed && Boolean(modelChoice?.options.fastMode);
-  const chosenLane = typeof laneChoice === "object" && !isCloudTarget
+  const chosenLane = typeof laneChoice === "object" && !effectiveIsCloudTarget
     ? destinationLanes.find((lane) => lane.id === laneChoice.laneId) ?? null
     : null;
+  const allowPrimaryOnCloud = isNewProject;
   const laneMode = !selected || personal
     ? null
-    : chosenLane ? null : laneChoice === "primary" && !isCloudTarget ? "primary" : "new-lane";
-  const laneControlValue: HomeLaneChoice = chosenLane ? { laneId: chosenLane.id } : laneMode ?? "new-lane";
+    : chosenLane
+      ? null
+      : laneChoice === "primary" && (!effectiveIsCloudTarget || allowPrimaryOnCloud)
+        ? "primary"
+        : "new-lane";
+  const laneControlValue: HomeLaneChoice = chosenLane ? { laneId: chosenLane.id } : laneMode ?? (isNewProject ? "primary" : "new-lane");
 
   // Work's chat colors and the model's accent, as the Work new-chat surface sets them.
   const surfaceStyle = useMemo(() => chatSurfaceVars("standard", chatAccentForRenderedChat({
@@ -677,7 +716,7 @@ export default function HomeComposer({
     const text = draft;
     if (!text.trim() && attachments.length === 0) return;
     // No destination yet: say what to pick, and keep the draft.
-    if (!selected || (!personal && !pick)) {
+    if (!selected || (!personal && !isNewProject && !pick)) {
       if (!selected) setSendHint(showChatWithoutProject ? `Pick a project or ${HOME_PROJECTLESS_CHAT_LABEL} first.` : "Pick a project first.");
       // DAEX Cloud says why above the box while it adds the project; a Run-on
       // choice that went away (its computer left) says nothing on its own.
@@ -693,6 +732,9 @@ export default function HomeComposer({
       // picks its own default in Work: nothing unread is sent as a choice.
       const submittedModelId = modelChoice?.id
         ?? (aiStatus != null || cloudModels.includes(effectiveModelId) ? (effectiveModelId || null) : null);
+      const operationId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `home-op-${Date.now().toString(36)}`;
       const ok = await onSubmit({
         text,
         modelId: submittedModelId,
@@ -702,6 +744,8 @@ export default function HomeComposer({
           ...(modelChoice?.options ?? { fastMode: false }),
           pick: pick ?? null,
           laneMode,
+          operationId,
+          ...(effectiveIsCloudTarget ? { cloudSizeId: cloudTierId, cloudOs } : {}),
           permissionMode: submittedModelId
             ? {
               provider,
@@ -717,7 +761,7 @@ export default function HomeComposer({
         laneId: chosenLane?.id ?? null,
       });
       if (ok) {
-        captureHomePromptSent(personal || !pick ? "personal" : pick.kind);
+        captureHomePromptSent(personal ? "personal" : effectiveIsCloudTarget ? "cloud" : pick ? pick.kind : "local");
         // Only a model that can run becomes a recent: an unauthenticated
         // default must never follow the account to the next device.
         if (submittedModelId && !modelChoice && modelRunnable(submittedModelId)) recordRecent(submittedModelId);
@@ -733,12 +777,37 @@ export default function HomeComposer({
     ? `${homePickerPlaceholder({ webMode, hasOwnComputer })}, then ask anything`
     : selected.kind === "personal"
       ? "Ask anything"
-      : `Ask anything about ${selected.displayName}`;
+      : selected.kind === "new"
+        ? (selected.name.trim() ? `Ask anything about ${selected.name.trim()}` : "What do you want to build?")
+        : `Ask anything about ${selected.displayName}`;
 
   // Run on: the project's computers, then DAEX Cloud, always listed (as in
   // Work). A projectless chat runs on the person's own computer, so DAEX
   // Cloud shows there too, off, with why.
   const machineOptions = useMemo<DraftMachineOption[]>(() => {
+    if (isNewProject) {
+      const options: DraftMachineOption[] = [];
+      if (!webMode) {
+        options.push({
+          id: "home-new-local",
+          name: `This ${localComputerNoun()}`,
+          kind: "machine",
+          detail: "Create and run locally on this computer",
+        });
+      }
+      options.push({
+        id: HOME_CLOUD_OPTION_ID,
+        name: BRAND.CLOUD_NAME,
+        kind: "cloud",
+        cloudProvider: "cloud",
+        detail: "Start right away on a cloud computer",
+        unavailableReason: selected?.kind === "new" && selected.keepLocalOnly
+          ? `Turn off "Keep only on this computer" to use ${BRAND.CLOUD_NAME}`
+          : null,
+        separatorBefore: options.length > 0,
+      });
+      return options;
+    }
     const computers: DraftMachineOption[] = personal
       ? [{
         id: HOME_PERSONAL_OPTION_ID,
@@ -767,20 +836,22 @@ export default function HomeComposer({
         cloudProvider: "cloud",
         detail: personal
           ? null
-          : projectOnGithub
+          : projectOnGithub || projectOnDaex
             ? "A cloud computer for each lane"
-            : "Gets your code from GitHub",
-        unavailableReason: personal ? `Pick a GitHub repo for ${BRAND.CLOUD_NAME}` : null,
+            : "Publish to GitHub to run on Cloud",
+        unavailableReason: personal ? `Pick a project for ${BRAND.CLOUD_NAME}` : null,
       };
     return [...computers, { ...cloudRow, separatorBefore: computers.length > 0 }];
-  }, [cloudPickOfProject, personal, picks, projectOnGithub, webMode]);
+  }, [cloudPickOfProject, isNewProject, personal, picks, projectOnDaex, projectOnGithub, selected, webMode]);
   const selectedMachineOptionId = personal
     ? HOME_PERSONAL_OPTION_ID
-    : syntheticCloudChosen
-      ? HOME_CLOUD_OPTION_ID
-      : pick
-        ? homePickKey(pick)
-        : null;
+    : isNewProject
+      ? (newProjectLocalChosen ? "home-new-local" : HOME_CLOUD_OPTION_ID)
+      : syntheticCloudChosen
+        ? HOME_CLOUD_OPTION_ID
+        : pick
+          ? homePickKey(pick)
+          : null;
 
   // Picked DAEX Cloud, and something stands before Send (`homeCloudGate`).
   // Check whether the account already carries a synced `gh` CLI or PAT
@@ -837,12 +908,16 @@ export default function HomeComposer({
     }
   }, [navigate, picks]);
   const cloudGate = homeCloudGate({
-    isCloudTarget,
+    isCloudTarget: effectiveIsCloudTarget,
+    isNewProject,
     syntheticCloudChosen,
     projectOnGithub,
-    hasPick: pick != null,
+    projectOnDaex,
+    hasPick: pick != null || isNewProject,
     githubHold: !githubCliOnly && cloudNotice?.hold?.reason === "no_github",
     githubNeedsConnect: !githubCliOnly
+      && !isNewProject
+      && !projectOnDaex
       && github.loaded
       && github.supported
       && !github.connected
@@ -993,8 +1068,10 @@ export default function HomeComposer({
             selected={selected}
             disabled={locked}
             onSelect={(target) => {
-              setMachine(null);
-              setLaneChoice("new-lane");
+              if (target.kind !== "new" || selected?.kind !== "new") {
+                setMachine(null);
+                setLaneChoice(target.kind === "new" ? "primary" : "new-lane");
+              }
               onSelectTarget(target);
             }}
             onOpenTarget={onOpenTarget}
@@ -1004,35 +1081,11 @@ export default function HomeComposer({
             onProjectAction={onProjectAction}
             onClosed={() => setFocusRequest((current) => current + 1)}
           />
-          {selected && (personal || pick || syntheticCloudChosen) ? (
-            machineOptions.length <= 1 && isCloudTarget ? (
-              <span
-                className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 font-sans text-[11.5px] font-medium text-muted-fg"
-                title={`${BRAND.CLOUD_NAME} spins up a fresh cloud computer for your chat`}
-              >
-                <span className="truncate">{BRAND.CLOUD_NAME}</span>
-              </span>
-            ) : (
-              <DraftMachinePicker
-                machines={machineOptions}
-                selectedMachineId={selectedMachineOptionId}
-                onChange={(key) => {
-                  if (personal || key === HOME_PERSONAL_OPTION_ID) return;
-                  setMachine({ project: selected.id, key });
-                  // Lanes belong to one computer's copy.
-                  if (typeof laneChoice === "object") setLaneChoice("new-lane");
-                }}
-                disabled={locked}
-                side="bottom"
-                menuLabel="Run on"
-                showWhenSingle={false}
-              />
-            )
-          ) : null}
-          {selected && !personal && (pick || syntheticCloudChosen) ? (
+          {selected && !personal && (pick || syntheticCloudChosen || isNewProject) ? (
             <LanePicker
               value={laneControlValue}
-              cloud={isCloudTarget}
+              cloud={effectiveIsCloudTarget}
+              allowPrimaryOnCloud={allowPrimaryOnCloud}
               lanes={destinationLanes}
               lanesLoading={destinationLanesLoading}
               lanesFailed={destinationLanesFailed}
@@ -1042,6 +1095,36 @@ export default function HomeComposer({
               }}
               disabled={locked}
               onChange={setLaneChoice}
+            />
+          ) : null}
+          {selected && (personal || pick || syntheticCloudChosen || isNewProject) ? (
+            <DraftMachinePicker
+              machines={machineOptions}
+              selectedMachineId={selectedMachineOptionId}
+              onChange={(key) => {
+                if (personal || key === HOME_PERSONAL_OPTION_ID) return;
+                setMachine({ project: selected.id, key });
+                // Lanes belong to one computer's copy.
+                if (typeof laneChoice === "object") setLaneChoice(isNewProject ? "primary" : "new-lane");
+              }}
+              disabled={locked}
+              side="bottom"
+              menuLabel="Run on"
+              showWhenSingle={isNewProject || effectiveIsCloudTarget}
+            />
+          ) : null}
+          {selected && effectiveIsCloudTarget && availableCloudTiers.length > 0 ? (
+            <CloudSizeButton
+              tiers={availableCloudTiers}
+              tierId={cloudTierId}
+              onChoose={setCloudTierId}
+              disabled={locked}
+              hoursLeftMilli={cloudHoursLeft}
+              words={cloudWords}
+              priced={cloudPriced}
+              macOffer={cloudMacOffer}
+              os={cloudOs}
+              onChooseOs={setCloudOs}
             />
           ) : null}
           {selected && !personal && !isCloudTarget && pick && onShelfAction ? (

@@ -877,6 +877,7 @@ import {
 } from "../../lib/visualContextFormatting";
 
 import { chimeForEndedTurn, doneEventChimes } from "../../lib/turnChime";
+import { emitVisibleTurnFinished } from "../../lib/visibleTurnFinished";
 import { registerTranscriptGauge } from "../../lib/rendererMemorySnapshot";
 import { useSaveBeforeQuit } from "../../lib/useSaveBeforeQuit";
 import { useActiveRepositoryTab, useActiveStartOn, useTabCopyPin } from "../../state/repositoryScope";
@@ -7001,6 +7002,12 @@ function AgentChatPaneContent({
   const computerUseSnapshotInFlightRef = useRef<{ sessionId: string; pinKey: string | null; promise: Promise<void> } | null>(null);
   const lastComputerUseSnapshotRef = useRef<{ sessionId: string; pinKey: string | null; fetchedAt: number } | null>(null);
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
+  const emittedVisibleTurnsRef = useRef<Set<string>>(new Set());
+  const homeCloudLaunchOverrideRef = useRef<{
+    checkoutMode?: "primary" | "new-lane";
+    sizeId?: string | null;
+    os?: "linux" | "mac" | null;
+  } | null>(null);
   const scopedChatStreamLeaseRef = useRef<{ signature: string; release: () => void } | null>(null);
   const syncScopedChatStreamLeaseRef = useRef<() => void>(() => undefined);
   /**
@@ -14101,6 +14108,18 @@ function AgentChatPaneContent({
       if (envelope.event.type === "done") {
         if (envelope.event.status === "completed") {
           recordStarPillTurnCompleted(`${envelope.sessionId}:${envelope.event.turnId}`);
+          if (
+            envelope.sessionId === selectedSessionIdRef.current
+            && envelope.event.turnId
+            && !emittedVisibleTurnsRef.current.has(`${envelope.sessionId}:${envelope.event.turnId}`)
+          ) {
+            emittedVisibleTurnsRef.current.add(`${envelope.sessionId}:${envelope.event.turnId}`);
+            emitVisibleTurnFinished({
+              sessionId: envelope.sessionId,
+              turnId: envelope.event.turnId,
+              completedAt: Date.now(),
+            });
+          }
         } else if (envelope.event.status === "failed") {
           recordStarPillError();
         }
@@ -17889,12 +17908,18 @@ function AgentChatPaneContent({
    */
   const launchDraftIntoAccountCloud = useCallback((
     snapshot: DraftLaunchSnapshot,
-    cloud: { sizeId: string; sizeChoice: "default" | "picked"; os?: "linux" | "mac"; originUrl: string | null },
+    cloud: {
+      sizeId: string;
+      sizeChoice: "default" | "picked";
+      os?: "linux" | "mac";
+      originUrl: string | null;
+      checkoutMode?: "primary" | "new-lane";
+    },
     configuredLane: NewLaneDraftConfig | null,
   ): boolean => {
     const origin = normalizeGitRemoteIdentity(cloud.originUrl);
     if (!origin) {
-      setError({ message: `This project has no GitHub repository for ${BRAND.CLOUD_NAME} to clone.`, kind: "status" });
+      setError({ message: `This project isn't synced for ${BRAND.CLOUD_NAME} yet.`, kind: "status" });
       return false;
     }
     const prepared = prepareDraftLaunch(snapshot);
@@ -17953,6 +17978,7 @@ function AgentChatPaneContent({
         sizeId: cloud.sizeId,
         sizeChoice: cloud.sizeChoice,
         os: cloud.os,
+        ...(cloud.checkoutMode ? { checkoutMode: cloud.checkoutMode } : {}),
       });
     } catch (startError) {
       setError({ message: errorMessage(startError), kind: "status" });
@@ -18416,9 +18442,17 @@ function AgentChatPaneContent({
         }
         if (isWebClientMode()) {
           // ADE Web: the account server starts the lane; its notice keeps a CLI draft off.
+          const homeCloudOverride = homeCloudLaunchOverrideRef.current;
+          homeCloudLaunchOverrideRef.current = null;
           const started = kind === "chat" && launchDraftIntoAccountCloud(
             snapshot,
-            { sizeId: cloudSend.tierId, sizeChoice: cloudSend.sizeChoice, os: cloudSend.os, originUrl: cloudSend.originUrl },
+            {
+              sizeId: homeCloudOverride?.sizeId ?? cloudSend.tierId,
+              sizeChoice: homeCloudOverride?.sizeId ? "picked" : cloudSend.sizeChoice,
+              os: homeCloudOverride?.os ?? cloudSend.os,
+              originUrl: cloudSend.originUrl,
+              ...(homeCloudOverride?.checkoutMode ? { checkoutMode: homeCloudOverride.checkoutMode } : {}),
+            },
             draftNewLaneConfig,
           );
           draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
@@ -18430,6 +18464,8 @@ function AgentChatPaneContent({
         }
         await ensureHarnessPresetOnBrain(draftLaunchBrainRef.current.presetId, { targetsAnotherMachine: true });
         void copyPromptForLaunch(snapshot.text);
+        const homeCloudOverride = homeCloudLaunchOverrideRef.current;
+        homeCloudLaunchOverrideRef.current = null;
         const started = launchDraftIntoNewLane(
           kind,
           mode,
@@ -18438,7 +18474,12 @@ function AgentChatPaneContent({
           draftNewLaneConfig,
           // Main owns every ADE Cloud launch; there is no older path to fall back to.
           () => setError({ message: `This ${BRAND.NAME} can't start a ${BRAND.CLOUD_NAME} lane. Update ${BRAND.NAME}, then send again.`, kind: "status" }),
-          { sizeId: cloudSend.tierId, sizeChoice: cloudSend.sizeChoice, os: cloudSend.os, originUrl: cloudSend.originUrl },
+          {
+            sizeId: homeCloudOverride?.sizeId ?? cloudSend.tierId,
+            sizeChoice: homeCloudOverride?.sizeId ? "picked" : cloudSend.sizeChoice,
+            os: homeCloudOverride?.os ?? cloudSend.os,
+            originUrl: cloudSend.originUrl,
+          },
           newDraftMarkAtSend,
         );
         draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
@@ -25344,6 +25385,15 @@ function AgentChatPaneContent({
       }
       const mode = handoff.launch.laneMode;
       if (!mode) return true;
+      // On unprovisioned DAEX Cloud, primary checkout is resolved server-side at launch.
+      if (adeCloudMode && mode === "primary") {
+        if (draftNewLaneConfig) clearNewLaneConfig();
+        if (adeCloudLaneId !== null) {
+          handleShelfLaneChange(AUTO_CREATE_LANE_OPTION.id);
+          return false;
+        }
+        return !draftNewLaneConfig;
+      }
       // Resolve Primary on this machine only. Moving lanes can remount the
       // composer, so leave the prompt queued until the new draft hydrates.
       const next = mode === "primary" ? homePrimaryLane?.id : AUTO_CREATE_LANE_OPTION.id;
@@ -25357,9 +25407,17 @@ function AgentChatPaneContent({
     },
     applyLaunch: ({ modelId: next, launch, laneId: explicitLaneId, action }) => {
       const chosenLaneId = explicitLaneId?.trim() || null;
+      const cloudPrimary = adeCloudMode && !chosenLaneId && launch.laneMode === "primary";
+      if (adeCloudMode) {
+        homeCloudLaunchOverrideRef.current = {
+          ...(cloudPrimary ? { checkoutMode: "primary" as const } : {}),
+          ...(launch.cloudSizeId ? { sizeId: launch.cloudSizeId } : {}),
+          ...(launch.cloudOs ? { os: launch.cloudOs } : {}),
+        };
+      }
       const laneReady = chosenLaneId
         ? draftShelfLanes.some((lane) => lane.id === chosenLaneId)
-        : launch.laneMode !== "primary" || homePrimaryLane != null;
+        : cloudPrimary || launch.laneMode !== "primary" || homePrimaryLane != null;
       if (!laneReady) {
         setError({
           message: chosenLaneId
@@ -25404,7 +25462,7 @@ function AgentChatPaneContent({
       }
       if (launch.pick && (adeCloudMode !== (launch.pick.kind === "cloud") || cursorCloudMode || devinCloudMode)) return false;
       if (!chosenLaneId && launch.laneMode === "new-lane" && (!draftLaneTargetIsNew || draftNewLaneConfig)) return false;
-      if (!chosenLaneId && launch.laneMode === "primary" && (!homePrimaryLane || draftShelfLaneValue !== homePrimaryLane.id)) return false;
+      if (!chosenLaneId && launch.laneMode === "primary" && !adeCloudMode && (!homePrimaryLane || draftShelfLaneValue !== homePrimaryLane.id)) return false;
       if (!requested) return true;
       if (launch.permissionMode && launch.permissionMode.provider !== sessionProvider) return false;
       if ((launch.presetId ?? null) !== (draftHarnessPresetId ?? null)) return false;

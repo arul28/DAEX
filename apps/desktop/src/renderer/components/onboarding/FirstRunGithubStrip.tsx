@@ -227,16 +227,12 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
   const appOnly = github.state === "cli_only";
   const installing = account.phase.kind === "waiting" && account.phase.connectMode === "install_and_auth";
   const pickReposOnly = !appOnly && github.signedUpWithGithub;
-  const title = appOnly
-    ? `Unlock free ${BRAND.CLOUD_NAME} & mobile access`
-    : pickReposOnly
-      ? "Pick your repositories"
-      : "Connect GitHub";
+  const title = pickReposOnly ? "Pick your repositories" : "Connect GitHub (optional)";
   const sub = appOnly
-    ? "Your local GitHub is ready. Connect once for free cloud computers, free models, and iPhone access."
+    ? "Your local GitHub is ready. Connect if you want to browse repositories across devices."
     : pickReposOnly
       ? `Signed in with GitHub. Choose which repos ${BRAND.NAME} can access.`
-      : `Access your repos and free ${BRAND.CLOUD_NAME} computers.`;
+      : "Browse your repositories and pull requests. You can add this later.";
 
   const backButton = (
     <button
@@ -365,7 +361,7 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
         <button
           ref={connectRef}
           type="button"
-          className={primary && !appOnly ? "ade-glass-primary ade-fr-github-connect" : "ade-glass-secondary ade-fr-github-connect"}
+          className="ade-glass-secondary ade-fr-github-connect"
           onClick={() => connectGithubForCloud("first_run")}
         >
           Connect GitHub

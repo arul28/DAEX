@@ -4,7 +4,9 @@ import { ViewportOverlayPortal } from "../../ui/ViewportOverlayHost";
 import { useAppStore } from "../../../state/appStore";
 import {
   ONBOARDING_ANCHOR_ATTR,
+  beginPostReplyTour,
   completeTour,
+  isTourAwaitingFirstReply,
   isTourOpen,
   markFirstChatFilled,
   readOnboardingProgress,
@@ -12,6 +14,7 @@ import {
   skipOnboarding,
   subscribeOnboardingProgress,
 } from "../../../onboarding/onboardingProgress";
+import { subscribeVisibleTurnFinished } from "../../../lib/visibleTurnFinished";
 import {
   anchorRadius,
   createSettle,
@@ -34,12 +37,13 @@ import { subscribeToolInstalled } from "../../../lib/toolsCacheEvents";
 import { firstChatPrompt, pickFirstChatModel, type FirstChatModel } from "./firstChat";
 import { setOpenDraftModel } from "../../chat/draftModelSeam";
 import {
-  TOUR_CARD_COUNT,
+  POST_REPLY_TOUR_START_ID,
   TOUR_FINISH_ID,
   TOUR_STEPS,
   isDoStep,
   noChatsToOpen,
   stepCopy,
+  tourStepDisplayCount,
   type TourAsk,
   type TourPlace,
   type TourStepDef,
@@ -95,8 +99,21 @@ export function OnboardingTourHost() {
   const [progress, setProgress] = useState(readOnboardingProgress);
   useEffect(() => subscribeOnboardingProgress(() => setProgress(readOnboardingProgress())), []);
   const inProject = useAppStore((state) => state.project != null && !state.showWelcome);
-  if (!isTourOpen(progress) || !inProject) return null;
-  return <TourRunner stepId={progress.tour.step ?? null} />;
+  const awaitingFirstReply = isTourAwaitingFirstReply(progress);
+
+  // Fresh automatic onboarding waits for the first visible assistant reply so
+  // it never interrupts message #1, then enters at `sidebar` -> `tools` -> `finish`.
+  useEffect(() => {
+    if (!awaitingFirstReply || !inProject) return undefined;
+    return subscribeVisibleTurnFinished(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (modalOpen()) return;
+      beginPostReplyTour(POST_REPLY_TOUR_START_ID);
+    });
+  }, [awaitingFirstReply, inProject]);
+
+  if (!isTourOpen(progress) || !inProject || awaitingFirstReply) return null;
+  return <TourRunner stepId={progress.tour.step ?? null} entry={progress.tour.entry} />;
 }
 
 function stepIndexOf(stepId: string | null): number {
@@ -297,7 +314,7 @@ function cursorTarget(frame: Frame): Point {
   return { x: frame.left + frame.width / 2, y: frame.top + frame.height / 2 };
 }
 
-function TourRunner({ stepId }: { stepId: string | null }) {
+function TourRunner({ stepId, entry }: { stepId: string | null; entry?: "after-reply" | "full" }) {
   const finishing = stepId === TOUR_FINISH_ID;
   const index = stepIndexOf(stepId);
   const step = TOUR_STEPS[index]!;
@@ -508,6 +525,7 @@ function TourRunner({ stepId }: { stepId: string | null }) {
           <TourStepOverlay
             key={step.id}
             step={step}
+            entry={entry}
             title={copy.title}
             line={line}
             lineAction={lineAction}
@@ -527,6 +545,7 @@ function TourRunner({ stepId }: { stepId: string | null }) {
         {!finishing && view.kind === "waiting" ? (
           <TourPill
             step={step}
+            entry={entry}
             seen={seenRef.current.has(step.id)}
             outOfView={outOfView != null}
             onShowMe={outOfView || step.goTo ? showMe : null}
@@ -545,6 +564,7 @@ function AskIcon({ ask }: { ask: TourAsk }) {
 
 function TourStepOverlay({
   step,
+  entry,
   title,
   line,
   lineAction,
@@ -561,6 +581,7 @@ function TourStepOverlay({
   onSkip,
 }: {
   step: TourStepDef;
+  entry?: "after-reply" | "full";
   title: string;
   /** The card's sentence: the step's own, or one the host filled in (the first chat's model). */
   line: string;
@@ -671,7 +692,10 @@ function TourStepOverlay({
           <span ref={caretRef} className="ade-tour-caret" aria-hidden />
           <div className="ade-tour-card-top">
             <span className="ade-tour-count">
-              {step.number} of {TOUR_CARD_COUNT}
+              {(() => {
+                const display = tourStepDisplayCount(step, entry);
+                return `${display.number} of ${display.total}`;
+              })()}
             </span>
             <button type="button" className="ade-tour-skip" onClick={onSkip}>
               Skip tour
@@ -745,12 +769,14 @@ function caretOffset(card: { x: number; y: number; side: string }, ring: Box): n
 
 function TourPill({
   step,
+  entry,
   seen,
   outOfView,
   onShowMe,
   onSkip,
 }: {
   step: TourStepDef;
+  entry?: "after-reply" | "full";
   /** The step's card showed before: the user stepped away from it. */
   seen: boolean;
   /** The control is on this page but clipped or scrolled out of view. */
@@ -758,7 +784,8 @@ function TourPill({
   onShowMe: (() => void) | null;
   onSkip: () => void;
 }) {
-  const count = `${step.number} of ${TOUR_CARD_COUNT}`;
+  const display = tourStepDisplayCount(step, entry);
+  const count = `${display.number} of ${display.total}`;
   let title: string;
   let sub: string;
   if (outOfView) {

@@ -77,6 +77,8 @@ import {
   writeLaneGitListCache,
 } from "./laneGitListCache";
 import { LaneDiffPane } from "./LaneDiffPane";
+import { FinishLaneReview } from "./FinishLaneReview";
+import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
 import { useGatedReadEffect } from "../app/pageReadGate";
 import { LaneGitStashSection } from "./LaneGitStashSection";
 import { PushDivergenceDialog } from "./PushDivergenceDialog";
@@ -356,6 +358,7 @@ function LaneGitActionsPaneOnMachine({
   const lanes = useAppStore((s) => s.lanes);
   const projectBinding = useAppStore((s) => s.projectBinding);
   const projectRoot = useAppStore((s) => s.project?.rootPath ?? null);
+  const { hasGitHubRemote } = useGithubProjectRemote(projectRoot);
   // This tab's key for the "Creating…" row; the global store can name another tab by then.
   const tabScopeKey = useAppStore(selectActiveProjectStateKey);
   // Read lazily at click time inside the push-divergence guard instead of
@@ -383,6 +386,7 @@ function LaneGitActionsPaneOnMachine({
   const pinnedLanes: LaneSummary[] = pinnedMachineLanes ?? lanes;
 
   const lane = useMemo(() => pinnedLanes.find((entry) => entry.id === laneId) ?? null, [pinnedLanes, laneId]);
+  const showNonGithubFinish = hasGitHubRemote === false && Boolean(laneId) && lane != null && lane.laneType !== "primary";
 
   const rootRef = useRef<HTMLDivElement>(null);
   const currentLaneIdRef = useRef<string | null>(laneId);
@@ -1977,6 +1981,23 @@ function LaneGitActionsPaneOnMachine({
           ) : null}
         </span>
       </header>
+      {showNonGithubFinish && laneId ? (
+        <div className="mb-2">
+          <FinishLaneReview
+            laneId={laneId}
+            laneName={lane?.name ?? null}
+            targetBranch={committedBase && committedBase !== "base" ? committedBase : "main"}
+            fileCount={committedFileCount}
+            additions={branchChanges?.additions}
+            deletions={branchChanges?.deletions}
+            runtimePin={pin}
+            onSeeChanges={branchChanges?.files[0] ? () => onSelectFile(branchChanges.files[0]!.path, "branch") : undefined}
+            onCompleted={() => {
+              void refreshAll({ fetchRemote: false });
+            }}
+          />
+        </div>
+      ) : null}
       {branchError ? (
         <Banner
           layout="inline"

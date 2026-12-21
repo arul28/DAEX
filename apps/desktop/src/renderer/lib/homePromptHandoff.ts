@@ -34,6 +34,12 @@ export type HomePromptHandoffTarget =
 export type HomePromptLaunch = ModelPickerSelection & {
   pick: QuickPromptProjectPick | null;
   laneMode: "new-lane" | "primary" | null;
+  /** Optional operation id generated per submit so retries never duplicate project/launch creation. */
+  operationId?: string | null;
+  /** Explicit DAEX Cloud size pinned from Home (e.g. "small" on Enter #1). */
+  cloudSizeId?: string | null;
+  /** Explicit DAEX Cloud OS pinned from Home ("linux" or "mac"). */
+  cloudOs?: "linux" | "mac" | null;
   reasoningEffort: string | null;
   fastTier: FastTier | null;
   // Preserve provider-specific modes that cannot round-trip through a generic tier.

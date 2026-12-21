@@ -8,6 +8,12 @@ import type { QuickPromptProjectPick } from "../../../shared/quickPrompt";
 import type { HomePickerSelection } from "../home/homeProjectPickerModel";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { plainErrorText } from "../../lib/plainError";
+import {
+  createHostedProject,
+  getDefaultProjectsFolder,
+  resolveHomeProjectName,
+} from "../../lib/projectActions";
+import { noteAccountProjectChange } from "../../state/accountProjectListClient";
 import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import type { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
@@ -119,6 +125,62 @@ export function useHomeComposerSend(args: {
         navigate("/work");
         return true;
       };
+
+      if (target.kind === "new") {
+        try {
+          const resolvedName = target.name.trim()
+            || await resolveHomeProjectName({ prompt: text, modelId });
+          const runLocally = !webMode && (target.keepLocalOnly || (!launch.cloudSizeId && pick?.kind === "local"));
+          if (runLocally) {
+            const parentDir = (await getDefaultProjectsFolder())
+              ?? (await window.ade.project.getDefaultParentDir().catch(() => ""));
+            if (!parentDir) {
+              setRowError("Choose a folder for this new project first.");
+              return false;
+            }
+            const createdLocal = await window.ade.project.createLocal({
+              name: resolvedName,
+              parentDir,
+              initialCommit: true,
+            });
+            await switchProjectToPath(createdLocal.rootPath);
+            return finishLocalOpen(createdLocal.rootPath);
+          }
+          const created = await createHostedProject({
+            name: resolvedName,
+            initialSeed: true,
+          });
+          noteAccountProjectChange({ added: created.project });
+          const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, {
+            accountProjectId: created.project.id,
+            displayName: created.project.name || resolvedName,
+            gitOriginUrl: created.remoteUrl,
+            iconDataUrl: null,
+          });
+          const { key } = adeCloudBinding(requested);
+          await store.openAdeCloudProject(requested);
+          const latest = useAppStore.getState();
+          const activeBinding = latest.projectBinding;
+          if (!isAdeCloudBinding(activeBinding) || activeBinding.key !== key) return false;
+          if (!openHomeWorkDraft("", activeBinding.targetId, key)) return false;
+          queueHomePromptHandoff({
+            ...prompt,
+            launch: {
+              ...prompt.launch,
+              pick: { kind: "cloud", binding: activeBinding },
+              laneMode: prompt.launch.laneMode ?? "primary",
+              cloudSizeId: prompt.launch.cloudSizeId ?? "small",
+              cloudOs: prompt.launch.cloudOs ?? "linux",
+            },
+            target: { kind: "project", accountProjectId: activeBinding.projectId, bindingKey: key },
+          });
+          navigate("/work");
+          return true;
+        } catch (error) {
+          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't create the new project.`));
+          return false;
+        }
+      }
 
       if (!pick) return false;
       if (pick.kind === "cloud") {

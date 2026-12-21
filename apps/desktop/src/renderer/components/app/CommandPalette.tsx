@@ -149,7 +149,7 @@ import { focusShownLanesFilter } from "../../lib/lanesFilterFocus";
 import { useCommandPaletteLanePr } from "./commandPaletteLanePr";
 import { writeStoredProjectRoute } from "./projectRouteStorage";
 import { AddProjectWays } from "../projects/AddProjectWays";
-import { askToPublishToGitHub, copyOpenedFolderTo, holdCopiesUntilPublished, localOriginOf, type CopyPlace } from "../projects/accountProjectCopies";
+import { type CopyPlace } from "../projects/accountProjectCopies";
 import { AddProjectForm, openProjectCopy } from "../projects/AddProjectForm";
 import type { CopyOpenTarget } from "../projects/projectCopies";
 import { CreateProjectForm } from "../projects/CreateProjectForm";
@@ -809,8 +809,8 @@ function CommandPaletteBody({
       // Clones onto this machine, and the web client has no clone surface for it.
       ...(isWebClientMode() ? [] : [{
         id: "project-clone",
-        title: "Add from GitHub",
-        hint: "Pick a repository, then the computers for a copy",
+        title: "Open project from GitHub",
+        hint: "Pick a repository or paste a GitHub URL",
         group: "Projects",
         closeOnRun: false,
         run: startProjectClone,
@@ -1974,26 +1974,20 @@ function CommandPaletteBody({
       try {
         // One tab per repo: the machine is a dimension of the tab, not a second
         // tab, so opening a project on another machine just rebinds this one.
-        // Kept until the open succeeds: a failed open can be tried again with the same copies.
-        const copyTo = folderCopiesRef.current;
-        let origin: string | null = null;
         if (activeRemoteTargetId) {
           const remoteProject = await window.ade.remoteRuntime.addProject(
             activeRemoteTargetId,
             nextTarget,
           );
-          origin = remoteProject.gitOriginUrl;
           await switchRemoteProject(
             activeRemoteTargetId,
             remoteProject.projectId,
           );
         } else {
           await switchProjectToPath(nextTarget);
-          if (copyTo.length > 0) origin = await localOriginOf(nextTarget);
         }
         folderCopiesRef.current = [];
         onOpenChange(false);
-        if (copyTo.length > 0) copyOpenedFolderTo(copyTo, origin, browseMachineName, nextTarget);
       } catch (error) {
         setBrowseError(extractError(error));
       } finally {
@@ -2344,6 +2338,7 @@ function CommandPaletteBody({
     <CreateProjectForm
       onBusyChange={extra.onBusyChange}
       key={activeRemoteTargetId ?? LOCAL_PLACE_KEY}
+      targetId={activeRemoteTargetId ?? null}
       machineName={standalone && activeRemoteTargetId ? browseMachineName : undefined}
       unavailableReason={
         placeDisconnected
@@ -2369,19 +2364,6 @@ function CommandPaletteBody({
       onCancel={onCancel}
       onCreated={async (result) => {
         await handleProjectActionSuccess("Created", result);
-        // Open now: Publish opens for it, and the other ticked computers clone it from GitHub.
-        if (extra.copyTo?.length) {
-          holdCopiesUntilPublished({ name: result.displayName, places: extra.copyTo });
-          return;
-        }
-        // A new project lives only here until it is on GitHub: offer Publish
-        // right away (DAEX Cloud and other computers get code from GitHub).
-        showToast({
-          tone: "success",
-          title: `Created ${result.displayName}`,
-          message: `Publish it to GitHub to use it on ${BRAND.CLOUD_NAME} and your other computers.`,
-          actions: [{ label: "Publish to GitHub", onClick: () => askToPublishToGitHub() }],
-        });
       }}
     />
   );
@@ -2603,25 +2585,22 @@ function CommandPaletteBody({
                 {isAddFlow ? (
                   <div className="ade-project-view min-h-0 flex-1 overflow-auto p-4 sm:p-6">
                     {mode === "project-add" ? (
-                      // One screen: what to add (a GitHub repo, a folder, a
-                      // new project), then the computers for it. ADE Web
-                      // adds GitHub repos only.
-                      isWebClientMode() ? addProjectRepoForm() : (
-                        <AddProjectWays
-                          repoForm={addProjectRepoForm}
-                          places={addProjectPlaces}
-                          onPlaceChange={(key) => {
-                            const remote = remoteLocations.find((location) => location.kind === "remote" && location.targetId === key);
-                            setSelectedProjectLocation(remote ?? null);
-                          }}
-                          onOpenFolder={(copyTo) => {
-                            startProjectBrowse();
-                            folderCopiesRef.current = copyTo;
-                          }}
-                          newProjectForm={(onBusyChange, copyTo) => createProjectForm(() => onOpenChange(false), false, { onBusyChange, copyTo })}
-                          onCancel={() => onOpenChange(false)}
-                        />
-                      )
+                      // 2-Door Add Project UX on both Desktop and Web:
+                      // New project (default) and Open project (From GitHub | Open local folder).
+                      <AddProjectWays
+                        repoForm={addProjectRepoForm}
+                        places={addProjectPlaces}
+                        onPlaceChange={(key) => {
+                          const remote = remoteLocations.find((location) => location.kind === "remote" && location.targetId === key);
+                          setSelectedProjectLocation(remote ?? null);
+                        }}
+                        onOpenFolder={() => {
+                          startProjectBrowse();
+                          folderCopiesRef.current = [];
+                        }}
+                        newProjectForm={(onBusyChange) => createProjectForm(() => onOpenChange(false), false, { onBusyChange })}
+                        onCancel={() => onOpenChange(false)}
+                      />
                     ) : mode === "project-create" ? (
                       // Opened straight to New project (the Home picker, a
                       // menu): Cancel closes. From the chooser, it goes back.

@@ -253,8 +253,6 @@ export function FirstRunProjects({
   const { status: accountStatus } = useAccountStatus();
   const github = useFirstRunGithub({ signedUpWithGithub: accountStatus.provider === "github" });
   const githubStripRef = useRef<FirstRunGithubStripHandle | null>(null);
-  /** "Open from GitHub" before GitHub is connected: the line that points up at Connect GitHub. */
-  const [githubCue, setGithubCue] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -429,23 +427,13 @@ export function FirstRunProjects({
   const laneTotal = chosen.reduce((sum, project) => sum + project.laneCount, 0);
   const hasWork = chosen.length > 0 || importingInAde.length > 0;
   const anyRecentChats = projects.some((project) => project.recentChatCount > 0);
-  // One purple button per card: Connect GitHub leads while GitHub is missing
-  // and nothing is picked; otherwise the bottom button does.
-  const githubLeads = github.state === "not_connected" && !hasWork;
+  // Continue / Open projects always leads; GitHub connect stays optional.
+  const githubLeads = false;
 
-  // Before GitHub is connected there are no repositories to open: stay on
-  // this card and point at Connect GitHub instead of leaving setup.
+  // Open from GitHub always proceeds to the Add project flow (public URL or connect).
   const openFromGithub = useCallback(() => {
-    if (github.state === "not_connected") {
-      setGithubCue(true);
-      githubStripRef.current?.cue();
-      return;
-    }
     void finish(true);
-  }, [finish, github.state]);
-  useEffect(() => {
-    if (github.state !== "not_connected") setGithubCue(false);
-  }, [github.state]);
+  }, [finish]);
 
   return (
     <div ref={cardRef} className="ade-glass-card ade-fr-projects" data-testid="first-run-projects">
@@ -520,14 +508,11 @@ export function FirstRunProjects({
             type="button"
             className="ade-fr-add"
             onClick={openFromGithub}
-            disabled={busy || github.state === "loading"}
+            disabled={busy}
           >
             <GithubLogo size={14} />
             Open from GitHub
           </button>
-          {githubCue ? (
-            <span className="ade-fr-github-cue" role="status">Connect GitHub above to browse your repos</span>
-          ) : null}
         </div>
       </section>
 

@@ -507,9 +507,19 @@ export function AddProjectForm({
     if (thereNow) void openTarget(thereNow, notice);
   };
 
+  // Door 2 ("From GitHub"): never show machine checkboxes when adding a project to the account.
+  // Copies download on demand when the user starts work on a computer.
+  const showMachineChecklist = opensCopy || !opensProjectTab;
   const handleAdd = async () => {
     if (!repoKey || !canAdd) return;
     setOpenError(null);
+    if (!showMachineChecklist) {
+      setSubmitted(true);
+      const added = await addToAccount(repoUrl, { openTab: true });
+      if (added === "added" || added === "closed" || !mountedRef.current) return;
+      setSubmitted(false);
+      return;
+    }
     // The folders as chosen now, by the row the person ticked.
     let chosen = cloneableTicked.map((machine) => ({ machine, parentDir: folderOf(machine) ?? null }));
     // A copy that is there now: on a connected computer, or found on one this add connected.
@@ -618,17 +628,21 @@ export function AddProjectForm({
   useEffect(() => {
     onBusyChange?.(addPending);
   }, [addPending, onBusyChange]);
-  let addLabel = opensCopy ? "Add copy" : "Add project";
-  if (connectingForAdd) addLabel = "Connecting…";
-  else if (addingToAccount) addLabel = "Adding…";
-  else if (waiting) addLabel = "Cloning…";
+  let addLabel = opensCopy ? "Add copy" : !showMachineChecklist ? "Open project" : "Add project";
+  if (connectingForAdd) addLabel = "Connecting...";
+  else if (addingToAccount) addLabel = "Opening...";
+  else if (waiting) addLabel = "Cloning...";
   else if (opensOnly) addLabel = "Open";
 
   return (
     <div className="ade-project-form">
       <RepoField value={urlInput} onChange={setUrlInput} valid={urlValid} />
 
-      {machines.length === 0 ? (
+      {!showMachineChecklist ? (
+        <p style={{ margin: 0, fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textMuted }}>
+          Available on your devices. Files download when you start work.
+        </p>
+      ) : machines.length === 0 ? (
         // No computer connected (or none at all): the project goes on the
         // account, and ADE Cloud makes its copy at the first chat.
         <p style={{ margin: 0, fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textMuted }}>

@@ -92,7 +92,7 @@ import {
   PROJECT_SIDEBAR_TOGGLE_KEYBINDING,
   projectSidebarShortcutLabel,
 } from "./projectSidebar/projectSidebarTabs";
-import { copyPublishedProjectTo, releaseCopiesAfterPublish, useCopiesAwaitingPublish, usePublishAsks } from "../projects/accountProjectCopies";
+import { usePublishAsks } from "../projects/accountProjectCopies";
 const MusicTabContent = React.lazy(() => import("../music/MusicTabContent").then((m) => ({ default: m.MusicTabContent })));
 function closeMusicTab(): void {
   void import("../music/musicStore").then((m) => m.musicActions.unload()).catch(() => {});
@@ -841,12 +841,7 @@ export function TopBar({
     [],
   );
   const [publishOpen, setPublishOpen] = useState(false);
-  // A new project made with other computers ticked: Publish opens for it, and they clone it once it is on GitHub.
-  const copiesAwaitingPublish = useCopiesAwaitingPublish();
-  useEffect(() => {
-    if (copiesAwaitingPublish) setPublishOpen(true);
-  }, [copiesAwaitingPublish]);
-  // An action that needs GitHub (a new DAEX Cloud computer) asked for Publish.
+  // An explicit user action asked for Publish to GitHub.
   const publishAsks = usePublishAsks();
   // Only a new ask opens it: a header that mounts again must not replay an old one.
   const seenPublishAsks = useRef(publishAsks);
@@ -927,6 +922,7 @@ export function TopBar({
   const {
     hasGitHubRemote,
     hasOrigin,
+    isDaexHosted,
     refresh: refreshRemote,
   } = useGithubProjectRemote(projectRootForRemote);
   const publishDefaultName = useMemo(() => {
@@ -935,14 +931,13 @@ export function TopBar({
     const segments = root.split(/[\\/]/).filter(Boolean);
     return segments[segments.length - 1] ?? "";
   }, [project?.rootPath]);
-  // Hide the Publish CTA when ANY origin remote is configured — including
-  // non-GitHub origins, which would cause publishCurrentProject to throw
-  // remote_already_exists.
+  // Show the Publish pill for both local-only projects (no origin) and
+  // DAEX-hosted private sync projects (origin on git.ade-app.dev).
   const showPublishPill =
     workspaceProjectOpen &&
     Boolean(project?.rootPath) &&
     hasGitHubRemote === false &&
-    hasOrigin === false;
+    (hasOrigin === false || isDaexHosted);
   // Other computers online, as a person counts them: every DAEX Cloud computer
   // is part of the one DAEX Cloud, so any number of awake cloud lanes count once.
   const cloudIndex = useAdeCloudLaneComputers();
@@ -3527,7 +3522,7 @@ export function TopBar({
           tooltip={{
             label: "Publish to GitHub",
             description:
-              "Create a GitHub repository for this project and push the current branch.",
+              "Publish all branches and tags to GitHub and enable pull requests.",
           }}
           disabled={isProjectBusy}
           onClick={() => setPublishOpen(true)}
@@ -3692,17 +3687,12 @@ export function TopBar({
             open={publishOpen}
             onOpenChange={(next) => {
               setPublishOpen(next);
-              // Closed without publishing: the project stays on its one computer.
-              if (!next) releaseCopiesAfterPublish();
             }}
-            defaultRepoName={copiesAwaitingPublish?.name ?? publishDefaultName}
-            copyToNames={copiesAwaitingPublish?.places.map((place) => place.name)}
+            defaultRepoName={publishDefaultName}
             onPublished={(result) => {
               refreshRemote();
               // DAEX Cloud and copies read the origin from memory: lift "Publish to GitHub first" now.
               if (projectBinding) rememberPublishedOrigin(projectBinding, result.htmlUrl);
-              const copies = releaseCopiesAfterPublish();
-              if (copies) copyPublishedProjectTo(result.htmlUrl, copies.places);
             }}
           />
         </React.Suspense>

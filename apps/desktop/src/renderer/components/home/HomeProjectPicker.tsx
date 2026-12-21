@@ -5,18 +5,20 @@ import {
   ChatCircleDots,
   Check,
   Folder,
-  GithubLogo,
+  FolderPlus,
   MagnifyingGlass,
   Plus,
 } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { isImeComposing } from "../../lib/imeComposition";
+import { localComputerNoun } from "../../lib/projectActions";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import {
+  DEFAULT_HOME_NEW_PROJECT_SELECTION,
   HOME_PROJECTLESS_CHAT_LABEL,
   homePickerPlaceholder,
   homePickLabel,
@@ -155,14 +157,16 @@ export function HomeProjectPicker({
     ? placeholder
     : selected.kind === "personal"
       ? HOME_PROJECTLESS_CHAT_LABEL
-      : selected.displayName;
+      : selected.kind === "new"
+        ? (selected.name.trim() || "New project")
+        : selected.displayName;
 
   const triggerGlyph = selected == null ? (
-    webMode && !hasOwnComputer
-      ? <GithubLogo size={14} className="shrink-0 text-muted-fg" aria-hidden />
-      : <Folder size={14} className="shrink-0 text-muted-fg" aria-hidden />
+    <Folder size={14} className="shrink-0 text-muted-fg" aria-hidden />
   ) : selected.kind === "personal" ? (
     <ChatCircleDots size={14} className="shrink-0 text-muted-fg" aria-hidden />
+  ) : selected.kind === "new" ? (
+    <FolderPlus size={14} className="shrink-0 text-muted-fg" aria-hidden />
   ) : selected.kind === "local-folder" ? (
     <Folder size={14} className="shrink-0 text-muted-fg" aria-hidden />
   ) : (
@@ -171,6 +175,14 @@ export function HomeProjectPicker({
       rootPath={selected.isLocal ? selected.row.rp.rootPath : null}
     />
   );
+
+  const newDestinationSummary = selected?.kind === "new"
+    ? selected.publishToGithub
+      ? `${selected.visibility === "public" ? "Public" : "Private"} on GitHub${selected.owner ? ` - @${selected.owner}` : ""}`
+      : selected.keepLocalOnly
+        ? `Only on this ${localComputerNoun()}`
+        : `Synced privately across your ${BRAND.NAME} devices`
+    : null;
 
   const projectRow = (item: HomePickerProjectItem) => {
     const isSelected = item.id === selected?.id;
@@ -290,6 +302,46 @@ export function HomeProjectPicker({
             ) : null}
 
             <div className={cn(MENU_SCROLL_CLASS, "flex-1 overflow-y-auto")}>
+              {!needle ? (
+                <div className="py-0.5">
+                  <button
+                    type="button"
+                    aria-pressed={selected?.kind === "new"}
+                    data-testid="home-project-picker-new-project"
+                    className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
+                    onClick={() => {
+                      if (selected?.kind !== "new") {
+                        onSelect(DEFAULT_HOME_NEW_PROJECT_SELECTION);
+                      }
+                      onOpenChange(false);
+                    }}
+                  >
+                    <FolderPlus size={14} className="shrink-0 text-muted-fg" aria-hidden />
+                    <span className="min-w-0 flex-1 truncate text-left">New project</span>
+                    <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", selected?.kind === "new" ? "visible" : "invisible")} />
+                  </button>
+                  {selected?.kind === "new" ? (
+                    <div className="kit-panel mx-1 my-1 flex flex-col gap-1.5 p-2">
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[11px] font-medium text-muted-fg">Project name</span>
+                        <input
+                          type="text"
+                          value={selected.name}
+                          onChange={(event) => onSelect({ ...selected, name: event.target.value })}
+                          placeholder="Name automatically"
+                          aria-label="Project name"
+                          className="kit-input w-full"
+                          data-size="sm"
+                        />
+                      </label>
+                      {newDestinationSummary ? (
+                        <div className="text-[11px] leading-snug text-muted-fg">{newDestinationSummary}</div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
               {/* A folder picked before it was a saved project stays listed, so it never vanishes. */}
               {selected?.kind === "local-folder" && !needle ? (
                 <div className="py-0.5">
@@ -354,11 +406,10 @@ export function HomeProjectPicker({
                 <div className="px-2.5 py-2 text-[11.5px] text-muted-fg">No projects match "{filter.trim()}".</div>
               ) : null}
 
-              {/* Web with no computer online: nothing can run a projectless chat, so point at GitHub. */}
-              {totalProjects === 0 && !showChatWithoutProject && selected?.kind !== "local-folder" ? (
+              {totalProjects === 0 && !showChatWithoutProject && selected?.kind !== "local-folder" && selected?.kind !== "new" ? (
                 <div className="flex items-start gap-2 px-2.5 py-2 text-[11.5px] leading-snug text-muted-fg" data-testid="home-project-picker-empty">
-                  <GithubLogo size={14} className="mt-px shrink-0" aria-hidden />
-                  <span>Add a GitHub repo to start working on {BRAND.CLOUD_NAME}.</span>
+                  <Folder size={14} className="mt-px shrink-0" aria-hidden />
+                  <span>Start a new project or open one.</span>
                 </div>
               ) : null}
 
@@ -381,12 +432,12 @@ export function HomeProjectPicker({
               ) : null}
             </div>
 
-            {/* One way to add: the Add a project dialog has GitHub repo, Open folder and New project. */}
+            {/* One way to add: the Add project dialog has New project and Open project. */}
             <div className="mt-1 shrink-0 border-t border-fg/[0.06] pt-1">
               <AddAction
                 testId="home-project-picker-add-project"
                 icon={<Plus size={13} weight="bold" aria-hidden className="shrink-0" />}
-                label={webMode ? "Add a GitHub repo" : "Add project"}
+                label="Add project"
                 onClick={() => openProjectDialog("project-add")}
               />
             </div>

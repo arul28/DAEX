@@ -61,6 +61,7 @@ import { layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../h
 import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerGroups,
+  DEFAULT_HOME_NEW_PROJECT_SELECTION,
   defaultHomePickerSelection,
   sameProjectRow,
   type HomePickerSelection,
@@ -95,7 +96,6 @@ import {
   ADE_DOWNLOAD_PAGE_URL,
   DesktopDownloadCard,
   GetStartedCard,
-  GithubCloudReadyCard,
   InstallAdeChip,
   useGetStartedState,
 } from "./GetStartedCard";
@@ -793,6 +793,10 @@ export function ProjectWelcomePage() {
         else navigate("/bots");
         return;
       }
+      if (target.kind === "new") {
+        setProjectIntent("project-create");
+        return;
+      }
       if (target.kind === "local-folder") {
         void switchProjectToPath(target.rootPath);
         return;
@@ -811,6 +815,9 @@ export function ProjectWelcomePage() {
       if (manualSelection.kind === "personal") {
         return showChatWithoutProject ? manualSelection : null;
       }
+      if (manualSelection.kind === "new") {
+        return manualSelection;
+      }
       if (manualSelection.kind === "local-folder") {
         // Once the folder is a saved project, its real row takes over.
         const saved = pickerGroups.allProjectItems.find(
@@ -824,11 +831,31 @@ export function ProjectWelcomePage() {
       // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
       if (updated) return updated;
     }
-    return defaultHomePickerSelection({
+    const existingDefault = defaultHomePickerSelection({
       allProjectItems: pickerGroups.allProjectItems,
       preferredRootPath: preferredFirstRunRoot,
     });
-  }, [manualSelection, pickerGroups.allProjectItems, preferredFirstRunRoot, showChatWithoutProject]);
+    if (existingDefault) return existingDefault;
+    // Only default to New project after hydration confirms 0 live projects
+    // (including hidden/offline account rows) so existing projects never get bypassed.
+    const totalKnownProjects = (homeList.accountCount ?? 0) + homeRows.length + homeList.hiddenRows.length;
+    const hydrated = webMode ? (homeList.accountCount != null || recentsLoaded) : recentsLoaded;
+    if (hydrated && totalKnownProjects === 0 && !recentListError) {
+      return DEFAULT_HOME_NEW_PROJECT_SELECTION;
+    }
+    return null;
+  }, [
+    homeList.accountCount,
+    homeList.hiddenRows.length,
+    homeRows.length,
+    manualSelection,
+    pickerGroups.allProjectItems,
+    preferredFirstRunRoot,
+    recentListError,
+    recentsLoaded,
+    showChatWithoutProject,
+    webMode,
+  ]);
 
   useEffect(() => {
     if (!preferredFirstRunRoot || !selectedComposerTarget || selectedComposerTarget.kind !== "project") return;
@@ -940,6 +967,7 @@ export function ProjectWelcomePage() {
       : (homeData.stats.summary.chatSessions ?? 0) > 0;
   const getStarted = useGetStartedState({
     priorWork: webMode ? hasOwnComputer && webRecents.length > 0 : desktopPriorChats,
+    localProjectCount: homeRows.length,
   });
 
   const backgroundPageEntries = useMemo((): ContextMenuEntry[] => {
@@ -1121,9 +1149,6 @@ export function ProjectWelcomePage() {
                 </h1>
               </div>
 
-              {!editingHome ? (
-                <GithubCloudReadyCard state={getStarted} onAddProject={openAddProject} />
-              ) : null}
               {rowError ? (
                 <Banner
                   layout="inline"
@@ -1265,9 +1290,6 @@ export function ProjectWelcomePage() {
               />
             )}
 
-            {!editingHome ? (
-              <GithubCloudReadyCard state={getStarted} onAddProject={openAddProject} />
-            ) : null}
             {homeMode === "dashboard" && getStarted.show && !editingHome ? (
               <GetStartedCard state={getStarted} onAddProject={openAddProject} />
             ) : null}

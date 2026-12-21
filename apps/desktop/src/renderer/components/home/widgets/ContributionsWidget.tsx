@@ -13,7 +13,7 @@ import { useGithubAccountApp } from "../../../lib/useGithubAccountApp";
 import { useGithubConnectMode } from "../../../lib/githubConnectMode";
 import { useLocalGithubReachable } from "../../../lib/useLocalGithubReachable";
 import { useGetStartedState } from "../../projects/GetStartedCard";
-import { GitHubAccessCard } from "../../projects/GitHubAccessCard";
+import { connectGithubForCloud } from "../../../lib/githubConnect";
 import "../homeWidgets.css";
 import { BRAND } from "../../../../shared/brand";
 
@@ -151,23 +151,21 @@ export default function ContributionsWidget({ item }: HomeWidgetProps) {
         ) : stats === "unavailable" && !calendar && hasOwnComputer ? (
           <div className="ade-home-empty"><span>Activity history is unavailable here.</span></div>
         ) : !any ? (
-          showGithubConnect ? (
-            <div className="flex flex-1 items-center justify-center px-6 py-4">
-              <GitHubAccessCard
-                state="not_connected"
-                entry="home_card"
-                title="Connect GitHub"
-                description={`Your chats start the map. Connect GitHub for your repos and free ${BRAND.CLOUD_NAME} computers.`}
-                className="w-full max-w-[290px]"
-                testId="contributions-github-card"
-              />
-            </div>
-          ) : (
-            <div className="ade-home-empty">
-              <SquaresFour size={18} aria-hidden />
-              <span>Your first chat starts the map.</span>
-            </div>
-          )
+          <div className="ade-home-empty">
+            <SquaresFour size={18} aria-hidden />
+            <span>Your chats start the map.</span>
+            {showGithubConnect ? (
+              <button
+                type="button"
+                className="kit-btn kit-btn-ghost"
+                data-size="sm"
+                data-testid="contributions-github-card"
+                onClick={() => connectGithubForCloud("home_card")}
+              >
+                Connect GitHub
+              </button>
+            ) : null}
+          </div>
         ) : (
           <ContributionSkyline
             data={data}

@@ -65,7 +65,9 @@ function freeOffersOf(
   const amount = account && included > 0 ? `${cloudUnitWords(account).num(included)} ${paid ? "" : "free "}credits a month` : null;
 
   let locked: FreeOffers["locked"] = null;
-  const hold = freePlanGithubHold(account);
+  const gateOpen = (account as (CloudAccountState & { freeGithubGate?: "on" | "open" }) | null)?.freeGithubGate === "open";
+  const rawHold = freePlanGithubHold(account);
+  const hold = gateOpen && rawHold?.reason === "no_github" ? null : rawHold;
   const refused = account && !paid ? cloudFreePlanRefusedText(account) : null;
   if (access.state === "blocked") {
     locked = { line: access.reason ?? "", actions: [] };

@@ -411,6 +411,8 @@ export type StartAccountCloudChat = {
   os?: CloudLaunchStartRequest["os"];
   /** Left out, a new lane named from the first message. */
   lane?: CloudLaunchStartRequest["lane"];
+  /** Checkout mode ("primary" for Main checkout on a new project, or "new-lane"). */
+  checkoutMode?: "primary" | "new-lane";
   /** The launch as the app set it up (`cloudLaunchAppArgs`), for `CloudServerLaunchRequest.launch`. */
   launch?: CloudLaunchStartRequest["launch"] | null;
   /** Files of the first message: each is read and sent to the server before the start names it. */
@@ -498,6 +500,7 @@ export async function startAccountCloudChat(input: StartAccountCloudChat): Promi
     project: input.accountProjectId ? { accountProjectId: input.accountProjectId } : { origin: input.origin },
     ...(input.sizeId ? { sizeId: input.sizeId } : {}),
     ...(input.os === "mac" ? { os: "mac" as const } : input.sizeChoice ? { sizeChoice: input.sizeChoice } : {}),
+    ...(input.checkoutMode ? { checkoutMode: input.checkoutMode } : {}),
     ...(input.lane ? { lane: input.lane } : {}),
     chat: {
       provider: input.provider,

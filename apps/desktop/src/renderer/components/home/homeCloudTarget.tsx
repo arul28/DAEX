@@ -3,6 +3,7 @@ import { adeCloudBinding } from "../../../shared/adeCloud/binding";
 import { CLOUD_CONNECT_GITHUB_TITLE } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import { extractError } from "../../lib/format";
 import { noteAccountProjectChange } from "../../state/accountProjectListClient";
 import { AdeCloudTray } from "../chat/AdeCloudComposerParts";
@@ -41,8 +42,14 @@ export function useHomeCloudTarget(args: {
     ? selected.row.rp.gitOriginUrl ?? selected.row.rp.remote?.gitOriginUrl ?? null
     : null;
   const projectOnGithub = githubRepoOf(projectOrigin) != null;
+  const projectOnDaex = isDaexHostedRemote(projectOrigin);
+  const isNewProject = selected?.kind === "new";
+  const newProjectRunsOnCloud = isNewProject
+    && !selected.keepLocalOnly
+    && (machine == null || machine.project !== selected.id || machine.key === HOME_CLOUD_OPTION_ID);
   const syntheticCloudChosen = selected != null
     && selected.kind !== "personal"
+    && !isNewProject
     && !cloudPickOfProject
     && machine?.project === selected.id
     && machine.key === HOME_CLOUD_OPTION_ID;
@@ -111,18 +118,21 @@ export function useHomeCloudTarget(args: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [addAttempt, projectOnGithub, projectOrigin, selectedId, syntheticCloudChosen]);
 
-  const pick = syntheticCloudChosen
-    ? accountCloudForSelection?.pick ?? undefined
-    : machine && machine.project === selected?.id
-      ? picks.find((candidate) => homePickKey(candidate) === machine.key)
-      : picks[0];
+  const pick = isNewProject
+    ? undefined
+    : syntheticCloudChosen
+      ? accountCloudForSelection?.pick ?? undefined
+      : machine && machine.project === selected?.id
+        ? picks.find((candidate) => homePickKey(candidate) === machine.key)
+        : picks[0];
   return {
     cloudPickOfProject,
     projectOrigin,
     projectOnGithub,
+    projectOnDaex,
     syntheticCloudChosen,
     pick,
-    isCloudTarget: pick?.kind === "cloud" || syntheticCloudChosen,
+    isCloudTarget: pick?.kind === "cloud" || syntheticCloudChosen || newProjectRunsOnCloud,
     accountAddError: accountCloudForSelection?.error ?? null,
     retryAccountAdd: () => setAddAttempt((count) => count + 1),
   };
@@ -189,8 +199,10 @@ function trayNotice(tone: AdeCloudTrayNotice["tone"], message: string, short: st
  */
 export function homeCloudGate(input: {
   isCloudTarget: boolean;
+  isNewProject?: boolean;
   syntheticCloudChosen: boolean;
   projectOnGithub: boolean;
+  projectOnDaex?: boolean;
   hasPick: boolean;
   githubHold: boolean;
   githubNeedsConnect: boolean;
@@ -198,14 +210,26 @@ export function homeCloudGate(input: {
   accountAddError: string | null;
 }): HomeCloudGate | null {
   if (!input.isCloudTarget) return null;
-  if (input.syntheticCloudChosen && !input.projectOnGithub) {
+  if (input.isNewProject) {
+    // New private-sync projects run on DAEX Cloud without GitHub; only a real server hold blocks.
+    if (input.githubHold) {
+      return { kind: "connect", blocked: CLOUD_CONNECT_GITHUB_TITLE };
+    }
+    return null;
+  }
+  if (input.syntheticCloudChosen && !input.projectOnGithub && !input.projectOnDaex) {
     return {
       kind: "notice",
-      notice: trayNotice("blocked", `${BRAND.CLOUD_NAME} gets your code from GitHub.`, "Publish to GitHub first.", ["publish"]),
-      blocked: `${BRAND.CLOUD_NAME} gets your code from GitHub. Publish this project first.`,
+      notice: trayNotice(
+        "blocked",
+        `Publish this local project to GitHub to run it on ${BRAND.CLOUD_NAME}.`,
+        "Publish to GitHub to use Cloud.",
+        ["publish"],
+      ),
+      blocked: `Publish this local project to GitHub to run it on ${BRAND.CLOUD_NAME}.`,
     };
   }
-  if (input.githubHold || input.githubNeedsConnect) {
+  if (input.githubHold || (input.githubNeedsConnect && !input.projectOnDaex)) {
     return { kind: "connect", blocked: input.githubHold ? CLOUD_CONNECT_GITHUB_TITLE : null };
   }
   if (input.access) {
@@ -219,8 +243,8 @@ export function homeCloudGate(input: {
     };
   }
   if (input.syntheticCloudChosen && !input.hasPick) {
-    const preparing = `Getting ${BRAND.CLOUD_NAME} ready for this project…`;
-    return { kind: "notice", notice: trayNotice("notice", preparing, "Getting it ready…"), blocked: preparing };
+    const preparing = `Getting ${BRAND.CLOUD_NAME} ready for this project...`;
+    return { kind: "notice", notice: trayNotice("notice", preparing, "Getting it ready..."), blocked: preparing };
   }
   return null;
 }
