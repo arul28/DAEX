@@ -13,7 +13,7 @@ import {
   resolveSentryUserId,
   SENTRY_FEEDBACK_MAX_CHARS,
 } from "../../../shared/sentry/capture";
-import { scrubFreeText, scrubString } from "../../../shared/sentry/scrub";
+import { scrubFreeTextThenCut, scrubString } from "../../../shared/sentry/scrub";
 import { webClientVersion } from "../../lib/webClientMode";
 import type { WebAnalyticsNamespace } from "./analytics";
 import type { AdeNamespace } from "./types";
@@ -139,13 +139,11 @@ async function sendPrepared(
   if (sendsToday().length >= MAX_DIAGNOSTIC_REPORTS_PER_DAY) {
     return { ok: false, reason: "local_limit", limit: MAX_DIAGNOSTIC_REPORTS_PER_DAY };
   }
-  // The note is scrubbed like the desktop's (secrets, emails, paths) and cut
+  // The note is scrubbed like the desktop's (secrets, emails, paths), then cut
   // to the room the report leaves; the report itself goes as it was shown.
   const room = Math.max(0, SENTRY_FEEDBACK_MAX_CHARS - report.length - NOTE_SEPARATOR.length);
   const rawNote = typeof options?.userMessage === "string" ? options.userMessage.trim() : "";
-  const note = rawNote && room > 0
-    ? scrubFreeText(rawNote.slice(0, room), { maxLength: room }).slice(0, room)
-    : "";
+  const note = rawNote && room > 0 ? scrubFreeTextThenCut(rawNote, room).slice(0, room) : "";
   // Ours, not Sentry's event id: support finds the note by this tag, and an
   // event id prefix is not searchable.
   const reference = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
@@ -205,8 +203,8 @@ function recordSend(): void {
 /**
  * The browser's view of the failure: what a person could paste themselves.
  * The screen's own words go through the free-text scrub (paths, emails,
- * secrets); the rest only through the secret scrub, so a route such as
- * `/lanes/<id>` stays readable.
+ * secrets) before they are cut; the rest only through the secret scrub, so a
+ * route such as `/lanes/<id>` stays readable.
  */
 function buildWebReport(context?: DiagnosticReportRequestPayload): string {
   const detail = context?.technicalDetail?.trim();
@@ -214,13 +212,13 @@ function buildWebReport(context?: DiagnosticReportRequestPayload): string {
     `${BRAND.NAME} web report`,
     "",
     `- Surface: ${scrubString(context?.surface ?? MANUAL_SURFACE)}`,
-    ...(context?.headline ? [`- What went wrong: ${scrubFreeText(context.headline, { maxLength: 300 })}`] : []),
+    ...(context?.headline ? [`- What went wrong: ${scrubFreeTextThenCut(context.headline, 300)}`] : []),
     ...(context?.code ? [`- Code: ${scrubString(context.code)}`] : []),
     `- ${BRAND.NAME} web version: ${webClientVersion() ?? "unknown"}`,
     `- Browser: ${navigator.userAgent}`,
     `- Screen: ${scrubString(window.location.pathname)}`,
     `- Time: ${new Date().toISOString()}`,
-    ...(detail ? ["", "Technical detail:", scrubFreeText(detail, { maxLength: DETAIL_MAX_CHARS })] : []),
+    ...(detail ? ["", "Technical detail:", scrubFreeTextThenCut(detail, DETAIL_MAX_CHARS)] : []),
   ];
   return lines.join("\n").slice(0, SENTRY_FEEDBACK_MAX_CHARS);
 }

@@ -6,7 +6,6 @@ import type {
   DiagnosticsManualSendResult,
 } from "../../../shared/types/diagnostics";
 import { describeManualSendFailure } from "../../../shared/diagnosticsUpload";
-import { scrubFreeText } from "../../../shared/sentry/scrub";
 import { Dialog, type DialogAction } from "../ui/dialog";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { tryOpenExternalUrl } from "../../lib/openExternal";
@@ -16,6 +15,7 @@ import {
   captureReportEvent,
   createReportDraft,
   formatReportSize,
+  noteAsSent,
   reportBridge,
   useReportDraftState,
   type ReportDraft,
@@ -339,17 +339,6 @@ function DraftStatus({ state, canSend }: { state: ReportDraftState; canSend: boo
     );
   }
   return null;
-}
-
-/**
- * The note as ADE sends it: cut to the room the report leaves, then the same
- * scrub main (`sentry/userFeedback.ts`) and the web client run, so secrets,
- * email addresses and paths read as removed here too.
- */
-function noteAsSent(note: string, maxChars: number): string {
-  const trimmed = note.trim();
-  if (!trimmed || maxChars <= 0) return "";
-  return scrubFreeText(trimmed.slice(0, maxChars), { maxLength: maxChars }).slice(0, maxChars);
 }
 
 /**
