@@ -632,8 +632,9 @@ struct AccountMachineList: Equatable {
 
 /// "Remove from account" signs a computer out of DAEX; "Forget" only hides it
 /// from the machine list. The copy for both, mirroring the desktop's helpers in
-/// apps/desktop/src/shared/accountDirectory.ts (change both together). Names
-/// come from the row; a missing name reads "this computer".
+/// apps/desktop/src/shared/accountDirectory.ts (change both together). The
+/// unpair copy is phone-only: desktop has no unpair. Names come from the row;
+/// a missing name reads "this computer".
 enum AccountMachineActionCopy {
   static let removeMenuLabel = "Remove from account…"
   static let forgetMenuLabel = "Forget…"

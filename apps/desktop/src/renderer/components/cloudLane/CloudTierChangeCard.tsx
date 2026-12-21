@@ -13,7 +13,7 @@ import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { noticeTone } from "../ui/notice/noticeTones";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, changeCloudLaneTier, cloudLaneChangesAvailable } from "./cloudLaneActions";
-import { tierChangeAndroidNote, tierChangeDiskChoices, tierChangeDiskLine, type TierChangeComputer } from "./cloudTierChangeFacts";
+import { tierChangeAndroidNote, tierChangeDiskChoices, tierChangeDiskLine, tierChangeDiskOnlyWait, type TierChangeComputer } from "./cloudTierChangeFacts";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -48,16 +48,6 @@ function waitText(move: boolean): string {
   return move
     ? "About 5 to 10 minutes: a new computer gets the lane's files, then the old one goes. Your files and chats stay."
     : "About 2 minutes: the computer restarts at the new size. Your files and chats stay.";
-}
-
-/**
- * What a disk-only grow does: the size change's job saves the chats, grows the
- * disk and starts the computer (a sleeping one too: the person's click wakes it).
- */
-function diskOnlyWait(resting: boolean): string {
-  return resting
-    ? `It wakes for a few minutes and uses credits while it is on. A disk can't shrink later.`
-    : `It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later.`;
 }
 
 /** The hours left, the plan's and the earned ones (as the ADE Cloud page counts them); null before the account is read. */
@@ -353,7 +343,7 @@ function DiskOnlyFacts({
           </button>
         ) : null}
       </dd>
-      <dt>Wait</dt><dd>{diskOnlyWait(resting)}</dd>
+      <dt>Wait</dt><dd>{tierChangeDiskOnlyWait(resting)}</dd>
     </dl>
   );
 }

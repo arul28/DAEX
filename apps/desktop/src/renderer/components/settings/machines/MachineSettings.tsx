@@ -623,7 +623,7 @@ function ContinueRow({ scope, reach }: { scope: SettingsMachinePage; reach: bool
     } finally {
       setSaving(false);
     }
-  }, [scope.pin, setValue]);
+  }, [scope.pin, scope.isThisMachine, scope.machineName, setValue]);
   return (
     <MachineRow
       icon={<Robot size={14} />}

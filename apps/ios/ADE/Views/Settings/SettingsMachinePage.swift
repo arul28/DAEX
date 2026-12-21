@@ -256,10 +256,9 @@ struct SettingsMachinePage: View {
 }
 
 /// The ask before "Sign out and wipe": a sheet, because what goes and what
-/// stays is a list. A plain yes-or-no question uses `.alert`: iOS 26 draws a
-/// `confirmationDialog` as a narrow see-through popover with no Cancel.
-/// The same lists as the desktop's `MACHINE_WIPE_REMOVES` / `MACHINE_WIPE_KEEPS`
-/// (`apps/desktop/src/shared/machineWipe.ts`); change both together.
+/// stays is a list. The lists match desktop's `MACHINE_WIPE_REMOVES` and
+/// `MACHINE_WIPE_KEEPS` (`apps/desktop/src/shared/machineWipe.ts`);
+/// `check-repo-invariants.mjs` checks that they stay equal.
 struct SettingsMachineWipeSheet: View {
   let machine: SettingsMachine
   let onConfirm: () -> Void
@@ -277,7 +276,7 @@ struct SettingsMachineWipeSheet: View {
   ]
 
   static let keeps = [
-    "Repositories, lanes and unpushed commits",
+    "Repos, lane folders and unpushed commits",
     "Templates, skills and workflows",
     "AI sign-ins made on that computer",
     "The \(Brand.name) app",
@@ -297,7 +296,7 @@ struct SettingsMachineWipeSheet: View {
           }
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-          Text(machine.online
+          Text(machine.online && !machine.isAsleep
             ? "It leaves your account now, then wipes itself."
             : "It leaves your account now and wipes itself when it’s next online.")
             .font(.subheadline)
@@ -777,10 +776,11 @@ struct SettingsMachinePageContent<Screens: View>: View {
     } else if machine.platform != .unknown {
       facts.append(Fact(label: "Platform", value: machine.platform.label))
     }
-    // The status line already says "Live", "Online" or "Last seen 3h ago".
+    // The status line already says "Live", "Online" or "Last seen 3h ago",
+    // unless it shows an error or "Connecting…" in its place.
     if !machine.isLive, !machine.online {
       let lastSeen = machineReachabilityText(isConnected: false, directoryOnline: false, lastSeenAt: machine.lastSeenAt)
-      if !machine.subtitle.contains(lastSeen) {
+      if error != nil || busy || !machine.subtitle.contains(lastSeen) {
         facts.append(Fact(label: "Last seen", value: lastSeen.replacingOccurrences(of: "Last seen ", with: "")))
       }
     }

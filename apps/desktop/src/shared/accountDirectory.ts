@@ -406,10 +406,7 @@ export function accountMachineRowName(machine: AdeAccountMachine): string | null
  * (iOS `SettingsMachine.spokenName`).
  */
 export function accountMachineSpokenName(machine: AdeAccountMachine): string | null {
-  const install = accountMachineInstallLabel(machine);
-  return install === BRAND.NAME
-    ? accountMachineRowName(machine) ?? accountMachineDisplayName(machine)
-    : accountMachineRowLabel(machine);
+  return machine.channel === "stable" ? accountMachineDisplayName(machine) : accountMachineRowLabel(machine);
 }
 
 /** A Remove warns when the machine reported in within this window. */

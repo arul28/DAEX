@@ -766,7 +766,9 @@ const WORKER_PREVENT_DEFAULT_RE = /\.preventDefault\(\s*\)/;
  * as set. String literals are kept whole: a `//` inside one is not a comment.
  * A template's `${…}` is code again, so its comments go too. Regex literals
  * are not recognized (a quote or `//` inside one can misread the rest of its
- * line); the files these checks read have none that matter.
+ * line); the files these checks read have none that matter. Swift files go
+ * through it too: a quote nested in a Swift `\(…)` can misread the rest of
+ * that line, which no check here depends on.
  */
 function withoutComments(text) {
   const out = [];
@@ -1064,7 +1066,7 @@ export function checkApplePlanWriterPublicKeys(root = DEFAULT_ROOT) {
   return errors;
 }
 
-const IOS_APP_SOURCES_REL = "apps/ios/ADE";
+const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEWidgets"];
 
 /**
  * The iPhone app asks a question with `.alert` or a sheet, never
@@ -1072,19 +1074,55 @@ const IOS_APP_SOURCES_REL = "apps/ios/ADE";
  * pointing at nothing, with no Cancel, and long text in it is cut off.
  */
 export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
-  const dir = path.join(root, IOS_APP_SOURCES_REL);
-  if (!fs.existsSync(dir)) return [];
   const errors = [];
   const walk = (folder) => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
       const full = path.join(folder, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.name.endsWith(".swift") && /(^|[^\w/])\.?confirmationDialog\(/m.test(withoutComments(fs.readFileSync(full, "utf8")))) {
+      else if (entry.name.endsWith(".swift")) {
+        const text = fs.readFileSync(full, "utf8");
+        if (!text.includes("confirmationDialog") || !/\bconfirmationDialog\(/.test(withoutComments(text))) continue;
         errors.push(`${path.relative(root, full)}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
       }
     }
   };
-  walk(dir);
+  for (const rel of IOS_APP_SOURCES_RELS) {
+    const dir = path.join(root, rel);
+    if (fs.existsSync(dir)) walk(dir);
+  }
+  return errors;
+}
+
+const MACHINE_WIPE_DESKTOP_REL = "apps/desktop/src/shared/machineWipe.ts";
+const MACHINE_WIPE_IOS_REL = "apps/ios/ADE/Views/Settings/SettingsMachinePage.swift";
+
+/**
+ * The "Sign out and wipe" question lists what goes and what stays. Desktop
+ * (`MACHINE_WIPE_REMOVES` / `MACHINE_WIPE_KEEPS`) and the iPhone sheet
+ * (`SettingsMachineWipeSheet.removes` / `.keeps`) must list the same lines in
+ * the same order, so neither promises something the other does not.
+ */
+export function checkMachineWipeListsMirror(root = DEFAULT_ROOT) {
+  const desktopPath = path.join(root, MACHINE_WIPE_DESKTOP_REL);
+  const iosPath = path.join(root, MACHINE_WIPE_IOS_REL);
+  if (!fs.existsSync(desktopPath) || !fs.existsSync(iosPath)) return [];
+  const desktop = fs.readFileSync(desktopPath, "utf8");
+  const ios = fs.readFileSync(iosPath, "utf8");
+  const strings = (body) => [...body.matchAll(/"((?:[^"\\]|\\.)*)"|`([^`]*)`/g)].map((m) => m[1] ?? m[2]);
+  const errors = [];
+  for (const [tsName, swiftName] of [["MACHINE_WIPE_REMOVES", "removes"], ["MACHINE_WIPE_KEEPS", "keeps"]]) {
+    const tsBody = desktop.match(new RegExp(`export const ${tsName} = \\[([\\s\\S]*?)\\]`))?.[1];
+    const swiftBody = ios.match(new RegExp(`static let ${swiftName} = \\[([\\s\\S]*?)\\]`))?.[1];
+    if (tsBody == null || swiftBody == null) {
+      errors.push(`${MACHINE_WIPE_DESKTOP_REL} / ${MACHINE_WIPE_IOS_REL}: cannot find ${tsName} or SettingsMachineWipeSheet.${swiftName}.`);
+      continue;
+    }
+    const expected = strings(tsBody).map((line) => line.replaceAll("${BRAND.NAME}", "\\(Brand.name)"));
+    const actual = strings(swiftBody);
+    if (JSON.stringify(expected) !== JSON.stringify(actual)) {
+      errors.push(`${MACHINE_WIPE_IOS_REL}: SettingsMachineWipeSheet.${swiftName} must match ${tsName} in ${MACHINE_WIPE_DESKTOP_REL} line for line.`);
+    }
+  }
   return errors;
 }
 
@@ -1107,6 +1145,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkDeviceKeyRefusalText(root),
     ...checkApplePlanWriterPublicKeys(root),
     ...checkIosNoConfirmationDialogs(root),
+    ...checkMachineWipeListsMirror(root),
   ];
 }
 

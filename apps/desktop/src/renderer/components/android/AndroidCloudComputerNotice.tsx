@@ -15,6 +15,7 @@ import { androidLowDiskSentence } from "../../../shared/androidDisk";
 import { cloudTierOfMachine, cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
 import { confirmDialog } from "../ui/dialog";
 import { changeCloudLaneTier, cloudLaneChangesAvailable } from "../cloudLane/cloudLaneActions";
+import { tierChangeDiskOnlyWait } from "../cloudLane/cloudTierChangeFacts";
 import type { NoticeAction } from "../ui/notice";
 import { Banner } from "../ui/notice";
 import { cloudBoxContext, cloudPendingLabel, useCloudBoxActions } from "../remoteTargets/useCloudBoxActions";
@@ -106,7 +107,7 @@ export function AndroidCloudComputerNotice({
           ? () => void (async () => {
             const ok = await confirmDialog({
               title: `Grow the disk of ${ctx.name} to ${toGb} GB?`,
-              message: `${BRAND.NAME} saves the chats on ${ctx.name}, grows the disk and starts ${BRAND.NAME} again: the computer restarts and is back in a few minutes. Chats and agent CLIs that were working continue after it; a command running in a terminal stops. The lane's chats show the steps. A disk can't shrink later.`,
+              message: `${tierChangeDiskOnlyWait(false)} The lane's chats show the steps.`,
               confirmLabel: "Grow the disk",
             });
             if (!ok) return;

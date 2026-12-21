@@ -118,7 +118,7 @@ export const MACHINE_WIPE_REMOVES = [
 ] as const;
 
 export const MACHINE_WIPE_KEEPS = [
-  "Repositories, lanes and unpushed commits",
+  "Repos, lane folders and unpushed commits",
   "Templates, skills and workflows",
   "AI sign-ins made on that computer",
   `The ${BRAND.NAME} app`,

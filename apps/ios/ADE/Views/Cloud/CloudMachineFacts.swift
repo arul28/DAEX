@@ -283,7 +283,8 @@ struct CloudDiskParts: View {
   }
 }
 
-/// What a disk grow does: desktop's facts (`CloudTierChangeCard`), cut to a phone dialog.
+/// What a disk grow does, in desktop's words (`tierChangeDiskOnlyWait`,
+/// `cloudTierChangeFacts.ts`). Change both together.
 func cloudDiskGrowBody(awake: Bool) -> String {
   awake
     ? "It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later."

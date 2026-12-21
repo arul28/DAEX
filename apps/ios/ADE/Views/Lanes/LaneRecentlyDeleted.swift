@@ -34,8 +34,7 @@ extension LanesTabView {
 /// the Lanes tab's Archived filter (`.flat`: lanes only, with the chats that
 /// went with them, under one header). The conversation sheet hangs off the
 /// List (`recentlyDeletedPresentations`), so a row scrolled out of view never
-/// takes it along. Each confirm sits on its row, so the popover on a wide
-/// screen points at that row.
+/// takes it along.
 struct RecentlyDeletedSections: View {
   let store: RecentlyDeletedStore
   let syncService: SyncService

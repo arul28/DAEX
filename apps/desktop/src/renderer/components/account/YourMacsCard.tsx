@@ -87,7 +87,6 @@ import { Banner } from "../ui/notice/Banner";
 import { ModernRows, ModernSection } from "../settings/primitives";
 import { RoutePills } from "./MachineRoutes";
 import { routesAvailable, useMachineRoutesControl } from "./useMachineRoutes";
-import { machineRouteItems } from "./machineRouteModel";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { ADE_CLOUD_MACHINE_ID, ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
@@ -933,7 +932,7 @@ export function YourMacsCard({
         await load();
       }
       setPendingRemoval(null);
-      showToast({ tone: "success", title: accountMachineRemovedToast(accountMachineDisplayName(target)) });
+      showToast({ tone: "success", title: accountMachineRemovedToast(accountMachineSpokenName(target)) });
     } catch (err) {
       setRemoveError(ipcErrorMessage(err) || "Couldn't remove that computer from your account.");
     } finally {
@@ -993,7 +992,7 @@ export function YourMacsCard({
         await load();
       }
       setPendingAccountForget(null);
-      showToast({ tone: "success", title: accountMachineForgottenToast(accountMachineDisplayName(target)) });
+      showToast({ tone: "success", title: accountMachineForgottenToast(accountMachineSpokenName(target)) });
     } catch (err) {
       setRemoveError(ipcErrorMessage(err) || "Couldn't forget that computer.");
     } finally {
@@ -1658,7 +1657,7 @@ export function YourMacsCard({
       {pendingWipe ? (
         <ConfirmSheet
           title={`Sign out and wipe ${accountMachineSpokenName(pendingWipe) ?? "Unnamed computer"}?`}
-          body={machineWipeConfirmBody(pendingWipe.online)}
+          body={machineWipeConfirmBody(pendingWipe.online && pendingWipe.sleepState !== "asleep")}
           confirmLabel="Sign out and wipe"
           danger
           busy={removing}

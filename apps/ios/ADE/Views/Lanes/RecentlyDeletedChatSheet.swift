@@ -222,7 +222,6 @@ struct RecentlyDeletedChatSheet: View {
     }
     .buttonStyle(ADEKitButtonStyle())
     .disabled(store.isBusy)
-    // On the button, so the popover on a wide screen points at it.
     .alert(
       "Remove from Recently deleted?",
       isPresented: $confirmingRemove
