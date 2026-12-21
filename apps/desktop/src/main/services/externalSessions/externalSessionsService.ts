@@ -1455,8 +1455,12 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     }
   };
 
-  /** One recovery per provider session at a time: a call that repeats gets the first one's chat. */
-  const recovering = new Map<string, Promise<ExternalSessionImportResult>>();
+  /**
+   * One recovery per provider session at a time. A second call waits and then
+   * runs in full: its own lane and scope checks decide whether it may have the
+   * chat the first one made, so it never gets another caller's result.
+   */
+  const recovering = new Map<string, Promise<unknown>>();
 
   /**
    * A Claude session can go on in a newer file with the same history. The id
@@ -1464,12 +1468,14 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
    * once more to learn which ids are one conversation.
    */
   const claudeConversationIds = async (record: Pick<ExternalSessionDiscoveryRecord, "id" | "cwd">): Promise<string[]> => {
+    // Without a folder the read would have no scope, and cover every project.
+    if (!record.cwd) return [];
     const rows = await discoverRecoverableSessions("claude", {
       homeDir: args.homeDir,
       env: args.env,
       projectRoot: args.projectRoot,
       limit: PROJECT_SCOPE_DISCOVERY_LIMIT,
-      scopeRoots: record.cwd ? [record.cwd] : null,
+      scopeRoots: [record.cwd],
       recovery: { parentSessionId: null },
       logger: args.logger,
     });
@@ -1521,6 +1527,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     const { ref } = resolveImportedRef(imported, record);
     if (ref) {
       const chatSummary = ref.kind === "chat" ? await importer.getSessionSummary?.(ref.sessionId) ?? null : null;
+      // A caller bound to one lane learns only that the session is taken.
+      if (enforceLaneScopeCwd && chatSummary?.laneId !== laneId) {
+        throw new Error(`This session is already open in ${BRAND.NAME}, in another lane.`);
+      }
       if (!chatSummary) {
         throw new Error(`This session is already open in ${BRAND.NAME} as ${ref.kind === "cli" ? "terminal" : "chat"} '${ref.sessionId}'.`);
       }
@@ -1581,6 +1591,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       // ran in is gone, the person names the lane that replaced it.
       const parentLaneId = args.sessionService.list({ limit: null })
         .find((session) => session.id === parentChatSessionId)?.laneId ?? null;
+      if (enforceLaneScopeCwd && parentLaneId !== laneId) {
+        throw new Error("The chat of this subagent's parent is in another lane, so this lane cannot link to it.");
+      }
       const homeLaneId = summary.home?.kind === "lane" ? summary.home.laneId : null;
       if (homeLaneId && laneId !== homeLaneId && laneId !== parentLaneId) {
         throw new Error(`This subagent ran in lane '${homeLaneId}'. Import it there${
@@ -1649,11 +1662,15 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       if (importArgs.target !== "chat") throw new Error("A recovery brings a session back as a chat: use target \"chat\".");
       const sessionId = validateRecoverySessionId(importArgs.provider, importArgs.sessionId);
       const key = `${importArgs.provider}:${sessionId}`;
-      const running = recovering.get(key);
-      if (running) return running;
-      const run = runRecovery(importArgs, sessionId).finally(() => recovering.delete(key));
-      recovering.set(key, run);
-      return run;
+      const previous = recovering.get(key) ?? Promise.resolve();
+      const run = previous.then(() => runRecovery(importArgs, sessionId));
+      const settled = run.catch(() => undefined);
+      recovering.set(key, settled);
+      try {
+        return await run;
+      } finally {
+        if (recovering.get(key) === settled) recovering.delete(key);
+      }
     }
     const provider = importArgs.provider;
     if (!PROVIDERS.includes(provider)) throw new Error(`Unsupported external session provider '${provider}'.`);

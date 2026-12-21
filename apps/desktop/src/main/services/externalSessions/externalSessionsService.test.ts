@@ -763,10 +763,17 @@ describe("recovery of sessions whose chat is gone", () => {
     await expect(recover(childId)).rejects.toThrow(/Recover the parent first/);
     expect(recoverExternalChatSession).not.toHaveBeenCalled();
 
-    const [first, second] = await Promise.all([recover(parentId), recover(parentId)]);
-    expect(first).toMatchObject({ chatSessionId: "chat-1", recovery: { created: true, restored: "session" } });
-    expect(second).toEqual(first);
-    await expect(recover(parentId)).resolves.toMatchObject({ chatSessionId: "chat-1", recovery: { created: false } });
+    // Two calls at once: one chat, and a caller bound to another lane gets its own refusal, not the first one's chat.
+    const [first, second, otherLane] = await Promise.allSettled([
+      recover(parentId),
+      recover(parentId),
+      service.importExternalSession({
+        recover: true, provider: "claude", sessionId: parentId, laneId: "lane-new", target: "chat", mode: "fork", enforceLaneScopeCwd: newLaneCwd,
+      }),
+    ]);
+    expect(first).toMatchObject({ value: { chatSessionId: "chat-1", recovery: { created: true, restored: "session" } } });
+    expect(second).toMatchObject({ value: { chatSessionId: "chat-1", recovery: { created: false } } });
+    expect(otherLane).toMatchObject({ status: "rejected", reason: { message: expect.stringMatching(/not permitted/) } });
 
     await expect(recover(childId)).resolves.toMatchObject({
       chatSessionId: "chat-2",

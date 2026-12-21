@@ -77,7 +77,7 @@ export const EXTERNAL_SESSION_PREVIEW_WINDOW_BYTES = 2 * 1024 * 1024;
  * this size. Older bytes stay reachable through `olderCursor`.
  */
 export const EXTERNAL_SESSION_PREVIEW_MAX_WINDOW_BYTES = 16 * 1024 * 1024;
-/** Decoded history a recovery holds at most; the newest part is kept. */
+/** Decoded history (UTF-8 bytes of its events) a recovery keeps at most, newest first. One more page is read at most. */
 const WHOLE_HISTORY_MAX_BYTES = 64 * 1024 * 1024;
 /** Content events per page of a recovery: a page ends at its byte window, not here. */
 const WHOLE_HISTORY_PAGE_EVENTS = 100_000;
@@ -375,6 +375,7 @@ export async function loadWholeExternalSessionHistory(
 ): Promise<{ events: AgentChatEventEnvelope[]; truncated: boolean }> {
   const pages: AgentChatEventEnvelope[][] = [];
   let decodedBytes = 0;
+  let capped = false;
   let shortened = false;
   let before: string | null = null;
   do {
@@ -389,15 +390,23 @@ export async function loadWholeExternalSessionHistory(
     if (page.unreadable || (page.olderCursor !== null && page.olderCursor === before)) {
       throw new Error(`The ${args.provider} log of session '${args.sessionId}' could not be read to its start. Nothing was created. Try again.`);
     }
-    pages.push(page.events);
-    for (const envelope of page.events) {
-      decodedBytes += JSON.stringify(envelope).length;
+    // Newest first, so the page that reaches the cap keeps its newest part only.
+    let from = page.events.length;
+    while (from > 0) {
+      const envelope = page.events[from - 1]!;
+      const size = Buffer.byteLength(JSON.stringify(envelope), "utf8");
+      if (decodedBytes + size > WHOLE_HISTORY_MAX_BYTES) {
+        capped = true;
+        break;
+      }
+      decodedBytes += size;
       shortened ||= envelope.provenance?.messageId?.endsWith(CLIPPED_MESSAGE_KEY) === true;
+      from -= 1;
     }
+    pages.push(page.events.slice(from));
     before = page.olderCursor;
     await new Promise<void>((resolve) => setImmediate(resolve));
-  } while (before !== null && decodedBytes < WHOLE_HISTORY_MAX_BYTES);
-  const olderLeftOut = before !== null;
+  } while (before !== null && !capped);
   return {
     events: finalizeExternalImportEvents(pages.reverse().flat(), {
       sessionId: args.chatSessionId,
@@ -405,9 +414,9 @@ export async function loadWholeExternalSessionHistory(
       externalSessionId: args.sessionId,
       laneId: args.laneId ?? null,
       maxEvents: Number.MAX_SAFE_INTEGER,
-      transcriptBytesTruncated: olderLeftOut,
+      transcriptBytesTruncated: capped,
       transcriptByteLimit: WHOLE_HISTORY_MAX_BYTES,
     }),
-    truncated: olderLeftOut || shortened,
+    truncated: capped || shortened,
   };
 }
