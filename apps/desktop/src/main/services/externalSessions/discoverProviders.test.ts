@@ -2,11 +2,14 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearOpenCodeBinaryCache } from "../opencode/openCodeBinaryManager";
+import { discoverAntigravitySessions } from "./discoverAntigravity";
 import { discoverClaudeSessions } from "./discoverClaude";
 import { discoverCodexSessions } from "./discoverCodex";
+import { loadWholeExternalSessionHistory } from "./events";
 import { discoverDroidSessions, droidProjectSlugForCwd } from "./discoverDroid";
 import { claudeProjectSlugForCwd } from "./discoveryUtils";
 
@@ -121,6 +124,34 @@ function writeCodexStateDb(
   } finally {
     db.close();
   }
+}
+
+const utf8 = (value: string) => new TextEncoder().encode(value);
+
+/** One length-delimited protobuf field, as agy writes its step payloads. */
+function agyField(number: number, ...parts: Uint8Array[]): Uint8Array {
+  const varint = (value: number): number[] => (value < 128 ? [value] : [(value & 127) | 128, ...varint(value >>> 7)]);
+  const body = Buffer.concat(parts);
+  return Uint8Array.from([...varint((number << 3) | 2), ...varint(body.length), ...body]);
+}
+
+const agyUserStep = (text: string): [number, Uint8Array] => [14, agyField(19, agyField(2, utf8(text)))];
+
+function writeAgyConversation(homeDir: string, cwd: string, id: string, meta: Uint8Array[], steps: Array<[number, Uint8Array]>): string {
+  const file = path.join(homeDir, ".gemini", "antigravity-cli", "conversations", `${id}.db`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB); CREATE TABLE trajectory_metadata_blob(data BLOB); BEGIN");
+    const insert = db.prepare("INSERT INTO steps VALUES (?, ?, 3, ?)");
+    steps.forEach(([type, payload], idx) => insert.run(idx, type, payload));
+    db.prepare("INSERT INTO trajectory_metadata_blob VALUES (?)")
+      .run(Buffer.concat([agyField(1, agyField(1, utf8(pathToFileURL(cwd).href))), ...meta]));
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+  return file;
 }
 
 beforeEach(() => {
@@ -293,6 +324,81 @@ describe("external session provider discovery", () => {
       openSync.mockRestore();
     }
     expect(openedPaths).not.toContain(outsidePath);
+  });
+
+  it("recovers only the Codex threads DAEX ran, archived ones included, with a parent both records agree on", async () => {
+    const homeDir = path.join(root, "home");
+    const cwd = path.join(root, "repo");
+    const at = 1_780_000_000_000;
+    const [lead, terminal, child, disputed] = ["1", "2", "3", "4"].map((digit) => `${digit.repeat(8)}-1111-4111-8111-111111111111`) as [string, string, string, string];
+    const spawnedBy = (parent: string) => ({ subagent: { thread_spawn: { parent_thread_id: parent, depth: 1 } } });
+    const thread = (id: string) => ({ id, rolloutPath: codexRolloutPath(homeDir, id), cwd, createdAtMs: at, updatedAtMs: at });
+    // Closing the chat archived the thread; the store still names the old place.
+    writeCodexRollout(path.join(homeDir, ".codex", "archived_sessions", path.basename(codexRolloutPath(homeDir, lead))), { id: lead, cwd, originator: "ade_desktop" }, [codexUserRow("lead")]);
+    writeCodexRollout(codexRolloutPath(homeDir, terminal), { id: terminal, cwd }, [codexUserRow("a person's own terminal")]);
+    writeCodexRollout(codexRolloutPath(homeDir, child), { id: child, cwd, originator: "ade_desktop", source: spawnedBy(lead) }, [codexUserRow("child")]);
+    writeCodexRollout(codexRolloutPath(homeDir, disputed), { id: disputed, cwd, originator: "ade_desktop", source: spawnedBy(terminal) }, [codexUserRow("disputed")]);
+    writeCodexStateDb(
+      homeDir,
+      [{ ...thread(lead), archived: 1 }, thread(terminal), { ...thread(child), agentRole: "worker" }, { ...thread(disputed), agentRole: "worker" }],
+      [{ parent: lead, child }, { parent: lead, child: disputed }],
+    );
+    const recover = (parentSessionId: string | null) => discoverCodexSessions({ homeDir, env: {}, scopeRoots: [cwd], recovery: { parentSessionId } });
+
+    await expect(recover(null)).resolves.toEqual([
+      expect.objectContaining({ id: lead, recoveryOrigin: { startedBy: "daex", parentSessionId: null } }),
+    ]);
+    await expect(recover(lead)).resolves.toEqual([
+      expect.objectContaining({ id: child, recoveryOrigin: { startedBy: "daex", parentSessionId: lead } }),
+    ]);
+  });
+
+  it("recovers an Antigravity subagent only when its recorded parent is a DAEX conversation", async () => {
+    const homeDir = path.join(root, "home");
+    const cwd = path.join(root, "repo");
+    const [lead, child, terminal, terminalChild] = ["1", "2", "3", "4"].map((digit) => `${digit.repeat(8)}-1111-4111-8111-111111111111`) as [string, string, string, string];
+    // A message from another conversation (step 101): 114.2.10.1 content, 114.4.3 sender.
+    const messageFrom = (sender: string): [number, Uint8Array] => [101, agyField(
+      114,
+      agyField(2, agyField(10, agyField(1, utf8("check the parser")))),
+      agyField(4, agyField(3, utf8(sender))),
+    )];
+    const guidance = agyField(20, agyField(1, utf8("acp_system_prompt")), agyField(2, utf8("## DAEX\nguidance")));
+    writeAgyConversation(homeDir, cwd, lead, [guidance], [agyUserStep("lead the work")]);
+    writeAgyConversation(homeDir, cwd, child, [], [messageFrom(lead)]);
+    writeAgyConversation(homeDir, cwd, terminal, [], [agyUserStep("a person's own terminal")]);
+    writeAgyConversation(homeDir, cwd, terminalChild, [], [messageFrom(terminal)]);
+    const recover = (parentSessionId: string | null) => discoverAntigravitySessions({ homeDir, env: {}, scopeRoots: [cwd], recovery: { parentSessionId } });
+
+    expect((await recover(null)).map((session) => session.id)).toEqual([lead]);
+    await expect(recover(lead)).resolves.toEqual([
+      expect.objectContaining({ id: child, recoveryOrigin: { startedBy: "daex", parentSessionId: lead } }),
+    ]);
+    await expect(recover(terminal)).resolves.toEqual([]);
+  });
+
+  it("reads a long Antigravity history across every page, and says when a message was shortened", async () => {
+    const homeDir = path.join(root, "home");
+    const sessionId = "55555555-1111-4111-8111-111111111111";
+    const load = async (steps: Array<[number, Uint8Array]>, id: string) => {
+      const sourcePath = writeAgyConversation(homeDir, root, id, [], steps);
+      const history = await loadWholeExternalSessionHistory({
+        provider: "antigravity",
+        sessionId: id,
+        chatSessionId: "chat-1",
+        record: { provider: "antigravity", id, cwd: root, title: null, preview: null, messages: null, createdAt: 1_780_000_000_000, updatedAt: null, messageCount: null, sourcePath },
+      });
+      return { ...history, texts: history.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : [])) };
+    };
+
+    // One page scans 2,000 steps and one import used to stop at 2,000 events.
+    const prompts = Array.from({ length: 4_100 }, (_, index) => `prompt ${index}`);
+    const whole = await load(prompts.map(agyUserStep), sessionId);
+    expect(whole.texts).toEqual(prompts);
+    expect(whole.truncated).toBe(false);
+
+    await expect(load([agyUserStep("x".repeat(40_000))], sessionId.replace("55555555", "66666666")))
+      .resolves.toMatchObject({ truncated: true });
   });
 
   it("scopes Droid session directories before the recent-session cut", async () => {

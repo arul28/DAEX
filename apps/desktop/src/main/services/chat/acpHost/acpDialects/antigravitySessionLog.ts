@@ -579,6 +579,12 @@ export type AntigravityConversationMeta = {
   systemPrompt: string | null;
   /** True for a subagent's conversation: it opens with its parent's message. */
   isSubagent: boolean;
+  /**
+   * The conversation that started this one: agy's own parent fields, else the
+   * sender of its opening message. Null when agy recorded only that it is a
+   * subagent (a hidden conversation, or a bare `source_metadata` id).
+   */
+  parentConversationId: string | null;
 };
 
 function workspacePath(url: string): string | null {
@@ -608,10 +614,19 @@ function keyedText(bytes: Uint8Array, key: string, depth: number): string | null
 
 export function readAntigravityConversationMeta(file: string): AntigravityConversationMeta | undefined {
   return withLog(file, (db) => {
-    const first = db.prepare("SELECT step_type AS type FROM steps ORDER BY idx LIMIT 1").get<{ type?: unknown }>();
+    const first = db
+      .prepare(
+        `SELECT step_type AS type, CASE WHEN step_type = ${STEP_TYPE_MESSAGE} THEN substr(step_payload, 1, ?) END AS payload FROM steps ORDER BY idx LIMIT 1`,
+      )
+      .get<{ type?: unknown; payload?: unknown }>(MAX_PAYLOAD_BYTES);
     const isSubagentStep = first?.type === STEP_TYPE_MESSAGE;
+    const opening = isSubagentStep && first?.payload instanceof Uint8Array
+      ? parseAntigravityStep(0, STEP_TYPE_MESSAGE, first.payload)
+      : null;
+    const sender = opening?.kind === "message" ? opening.senderId : null;
+    const senderId = sender && isAgentConversationId(sender) ? sender : null;
     if (!hasTable(db, "trajectory_metadata_blob")) {
-      return { workspace: null, createdAtMs: null, systemPrompt: null, isSubagent: isSubagentStep };
+      return { workspace: null, createdAtMs: null, systemPrompt: null, isSubagent: isSubagentStep, parentConversationId: senderId };
     }
     const row = db
       .prepare("SELECT substr(data, 1, ?) AS data FROM trajectory_metadata_blob LIMIT 1")
@@ -634,6 +649,7 @@ export function readAntigravityConversationMeta(file: string): AntigravityConver
       createdAtMs: seconds && seconds > 0 ? seconds * 1000 : null,
       systemPrompt: blob ? keyedText(blob, SYSTEM_PROMPT_KEY, META_SEARCH_DEPTH) : null,
       isSubagent: isSubagentStep || hasParentLink,
+      parentConversationId: text(blob, 5) || text(blob, 12, 1, 1) || senderId,
     };
   });
 }

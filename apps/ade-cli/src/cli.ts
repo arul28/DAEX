@@ -44413,11 +44413,20 @@ function formatSearchStatus(value: unknown): string {
 
 function formatExternalSessions(value: unknown): string {
   if (isRecord(value) && (value.kind === "cli" || value.kind === "chat")) {
+    const recovery = isRecord(value.recovery) ? value.recovery : null;
     return renderKeyValues(`${BRAND.NAME} external session import`, [
       ["kind", value.kind],
       ["session", value.sessionId ?? value.chatSessionId],
       ["pty", value.ptyId],
       ["lane", value.laneId],
+      ...(recovery
+        ? [
+            ["created", recovery.created === true ? "yes" : "no, this chat already holds the session"],
+            ["restored", recovery.restored],
+            ["history", recovery.created !== true ? null : recovery.partial === true ? "not whole: see the notice in the chat" : "whole"],
+            ["parent chat", recovery.parentSessionId],
+          ] satisfies Array<[string, unknown]>
+        : []),
     ]);
   }
 
@@ -44441,6 +44450,32 @@ function formatExternalSessions(value: unknown): string {
   const sessions = Array.isArray(value)
     ? value.filter(isRecord)
     : firstArray(value, ["sessions", "results", "items"]);
+  if (sessions.some((session) => isRecord(session.recovery))) {
+    return renderTable(
+      ["provider", "id", "parent", "lane", "resume", "fork", "status", "title"],
+      sessions.map((session) => {
+        const recovery = isRecord(session.recovery) ? session.recovery : {};
+        const home = isRecord(session.home) ? session.home : {};
+        const held = isRecord(session.importedSessionRef) ? session.importedSessionRef.sessionId : null;
+        return [
+          session.provider,
+          session.id,
+          recovery.parentSessionId,
+          home.kind === "lane" ? home.laneId : home.kind === "removed-lane" ? `removed: ${session.cwd}` : session.cwd,
+          recovery.resume === true ? "yes" : "no",
+          recovery.fork ?? "unreadable",
+          held
+            ? `in chat ${held}`
+            : recovery.deletedChatId
+              ? `in Recently deleted: ${recovery.deletedChatId}`
+              : session.possiblyActive ? "active" : "",
+          session.title ?? session.preview,
+        ];
+      }),
+      "",
+      { fullColumns: ["id", "parent", "lane", "status"] },
+    );
+  }
   return renderTable(
     ["provider", "id", "cwd", "status", "title"],
     sessions.map((session) => [

@@ -95,6 +95,7 @@ type CodexRecordSeed = {
   fallbackPreview: string | null;
   /** Parent threads collapsed into this fork; see `isCodexForkContinuation`. */
   lineageIds?: string[];
+  recoveryOrigin?: ExternalSessionDiscoveryRecord["recoveryOrigin"];
 };
 
 /**
@@ -863,6 +864,104 @@ function codexSeedsFromStateDb(
   }
 }
 
+/** The originators DAEX's own chats give their app-server (`clientInfo.name`). Its title and fork helpers use other names. */
+const DAEX_CHAT_ORIGINATORS: ReadonlySet<string> = new Set(["ade", "ade_desktop"]);
+
+/** The parent a spawned thread's own `session_meta.source` names, or null. */
+function codexSourceParentThreadId(rawSource: unknown): string | null {
+  const text = asString(rawSource);
+  const source = asRecord(rawSource) ?? (text?.startsWith("{") ? asRecord(safeParseJson(text)) : null);
+  return asString(asRecord(asRecord(source?.subagent)?.thread_spawn)?.parent_thread_id);
+}
+
+/** Codex archives a thread by moving its rollout to `archived_sessions/`; the store can still name the old place. */
+function codexRolloutOnDisk(codexDir: string, rolloutPath: string): string {
+  if (safeStat(rolloutPath)?.isFile()) return rolloutPath;
+  const archived = path.join(codexDir, "archived_sessions", path.basename(rolloutPath));
+  return safeStat(archived)?.isFile() ? archived : rolloutPath;
+}
+
+/**
+ * The threads DAEX's own chats ran, for a recovery. Codex's thread store is
+ * the authority: it holds archived threads (DAEX archives a thread when its
+ * chat closes) and the parent of each spawned one. A thread counts only when
+ * its rollout names DAEX as the originator, so a rollout that is missing or
+ * compressed is left out and counted in the log.
+ */
+function codexRecoverySeeds(
+  args: ExternalSessionDiscoveryArgs,
+  codexDir: string,
+  limit: number,
+  lookupId: string | null,
+): CodexRecordSeed[] {
+  const db = openExternalSessionDb(path.join(codexDir, CODEX_STATE_DB_BASENAME), args.logger);
+  if (!db) return [];
+  try {
+    const parentId = args.recovery?.parentSessionId ?? null;
+    const [where, params] = lookupId
+      ? ["t.id = ?", [lookupId]]
+      : parentId
+        ? ["e.parent_thread_id = ?", [parentId]]
+        : ["e.child_thread_id IS NULL AND COALESCE(t.agent_role, '') = ''", []];
+    const rows = db.prepare(`
+      SELECT t.id AS id, t.rollout_path AS rolloutPath, t.cwd AS cwd, t.source AS source,
+             t.agent_role AS agentRole, t.name AS name,
+             COALESCE(NULLIF(t.created_at_ms, 0), t.created_at * 1000) AS createdAtMs,
+             ${CODEX_THREAD_UPDATED_AT_MS_SQL} AS updatedAtMs,
+             e.parent_thread_id AS parentThreadId
+        FROM threads t
+        LEFT JOIN thread_spawn_edges e ON e.child_thread_id = t.id
+       WHERE ${where}
+       ORDER BY updatedAtMs DESC, t.id DESC
+       LIMIT ?
+    `).all(...params, CODEX_STATE_DB_ROW_CEILING);
+    const scratch = Buffer.allocUnsafe(CODEX_SESSION_META_MAX_BYTES);
+    const seeds: CodexRecordSeed[] = [];
+    let unproven = 0;
+    for (const raw of rows) {
+      if (seeds.length >= limit) break;
+      const row = codexThreadRow(raw);
+      if (!row || !cwdIsInScope(row.cwd, args.scopeRoots)) continue;
+      const rolloutPath = codexRolloutOnDisk(codexDir, row.rolloutPath);
+      const meta = rolloutPath.endsWith(".jsonl.zst") ? null : readCodexSessionMeta(rolloutPath, scratch);
+      if (!meta || meta.id !== row.id) {
+        unproven += 1;
+        continue;
+      }
+      if (!DAEX_CHAT_ORIGINATORS.has(meta.originator?.toLowerCase() ?? "")) continue;
+      const storeParent = asString(asRecord(raw)?.parentThreadId);
+      const ownParent = codexSourceParentThreadId(meta.source) ?? codexSourceParentThreadId(row.source);
+      // Two records that disagree prove no parent.
+      if (storeParent && ownParent && storeParent !== ownParent) continue;
+      const parentSessionId = storeParent ?? ownParent;
+      // A subagent whose parent Codex did not record cannot be linked, and is no top-level session either.
+      if (!parentSessionId && (row.agentRole || meta.agentRole || structuredCodexSource(meta.source))) continue;
+      if (!lookupId && !parentId && parentSessionId) continue;
+      const stat = safeStat(rolloutPath);
+      seeds.push({
+        id: row.id,
+        rolloutPath,
+        cwd: row.cwd ?? meta.cwd,
+        title: row.name ?? meta.title,
+        createdAt: row.createdAt ?? meta.createdAt,
+        updatedAt: row.updatedAt,
+        mtimeMs: stat ? Math.floor(stat.mtimeMs) : null,
+        fallbackPreview: null,
+        recoveryOrigin: { startedBy: "daex", parentSessionId },
+      });
+    }
+    if (unproven) args.logger?.warn?.("external_sessions.codex_recovery_unproven", { count: unproven });
+    return seeds;
+  } catch (error) {
+    args.logger?.warn?.("external_sessions.codex_state_db_query_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  } finally {
+    closeExternalSessionDb(db);
+  }
+}
+
 /**
  * Pre-state-DB discovery: walk `sessions/YYYY/MM/DD` and classify each rollout
  * from its `session_meta` prefix. Only reachable when the state DB is missing,
@@ -944,6 +1043,7 @@ async function codexRecordFromSeed(
     sourceMtimeMs: seed.mtimeMs,
   });
   if (seed.lineageIds?.length) record.lineageIds = seed.lineageIds;
+  if (seed.recoveryOrigin) record.recoveryOrigin = seed.recoveryOrigin;
   record.sizeBytes = exists && stat ? stat.size : null;
   return record;
 }
@@ -971,8 +1071,10 @@ export async function discoverCodexSessions(
   const byId = new Map<string, HomeSeed>();
   for (const configHome of codexTranscriptHomes(args)) {
     const index = readCodexIndex(path.join(configHome.dir, "session_index.jsonl"));
-    const seeds = codexSeedsFromStateDb(args, configHome.dir, limit, lookupId, ctx)
-      ?? codexSeedsFromFiles(path.join(configHome.dir, "sessions"), limit, lookupId, args.scopeRoots, ctx);
+    const seeds = args.recovery
+      ? codexRecoverySeeds(args, configHome.dir, limit, lookupId)
+      : codexSeedsFromStateDb(args, configHome.dir, limit, lookupId, ctx)
+        ?? codexSeedsFromFiles(path.join(configHome.dir, "sessions"), limit, lookupId, args.scopeRoots, ctx);
     for (const seed of seeds) {
       // Transcript activity only. `session_index.jsonl` also moves when a thread
       // is renamed, so letting it pick the copy could keep an older transcript

@@ -96,7 +96,7 @@ export function claudeConfigHomeDirs(args: ExternalSessionDiscoveryArgs = {}): E
  * `projects/` folder holds no Claude session (this also keeps a Codex preset
  * home, which has `sessions/` instead, out of the scan).
  */
-function claudeProjectHomes(args: ExternalSessionDiscoveryArgs): ExternalSessionConfigHome[] {
+export function claudeProjectHomes(args: ExternalSessionDiscoveryArgs): ExternalSessionConfigHome[] {
   return claudeConfigHomeDirs(args)
     .filter((home) => safeReadDir(path.join(home.dir, "projects")).length > 0);
 }
@@ -127,7 +127,7 @@ function explicitClaudeTitleFromRecords(records: unknown[]): string | null {
   return null;
 }
 
-function claudeScanRecords(filePath: string): {
+export function claudeScanRecords(filePath: string): {
   prefix: unknown[];
   suffix: unknown[];
   combined: unknown[];
@@ -137,7 +137,7 @@ function claudeScanRecords(filePath: string): {
   return { prefix, suffix, combined: [...prefix, ...suffix] };
 }
 
-function latestClaudeModel(records: unknown[]): string | null {
+export function latestClaudeModel(records: unknown[]): string | null {
   for (const item of records.slice().reverse()) {
     const message = asRecord(asRecord(item)?.message);
     if (asString(message?.role) !== "assistant") continue;
@@ -179,7 +179,7 @@ function claudeSessionCwd(records: unknown[], projectDirName: string | null): st
  * instead would hide a real CLI session the moment one SDK-driven turn landed in
  * it; those sessions resume fine and must stay listed.
  */
-function isClaudeSdkOriginTranscript(records: unknown[]): boolean {
+export function isClaudeSdkOriginTranscript(records: unknown[]): boolean {
   const entrypoints: string[] = [];
   for (const item of records) {
     const entrypoint = asString(asRecord(item)?.entrypoint)?.toLowerCase();
@@ -407,7 +407,8 @@ export async function discoverClaudeSessions(
     }
     const scan = claudeScanRecords(candidate.filePath);
     const jsonl = scan.combined;
-    if (!args.includeAdeOwned && isClaudeSdkOriginTranscript(scan.prefix)) continue;
+    // A recovery wants exactly the rows the normal list hides.
+    if (args.recovery ? !isClaudeSdkOriginTranscript(scan.prefix) : !args.includeAdeOwned && isClaudeSdkOriginTranscript(scan.prefix)) continue;
     const cwd = claudeSessionCwd(jsonl, path.basename(path.dirname(candidate.filePath)));
     let createdAt: number | null = null;
     for (const item of jsonl) {
@@ -434,6 +435,7 @@ export async function discoverClaudeSessions(
     // The home the transcript was found in, so an import launches the resume
     // under the same account instead of the provider's default one.
     record.configHome = candidate.configHome;
+    if (args.recovery) record.recoveryOrigin = { startedBy: "sdk", parentSessionId: null };
     // The model of the newest assistant turn, so a continue keeps it instead
     // of switching the session to ADE's default Claude model.
     const lastModel = latestClaudeModel(scan.suffix) ?? latestClaudeModel(scan.prefix);

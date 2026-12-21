@@ -73,7 +73,8 @@ import {
   transplantClaudeSession as staticTransplantClaudeSession,
 } from "../externalSessions/claudeSessionTransplant";
 import { findCodexRolloutPathBySessionId, findCodexRolloutPathBySessionIdAsync } from "../externalSessions/discoverCodex";
-import { loadExternalSessionEvents } from "../externalSessions/events";
+import { loadExternalSessionEvents, loadWholeExternalSessionHistory } from "../externalSessions/events";
+import type { ExternalChatRecoverySource } from "../externalSessions/externalSessionsService";
 import { loadExternalSessionDetail } from "../externalSessions/externalSessionDetail";
 import {
   createDeletedChatsService,
@@ -72841,6 +72842,8 @@ export function createAgentChatService(args: {
     importedAt: number,
     targetDescriptor?: ReturnType<typeof getModelById>,
     reopen?: ImportReopenSource,
+    /** A recovery: the session's history, read from its log already. */
+    recoveredHistory?: AgentChatEventEnvelope[],
   ): Promise<AgentChatImportExternalSessionResult> => {
     const externalSessionId = args.externalSessionId.trim();
     if (hasPathSeparator(externalSessionId)) {
@@ -72931,15 +72934,16 @@ export function createAgentChatService(args: {
           reusedMessageIds: repair.reusedMessageIds,
         });
       }
-      const events = claudeJsonlToChatEvents(targetLines, {
-        sessionId: managed.session.id,
-        provider: "claude",
-        externalSessionId,
-        importedAt,
-        laneId: managed.session.laneId,
-        transcriptBytesTruncated: targetTranscriptTruncated,
-        transcriptByteLimit: MAX_IMPORT_TRANSCRIPT_BYTES,
-      });
+      const events = recoveredHistory?.map((envelope) => ({ ...envelope, sessionId: managed.session.id }))
+        ?? claudeJsonlToChatEvents(targetLines, {
+          sessionId: managed.session.id,
+          provider: "claude",
+          externalSessionId,
+          importedAt,
+          laneId: managed.session.laneId,
+          transcriptBytesTruncated: targetTranscriptTruncated,
+          transcriptByteLimit: MAX_IMPORT_TRANSCRIPT_BYTES,
+        });
       // A transplant writes a new Claude session and leaves the source as-is.
       applyImportedChatMetadata(
         managed,
@@ -72992,6 +72996,8 @@ export function createAgentChatService(args: {
     importedAt: number,
     targetDescriptor?: ReturnType<typeof getModelById>,
     reopen?: ImportReopenSource,
+    /** A recovery: the thread's history, read from its log already. */
+    recoveredHistory?: AgentChatEventEnvelope[],
   ): Promise<AgentChatImportExternalSessionResult> => {
     const externalThreadId = args.externalSessionId.trim();
     const accountId = reopen?.instanceId ?? args.instanceId?.trim() ?? null;
@@ -73066,9 +73072,10 @@ export function createAgentChatService(args: {
       const runtime = await ensureCodexSessionRuntime(managed);
       forkedProviderRuntime = runtime;
       // A chat's thread is archived when the chat closes (its rollout moves to
-      // `archived_sessions`): a reopen from Recently deleted brings it back
-      // first. One that was never archived refuses; nothing changes then.
-      if (reopen) {
+      // `archived_sessions`): a reopen from Recently deleted, or a recovery,
+      // brings it back first. One that was never archived refuses; nothing
+      // changes then.
+      if (reopen || recoveredHistory) {
         await runtime.request("thread/unarchive", { threadId: externalThreadId }, {
           timeoutMs: CODEX_ARCHIVE_REQUEST_TIMEOUT_MS,
         }).catch(() => undefined);
@@ -73118,13 +73125,14 @@ export function createAgentChatService(args: {
       runtime.threadResumed = false;
       runtime.canAttachResumedTurnStart = false;
       sessionService.setResumeCommand(managed.session.id, `chat:codex:${targetThreadId}`);
-      const events = codexTurnsToChatEvents(turns, {
-        sessionId: managed.session.id,
-        provider: "codex",
-        externalSessionId: externalThreadId,
-        importedAt,
-        laneId: managed.session.laneId,
-      });
+      const events = recoveredHistory?.map((envelope) => ({ ...envelope, sessionId: managed.session.id }))
+        ?? codexTurnsToChatEvents(turns, {
+          sessionId: managed.session.id,
+          provider: "codex",
+          externalSessionId: externalThreadId,
+          importedAt,
+          laneId: managed.session.laneId,
+        });
       applyImportedChatMetadata(managed, args, events, importedAt, args.fork ? "fork" : "continue");
       persistChatState(managed);
       await appendImportedChatEvents(managed, reopenedHistoryEvents(managed, events, reopen));
@@ -73282,12 +73290,16 @@ export function createAgentChatService(args: {
       laneWorktreePath: string;
       importedAt: number;
       differentLane?: boolean;
+      /** The source conversation, when the caller has read it already. */
+      envelopes?: AgentChatEventEnvelope[];
     },
     reopen?: ImportReopenSource,
   ): Promise<AgentChatImportExternalSessionResult> => {
     const externalSessionId = args.externalSessionId.trim();
     let envelopes: AgentChatEventEnvelope[] = [];
-    if (reopen?.replayKept && reopen.keptTranscript) {
+    if (options.envelopes) {
+      envelopes = options.envelopes;
+    } else if (reopen?.replayKept && reopen.keptTranscript) {
       envelopes = readKeptChatTranscript(reopen.keptTranscript);
     } else if (args.provider === "claude") {
       if (hasPathSeparator(externalSessionId)) {
@@ -73600,7 +73612,12 @@ export function createAgentChatService(args: {
   const importExternalChatSessionWithOptions = async (
     args: AgentChatImportExternalSessionArgs,
     reopen?: ImportReopenSource,
-    internalOptions?: { forceReplay?: boolean; differentLane?: boolean },
+    internalOptions?: {
+      forceReplay?: boolean;
+      differentLane?: boolean;
+      /** The history a recovery read; `replay` gives it to a new conversation instead of the provider's own session. */
+      recovery?: { envelopes: AgentChatEventEnvelope[]; replay: boolean };
+    },
   ): Promise<AgentChatImportExternalSessionResult> => {
     const provider = args.provider;
     const externalSessionId = typeof args.externalSessionId === "string" ? args.externalSessionId.trim() : "";
@@ -73648,6 +73665,7 @@ export function createAgentChatService(args: {
         : null,
     };
     const importedAt = Date.now();
+    const recovered = internalOptions?.recovery;
     // Recently deleted, with the agent's copy gone: a new conversation of the
     // same agent, given DAEX's kept history as a replay.
     if (reopen?.replayKept && reopen.keptTranscript) {
@@ -73669,7 +73687,7 @@ export function createAgentChatService(args: {
         importedAt,
       }, reopen);
     }
-    if (provider === "claude" || provider === "codex") {
+    if ((provider === "claude" || provider === "codex") && !recovered?.replay) {
       // No model chosen (a continue): keep the one the session ran on, so a
       // Haiku session does not silently resume on the default model.
       const effectiveDescriptor = targetDescriptor ?? resolveImportFamilyModel(provider, sourceModel) ?? null;
@@ -73681,12 +73699,20 @@ export function createAgentChatService(args: {
           laneWorktreePath: launchContext.laneWorktreePath,
           importedAt,
           differentLane: internalOptions?.differentLane,
+          ...(recovered ? { envelopes: recovered.envelopes } : {}),
         }, reopen);
       }
       if (provider === "claude") {
-        return importClaudeExternalChatSession(normalizedArgs, launchContext.laneWorktreePath, importedAt, effectiveDescriptor ?? undefined, reopen);
+        return importClaudeExternalChatSession(
+          normalizedArgs,
+          launchContext.laneWorktreePath,
+          importedAt,
+          effectiveDescriptor ?? undefined,
+          reopen,
+          recovered?.envelopes,
+        );
       }
-      return importCodexExternalChatSession(normalizedArgs, importedAt, effectiveDescriptor ?? undefined, reopen);
+      return importCodexExternalChatSession(normalizedArgs, importedAt, effectiveDescriptor ?? undefined, reopen, recovered?.envelopes);
     }
     if (!normalizedArgs.fork) {
       return importNativeContinueExternalChatSession(
@@ -73720,7 +73746,54 @@ export function createAgentChatService(args: {
       laneWorktreePath: launchContext.laneWorktreePath,
       importedAt,
       differentLane: internalOptions?.differentLane,
+      ...(recovered ? { envelopes: recovered.envelopes } : {}),
     }, reopen);
+  };
+
+  /**
+   * Import a session DAEX itself ran whose chat is gone (the external
+   * sessions service found it and proved its parent). Not a chat action: the
+   * source names a file, so only that service may call it.
+   */
+  const recoverExternalChatSession = async (
+    args: AgentChatImportExternalSessionArgs,
+    source: ExternalChatRecoverySource,
+  ): Promise<AgentChatImportExternalSessionResult & { historyTruncated: boolean }> => {
+    const parentSessionId = source.parentChatSessionId;
+    if (parentSessionId && !parentSessionReachableHere(parentSessionId)) {
+      throw externalChatImportError("EXTERNAL_CHAT_SESSION_INVALID_ARGS", `Parent chat '${parentSessionId}' was not found.`);
+    }
+    // Read before the chat exists: a log that cannot be read creates nothing.
+    const history = await loadWholeExternalSessionHistory({
+      provider: args.provider,
+      sessionId: args.externalSessionId,
+      record: source.record,
+      chatSessionId: "import-preview",
+      laneId: args.laneId,
+    });
+    const result = await importExternalChatSessionWithOptions(args, undefined, {
+      recovery: { envelopes: history.events, replay: source.replay },
+    });
+    if (parentSessionId) {
+      try {
+        // A finished subagent: linked for the person, but it does not report
+        // to the parent or wake it, and a delete of the parent keeps it.
+        setParent({ sessionId: result.chatSessionId, parentSessionId, spawnKind: "peer" });
+      } catch (error) {
+        await deleteSession({ sessionId: result.chatSessionId }).catch((cleanupError) => {
+          logger.warn("agent_chat.external_import_cleanup_failed", {
+            sessionId: result.chatSessionId,
+            error: getErrorMessage(cleanupError),
+          });
+        });
+        throw error;
+      }
+    }
+    return {
+      ...result,
+      chatSummary: await getSessionSummary(result.chatSessionId) ?? result.chatSummary,
+      historyTruncated: history.truncated,
+    };
   };
 
   const importExternalChatSession = (
@@ -108432,6 +108505,7 @@ ${schedule.prompt}`
     reconcileStaleRuns: () => staleRunSweep.reconcileStaleRuns(),
     dismissPendingInput,
     importExternalChatSession,
+    recoverExternalChatSession,
     launchHeadless,
     /** The account a new CLI session starts on when none is named; see `pickNewSessionAccount`. */
     pickNewCliSessionAccount: (provider: string, modelId?: string | null) =>
@@ -109100,6 +109174,7 @@ ${schedule.prompt}`
     deleteSession: deleteCascade.deleteSession,
     deleteSubagentsOfDeletedParents: deleteCascade.deleteSubagentsOfDeletedParents,
     listDeletedChats: (listArgs?: DeletedChatListArgs) => deletedChats.list(listArgs),
+    listDeletedChatSessionRefs: () => deletedChats.sessionRefs(),
     findDeletedChat: (id: string) => deletedChats.find(id),
     getDeletedChatDetail: (detailArgs: DeletedChatDetailArgs) => deletedChats.detail(detailArgs),
     reopenDeletedChat: (reopenArgs: DeletedChatReopenArgs) => deletedChats.reopen(reopenArgs),

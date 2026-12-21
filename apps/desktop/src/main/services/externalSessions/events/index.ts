@@ -11,7 +11,7 @@ import {
   type ExternalChatHistoryImportOptions,
 } from "../../chat/externalChatHistoryImport";
 import type { ExternalSessionDiscoveryRecord } from "../discoveryUtils";
-import { loadAntigravityStorePage } from "./antigravity";
+import { CLIPPED_MESSAGE_KEY, loadAntigravityStorePage } from "./antigravity";
 import { claudeRecordsToEvents } from "./claude";
 import { codexRecordsToEvents } from "./codex";
 import { EnvelopeSink, type JsonlConverter } from "./common";
@@ -62,6 +62,8 @@ export type ExternalSessionEventsPage = {
   olderCursor: string | null;
   /** True when the source was cut (byte or event caps). */
   truncated: boolean;
+  /** Set when the store could not be read, so a page without events does not mean the history ends here. */
+  unreadable?: true;
 };
 
 /** Content events per preview page. */
@@ -75,6 +77,10 @@ export const EXTERNAL_SESSION_PREVIEW_WINDOW_BYTES = 2 * 1024 * 1024;
  * this size. Older bytes stay reachable through `olderCursor`.
  */
 export const EXTERNAL_SESSION_PREVIEW_MAX_WINDOW_BYTES = 16 * 1024 * 1024;
+/** Decoded history a recovery holds at most; the newest part is kept. */
+const WHOLE_HISTORY_MAX_BYTES = 64 * 1024 * 1024;
+/** Content events per page of a recovery: a page ends at its byte window, not here. */
+const WHOLE_HISTORY_PAGE_EVENTS = 100_000;
 /** Consecutive empty windows skipped before a page gives up. */
 const MAX_EMPTY_WINDOWS = 4;
 
@@ -323,7 +329,7 @@ export async function loadExternalSessionEvents(
   const emptyFirstPage = Boolean(raw) && !cursor && raw!.page.length === 0 && raw!.earlier.length === 0
     && (isImport || raw!.olderCursor === null);
   if (!raw || emptyFirstPage) {
-    if (cursor) return { events: [], hasOlder: false, olderCursor: null, truncated: false };
+    if (cursor) return { events: [], hasOlder: false, olderCursor: null, truncated: false, ...(raw ? {} : { unreadable: true }) };
     const sampled = sampledContentEvents(record, options);
     // A source read that left history unread says so here too.
     const sourceTruncated = raw?.bytesTruncated === true;
@@ -334,6 +340,7 @@ export async function loadExternalSessionEvents(
       hasOlder: false,
       olderCursor: null,
       truncated: sampled.length > maxEvents || sourceTruncated,
+      ...(raw ? {} : { unreadable: true }),
     };
   }
 
@@ -351,5 +358,56 @@ export async function loadExternalSessionEvents(
     hasOlder,
     olderCursor: raw.olderCursor,
     truncated: hasOlder,
+  };
+}
+
+/**
+ * A session's whole history for a recovery, read page by page as the preview
+ * reads it, so a large store is never in memory at once. `truncated` comes
+ * from what was decoded, never from the size of the store: older pages left
+ * out at the cap, or a message the reader shortened. A page that cannot be
+ * read throws, so the caller creates nothing and can try again.
+ */
+export async function loadWholeExternalSessionHistory(
+  args: Pick<LoadExternalSessionEventsArgs, "provider" | "sessionId" | "chatSessionId" | "laneId"> & {
+    record: ExternalSessionDiscoveryRecord;
+  },
+): Promise<{ events: AgentChatEventEnvelope[]; truncated: boolean }> {
+  const pages: AgentChatEventEnvelope[][] = [];
+  let decodedBytes = 0;
+  let shortened = false;
+  let before: string | null = null;
+  do {
+    const page: ExternalSessionEventsPage = await loadExternalSessionEvents({
+      ...args,
+      // A sample of the messages must not pass for the history.
+      record: { ...args.record, messages: null },
+      purpose: "preview",
+      maxEvents: WHOLE_HISTORY_PAGE_EVENTS,
+      before,
+    });
+    if (page.unreadable || (page.olderCursor !== null && page.olderCursor === before)) {
+      throw new Error(`The ${args.provider} log of session '${args.sessionId}' could not be read to its start. Nothing was created. Try again.`);
+    }
+    pages.push(page.events);
+    for (const envelope of page.events) {
+      decodedBytes += JSON.stringify(envelope).length;
+      shortened ||= envelope.provenance?.messageId?.endsWith(CLIPPED_MESSAGE_KEY) === true;
+    }
+    before = page.olderCursor;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  } while (before !== null && decodedBytes < WHOLE_HISTORY_MAX_BYTES);
+  const olderLeftOut = before !== null;
+  return {
+    events: finalizeExternalImportEvents(pages.reverse().flat(), {
+      sessionId: args.chatSessionId,
+      provider: args.provider,
+      externalSessionId: args.sessionId,
+      laneId: args.laneId ?? null,
+      maxEvents: Number.MAX_SAFE_INTEGER,
+      transcriptBytesTruncated: olderLeftOut,
+      transcriptByteLimit: WHOLE_HISTORY_MAX_BYTES,
+    }),
+    truncated: olderLeftOut || shortened,
   };
 }

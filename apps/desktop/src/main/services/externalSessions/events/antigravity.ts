@@ -16,6 +16,8 @@ const TOOL_RESULT_CHARS = 16_000;
 const BATCH_BYTES = 4 * 1024 * 1024;
 /** Steps one page scans at most: bookkeeping steps show nothing and must not be read forever. */
 const MAX_SCANNED_STEPS = 2_000;
+/** Ends the message id of the notice after a message that was read only in part. */
+export const CLIPPED_MESSAGE_KEY = ":clipped";
 
 function parsedArgs(args: string): unknown {
   try {
@@ -134,7 +136,7 @@ export function loadAntigravityStorePage(args: {
           noticeKind: "info",
           severity: "info",
           message: `This message was longer than ${BRAND.NAME} reads from Antigravity's log; the copy shows its start.`,
-        }, timestamp, `agy:${step.idx}:clipped`);
+        }, timestamp, `agy:${step.idx}${CLIPPED_MESSAGE_KEY}`);
       }
       if (laterAt === null && sink.out.length) undated.push({ chunk: sink.out, idx: step.idx });
       chunks.push(sink.out);

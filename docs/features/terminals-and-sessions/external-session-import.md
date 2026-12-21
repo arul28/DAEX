@@ -26,6 +26,7 @@ Main process (`apps/desktop/src/main/services/externalSessions/`):
 | `discoverers.ts` | The one provider → discoverer table. |
 | `discoverClaude.ts`, `discoverCodex.ts`, `discoverCursor.ts`, `discoverDroid.ts`, `discoverOpenCode.ts` + `openCodeStore.ts`, `discoverPi.ts`, `discoverMuse.ts` | Per-provider discovery. |
 | `discoverQwen.ts`, `discoverKimi.ts`, `discoverGrok.ts`, `discoverCopilot.ts`, `discoverAntigravity.ts`, `discoverAcpShared.ts` | CLI-store discovery for the ACP-family providers. |
+| `discoverRecovery.ts` | Recovery discovery: Claude subagent transcripts, and the one provider → recovery lookup ([Recovery](#recovery)). |
 | `sessionIds.ts` | Id validation (strict UUID for Claude/Codex, a bounded token for others; ids are joined into paths). |
 | `sessionHome.ts` | Maps a session cwd to its lane (`ExternalSessionHome`); deepest lane root wins. |
 | `adeConfigHomes.ts` | DAEX-owned config homes under `<ADE_HOME>/provider-homes/` that hold CLI sessions. |
@@ -176,6 +177,44 @@ and one `note`. Clients never re-derive `confirmBeforeRun`.
 `importExternalSession` finds the summary again and calls
 `importRejectionReason`; an import the plan would not offer fails with the
 dialog's words.
+
+## Recovery
+
+`recover: true` on `external-sessions.list` and `external-sessions.import`
+brings back a session DAEX itself ran when no chat row survives. The normal
+list hides those sessions. It covers Claude, Codex and Antigravity, this
+project only, and chats only. The dialog, the phone and `getDetail` do not
+offer it.
+
+```bash
+# What can come back (reads only)
+daex actions run external-sessions.list --input-json '{"recover":true,"limit":50}' --text
+# The direct subagents of one session
+daex actions run external-sessions.list --input-json '{"recover":true,"providers":["claude"],"parentSessionId":"<session-id>"}' --text
+# Bring one back. The parent first, then each subagent.
+daex actions run external-sessions.import --input-json '{"recover":true,"provider":"claude","sessionId":"<id>","laneId":"<lane-id>","target":"chat","mode":"fork"}' --text
+```
+
+What counts as proof, from the provider's own record:
+
+| Provider | DAEX ran it | Parent |
+|---|---|---|
+| Claude | An SDK-origin transcript. Claude does not record which app ran it (`startedBy: "sdk"`). | The file is in `<slug>/<parent>/subagents` (or a workflow run's folder there), and each record carries the parent's `sessionId`. |
+| Codex | The rollout's `originator`. A missing or compressed rollout is left out and logged. | `thread_spawn_edges` or the rollout's `source.subagent.thread_spawn`; two that disagree prove nothing. |
+| Antigravity | DAEX's system prompt on the conversation or on an ancestor. | agy's parent fields, else the sender of the opening message. |
+
+A Claude subagent has no session id of its own. Its id here is
+`<parent session id>:<agent id>`.
+
+Rules:
+
+- **`fork` never changes the original log.** Claude writes a new file (`session`). A Codex or Antigravity session, and every subagent, comes back as a new conversation with the readable history (`history`). Codex cannot fork an archived thread natively without moving its log first.
+- **`resume` goes on in the original.** It unarchives a Codex thread, can repair a Claude transcript, and later turns append to it. `recovery.resume` says whether it is possible.
+- **The whole history.** `loadWholeExternalSessionHistory` reads every page of the log into the chat, up to 64 MB of decoded history (newest kept). `recovery.partial` in the result says the cap or a shortened message left something out. It comes from the decoded pages: an agy database is mostly not messages, so its file size says nothing. A page that cannot be read stops the import before a chat exists, so a repeat starts clean. The model gets the newest part that fits its context; the chat says how much was dropped.
+- **One chat for each session.** A chat that holds the session, an archived one or a copy included, is returned with `created: false`. A repeat after a failure and two calls at once are both safe. A chat in Recently deleted is refused with its `daex chat deleted reopen` command.
+- **A removed lane.** The recorded folder still counts as this project's, and `home.kind` is `removed-lane`. The caller names the lane that replaced it. Nothing guesses it from the folder name.
+- **Subagents.** The parent chat must exist first. The child goes to the lane it ran in or to its parent's lane; when the lane it ran in is gone, any named lane is accepted. The link is a `peer` one: the child does not report to the parent, and a delete of the parent keeps it.
+- **A child on another provider** (`daex new chat`, `chat.setParent`) is a top-level session to its provider: only DAEX's own record had the link. Recover it, then link it with `daex chat set-parent <child> --parent <chat>`.
 
 ## CLI target
 
