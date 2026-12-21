@@ -226,6 +226,7 @@ import {
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
 } from "../apple/applePhysicalDevice";
 import { APPLE_GIT_ENV, appleNetworkPathRefusal, appleWorkspacePath, entersDaexData, isNetworkPath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
+import { iphoneApplicationTargets, readXcodeProject } from "../apple/xcodeProjectFile";
 import type { CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
 import type { AppDropVaultStore } from "../apple/appDropShareProvider";
 import { createAppDropShareService } from "../apple/appDropShareService";
@@ -279,7 +280,6 @@ const ADE_IOS_BUNDLE_ID = "com.ade.ios";
 const ADE_IOS_PROJECT = path.join("apps", "ios", "ADE.xcodeproj");
 const ADE_IOS_SCHEME = "ADE";
 const ADE_IOS_INSPECTOR_SNAPSHOT_PATH = path.join("Documents", "ade-inspector-elements.json");
-const IOS_APPLICATION_PRODUCT_TYPE = "com.apple.product-type.application";
 const XCODE_MCP_DOCS_URL = "https://developer.apple.com/documentation/xcode/giving-external-agents-access-to-xcode";
 const TOOL_STATUS_CACHE_MS = 10_000;
 const SIMCTL_MISSING_RECHECK_MS = 60_000;
@@ -389,6 +389,8 @@ function isAppleScrollDirection(value: string): value is AppleScrollDirection {
 const APPLE_SCROLL_DEFAULT_AMOUNT = 600;
 
 const INPUT_EFFECT_BUDGET_MS = 400;
+/** A tap is watched longer: a slow app answers it late (`defaultTapBudgetMs` in the helper). */
+const TAP_EFFECT_BUDGET_MS = 800;
 const SWIPE_EFFECT_SETTLE_MS = 120;
 const WEBKIT_WARNING_SETTLE_WINDOW_MS = 10_000;
 
@@ -852,11 +854,16 @@ type RootScope = {
   laneId?: string | null;
 };
 
-/** A planner can send a peer an app directory relative to its work copy.
- * Keep ordinary --project Xcode paths on the existing container path. */
+/**
+ * The app folder `--project <folder>` names, or null for an Xcode container
+ * (`App.xcodeproj`) and for a path that isn't there. A planner sends another
+ * Mac `mobile/`; an agent's call arrives with the slash already resolved away,
+ * so a folder that exists is one with or without it.
+ */
 function nativeAppFolder(root: string, projectPath?: string | null): string | null {
   const folder = projectPath?.trim();
-  if (!folder?.endsWith("/") || /\.(?:xcodeproj|xcworkspace)\/+$/i.test(folder)) return null;
+  if (!folder || /\.(?:xcodeproj|xcworkspace)[\\/]*$/i.test(folder) || isNetworkPath(folder)) return null;
+  if (!folder.endsWith("/") && !fs.statSync(path.resolve(root, folder), { throwIfNoEntry: false })?.isDirectory()) return null;
   return appleWorkspacePath(root, folder);
 }
 
@@ -2769,43 +2776,10 @@ async function findAppBundle(
   return criteria.matchOnly ? null : appBundles[0] ?? null;
 }
 
-function unquotePbxValue(raw: string | null | undefined): string | null {
-  const value = raw?.trim();
-  if (!value) return null;
-  return value.replace(/^"|"$/g, "").trim();
-}
-
-function readPbxAssignment(block: string, key: string): string | null {
-  return unquotePbxValue(new RegExp(`\\n\\s*${escapeRegExp(key)} = ([^;]+);`).exec(block)?.[1]);
-}
-
-function normalizePbxName(value: string | null, fallback: string): string {
-  if (!value || value.includes("$(")) return fallback;
-  return value;
-}
-
-function parseApplicationTargetsFromPbxproj(projectPath: string): PbxApplicationTarget[] {
-  const pbxPath = path.join(projectPath, "project.pbxproj");
-  let text = "";
-  try {
-    text = fs.readFileSync(pbxPath, "utf8");
-  } catch {
-    return [];
-  }
-  const nativeTargetSection = /\/\* Begin PBXNativeTarget section \*\/([\s\S]*?)\/\* End PBXNativeTarget section \*\//.exec(text)?.[1] ?? "";
-  const targets: PbxApplicationTarget[] = [];
-  const targetBlocks = nativeTargetSection.matchAll(/^\s*([A-Za-z0-9]+) \/\* ([^*]+) \*\/ = \{([\s\S]*?)^\s*\};/gm);
-  for (const match of targetBlocks) {
-    const id = match[1]?.trim();
-    const block = match[3] ?? "";
-    if (!id) continue;
-    if (!block.includes(`productType = "${IOS_APPLICATION_PRODUCT_TYPE}"`)) continue;
-    const fallbackName = match[2]?.trim() ?? id;
-    const targetName = normalizePbxName(readPbxAssignment(block, "name"), fallbackName);
-    const productName = normalizePbxName(readPbxAssignment(block, "productName"), targetName);
-    if (targetName) targets.push({ id, targetName, productName });
-  }
-  return targets;
+function readApplicationTargets(projectPath: string): PbxApplicationTarget[] {
+  const project = readXcodeProject(projectPath);
+  return (project ? iphoneApplicationTargets(project) : [])
+    .map((target) => ({ id: target.id, targetName: target.name, productName: target.productName }));
 }
 
 function parseXmlAttributes(raw: string): Record<string, string> {
@@ -4736,7 +4710,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
     const targets: IosSimulatorLaunchTarget[] = [];
     for (const projectPath of projectPaths) {
-      const appTargets = parseApplicationTargetsFromPbxproj(projectPath);
+      const appTargets = readApplicationTargets(projectPath);
       for (const appTarget of appTargets) {
         const relativeProject = relativeToRoot(projectRoot, projectPath);
         for (const scheme of schemesForApplicationTarget(projectPath, appTarget)) {
@@ -8197,7 +8171,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
           await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
         }
-      });
+      }, { timeoutMs: TAP_EFFECT_BUDGET_MS });
     });
 
   /** `paceMs`: the pause between keys while a recording runs, so the video shows typing. */
@@ -10881,7 +10855,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         derivedDataPath: (buildRoot) => path.join(path.dirname(appleLaneDerivedDataPath(buildRoot)), "ReleaseDerivedData"),
         run: (command, commandArgs, options) => run(command, commandArgs, options),
         readCredential: args.readAppStoreConnectCredential ?? (() => ({ state: "missing" })),
-        lookupAppRecord: (credential, bundleId, signal) => lookupAscAppRecord(credential, bundleId, signal ? { signal } : {}),
+        lookupAppRecord: lookupAscAppRecord,
       });
     },
 

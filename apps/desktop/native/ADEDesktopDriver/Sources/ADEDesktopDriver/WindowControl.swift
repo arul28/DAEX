@@ -114,6 +114,14 @@ enum AXWindowBridge {
     }
 }
 
+/// What an app answered when asked for its windows.
+enum AXWindowsRead {
+    case listed([AXUIElement])
+    /// It timed out, now or just before; `stalledApps` names it.
+    case stalled
+    case refused(Int32)
+}
+
 final class WindowControl {
     /// Apps that refuse to run twice. Checked against the bundle's own
     /// `LSMultipleInstancesProhibited` first; this list is the backstop for the
@@ -816,17 +824,24 @@ final class WindowControl {
     /// that times out puts it there. Without that, a sweep every second paid a
     /// full timeout per window of a stalled app on the main thread.
     func axWindowElements(pid: pid_t) -> [AXUIElement]? {
-        if stalls.isStalled(pid: pid) { return nil }
+        guard case .listed(let elements) = readAXWindows(pid: pid) else { return nil }
+        return elements
+    }
+
+    /// `axWindowElements` with the reason it had none, for a reader that has to
+    /// say why a window is missing from what it returned.
+    func readAXWindows(pid: pid_t) -> AXWindowsRead {
+        if stalls.isStalled(pid: pid) { return .stalled }
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, AXTimeouts.walkRead)
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value)
         if AXCallResult.classify(rawError: result.rawValue) == .timedOut {
             noteStall(pid: pid, during: "reading its windows")
-            return nil
+            return .stalled
         }
-        guard result == .success, let elements = value as? [AXUIElement] else { return nil }
-        return elements
+        guard result == .success else { return .refused(result.rawValue) }
+        return .listed(value as? [AXUIElement] ?? [])
     }
 
     /// Records a stall, and logs it only when it is new.

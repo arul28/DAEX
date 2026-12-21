@@ -407,6 +407,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       defaultTeamId: defaultTeam?.id ?? null,
       defaultTeamName: defaultTeam?.name ?? status.teamName ?? null,
       storage: status.storage,
+      allowLocalAscLogin: status.allowLocalAscLogin === true,
       teams,
     };
   };

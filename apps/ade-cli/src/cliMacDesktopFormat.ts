@@ -365,6 +365,10 @@ function macDesktopObservationSections(
   if (warnings.length) {
     sections.push("", ...warnings.map((line) => `Warning: ${line}`));
   }
+  // A window with nothing to click by name can still be clicked by place.
+  if ((!elements.length && windows.length) || warnings.some((line) => line.startsWith("Couldn't read window"))) {
+    sections.push("", `next: find it in a picture, then click by point (--x <x> --y <y> --local) — run: ${BRAND.CLI} screen screenshot`);
+  }
   sections.push(...macDesktopWindowsFooter(windows));
   return sections;
 }
