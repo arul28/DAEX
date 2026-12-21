@@ -1977,7 +1977,9 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`providerLogins.cloud.claudePassMachines`, stepping aside automatically when
   a working native login for the same verified email exists there). A sign-in from before this choice
   stays where it was (`WHERE_AS_BEFORE_KEY`). Extra Codex accounts are copied
-  by `providerLoginCodexAccounts.ts`. Deploy migration 0016, then the push
+  by `providerLoginCodexAccounts.ts`. An account turned on for a computer never
+  replaces the base Codex account there: it gets a home of its own, and the
+  choice ends once it is there, so a later sign-out stays. Deploy migration 0016, then the push
   relay, then the apps.
 - **The gate** (`providerLoginGate.ts`): on a cloud computer a turn or CLI start
   first waits (≤30 s) for the account's sign-ins to be applied; on a person's own
