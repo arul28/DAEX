@@ -1119,7 +1119,7 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
           taps.push(x);
           if (x >= from && x <= to) value = value === "0" ? "1" : "0";
           else extra = onMiss;
-          return { status: "observed", reason: "the screen image changed" };
+          return from < 0 ? { status: "unconfirmed", reason: "no change" } : { status: "observed", reason: "the screen image changed" };
         },
         longPress: async () => ({ ok: true }),
         typeText: async ({ text }) => { typed.push(text); return { ok: true }; },

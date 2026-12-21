@@ -114,6 +114,9 @@ const AUTO_SCROLL_SETTLE_MS = 250;
 /** One more look at a switch the app redraws only after its own work. */
 const SWITCH_READBACK_RETRY_MS = 350;
 
+/** And how long to keep looking when the tap did change something: a switch can wait for a server. */
+const SWITCH_SLOW_READBACK_MS = 2_000;
+
 /** Clock, signal and battery live above this, and change on their own. */
 const STATUS_BAR_HEIGHT = 50;
 
@@ -210,6 +213,13 @@ function sameElement(target: IosScreenElement, read: IosScreenElement[]): IosScr
     if (label && element.label?.trim().toLowerCase() === label) return true;
     return overlapRatio(element.frame, target.frame) >= 0.5;
   }) ?? null;
+}
+
+/** Whether a switch read at the target's place can be the target: the same identifier, or no other label. */
+function isSameSwitch(target: IosScreenElement, read: IosScreenElement): boolean {
+  const [wanted, found] = [target, read].map((element) => element.label?.trim().toLowerCase());
+  const identifier = target.identifier?.trim();
+  return !wanted || !found || wanted === found || Boolean(identifier && read.identifier?.trim() === identifier);
 }
 
 // No live frame comparison is available for older helpers and long presses.
@@ -646,48 +656,60 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
 
   /**
    * Did the switch flip? Reads it back, and when neither it nor anything else
-   * on the screen moved, taps the row's other end once: the first tap missed
-   * the control. The elements decide that, not the pixels, which another
+   * on the screen (`screenBefore`) moved, taps the row's other end once: the
+   * first tap missed the control. The elements decide that, not the pixels, which another
    * switch's animation changes too; a screen with something new on it (an
    * alert asking first) is never tapped again.
    */
   const confirmSwitch = async (
     target: IosScreenElement,
     before: "on" | "off",
-    snapshot: IosScreenSnapshot,
+    screenBefore: IosScreenSnapshot,
+    readScreen: () => Promise<IosScreenSnapshot | null>,
     first: { x: number; y: number },
     firstEffect: typeof APPLE_ACTION_EFFECT,
     tapAt: (at: { x: number; y: number }) => Promise<typeof APPLE_ACTION_EFFECT>,
   ): Promise<{ effect: typeof APPLE_ACTION_EFFECT; ok: boolean; note: string | null }> => {
     const read = async (): Promise<"on" | "off" | null> => {
-      const hits = await deps.readElementAt(snapshot.deviceUdid, first.x, first.y).catch(() => null);
-      const element = hits ? sameElement(target, hits) : null;
+      const hits = await deps.readElementAt(screenBefore.deviceUdid, first.x, first.y).catch(() => null);
+      // A list that moved can have put another switch at this place.
+      const element = hits ? sameElement(target, hits.filter((hit) => isSameSwitch(target, hit))) : null;
       return element ? switchState(element) : null;
     };
-    const readSettled = async () => {
-      const now = await read();
-      if (now !== before) return now;
-      await pause(SWITCH_READBACK_RETRY_MS);
-      return read();
+    const readSettled = async (after: typeof APPLE_ACTION_EFFECT) => {
+      const deadline = Date.now() + (after.status === "observed" ? SWITCH_SLOW_READBACK_MS : SWITCH_READBACK_RETRY_MS);
+      let now = await read();
+      while (now === before && Date.now() < deadline) {
+        await pause(SWITCH_READBACK_RETRY_MS);
+        now = await read();
+      }
+      return now;
     };
-    const sameScreen = async (): Promise<boolean> => {
-      const next = await deps.getScreenSnapshot({ deviceUdid: snapshot.deviceUdid }).catch(() => null);
-      if (!next) return false;
+    /** Null when the screen can't be read: no reason to tap again, and none to call it changed. */
+    const screenMoved = async (): Promise<boolean | null> => {
+      const next = await readScreen();
+      if (!next) return null;
       const shown = (of: IosScreenSnapshot) => of.elements
         .filter((element) => element.frame.y >= STATUS_BAR_HEIGHT)
         .map((element) => [element.role, element.label, element.value, Math.round(element.frame.y)].join("|"))
         .sort().join("\n");
-      return shown(next) === shown(snapshot);
+      return shown(next) !== shown(screenBefore);
     };
     let effect = firstEffect;
-    let now = await readSettled();
     const disabled = target.metadata?.enabled === false;
-    let moved = now === before && !disabled && !(await sameScreen());
-    const other = switchRowTapPoints(target, snapshot.screen).find((spot) => spot.x !== first.x);
-    if (now === before && !disabled && !moved && other) {
+    let now = disabled ? await read() : await readSettled(effect);
+    let moved: boolean | null = false;
+    const lookAround = async () => {
+      moved = now === before && !disabled ? await screenMoved() : false;
+      // What moved can be the switch itself, just after the last read of it.
+      if (moved) now = await read();
+    };
+    await lookAround();
+    const other = switchRowTapPoints(target, screenBefore.screen).find((spot) => spot.x !== first.x);
+    if (now === before && !disabled && moved === false && other) {
       effect = await tapAt(other);
-      now = await readSettled();
-      moved = now === before && !(await sameScreen());
+      now = await readSettled(effect);
+      await lookAround();
     }
     if (now === null) return { effect, ok: true, note: null };
     if (now !== before) return { effect: { status: "observed", reason: `the switch is now ${now}` }, ok: true, note: null };
@@ -1466,10 +1488,18 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           await deps.tap(target);
           return APPLE_ACTION_EFFECT;
         };
-        effect = await tapAt(point);
         const before = oneTap ? switchState(match.element) : null;
+        // Both looks at the screen are full reads: the lookup that found the
+        // switch can leave out parts of it, which would then look new.
+        const readScreen = () => deps.getScreenSnapshot({
+          deviceUdid: snapshot.deviceUdid,
+          projectRoot: args.projectRoot ?? null,
+          laneId: args.laneId ?? null,
+        }).catch(() => null);
+        const screenBefore = before ? await readScreen() ?? snapshot : snapshot;
+        effect = await tapAt(point);
         if (before) {
-          flipped = await confirmSwitch(match.element, before, snapshot, point, effect, tapAt);
+          flipped = await confirmSwitch(match.element, before, screenBefore, readScreen, point, effect, tapAt);
           effect = flipped.effect;
         }
       }

@@ -9,6 +9,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { isForeignUncPath } from "../shared/utils";
 
 export type PlistValue = string | PlistValue[] | { [key: string]: PlistValue };
 type PlistDict = { [key: string]: PlistValue };
@@ -45,6 +46,14 @@ const TEST_PRODUCT_TYPE = /^com\.apple\.product-type\.bundle\.(?:unit-test|ui-te
 const MAX_PROJECT_BYTES = 16 * 1024 * 1024;
 const MAX_CONFIG_FILE_BYTES = 256 * 1024;
 const MAX_DEPTH = 64;
+/**
+ * Work one project file may ask for while its settings are worked out. Settings
+ * name each other, so a few hundred bytes can ask for billions of steps; the
+ * largest real project measured needs a small part of this.
+ */
+const MAX_SETTINGS_WORK = 16_000_000;
+/** One setting read or replaced costs this much work, on top of its text. */
+const SETTING_WORK = 16;
 
 /* ───────────────────────── Property lists ───────────────────────── */
 
@@ -173,39 +182,76 @@ function decodeXmlText(raw: string): string {
   });
 }
 
+function withoutXmlComments(text: string): string {
+  let out = "";
+  let at = 0;
+  for (;;) {
+    const start = text.indexOf("<!--", at);
+    if (start < 0) return out + text.slice(at);
+    const end = text.indexOf("-->", start + 4);
+    if (end < 0) throw new Error("unfinished comment");
+    out += text.slice(at, start);
+    at = end + 3;
+  }
+}
+
+/** Scans forward only: a tag or a comment that never closes ends the read, so a hostile file costs one pass. */
 function parseXmlPlist(source: string): PlistValue {
-  const text = source.replace(/<!--[\s\S]*?-->/g, "");
-  // One token per element or closing tag; a leaf element carries its text.
-  const tokens = /<(dict|array)\s*\/>|<(string|key|integer|real|date|data)\s*\/>|<(true|false)\s*\/>|<(string|key|integer|real|date|data)>([\s\S]*?)<\/\4\s*>|<(\/?)(dict|array|plist)\b[^>]*>/g;
-  const read = (): RegExpExecArray => {
-    const token = tokens.exec(text);
-    if (!token) throw new Error("the property list ends early");
-    return token;
+  const text = withoutXmlComments(source);
+  let at = 0;
+  const upTo = (mark: string): string => {
+    const end = text.indexOf(mark, at);
+    if (end < 0) throw new Error("the property list ends early");
+    const passed = text.slice(at, end);
+    at = end + mark.length;
+    return passed;
   };
-  const valueOf = (token: RegExpExecArray, depth: number): PlistValue => {
+  const read = (): { name: string; closing: boolean; empty: boolean } => {
+    for (;;) {
+      upTo("<");
+      const tag = upTo(">");
+      const name = /^\/?([a-z]+)(?=[\s/]|$)/.exec(tag)?.[1];
+      // `<?xml …?>` and `<!DOCTYPE …>` have no name of their own.
+      if (name) return { name, closing: tag.startsWith("/"), empty: tag.endsWith("/") };
+    }
+  };
+  const textOfLeaf = (name: string): string => {
+    const raw = upTo(`</${name}`);
+    upTo(">");
+    return decodeXmlText(raw);
+  };
+  const valueOf = (tag: ReturnType<typeof read>, depth: number): PlistValue => {
     if (depth > MAX_DEPTH) throw new Error("nested too deep");
-    if (token[1]) return token[1] === "dict" ? emptyDict() : [];
-    if (token[2]) return "";
-    if (token[3]) return token[3] === "true" ? "YES" : "NO";
-    if (token[4]) return decodeXmlText(token[5]!);
-    if (token[6]) throw new Error(`unexpected </${token[7]}>`);
-    if (token[7] === "array") {
-      const list: PlistValue[] = [];
-      for (let next = read(); !(next[6] && next[7] === "array"); next = read()) list.push(valueOf(next, depth + 1));
-      return list;
-    }
-    if (token[7] === "dict") {
-      const dict = emptyDict();
-      for (let next = read(); !(next[6] && next[7] === "dict"); next = read()) {
-        if (next[4] !== "key") throw new Error("expected <key>");
-        dict[decodeXmlText(next[5]!)] = valueOf(read(), depth + 1);
+    if (tag.closing) throw new Error(`unexpected </${tag.name}>`);
+    switch (tag.name) {
+      case "true":
+        return "YES";
+      case "false":
+        return "NO";
+      case "string": case "integer": case "real": case "date": case "data":
+        return tag.empty ? "" : textOfLeaf(tag.name);
+      case "array": {
+        const list: PlistValue[] = [];
+        if (tag.empty) return list;
+        for (let next = read(); !(next.closing && next.name === "array"); next = read()) list.push(valueOf(next, depth + 1));
+        return list;
       }
-      return dict;
+      case "dict": {
+        const dict = emptyDict();
+        if (tag.empty) return dict;
+        for (let next = read(); !(next.closing && next.name === "dict"); next = read()) {
+          if (next.name !== "key" || next.closing) throw new Error("expected <key>");
+          const key = next.empty ? "" : textOfLeaf("key");
+          dict[key] = valueOf(read(), depth + 1);
+        }
+        return dict;
+      }
+      default:
+        throw new Error(`unexpected <${tag.name}>`);
     }
-    throw new Error("unexpected <plist>");
   };
   const first = read();
-  return valueOf(first[7] === "plist" && !first[6] ? read() : first, 0);
+  return valueOf(first.name === "plist" && !first.closing ? read() : first, 0);
 }
 
 /** An OpenStep or XML property list, or null when the text is neither. */
@@ -241,13 +287,22 @@ function settingsOf(value: PlistValue | undefined): Record<string, string> {
   return out;
 }
 
+type Budget = { left: number };
+
+/** Ends the read when the file has used its share; it then counts as one that can't be read. */
+function spend(budget: Budget, work: number): void {
+  budget.left -= work;
+  if (budget.left < 0) throw new Error("the settings take too much work");
+}
+
 /** `$(NAME)` and `${NAME}` filled in from `settings`; an unknown one stays as written. */
-function expand(value: string, settings: Record<string, string>, own: string, depth = 0): string {
+function expand(value: string, settings: Record<string, string>, own: string, budget: Budget, depth = 0): string {
   if (depth > 8 || !value.includes("$")) return value;
   return value.replace(/\$(?:\(([A-Za-z0-9_]+)\)|\{([A-Za-z0-9_]+)\})/g, (whole, round, curly) => {
     const name = (round ?? curly) as string;
     const found = name === own ? undefined : settings[name];
-    return found === undefined ? whole : expand(found, settings, own, depth + 1);
+    spend(budget, SETTING_WORK + (found?.length ?? 0));
+    return found === undefined ? whole : expand(found, settings, own, budget, depth + 1);
   });
 }
 
@@ -261,8 +316,13 @@ export function iosBuildSetting(settings: Record<string, string>, name: string):
   return value ? value : null;
 }
 
-/** An `.xcconfig` file's settings, its `#include`s first. Null when it (or a required include) can't be read. */
-function readConfigFile(file: string, seen = new Set<string>()): Record<string, string> | null {
+/**
+ * An `.xcconfig` file's settings, its `#include`s first. Null when it (or a
+ * required include) can't be read, or names another computer: only opening
+ * such a path signs in to it, and a cloned project must not choose where.
+ */
+function readConfigFile(file: string, projectDir: string, seen = new Set<string>()): Record<string, string> | null {
+  if (isForeignUncPath(projectDir, file)) return null;
   if (seen.has(file) || seen.size >= 32) return {};
   seen.add(file);
   let text: string;
@@ -276,27 +336,33 @@ function readConfigFile(file: string, seen = new Set<string>()): Record<string, 
   const out: Record<string, string> = Object.create(null);
   let complete = true;
   for (const raw of text.split(/\r?\n/)) {
-    const line = raw.replace(/\/\/.*$/, "").trim();
     // `#include "…"` or the optional `#include? "…"`.
     const include = /^#include(\?)?\s+"([^"]+)"/.exec(raw.trim());
     if (include) {
-      const nested = include[2]!.includes("$") ? null : readConfigFile(path.resolve(path.dirname(file), include[2]!), seen);
+      const nested = include[2]!.includes("$") ? null : readConfigFile(path.resolve(path.dirname(file), include[2]!), projectDir, seen);
       if (nested) Object.assign(out, nested);
       else if (!include[1]) complete = false;
       continue;
     }
-    const setting = /^([A-Za-z0-9_]+(?:\[[^\]]*\])*)\s*=\s*(.*?);?$/.exec(line);
-    if (setting) out[setting[1]!] = setting[2]!.trim();
+    const comment = raw.indexOf("//");
+    const line = (comment < 0 ? raw : raw.slice(0, comment)).trim();
+    const name = /^([A-Za-z0-9_]+(?:\[[^\]]*\])*)\s*=/.exec(line);
+    if (name) out[name[1]!] = line.slice(name[0].length).trim().replace(/;$/, "").trim();
   }
   return complete ? out : null;
 }
 
-/** Where a file reference is on disk, from its groups' paths; null for one Xcode places itself (a build product, the SDK). */
-function fileReferencePath(objects: PlistDict, id: string, projectDir: string): string | null {
+/** Each file reference's group. */
+function groupParents(objects: PlistDict): Map<string, string> {
   const parents = new Map<string, string>();
   for (const [groupId, object] of Object.entries(objects)) {
     for (const child of idsOf(dictOf(object)?.children)) parents.set(child, groupId);
   }
+  return parents;
+}
+
+/** Where a file reference is on disk, from its groups' paths; null for one Xcode places itself (a build product, the SDK). */
+function fileReferencePath(objects: PlistDict, parents: Map<string, string>, id: string, projectDir: string): string | null {
   const parts: string[] = [];
   let current: string | undefined = id;
   for (let hops = 0; current && hops < MAX_DEPTH; hops += 1) {
@@ -313,28 +379,54 @@ function fileReferencePath(objects: PlistDict, id: string, projectDir: string): 
   return parts.length ? path.resolve(projectDir, ...parts) : null;
 }
 
+const INHERITED = /\$(?:\(inherited\)|\{inherited\})/g;
+
 /**
  * `over` on top of `base`, as Xcode stacks its levels: `$(inherited)` is the
  * value below, and a plain setting also hides the lower level's per-SDK forms.
+ * With no value below, `$(inherited)` stays: a level further down may have one.
  */
-function overlay(base: Record<string, string>, over: Record<string, string>): Record<string, string> {
+function overlay(base: Record<string, string>, over: Record<string, string>, budget: Budget): Record<string, string> {
   const out: Record<string, string> = Object.create(null);
   for (const [key, value] of Object.entries(base)) {
+    // Every target reads every project setting again, long values included.
+    spend(budget, SETTING_WORK + Math.floor(value.length / 64));
     if (key.includes("[") && key.slice(0, key.indexOf("[")) in over) continue;
     out[key] = value;
   }
   for (const [key, value] of Object.entries(over)) {
-    out[key] = value.replace(/\$(?:\(inherited\)|\{inherited\})/g, () => base[key] ?? "").trim();
+    out[key] = value.replace(INHERITED, (whole) => {
+      const below = base[key];
+      spend(budget, SETTING_WORK + (below?.length ?? 0));
+      return below ?? whole;
+    });
   }
   return out;
 }
 
 /** The targets of a project file's text, or null when it isn't a readable Xcode project. `projectDir` finds `.xcconfig` files. */
 export function parseXcodeProject(text: string, projectDir: string | null = null): XcodeProjectFile | null {
+  try {
+    return projectOf(text, projectDir);
+  } catch {
+    // Out of its settings budget: no answer, like any other file this can't read.
+    return null;
+  }
+}
+
+function projectOf(text: string, projectDir: string | null): XcodeProjectFile | null {
   const root = dictOf(parsePropertyList(text) ?? undefined);
   const objects = dictOf(root?.objects);
   if (!objects) return null;
   const project = dictOf(objects[textOf(root?.rootObject) ?? ""]);
+  const budget: Budget = { left: MAX_SETTINGS_WORK };
+  let parents: Map<string, string> | null = null;
+  // Read once each: every target usually names the same few.
+  const configFiles = new Map<string, Record<string, string> | null>();
+  const configFile = (file: string): Record<string, string> | null => {
+    if (!configFiles.has(file)) configFiles.set(file, readConfigFile(file, projectDir!));
+    return configFiles.get(file) ?? null;
+  };
 
   type Level = { name: string; settings: Record<string, string>; unread: boolean };
   const levelsOf = (listId: string | null): Level[] =>
@@ -344,14 +436,14 @@ export function parseXcodeProject(text: string, projectDir: string | null = null
       // A folder Xcode keeps in sync names its config file by the folder and a path inside it.
       const anchor = textOf(configuration.baseConfigurationReferenceAnchor);
       const reference = textOf(configuration.baseConfigurationReference) ?? anchor;
-      const place = reference && projectDir ? fileReferencePath(objects, reference, projectDir) : null;
+      const place = reference && projectDir ? fileReferencePath(objects, parents ??= groupParents(objects), reference, projectDir) : null;
       const file = place && reference === anchor
         ? path.join(place, textOf(configuration.baseConfigurationReferenceRelativePath) ?? "") : place;
-      const shared = file ? readConfigFile(file) : null;
+      const shared = file ? configFile(file) : null;
       const settings: Record<string, string> = Object.assign(Object.create(null), shared);
       return [{
         name: textOf(configuration.name) ?? "",
-        settings: overlay(settings, settingsOf(configuration.buildSettings)),
+        settings: overlay(settings, settingsOf(configuration.buildSettings), budget),
         unread: Boolean(reference) && !shared,
       }];
     });
@@ -375,11 +467,12 @@ export function parseXcodeProject(text: string, projectDir: string | null = null
       configurations: levelsOf(textOf(object.buildConfigurationList)).map((level) => {
         const base = projectLevels.find((entry) => entry.name === level.name);
         const inherited = base?.settings ?? {};
-        const merged = overlay(inherited, level.settings);
+        const merged = overlay(inherited, level.settings, budget);
         const lookup: Record<string, string> = Object.assign(Object.create(null), merged);
         lookup.TARGET_NAME ??= name;
         const settings: Record<string, string> = Object.create(null);
-        for (const [key, value] of Object.entries(merged)) settings[key] = expand(value, lookup, key);
+        for (const [key, value] of Object.entries(lookup)) lookup[key] = value.replace(INHERITED, "").trim();
+        for (const key of Object.keys(merged)) settings[key] = expand(lookup[key]!, lookup, key, budget);
         return { name: level.name, settings, unreadConfigFile: level.unread || Boolean(base?.unread) };
       }),
     });

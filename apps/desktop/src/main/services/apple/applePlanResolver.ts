@@ -46,6 +46,7 @@ import { BRAND } from "../../../shared/brand";
 import { quoteShellArg } from "../../../shared/shell";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
+import { isForeignUncPath } from "../shared/utils";
 import {
   cardTimeoutMs,
   cardWasDeclined,
@@ -1301,6 +1302,7 @@ export function resolveMobilePlan(input: {
           intent,
           app: facts.app,
           explicitSubpath,
+          workspaceRoot: input.workspaceRoot,
           laneId,
           workspaceCli: peerCli,
           target: { kind: "peer", cli: peerCli, machineTarget, label: peer.name },
@@ -1392,6 +1394,7 @@ export function resolveMobilePlan(input: {
           intent,
           app: facts.app,
           explicitSubpath,
+          workspaceRoot: input.workspaceRoot,
           laneId,
           workspaceCli: peerCli,
           target: { kind: "cloud-mac", cli: peerCli, machineTarget, label: cloudMac.name },
@@ -1964,11 +1967,11 @@ export function resolveMobilePlan(input: {
   // The Team ID Xcode signs with: the project's own, else the one Apple has
   // for the App Store Connect team that uploads.
   const developerTeams = facts.asc.developerTeams ?? {};
-  const signingTeams = Object.values(developerTeams);
+  const signingTeam = facts.asc.appRecordTeamId ? developerTeams[facts.asc.appRecordTeamId] : Object.values(developerTeams)[0];
   const appleAnswered = facts.asc.appRecord === "found" || facts.asc.appRecord === "missing";
   if (connected && facts.app.release?.developmentTeam === null && appleAnswered) {
-    checklist.push(signingTeams.length
-      ? { id: "signing-team", label: signingTeams.length === 1 ? `Signs with Apple team ${signingTeams[0]!.id}` : "Apple signing teams found", ok: true }
+    checklist.push(signingTeam
+      ? { id: "signing-team", label: `Signs with Apple team ${signingTeam.id}`, ok: true }
       : {
         id: "signing-team", label: "No Apple team set for signing.", ok: false, fixLabel: "Fix it for me",
         fixOptionId: fix("fix-signing-team", "signing-team", "Set the Apple team that signs", [planShipAgain], [
@@ -2350,10 +2353,10 @@ function releaseAppTarget(project: XcodeProjectFile, bundleId: string | null) {
   return iphone.length === 1 ? iphone[0]! : null;
 }
 
-/** A path build setting (`INFOPLIST_FILE`, `CODE_SIGN_ENTITLEMENTS`) on disk; null when a variable hides it. */
+/** A path build setting (`INFOPLIST_FILE`, `CODE_SIGN_ENTITLEMENTS`) on disk; null when a variable hides it or it is on another computer. */
 function settingPath(projectDir: string, value: string): string | null {
   const file = value.replace(/^\$[({](?:SRCROOT|PROJECT_DIR)[)}]\//, "");
-  return file.includes("$") ? null : path.resolve(projectDir, file);
+  return file.includes("$") || isForeignUncPath(projectDir, file) ? null : path.resolve(projectDir, file);
 }
 
 /**
@@ -2857,6 +2860,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       name.endsWith(".xcodeproj") || name === "project.yml" || name === "Package.swift" ? 0 : name === "ios" ? 1 : 2;
     const isTrackedAppleFile = (name: string): boolean =>
       name.endsWith(".entitlements")
+      || name.endsWith(".xcconfig")
       || name === "project.pbxproj"
       || name === "Package.swift"
       || name === "project.yml"

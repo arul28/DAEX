@@ -367,8 +367,12 @@ export function formatActionAnswerLines(
   const nextReason = asString(next?.reason);
   let effectLine: string;
   if (status === "observed") effectLine = `effect: observed — ${reason || "the screen changed"}`;
-  else if (effect && "changed" in effect && effect.changed === false) effectLine = "effect: unconfirmed — no change seen yet; take a snapshot";
-  else if (status === "unconfirmed") {
+  else if (effect && "changed" in effect && effect.changed === false) {
+    // A slow app can still answer a tap; a swipe that moved nothing is over.
+    effectLine = action.includes("tap")
+      ? "effect: unconfirmed — no change seen yet; take a snapshot"
+      : "effect: unchanged — the screen image stayed the same";
+  } else if (status === "unconfirmed") {
     // A `next:` line replaces the generic advice with the specific step.
     effectLine = `effect: unconfirmed — ${reason || "nothing on screen changed"}${nextReason ? "" : "; observe again before you continue"}`;
   } else if (status === "waiting_for_approval") {

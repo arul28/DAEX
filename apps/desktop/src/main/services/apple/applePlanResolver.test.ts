@@ -365,7 +365,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
 
   it("signs a ship with the project's own team, else Apple's for the uploading key, and never sends an unreadable project to a run", async () => {
     const root = makeTempDir("apple-signing-");
-    const container = path.join(root, "App.xcodeproj");
+    const container = path.join(root, "mobile", "App.xcodeproj");
     fs.mkdirSync(path.join(container, "xcshareddata", "xcschemes"), { recursive: true });
     fs.writeFileSync(path.join(container, "xcshareddata", "xcschemes", "App.xcscheme"), "<Scheme/>");
     const pbx = path.join(container, "project.pbxproj");
@@ -404,7 +404,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(unknown.checklist?.find((line) => line.id === "signing-team")).toMatchObject({ ok: false });
     // Another Mac tests the exact project and scheme this one would.
     const test = await build().plan({ intent: "test" });
-    expect(test.options[0]?.steps[0]?.argv).toEqual(expect.arrayContaining(["--machine", "peer", "--project", "App.xcodeproj", "--scheme", "App"]));
+    expect(test.options[0]?.steps[0]?.argv).toEqual(expect.arrayContaining(["--machine", "peer", "--project", "mobile/App.xcodeproj", "--scheme", "App"]));
     fs.writeFileSync(pbx, `<<<<<<< HEAD\n${xcodeProjectText()}`);
     for (const intent of ["test", "preview"] as const) {
       expect((await build().plan({ intent })).block?.code).toBe("unreadable_xcode_project");
@@ -1718,7 +1718,7 @@ const OPENSTEP_PROJECT = `// !$*UTF8*$!
 		WREL = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo.widget; }; };
 		APP = { isa = PBXNativeTarget; name = "Demo App"; productType = "com.apple.product-type.application"; buildConfigurationList = ALIST; };
 		ALIST = { isa = XCConfigurationList; buildConfigurations = (AREL); };
-		AREL = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = "dev.daex.demo"; /* } "quoted */ }; };
+		AREL = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = "dev.daex.demo"; DEVELOPMENT_TEAM = "$(inherited)"; /* } "quoted */ }; };
 	};
 	rootObject = ROOT /* Project object */;
 }
@@ -1739,7 +1739,7 @@ const XML_PROJECT = `<?xml version="1.0" encoding="UTF-8"?>
       WREL: plistDict({ isa: "XCBuildConfiguration", name: "Release", buildSettings: plistDict({ PRODUCT_BUNDLE_IDENTIFIER: "dev.daex.demo.widget" }) }),
       APP: plistDict({ isa: "PBXNativeTarget", name: "Demo App", productType: "com.apple.product-type.application", buildConfigurationList: "ALIST" }),
       ALIST: plistDict({ isa: "XCConfigurationList", buildConfigurations: plistIds("AREL") }),
-      AREL: plistDict({ isa: "XCBuildConfiguration", name: "Release", buildSettings: plistDict({ PRODUCT_BUNDLE_IDENTIFIER: "dev.daex.demo" }) }),
+      AREL: plistDict({ isa: "XCBuildConfiguration", name: "Release", buildSettings: plistDict({ PRODUCT_BUNDLE_IDENTIFIER: "dev.daex.demo", DEVELOPMENT_TEAM: "$(inherited)" }) }),
     }),
     rootObject: "ROOT",
   })}</plist>`;
@@ -1757,8 +1757,11 @@ describe("Xcode project file reader", () => {
     expect(iosBuildSetting(settings, "DEVELOPMENT_TEAM")).toBe("TEAM123456");
   });
 
-  it("answers nothing for a cut-off or conflicted file, rather than half its targets", () => {
+  it("answers nothing for a cut-off, conflicted or endless file, rather than half its targets", () => {
     expect(parseXcodeProject(OPENSTEP_PROJECT.slice(0, OPENSTEP_PROJECT.indexOf("ALIST")))).toBeNull();
     expect(parseXcodeProject(`<<<<<<< HEAD\n${OPENSTEP_PROJECT}`)).toBeNull();
+    // Eight settings that each repeat the next: a kilobyte that asks for 20^8 steps.
+    const bomb = Array.from({ length: 8 }, (_, i) => `A${i} = "${`$(A${i + 1})`.repeat(20)}";`).join(" ");
+    expect(parseXcodeProject(OPENSTEP_PROJECT.replace("SDKROOT = iphoneos;", `${bomb} A8 = "";`))).toBeNull();
   });
 });

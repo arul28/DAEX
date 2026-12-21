@@ -164,7 +164,9 @@ the Account Holder in App Store Connect on the web.
   ten-character Developer Team ID Xcode signs with, needed only when the project
   names none: `daex apple plan ship` fills it in from Apple. A release with no
   team stops before it archives. `--bundle-id` renames the app only; its
-  widgets and other extensions keep their own IDs.
+  widgets and other extensions keep their own IDs. Apple wants an extension's
+  ID to start with the app's, so for an app that has them change the IDs in the
+  project instead.
 - `daex apple release --machine cloud` is the paid cloud builder for Xcode and
   Expo apps. It uploads the checkout, signs with the default team from the
   account vault and uploads to TestFlight. It accepts `--team-id` for Xcode

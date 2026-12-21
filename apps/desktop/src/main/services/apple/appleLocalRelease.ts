@@ -642,15 +642,27 @@ export function appBundleIdOverride(appTarget: string, bundleId: string): string
   ];
 }
 
-/**
- * The app target as the project file has it, for when `xcodebuild` would not
- * print its settings. A workspace's own projects sit beside it.
- */
+/** Characters that end or split a setting's name on `xcodebuild`'s command line: it then ignores the override. */
+const UNSCOPABLE_TARGET_NAME = /[=[\]]/;
+
+/** The projects a container builds: itself, or those a workspace names and any beside it. */
+function projectsOf(container: XcodeContainer): string[] {
+  if (container.flag === "-project") return [container.path];
+  const dir = path.dirname(container.path);
+  let named: string[] = [];
+  try {
+    const contents = fs.readFileSync(path.join(container.path, "contents.xcworkspacedata"), "utf8");
+    named = [...contents.matchAll(/location\s*=\s*"(?:group|container):([^"]+\.xcodeproj)"/g)].map((match) => path.resolve(dir, match[1]!));
+  } catch {
+    // A workspace with no readable contents still has the projects beside it.
+  }
+  const beside = fs.readdirSync(dir).filter((name) => name.endsWith(".xcodeproj")).map((name) => path.join(dir, name));
+  return [...new Set([...named, ...beside])];
+}
+
+/** The app target as the project file has it, for when `xcodebuild` would not print its settings. */
 function appTargetOnDisk(container: XcodeContainer, scheme: string | null): XcodeTarget | null {
-  const projects = container.flag === "-project" ? [container.path]
-    : fs.readdirSync(path.dirname(container.path)).filter((name) => name.endsWith(".xcodeproj"))
-      .map((name) => path.join(path.dirname(container.path), name));
-  const apps = projects.flatMap((project) => applicationTargets(readXcodeProject(project) ?? { targets: [], allSettings: [] }));
+  const apps = projectsOf(container).flatMap((project) => applicationTargets(readXcodeProject(project) ?? { targets: [], allSettings: [] }));
   return apps.find((target) => target.name === scheme || target.productName === scheme) ?? (apps.length === 1 ? apps[0]! : null);
 }
 
@@ -1400,9 +1412,9 @@ async function runAppleLocalReleaseSerialized(
   const declaredTeam = settings.DEVELOPMENT_TEAM?.trim() || diskTeam || expoTeam;
   const teamId = explicitTeamId ?? declaredTeam;
   // Without a team Xcode can't sign: say so now, as the dry run does, not
-  // after the archive has built. (An Expo app whose settings Xcode would not
-  // print may still get its team from app.config, so its archive decides.)
-  if (!dryRun && !teamId && (projectKind === "xcode" || settingsRead)) {
+  // after the archive has built. Only when Xcode itself named none: if it
+  // would not print its settings, the archive decides.
+  if (!dryRun && !teamId && settingsRead) {
     throw new AppleLocalReleaseError(noSigningTeamMessage(projectKind), "no_signing_team");
   }
   const infoPlistFile = settings.INFOPLIST_FILE ?? null;
@@ -1415,9 +1427,9 @@ async function runAppleLocalReleaseSerialized(
   // `--bundle-id` names the app; its extensions keep their own IDs.
   const appTarget = settings.TARGET_NAME?.trim() || diskApp?.name || null;
   const renamesApp = Boolean(explicitBundleId && explicitBundleId !== settings.PRODUCT_BUNDLE_IDENTIFIER);
-  if (renamesApp && container && !appTarget) {
+  if (renamesApp && container && (!appTarget || UNSCOPABLE_TARGET_NAME.test(appTarget))) {
     failOrThrow("bundleId", new AppleLocalReleaseError(
-      "Couldn't tell which target is the app, so --bundle-id can't be applied. Set the bundle ID on the app target in Xcode, then release without --bundle-id.",
+      `${appTarget ? `The app target's name (${appTarget}) has a character Xcode's command line can't take` : "Couldn't tell which target is the app"}, so --bundle-id can't be applied. Set the bundle ID on the app target in Xcode, then release without --bundle-id.`,
       "invalid_args",
     ));
   }
