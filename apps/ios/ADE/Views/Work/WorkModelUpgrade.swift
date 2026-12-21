@@ -382,6 +382,7 @@ extension WorkChatSessionView {
           !isStreamingTurn,
           !isChatReconnectingOrOffline,
           canSwitchChatModel,
+          !chatSummaryContext.modelFellBack,
           let modelUpgradeOffer,
           modelUpgradeOffer.fromModelId == chatSummaryContext.currentModelId else { return nil }
     return modelUpgradeOffer

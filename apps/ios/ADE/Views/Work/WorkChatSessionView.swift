@@ -613,6 +613,9 @@ struct WorkChatSummaryRenderContext: Equatable {
   var sideChatModelFixed = false
   /// The composer offers `/side` (a Work chat on a provider that can fork).
   var offersSideChat = false
+  /// A fallback moved the chat to the model it is on (`fellBackToModelId`):
+  /// the newer-version strip would offer back the model that just failed.
+  var modelFellBack = false
   /// The chat's work copies on other machines whose simulator, emulator or
   /// screen it drives (`workRemoteWorkDevices`): their pills sit beside the
   /// lane's own tools.
@@ -715,6 +718,7 @@ struct WorkChatSummaryRenderContext: Equatable {
       && (summary.sideChatAsksMain == true || summary.presetId?.isEmpty == false)
     self.runsHarness = summary.presetId?.isEmpty == false
     self.remoteDevices = workRemoteWorkDevices(summary.remoteWork)
+    self.modelFellBack = summary.fellBackToModelId.map { workModelIdsEquivalent($0, summary.modelId ?? summary.model) } ?? false
   }
 
   var currentModelId: String {

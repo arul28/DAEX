@@ -2593,6 +2593,12 @@ launches do not. Claude Code answers on 5.5 and sends `system/model_fallback`
 query onto it, so later turns don't fail over again. A model switch starts a new
 Claude runtime, so its fallback always matches its model.
 
+Both follows also record the model as `fellBackToModelId` (saved, in the
+summary, and in `session_meta_updated` with the model group). While the chat is
+on that model, desktop and iPhone hide the "newer version" strip, which would
+offer back the model that just failed. The warning says the chat switched and,
+for the data-retention error, what to turn on.
+
 ### Title refinement
 
 After the first completed run DAEX re-asks for a title once with the run's output

@@ -3493,6 +3493,7 @@ type PersistedChatState = {
   completion?: AgentChatCompletionReport | null;
   codexGoal?: CodexThreadGoal | null;
   claudeGoal?: ClaudeActiveGoal | null;
+  fellBackToModelId?: string | null;
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
@@ -27023,6 +27024,7 @@ export function createAgentChatService(args: {
     session.modelId ?? null,
     session.presetId ?? null,
     session.reasoningEffort ?? null,
+    session.fellBackToModelId ?? null,
   ]);
 
   /**
@@ -27047,6 +27049,7 @@ export function createAgentChatService(args: {
       modelId: session.modelId ?? null,
       presetId: session.presetId ?? null,
       reasoningEffort: session.reasoningEffort ?? null,
+      fellBackToModelId: session.fellBackToModelId ?? null,
     });
   };
 
@@ -27344,6 +27347,7 @@ export function createAgentChatService(args: {
       ...(managed.session.completion ? { completion: managed.session.completion } : {}),
       ...(managed.session.codexGoal ? { codexGoal: normalizeAdeCodexGoal(managed.session.codexGoal, managed.codexGoalBudgetHeld === true) } : {}),
       ...(managed.session.claudeGoal ? { claudeGoal: managed.session.claudeGoal } : {}),
+      ...(managed.session.fellBackToModelId ? { fellBackToModelId: managed.session.fellBackToModelId } : {}),
       ...(chatGoalIsLive(managed.session.chatGoal) ? { chatGoal: managed.session.chatGoal } : {}),
       ...(managed.session.codexTokenUsage ? { codexTokenUsage: managed.session.codexTokenUsage } : {}),
       ...(managed.session.protocolCapabilities
@@ -27970,6 +27974,9 @@ export function createAgentChatService(args: {
             updatedAt: numberOrNull(asRecord(record.claudeGoal)?.updatedAt) ?? Date.now(),
           }
         : null;
+      const fellBackToModelId = typeof record.fellBackToModelId === "string" && record.fellBackToModelId.trim()
+        ? record.fellBackToModelId.trim()
+        : null;
       const chatGoal = normalizeChatGoal(record.chatGoal);
       const protocolCapabilities = normalizeProtocolCapabilities(record.protocolCapabilities);
       const codexTokenUsageRecord = asRecord(record.codexTokenUsage);
@@ -28234,6 +28241,7 @@ export function createAgentChatService(args: {
         ...(completion ? { completion } : {}),
         ...(codexGoal ? { codexGoal } : {}),
         ...(claudeGoal ? { claudeGoal } : {}),
+        ...(fellBackToModelId ? { fellBackToModelId } : {}),
         ...(chatGoalIsLive(chatGoal) ? { chatGoal } : {}),
         ...(codexTokenUsage ? { codexTokenUsage } : {}),
         ...(protocolCapabilities.length ? { protocolCapabilities } : {}),
@@ -39235,6 +39243,7 @@ export function createAgentChatService(args: {
         completion: persisted?.completion ?? null,
         codexGoal: persisted?.codexGoal ?? null,
         claudeGoal: persisted?.claudeGoal ?? null,
+        ...(persisted?.fellBackToModelId ? { fellBackToModelId: persisted.fellBackToModelId } : {}),
         chatGoal: persisted?.chatGoal ?? null,
         codexTokenUsage: persisted?.codexTokenUsage ?? null,
         ...(persisted?.protocolCapabilities
@@ -60202,6 +60211,7 @@ export function createAgentChatService(args: {
     const previousModelId = managed.session.modelId ?? managed.session.model;
     managed.session.modelId = modelId;
     managed.session.model = modelId;
+    managed.session.fellBackToModelId = modelId;
     // The save tells the open copies (`announceSessionModelIfChanged`).
     persistChatState(managed);
     logger.info("agent_chat.claude_fallback_model_followed", {
@@ -60229,25 +60239,32 @@ export function createAgentChatService(args: {
     turnId: string | undefined,
   ): void => {
     const fallbackModel = compactString(record.fallback_model);
+    const followed = record.trigger === "last_resort"
+      && Boolean(fallbackModel)
+      && followClaudeFallbackModel(managed, fallbackModel!, "unavailable");
+    if (followed && typeof runtime.query?.setModel === "function") {
+      void runtime.query.setModel(fallbackModel!).catch((err: unknown) => {
+        logger.warn("agent_chat.claude_set_model_failed", { sessionId: managed.session.id, error: String(err) });
+      });
+    }
+    const fallbackName = claudeModelLabel(fallbackModel, "an older model");
+    const originalName = claudeModelLabel(record.original_model, "");
+    const content = compactString(record.content);
     emitChatEvent(managed, {
       type: "system_notice",
       noticeKind: "warning",
       severity: "warning",
       status: "model_fallback",
-      message: `Claude switched to ${claudeModelLabel(fallbackModel, "an older model")} because ${claudeModelLabel(record.original_model, "the selected model")} isn't available.`,
-      detail: compactString(record.content),
+      message: followed
+        ? `${originalName || "The model you picked"} isn't available on this account, so this chat switched to ${fallbackName}.`
+        : `${originalName || "The model you picked"} isn't available right now, so ${fallbackName} answered.`,
+      // The data-retention refusal (Opus 5.6 and Sonnet 5.6 need it) says
+      // what to change; any other reason is Claude Code's own words.
+      detail: /data retention/i.test(content ?? "")
+        ? `${originalName || "That model"} needs data retention turned on for your organization. Once it is, pick it again from the model menu.`
+        : content,
       ...(turnId ? { turnId } : {}),
     });
-    if (
-      record.trigger === "last_resort"
-      && fallbackModel
-      && followClaudeFallbackModel(managed, fallbackModel, "unavailable")
-      && typeof runtime.query?.setModel === "function"
-    ) {
-      void runtime.query.setModel(fallbackModel).catch((err: unknown) => {
-        logger.warn("agent_chat.claude_set_model_failed", { sessionId: managed.session.id, error: String(err) });
-      });
-    }
   };
 
   /** The Claude Code each runtime's latest query was built on: a refusal names the build refused. */
@@ -91013,6 +91030,9 @@ export function createAgentChatService(args: {
         : {}),
       ...((liveSession?.instanceId ?? persisted?.instanceId) ? { instanceId: liveSession?.instanceId ?? persisted?.instanceId } : {}),
       ...((liveSession?.presetId ?? persisted?.presetId) ? { presetId: liveSession?.presetId ?? persisted?.presetId } : {}),
+      ...((liveSession?.fellBackToModelId ?? persisted?.fellBackToModelId)
+        ? { fellBackToModelId: liveSession?.fellBackToModelId ?? persisted?.fellBackToModelId }
+        : {}),
       ...((liveSession?.credentialId ?? persisted?.credentialId) ? { credentialId: liveSession?.credentialId ?? persisted?.credentialId } : {}),
       ...((liveSession?.piProfileId ?? persisted?.piProfileId) ? { piProfileId: liveSession?.piProfileId ?? persisted?.piProfileId } : {}),
       ...((liveSession?.piProviderId ?? persisted?.piProviderId) ? { piProviderId: liveSession?.piProviderId ?? persisted?.piProviderId } : {}),
