@@ -1,3 +1,6 @@
+import { readHostedProject } from "../../../shared/adeCloud/accountReader";
+import { copyOperations } from "../../../shared/projectCopyPlan";
+import { webSurveys } from "./surveys";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import type {
   AdeAccountMachine,
@@ -497,6 +500,8 @@ export function createFederatedWebAdapter({
   // resting cloud computer, reads with no computer awake. Its GitHub reads use
   // the fallback adapter's GitHub client, which follows the account's grant.
   const adeCloudReader = createAdeCloudAccountReader({
+    hosted: async (input) => readHostedProject(input, await accountClient.readAccountProjects(),
+      accountClient.getDirectoryBaseUrl(), await accountClient.getAccessToken()),
     cloud: () => webAccountCloudApi(accountClient),
     github: () => fallbackAdapter.ade.githubDirect?.request ?? null,
     accountCall: () => ((call) => runAdeCloudAccountCall(webAccountCloudApi(accountClient), call)) as AdeCloudAccountCallFn,
@@ -1673,6 +1678,16 @@ export function createFederatedWebAdapter({
     machines: machinesOverrides,
     app: appOverrides,
     personalChats: personalChatsOverrides,
+    analytics: { surveys: webSurveys(accountClient) },
+    accountProjects: { list: () => accountClient.readAccountProjects() },
+    projects: {
+      ...copyOperations(async <T>(method: string, args: object, id?: string | null) => {
+        const target = id || activeBinding?.targetId;
+        const client = target && manager.getClient(target);
+        if (!client) throw new Error("Connect to this computer and try again.");
+        return await client.sendCommand(method, { ...args }, { projectId: null }) as T;
+      }),
+    },
     project: projectOverrides,
     remoteRuntime: remoteRuntimeOverrides,
   };

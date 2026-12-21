@@ -4661,6 +4661,23 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
     const response = await buildLaneDetailPayload(args, detailArgs.laneId);
     return respondWithSignature(response, detailArgs.ifNoneMatch, {}, args.getLanePresenceStamp?.() ?? "");
   });
+  register("projects.nameFromPrompt" as SyncRemoteCommandAction, { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
+    const { resolveProjectNameFromPrompt } = await import("../../../../desktop/src/main/services/projects/projectNaming");
+    return resolveProjectNameFromPrompt({ prompt: requireString(payload.prompt, "Enter a prompt."), sessionModelId: asTrimmedString(payload.modelId) });
+  });
+  for (const action of ["lanes.finish", "lanes.undoFinish"] as const) {
+    register(action as SyncRemoteCommandAction, { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+      const { buildLaneFinishServiceForRuntime } = await import("../../../../desktop/src/main/services/adeActions/registry");
+      const service = buildLaneFinishServiceForRuntime({
+        projectRoot: requireProjectRoot(args, action), logger: args.logger, laneService: args.laneService,
+        agentChatService: args.agentChatService,
+      });
+      const laneId = requireString(payload.laneId, "Choose a lane.");
+      return action === "lanes.finish"
+        ? service.finishLane({ laneId, commitMessage: asTrimmedString(payload.commitMessage) ?? undefined, autoCommit: payload.autoCommit === true })
+        : service.undoLaneFinish({ laneId, mergeCommitSha: asTrimmedString(payload.mergeCommitSha) ?? undefined });
+    });
+  }
   register("lanes.create", { viewerAllowed: true, queueable: true }, async (payload) => {
     // No `start`: the lane service uses the project's new-lane defaults, the
     // same ones the desktop dialog and `ade lanes create` start from.

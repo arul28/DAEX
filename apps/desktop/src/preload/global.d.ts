@@ -1681,6 +1681,8 @@ declare global {
         restore: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
         delete: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
       };
+      projects: import("../shared/projectCopyPlan").ProjectOperations;
+      accountProjects: { list(): Promise<import("../shared/accountProject").AccountProjectListResult> };
       project: {
         openRepo: (args?: { rootPath?: string; trustGitOwnership?: boolean }) => Promise<ProjectInfo | null>;
         chooseDirectory: (args?: {
@@ -2804,6 +2806,8 @@ declare global {
         onUpdate: (cb: (snapshot: UsageSnapshot) => void, pin?: OpenProjectBinding | null) => () => void;
       };
       lanes: {
+        finish(args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null): Promise<import("../main/services/lanes/laneFinishService").LaneFinishResult>;
+        undoFinish(args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null): Promise<import("../main/services/lanes/laneFinishService").LaneUndoFinishResult>;
         list: (
           args: ListLanesArgs | undefined,
           pin: OpenProjectBinding,

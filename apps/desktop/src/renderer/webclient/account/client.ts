@@ -1506,6 +1506,15 @@ export class BrowserAccountClient {
    * browser with its own account token: the web's Add project, which needs
    * no computer. The same answer shape as the desktop's `project.accountAdd`.
    */
+  async projectRequest(path: string, body: object): Promise<unknown> {
+    if (!["/account/projects/hosted", "/account/surveys/offer", "/account/surveys/event"].includes(path)) throw new Error("Unknown account request.");
+    const response = await this.allowedDirectoryRequest({ method: "POST", path, body: { ...body } });
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error((response.body as { error?: { message?: string } })?.error?.message ?? "Check your account and try again.");
+    }
+    return response.body;
+  }
+
   async addAccountProject(origin: string): Promise<AccountProjectChangeResult> {
     const { ACCOUNT_PROJECT_PATHS, accountProjectAddRequestForOrigin, coerceAccountProjectView } = await import("../../../shared/accountProject");
     const request = accountProjectAddRequestForOrigin(origin);
@@ -1788,7 +1797,7 @@ export class BrowserAccountClient {
     const { ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult } = await import("../../../shared/accountProject");
     const cached = () => this.cachedAccountProjects(userId, coerceAccountProjectListResult);
     const cache = this.accountProjects?.userId === userId ? this.accountProjects : null;
-    const path = `${ACCOUNT_PROJECT_PATHS.root}${cache ? `?since=${cache.cursor}` : ""}`;
+    const path = `${ACCOUNT_PROJECT_PATHS.root}?hosted=1${cache ? `&since=${cache.cursor}` : ""}`;
     const send = async (accessToken: string): Promise<Response> => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), DIRECTORY_MUTATION_TIMEOUT_MS);

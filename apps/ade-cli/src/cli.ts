@@ -567,6 +567,8 @@ import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "
 import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../desktop/src/shared/mcpCatalogueIndex";
 import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
+import { createProjectCopyService } from "./services/projects/projectCopyService";
+import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
 import { resolveRepoRoot } from "../../desktop/src/main/services/projects/projectService";
 import type { Logger } from "../../desktop/src/main/services/logging/logger";
@@ -36949,11 +36951,8 @@ async function runServe(
         holdCloudWork("first_clone", 30 * 60_000, () => cloneWithHydration(input)),
     };
   };
-  const getHeadlessDefaultParentDir = (): string => {
-    const firstProjectRoot = projectRegistry.list()[0]?.rootPath;
-    if (firstProjectRoot) return path.dirname(firstProjectRoot);
-    return path.join(os.homedir(), "Projects");
-  };
+  const copies = createProjectCopyService(projectRegistry, brainAccountUserId,
+    async (input) => (await createHeadlessProjectScaffoldService()).cloneRepository(input));
   const resolveHeadlessMobileProjectRoot = async (
     rootPath: string | null | undefined,
   ): Promise<string> => {
@@ -37013,7 +37012,7 @@ async function runServe(
     input: CloneProjectInput,
   ): Promise<SyncMobileProjectSummary> => {
     const result =
-      await (await createHeadlessProjectScaffoldService()).cloneRepository(input);
+      await copies.legacy(input);
     return await registerHeadlessMobileProject(result.rootPath);
   };
   const resolveHeadlessMobileProjectRequest = (
@@ -37144,7 +37143,8 @@ async function runServe(
       iconDataUrl: mobileProjectIconDataUrl(record),
     };
   };
-  const machineProjectCatalogProvider: SyncProjectCatalogProvider = {
+  const machineProjectCatalogProvider: SyncProjectCatalogProvider & { copyCommand: typeof copies.command } = {
+    copyCommand: copies.command,
     listProjects: async () => {
       const activeHostProjectId = scopeRegistry.getActiveSyncHostProjectId();
       const catalogHostProjectId = activeHostProjectId ?? preferredSyncProjectId;
@@ -37291,7 +37291,7 @@ async function runServe(
     },
     browseDirectories: async (input: ProjectBrowseInput) =>
       browseProjectDirectories(input),
-    getDefaultParentDir: async () => getHeadlessDefaultParentDir(),
+    getDefaultParentDir: () => getDefaultFolder(layout.adeDir),
     openProject: openHeadlessMobileProject,
     createProject: createHeadlessMobileProject,
     cloneProject: cloneHeadlessMobileProject,

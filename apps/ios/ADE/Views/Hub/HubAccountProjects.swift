@@ -110,6 +110,7 @@ func hubJoinAccountProjects(
 /// Every github.com `owner/name` (lowercased) a project answers to: its
 /// current owner and name, then each address in `aliases`.
 func accountProjectGitHubIdentities(_ project: AccountProject) -> [String] {
+  guard project.isGitHub else { return [] }
   var identities: [String] = []
   if project.host.lowercased() == "github.com",
      let current = workRepoIdentity(owner: project.owner, name: project.name) {
@@ -258,6 +259,10 @@ func accountProjectCopyMachines(_ project: AccountProject, machines: [AccountMac
 /// why nothing shows it. A Hub card never names a machine; the machine shows
 /// once the project is open, and in the menus where new work starts.
 func hubAccountProjectNote(_ project: AccountProject, machines: [AccountMachine], hasOwnComputer: Bool = true) -> String {
+  if project.storageKind == "local" {
+    guard let owner = machines.first(where: { $0.machineKey == project.localMachineKey }) else { return "Only on the original computer" }
+    return "Only on \(owner.presentedName)" + (owner.online ? "" : " (offline)")
+  }
   let held = accountProjectCopyMachines(project, machines: machines)
   // With no computer of their own, a chat starts a computer on ADE Cloud.
   guard !held.isEmpty else { return hasOwnComputer ? "Not on a computer yet" : "Chats run on \(Brand.cloudName)" }
@@ -542,7 +547,7 @@ struct HubAccountEmptyCard: View {
           title: "No projects yet",
           message: hasComputer
             ? "Add a project on one of your computers. It shows here, on every device."
-            : "Add a repository from GitHub. Your first chat starts a computer on \(Brand.cloudName) for it.",
+            : "Start a project or open an existing one.",
           centered: true
         ) {
           if canAddProject {
@@ -610,14 +615,14 @@ struct HubGuidedStartCard: View {
             }
         }
         VStack(spacing: 5) {
-          Text(github.state.isConnected ? "Pick a repo to start" : "Start on \(Brand.cloudName)")
+          Text("Start a project")
             .font(.title3.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
             .multilineTextAlignment(.center)
             .accessibilityAddTraits(.isHeader)
           Text(github.state.isConnected
             ? "Your first chat spins up a cloud workspace for it."
-            : "Connect a repo to spin up a cloud workspace.")
+            : "Create a project or open one you already have.")
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
             .multilineTextAlignment(.center)
@@ -626,6 +631,8 @@ struct HubGuidedStartCard: View {
       }
       .padding(.horizontal, 8)
 
+      Button("New or open project", action: onSearchAll)
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
       if github.state.isConnected {
         if loadingRepos && repos.isEmpty {
           HStack(spacing: 8) {
@@ -725,36 +732,6 @@ struct HubGuidedStartCard: View {
         }
       } else {
         VStack(spacing: 14) {
-          Button {
-            Task { @MainActor in
-              await github.connect()
-              if github.state.isConnected { await loadRepos() }
-            }
-          } label: {
-            HStack(spacing: 8) {
-              if github.connecting {
-                ProgressView().controlSize(.small).tint(primaryButtonInk)
-              } else {
-                Image("ProviderGitHub")
-                  .renderingMode(.template)
-                  .resizable()
-                  .aspectRatio(contentMode: .fit)
-                  .frame(width: 17, height: 17)
-              }
-              Text(github.connecting ? "Finish on GitHub…" : "Connect GitHub")
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(primaryButtonInk)
-            .frame(maxWidth: .infinity, minHeight: 50)
-          }
-          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: primaryButtonBrand))
-          .disabled(github.connecting)
-          .accessibilityIdentifier("Hub.StartCard.ConnectGitHub")
-
-          GitHubSignInInsteadButton {
-            await loadRepos()
-          }
-
           Button(action: onConnectComputer) {
             HStack(spacing: 12) {
               Image(systemName: "desktopcomputer")
@@ -791,11 +768,7 @@ struct HubGuidedStartCard: View {
           .buttonStyle(.plain)
           .accessibilityIdentifier("Hub.StartCard.ConnectComputer")
 
-          Button("Add a public repo URL", action: onSearchAll)
-            .font(.footnote.weight(.medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .frame(minHeight: 34)
-            .buttonStyle(.plain)
+
         }
       }
 

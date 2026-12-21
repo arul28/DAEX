@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import type { CloneProjectInput } from "../../../shared/types";
+import { ensurePlannedCopy } from "./useCopyPlan";
 import { showToast } from "../app/toast/toastStore";
 import {
   describeCopyFailure,
@@ -7,7 +7,7 @@ import {
   type CopyFailure,
   type CopyOpenTarget,
 } from "./projectCopies";
-import { BRAND } from "../../../shared/brand";
+
 
 /**
  * The clones that put a copy of a repository on a machine, one job per
@@ -45,6 +45,7 @@ export type CopyJob = {
   name: string;
   /** Parent folder on the machine; null lets the machine use its default. */
   parentDir: string | null;
+  planId?: string;
   displayName: string;
   machine: CopyJobMachine;
   status: CopyJobStatus;
@@ -100,38 +101,14 @@ function dropJob(key: string): void {
 }
 
 async function cloneOnMachine(job: CopyJob): Promise<CopyOpenTarget> {
-  const input: CloneProjectInput = {
-    url: job.url,
-    parentDir: job.parentDir ?? "",
-    name: job.name,
-  };
   const targetId = job.machine.targetId;
-  if (targetId) {
-    // The hosted web client clones over that machine's own session
-    // (`project_clone_request`); the desktop through its remote runtime.
-    const clone = window.ade?.remoteRuntime?.cloneProject;
-    if (typeof clone !== "function") throw new Error(`copy_unsupported: this ${BRAND.NAME} cannot clone on another machine.`);
-    const record = await clone(targetId, input);
-    if (record.githubSignInMissing) {
-      // The clone used this computer's GitHub sign-in once; nothing of it stays there.
-      showToast({
-        id: `project-copy-github:${job.key}`,
-        tone: "warning",
-        title: `${job.machine.name} has no GitHub sign-in of its own, so fetch and push there won't sign in until you connect GitHub on it.`,
-      });
-    }
-    return {
-      kind: "remote",
-      targetId,
-      projectId: record.projectId,
-      rootPath: record.rootPath,
-      displayName: record.displayName || job.displayName,
-    };
-  }
-  const clone = window.ade?.project?.clone;
-  if (typeof clone !== "function") throw new Error("copy_web_unsupported: cloning needs the desktop app.");
-  const result = await clone(input);
-  return { kind: "local", rootPath: result.rootPath, displayName: job.displayName };
+  const plan = job.planId ? null : await window.ade.projects.planCopy({
+    targetId, source: { explicitCloneUrl: job.url }, reason: "copy", parentOverride: job.parentDir, projectName: job.name,
+  });
+  const result = await ensurePlannedCopy(job.planId ?? plan!.planId, targetId);
+  const { rootPath, projectId } = result;
+  return targetId ? { kind: "remote", targetId, projectId, rootPath, displayName: job.displayName }
+    : { kind: "local", rootPath, displayName: job.displayName };
 }
 
 /** Whether the job's machine is still connected; asked once, when a clone fails. */

@@ -1,3 +1,5 @@
+import { markUnaskedShown } from "../../../onboarding/unaskedBudget";
+import { isWebClientMode } from "../../../lib/webClientMode";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChatCircleText } from "@phosphor-icons/react";
 import {
@@ -51,6 +53,8 @@ export default function SurveyCard({
   // Typed text stays in refs: a keystroke must not re-register the card.
   const texts = useRef<Record<string, string>>({});
   const otherTexts = useRef<Record<string, string>>({});
+  const shownReceipt = useRef<Promise<boolean> | null>(null);
+  const [retry, setRetry] = useState(false);
   const shownRef = useRef(false);
   // Time on screen only: a suggestion with a higher priority can take the
   // corner for a while, and that time is not time the person had the card.
@@ -73,13 +77,15 @@ export default function SurveyCard({
     onScreenSinceRef.current = performance.now();
     if (!shownRef.current) {
       shownRef.current = true;
-      void bridge?.record({ kind: "shown", surveyId: survey.id }).catch(() => undefined);
+      shownReceipt.current = bridge?.record({ kind: "shown", surveyId: survey.id })
+        .then(({ accepted }) => { if (accepted) markUnaskedShown(); else onDone(); return accepted; })
+        .catch(() => { onDone(); return false; }) ?? null;
     }
     return () => {
       if (onScreenSinceRef.current != null) onScreenMsRef.current += performance.now() - onScreenSinceRef.current;
       onScreenSinceRef.current = null;
     };
-  }, [bridge, onScreen, survey.id]);
+  }, [bridge, onDone, onScreen, survey.id]);
 
   const setFilledFor = useCallback((id: string, value: boolean) => {
     setFilled((current) => (current[id] === value ? current : { ...current, [id]: value }));
@@ -96,26 +102,22 @@ export default function SurveyCard({
     return answer != null;
   }, []);
 
-  const pick = useCallback((q: ProductSurveyQuestion, value: string) => {
-    let next: ProductSurveyAnswer = value;
-    if (q.type === "multiple_choice") {
-      const list = Array.isArray(choices[q.id]) ? choices[q.id] as string[] : [];
-      next = list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
-    }
-    setChoices({ ...choices, [q.id]: next });
-    setFilledFor(q.id, isFilled(q, next));
-  }, [choices, isFilled, setFilledFor]);
-
   const finish = useCallback(() => {
     doneRef.current = true;
     onDone();
   }, [onDone]);
 
   const dismiss = useCallback(() => {
-    if (doneRef.current) return;
+    if (doneRef.current || sendingRef.current) return;
+    sendingRef.current = true;
     const partiallyCompleted = step > 0 || Object.values(filled).some(Boolean);
-    void bridge?.record({ kind: "dismissed", surveyId: survey.id, partiallyCompleted, shownForMs: shownForMs() }).catch(() => undefined);
-    finish();
+    void (async () => {
+      if (!await shownReceipt.current) return;
+      const result = await bridge?.record({ kind: "dismissed", surveyId: survey.id, partiallyCompleted, shownForMs: shownForMs() }).catch(() => null);
+      sendingRef.current = false;
+      if (result?.accepted) finish();
+      else setRetry(true);
+    })();
   }, [bridge, filled, finish, step, survey.id]);
 
   const send = useCallback(async (override: Record<string, ProductSurveyAnswer> = {}) => {
@@ -141,11 +143,12 @@ export default function SurveyCard({
     }
     Object.assign(answers, override);
     sendingRef.current = true;
+    if (!await shownReceipt.current) return;
     const result = await bridge?.record({ kind: "sent", surveyId: survey.id, answers, shownForMs: shownForMs() }).catch(() => null);
     sendingRef.current = false;
     // Thank the person only for an answer that left; otherwise keep the card so they can try again.
     if (!result?.accepted) {
-      showToast({ tone: "warning", title: "Your answer wasn't sent", message: "Check your answers and try again." });
+      setRetry(true);
       return;
     }
     const rewarded = result.reward?.status === "granted" && result.reward.hours > 0;
@@ -158,6 +161,21 @@ export default function SurveyCard({
     });
     finish();
   }, [bridge, choices, finish, survey]);
+
+  const pick = useCallback((q: ProductSurveyQuestion, value: string) => {
+    if (sendingRef.current || doneRef.current) return;
+    let next: ProductSurveyAnswer = value;
+    if (q.type === "multiple_choice") {
+      const list = Array.isArray(choices[q.id]) ? choices[q.id] as string[] : [];
+      next = list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
+    }
+    setChoices({ ...choices, [q.id]: next });
+    setFilledFor(q.id, isFilled(q, next));
+    if (step === 0 && (q.type === "rating" || (q.type === "single_choice" && value !== otherLabel(q)))) {
+      if (last) void send({ [q.id]: value });
+      else setStep(1);
+    }
+  }, [choices, isFilled, last, send, setFilledFor, step]);
 
   const advance = useCallback(() => {
     if (last) void send();
@@ -175,7 +193,7 @@ export default function SurveyCard({
             className="kit-input"
             style={TEXTAREA}
             maxLength={SURVEY_RESPONSE_MAX_LENGTH}
-            placeholder={`Share a quick note (${SURVEY_REWARD_MIN_FEEDBACK_CHARS}+ chars for +${SURVEY_REWARD_HOURS} free ${BRAND.CLOUD_NAME} hours)`}
+            placeholder={isWebClientMode() ? "Share a quick note" : `Share a quick note (${SURVEY_REWARD_MIN_FEEDBACK_CHARS}+ chars for +${SURVEY_REWARD_HOURS} free ${BRAND.CLOUD_NAME} hours)`}
             aria-label={question.question}
             defaultValue={texts.current[question.id] ?? ""}
             onChange={(event) => {
@@ -263,7 +281,7 @@ export default function SurveyCard({
 
   const actions = useMemo((): NoticeAction[] => {
     if (!question) return [];
-    const primaryLabel = question.buttonText ?? (last ? "Send" : "Next");
+    const primaryLabel = retry ? "Retry" : question.buttonText ?? (last ? "Send" : "Next");
     const primary: NoticeAction = question.type === "link"
       ? {
           label: question.buttonText ?? "Open",
@@ -285,11 +303,11 @@ export default function SurveyCard({
           onClick: advance,
         };
     return [primary, { label: "Not now", variant: "secondary", title: "Hide this question", onClick: dismiss }];
-  }, [advance, dismiss, filled, last, question, send]);
+  }, [advance, dismiss, filled, last, question, retry, send]);
 
   const icon = useMemo(() => <ChatCircleText size={21} weight="duotone" />, []);
   const hasOpenQuestion = useMemo(() => survey.questions.some((q) => q.type === "open"), [survey.questions]);
-  const rewardSuffix = hasOpenQuestion ? ` · +${SURVEY_REWARD_HOURS} free Cloud hrs` : "";
+  const rewardSuffix = !isWebClientMode() && hasOpenQuestion ? ` · +${SURVEY_REWARD_HOURS} free Cloud hrs` : "";
 
   useAppBanner(
     question
@@ -301,7 +319,7 @@ export default function SurveyCard({
             ? `Quick question · ${step + 1} of ${survey.questions.length}${rewardSuffix}`
             : `Quick question${rewardSuffix}`,
           title: question.question,
-          detail: question.description ?? undefined,
+          detail: retry ? "Could not save your response. Try again." : question.description ?? undefined,
           extra,
           actions,
         }

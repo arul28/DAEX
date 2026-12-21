@@ -499,6 +499,28 @@ final class GitHubDirectClient {
     session = URLSession(configuration: configuration)
   }
 
+  /// Creation is an explicit one-shot action. Never replay a timed-out POST.
+  func createProjectRepository(owner: String, name: String, isPrivate: Bool) async throws -> AccountProjectIdentity {
+    let connection = GitHubAccountConnection.shared
+    let denied = AccountProjectsClient.ChangeError(status: nil, message: "Check the GitHub owner, repository name and permission to create repositories.")
+    guard let scope = connection.accountUserId, let login = connection.state.login,
+          owner.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$"#, options: .regularExpression) != nil,
+          case .success(let token) = await connection.token(), connection.accountUserId == scope else { throw denied }
+    let route = owner.lowercased() == login.lowercased() ? "/user/repos" : "/orgs/\(owner)/repos"
+    guard let url = URL(string: "https://api.github.com" + route) else { throw denied }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONSerialization.data(withJSONObject: ["name": name, "private": isPrivate, "auto_init": true])
+    let (data, response) = try await session.data(for: request)
+    guard connection.accountUserId == scope, (response as? HTTPURLResponse)?.statusCode == 201,
+          let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let actual = body["name"] as? String, let ownerInfo = body["owner"] as? [String: Any],
+          let account = ownerInfo["login"] as? String else { throw denied }
+    return AccountProjectIdentity(owner: account, name: actual, defaultBranch: body["default_branch"] as? String)
+  }
+
   /// Drops every stored page and diagnosis (sign-out, account switch, a new sign-in).
   func clear() {
     signInEpoch &+= 1

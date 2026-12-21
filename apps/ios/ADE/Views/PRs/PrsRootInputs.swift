@@ -104,6 +104,7 @@ struct PRsTabShell: View {
   var isActive = true
 
   var body: some View {
+    if syncService.projectSupportsPullRequests {
     PRsTabView(
       syncService: syncService,
       machineFleet: machineFleet,
@@ -111,5 +112,6 @@ struct PRsTabShell: View {
       inputs: PrsRootInputs(syncService, fleet: machineFleet, isActive: isActive, rootActionKey: PRsTabView.rootActionKey)
     )
     .equatable()
+    }
   }
 }

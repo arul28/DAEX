@@ -1,3 +1,4 @@
+import { CloneToMachineDialog, type CloneDialogMachine } from "../../projects/CloneToMachineDialog";
 import { useEffect, useMemo, useState } from "react";
 import { CheckCircle, CircleNotch, Desktop, Plus, XCircle } from "@phosphor-icons/react";
 import { THIS_MACHINE_ID } from "../../../../shared/machineIdentity";
@@ -8,7 +9,7 @@ import { useAppStore } from "../../../state/appStore";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
 import { repoKeyForOriginIdentity } from "../../projects/projectCopies";
-import { retryCopyJob, startCopyJob, subscribeCopyJobReady, useCopyJobs, watchCopyJobs, type CopyJob } from "../../projects/projectCopyJobs";
+import { retryCopyJob, subscribeCopyJobReady, useCopyJobs, watchCopyJobs, type CopyJob } from "../../projects/projectCopyJobs";
 import { PROJECT_COPIES_CHANGED_EVENT, requestRemoveProject } from "../../projects/removeProjectRequest";
 
 /** The binding key the tab bar gives a copy: a local folder by its path, a remote copy by its binding key. */
@@ -71,19 +72,12 @@ function ProjectCopiesList() {
     jobs.find((job) => job.machine.machineId === machineId) ?? null;
   const inUseKey = binding?.kind === "remote" ? binding.key : binding?.rootPath ?? null;
 
+  const [selected, setSelected] = useState<CloneDialogMachine | null>(null);
   if (!tab) return null;
 
   const addCopy = (machineId: string, machineName: string) => {
     if (!repoKey) return;
-    const name = repoKey.split("/").pop() ?? tab.displayName;
-    startCopyJob({
-      repoKey,
-      url: `https://${repoKey}`,
-      name,
-      parentDir: null,
-      displayName: name,
-      machine: { machineId, name: machineName, targetId: machineId === THIS_MACHINE_ID ? null : machineId },
-    });
+    setSelected({ machineId, name: machineName, targetId: machineId === THIS_MACHINE_ID ? null : machineId });
   };
 
   return (
@@ -158,7 +152,10 @@ function ProjectCopiesList() {
             />
           );
         })}
-        {repoKey && !webMode
+        {selected && repoKey && <CloneToMachineDialog open machine={selected} repoKey={repoKey}
+          url={`https://${repoKey}`} repoName={tab.displayName} otherProjectPaths={[]} confirmLabel="Add copy" sendsMessage={false}
+          onCancel={() => setSelected(null)} onReady={() => setSelected(null)} />}
+        {repoKey
           ? cloneable.map((choice) => {
             const job = jobFor(choice.machineId);
             return (

@@ -29,7 +29,7 @@ import { captureError } from "../../shared/sentry/capture";
 import { isWebClientMode } from "../lib/webClientMode";
 import { publishAccountProjectList, type AccountProjectListState } from "./useRepositoryCopies";
 
-export const ACCOUNT_PROJECT_LIST_CACHE_KEY = "ade.accountProjects.cache.v1";
+export const ACCOUNT_PROJECT_LIST_CACHE_KEY = "ade.accountProjects.cache.v2";
 const FOCUS_READ_MIN_MS = 15_000;
 /** The web reads the account directory, a server call: at most once a minute on focus. */
 const WEB_FOCUS_READ_MIN_MS = 60_000;
@@ -38,7 +38,7 @@ const MACHINE_NAMES_MIN_MS = 10 * 60_000;
 const CHANGE_NOTICE_FOLLOW_UP_MS = 65_000;
 
 type CachedList = {
-  v: 1;
+  v: 2;
   userId: string | null;
   projects: AccountProjectView[];
   machineNames: Record<string, string>;
@@ -51,7 +51,7 @@ function readCache(): CachedList | null {
     const parsed: unknown = JSON.parse(window.localStorage.getItem(ACCOUNT_PROJECT_LIST_CACHE_KEY) ?? "null");
     if (!parsed || typeof parsed !== "object") return null;
     const row = parsed as Record<string, unknown>;
-    if (row.v !== 1 || !Array.isArray(row.projects)) return null;
+    if (row.v !== 2 || !Array.isArray(row.projects)) return null;
     const projects = row.projects.map(coerceAccountProjectView).filter((project): project is AccountProjectView => project !== null);
     const names: Record<string, string> = {};
     if (row.machineNames && typeof row.machineNames === "object") {
@@ -59,7 +59,7 @@ function readCache(): CachedList | null {
         if (typeof value === "string" && value.trim()) names[key] = value;
       }
     }
-    return { v: 1, userId: typeof row.userId === "string" ? row.userId : null, projects, machineNames: names };
+    return { v: 2, userId: typeof row.userId === "string" ? row.userId : null, projects, machineNames: names };
   } catch {
     return null;
   }
@@ -103,7 +103,13 @@ function withPendingChanges(projects: readonly AccountProjectView[]): AccountPro
   const now = Date.now();
   let next = [...projects];
   for (const [id, change] of pendingChanges) {
-    const listed = next.some((project) => project.id === id);
+    const old = next.find((project) => project.id === id);
+    const listed = Boolean(old);
+    if (old && change.project && old.repoKey !== change.project.repoKey && !old.aliases.includes(change.project.repoKey)
+      && now - change.at <= PENDING_CHANGE_MS) {
+      next = next.map((project) => project.id === id ? change.project! : project);
+      continue;
+    }
     const agrees = change.project ? listed : !listed;
     if (agrees || now - change.at > PENDING_CHANGE_MS) {
       pendingChanges.delete(id);
@@ -129,7 +135,7 @@ export function noteAccountProjectChange(change: { added: AccountProjectView } |
   const others = current.projects.filter((project) => project.id !== id);
   const projects = added ? [...others, added] : others;
   publish({ ...current, projects });
-  writeCache({ v: 1, userId: currentUserId, projects, machineNames: { ...(current.machineNames ?? {}) } });
+  writeCache({ v: 2, userId: currentUserId, projects, machineNames: { ...(current.machineNames ?? {}) } });
 }
 
 function publish(next: AccountProjectListState): void {
@@ -161,7 +167,7 @@ async function readMachineNames(projects: readonly AccountProjectView[], known: 
   if (sameNames(names, current.machineNames ?? {})) return;
   if (current.state !== "ready") return;
   publish({ ...current, machineNames: names });
-  writeCache({ v: 1, userId: currentUserId, projects: [...current.projects], machineNames: names });
+  writeCache({ v: 2, userId: currentUserId, projects: [...current.projects], machineNames: names });
 }
 
 const accountChangeListeners = new Set<() => void>();
@@ -244,7 +250,7 @@ async function readList(): Promise<void> {
   const machineNames = current.machineNames ?? {};
   const projects = withPendingChanges(answer.projects);
   publish({ state: "ready", projects, machineNames });
-  writeCache({ v: 1, userId, projects, machineNames: { ...machineNames } });
+  writeCache({ v: 2, userId, projects, machineNames: { ...machineNames } });
   await readMachineNames(projects, machineNames);
 }
 

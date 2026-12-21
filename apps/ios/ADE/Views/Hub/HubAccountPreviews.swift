@@ -474,10 +474,10 @@ private struct AccountCreatePreview: View {
             name: $name,
             parentDir: $parent,
             publish: $publish,
-            publishUnavailable: HubAccountPreviewData.argument("-adePublishState") == "unavailable"
-              ? "Update \(Brand.name) on Mac Studio to publish from your phone. It stays on that computer only."
-              : nil,
-            computerName: "Mac Studio",
+            connected: true,
+            owner: .constant("owner"),
+            isPrivate: .constant(true),
+            onConnect: {},
             isSubmitting: false,
             onChooseParent: {},
             onCancel: {},

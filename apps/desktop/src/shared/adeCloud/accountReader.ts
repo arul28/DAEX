@@ -1,3 +1,5 @@
+import { parseCodeHostRemote } from "../codeHost";
+import type { AccountProjectListResult } from "../accountProject";
 /**
  * The account reader for ADE Cloud: the answers a project tab bound to ADE
  * Cloud, or a lane pin of a cloud computer that is asleep or deleted, reads
@@ -50,7 +52,37 @@ export type AdeCloudGithubRequest = <O extends GithubDirectOp>(
   options?: GithubDirectRequestOptions,
 ) => Promise<GithubDirectResult<GithubDirectData[O]>>;
 
+type HostedRead = { origin: string; action: "refs" | "tree" | "file" | "commits"; ref?: string; path?: string; limit?: number; offset?: number };
+type HostedData = {
+  entries?: { name: string; type: string; hash: string }[];
+  refs?: { name: string; hash: string }[];
+  commits?: { hash: string; parents: string[]; message?: string; author?: { name?: string; date?: string } }[];
+  file?: { size: number; content: string; tooLarge: boolean };
+};
+
+// Resolve the account row before requesting bytes. The caller supplies neither
+// a URL nor a bearer token to the renderer.
+export async function readHostedProject(input: HostedRead, list: AccountProjectListResult, base: string | null, token: string) {
+  const ref = parseCodeHostRemote(input.origin);
+  const project = list.projects.find((row) => row.storageKind === "daex" && row.repoKey === ref?.repoKey);
+  if (!base || !token || !project || !/^ap_[a-f0-9]{32}$/.test(project.id) ||
+      !["refs", "tree", "file", "commits"].includes(input.action)) throw new Error("Refresh your projects and try again.");
+  const params = new URLSearchParams();
+  for (const field of ["path", "ref", "limit", "offset"] as const) {
+    if (input[field] != null) params.set(field, String(input[field]));
+  }
+  const response = await fetch(base + "/account/projects/" + project.id + "/" + input.action + "?" + params, {
+    headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(15000), redirect: "error", cache: "no-store",
+  });
+  if (!response.ok) throw readFailure("Could not read this revision. Check project access and try again.");
+  if (input.action !== "file") return await response.json() as HostedData;
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const tooLarge = bytes.length > TEXT_PREVIEW_MAX_BYTES;
+  return { file: { size: bytes.length, tooLarge, content: tooLarge ? "" : base64OfBytes(bytes) } };
+}
+
 export type AdeCloudAccountReaderDeps = {
+  hosted?: (input: HostedRead) => Promise<HostedData>;
   /** The account server's client; null while signed out. */
   cloud: () => Pick<CloudApiClient, "projectOverview" | "gitSummary"> | null;
   github: () => AdeCloudGithubRequest | null;
@@ -260,6 +292,17 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
     return cachedRead(summaries, `${machineKey}\0${lane.laneId}`, SUMMARY_TTL_MS, () => cloud.gitSummary(machineKey, lane.laneId));
   };
 
+  const hosted = (scope: AdeCloudReadScope) => {
+    const origin = scope.origin;
+    if (!origin || parseCodeHostRemote(origin)?.kind !== "daex") return null;
+    return (input: Omit<HostedRead, "origin">) => {
+      if (!deps.hosted) throw readFailure("Update the app to read this project.");
+      return deps.hosted({ ...input, origin });
+    };
+  };
+  const repository = (scope: AdeCloudReadScope) => hosted(scope)
+    ? { owner: "daex", name: scope.origin! } : githubRepoOfOrigin(scope.origin);
+
   const github = async <O extends GithubDirectOp>(request: Extract<GithubDirectRequest, { op: O }>): Promise<GithubDirectData[O]> => {
     const send = deps.github();
     if (!send) throw readFailure(`This version of ${BRAND.NAME} can't read GitHub directly.`);
@@ -270,15 +313,15 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
 
   /** The repository and the branch a lane's files are read at; a lane with no pushed branch has none. */
   const repoAt = async (scope: AdeCloudReadScope, laneId: string) => {
-    const repo = githubRepoOfOrigin(scope.origin);
-    if (!repo) throw readFailure(`${BRAND.NAME} reads files with no computer on only for repositories on GitHub.`);
+    const repo = repository(scope);
+    if (!repo) throw readFailure(`${BRAND.NAME} needs the original computer to read this folder.`);
     const lane = await laneFor(scope, laneId);
     const summary = await summaryOf(lane).catch(() => null);
     const branch = lane.branch ?? summary?.branch ?? null;
-    if (!branch) throw readFailure("This lane has no branch on GitHub yet. Its files show when its computer is on.");
+    if (!branch) throw readFailure("This lane has no pushed branch yet. Its files show when its computer is on.");
     // A branch the computer never pushed is not on GitHub: say so, and read nothing.
     if (summary && !summary.upstream) {
-      throw readFailure(`The branch ${branch} isn't on GitHub yet. Its files show when the lane's computer is on.`);
+      throw readFailure(`The branch ${branch} has not been pushed yet. Its files show when the lane's computer is on.`);
     }
     return { repo, lane, summary, branch };
   };
@@ -286,13 +329,13 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
   /** A lane's repository and branch, or the default branch's (no ref: GitHub reads its default). */
   const refAt = async (scope: AdeCloudReadScope, laneId: string): Promise<{ repo: GithubDirectRepoRef; summary: CloudGitSummary | null; branch: string | undefined }> => {
     if (laneId !== DEFAULT_BRANCH_WORKSPACE) return await repoAt(scope, laneId);
-    const repo = githubRepoOfOrigin(scope.origin);
-    if (!repo) throw readFailure(`${BRAND.NAME} reads files with no computer on only for repositories on GitHub.`);
+    const repo = repository(scope);
+    if (!repo) throw readFailure(`${BRAND.NAME} needs the original computer to read this folder.`);
     return { repo, summary: null, branch: undefined };
   };
 
   const workspaces = async (scope: AdeCloudReadScope): Promise<FilesWorkspace[]> => {
-    const lanes: FilesWorkspace[] = (await lanesOf(scope))
+    const lanes: FilesWorkspace[] = (await lanesOf(scope).catch((error) => { if (hosted(scope)) return []; throw error; }))
       .filter((lane) => lane.branch)
       .map((lane) => ({
         id: adeCloudWorkspaceId(lane.laneId),
@@ -305,7 +348,7 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
         mobileReadOnly: true,
       }));
     // The repository's default branch, read-only: a new repository with no lane yet still shows its files.
-    if (!githubRepoOfOrigin(scope.origin)) return lanes;
+    if (!repository(scope)) return lanes;
     return [...lanes, {
       id: adeCloudWorkspaceId(DEFAULT_BRANCH_WORKSPACE),
       kind: "primary",
@@ -327,7 +370,10 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
     const limit = typeof args.limit === "number" ? Math.min(2000, Math.max(1, Math.trunc(args.limit))) : TREE_PAGE_DEFAULT;
     if (!laneId) return { parentPath, children: [], offset, limit, total: 0, nextOffset: null };
     const { repo, summary, branch } = await refAt(scope, laneId);
-    const entries = await github({ op: "listContents", params: { ...repo, path: parentPath, ref: branch } });
+    const read = hosted(scope);
+    const entries = read ? ((await read({ action: "tree", path: parentPath, ref: branch })).entries ?? []).map((entry) => ({
+      name: entry.name, path: [parentPath, entry.name].filter(Boolean).join("/"), kind: entry.type === "tree" ? "dir" : "file", size: undefined,
+    })) : await github({ op: "listContents", params: { ...repo, path: parentPath, ref: branch } });
     const changed = changedByPath(summary);
     const changedDirs = new Set<string>();
     for (const path of changed.keys()) {
@@ -355,7 +401,8 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
     const path = stringField(args, "path");
     if (!laneId || !path) throw readFailure(`${BRAND.CLOUD_NAME} can't find this file.`);
     const { repo, branch } = await refAt(scope, laneId);
-    const file = await github({ op: "getFileContent", params: { ...repo, path, ref: branch } });
+    const read = hosted(scope);
+    const file = read ? (await read({ action: "file", path, ref: branch })).file! : await github({ op: "getFileContent", params: { ...repo, path, ref: branch } });
     const languageId = languageOf(path);
     if (file.tooLarge || file.size > TEXT_PREVIEW_MAX_BYTES) {
       return { content: "", encoding: "utf-8", size: file.size, totalSize: file.size, languageId, isBinary: false, contentOmitted: true, omittedReason: "too_large" };
@@ -379,7 +426,8 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
     // chunks from the same cached snapshot so a branch push mid-download can't
     // splice bytes from two versions of the file.
     if (rawOffset === 0) fileContents.delete(contentKey);
-    const file = await cachedRead(fileContents, contentKey, FILE_CONTENT_TTL_MS, () =>
+    const read = hosted(scope);
+    const file = read ? (await read({ action: "file", path, ref: branch })).file! : await cachedRead(fileContents, contentKey, FILE_CONTENT_TTL_MS, () =>
       github({ op: "getFileContent", params: { ...repo, path, ref: branch } }),
     );
     if (file.tooLarge || (file.size > 0 && !file.content)) {
@@ -415,6 +463,13 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
 
   const recentCommits = async (scope: AdeCloudReadScope, args: Record<string, unknown>): Promise<GitCommitSummary[]> => {
     const laneId = stringField(args, "laneId");
+    const read = hosted(scope);
+    if (read) {
+      const branch = laneId && laneId !== DEFAULT_BRANCH_WORKSPACE && scope.machineKey ? (await repoAt(scope, laneId)).branch : undefined;
+      const data = await read({ action: "commits", ref: branch, limit: Math.min(100, Number(args.limit) || 50), offset: Number(args.skip) || 0 });
+      return (data.commits ?? []).map((c) => ({ sha: c.hash, shortSha: c.hash.slice(0, 7), parents: c.parents,
+        authorName: c.author?.name ?? "", authoredAt: c.author?.date ?? "", subject: c.message?.split("\n")[0] ?? "", pushed: true }));
+    }
     if (!laneId) return [];
     // Older pages need the lane's computer: GitHub's first page is what a resting lane shows.
     if (typeof args.skip === "number" && args.skip > 0) throw readFailure(ADE_CLOUD_OLDER_COMMITS_SENTENCE);
@@ -500,6 +555,13 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
       case "file.searchText":
         // A search needs the lane's checkout: say so, never "no matches".
         throw readFailure(ADE_CLOUD_SEARCH_NEEDS_COMPUTER_SENTENCE);
+      case "git.listRefs":
+      case "git.listBranches": {
+        const read = hosted(scope);
+        if (!read) return { handled: false };
+        const refs = (await read({ action: "refs" })).refs ?? [];
+        return { handled: true, result: key === "git.listRefs" ? refs : refs.filter((r) => r.name.startsWith("refs/heads/")).map((r) => r.name.slice(11)) };
+      }
       case "git.listRecentCommits":
         return { handled: true, result: await recentCommits(scope, args) };
       case "git.getSyncStatus": {
@@ -522,6 +584,7 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
   const clear = (): void => {
     overviews.clear();
     summaries.clear();
+    fileContents.clear();
   };
 
   return { answer, readOverview, laneSummary: (scope: AdeCloudReadScope, laneId: string) => laneFor(scope, laneId).then(summaryOf), clear };

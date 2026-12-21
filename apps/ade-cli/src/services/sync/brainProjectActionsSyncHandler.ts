@@ -1,3 +1,4 @@
+import { COPY_ACTIONS } from "../../../../desktop/src/shared/projectCopyPlan";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import fs from "node:fs";
 import {
@@ -245,7 +246,9 @@ type BrainProjectActionsSyncHandlerArgs = {
    * shared listener's router). Absent: a guest is refused here, as before.
    */
   routeLaneShareGuest?: (handoff: LaneShareGuestHandoff) => Promise<boolean>;
-  projectCatalogProvider: SyncProjectCatalogProvider;
+  projectCatalogProvider: SyncProjectCatalogProvider & {
+    copyCommand?: (action: string, args: Record<string, unknown>) => Promise<unknown>;
+  };
   bootstrapCredentialStore: SyncCredentialStore;
   bootstrapTokenKey?: string;
   legacyBootstrapTokenPath?: string | null;
@@ -1444,6 +1447,17 @@ export function createBrainProjectActionsSyncHandler(
             failCommand(error);
           }
         };
+        if (COPY_ACTIONS.some((name) => name === action)) {
+          const execute = args.projectCatalogProvider.copyCommand;
+          if (!execute || !canManageSyncHost(peer)) {
+            rejectCommand("forbidden_command", "Connect as the owner of this computer.");
+            break;
+          }
+          const frozen = action === "projects.ensureCopy" ? cloudFreezeRefusal() : null;
+          if (frozen) { rejectCommand(frozen.code ?? "computer_deleting", frozen.message); break; }
+          await runAcceptedCommand(() => execute(action, commandArgs as Record<string, unknown>));
+          break;
+        }
         if (action === SYNC_HOST_DIAGNOSE_ACTION || action === SYNC_HOST_RECOVER_ACTION) {
           const authorized = canManageSyncHost(peer);
           if (action === SYNC_HOST_RECOVER_ACTION && !authorized) {
@@ -2640,6 +2654,9 @@ export function createBrainProjectActionsSyncHandler(
           if (!isPeerCurrent(lifecycleGeneration)) return;
           const brain = brainMetadata();
           const personalDescriptors = [
+            ...(args.projectCatalogProvider.copyCommand && canManageSyncHost(peer) ? COPY_ACTIONS.map((action) => ({
+              action, scope: "runtime" as const, policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
+            })) : []),
             ...personalChatCommandDescriptors(args.personalChatScope),
             ...(args.bots ? botsRemoteCommandDescriptors() : []),
           ];

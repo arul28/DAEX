@@ -1435,7 +1435,7 @@ struct WorkFreeModelsLockSheet: View {
         VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 8) {
             if lock.reason == CloudFreeModelsLock.noGithub {
-              WorkSponsoredCTA(title: github.connecting ? "Connecting…" : "Connect GitHub", primary: true) { connectGitHub() }
+              WorkSponsoredCTA(title: github.connecting ? "Connecting…" : "Verify with GitHub", primary: !lock.canUnlockWithCard) { connectGitHub() }
                 .disabled(github.connecting)
                 .accessibilityIdentifier("Work.FreeModelsLock.ConnectGitHub")
             }

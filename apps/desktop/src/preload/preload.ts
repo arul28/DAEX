@@ -1,3 +1,4 @@
+import { copyOperations } from "../shared/projectCopyPlan";
 import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
 import type {
@@ -2612,6 +2613,7 @@ async function callRemoteProjectActionIfBound<T>(
 // pin still reaches the lane's computer.
 
 const adeCloudAccountReader = createAdeCloudAccountReader({
+  hosted: (input) => ipcRenderer.invoke(IPC.projectsReadHosted, input),
   cloud: () => ({
     projectOverview: (origin: string) => ipcRenderer.invoke(IPC.adeCloudProjectOverview, { origin }),
     gitSummary: (machineKey: string, laneId: string) => ipcRenderer.invoke(IPC.adeCloudGitSummary, { machineKey, laneId }),
@@ -7000,6 +7002,12 @@ const adeBridge = {
     restore: bindScopedInvoke<ArchiveActionArgs, ArchiveActionResult>("archive", "restore", IPC.archiveRestore),
     delete: bindScopedInvoke<ArchiveActionArgs, ArchiveActionResult>("archive", "delete", IPC.archiveDelete),
   },
+  projects: {
+    ...copyOperations((method, args, targetId) => ipcRenderer.invoke(IPC.projectsCopyOperation, { method, args, targetId })),
+    createHosted: (args) => ipcRenderer.invoke(IPC.projectsCreateHosted, args),
+    nameFromPrompt: (args, _pin) => ipcRenderer.invoke(IPC.projectsNameFromPrompt, args),
+  } satisfies import("../shared/projectCopyPlan").ProjectOperations,
+  accountProjects: { list: () => ipcRenderer.invoke(IPC.projectAccountList) },
   project: {
     openRepo: async (args?: { rootPath?: string; trustGitOwnership?: boolean }): Promise<ProjectInfo | null> => {
       // `clearAround` runs its cleanup callback both before AND after the
@@ -8963,6 +8971,16 @@ const adeBridge = {
     onUpdate: subscribeUsageUpdateEvents,
   },
   lanes: {
+    finish: async (args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null) => {
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../main/services/lanes/laneFinishService").LaneFinishResult>(pin, "lane", "finish", { args });
+      clearGitReadCaches();
+      return runtime.handled ? runtime.result : ipcRenderer.invoke(IPC.lanesFinish, args);
+    },
+    undoFinish: async (args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null) => {
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../main/services/lanes/laneFinishService").LaneUndoFinishResult>(pin, "lane", "undoFinish", { args });
+      clearGitReadCaches();
+      return runtime.handled ? runtime.result : ipcRenderer.invoke(IPC.lanesUndoFinish, args);
+    },
     list: async (
       args: ListLanesArgs = {},
       pin?: OpenProjectBinding | null,

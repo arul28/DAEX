@@ -6618,7 +6618,8 @@ async function requestIntegrationConnectWithAnalytics(
   }
 }
 
-function buildLaneFinishServiceForRuntime(runtime: AdeRuntime) {
+export function buildLaneFinishServiceForRuntime(runtime: Pick<AdeRuntime, "projectRoot" | "logger" | "laneService"> &
+  Partial<Pick<AdeRuntime, "automationService" | "agentChatService">>) {
   return createLaneFinishService({
     projectRoot: runtime.projectRoot,
     logger: runtime.logger,

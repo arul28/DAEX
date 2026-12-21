@@ -47,12 +47,42 @@ struct AccountProject: Codable, Equatable, Hashable, Identifiable {
   let mergedInto: String?
   let aliases: [String]
   let copies: [AccountProjectCopy]
+  var stableId: String? = nil
+  var storageKind: String = "github"
+  var isGitHub: Bool { storageKind == "github" }
+  var localMachineKey: String? {
+    guard storageKind == "local" else { return nil }
+    return copies.first?.machineKey ?? stableId?.split(separator: ":").first.map(String.init)
+  }
 
   var isLive: Bool { removedAt == nil && mergedInto == nil }
 
   /// `owner/name` on github.com, `host/owner/name` on another GitHub host.
   var addressLabel: String {
-    host == "github.com" ? "\(owner)/\(name)" : "\(host)/\(owner)/\(name)"
+    if storageKind == "local" { return "Local folder" }
+    if storageKind == "daex" { return "Synced privately" }
+    return host == "github.com" ? "\(owner)/\(name)" : "\(host)/\(owner)/\(name)"
+  }
+}
+
+extension AccountProject {
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    id = try values.decode(String.self, forKey: .id)
+    repoKey = try values.decode(String.self, forKey: .repoKey)
+    name = try values.decode(String.self, forKey: .name)
+    host = try values.decodeIfPresent(String.self, forKey: .host) ?? "github.com"
+    owner = try values.decodeIfPresent(String.self, forKey: .owner) ?? ""
+    repoId = try values.decodeIfPresent(Int.self, forKey: .repoId)
+    stableId = try values.decodeIfPresent(String.self, forKey: .stableId) ?? repoId.map(String.init)
+    storageKind = try values.decodeIfPresent(String.self, forKey: .storageKind)
+      ?? (host == "local" || host == "daex" ? host : "github")
+    defaultBranch = try values.decodeIfPresent(String.self, forKey: .defaultBranch)
+    addedAt = try values.decode(Double.self, forKey: .addedAt)
+    removedAt = try values.decodeIfPresent(Double.self, forKey: .removedAt)
+    mergedInto = try values.decodeIfPresent(String.self, forKey: .mergedInto)
+    aliases = try values.decodeIfPresent([String].self, forKey: .aliases) ?? []
+    copies = try values.decodeIfPresent([AccountProjectCopy].self, forKey: .copies) ?? []
   }
 }
 
@@ -225,7 +255,9 @@ struct AccountProjectsClient {
       url: baseURL.appendingPathComponent("account/projects"),
       resolvingAgainstBaseURL: false
     )
-    if let since { components?.queryItems = [URLQueryItem(name: "since", value: String(since))] }
+    var query = [URLQueryItem(name: "hosted", value: "1")]
+    if let since { query.append(URLQueryItem(name: "since", value: String(since))) }
+    components?.queryItems = query
     guard let url = components?.url else { throw ListError.transport }
 
     func send(_ accessToken: String) async throws -> (Data, HTTPURLResponse) {
@@ -280,6 +312,12 @@ struct AccountProjectsClient {
     /// The request may have reached the account and the answer was lost or
     /// unreadable: the change may have happened.
     var unconfirmed: Bool = false
+  }
+
+  func createHosted(baseURL: URL, token: String, name: String, refreshToken: @escaping () async -> String?) async throws -> AccountProjectRemoveResponse {
+    try await change(url: baseURL.appendingPathComponent("account/projects/hosted"),
+      body: try JSONSerialization.data(withJSONObject: ["name": name, "initialSeed": true]),
+      token: token, refreshToken: refreshToken)
   }
 
   func add(baseURL: URL, token: String, identity: AccountProjectIdentity,
@@ -650,6 +688,15 @@ final class AccountProjectStore: ObservableObject {
   /// answer at once, before the next read; then reads the changes since the
   /// cursor, so the rest of the list catches up. The cursor itself moves only
   /// with a read, so no other change is skipped.
+  func createHosted(name: String) async throws -> AccountProject {
+    let response = try await performChange { client, baseURL, token, refresh in
+      try await client.createHosted(baseURL: baseURL, token: token, name: name, refreshToken: refresh)
+    }
+    applyChanged(response.project, cursor: response.cursor)
+    Task { await refresh(after: response.cursor) }
+    return response.project
+  }
+
   func add(_ identity: AccountProjectIdentity) async throws -> AccountProjectAddResponse {
     let response = try await performChange { client, baseURL, token, refresh in
       try await client.add(baseURL: baseURL, token: token, identity: identity, refreshToken: refresh)
@@ -778,7 +825,7 @@ final class AccountProjectStore: ObservableObject {
     guard let url = cacheURL(userId: userId),
           let data = try? Data(contentsOf: url) else { return nil }
     guard let file = try? JSONDecoder().decode(CacheFile.self, from: data),
-          file.version == 1, file.userId == userId else {
+          file.version == 2, file.userId == userId else {
       accountProjectsLog.notice("account_projects.cache_unreadable")
       try? fileManager.removeItem(at: url)
       return nil
@@ -788,7 +835,7 @@ final class AccountProjectStore: ObservableObject {
 
   private func writeCache() {
     guard let userId, let url = cacheURL(userId: userId) else { return }
-    let file = CacheFile(version: 1, userId: userId, fetchedAt: lastSuccessAt, state: state, display: display)
+    let file = CacheFile(version: 2, userId: userId, fetchedAt: lastSuccessAt, state: state, display: display)
     Self.cacheQueue.async {
       do {
         let data = try JSONEncoder().encode(file)

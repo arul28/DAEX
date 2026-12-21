@@ -1,7 +1,8 @@
+import { subscribeVisibleTurnFinished } from "../../../lib/visibleTurnFinished";
 import { lazy, Suspense, useEffect, useState } from "react";
 import type { ProductSurvey } from "../../../../shared/types/productSurveys";
 import { onboardingSettledBeforeThisLaunch } from "../../../onboarding/onboardingProgress";
-import { markUnaskedShown, unaskedAllowed } from "../../../onboarding/unaskedBudget";
+import { unaskedAllowed } from "../../../onboarding/unaskedBudget";
 
 const SurveyCard = lazy(() => import("./SurveyCard"));
 
@@ -22,20 +23,7 @@ const ASK_AFTER_USE_MS = 10 * 60_000;
  */
 const RECHECK_AFTER_USE_MS = 45 * 60_000;
 
-/**
- * Asks the main process once per window, after ten minutes of use, whether
- * this install should see an in-app survey (`surveyService.ts` decides from
- * local history, analytics consent and PostHog's real-user flag; at most one
- * window gets one per launch), and again every 45 minutes of use while the
- * shared budget holds it back. Use is time with the window focused, counted
- * with one timer that runs only while it is: no poll, no subscription, and
- * the card's code loads only when there is a survey to show. Never during the
- * first session's onboarding, and only within the shared unasked budget
- * (`unaskedBudget.ts`: one unasked thing a day, none in a new account's first
- * three days), which a survey that shows then spends.
- *
- * Desktop only: the hosted web client has no `surveys` bridge.
- */
+// Wait for a fresh successful turn after the focused-use budget is met.
 export function SurveyHost(): JSX.Element | null {
   const [survey, setSurvey] = useState<ProductSurvey | null>(null);
 
@@ -43,6 +31,44 @@ export function SurveyHost(): JSX.Element | null {
     const bridge = window.ade?.analytics?.surveys;
     if (!bridge || !onboardingSettledBeforeThisLaunch()) return undefined;
     let cancelled = false;
+    let eligible = false;
+    let deadline = 0;
+    let page = "";
+    let idle: number | undefined;
+    const quiet = () => {
+      if (!document.hasFocus() || document.hidden || location.href !== page || Date.now() >= deadline) return false;
+      if (document.querySelector('[role="dialog"],[role="menu"],[role="alertdialog"],[data-onboarding-tour], [data-launch-state="running"],[aria-label="Stop generating"],[data-onboarding-hint]')) return false;
+      const active = document.activeElement;
+      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || (active instanceof HTMLElement && active.isContentEditable)) return false;
+      return !Array.from(document.querySelectorAll('textarea,[contenteditable="true"]')).some((el) =>
+        el.getClientRects().length && (el instanceof HTMLTextAreaElement ? el.value : el.textContent)?.trim());
+    };
+    const drop = () => { deadline = 0; window.clearTimeout(idle); };
+    const activity = (event?: Event) => {
+      window.clearTimeout(idle);
+      if (event instanceof KeyboardEvent && event.key === "Enter" && !event.shiftKey) return drop();
+      if (!deadline || Date.now() + 15000 >= deadline) return;
+      idle = window.setTimeout(async () => {
+        if (!quiet() || !unaskedAllowed()) return;
+        const turn = deadline;
+        const next = await bridge.getEligible().catch(() => null);
+        if (!cancelled && next && deadline === turn && quiet() && unaskedAllowed()) {
+          eligible = false;
+          drop();
+          setSurvey(next);
+        }
+      }, 15000);
+    };
+    const unsubscribe = subscribeVisibleTurnFinished(({ completedAt }) => {
+      if (!eligible || document.hidden || !document.hasFocus()) return;
+      deadline = completedAt + 120000;
+      page = location.href;
+      activity();
+    });
+    const events = ["keydown", "pointerdown", "pointermove", "wheel", "touchstart", "input"];
+    for (const event of events) window.addEventListener(event, activity, { passive: true, capture: true });
+    window.addEventListener("blur", drop);
+    document.addEventListener("visibilitychange", drop);
     let usedMs = 0;
     let askAfterMs = ASK_AFTER_USE_MS;
     let focusedAt: number | null = null;
@@ -70,14 +96,7 @@ export function SurveyHost(): JSX.Element | null {
         return;
       }
       stopCounting();
-      bridge.getEligible().then(
-        (next) => {
-          if (cancelled || !next || !onboardingSettledBeforeThisLaunch() || !unaskedAllowed()) return;
-          markUnaskedShown();
-          setSurvey(next);
-        },
-        () => undefined,
-      );
+      eligible = true;
     };
     function start() {
       if (focusedAt != null) return;
@@ -89,6 +108,11 @@ export function SurveyHost(): JSX.Element | null {
     if (document.hasFocus()) start();
     return () => {
       cancelled = true;
+      unsubscribe();
+      drop();
+      window.removeEventListener("blur", drop);
+      document.removeEventListener("visibilitychange", drop);
+      for (const event of events) window.removeEventListener(event, activity, true);
       stopCounting();
     };
   }, []);

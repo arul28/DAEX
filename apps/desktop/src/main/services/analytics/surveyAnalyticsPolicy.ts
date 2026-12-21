@@ -1,7 +1,7 @@
-import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
+import { scrubSurveyText } from "../../../shared/surveyPolicy";
+export { scrubSurveyText };
 import {
   PRODUCT_SURVEY_EVENTS,
-  SURVEY_RESPONSE_MAX_LENGTH,
   type ProductSurveyEventPayload,
 } from "../../../shared/types/productSurveys";
 import type { ProductAnalyticsEventName } from "../../../shared/types/productAnalytics";
@@ -20,17 +20,6 @@ const MAX_SURVEY_CHOICES = 20;
 
 export function isSurveyAnalyticsEvent(event: ProductAnalyticsEventName): boolean {
   return SURVEY_EVENT_SET.has(event);
-}
-
-/**
- * The person's own words, which they chose to send. Secrets, email addresses
- * and absolute paths are removed before the text is cut at `maxLength`, so one
- * that crosses the cut goes whole ({@link scrubFreeTextThenCut}).
- */
-export function scrubSurveyText(value: unknown, maxLength = SURVEY_RESPONSE_MAX_LENGTH): string | null {
-  if (typeof value !== "string") return null;
-  // The slice drops the `…` a cut adds: PostHog gets `maxLength` characters at most.
-  return scrubFreeTextThenCut(value.trim(), maxLength).slice(0, maxLength) || null;
 }
 
 /**

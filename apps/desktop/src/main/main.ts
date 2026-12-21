@@ -173,6 +173,8 @@ import {
   resolveProductAnalyticsEndpoint,
 } from "./services/analytics/productAnalyticsService";
 import { detectInstallSource } from "./services/analytics/installSource";
+import { createProjectCopyService } from "../../../ade-cli/src/services/projects/projectCopyService";
+import { getDefaultFolder } from "../../../ade-cli/src/services/projects/defaultProjectsFolder";
 import { createSurveyService, defaultSurveyStateFile } from "./services/analytics/surveyService";
 import { cloudAccessDepsFor, cloudServerFor, DESKTOP_CLOUD_TOKEN_WAIT_MS } from "./services/adeCloud/cloudAccess";
 import { registerSurveyIpc } from "./services/analytics/registerSurveyIpc";
@@ -8416,8 +8418,7 @@ app.whenReady().then(async () => {
           const { browseProjectDirectories } = await import("./services/projects/projectBrowserService");
           return browseProjectDirectories(input);
         },
-        getDefaultParentDir: async () =>
-          projectScaffoldService.getDefaultParentDir(readLocalRecentProjects()),
+        getDefaultParentDir: () => getDefaultFolder(machineAdeLayout.adeDir),
         openProject: openMobileSyncProject,
         createProject: (input: CreateProjectInput) =>
           createMobileSyncProject(input, projectScaffoldService),
@@ -10293,7 +10294,8 @@ app.whenReady().then(async () => {
     input: CloneProjectInput,
     scaffoldService: ReturnType<typeof createProjectScaffoldService>,
   ): Promise<SyncMobileProjectSummary> {
-    const result = await scaffoldService.cloneRepository(input);
+    const result = await createProjectCopyService(new ProjectRegistry(machineAdeLayout),
+      readAccountOwnerId, scaffoldService.cloneRepository).legacy(input);
     return await mobileProjectSummaryForRoot(result.rootPath);
   }
 
@@ -13928,6 +13930,7 @@ app.whenReady().then(async () => {
 
   markMainBoot("registerIpcStartMs");
   ipcBridge = registerIpc({
+    surveyService,
     onScoutScreenControl: (event) => onScoutScreenControl?.(event),
     initialLaunchGateResolved: desktopLaunchGateResolved,
     onLaunchGateResolved: () => {

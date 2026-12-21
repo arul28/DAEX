@@ -6792,6 +6792,12 @@ final class SyncService: ObservableObject {
   /// The tabs' project when no computer's copy is open: the account project
   /// as a summary with no folder. Its owner and name match every machine's
   /// copy, ADE Cloud lanes included. Nil once the project left the account.
+  var projectSupportsPullRequests: Bool {
+    if let account = activeAccountProjectForCloud { return account.isGitHub }
+    guard let project = activeProject else { return false }
+    return project.repoOwner?.isEmpty == false && project.repoName?.isEmpty == false
+  }
+
   var activeAccountProjectSummary: MobileProjectSummary? {
     guard activeProjectId == nil else { return nil }
     if let id = activeAccountProjectId,
@@ -6800,8 +6806,8 @@ final class SyncService: ObservableObject {
         id: "account:\(project.id)",
         displayName: project.name,
         rootPath: nil,
-        repoOwner: project.owner,
-        repoName: project.name,
+        repoOwner: project.isGitHub ? project.owner : nil,
+        repoName: project.isGitHub ? project.name : nil,
         defaultBaseRef: project.defaultBranch,
         laneCount: 0,
         isAvailable: true,

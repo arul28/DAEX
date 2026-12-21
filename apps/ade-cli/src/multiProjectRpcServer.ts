@@ -17,7 +17,9 @@ import { CHAT_LAUNCH_KINDS } from "../../desktop/src/shared/types/chatLaunch";
 import { MACHINE_SCOPE_DOMAINS, MACHINE_SCOPE_PROJECT_ID, machineScopeActionAllowed, machineScopeRefusalMessage } from "../../desktop/src/shared/machineScope";
 import { readDeletedChatOnDisk } from "../../desktop/src/main/services/chat/deletedChats";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
-import { isInsideTempFolder } from "../../desktop/src/main/services/shared/pathCompare";
+import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
+import { createProjectCopyService } from "./services/projects/projectCopyService";
+import { COPY_ACTIONS } from "../../desktop/src/shared/projectCopyPlan";
 import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
@@ -1101,6 +1103,7 @@ const RUNTIME_METHODS = new Set([
   "projects.getDetail",
   "projects.getWorkSummary",
   "projects.inspectPath",
+  ...COPY_ACTIONS,
   "projects.getDefaultParentDir",
   "projects.getHandoffStoragePreflight",
   "projects.create",
@@ -1872,22 +1875,8 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
   }));
 }
 
-/**
- * Where a new project goes by default: beside the most recently opened
- * project whose folder still exists, outside the temp folder (a registry
- * keeps deleted test projects there), else `~/Projects`.
- */
-async function defaultParentDir(projectRegistry: ProjectRegistry): Promise<string> {
-  const recent = [...projectRegistry.list()].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
-  // Only a project whose own folder is there (so its parent is too): a
-  // deleted project's parent may be a folder nobody uses any more. Checked
-  // off the event loop, under the same budget as the project list.
-  const states = await readProjectFolderStates(recent);
-  const beside = recent
-    .filter((_record, index) => states[index] === "present")
-    .map((record) => path.dirname(record.rootPath))
-    .find((parent) => !isInsideTempFolder(parent));
-  return beside ?? path.join(os.homedir(), "Projects");
+function defaultParentDir(projectRegistry: ProjectRegistry): Promise<string> {
+  return getDefaultFolder(path.dirname(projectRegistry.path));
 }
 
 async function inspectHandoffStorage(params: Record<string, unknown>) {
@@ -2200,43 +2189,15 @@ async function cloneRepositoryForRemoteAgent(
   originUrl: string | undefined,
   cloneIntoFolder: (input: CloneProjectInput, beforeClone?: () => Promise<void>) => Promise<CloneProjectResult>,
 ): Promise<ProjectRecord> {
-  // The origin comes from another machine: never start ssh for its host.
   const identity = peerGitRemoteIdentity(originUrl);
-  const match = identity ? /^github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(identity) : null;
-  if (!identity || !match) {
-    throw new JsonRpcError(
-      JsonRpcErrorCode.invalidParams,
-      "Only GitHub repositories can be set up automatically on another machine. Clone it there by hand.",
-    );
-  }
-  // A person's agent asked for this repository here, so it is listed with the
-  // machine's projects (the web and phone catalogs show only those), as a clone
-  // from the desktop is. An earlier agent clone was registered hidden.
+  if (!identity) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Choose a shared repository.");
   const asked: ProjectRegistrationIntent = { catalogVisibility: "recent", registrationSource: "cli-explicit" };
-  // Its main folder first, under any address the account's project list joins
-  // to it (a rename), so a renamed repository is never cloned a second time
-  // beside the checkout already here. Signed out: the same address only.
-  const records = projectRegistry.list();
-  const existing = await sameRepositoryCheckout(records, identity)
-    ?? records.find((record) => gitRemoteIdentity(record.gitOriginUrl ?? null) === identity);
-  if (existing) {
-    return existing.catalogVisibility === "recent"
-      ? existing
-      : projectRegistry.setCatalogVisibilityByRootPath(existing.rootPath, asked.catalogVisibility, asked.registrationSource) ?? existing;
-  }
-  const repoName = match[2]!;
-  const parentDir = await defaultParentDir(projectRegistry);
-  fs.mkdirSync(parentDir, { recursive: true });
-  const result = await cloneIntoFolder(
-    { url: `https://github.com/${match[1]}/${repoName}.git`, parentDir, name: repoName },
-    // Only a real clone needs the preflight: it refuses any folder already there.
-    async () => {
-      const preflight = await inspectHandoffStorage({ parentDir, repoName });
-      if (preflight.blockingErrors.length) {
-        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, `Can't set up ${identity} here: ${preflight.blockingErrors.join(" ")}`);
-      }
-    },
-  );
+  const service = createProjectCopyService(projectRegistry, () => getMachineAccountStores(machineProjectLogger).accountUserId(),
+    (input) => cloneIntoFolder(input, async () => {
+      const preflight = await inspectHandoffStorage({ parentDir: input.parentDir, repoName: input.name });
+      if (preflight.blockingErrors.length) throw new Error(preflight.blockingErrors.join(" "));
+    }));
+  const result = await service.legacy({ url: "https://" + identity, parentDir: "" });
   return projectRegistry.add(result.rootPath, asked);
 }
 
@@ -2343,6 +2304,7 @@ export function createMultiProjectRpcRequestHandler(
   };
   registerAccountProjects();
   const cloneIntoFolder = machineCloneIntoFolder(options.holdCloudWork ?? null);
+  const copies = createProjectCopyService(projectRegistry, () => getMachineAccountStores(machineProjectLogger).accountUserId(), cloneIntoFolder);
   const accountAuthService = options.accountAuthService ?? getSharedAccountAuthService({
     projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
   });
@@ -6152,6 +6114,7 @@ export function createMultiProjectRpcRequestHandler(
       );
     }
 
+    if (COPY_ACTIONS.some((action) => action === method)) return copies.command(method, params);
     if (method === "projects.browseDirectories") {
       return await browseProjectDirectories(readProjectBrowseInput(params));
     }
@@ -6220,7 +6183,7 @@ export function createMultiProjectRpcRequestHandler(
       const input = await readCloneProjectInput(params, () => defaultParentDir(projectRegistry));
       // Checked before the clone: a bad name must not leave a clone behind.
       const requestedName = readRequestedProjectDisplayName(params);
-      const result = await cloneIntoFolder(input);
+      const result = await copies.legacy({ ...input, parentDir: readOptionalString(params.parentDir) ? input.parentDir : "" });
       const record = publicProjectRecord(await decorateProjectWithIcon(
         withRequestedDisplayName(projectRegistry.add(
           result.rootPath,

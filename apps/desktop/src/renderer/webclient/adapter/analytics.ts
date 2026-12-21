@@ -1,3 +1,5 @@
+import { webSurveys } from "./surveys";
+import type { BrowserAccountClient } from "../account/client";
 import type {
   ProductAnalyticsCapture,
   ProductAnalyticsCaptureResult,
@@ -10,6 +12,7 @@ import {
 } from "../preConnectAnalytics";
 
 export type WebAnalyticsNamespace = {
+  surveys?: import("../../../shared/types/productSurveys").ProductSurveyBridge;
   capture(input: Omit<ProductAnalyticsCapture, "surface">): Promise<ProductAnalyticsCaptureResult>;
   getStatus(): Promise<ProductAnalyticsStatus>;
   setEnabled(enabled: boolean): Promise<ProductAnalyticsStatus>;
@@ -57,7 +60,7 @@ function writeEnabledPreference(enabled: boolean): void {
   }
 }
 
-export function createAnalyticsNamespace(infra: AdapterInfra): WebAnalyticsNamespace {
+export function createAnalyticsNamespace(infra: AdapterInfra, account?: BrowserAccountClient): WebAnalyticsNamespace {
   let enabled = readEnabledPreference();
   let consentSyncTail: Promise<void> = Promise.resolve();
   let disconnectedForFailedDisable = false;
@@ -130,6 +133,7 @@ export function createAnalyticsNamespace(infra: AdapterInfra): WebAnalyticsNames
   }
 
   return {
+    ...(account ? { surveys: webSurveys(account) } : {}),
     capture: async (input) => {
       if (!enabled) return DISABLED;
       const replaySessionId = getActiveWebReplaySessionId();

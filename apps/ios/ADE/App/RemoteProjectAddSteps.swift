@@ -610,9 +610,10 @@ struct RemoteProjectCreateForm: View {
   /// "Publish to GitHub": nil hides the switch (the phone is not signed in
   /// to an ADE account, so the project stays on the computer anyway).
   var publish: Binding<Bool>? = nil
-  /// Why the switch is off and cannot be turned on (an older ADE there).
-  var publishUnavailable: String? = nil
-  var computerName = "the computer"
+  let connected: Bool
+  @Binding var owner: String
+  @Binding var isPrivate: Bool
+  let onConnect: () -> Void
   let isSubmitting: Bool
   let onChooseParent: () -> Void
   let onCancel: () -> Void
@@ -624,7 +625,8 @@ struct RemoteProjectCreateForm: View {
       && !trimmedName.hasPrefix(".")
       && !trimmedName.contains("/")
       && !trimmedName.contains("\\")
-      && !parentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && (publish != nil || !parentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      && (publish?.wrappedValue != true || connected && !owner.isEmpty)
   }
 
   var body: some View {
@@ -634,6 +636,7 @@ struct RemoteProjectCreateForm: View {
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled()
       }
+      if publish == nil {
       ProjectField(label: "PARENT DIRECTORY") {
         HStack(spacing: 8) {
           TextField("/Users/admin/Projects", text: $parentDir)
@@ -648,6 +651,7 @@ struct RemoteProjectCreateForm: View {
       }
       if !parentDir.isEmpty && !trimmedName.isEmpty {
         InlineProjectNotice(message: projectJoinPath(parentDir, trimmedName), tone: .muted)
+      }
       }
       if let publish {
         publishRow(publish)
@@ -666,21 +670,23 @@ struct RemoteProjectCreateForm: View {
   }
 
   private func publishRow(_ publish: Binding<Bool>) -> some View {
-    let on = publish.wrappedValue && publishUnavailable == nil
-    let hint = publishUnavailable
-      ?? (on
-        ? "\(Brand.name) makes a private repository with \(computerName)'s GitHub sign-in, so your other devices can use it."
-        : "It stays on \(computerName) only. You can publish it later with \(Brand.name) on that computer.")
-    return ADESettingsRows {
-      ADESettingsRow(title: "Publish to GitHub", hint: hint) {
-        // A computer that cannot publish shows the switch off, as it acts.
-        Toggle("Publish to GitHub", isOn: publishUnavailable == nil ? publish : .constant(false))
-          .labelsHidden()
-          .tint(ADEColor.accent)
-          .disabled(publishUnavailable != nil || isSubmitting)
+    ADESettingsRows {
+      ADESettingsRow(title: "Publish to GitHub", hint: publish.wrappedValue ? nil :
+        "Synced privately across your \(Brand.name) devices. Publish to GitHub anytime.") {
+        Toggle("Publish to GitHub", isOn: publish).labelsHidden().disabled(!connected || isSubmitting)
+      }
+      if !connected {
+        Button("Connect GitHub", action: onConnect).buttonStyle(ADEKitButtonStyle())
+      } else if publish.wrappedValue {
+        ADESettingsRow(title: "Owner") {
+          TextField("GitHub owner", text: $owner).textInputAutocapitalization(.never).autocorrectionDisabled().adeKitField()
+        }
+        Picker("Visibility", selection: $isPrivate) {
+          Text("Private").tag(true)
+          Text("Public").tag(false)
+        }.pickerStyle(.segmented).padding(12)
       }
     }
-    .opacity(publishUnavailable == nil ? 1 : 0.7)
   }
 }
 

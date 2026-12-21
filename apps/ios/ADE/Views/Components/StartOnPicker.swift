@@ -124,7 +124,7 @@ func startOnCandidateList(
     }
     candidates.append(candidate)
   }
-  for machine in machines where !withCopy.contains(machine.machineKey) && isAccountComputer(machine) {
+  for machine in machines where project.storageKind != "local" && !withCopy.contains(machine.machineKey) && isAccountComputer(machine) {
     let key = phoneKey(machine)
     let live = key.map(isLive) ?? false
     guard live || awake(machine) else { continue }
@@ -335,17 +335,128 @@ extension SyncService {
     }
   }
 
-  /// Copies an account project onto a connected computer that has no copy:
-  /// a clone from GitHub into that computer's default project folder, sent
-  /// over that computer's own link.
+  func planProjectCopy(_ project: AccountProject, key: String, parent: String? = nil) async throws -> PhoneCopyPlan {
+    guard project.storageKind != "local" else { throw PhoneCopyFailure("Publish from the original computer first.") }
+    var args: [String: Any] = ["source": ["accountProjectId": project.id], "reason": "copy"]
+    if let parent { args["parentOverride"] = parent }
+    let raw = try await sendMachineCommand(action: "projects.planCopy", args: args, onMachine: key)
+    return try decode(raw, as: PhoneCopyPlan.self)
+  }
+
+  func ensureProjectCopy(_ plan: PhoneCopyPlan, key: String) async throws -> MobileProjectSummary {
+    guard plan.allowed else { throw PhoneCopyFailure(plan.reason ?? "Choose a folder.") }
+    let raw = try await sendMachineCommand(action: "projects.ensureCopy",
+      args: ["planId": plan.planId, "requestId": UUID().uuidString], onMachine: key)
+    var job = try decode(raw, as: PhoneCopyJob.self)
+    while ["checking", "copying", "setting_up"].contains(job.stage) {
+      try await Task.sleep(for: .seconds(1))
+      let status = try await sendMachineCommand(action: "projects.copyStatus", args: ["jobId": job.jobId], onMachine: key)
+      job = try decode(status, as: PhoneCopyJob.self)
+    }
+    guard job.stage == "ready", let path = job.result?.rootPath else {
+      throw PhoneCopyFailure(job.reason ?? "Copy stopped.")
+    }
+    return try await openMachineProject(rootPath: path, onMachine: key)
+  }
+
   func copyAccountProject(_ project: AccountProject, ontoMachine machineKey: String) async throws -> MobileProjectSummary {
-    let parent = try await machineProjectDefaultParentDir(onMachine: machineKey)
-    return try await cloneMachineProject(
-      url: accountProjectCloneURL(project),
-      name: "",
-      parentDir: parent,
-      onMachine: machineKey
-    )
+    let plan = try await planProjectCopy(project, key: machineKey)
+    return try await ensureProjectCopy(plan, key: machineKey)
+  }
+}
+
+struct PhoneCopyFailure: LocalizedError {
+  let errorDescription: String?
+  init(_ message: String) { errorDescription = message }
+}
+
+struct PhoneCopyPlan: Decodable {
+  let planId: String
+  let placement: String
+  let displayPath: String
+  let reason: String?
+  var allowed: Bool { ["registered", "found", "clone"].contains(placement) }
+}
+
+private struct PhoneCopyJob: Decodable {
+  struct Checkout: Decodable { let rootPath: String }
+  let jobId: String
+  let stage: String
+  let reason: String?
+  let result: Checkout?
+}
+
+struct PhoneCopySheet: View {
+  let project: AccountProject
+  let machineKey: String
+  let name: String
+  let onReady: (MobileProjectSummary, String) -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var key: String?
+  @State private var plan: PhoneCopyPlan?
+  @State private var path = "~"
+  @State private var browsing = false
+  @State private var working = false
+  @State private var problem: String?
+  private var sync: SyncService { SyncMenuSafePublisher.shared.service }
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 16) {
+          if browsing {
+            RemoteProjectDirectoryBrowser(mode: .parent, machineKey: key, path: $path, isSubmitting: working,
+              onCancel: { browsing = false }, onChoose: { folder in
+                browsing = false
+                Task { await preview(parent: folder) }
+              })
+          } else {
+            Text(name).font(.headline)
+            if let plan {
+              ADESettingsRows {
+                ADESettingsRow(title: plan.placement == "found" ? "Found in" : "Copies to", hint: plan.displayPath) {
+                  Button("Change") { browsing = true }.disabled(working)
+                }
+              }
+              if let reason = plan.reason { Text(reason).foregroundStyle(.secondary) }
+              Button(working ? "Copying project…" : plan.placement == "found" ? "Use this folder" : "Add copy") {
+                guard let key else { return }
+                working = true
+                Task {
+                  defer { working = false }
+                  do {
+                    let folder = try await sync.ensureProjectCopy(plan, key: key)
+                    dismiss()
+                    onReady(folder, key)
+                  } catch { problem = error.localizedDescription }
+                }
+              }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(!plan.allowed || working)
+            } else if problem == nil { ProgressView("Checking folder…") }
+            if let problem {
+              Text(problem).foregroundStyle(.secondary)
+              Button("Check again") { Task { await preview() } }
+            }
+          }
+        }.padding(20)
+      }
+      .navigationTitle(project.name)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar { Button("Cancel") { dismiss() }.disabled(working) }
+      .interactiveDismissDisabled(working)
+      .task { await preview() }
+    }
+  }
+
+  private func preview(parent: String? = nil) async {
+    problem = nil
+    plan = nil
+    switch await sync.connectForStartOn(accountMachineKey: machineKey) {
+    case .failure(let failure): problem = failure.message
+    case .success(let connected):
+      key = connected
+      do { plan = try await sync.planProjectCopy(project, key: connected, parent: parent) }
+      catch { problem = error.localizedDescription }
+    }
   }
 }
 
@@ -480,7 +591,9 @@ let accountProjectSetMainAction = "projects.setMainCheckout"
 
 /// The HTTPS clone address of an account project.
 func accountProjectCloneURL(_ project: AccountProject) -> String {
-  "https://\(project.host)/\(project.owner)/\(project.name).git"
+  if project.storageKind == "local" { return "" }
+  if project.storageKind == "daex" { return "https://" + String(project.repoKey.dropFirst(5)) + ".git" }
+  return "https://\(project.host)/\(project.owner)/\(project.name).git"
 }
 
 /// Hosts a sheet with a Start-on list: it reads the account's computers once
@@ -578,7 +691,7 @@ struct StartOnSection: View {
   private func detail(_ candidate: StartOnCandidate) -> String? {
     switch candidate.kind {
     case .copy: return candidate.isMain && mainMarkTellsApart ? "Main copy" : nil
-    case .cloneFirst: return "Copies the project first"
+    case .cloneFirst: return "No copy yet"
     case .offline: return nil
     }
   }

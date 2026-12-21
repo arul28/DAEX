@@ -1,3 +1,4 @@
+import { CloneToMachineDialog } from "./CloneToMachineDialog";
 import React, { useEffect, useRef, useState } from "react";
 import {
   CaretDown,
@@ -66,7 +67,6 @@ export function ProjectCopiesMenu({
   rows,
   onlyOneMachine,
   canAddCopies,
-  onAddCopy,
   onPublish,
   onRemove,
   onClose,
@@ -91,6 +91,7 @@ export function ProjectCopiesMenu({
   computers?: CopyComputers | null;
 }) {
   const open = menu != null;
+  const [selected, setSelected] = useState<CopyMachine | null>(null);
   const jobs = useCopyJobs(repoKey);
   const [unconnectedExpanded, setUnconnectedExpanded] = useState(false);
   const jobByMachine = new Map(jobs.map((job) => [job.machine.machineId, job]));
@@ -102,6 +103,7 @@ export function ProjectCopiesMenu({
   useEffect(() => (open && repoKey ? watchCopyJobs(repoKey) : undefined), [open, repoKey]);
 
   useEffect(() => {
+    if (selected) return;
     if (!open) {
       focusedOnOpenRef.current = false;
       setUnconnectedExpanded(false);
@@ -125,7 +127,7 @@ export function ProjectCopiesMenu({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, open, ref]);
+  }, [onClose, open, ref, selected]);
 
   // Keyboard users land on the first choice once the menu is placed. Never on
   // "Remove project…": an Enter right after opening must not start a remove.
@@ -136,6 +138,9 @@ export function ProjectCopiesMenu({
     ref.current?.querySelector<HTMLButtonElement>("button[role=menuitem]:not([disabled]):not([data-destructive])")?.focus();
   }, [open, position, ref]);
 
+  if (selected && repoKey) return <CloneToMachineDialog open machine={selected} repoKey={repoKey}
+    url={`https://${repoKey}`} repoName={projectName} otherProjectPaths={[]} sendsMessage={false}
+    confirmLabel="Add copy" onCancel={() => setSelected(null)} onReady={() => { setSelected(null); onClose(); }} />;
   if (!menu) return null;
   // A long list of machines not connected here collapses into one row. One
   // with a copy (or a clone job) stays in view: the person needs to see where
@@ -151,7 +156,7 @@ export function ProjectCopiesMenu({
       row={row}
       job={jobFor(row)}
       canAddCopies={canAddCopies && repoKey != null}
-      onAddCopy={() => onAddCopy(row.machine)}
+      onAddCopy={() => setSelected(row.machine)}
     />
   );
 

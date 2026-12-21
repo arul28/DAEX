@@ -1,3 +1,6 @@
+import { parseCodeHostRemote } from "../../../shared/codeHost";
+import { ensurePlannedCopy } from "../projects/useCopyPlan";
+import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import type { RemoteRuntimeConnectionStatus } from "../../../shared/types/remoteRuntime";
@@ -62,7 +65,13 @@ export function useDraftMachineSetup({
   onNotice: (notice: { message: string; kind: "hint" | "status" } | null) => void;
 }) {
   // Stable for one origin, so the effects below don't restart on each render.
-  const clone = useMemo(() => githubCloneUrl(originUrl), [originUrl]);
+  const account = useAccountProjectList();
+  const clone = useMemo(() => {
+    const ref = parseCodeHostRemote(originUrl);
+    if (!originUrl || ref?.kind !== "daex") return githubCloneUrl(originUrl);
+    const row = account.projects.find((p) => p.repoKey === ref.repoKey);
+    return row ? { url: originUrl, repoKey: ref.repoKey.slice(5), repoName: row.name } : null;
+  }, [account, originUrl]);
   // No remote at all (desktop): Publish to GitHub makes one, and then the copy can clone.
   const canPublish = !clone && !originUrl?.trim() && !isWebClientMode();
   const [busy, setBusy] = useState<Busy | null>(null);
@@ -85,14 +94,12 @@ export function useDraftMachineSetup({
   const sendAfterRef = useRef<string | null>(null);
 
   const cloneRepository = useCallback(async (targetId: string, name: string, stillWanted: () => boolean) => {
-    if (!clone) throw new Error(`${name} doesn't have this repository, and ${BRAND.NAME} sets up GitHub repositories only. Clone it there by hand.`);
-    const remoteRuntime = window.ade.remoteRuntime;
+    if (!clone) throw new Error("Publish this project from its original computer first.");
     setBusy({ targetId, name, phase: "cloning" });
-    onNotice({ message: `Cloning ${clone.repoName} on ${name}…`, kind: "status" });
-    const parentDir = await remoteRuntime.getDefaultParentDir(targetId);
+    onNotice({ message: `Copying ${clone.repoName} to ${name}...`, kind: "status" });
+    const plan = await window.ade.projects.planCopy({ source: { explicitCloneUrl: clone.url }, targetId, reason: "run" });
     if (!stillWanted()) return;
-    // That machine's own Git sign-in: no credential from this computer goes with it.
-    await remoteRuntime.cloneProject(targetId, { url: clone.url, parentDir, name: clone.repoName }, { credentialMode: "destination_only" });
+    await ensurePlannedCopy(plan.planId, targetId);
     if (stillWanted()) setBusy({ targetId, name, phase: "selecting" });
   }, [clone, onNotice]);
 
@@ -171,7 +178,7 @@ export function useDraftMachineSetup({
       name: option.name,
       // Not on GitHub (desktop): the row opens Publish to GitHub, then the copy can clone.
       detail: busyDetail(option.targetId!) ?? (canPublish ? "Publish to GitHub first" : "No copy yet"),
-      unavailableReason: clone || canPublish ? null : `${BRAND.NAME} copies GitHub repositories only. Clone it there by hand.`,
+      unavailableReason: clone || canPublish ? null : "Publish this project from its original computer first.",
     }));
   }, [busy, canPublish, clone, cloneCandidates]);
 

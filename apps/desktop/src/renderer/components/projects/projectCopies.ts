@@ -447,9 +447,7 @@ export function isUserFixableCopyFailure(kind: CopyFailureKind): boolean {
  */
 export async function readMachineDefaultParentDir(targetId: string | null): Promise<string | null> {
   try {
-    const value = targetId
-      ? await window.ade?.remoteRuntime?.getDefaultParentDir?.(targetId)
-      : await window.ade?.project?.getDefaultParentDir?.();
+    const value = await window.ade.projects.getDefaultFolder(targetId);
     return typeof value === "string" && value.trim() ? value.trim() : null;
   } catch (error) {
     forwardSignalToSentry("renderer.default_parent_dir_failed", { remote: targetId != null, message: error instanceof Error ? error.message : String(error) }, "default_parent_dir_failed", "info");

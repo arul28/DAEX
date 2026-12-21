@@ -1,3 +1,4 @@
+import { AddProjectSecretDialog } from "../ProjectSecretCard";
 import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
@@ -196,6 +197,7 @@ function launchDurationMs(snapshot: ChatLaunchSnapshot, nowMs: number): number |
 function laneSetupTitle(snapshot: ChatLaunchSnapshot, nowMs = Date.now()): string {
   switch (snapshot.phase) {
     case "failed":
+      if (snapshot.stages.some((stage) => stage.error?.includes("Needs you")) || snapshot.error?.includes("Needs you")) return "Needs you";
       return isChatLaunchRefused(snapshot) ? CHAT_LAUNCH_REFUSED_TITLE : "Lane setup failed";
     case "cancelled":
       return "Lane setup cancelled";
@@ -460,6 +462,9 @@ export function LaneSetupCard({
   };
   const envStage = snapshot.stages.find((stage) => stage.id === "environment");
   const showEnvSteps = Boolean(detailsOpen || envStage?.status === "running" || envStage?.status === "failed");
+  const { binding: secretPin } = useChatRuntimeScope();
+  const [addingSecrets, setAddingSecrets] = useState(false);
+  const needsInput = failed && [snapshot.error, ...snapshot.stages.map((s) => s.error)].some((error) => error?.includes("Needs you"));
   const hasDetails = Boolean(snapshot.branchRef || snapshot.baseRef || snapshot.worktreePath || snapshot.templateName || (snapshot.error && !refused));
 
   const run = (name: string, action: () => Promise<void>) => {
@@ -582,6 +587,10 @@ export function LaneSetupCard({
         </>
       ) : null}
 
+      {needsInput ? <>
+        <button className="kit-btn" type="button" onClick={() => setAddingSecrets(true)}>Add secrets</button>
+        <AddProjectSecretDialog open={addingSecrets} onOpenChange={setAddingSecrets} pin={secretPin} onSaved={() => setAddingSecrets(false)} />
+      </> : null}
       {refused ? (
         <div data-testid="lane-setup-refusal" className="mt-2">
           <StageErrorCallout error={snapshot.error?.trim() || `${BRAND.NAME} couldn't start this launch.`} compact={compact} className={metaSize} />
