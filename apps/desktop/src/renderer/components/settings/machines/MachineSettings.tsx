@@ -43,7 +43,7 @@ import { BRAND } from "../../../../shared/brand";
 import {
   ACCOUNT_MACHINE_REMOVE_CONFIRM_LABEL,
   THIS_COMPUTER_REMOVE_CONFIRM,
-  accountMachineRemovalConfirmBody,
+  ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
   accountMachineRemoveConfirmTitle,
   accountMachineRemovedToast,
   localMachineRemoveConfirmBody,
@@ -361,17 +361,7 @@ function MachineRemoveSection({
     if (canRemoveAccount && accountMachineKey) {
       const confirmed = await confirmDialog({
         title: accountMachineRemoveConfirmTitle(name),
-        message: accountMachineRemovalConfirmBody({
-          machineKey: accountMachineKey,
-          deviceId,
-          name,
-          customName: null,
-          platform: null,
-          deviceType: null,
-          reachableEndpoints: [],
-          lastSeenAt: null,
-          online: scope.online,
-        }),
+        message: ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
         children: scoutWarning
           ? <Banner layout="inline" model={{ id: "machine-remove-scouts", tone: "warning", title: scoutWarning }} />
           : undefined,
@@ -633,7 +623,7 @@ function ContinueRow({ scope, reach }: { scope: SettingsMachinePage; reach: bool
     } finally {
       setSaving(false);
     }
-  }, [scope.pin, setValue]);
+  }, [scope.pin, scope.isThisMachine, scope.machineName, setValue]);
   return (
     <MachineRow
       icon={<Robot size={14} />}

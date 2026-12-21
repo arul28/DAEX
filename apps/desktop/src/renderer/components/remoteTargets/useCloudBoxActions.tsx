@@ -24,10 +24,10 @@ import {
   ACCOUNT_MACHINE_FORGET_CONFIRM_LABEL,
   ACCOUNT_MACHINE_REMOVE_CONFIRM_LABEL,
   accountMachineDisplayName,
-  accountMachineForgetConfirmBody,
+  ACCOUNT_MACHINE_FORGET_CONFIRM_BODY,
   accountMachineForgetConfirmTitle,
   accountMachineForgottenToast,
-  accountMachineRemovalConfirmBody,
+  ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
   accountMachineRemoveConfirmTitle,
   accountMachineRemovedToast,
 } from "../../../shared/accountDirectory";
@@ -312,7 +312,7 @@ export function useCloudBoxActions(args: {
       const scoutWarning = scoutsLivingOnDeviceWarning(input.machine.deviceId);
       const ok = await confirmDialog({
         title: accountMachineRemoveConfirmTitle(input.name),
-        message: <span style={{ whiteSpace: "pre-line" }}>{accountMachineRemovalConfirmBody(input.machine)}</span>,
+        message: ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
         children: scoutWarning
           ? <Banner layout="inline" model={{ id: "machine-remove-scouts", tone: "warning", title: scoutWarning }} />
           : undefined,
@@ -363,7 +363,7 @@ export function useCloudBoxActions(args: {
         title: accountMachineForgetConfirmTitle(input.name),
         message: input.deletedOnCloud
           ? `${input.name} was deleted on ${BRAND.CLOUD_NAME}, so it no longer exists. This takes its entry off your machine list on every device.`
-          : accountMachineForgetConfirmBody(input.name),
+          : ACCOUNT_MACHINE_FORGET_CONFIRM_BODY,
         confirmLabel: ACCOUNT_MACHINE_FORGET_CONFIRM_LABEL,
         size: "md",
       });

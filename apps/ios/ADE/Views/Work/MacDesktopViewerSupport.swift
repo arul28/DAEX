@@ -93,10 +93,9 @@ extension View {
   /// Stop's question, shown while `loss` says what would be lost.
   func laneScreenStopQuestion(seat: String?, loss: Binding<String?>, onStop: @escaping () -> Void) -> some View {
     let label = laneScreenStopLabel(seat: seat ?? "mac")
-    return confirmationDialog(
+    return alert(
       "\(label)?",
       isPresented: Binding(get: { loss.wrappedValue != nil }, set: { if !$0 { loss.wrappedValue = nil } }),
-      titleVisibility: .visible,
       presenting: loss.wrappedValue
     ) { _ in
       Button(label, role: .destructive, action: onStop)

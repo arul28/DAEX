@@ -607,10 +607,9 @@ struct MachineScreensSection: View {
             .disabled(loading)
         }
       }
-      .confirmationDialog(
+      .alert(
         "Set up a display on \(machine.title)?",
-        isPresented: $confirmSetup,
-        titleVisibility: .visible
+        isPresented: $confirmSetup
       ) {
         Button("Set up") {
           beginLaunch(host: host) { generation in

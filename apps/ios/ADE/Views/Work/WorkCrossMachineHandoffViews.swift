@@ -1140,3 +1140,24 @@ final class WorkHandoffSendGate: ObservableObject {
     continuation.resume(returning: decision)
   }
 }
+
+extension View {
+  /// The "continues on <machine>" question for one send. The caller owns
+  /// `gate` as a `@StateObject`, so its view redraws when the question opens.
+  func workHandoffSendAlert(_ gate: WorkHandoffSendGate) -> some View {
+    alert(
+      "This chat continues on \(gate.prompt?.machine ?? "another machine")",
+      isPresented: Binding(get: { gate.prompt != nil }, set: { if !$0 { gate.answer(.cancel) } })
+    ) {
+      Button("Continue on \(gate.prompt?.machine ?? "the other machine")") { gate.answer(.continueThere) }
+      Button("Work here instead") { gate.answer(.workHere) }
+      Button("Cancel", role: .cancel) { gate.answer(.cancel) }
+    } message: {
+      Text(
+        "Continue there copies your message, ready to paste in that chat. "
+          + (gate.prompt?.branch.map { "Working here means both machines may change \($0)." }
+            ?? "Working here means both machines may change the same branch.")
+      )
+    }
+  }
+}

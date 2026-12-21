@@ -399,10 +399,9 @@ struct ProviderAccountsScreen: View {
       }
       .presentationDetents([.large])
     }
-    .confirmationDialog(
+    .alert(
       "Remove \(removing?.displayName(masked: streamerMode) ?? "account")?",
-      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-      titleVisibility: .visible
+      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })
     ) {
       Button("Remove", role: .destructive) {
         guard let account = removing else { return }
@@ -417,10 +416,9 @@ struct ProviderAccountsScreen: View {
     } message: {
       Text(providerAccountRemoveMessage(hostName: machine.name))
     }
-    .confirmationDialog(
+    .alert(
       "Sign out \(signingOut?.displayName(masked: streamerMode) ?? "account")?",
-      isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } }),
-      titleVisibility: .visible
+      isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } })
     ) {
       Button("Sign out", role: .destructive) {
         guard let account = signingOut else { return }
@@ -435,10 +433,9 @@ struct ProviderAccountsScreen: View {
     } message: {
       Text(signingOut.map { providerAccountSignOutMessage($0, hostName: machine.name) } ?? "")
     }
-    .confirmationDialog(
+    .alert(
       "Remove \(removingLogin?.displayName(masked: streamerMode) ?? "login")?",
-      isPresented: Binding(get: { removingLogin != nil }, set: { if !$0 { removingLogin = nil } }),
-      titleVisibility: .visible
+      isPresented: Binding(get: { removingLogin != nil }, set: { if !$0 { removingLogin = nil } })
     ) {
       Button("Remove", role: .destructive) {
         guard let account = removingLogin else { return }
@@ -848,7 +845,7 @@ struct ProviderAccountDetailPage: View {
       .padding(.bottom, 36)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .confirmationDialog("Remove \(account.displayName(masked: streamerMode))?", isPresented: $confirmRemove, titleVisibility: .visible) {
+    .alert("Remove \(account.displayName(masked: streamerMode))?", isPresented: $confirmRemove) {
       Button("Remove", role: .destructive) {
         Task {
           if await store.remove(id: account.id) { dismiss() }
@@ -858,7 +855,7 @@ struct ProviderAccountDetailPage: View {
     } message: {
       Text(providerAccountRemoveMessage(hostName: machine.name))
     }
-    .confirmationDialog("Sign out \(account.displayName(masked: streamerMode))?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+    .alert("Sign out \(account.displayName(masked: streamerMode))?", isPresented: $confirmSignOut) {
       Button("Sign out", role: .destructive) {
         Task { await store.signOut(id: account.id) }
       }
@@ -866,7 +863,7 @@ struct ProviderAccountDetailPage: View {
     } message: {
       Text(providerAccountSignOutMessage(account, hostName: machine.name))
     }
-    .confirmationDialog("Remove \(account.displayName(masked: streamerMode))?", isPresented: $confirmRemoveLogin, titleVisibility: .visible) {
+    .alert("Remove \(account.displayName(masked: streamerMode))?", isPresented: $confirmRemoveLogin) {
       Button("Remove", role: .destructive) {
         Task {
           if await store.removeOwnLogin(account) { dismiss() }

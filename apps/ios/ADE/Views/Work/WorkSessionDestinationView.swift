@@ -3277,8 +3277,6 @@ struct WorkSessionDestinationContent: View {
           let title = sessionActionRenameText
           Task { await submitCurrentSessionRename(title) }
         }
-      } message: {
-        Text("Give this session a clearer title for search, pinning, and activity tracking.")
       }
   }
 

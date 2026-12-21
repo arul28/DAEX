@@ -81,10 +81,9 @@ struct LinearConnectionScreen: View {
     .navigationTitle("Linear")
     .navigationBarTitleDisplayMode(.inline)
     .settingsPageClose()
-    .confirmationDialog(
+    .alert(
       "Disconnect Linear?",
-      isPresented: $showDisconnectConfirm,
-      titleVisibility: .visible
+      isPresented: $showDisconnectConfirm
     ) {
       Button("Disconnect Linear", role: .destructive) {
         Task { await disconnect() }

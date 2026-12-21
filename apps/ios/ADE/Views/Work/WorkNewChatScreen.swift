@@ -1066,13 +1066,13 @@ struct WorkNewChatScreen: View {
   var body: some View {
     screenBody
       // Pricing v3: starting an agent CLI on a DAEX Cloud computer while ads are on.
-      .confirmationDialog(
+      .alert(
         cliPriceNotice ?? "",
-        isPresented: Binding(get: { cliPriceNotice != nil }, set: { if !$0 { resolveCliPriceNotice(nil) } }),
-        titleVisibility: .visible
+        isPresented: Binding(get: { cliPriceNotice != nil }, set: { if !$0 { resolveCliPriceNotice(nil) } })
       ) {
         Button(CloudAdPriceWords.openAsChat) { resolveCliPriceNotice(.chat) }
         Button(CloudAdPriceWords.startCli) { resolveCliPriceNotice(.cli) }
+        Button("Cancel", role: .cancel) { resolveCliPriceNotice(nil) }
       }
       // A screen closed while the notice is up starts nothing, and the waiting submit returns.
       .onDisappear { resolveCliPriceNotice(nil) }

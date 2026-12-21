@@ -115,10 +115,9 @@ struct BotRoutinesPage: View {
       await model.loadRoutines(bot, sync: syncService)
       await loadEventTriggers()
     }
-    .confirmationDialog(
+    .alert(
       "Delete \"\(deletingTrigger?.ruleName ?? "this trigger")\"?",
       isPresented: Binding(get: { deletingTrigger != nil }, set: { if !$0 { deletingTrigger = nil } }),
-      titleVisibility: .visible,
       presenting: deletingTrigger
     ) { trigger in
       Button("Delete trigger", role: .destructive) { Task { await deleteTrigger(trigger) } }

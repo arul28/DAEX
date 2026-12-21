@@ -540,8 +540,9 @@ private struct BotScreenWatchSection: View {
         .padding(.top, 10)
       }
     }
-    .confirmationDialog("Close \(bot.name)'s screen?", isPresented: $confirmClose, titleVisibility: .visible) {
+    .alert("Close \(bot.name)'s screen?", isPresented: $confirmClose) {
       Button("Close screen", role: .destructive) { Task { await closeScreen() } }
+      Button("Cancel", role: .cancel) {}
     } message: {
       Text("Its windows close on \(homeLabel).")
     }

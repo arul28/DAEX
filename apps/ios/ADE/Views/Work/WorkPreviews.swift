@@ -3171,22 +3171,7 @@ private struct WorkCrossMachineHandoffCardsPreviewHost: View {
       .padding(16)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .confirmationDialog(
-      "This chat continues on \(gate.prompt?.machine ?? "another machine")",
-      isPresented: Binding(get: { gate.prompt != nil }, set: { if !$0 { gate.answer(.cancel) } }),
-      titleVisibility: .visible
-    ) {
-      Button("Continue on \(gate.prompt?.machine ?? "the other machine")") { gate.answer(.continueThere) }
-      Button("Work here instead") { gate.answer(.workHere) }
-      Button("Cancel", role: .cancel) { gate.answer(.cancel) }
-    } message: {
-      // Same copy as the chat's own dialog (`WorkChatSessionView`).
-      Text(
-        "Continue there takes your message to that chat (it's copied, paste it there). "
-          + (gate.prompt?.branch.map { "Working here instead means both machines may change \($0)." }
-            ?? "Working here instead means both machines may change the same branch.")
-      )
-    }
+    .workHandoffSendAlert(gate)
   }
 }
 

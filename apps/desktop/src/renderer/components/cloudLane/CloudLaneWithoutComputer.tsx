@@ -135,7 +135,7 @@ export function CloudLaneWithoutComputerNotice({
   const onForget = async () => {
     const ok = await confirmDialog({
       title: `Forget ${lane.laneName}?`,
-      message: `${BRAND.NAME} stops listing this lane and deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays on GitHub.`,
+      message: `Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays.`,
       confirmLabel: "Forget lane",
     });
     if (!ok) return;

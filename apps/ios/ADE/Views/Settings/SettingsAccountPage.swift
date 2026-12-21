@@ -82,7 +82,7 @@ struct SettingsAccountPage: View {
     .task(id: account.phase == .signedIn) {
       if account.phase == .signedIn { await github.refreshStatus() }
     }
-    .confirmationDialog("Disconnect GitHub from \(Brand.name)?", isPresented: $confirmGitHubDisconnect, titleVisibility: .visible) {
+    .alert("Disconnect GitHub from \(Brand.name)?", isPresented: $confirmGitHubDisconnect) {
       Button("Disconnect", role: .destructive) {
         Task {
           githubDisconnecting = true
@@ -124,7 +124,7 @@ struct SettingsAccountPage: View {
     .sheet(isPresented: $showDeleteAccount) {
       AccountDeleteSheet()
     }
-    .confirmationDialog("Sign out of \(Brand.name)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+    .alert("Sign out of \(Brand.name)?", isPresented: $confirmSignOut) {
       Button("Sign out", role: .destructive) {
         Task {
           signingOut = true
@@ -134,7 +134,7 @@ struct SettingsAccountPage: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("Signing out removes this \(UIDevice.current.model)'s access to your account and forgets every computer it connects to, including ones paired with a code. Sign in again to connect your account's computers.")
+      Text("This \(UIDevice.current.model) forgets every computer, including ones paired with a code.")
     }
   }
 

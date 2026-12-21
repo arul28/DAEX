@@ -26,13 +26,14 @@ import {
   ACCOUNT_MACHINE_SHOW_AGAIN_LABEL,
   THIS_COMPUTER_REMOVE_CONFIRM,
   accountMachineDisplayName,
-  accountMachineForgetConfirmBody,
+  ACCOUNT_MACHINE_FORGET_CONFIRM_BODY,
   accountMachineForgetConfirmTitle,
   accountMachineForgottenToast,
-  accountMachineRemovalConfirmBody,
+  ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
   accountMachineRemoveConfirmTitle,
   accountMachineRemovedToast,
   accountMachineRowLabel,
+  accountMachineSpokenName,
   accountMachineShownAgainToast,
   forgottenAccountMachinesHeading,
   forgottenThisComputerNotice,
@@ -86,7 +87,6 @@ import { Banner } from "../ui/notice/Banner";
 import { ModernRows, ModernSection } from "../settings/primitives";
 import { RoutePills } from "./MachineRoutes";
 import { routesAvailable, useMachineRoutesControl } from "./useMachineRoutes";
-import { machineRouteItems } from "./machineRouteModel";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { ADE_CLOUD_MACHINE_ID, ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
@@ -932,7 +932,7 @@ export function YourMacsCard({
         await load();
       }
       setPendingRemoval(null);
-      showToast({ tone: "success", title: accountMachineRemovedToast(accountMachineDisplayName(target)) });
+      showToast({ tone: "success", title: accountMachineRemovedToast(accountMachineSpokenName(target)) });
     } catch (err) {
       setRemoveError(ipcErrorMessage(err) || "Couldn't remove that computer from your account.");
     } finally {
@@ -992,7 +992,7 @@ export function YourMacsCard({
         await load();
       }
       setPendingAccountForget(null);
-      showToast({ tone: "success", title: accountMachineForgottenToast(accountMachineDisplayName(target)) });
+      showToast({ tone: "success", title: accountMachineForgottenToast(accountMachineSpokenName(target)) });
     } catch (err) {
       setRemoveError(ipcErrorMessage(err) || "Couldn't forget that computer.");
     } finally {
@@ -1639,9 +1639,9 @@ export function YourMacsCard({
       */}
       {pendingRemoval ? (
         <ConfirmSheet
-          title={accountMachineRemoveConfirmTitle(accountMachineRowLabel(pendingRemoval))}
+          title={accountMachineRemoveConfirmTitle(accountMachineSpokenName(pendingRemoval))}
           body={[
-            accountMachineRemovalConfirmBody(pendingRemoval),
+            ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
             pendingRemovalScoutWarning,
           ].filter(Boolean).join("\n\n")}
           confirmLabel={ACCOUNT_MACHINE_REMOVE_CONFIRM_LABEL}
@@ -1656,8 +1656,8 @@ export function YourMacsCard({
       ) : null}
       {pendingWipe ? (
         <ConfirmSheet
-          title={`Sign out and wipe ${accountMachineRowLabel(pendingWipe) ?? "Unnamed computer"}?`}
-          body={machineWipeConfirmBody(accountMachineRowLabel(pendingWipe) ?? "This computer")}
+          title={`Sign out and wipe ${accountMachineSpokenName(pendingWipe) ?? "Unnamed computer"}?`}
+          body={machineWipeConfirmBody(machineIsAwake(accountMachinePresence(pendingWipe, { connected: isMachineConnected(pendingWipe, connectedIds) })))}
           confirmLabel="Sign out and wipe"
           danger
           busy={removing}
@@ -1670,8 +1670,8 @@ export function YourMacsCard({
       ) : null}
       {pendingAccountForget ? (
         <ConfirmSheet
-          title={accountMachineForgetConfirmTitle(accountMachineRowLabel(pendingAccountForget))}
-          body={accountMachineForgetConfirmBody(accountMachineDisplayName(pendingAccountForget))}
+          title={accountMachineForgetConfirmTitle(accountMachineSpokenName(pendingAccountForget))}
+          body={ACCOUNT_MACHINE_FORGET_CONFIRM_BODY}
           confirmLabel={ACCOUNT_MACHINE_FORGET_CONFIRM_LABEL}
           busy={removing}
           onConfirm={() => void confirmAccountForget()}

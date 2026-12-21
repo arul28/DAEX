@@ -1996,13 +1996,13 @@ struct WorkRootFullAccessNoticeView: View {
         .stroke(ADEColor.warning.opacity(0.18), lineWidth: 0.8)
     )
     .frame(maxWidth: .infinity, alignment: .leading)
-    .confirmationDialog("Allow Full access on this machine?", isPresented: $confirming, titleVisibility: .visible) {
+    .alert("Allow Full access on this machine?", isPresented: $confirming) {
       Button("Allow on this machine", role: .destructive) {
         Task { await allow() }
       }
       Button("Keep Accept edits", role: .cancel) {}
     } message: {
-      Text("\(Brand.name) runs as root on this computer. Allowing Full access covers every chat on it, and agents there can then change anything on it without asking.")
+      Text("\(Brand.name) runs as root here. Agents in every chat on this computer can change anything on it without asking.")
     }
   }
 

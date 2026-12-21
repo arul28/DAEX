@@ -63,10 +63,9 @@ struct WorkChatLaunchSetupCard: View {
     }
     .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: launch.stages)
     .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: launch.phase)
-    .confirmationDialog(
+    .alert(
       "Delete this lane and chat?",
-      isPresented: $deleteConfirmationPresented,
-      titleVisibility: .visible
+      isPresented: $deleteConfirmationPresented
     ) {
       Button("Delete lane and chat", role: .destructive) {
         actions?.onDelete()

@@ -258,7 +258,7 @@ struct WorkCloudLaunchRow: View {
         }
       }
     }
-    .confirmationDialog(workCloudLaunchCancelTitle(entry), isPresented: $cancelConfirmationPresented, titleVisibility: .visible) {
+    .alert(workCloudLaunchCancelTitle(entry), isPresented: $cancelConfirmationPresented) {
       Button(workCloudLaunchCancelButton(entry), role: .destructive) {
         // The warning on screen named the used computer's work: this yes deletes it.
         let deleteComputer = workCloudLaunchCancelDeletesUsedWork(entry)
@@ -774,10 +774,9 @@ struct WorkCloudLaunchSetupCard: View {
       openedGitHubInstallURL = false
       GitHubDirectClient.shared.invalidateDiagnoses()
     }
-    .confirmationDialog(
+    .alert(
       workCloudLaunchCancelTitle(entry),
-      isPresented: $cancelConfirmationPresented,
-      titleVisibility: .visible
+      isPresented: $cancelConfirmationPresented
     ) {
       Button(workCloudLaunchCancelButton(entry), role: .destructive) {
         busy = "cancel"

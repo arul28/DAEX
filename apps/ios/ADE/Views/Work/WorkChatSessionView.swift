@@ -3956,26 +3956,7 @@ struct WorkChatSessionView: View, Equatable {
     // forever; answer it for the person.
     .onDisappear { handoffSendGate.answer(.cancel) }
     .onChange(of: session.id) { _, _ in handleSessionIdChange() }
-    .confirmationDialog(
-      "This chat continues on \(handoffSendGate.prompt?.machine ?? "another machine")",
-      isPresented: Binding(
-        get: { handoffSendGate.prompt != nil },
-        set: { if !$0 { handoffSendGate.answer(.cancel) } }
-      ),
-      titleVisibility: .visible
-    ) {
-      Button("Continue on \(handoffSendGate.prompt?.machine ?? "the other machine")") {
-        handoffSendGate.answer(.continueThere)
-      }
-      Button("Work here instead") { handoffSendGate.answer(.workHere) }
-      Button("Cancel", role: .cancel) { handoffSendGate.answer(.cancel) }
-    } message: {
-      Text(
-        "Continue there takes your message to that chat (it's copied, paste it there). "
-          + (handoffSendGate.prompt?.branch.map { "Working here instead means both machines may change \($0)." }
-            ?? "Working here instead means both machines may change the same branch.")
-      )
-    }
+    .workHandoffSendAlert(handoffSendGate)
   }
 
   /// The transcript.

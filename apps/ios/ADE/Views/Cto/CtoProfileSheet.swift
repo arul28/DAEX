@@ -179,7 +179,7 @@ struct CtoRoutineRow: View {
         Button(role: .destructive) { confirmingCancel = true } label: { Label("Cancel routine", systemImage: "trash") }
       }
     }
-    .confirmationDialog("Cancel “\(title)”?", isPresented: $confirmingCancel, titleVisibility: .visible) {
+    .alert("Cancel “\(title)”?", isPresented: $confirmingCancel) {
       Button("Cancel routine", role: .destructive) { actions.cancel() }
       Button("Keep it", role: .cancel) {}
     } message: {

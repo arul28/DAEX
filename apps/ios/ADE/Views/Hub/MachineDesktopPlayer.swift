@@ -331,8 +331,9 @@ struct MachineDesktopPlayer: View {
       }
       Button("Cancel", role: .cancel) { dismissClosePrompt() }
     } message: { Text($0.message) }
-    .confirmationDialog("Install a browser on \(name)?", isPresented: $offerBrowser, titleVisibility: .visible) {
+    .alert("Install a browser on \(name)?", isPresented: $offerBrowser) {
       Button("Install browser") { installBrowser() }
+      Button("Cancel", role: .cancel) {}
     } message: {
       Text("\(name) has no browser. \(Brand.name) installs one, and any other package a desktop needs, then opens it here.")
     }

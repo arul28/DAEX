@@ -352,11 +352,9 @@ struct ArchiveEverywhereSections: View {
       disabled: disabled,
       onRestore: { Task { await store.restore(entry, sync: syncService, onChanged: onChanged) } }
     )
-    // On the row, so the popover on a wide screen points at it.
-    .confirmationDialog(
+    .alert(
       "Delete “\(entry.item.title)”?",
-      isPresented: pendingBinding(store, \.pendingDelete, id: entry.id),
-      titleVisibility: .visible
+      isPresented: pendingBinding(store, \.pendingDelete, id: entry.id)
     ) {
       Button("Delete", role: .destructive) {
         Task { await store.delete(entry, force: false, sync: syncService, onChanged: onChanged) }
@@ -367,10 +365,9 @@ struct ArchiveEverywhereSections: View {
         ? "Gone for good, transcripts and its folder too. Its branch stays."
         : "Gone for good, its transcript too.")
     }
-    .confirmationDialog(
+    .alert(
       "\(entry.item.title) has unsaved work",
-      isPresented: pendingBinding(store, \.pendingForce, id: entry.id),
-      titleVisibility: .visible
+      isPresented: pendingBinding(store, \.pendingForce, id: entry.id)
     ) {
       Button("Delete anyway", role: .destructive) {
         Task { await store.delete(entry, force: true, sync: syncService, onChanged: onChanged) }
