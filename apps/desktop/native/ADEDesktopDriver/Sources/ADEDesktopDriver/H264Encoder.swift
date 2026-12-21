@@ -123,7 +123,7 @@ final class H264Encoder {
     /// only true while something is moving; a reader that arrives during the
     /// quiet would otherwise wait for the next thing to happen before it had a
     /// picture. The caller re-submits the last captured buffer with this set.
-    func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, forceKeyframe: Bool = false) {
+    func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, forceKeyframe: Bool = false, onEncoded: (() -> Void)? = nil) {
         guard let session else { return }
         let frameProperties: CFDictionary? = forceKeyframe
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
@@ -138,6 +138,7 @@ final class H264Encoder {
         ) { [weak self] status, _, sampleBuffer in
             guard status == noErr, let sampleBuffer, let self else { return }
             self.handle(sampleBuffer)
+            onEncoded?()
         }
     }
 

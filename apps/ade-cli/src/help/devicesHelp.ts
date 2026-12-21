@@ -13,14 +13,20 @@ export const DEVICES_HELP = `${ADE_BANNER}
   android, screen, app.
 
     $ daex devices --text                       Every device this chat can use, on every machine
+    $ daex devices --kind screen --text         Desktop screens and read-only per-machine capabilities
     $ daex devices --kind ios --text            Only iPhones
     $ daex devices use "ios@MacBook Pro"        This chat's iPhone is on the MacBook from now on
     $ daex devices use ios@here                 Back to this machine
     $ daex devices current --text               This chat's choices
 
-  The list reads only: it starts and copies nothing. Each row says what the
-  device is, its state (off, on, in use by a chat) and what it needs first
-  ("Android SDK missing there", "repository missing there: --clone").
+  The list reads only: it starts, prompts, grants and copies nothing, and
+  exposes no personal screen contents. Each row says what the device is, its
+  state (off, on, in use by a chat) and what it needs first ("Android SDK
+  missing there", "repository missing there: --clone"). When screens are
+  included (default or --kind screen), it also prints a per-machine capability
+  summary (and \`machines\` array in --json) for screen viewing, input/control
+  and desktop streaming, distinguishing agent lane screens from personal
+  screens and reporting \`unknown\` when status is missing or local-only.
   A machine that did not answer is a row saying so. A machine that cannot run
   a kind is not listed for it (iPhone simulators run on a Mac).
 

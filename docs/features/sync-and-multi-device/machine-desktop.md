@@ -9,7 +9,7 @@ Only the paired iOS app can list or open physical displays and windows. Wire: `m
 | Kind | What it shows | Backend |
 |---|---|---|
 | `private` | A new desktop that only this session uses | A machine-scoped copy of the lane-screen seat (`machineDesktopSeat.ts`) |
-| `physical` | One real display, or one app window, of a Mac | Its own helper process (`machineDesktopPhysical.ts`) |
+| `physical` | A Mac or Windows display, or one Mac app window | Its own helper process (`machineDesktopPhysical.ts`) |
 
 The two kinds share the caller check, the session list and the lease rules in
 `machineDesktopHost.ts`. They share no process, stream or display. Lanes, agents
@@ -18,23 +18,55 @@ and lane-share guests reach neither.
 ## Using Machines on iPhone and iPad
 
 Open **Machines** from the Hub or Settings, choose a computer and tap
-**Open screen**. On a Mac with screen sharing enabled, this opens the main
-screen or resumes an existing screen share. If sharing is off and the Mac
-supports a temporary display, **Open screen** shows **Displays**. Choose
-**Set up** for the Mac’s own screens or **Add display** for a separate monitor.
-Inside the viewer, **Displays** also lets you switch screens or share a single **App window**.
-Adding a display gives the Mac a temporary second monitor with its own windows.
-It works like connecting a monitor, separate from Spaces in Mission Control.
+**Open screen**. When sharing is enabled this opens the main display of
+the signed-in Mac or PC, or resumes its existing share. **… → Switch screen** switches
+monitors and, on Mac, can show an individual app window. The viewer preserves
+the desktop’s aspect ratio. Pinch to zoom. The monitor stays on.
 
-On Windows, the viewer opens a separate desktop. If DAEX is running in
-Remote Desktop, sign in directly at the PC, open DAEX there and refresh
-on your phone.
+When the computer allows control and offers `physical.fitSupported`, the phone
+requests a temporary fit for the primary display. This can resize the desktop
+on the computer even while the phone is watching. In laptop posture, the
+requested size matches the upper panel. The first viewer starts the fit.
+Other viewers share that size. The last viewer leaving triggers restoration.
+Apps can keep their new window positions. A view-only permission, a single
+window, or a secondary or already mirrored display keeps its original size.
 
-When you take control for the first time, **Touch** is selected. Tap
-**Trackpad** to move the pointer indirectly. Machines remembers your choice
-separately from the controls in agent chats.
+- On Mac, a temporary mirror source gives the existing desktop the requested
+  size. The driver verifies the mirror and original display identities before
+  capturing. WindowServer removes the source if the helper exits.
+- On Windows, the driver looks for an advertised mode that improves the fit.
+  It tests the mode and starts a separate recovery process before switching.
+  If no safe mode is available the display stays at its current size. Recovery
+  checks the monitor identity and mode to avoid undoing a manual change.
+  A locked PC may need to be unlocked for restoration.
 
-**Displays** returns to the screen list and leaves a temporary display running.
+If a Mac permission is missing, tap **Open Settings on Mac** on your phone
+and approve the requested permission on the Mac. The phone checks again
+for up to 90 seconds while the page is visible. If sharing was turned off,
+use **Connections → Phone → Screen Sharing…** on the computer to enable it.
+A locked computer needs to be unlocked first. On Windows, open DAEX in the
+session on the PC itself. A disconnected or Remote Desktop session cannot
+share the physical display.
+
+On a folded iPhone Duo in laptop posture, the desktop stays above the fold.
+The lower panel switches between **Trackpad**, **Keyboard**, **Pad + Keys** and
+**Touch**. In a Work thread, take control of the lane screen to use the same
+controls on a native stream, including Mac and Linux cloud lanes. The cloud
+Mac’s account viewer remains a fallback when lane streaming is unavailable.
+
+On a shared Mac display, choose **… → Play Mac audio** to hear system sound
+on this phone. **Mute Mac audio** stops it for this viewer. Sound starts off
+for each new connection. The Mac shows when system audio is shared, and
+capture stops when the last listener mutes or disconnects. This does not
+capture the microphone. Single-app windows, private desktops and older hosts
+without audio support omit the action.
+
+**×** disconnects this viewer and returns to Machines. Other viewers can
+keep watching. To end the physical share on every device, choose
+**… → Stop sharing for everyone** and confirm. The computer stays on.
+
+**Switch screen** leaves the current display running. Use **Back** to return
+to it while it’s available.
 When you close a connected temporary display, choose **Keep running** to
 return to your apps later or **End display** to stop it. Save your work before
 ending a display, even if the list of windows looks empty. Closing a shared
@@ -102,7 +134,22 @@ Browsers, lane-share guests and physical sessions are refused.
 
 ### Permission
 
-A person at the Mac turns it on:
+On Mac and Windows the desktop sign-in screen explains how paired iPhones
+and iPads on the same account can view and control the computer. The first
+interactive sign-in with that disclosure enables access for that account
+if the computer has no previous sharing decision. Existing sessions and
+token refreshes do not enable sharing. Signing out ends account-bound access.
+A phone paired by PIN alone cannot use an account-bound grant.
+
+If you were already signed in when you updated, check **Connections → Phone** on
+the computer. It shows the current access even without an open project. You
+can change it without signing out. Use **Screen Sharing…** there, the **DAEX**
+menu on Mac, or **Ctrl + Shift + F12** in DAEX on Windows. Choose **View Only**,
+**View and Control** or **Turn Off**. Later sign-ins respect a previous
+restriction, expiry or stop. When signed out, a manual local grant applies
+to locally paired devices.
+
+The Mac also supports these commands. Status and off work on Windows too.
 
 ```bash
 daex machines share-screen on                # view only, until turned off
@@ -120,14 +167,63 @@ daex machines share-screen off               # off, and ends a live session
 - It does not defend against other software that already runs as the same user.
   Such software can write the file.
 
-macOS grants (Screen Recording, Accessibility) are separate. The host reads them
-and reports what is missing. It never asks for them on behalf of a remote device.
+Screen Recording lets the Mac share a picture. Accessibility lets it accept
+input. Viewing still works without Accessibility. Status checks never prompt.
+An authorized paired phone can request a missing permission on an unlocked
+Mac using **Open Settings on Mac**. Only the person at the Mac can approve it.
+A view-only grant cannot request Accessibility. Agents can read lane capability
+summaries with `daex machines list --capabilities`. The summaries do not
+include screen contents or the personal sharing decision of a remote machine.
+
+### Responsiveness
+
+With one trackpad controller, the phone draws the pointer locally and the
+computer leaves it out of the video. Switching to touch or watch mode or
+adding a second viewer restores the captured pointer. On hosts that process
+input in order, an absolute click can follow submitted moves immediately.
+Held presses, drags, keys and scrolling still wait for preceding actions.
+
+A physical stream starts at 30 FPS. With prompt delivery acknowledgements
+it can step up to 60 FPS. Delayed acknowledgements or congestion lower the
+rate. For diagnostics, check the host logs for `physical.video` (capture
+queue and compression) and `mac_desktop.stream_delivery` (delivery receipts).
+On Windows, `physical.video` separates capture, scaling, color conversion and
+encoding. On iOS, `DesktopTiming` reports mean, median and p95 times for input
+queueing, round trip, host processing and frame preparation. Host time is part
+of the round trip. Delivery receipts precede decoding.
+
+For physical streams with timing support, `input to next feed` measures from
+queueing input to submitting the first video frame sent after the host
+finished that input. The host wait uses the computer's clock and the total
+uses the phone's clock. The remainder includes queueing and transport.
+That frame can contain older pixels, and the display may present it later.
+Use this metric to investigate stalls. It cannot prove when a tap became visible.
+
+### Comparing host connections
+
+The synthetic probe in `scripts/desktop-frame-probe` uses the Mac driver's
+H.264 encoder and a moving 1280 × 720 pattern. It never reads the screen or
+posts an input event. Build on a Mac and run the client with Python and PyAV
+(`av`) installed. Set `PROBE` to a temporary output path.
+
+```bash
+swiftc -O apps/desktop/native/ADEDesktopDriver/Sources/ADEDesktopDriver/H264Encoder.swift \
+  scripts/desktop-frame-probe/main.swift -o "$PROBE"
+python3 scripts/desktop-frame-probe/measure.py "$PROBE"
+```
+
+For a remote comparison, build for that Mac's OS and architecture, then run
+`python3 scripts/desktop-frame-probe/measure.py ssh -T HOST REMOTE_PROBE_PATH`
+with the binary on the host. Compare idle round trips, encode time and request
+through software decode on the same client. The probe sends 240 requests at
+60 Hz and excludes the first 20 frames. Results include the SSH route and
+pattern generation. They exclude capture, the DAEX relay and phone rendering.
 
 ### While it is shared
 
-- A notice with **Stop sharing** is on every real display from before the first
-  frame to the end. If it cannot show, nothing is shared. Stop also turns the
-  permission off. During control the notice names the device holding the lease.
+- On the computer, open DAEX in the Mac menu bar or Windows notification area
+  to see which device is connected. **Stop sharing** ends the stream and turns
+  off sharing. DAEX requires the local stop control before sending frames.
 - The host reads the permission at each call and once a second. The helper reads
   it before each input and twice a second, and exits when it is gone. A second
   timer ends the helper when its main thread is stuck.
@@ -141,15 +237,15 @@ and reports what is missing. It never asks for them on behalf of a remote device
 ### Input
 
 Input needs the permission for control, the caller's own lease, and an unlocked
-Mac. The helper checks each event against the one selected target
-(`PhysicalScreenPolicy.swift`):
+computer. The helper checks each event against the selected target
+(`PhysicalScreenPolicy.swift` on macOS and `physicalPolicy.cpp` on Windows).
 
 - A point is local to the target, and must be on it.
 - For a window, a click must hit that window, its sheet or its app's menu. A
   click on a covered window brings it forward first. Keys go to its app only, and
   only while that window has the keyboard focus.
 - For a display, keys go only while the focused window is on that display.
-- The notice takes no remote input.
+- The helper protects its own Stop sharing control from remote input.
 
 Anything else answers `MACHINE_DESKTOP_TARGET_COVERED`, and nothing is sent.
 
@@ -161,8 +257,10 @@ DAEX's own virtual displays, and the windows on them, are never a target.
 
 ### Platforms
 
-macOS only. Windows and Linux answer `MACHINE_DESKTOP_PHYSICAL_UNSUPPORTED`. A
-Mac helper from before this mode is refused at its first reply.
+Windows shares a display through the desktop helper’s physical mode without
+starting a separate Remote Desktop session. Linux supports lane and private
+screens only. Older helpers must support the physical protocol before a
+screen can be shared.
 
 ## Tests
 

@@ -1863,6 +1863,8 @@ export function createAppControlLaneController(context: AppControlLaneController
       const cwd = normalizeCwd(launchArgs.cwd, projectRoot);
       ensureCwdInsideRoot(cwd, projectRoot);
       const rawCommand = launchArgs.command.trim();
+      // Labels travel to phone viewers. A shell command can include private environment values.
+      const label = launchArgs.label?.trim() || "Electron app";
       // Reject commands that try to step outside the lane via `cd <other path>`.
       // App Control source-matches against the lane root, so running an app
       // from a sibling repo would surface unrelated source matches.
@@ -1892,7 +1894,7 @@ export function createAppControlLaneController(context: AppControlLaneController
           );
           if (structuredPackage) {
             return {
-              label: launchArgs.label?.trim() || rawCommand,
+              label,
               cwd: structuredPackage.cwd,
               command: structuredPackage.command,
               args: structuredPackage.args,
@@ -1907,7 +1909,7 @@ export function createAppControlLaneController(context: AppControlLaneController
           );
           if (structuredDirect) {
             return {
-              label: launchArgs.label?.trim() || rawCommand,
+              label,
               cwd,
               command: structuredDirect.command,
               args: structuredDirect.args,
@@ -1968,7 +1970,7 @@ export function createAppControlLaneController(context: AppControlLaneController
         command = command.replace(new RegExp(DEBUG_FLAGS_PLACEHOLDER.source, "g"), inlineDebugFlags);
       }
       return {
-        label: launchArgs.label?.trim() || rawCommand,
+        label,
         cwd,
         commandForDisplay: command,
         ...(windowsStartupCommands && Object.keys(windowsStartupCommands).length

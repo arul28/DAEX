@@ -791,6 +791,31 @@ describe("macDesktopSyncStream", () => {
       },
     });
 
+    // A physical viewer can request 60 Hz, but must demonstrate timely delivery first.
+    const fast = createSink("fast");
+    await stream.subscribe({
+      laneId: "lane-1", subscriptionId: "fast", connectionId: "fast",
+      sink: fast.sink, acknowledgements: true, highRefresh: true,
+    });
+    const source = readers.pop()!;
+    source.push(configRecord());
+    const acknowledge = (delay: number) => {
+      clockMs += delay;
+      const ackId = fast.records.at(-1)!.ackId!;
+      expect(stream.acknowledge({ connectionId: "fast", subscriptionId: "fast", ackId })).toBe(true);
+    };
+    for (let i = 0; i < 50; i++) {
+      source.push(frameRecord(Buffer.alloc(1024), i === 0));
+      acknowledge(12);
+      clockMs += 22;
+    }
+    expect(rateCaps.map(cap => cap.fps)).toEqual([60]);
+    source.push(frameRecord(Buffer.alloc(1024), false));
+    acknowledge(200);
+    expect(rateCaps.at(-1)?.fps).toBeNull();
+    stream.unsubscribe("fast", "fast");
+    rateCaps.length = 0;
+
     // Legacy non-opting subscriber never receives ackId and rejects ACKs.
     const legacy = createSink("conn-legacy");
     await stream.subscribe({

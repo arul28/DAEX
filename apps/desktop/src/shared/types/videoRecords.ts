@@ -11,6 +11,8 @@ export const VIDEO_RECORD_MAGIC = 0xade1f00d;
 export const VIDEO_RECORD_HEADER_BYTES = 12;
 export const VIDEO_RECORD_TYPE_CONFIG = 1;
 export const VIDEO_RECORD_TYPE_ACCESS_UNIT = 2;
+/** Private physical helper pipe only, never forwarded to video readers. */
+export const VIDEO_RECORD_TYPE_SYSTEM_AUDIO = 3;
 export const VIDEO_RECORD_FLAG_KEYFRAME = 1;
 
 /** True when a framed video record buffer begins with a keyframe access unit header. */

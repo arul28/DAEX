@@ -59,6 +59,57 @@ void drawCursorInto(HDC memDc, const RECT& rect) {
 
 }  // namespace
 
+// DXGI usually supplies the hardware cursor separately. Only send its
+// clipped patch through GDI, never the whole duplicated desktop.
+void MonitorVideo::drawCursor(const RECT& area) {
+  CURSORINFO cursor = {sizeof(cursor)};
+  if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING)) return;
+  ICONINFO icon = {};
+  if (!GetIconInfo(cursor.hCursor, &icon)) return;
+  BITMAP size = {};
+  GetObjectW(icon.hbmColor ? icon.hbmColor : icon.hbmMask, sizeof(size), &size);
+  const int iconHeight = icon.hbmColor ? size.bmHeight : size.bmHeight / 2;
+  if (icon.hbmColor) DeleteObject(icon.hbmColor);
+  if (icon.hbmMask) DeleteObject(icon.hbmMask);
+  const int x = cursor.ptScreenPos.x - static_cast<int>(icon.xHotspot);
+  const int y = cursor.ptScreenPos.y - static_cast<int>(icon.yHotspot);
+  RECT bounds{x, y, x + size.bmWidth, y + iconHeight}, patch{};
+  if (!IntersectRect(&patch, &bounds, &area)) return;
+  const int w = patch.right - patch.left, h = patch.bottom - patch.top;
+  BITMAPINFO bi = {};
+  bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+  HDC mem = CreateCompatibleDC(nullptr);
+  if (!mem) return;
+  void* bits = nullptr;
+  HBITMAP dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  HGDIOBJ old = dib ? SelectObject(mem, dib) : nullptr;
+  if (old && bits) {
+    auto transfer = [&](bool readBack) {
+      for (int row = 0; row < h; ++row) {
+        auto* pixel = frame.bgra.data() + (static_cast<size_t>(patch.top - area.top + row) * frame.width
+                                          + patch.left - area.left) * 4;
+        auto* line = static_cast<uint8_t*>(bits) + row * w * 4;
+        if (readBack) {
+          std::memcpy(underCursor.bgra.data() + static_cast<size_t>(row) * w * 4, pixel, w * 4);
+          std::memcpy(pixel, line, w * 4);
+        } else {
+          std::memcpy(line, pixel, w * 4);
+        }
+      }
+    };
+    transfer(false);
+    if (DrawIconEx(mem, x - patch.left, y - patch.top, cursor.hCursor, size.bmWidth, iconHeight,
+                   0, nullptr, DI_NORMAL) && GdiFlush()) {
+      cursorOrigin = {patch.left - area.left, patch.top - area.top};
+      underCursor.resize(w, h);
+      transfer(true);
+    }
+  }
+  if (old) SelectObject(mem, old);
+  if (dib) DeleteObject(dib);
+  DeleteDC(mem);
+}
+
 bool captureScreenRect(const RECT& rect, Frame& out, bool drawCursor, std::string* error) {
   int w = rect.right - rect.left;
   int h = rect.bottom - rect.top;

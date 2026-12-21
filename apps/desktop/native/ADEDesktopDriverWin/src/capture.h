@@ -19,6 +19,7 @@
 #include "tileGrid.h"
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -54,13 +55,31 @@ bool captureWindow(HWND hwnd, Frame& out, std::string* error);
 // Copies `src` into `dst` at (x, y), clipped.
 void blit(const Frame& src, Frame& dst, int x, int y);
 
+class DesktopCapture;
+// One per physical stream. DXGI may deliver a mouse update without pixels.
+struct MonitorVideo {
+  MonitorVideo();
+  ~MonitorVideo();
+  // Borrowed until the next read. Null on capture failure.
+  const Frame* read(HMONITOR monitor, const RECT& area, bool cursor, std::string& error);
+  bool gpu = false;
+  bool unchanged = false;
+
+ private:
+  void drawCursor(const RECT& area);
+  std::unique_ptr<DesktopCapture> desktop;
+  std::future<std::unique_ptr<DesktopCapture>> warmup;
+  Frame frame, underCursor;
+  POINT cursorOrigin{};
+  bool previousCursor = false;
+};
+
 // One per lane, serialized by the engine's operation lock. Media and maps
 // don't advance this ring. An unchanged request still owns its output file.
 //
 // `latest` is the frame ring's newest frame: `frame.sample` keeps it current
 // (DXGI answers "nothing drawn" with no readback), so a later observe or
 // screenshot reuses it instead of waiting on a fresh capture.
-class DesktopCapture;
 struct StillCapture {
   StillCapture();
   ~StillCapture();

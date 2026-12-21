@@ -12,8 +12,8 @@ window behaviour from Windows, a Windows installer from a Mac, an iPhone build
 with no Mac), do not stop at "cannot be verified from here". Look first:
 
 ```bash
-daex machines list --projects --text   # which machines are online, and their projects
-daex devices --text                    # simulators, emulators, screens and apps on each
+daex machines list --projects --capabilities --text  # online machines, projects, and read-only desktop capabilities
+daex devices --text                                  # simulators, emulators, screens and per-machine capabilities
 ```
 
 If one fits, ask the person once with `daex chat ask`, naming the machine and
@@ -124,8 +124,7 @@ Note: `daex desktop` is a different command. It launches the DAEX desktop app.
 
 ## A device on another machine
 
-`daex devices --text` lists every simulator, emulator, screen and app on the
-person's machines. `daex devices use "<kind>@<machine>"` picks one for this
+`daex devices --text` (or `daex devices --kind screen --text`) and `daex machines list --capabilities --text` read every reachable machine's live status without prompting or starting screens, reporting per-machine viewing, input/control and streaming capabilities for agent lane screens vs personal screens (`unknown` when unreadable or local-only). `daex devices use "<kind>@<machine>"` picks one for this
 chat; then the usual `daex apple|android|screen|app-control` commands act on
 it. Your code there, long builds, turn end, cleanup and proof:
 `references/other-machines.md`.

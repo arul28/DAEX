@@ -189,3 +189,278 @@ describe("daex apple --machine cloud builds the --project-root folder", () => {
     expect(fs.realpathSync(String(brain.builds[0]!.root))).toBe(root);
   });
 });
+
+/**
+ * Cross-machine read-only capability discovery across local Mac, Windows,
+ * Linux, Cloud Mac, Cloud Linux, offline machines and older runtimes:
+ * verifies real status propagation, `unknown` on missing/remote-only fields,
+ * agent-lane vs personal-screen separation, zero mutating calls, and zero
+ * personal-content leakage (window titles / copilot targetContext).
+ */
+describe("cross-machine read-only desktop capability discovery", () => {
+  async function startCapabilitiesBrain() {
+    const called: Array<{ method: string; domain?: string; action?: string; machine?: string; wake?: unknown }> = [];
+    const socketPath = localTestSocketPath(dir, "caps.sock");
+    const roster = [
+      { machineKey: "k-here", name: "MacBook Pro", online: true, isThisMachine: true, platform: process.platform },
+      { machineKey: "k-win", name: "Windows PC", online: true, platform: "win32", projects: [{ projectId: "p-win", name: "app", exists: true, lastOpenedAt: 100 }] },
+      { machineKey: "k-linux", name: "Linux Box", online: true, platform: "linux", projects: [{ projectId: "p-lin", name: "app", exists: true, lastOpenedAt: 100 }] },
+      { machineKey: "k-cloud-mac", name: "Cloud Mac Lane", online: true, platform: "darwin", projects: [{ projectId: "p-cm", name: "app", exists: true, lastOpenedAt: 100 }] },
+      { machineKey: "k-cloud-linux", name: "Cloud Linux Lane", online: true, platform: "linux", projects: [{ projectId: "p-cl", name: "app", exists: true, lastOpenedAt: 100 }] },
+      { machineKey: "k-older-mac", name: "Older Mac", online: true, platform: "darwin", projects: [{ projectId: "p-om", name: "app", exists: true, lastOpenedAt: 100 }] },
+      { machineKey: "k-offline", name: "Sleeping Mac", online: false, platform: "darwin", lastSeenAt: "2026-12-18T10:00:00.000Z" },
+      { machineKey: "k-noproj", name: "Idle PC", online: true, platform: "win32", projects: [] },
+    ];
+    const remoteScreenStatus: Record<string, Record<string, unknown>> = {
+      "k-win": {
+        platform: "win32",
+        supported: true,
+        driver: { state: "running", message: "ok" },
+        display: null,
+        lanes: [],
+        windows: [{ id: 1, appName: "Notepad", title: "Personal Bank Statement - Secret" }],
+        windowsDesktop: {
+          state: "ready",
+          locked: false,
+          childSessionsEnabled: true,
+          remoteDesktopAllowed: true,
+          passwordSaved: true,
+          hostIsConsoleSession: true,
+          privateAvailable: true,
+          privateUnavailableReason: null,
+          seatMode: null,
+        },
+      },
+      "k-linux": {
+        platform: "linux",
+        supported: true,
+        driver: { state: "running", message: "ok" },
+        display: null,
+        lanes: [],
+        linuxDesktop: { missing: ["ffmpeg-encoder"], encoder: null, installCommand: null },
+      },
+      "k-cloud-mac": {
+        platform: "darwin",
+        supported: true,
+        cloudMac: true,
+        driver: { state: "running", message: "ok" },
+        permissions: { screenRecording: "granted", accessibility: "granted" },
+        displayMode: "virtual",
+        display: { mode: "virtual", width: 1920, height: 1080 },
+        lanes: [{ laneId: "l-1", streaming: true, windowCount: 1 }],
+      },
+      "k-cloud-linux": {
+        platform: "linux",
+        supported: true,
+        driver: { state: "running", message: "ok" },
+        display: null,
+        lanes: [],
+        linuxDesktop: { missing: [], encoder: "x264", installCommand: null },
+      },
+      // Older Mac runtime omitting permissions object: must report `unknown`, never guess.
+      "k-older-mac": {
+        platform: "darwin",
+        supported: true,
+        driver: { state: "running", message: "ok" },
+        displayMode: "virtual",
+        display: null,
+        lanes: [],
+      },
+    };
+    const answer = (method: string, params: Record<string, any>): unknown => {
+      if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } };
+      if (method === "machines.list") {
+        called.push({ method });
+        return { state: "ok", machines: roster };
+      }
+      if (method === "cloud.call") {
+        called.push({ method, action: String(params.action ?? "") });
+        return {
+          result: {
+            machines: [
+              { machineKey: "k-cloud-mac", instanceId: CLOUD_MAC_ID, mac: { phase: "running" } },
+              { machineKey: "k-cloud-linux", instanceId: CLOUD_LINUX_ID },
+            ],
+          },
+        };
+      }
+      if (method === "projects.add") return {};
+      if (method === "machines.call") {
+        const target = String(params.machine ?? "");
+        const req = params.request?.params ?? {};
+        const args = req.arguments ?? {};
+        called.push({ method, machine: target, domain: args.domain, action: args.action, wake: params.wake });
+        if (args.domain === "mac_desktop" && args.action === "getStatus" && target in remoteScreenStatus) {
+          return {
+            machine: { key: target, name: target },
+            result: { structuredContent: { domain: "mac_desktop", action: "getStatus", result: remoteScreenStatus[target] } },
+          };
+        }
+        throw new Error(`unexpected remote ${target} ${args.domain}.${args.action}`);
+      }
+      if (method === "ade/actions/call") {
+        const call = params.arguments ?? {};
+        called.push({ method, domain: call.domain, action: call.action });
+        if (call.domain === "chat" && call.action === "getDeviceSources") {
+          return { domain: "chat", action: "getDeviceSources", result: { sessionId: "chat-1", sources: {} } };
+        }
+        if (call.domain === "mac_desktop" && call.action === "getStatus") {
+          return {
+            domain: "mac_desktop",
+            action: "getStatus",
+            result: {
+              platform: process.platform,
+              supported: true,
+              driver: { state: "running", message: "ok" },
+              permissions: { screenRecording: "granted", accessibility: "denied" },
+              displayMode: "virtual",
+              display: null,
+              lanes: [],
+              windows: [{ id: 9, appName: "1Password", title: "Personal Vault - Top Secret" }],
+              ...(process.platform === "win32"
+                ? { windowsDesktop: { state: "ready", locked: false, childSessionsEnabled: true, remoteDesktopAllowed: true, passwordSaved: true, hostIsConsoleSession: true, privateAvailable: true, privateUnavailableReason: null, seatMode: null } }
+                : {}),
+              ...(process.platform === "linux"
+                ? { linuxDesktop: { missing: [], encoder: "x264", installCommand: null } }
+                : {}),
+            },
+          };
+        }
+        if (call.domain === "copilot" && call.action === "getStatus") {
+          return {
+            domain: "copilot",
+            action: "getStatus",
+            result: {
+              supported: process.platform === "darwin" || process.platform === "win32",
+              active: false,
+              mode: null,
+              targetContext: { app: "SecretPasswordManager" },
+            },
+          };
+        }
+        throw new Error(`unexpected local ${call.domain}.${call.action}`);
+      }
+      throw new Error(`unexpected method ${method}`);
+    };
+    server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+        for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, index);
+          buffer = buffer.slice(index + 1);
+          if (!line.trim()) continue;
+          const message = JSON.parse(line) as { id?: number; method: string; params?: Record<string, unknown> };
+          if (message.id === undefined) continue;
+          try {
+            socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: answer(message.method, message.params ?? {}) })}\n`);
+          } catch (error) {
+            socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32600, message: (error as Error).message } })}\n`);
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
+    return { called, socketPath };
+  }
+
+  it("reports consistent read-only summaries across environments in daex devices and daex machines list --capabilities without leaking personal contents or mutating state", async () => {
+    const brain = await startCapabilitiesBrain();
+    const devicesRes = await runCli(["--socket", brain.socketPath, "--project-root", dir, "devices", "--kind", "screen", "--json"]);
+    expect(devicesRes.exitCode).toBe(0);
+    const devicesJson = JSON.parse(devicesRes.output) as { machines: Array<Record<string, any>> };
+
+    const machinesRes = await runCli(["--socket", brain.socketPath, "--project-root", dir, "machines", "list", "--capabilities", "--json"]);
+    expect(machinesRes.exitCode).toBe(0);
+    const machinesJson = JSON.parse(machinesRes.output) as { capabilities: Array<Record<string, any>>; machines: Array<Record<string, any>> };
+
+    const machinesText = await runCli(["--socket", brain.socketPath, "--project-root", dir, "machines", "list", "--capabilities", "--text"]);
+    expect(machinesText.exitCode).toBe(0);
+
+    // Personal contents from status / copilot must never leak into JSON or text output.
+    for (const raw of [devicesRes.output, machinesRes.output, machinesText.output]) {
+      expect(raw).not.toContain("Personal Bank Statement");
+      expect(raw).not.toContain("Personal Vault");
+      expect(raw).not.toContain("SecretPasswordManager");
+    }
+
+    // Both entry points produce the exact same per-machine capability summary.
+    expect(machinesJson.capabilities).toEqual(devicesJson.machines);
+    const byKey = new Map(devicesJson.machines.map((m) => [m.machineKey, m]));
+
+    // Remote Windows PC: private lane ready (direct real input), remote personal screen unknown.
+    const win = byKey.get("k-win")!;
+    expect(win.environment).toBe("local_windows");
+    expect(win.agentLane.viewing.state).toBe("available");
+    expect(win.agentLane.input).toMatchObject({ state: "available", realInput: "direct" });
+    expect(win.agentLane.streaming.state).toBe("available");
+    expect(win.personalScreen).toMatchObject({
+      agentAccess: "none",
+      viewing: { state: "unknown" },
+      input: { state: "unknown" },
+      streaming: { state: "unknown", ownerSharing: "unknown" },
+    });
+
+    // Remote Linux with missing H.264 encoder: viewing & input available, streaming blocked, personal unsupported.
+    const linux = byKey.get("k-linux")!;
+    expect(linux.environment).toBe("local_linux");
+    expect(linux.agentLane.viewing.state).toBe("available");
+    expect(linux.agentLane.input).toMatchObject({ state: "available", realInput: "direct" });
+    expect(linux.agentLane.streaming.state).toBe("blocked");
+    expect(linux.agentLane.streaming.reason).toMatch(/H\.264/i);
+    expect(linux.personalScreen.streaming).toMatchObject({ state: "unsupported", ownerSharing: "unsupported" });
+
+    // Remote Cloud Mac: cloud_mac, direct real input, active stream, personal unsupported.
+    const cloudMac = byKey.get("k-cloud-mac")!;
+    expect(cloudMac).toMatchObject({ cloud: true, environment: "cloud_mac" });
+    expect(cloudMac.agentLane.seat).toBe("cloud-mac");
+    expect(cloudMac.agentLane.input).toMatchObject({ state: "available", realInput: "direct" });
+    expect(cloudMac.agentLane.streaming).toMatchObject({ state: "available", active: true });
+    expect(cloudMac.personalScreen.streaming).toMatchObject({ state: "unsupported", ownerSharing: "unsupported" });
+
+    // Remote Cloud Linux: cloud_linux, all lane capabilities available, personal unsupported.
+    const cloudLinux = byKey.get("k-cloud-linux")!;
+    expect(cloudLinux).toMatchObject({ cloud: true, environment: "cloud_linux" });
+    expect(cloudLinux.agentLane.viewing.state).toBe("available");
+    expect(cloudLinux.agentLane.streaming.state).toBe("available");
+    expect(cloudLinux.personalScreen.streaming).toMatchObject({ state: "unsupported", ownerSharing: "unsupported" });
+
+    // Older Mac omitting permissions: must report unknown, never assume granted.
+    const olderMac = byKey.get("k-older-mac")!;
+    expect(olderMac.agentLane.viewing.state).toBe("unknown");
+    expect(olderMac.agentLane.input).toMatchObject({ state: "unknown", realInput: "refused_remote" });
+    expect(olderMac.agentLane.streaming.state).toBe("unknown");
+    expect(olderMac.personalScreen.streaming).toMatchObject({ state: "unknown", ownerSharing: "unknown" });
+
+    // Offline machine and online machine without an open project: never dialed, all unknown.
+    for (const key of ["k-offline", "k-noproj"]) {
+      const entry = byKey.get(key)!;
+      expect(entry.statusRead).toBe("unavailable");
+      expect(entry.agentLane.viewing.state).toBe("unknown");
+      expect(entry.agentLane.input.state).toBe("unknown");
+      expect(entry.agentLane.streaming.state).toBe("unknown");
+      expect(entry.personalScreen.streaming.state).toBe("unknown");
+      expect(brain.called.some((c) => c.machine === key)).toBe(false);
+    }
+
+    // Only read-only actions ran, and no remote call requested waking a machine.
+    for (const entry of brain.called) {
+      if (entry.method === "machines.call") expect(entry.wake).not.toBe(true);
+      if (entry.domain === "mac_desktop") expect(entry.action).toBe("getStatus");
+      if (entry.domain === "copilot") expect(entry.action).toBe("getStatus");
+    }
+
+    // Local Mac host verifies Accessibility denial blocks lane input while Screen Recording stays available.
+    if (process.platform === "darwin") {
+      const here = byKey.get("k-here")!;
+      expect(here.environment).toBe("local_mac");
+      expect(here.agentLane.viewing.state).toBe("available");
+      expect(here.agentLane.input).toMatchObject({ state: "blocked", realInput: "lease_required" });
+      expect(here.agentLane.streaming.state).toBe("available");
+      expect(here.personalScreen.agentAccess).toBe("scout_local_only");
+    }
+
+    // `machines list --capabilities` rejects a machine selector like `machines list`.
+    await expect(runCli(["--socket", brain.socketPath, "--project-root", dir, "machines", "list", "--capabilities", "Windows PC"])).rejects.toThrow(/does not accept a machine selector/i);
+  });
+});

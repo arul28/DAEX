@@ -8,6 +8,14 @@ import type {
 } from "../../shared/types";
 import { BRAND } from "../../shared/brand";
 
+/** Shown by the two interactive desktop sign-in surfaces, never by repair. */
+export function phoneScreenDisclosure(): string | null {
+  if (isWebClientMode()) return null;
+  const platform = window.ade?.app?.runtimeTarget?.platform;
+  if (platform !== "darwin" && platform !== "win32") return null;
+  return `Signing in lets paired iPhones and iPads on your account view and control this ${platform === "darwin" ? "Mac" : "PC"}. Manage access in Connections → Phone.`;
+}
+
 // Drives the machine-owned account OAuth PKCE login from the renderer: start the
 // flow in main, open the browser to the authorize URL, then poll until the
 // loopback callback completes. The raw token never crosses into the renderer —
@@ -25,14 +33,14 @@ function accountApi() {
   return (window.ade as typeof window.ade & {
     account?: {
       startLogin: () => Promise<{ sessionId: string; authorizeUrl: string; expiresAt: string }>;
-      pollLogin: (args: { sessionId: string }) => Promise<{
+      pollLogin: (args: { sessionId: string; connectScreens?: boolean }) => Promise<{
         status: "pending" | "signed_in" | "expired" | "error";
         message: string | null;
         authStatus: AdeAccountStatus;
       }>;
       cancelLogin: (args: { sessionId: string }) => Promise<AdeAccountStatus>;
       startDeviceLogin?: () => Promise<AdeAccountDeviceLoginStart>;
-      pollDeviceLogin?: (args: { sessionId: string }) => Promise<AdeAccountDeviceLoginPoll>;
+      pollDeviceLogin?: (args: { sessionId: string; connectScreens?: boolean }) => Promise<AdeAccountDeviceLoginPoll>;
       cancelDeviceLogin?: (args: { sessionId: string }) => Promise<AdeAccountStatus>;
     };
   })?.account;
@@ -133,7 +141,7 @@ export function useAccountLogin(options?: {
       if (attemptRef.current !== attemptId) return;
       let result: Awaited<ReturnType<NonNullable<typeof api>["pollLogin"]>>;
       try {
-        result = await api.pollLogin({ sessionId });
+        result = await api.pollLogin({ sessionId, connectScreens: phoneScreenDisclosure() !== null });
       } catch {
         continue; // Transient IPC hiccup — keep polling until the TTL.
       }
@@ -214,6 +222,7 @@ const DEVICE_POLL_CEILING_MS = 15_000;
  * without it (a different browser profile, a signed-out session).
  */
 export async function runAccountDeviceLogin(options: {
+  connectScreens?: boolean;
   onPrompt?: (prompt: AccountDeviceLoginPrompt) => void;
   /** Polled between attempts so the caller can abandon the flow. */
   isCancelled?: () => boolean;
@@ -277,7 +286,7 @@ export async function runAccountDeviceLogin(options: {
     }
     let poll: AdeAccountDeviceLoginPoll;
     try {
-      poll = await api.pollDeviceLogin({ sessionId: start.sessionId });
+      poll = await api.pollDeviceLogin({ sessionId: start.sessionId, connectScreens: options.connectScreens });
     } catch {
       // A transient IPC hiccup is not a failed sign-in; keep waiting out the
       // directory's own expiry rather than telling the user it broke.
@@ -373,6 +382,7 @@ export function useAccountDeviceLogin(options?: {
     setPrompt(null);
     setPhase("starting");
     const outcome = await runAccountDeviceLogin({
+      connectScreens: phoneScreenDisclosure() !== null,
       isCancelled: stale,
       // Never open this computer's browser: the sign-in belongs elsewhere.
       openUrl: () => false,

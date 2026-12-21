@@ -4,6 +4,9 @@
 #include <ws2tcpip.h>
 
 #include <codecapi.h>
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+#include <emmintrin.h>
+#endif
 #include <mferror.h>
 #include <strmif.h>
 #include <wmcodecdsp.h>
@@ -65,6 +68,48 @@ void bgraToNv12(const Frame& frame, std::vector<uint8_t>& nv12) {
   uint8_t* uvPlane = nv12.data() + static_cast<size_t>(w) * h;
   const uint8_t* src = frame.bgra.data();
   const size_t stride = static_cast<size_t>(frame.width) * 4;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+  // Two rows per pass: share each BGRA load between luma and the 2x2
+  // chroma box filter. Widen first so rounding matches the scalar path.
+  if (w % 4 == 0) {
+    const auto zero = _mm_setzero_si128();
+    const auto yWeights = _mm_setr_epi16(25, 129, 66, 0, 25, 129, 66, 0);
+    const auto uWeights = _mm_setr_epi16(112, -74, -38, 0, 112, -74, -38, 0);
+    const auto vWeights = _mm_setr_epi16(-18, -94, 112, 0, -18, -94, 112, 0);
+    // Combine adjacent dot products (BG + RA) for four output bytes.
+    auto pack = [zero](__m128i first, __m128i second, int bias) {
+      first = _mm_shuffle_epi32(first, _MM_SHUFFLE(3, 1, 2, 0));
+      second = _mm_shuffle_epi32(second, _MM_SHUFFLE(3, 1, 2, 0));
+      const auto bg = _mm_unpacklo_epi64(first, second);
+      const auto ra = _mm_unpackhi_epi64(first, second);
+      const auto rounded = _mm_add_epi32(_mm_add_epi32(bg, ra), _mm_set1_epi32(bias * 256 + 128));
+      const auto words = _mm_packs_epi32(_mm_srli_epi32(rounded, 8), zero);
+      return _mm_cvtsi128_si32(_mm_packus_epi16(words, zero));
+    };
+    for (int y = 0; y < h; y += 2) {
+      const auto* row = src + y * stride;
+      auto* luma = yPlane + static_cast<size_t>(y) * w;
+      auto* chroma = uvPlane + static_cast<size_t>(y / 2) * w;
+      for (int x = 0; x < w; x += 4) {
+        const auto top = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x * 4));
+        const auto bottom = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + stride + x * 4));
+        const auto a = _mm_unpacklo_epi8(top, zero), b = _mm_unpackhi_epi8(top, zero);
+        const auto c = _mm_unpacklo_epi8(bottom, zero), d = _mm_unpackhi_epi8(bottom, zero);
+        const auto y0 = pack(_mm_madd_epi16(a, yWeights), _mm_madd_epi16(b, yWeights), 16);
+        const auto y1 = pack(_mm_madd_epi16(c, yWeights), _mm_madd_epi16(d, yWeights), 16);
+        std::memcpy(luma + x, &y0, 4);
+        std::memcpy(luma + w + x, &y1, 4);
+        const auto left = _mm_add_epi16(a, c), right = _mm_add_epi16(b, d);
+        const auto sum = _mm_add_epi16(_mm_unpacklo_epi64(left, right), _mm_unpackhi_epi64(left, right));
+        const auto avg = _mm_srli_epi16(sum, 2);
+        const auto u = _mm_madd_epi16(avg, uWeights), v = _mm_madd_epi16(avg, vWeights);
+        const auto uv = pack(_mm_unpacklo_epi64(u, v), _mm_unpackhi_epi64(u, v), 128);
+        std::memcpy(chroma + x, &uv, 4);
+      }
+    }
+    return;
+  }
+#endif
   for (int y = 0; y < h; ++y) {
     const uint8_t* row = src + y * stride;
     uint8_t* out = yPlane + static_cast<size_t>(y) * w;

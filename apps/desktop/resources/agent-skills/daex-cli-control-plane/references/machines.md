@@ -33,6 +33,10 @@ daex shell clean --machine "Windows PC"            # delete your code there when
   whatever commit the copy there is on, not your files: it prints that commit
   and your HEAD and warns on stderr when they differ. Never use it to test
   your change.
+- Desktop capabilities before acting: run read-only `daex machines list --capabilities --text`
+  (or `--json`) or `daex devices --kind screen --text` to check per-machine screen viewing,
+  input/control and desktop streaming separately for agent lane vs personal screen (`unknown`
+  when offline, missing, or local-only on another machine). Never prompts or starts a screen.
 - Devices work the same way: `daex devices --text`, then `daex devices use`, or
   `--machine <name>` on one command; see daex-computer-use
   `references/other-machines.md`.

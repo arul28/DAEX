@@ -47,6 +47,7 @@ import { AccountHero } from "./AccountHero";
 import { OtherMachinesUpdateSection } from "../settings/OtherMachinesUpdateSection";
 import "./accountPage.css";
 import { AnotherDeviceSignInPanel } from "./AnotherDeviceSignInPanel";
+import { phoneScreenDisclosure } from "../../lib/accountLogin";
 import { useSignInFlow } from "./useSignInFlow";
 import { Banner } from "../ui/notice";
 import { AdeWordmark } from "../ui/AdeWordmark";
@@ -150,6 +151,7 @@ export function SignInCard({
    */
   sessionState?: AdeAccountSessionState;
 }) {
+  const phoneAccess = phoneScreenDisclosure();
   const { phase, error, beginLogin, cancel, busy, unreadable, expired, notice, repair, signInLabel, otherDevice } = useSignInFlow({
     onSignedIn,
     sessionState,
@@ -187,6 +189,11 @@ export function SignInCard({
             */}
             {unreadable || expired ? accountSessionTitle(sessionState) : `Sign in to ${BRAND.NAME}`}
           </div>
+          {phoneAccess && (
+            <div style={{ marginTop: 8, fontSize: 12.5, lineHeight: 1.5, color: COLORS.textSecondary }}>
+              {phoneAccess}
+            </div>
+          )}
           {notice ? (
             <div
               style={{

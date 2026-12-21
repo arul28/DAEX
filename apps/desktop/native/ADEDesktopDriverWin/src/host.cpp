@@ -201,13 +201,23 @@ class Host {
           ? (rdpState == RdpSession::State::SignedIn ? "held" : "unavailable")
           : result["seatMode"].str() == "shared" ? "shared" : "ready";
     }
-    const bool locked = consoleLocked();
-    result["locked"] = locked;
+    // The reader can answer many status requests between worker updates.
+    // Signing in locally can reconnect this process without restarting it.
+    const DWORD session = currentSessionId(), console = consoleSessionId();
+    const bool attached = console != 0xFFFFFFFFu && session == console;
+    result["sessionId"] = session;
+    result["consoleSessionId"] = console;
+    result["inConsoleSession"] = attached;
+    result["locked"] = consoleLocked();
     result["childSessionsEnabled"] = childSessionsEnabled();
     result["remoteDesktopAllowed"] = remoteDesktopAllowed();
-    if (result["state"].str() != "not_console_session") {
-      if (locked) result["state"] = "locked";
-      else if (!result["childSessionsEnabled"].asBool() || !result["remoteDesktopAllowed"].asBool()) result["state"] = "setup_required";
+    if (!attached) result["state"] = "not_console_session";
+    else if (result["locked"].asBool()) result["state"] = "locked";
+    else if (!result["childSessionsEnabled"].asBool() || !result["remoteDesktopAllowed"].asBool()) {
+      result["state"] = "setup_required";
+    } else if (result["state"].str() == "not_console_session" || result["state"].str() == "setup_required") {
+      result["state"] = !result["holderLaneId"].str().empty() ? "held"
+          : result["seatMode"].str() == "shared" ? "shared" : "ready";
     }
     return result;
   }

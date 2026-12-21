@@ -5,12 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encodeVideoRecord } from "../../../../desktop/src/main/services/media/videoRecords";
 import type { MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
-import { VIDEO_RECORD_TYPE_ACCESS_UNIT, VIDEO_RECORD_TYPE_CONFIG } from "../../../../desktop/src/shared/types/videoRecords";
+import { VIDEO_RECORD_TYPE_ACCESS_UNIT, VIDEO_RECORD_TYPE_CONFIG, VIDEO_RECORD_TYPE_SYSTEM_AUDIO } from "../../../../desktop/src/shared/types/videoRecords";
 import type { MachineDesktopCapabilities, MachineDesktopSession } from "../../../../desktop/src/shared/types/machineDesktop";
 import { runShareScreen } from "../../commands/shareScreen";
 import { createMachineDesktopHost } from "./machineDesktopHost";
 import { createMachineDesktopPhysical } from "./machineDesktopPhysical";
-import { clearPhysicalConsent, physicalConsentPath, readPhysicalConsent, writePhysicalConsent } from "./machineDesktopPhysicalConsent";
+import { clearPhysicalConsent, connectAccountScreens, physicalConsentPath, readPhysicalConsent, writePhysicalConsent } from "./machineDesktopPhysicalConsent";
 import type { PhysicalDriver, PhysicalDriverEvent } from "./machineDesktopPhysicalDriver";
 import { runMachineDesktopRemoteCommand } from "./machineDesktopRemoteCommands";
 
@@ -31,15 +31,19 @@ afterEach(() => {
   fs.rmSync(adeDir, { recursive: true, force: true });
 });
 
-function fakeDriver() {
+function fakeDriver(hello: Record<string, unknown> = {}) {
   const events: Array<(event: PhysicalDriverEvent) => void> = [];
   const exits: Array<() => void> = [];
   const videos: Array<(chunk: Buffer) => void> = [];
   const requests: Array<{ op: string; fields: Record<string, unknown> }> = [];
   const driver: PhysicalDriver = {
+    canSetCursor: hello.canSetCursor === true,
     request: vi.fn(async (op: string, fields: Record<string, unknown> = {}) => {
       requests.push({ op, fields });
-      if (op === "physical.hello") return { protocol: 1, permissions: { screenRecording: "granted", accessibility: "granted" }, locked: false };
+      if (op === "physical.hello") return { protocol: 1, permissions: { screenRecording: "granted", accessibility: "granted" }, locked: false, ...hello };
+      if (op === "physical.stream.audio") return { enabled: fields.enabled };
+      if (op === "physical.stream.start" && !fields.fit) return { width: 1512, height: 982, scale: 2, name: "Built-in", locked: false, systemAudioAvailable: true };
+      if (op === "physical.stream.start" && fields.fit) return { width: 1688, height: 1200, scale: 1, name: "Built-in", locked: false };
       if (op === "physical.targets") return { displays: [{ id: 1 }], windows: [] };
       return { width: 1512, height: 982, scale: 2, name: "Built-in", locked: false };
     }),
@@ -57,7 +61,7 @@ function fakeDriver() {
   };
 }
 
-function harness(platform: NodeJS.Platform = "darwin", options: { onWatchStarted?: () => void } = {}) {
+function harness(platform: NodeJS.Platform = "darwin", options: { signedInUserId?: () => string | null; onWatchStarted?: () => void; hello?: Record<string, unknown>; available?: boolean } = {}) {
   const drivers: Array<ReturnType<typeof fakeDriver>> = [];
   let checkConsent: () => void = () => {};
   const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
@@ -68,10 +72,11 @@ function harness(platform: NodeJS.Platform = "darwin", options: { onWatchStarted
     createStream: () => { throw new Error("unused"); },
     physical: createMachineDesktopPhysical({
       platform,
-      available: () => true,
+      available: () => options.available ?? true,
       consent: () => readPhysicalConsent(adeDir),
+      signedInUserId: options.signedInUserId,
       startDriver: async () => {
-        const created = fakeDriver();
+        const created = fakeDriver(options.hello);
         drivers.push(created);
         return created.driver;
       },
@@ -95,6 +100,78 @@ function harness(platform: NodeJS.Platform = "darwin", options: { onWatchStarted
 }
 
 describe("the permission", () => {
+  it("binds desktop sign-in to the pairing owner and cuts a live share on account loss", async () => {
+    let signedIn: string | null = "owner";
+    const h = harness("darwin", { signedInUserId: () => signedIn });
+    connectAccountScreens(adeDir, "owner");
+    const peer = (accountOwnerUserId: string) => ({ peer: { pairingRecord: { ...PHONE.pairingRecord, accountOwnerUserId } } });
+    for (const context of [{ peer: PHONE }, peer("other")]) {
+      await expect(h.call("machineDesktop.targets", { accountOwnerUserId: "owner" }, context))
+        .rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED" });
+    }
+    expect(h.drivers).toHaveLength(0);
+    await h.call("machineDesktop.start", { kind: "physical", target: TARGET }, peer("owner"));
+    signedIn = null;
+    h.checkConsent();
+    expect(h.drivers[0]!.driver.close).toHaveBeenCalled();
+    signedIn = "other";
+    await expect(h.call("machineDesktop.targets", {}, peer("other"))).rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED" });
+  });
+
+  it("disconnects a manual pairing when sharing becomes account-only", async () => {
+    const h = harness("darwin", { signedInUserId: () => "owner" });
+    writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
+    await h.start();
+    writePhysicalConsent(adeDir, { accountOwnerUserId: "owner", control: true, expiresAtMs: null });
+    h.checkConsent();
+    expect(h.drivers[0]!.driver.close).toHaveBeenCalled();
+  });
+
+  it("cannot undo a local restriction, expiry or native Stop on subsequent logins", () => {
+    writePhysicalConsent(adeDir, { control: false, expiresAtMs: null });
+    connectAccountScreens(adeDir, "owner");
+    expect(readPhysicalConsent(adeDir)?.control).toBe(false);
+    writePhysicalConsent(adeDir, { control: true, expiresAtMs: 1 });
+    connectAccountScreens(adeDir, "owner");
+    expect(readPhysicalConsent(adeDir)).toBeNull();
+    fs.unlinkSync(physicalConsentPath(adeDir));
+    connectAccountScreens(adeDir, "owner");
+    expect(readPhysicalConsent(adeDir)).toBeNull();
+  });
+
+  it("only forwards a requested missing grant from an authorized phone and never grants it remotely", async () => {
+    const hello = { canRequestPermissions: true, permissions: { screenRecording: "denied", accessibility: "denied" } };
+    const h = harness("darwin", { hello });
+    const request = { kind: "physical", permission: "screenRecording", allowPrompt: true };
+    const attempts = () => h.drivers.flatMap(d => d.sent("physical.requestPermission"));
+    await expect(h.call("machineDesktop.setup", request)).rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED" });
+    writePhysicalConsent(adeDir, { control: false, expiresAtMs: null });
+    const browser = { peer: { pairingRecord: { peerPlatform: "iOS", peerDeviceType: "browser" } } };
+    await expect(h.call("machineDesktop.setup", request, browser)).rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED" });
+    await expect(h.call("machineDesktop.setup", { ...request, permission: "accessibility" })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED" });
+    await expect(h.call("machineDesktop.setup", { ...request, allowPrompt: false })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_INVALID_ARGS" });
+    const before = await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities");
+    expect(before.physical).toMatchObject({ missingPermissions: ["screenRecording"], canRequestPermissions: true });
+    expect(attempts()).toEqual([]);
+    await expect(h.call("machineDesktop.setup", request)).resolves.toMatchObject({ setupRequired: true, control: false });
+    expect(attempts()).toHaveLength(1);
+    hello.permissions.screenRecording = "granted";
+    expect((await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities")).physical)
+      .toMatchObject({ enabled: true, control: false, targets: ["display", "window"] });
+  });
+
+  it("offers view only without Accessibility and cannot prompt a locked Mac", async () => {
+    writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
+    const hello = { canRequestPermissions: true, permissions: { screenRecording: "granted", accessibility: "denied" }, locked: false };
+    const h = harness("darwin", { hello });
+    expect((await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities")).physical)
+      .toMatchObject({ enabled: true, control: false, missingPermissions: ["accessibility"] });
+    expect((await h.start()).viewOnly).toBe(true);
+    hello.locked = true;
+    await h.call("machineDesktop.setup", { kind: "physical", permission: "accessibility", allowPrompt: true });
+    expect(h.drivers.flatMap(d => d.sent("physical.requestPermission"))).toEqual([]);
+  });
+
   it("starts no helper and shows nothing while sharing is off, lapsed or damaged", async () => {
     const h = harness();
     const refuses = async () => {
@@ -112,14 +189,32 @@ describe("the permission", () => {
     expect(h.drivers).toHaveLength(0);
   });
 
-  it("stays unsupported off macOS even with a permission on disk", async () => {
+  it("refuses unsupported platforms and missing helpers even with a permission on disk", async () => {
     writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
     for (const platform of ["win32", "linux"] as const) {
-      const h = harness(platform);
+      const h = harness(platform, { available: platform !== "win32" });
       await expect(h.start()).rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_UNSUPPORTED" });
       expect((await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities")).physical.supported).toBe(false);
       expect(h.drivers).toHaveLength(0);
     }
+  });
+
+  it("offers display-only Windows sharing only on the unlocked console, without opening a private seat", async () => {
+    writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
+    for (const hello of [{}, { inConsoleSession: false }, { inConsoleSession: true, locked: true }]) {
+      const h = harness("win32", { hello });
+      const { physical } = await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities");
+      expect(physical).toMatchObject({ targets: [], control: false });
+    }
+    const h = harness("win32", { hello: { inConsoleSession: true, locked: false } });
+    const { physical } = await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities");
+    expect(physical).toMatchObject({ enabled: true, control: true, targets: ["display"] });
+    await expect(h.call("machineDesktop.start", { kind: "physical", target: { type: "window", id: 1 } }))
+      .rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_UNSUPPORTED" });
+    await expect(h.start()).resolves.toMatchObject({ kind: "physical" });
+    clearPhysicalConsent(adeDir);
+    h.checkConsent();
+    expect(h.drivers.at(-1)?.driver.close).toHaveBeenCalled();
   });
 
   it("is written only after the person at the computer confirms, and never from a chat", async () => {
@@ -255,6 +350,143 @@ describe("a shared screen", () => {
     driver.emit({ event: "physical.changed", width: 1512, height: 982, scale: 2, name: "Built-in", locked: true });
     await expect(press({ key: "c" })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_LEASE_REQUIRED" });
     expect(await h.call("machineDesktop.status", { sessionId })).toMatchObject({ locked: true, controller: { held: false } });
+  });
+
+  it.each(["darwin", "win32"] as const)("binds fitting to authorized watchers and restores geometry on the last disconnect (%s)", async (platform) => {
+    const fit = { width: 1688, height: 1200 };
+    const request = { kind: "physical", target: TARGET, resolution: "fit", fit };
+    for (const control of [false, true]) {
+      writePhysicalConsent(adeDir, { control, expiresAtMs: null });
+      const h = harness(platform, { hello: { fitSupported: true, inConsoleSession: true } });
+      const { physical } = await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities");
+      expect(!!physical.fitSupported).toBe(control);
+      for (const invalid of [{ fit: { ...fit, width: 999 } }, { target: { type: "window", id: 1 } }]) {
+        await expect(h.call("machineDesktop.start", { ...request, ...invalid })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_INVALID_ARGS" });
+      }
+      const { sessionId } = await h.call<MachineDesktopSession>("machineDesktop.start", request);
+      const driver = h.drivers.at(-1)!;
+      expect(driver.sent("physical.open")[0]?.fields).not.toHaveProperty("fit");
+      expect(driver.sent("physical.stream.start")).toHaveLength(0);
+      const status = () => h.call<MachineDesktopSession>("machineDesktop.status", { sessionId });
+      for (const connectionId of ["conn-a", "conn-b"]) {
+        const sink = { connectionId, sendRecord: () => true, sendEnded: () => {}, pendingBytes: () => 0 } as unknown as MacDesktopSyncStreamSink;
+        await h.call("machineDesktop.streamSubscribe", { sessionId, subscriptionId: "s" }, { sink, connectionId });
+      }
+      expect(driver.sent("physical.stream.start").map(r => r.fields)).toEqual([control ? { fit } : {}]);
+      h.host.releaseConnection("conn-a");
+      expect((await status()).display?.width).toBe(control ? 1688 : 1512);
+      expect(driver.sent("physical.stream.stop")).toHaveLength(0);
+      h.host.releaseConnection("conn-b");
+      await vi.waitFor(async () => {
+        expect(driver.sent("physical.stream.stop")).toHaveLength(1);
+        expect((await status()).display?.width).toBe(1512);
+      });
+    }
+  });
+
+  it("only hides the captured pointer for a sole controlling subscriber and restores it on release", async () => {
+    writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
+    const h = harness("darwin", { hello: { canSetCursor: true } });
+    const { sessionId } = await h.start();
+    const driver = h.drivers[0]!;
+    const watch = (connectionId: string, localCursor?: boolean) => {
+      const sink: MacDesktopSyncStreamSink = { connectionId, sendRecord: () => true, sendEnded: () => {}, pendingBytes: () => 0 };
+      return h.call("machineDesktop.streamSubscribe",
+        { sessionId, subscriptionId: "s", controllerId: "tab", localCursor }, { sink, connectionId });
+    };
+    const visible = () => driver.sent("physical.stream.cursor").map(({ fields }) => fields.visible);
+    await expect(watch("conn-a")).resolves.toMatchObject({ canSetCursor: true, orderedInput: true });
+    await expect(watch("conn-a", true)).rejects.toMatchObject({ code: "MACHINE_DESKTOP_LEASE_REQUIRED" });
+    await h.call("machineDesktop.takeControl", { sessionId, controllerId: "tab" });
+    await watch("conn-a", true);
+    expect(visible()).toEqual([false]);
+    await watch("conn-b");
+    await expect(watch("conn-b", true)).rejects.toMatchObject({ code: "MACHINE_DESKTOP_LEASE_HELD" });
+    expect(visible()).toEqual([false, true]);
+    await h.call("machineDesktop.streamUnsubscribe", { subscriptionId: "s" }, { connectionId: "conn-b" });
+    await watch("conn-a", true);
+    expect(visible()).toEqual([false, true, false]);
+    await h.call("machineDesktop.returnControl", { sessionId, controllerId: "tab" });
+    expect(visible()).toEqual([false, true, false, true]);
+    await h.host.dispose();
+  });
+
+  it("isolates Mac audio by live connection, leaving video sequence and other viewers intact", async () => {
+    writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
+    const h = harness();
+    const { sessionId } = await h.start();
+    const driver = h.drivers[0]!;
+    const watch = (connectionId: string) => {
+      const records: string[] = [];
+      const sink: MacDesktopSyncStreamSink = {
+        connectionId,
+        sendRecord: r => { records.push(r.kind + r.seq); return true; },
+        sendEnded: () => {},
+        pendingBytes: () => 0,
+      };
+      const subscribe = (systemAudioEnabled?: boolean) => h.call("machineDesktop.streamSubscribe",
+        { sessionId, subscriptionId: "same-id", systemAudioEnabled }, { sink, connectionId });
+      return { records, subscribe };
+    };
+    const a = watch("conn-a"), b = watch("conn-b");
+    await a.subscribe();
+    await expect(b.subscribe(true)).rejects.toMatchObject({ code: expect.any(String) });
+    await b.subscribe();
+    driver.video(encodeVideoRecord(VIDEO_RECORD_TYPE_CONFIG, Buffer.from("{}")));
+    driver.video(encodeVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, Buffer.of(1), { keyframe: true }));
+    const packet = encodeVideoRecord(VIDEO_RECORD_TYPE_SYSTEM_AUDIO, Buffer.of(1, 2));
+    driver.video(packet);
+    await a.subscribe(true);
+    driver.video(packet.subarray(0, 5));
+    driver.video(packet.subarray(5));
+    driver.video(encodeVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, Buffer.of(2)));
+    expect(a.records.filter(x => x.startsWith("audio"))).toEqual(["audio0"]);
+    expect(a.records.filter(x => !x.startsWith("audio"))).toEqual(b.records);
+    expect(b.records).toHaveLength(3);
+    await b.subscribe(true);
+    await a.subscribe(false);
+    const lock = (locked: boolean) => driver.emit({ event: "physical.changed", width: 1512, height: 982, locked });
+    lock(true);
+    driver.video(packet);
+    expect(b.records).toHaveLength(3);
+    lock(false);
+    driver.video(packet);
+    expect(a.records).toHaveLength(4);
+    expect(b.records.at(-1)).toBe("audio0");
+    expect(driver.sent("physical.stream.audio")).toHaveLength(1);
+    h.host.releaseConnection("conn-b");
+    await vi.waitFor(() => expect(driver.sent("physical.stream.audio").map(x => x.fields.enabled)).toEqual([true, false]));
+    driver.video(packet);
+    expect(b.records).toHaveLength(4);
+    h.host.releaseConnection("conn-a");
+  });
+
+  it("never sends system audio over a single-window share or after local revocation", async () => {
+    for (const target of [{ type: "window", id: 42 }, TARGET]) {
+      writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
+      const h = harness();
+      const { sessionId } = await h.call<MachineDesktopSession>("machineDesktop.start", { kind: "physical", target });
+      const driver = h.drivers[0]!;
+      const records: string[] = [];
+      const sink: MacDesktopSyncStreamSink = {
+        connectionId: "conn-a", sendRecord: r => { records.push(r.kind); return true; },
+        sendEnded: () => {}, pendingBytes: () => 0,
+      };
+      const args = { sessionId, subscriptionId: "audio-test" };
+      await h.call("machineDesktop.streamSubscribe", args, { sink });
+      const unmute = h.call("machineDesktop.streamSubscribe", { ...args, systemAudioEnabled: true }, { sink });
+      if (target.type === "window") {
+        await expect(unmute).rejects.toMatchObject({ code: expect.any(String) });
+        expect(driver.sent("physical.stream.audio")).toHaveLength(0);
+      } else {
+        await unmute;
+        clearPhysicalConsent(adeDir);
+      }
+      driver.video(encodeVideoRecord(VIDEO_RECORD_TYPE_SYSTEM_AUDIO, Buffer.of(1, 2)));
+      expect(records).toEqual([]);
+      h.host.releaseConnection("conn-a");
+      await h.host.dispose();
+    }
   });
 
   it("captures only while someone watches, and starts a late viewer on a keyframe", async () => {

@@ -156,6 +156,8 @@ export type MacDesktopSyncStreamPacerConfig = {
   resumePendingBytes: number;
   targetQueueMs: number;
   acknowledgements?: boolean;
+  highRefresh?: boolean;
+  onTiming?: (metrics: { samples: number; meanAckMs: number; maxAckMs: number; fps: number }) => void;
   siblingCount: () => number;
   onRateCap?: (cap: { fps: number | null; bitrateKbps: number | null }) => void;
 };
@@ -292,6 +294,55 @@ export function createMacDesktopSyncStreamPacer(
   let lastChangeWasRaise = false;
   let raiseQuietMs = RATE_CAP_RAISE_QUIET_MS;
 
+  // An uncapped physical stream starts at 30. Probe 60 only after a
+  // sustained run of prompt receipts. Congestion caps always win.
+  let fast = false;
+  let clearSince: number | null = null;
+  let clearReceipts = 0;
+  let lastReceipt = 0;
+  let receiptCount = 0;
+  let receiptTotal = 0;
+  let receiptPeak = 0;
+  let lastReport: number | null = null;
+
+  const resetFast = (): void => {
+    clearSince = null;
+    clearReceipts = 0;
+    if (fast) {
+      fast = false;
+      config.onRateCap?.({ fps: null, bitrateKbps: null });
+    }
+  };
+
+  const observeReceipt = (rtt: number, pending: number, nowMs: number): void => {
+    if (!config.highRefresh || !config.onRateCap) return;
+    lastReport ??= nowMs;
+    receiptCount++;
+    receiptTotal += rtt;
+    receiptPeak = Math.max(receiptPeak, rtt);
+    if (nowMs - lastReport >= 5_000) {
+      config.onTiming?.({ samples: receiptCount, meanAckMs: Math.round(receiptTotal / receiptCount),
+        maxAckMs: receiptPeak, fps: fast ? 60 : appliedCapFps ?? 30 });
+      lastReport = nowMs;
+      receiptCount = receiptTotal = receiptPeak = 0;
+    }
+    const gap = nowMs - lastReceipt;
+    lastReceipt = nowMs;
+    const jitter = rtt - (rttFloor() ?? rtt);
+    if (appliedCapFps !== null || appliedCapBitrateKbps !== null || config.siblingCount() > 1
+        || gap > 500 || rtt > (fast ? 180 : 125) || jitter > (fast ? 55 : 25)
+        || pending > socketResumeBytes() || currentAckLagMs(nowMs) > 50
+        || (lastCongestionAtMs !== null && nowMs - lastCongestionAtMs < raiseQuietMs)) {
+      resetFast();
+      return;
+    }
+    clearSince ??= nowMs;
+    if (!fast && ++clearReceipts >= 24 && nowMs - clearSince >= 1_500) {
+      fast = true;
+      config.onRateCap({ fps: 60, bitrateKbps: null });
+    }
+  };
+
   const effectiveResumePendingBytes = (nowMs?: number): number => {
     const limit = effectivePendingLimitBytes(nowMs);
     return Math.min(config.resumePendingBytes, Math.floor(limit * 0.25));
@@ -400,6 +451,7 @@ export function createMacDesktopSyncStreamPacer(
           rttWindowStartedAtMs = nowMs;
         }
         rttMin = rttMin === null ? rtt : Math.min(rttMin, rtt);
+        observeReceipt(rtt, socketPendingBytes, nowMs);
 
         if (busyAnchorAtMs !== null) {
           busyAckedBytes += ackedBytesNow;
@@ -541,6 +593,7 @@ export function createMacDesktopSyncStreamPacer(
     },
 
     onCongestion(nowMs) {
+      resetFast();
       lastCongestionAtMs = nowMs;
       if (lastChangeWasRaise) {
         raiseQuietMs = Math.min(RATE_CAP_RAISE_MAX_QUIET_MS, Math.round(raiseQuietMs * 1.75));
@@ -647,6 +700,7 @@ export function createMacDesktopSyncStreamPacer(
     },
 
     clearRateCap() {
+      resetFast();
       if (!config.onRateCap) return;
       if (appliedCapFps === null && appliedCapBitrateKbps === null) return;
       appliedCapFps = null;

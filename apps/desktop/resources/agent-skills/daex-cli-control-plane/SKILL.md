@@ -32,8 +32,8 @@ window behaviour from Windows, a Windows installer from a Mac, an iPhone build
 with no Mac), do not stop at "cannot be verified from here". Look first:
 
 ```bash
-daex machines list --projects --text   # which machines are online, and their projects
-daex devices --text                    # simulators, emulators, screens and apps on each
+daex machines list --projects --capabilities --text  # online machines, projects, and read-only desktop capabilities
+daex devices --text                                  # simulators, emulators, screens and per-machine capabilities
 ```
 
 If one fits, ask the person once with `daex chat ask` ("Your Mac Studio is
@@ -603,6 +603,7 @@ Chats, lanes and shells on the user's other machines take `--machine <name>`
 
 ```bash
 daex machines list --projects --text              # who is online, what projects each has
+daex machines list --capabilities --text          # read-only per-machine viewing, input and streaming capabilities
 daex chat list --all-machines --text              # every machine in one table
 daex chat create --machine "Mac mini" --lane <lane there> \
   --provider claude --model anthropic/claude-opus-5 --prompt "…"   # your subagent there (no --lane: the primary lane there)

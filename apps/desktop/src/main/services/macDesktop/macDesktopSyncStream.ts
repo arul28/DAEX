@@ -150,6 +150,7 @@ export type MacDesktopSyncStreamSubscribeArgs = {
   viewerLabel?: string | null;
   /** Opt in to per-record `ackId` tagging and end-to-end `macDesktop.streamAck` pacing. */
   acknowledgements?: boolean;
+  highRefresh?: boolean;
   sink?: MacDesktopSyncStreamSink;
 };
 
@@ -184,6 +185,8 @@ export type MacDesktopSyncStreamDeps = {
    * back to a short-lived loopback probe reader when omitted.
    */
   requestKeyframe?: (laneId: string) => void;
+  /** Same process clock as the physical driver RPC completion. */
+  inputClock?: () => number;
   now?: () => number;
   /** Test seam for deferred keyframe drain checks. Defaults to unref'd `setTimeout`. */
   setTimer?: (callback: () => void, ms: number) => unknown;
@@ -241,7 +244,7 @@ type Subscription = {
  * never end, replace or release another viewer's stream by reusing its id.
  * The key is also the stream owner id, so two connections' owners never merge.
  */
-function subscriptionKey(connectionId: string, subscriptionId: string): string {
+export function macDesktopSubscriptionKey(connectionId: string, subscriptionId: string): string {
   return `${connectionId}\u0000${subscriptionId}`;
 }
 
@@ -691,6 +694,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       kind,
       keyframe,
       timestampUs: Math.max(0, Math.round((sentAtMs - subscription.startedAtMs) * 1000)),
+      ...(kind === "frame" && deps.inputClock ? { hostSentMs: deps.inputClock() } : {}),
       data: payload.toString("base64"),
     };
     subscription.seq += 1;
@@ -745,7 +749,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
             + `${MAC_DESKTOP_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH} characters.`,
         );
       }
-      const key = subscriptionKey(args.connectionId, subscriptionId);
+      const key = macDesktopSubscriptionKey(args.connectionId, subscriptionId);
       const existing = subscriptions.get(key);
       if (existing) return existing.result;
       if (
@@ -817,6 +821,8 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
           resumePendingBytes,
           targetQueueMs: MAC_DESKTOP_SYNC_STREAM_TARGET_QUEUE_MS,
           acknowledgements,
+          highRefresh: args.highRefresh,
+          onTiming: (metrics) => deps.logger.info("mac_desktop.stream_delivery", metrics),
           siblingCount: () => connectionSubscriptionCount(args.connectionId),
           ...(deps.setStreamRateCap
             ? {
@@ -870,7 +876,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     unsubscribe(subscriptionId: string, connectionId?: string | null): { ok: boolean } {
       const id = subscriptionId?.trim();
       if (!id || !connectionId) return { ok: true };
-      const key = subscriptionKey(connectionId, id);
+      const key = macDesktopSubscriptionKey(connectionId, id);
       const subscription = subscriptions.get(key);
       if (subscription) {
         endSubscription(subscription, "unsubscribed", undefined, { notify: true });
@@ -889,7 +895,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     acknowledge(args: { connectionId: string; subscriptionId: string; ackId: number }): boolean {
       const id = args.subscriptionId?.trim();
       if (!id || !args.connectionId) return false;
-      const subscription = subscriptions.get(subscriptionKey(args.connectionId, id));
+      const subscription = subscriptions.get(macDesktopSubscriptionKey(args.connectionId, id));
       if (!subscription) return false;
       return acknowledgeSubscription(subscription, args.ackId);
     },

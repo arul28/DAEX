@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react
 import { ArrowRight, CircleNotch, DeviceMobile, WarningCircle } from "@phosphor-icons/react";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { fetchAccountStatus, accountSessionTitle, type AdeAccountSessionState } from "../../lib/account";
+import { phoneScreenDisclosure } from "../../lib/accountLogin";
 import { useSignInFlow } from "../account/useSignInFlow";
 import type { ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
 import { ClerkSignInPanel } from "./ClerkSignInPanel";
@@ -98,6 +99,7 @@ export function GlassSignInCard({
       return clerk.finish(decorate);
     },
   }, [clerk]);
+  const phoneAccess = phoneScreenDisclosure();
   const { phase, error, beginLogin, cancel, browser, busy, unreadable, expired, notice, repair, signInLabel, otherDevice } = useSignInFlow({
     onSignedIn: onSignedInHere,
     sessionState,
@@ -230,6 +232,7 @@ export function GlassSignInCard({
       {/* Keep drafts and held codes visible during another-device sign-in. */}
       {invite && configured && !unreadable ? <SignInInviteField /> : null}
 
+      {phoneAccess && <p className="ade-glass-legal">{phoneAccess}</p>}
       <LegalAgreementLine />
 
       {error ? (

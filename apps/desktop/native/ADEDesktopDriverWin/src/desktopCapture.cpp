@@ -9,9 +9,12 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <cstring>
+#include <cstdio>
 
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "windowsapp.lib")
 
 namespace ade {
@@ -28,19 +31,22 @@ struct CloseCapture {
 };
 }  // namespace
 
-// The private child owns a single output. Never crop a real monitor for a
-// shared seat, or return one output as though it were the virtual desktop.
+// Duplicate only an exact monitor match. Private child stills and explicitly
+// selected physical displays own separate capture instances.
 class DesktopCapture {
  public:
   // `dirty`/`dirtyValid`: DXGI's dirty and move-destination rectangles for
   // `next`, against the previous duplicated frame. Invalid on the first frame
   // after (re)initialising and on every fallback.
   bool read(HMONITOR monitor, int width, int height, Frame& next, bool& reused, Json& metrics,
-            std::vector<RECT>& dirty, bool& dirtyValid);
+            std::vector<RECT>& dirty, bool& dirtyValid, bool video = false);
+  void prepare(HMONITOR monitor, bool video);
+  bool separatePointer() const { return separatePointer_; }
+  bool pointerUpdated() const { return pointerUpdated_; }
 
  private:
-  bool init(HMONITOR monitor);
-  bool copy(ID3D11Texture2D* texture, int width, int height, Frame& next);
+  bool init(HMONITOR monitor, bool video);
+  bool copy(ID3D11Texture2D* texture, int width, int height, Frame& next, bool video = false);
   bool graphicsCapture(HMONITOR monitor, int width, int height, Frame& next);
   bool frameMetadata(const DXGI_OUTDUPL_FRAME_INFO& info, std::vector<RECT>& dirty);
 
@@ -51,6 +57,8 @@ class DesktopCapture {
   HMONITOR monitor_ = nullptr;
   int64_t retryAt_ = 0;
   bool haveFrame_ = false;
+  bool separatePointer_ = true;
+  bool pointerUpdated_ = false;
 };
 
 StillCapture::StillCapture() = default;
@@ -60,22 +68,42 @@ void StillCapture::resetDesktop() {
   nextDirtyValid = false;
 }
 
-bool DesktopCapture::init(HMONITOR monitor) {
+bool DesktopCapture::init(HMONITOR monitor, bool video) {
   monitor_ = monitor;
-  if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                               nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_))) return false;
-  ComPtr<IDXGIDevice> dxgi;
-  ComPtr<IDXGIAdapter> adapter;
-  ComPtr<IDXGIOutput> output;
-  ComPtr<IDXGIOutput1> output1;
-  DXGI_OUTPUT_DESC desc = {};
-  return SUCCEEDED(device_.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
-         SUCCEEDED(adapter->EnumOutputs(0, &output)) && SUCCEEDED(output->GetDesc(&desc)) &&
-         desc.Monitor == monitor && desc.Rotation == DXGI_MODE_ROTATION_IDENTITY &&
-         SUCCEEDED(output.As(&output1)) && SUCCEEDED(output1->DuplicateOutput(device_.Get(), &duplication_));
+  // DuplicateOutput requires the device from the adapter owning this exact
+  // monitor. The default device can be the integrated GPU on a hybrid PC.
+  ComPtr<IDXGIFactory1> factory;
+  HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+  if (FAILED(hr)) return false;
+  for (UINT i = 0; ; ++i) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapters1(i, &adapter))) break;
+    for (UINT j = 0; ; ++j) {
+      ComPtr<IDXGIOutput> output;
+      if (FAILED(adapter->EnumOutputs(j, &output))) break;
+      DXGI_OUTPUT_DESC desc{};
+      if (FAILED(output->GetDesc(&desc)) || !desc.AttachedToDesktop || desc.Monitor != monitor) continue;
+      hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                             nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_);
+      if (FAILED(hr) || desc.Rotation != DXGI_MODE_ROTATION_IDENTITY) {
+        if (video) std::fprintf(stderr, "physical.dxgi device=%lx rotation=%d\n", hr, desc.Rotation);
+        return false;
+      }
+      ComPtr<IDXGIOutput1> output1;
+      hr = output.As(&output1);
+      if (SUCCEEDED(hr)) hr = output1->DuplicateOutput(device_.Get(), &duplication_);
+      if (video && FAILED(hr)) std::fprintf(stderr, "physical.dxgi duplicate=%lx\n", hr);
+      return SUCCEEDED(hr);
+    }
+  }
+  if (video) std::fprintf(stderr, "physical.dxgi no_matching_output\n");
+  // An RDP child may have no DXGI outputs but still support WinRT stills.
+  else D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                         nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_);
+  return false;
 }
 
-bool DesktopCapture::copy(ID3D11Texture2D* texture, int width, int height, Frame& next) {
+bool DesktopCapture::copy(ID3D11Texture2D* texture, int width, int height, Frame& next, bool video) {
   D3D11_TEXTURE2D_DESC desc;
   texture->GetDesc(&desc);
   if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width != static_cast<UINT>(width) ||
@@ -86,14 +114,19 @@ bool DesktopCapture::copy(ID3D11Texture2D* texture, int width, int height, Frame
     desc.BindFlags = desc.MiscFlags = 0;
     if (FAILED(device_->CreateTexture2D(&desc, nullptr, &staging_))) return false;
   }
-  next.resize(width, height);
+  if (next.width != width || next.height != height || next.bgra.size() != static_cast<size_t>(width) * height * 4) {
+    next.resize(width, height);
+  }
   context_->CopyResource(staging_.Get(), texture);
   D3D11_MAPPED_SUBRESOURCE mapped = {};
   if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
   for (int row = 0; row < height; ++row) {
     auto* dest = next.bgra.data() + static_cast<size_t>(row) * width * 4;
     std::memcpy(dest, static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(row) * mapped.RowPitch, width * 4);
-    for (int x = 3; x < width * 4; x += 4) dest[x] = 255;
+    // NV12 conversion ignores alpha. Keep the opaque guarantee for stills.
+    if (!video) {
+      for (int x = 3; x < width * 4; x += 4) dest[x] = 255;
+    }
   }
   context_->Unmap(staging_.Get(), 0);
   return true;
@@ -164,12 +197,19 @@ bool DesktopCapture::frameMetadata(const DXGI_OUTDUPL_FRAME_INFO& info, std::vec
   return true;
 }
 
+void DesktopCapture::prepare(HMONITOR monitor, bool video) {
+  *this = {};
+  const auto start = nowMs();
+  if (!init(monitor, video)) retryAt_ = nowMs() + 10'000;
+  if (video) std::fprintf(stderr, "physical.dxgi initMs=%lld\n", static_cast<long long>(nowMs() - start));
+}
+
 bool DesktopCapture::read(HMONITOR monitor, int width, int height, Frame& next, bool& reused, Json& metrics,
-                          std::vector<RECT>& dirty, bool& dirtyValid) {
+                          std::vector<RECT>& dirty, bool& dirtyValid, bool video) {
   dirtyValid = false;
+  pointerUpdated_ = false;
   if (monitor != monitor_ || (!duplication_ && nowMs() >= retryAt_)) {
-    *this = {};
-    if (!init(monitor)) retryAt_ = nowMs() + 10'000;
+    prepare(monitor, video);
   }
   if (duplication_) {
     DXGI_OUTDUPL_FRAME_INFO info = {};
@@ -179,30 +219,41 @@ bool DesktopCapture::read(HMONITOR monitor, int width, int height, Frame& next, 
       reused = true;
       return true;
     }
+    // A cold output may need more than a single refresh to deliver its
+    // first texture. Use GDI for this tick without losing the duplication.
+    if (video && hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
     if (SUCCEEDED(hr)) {
       struct Release {
         IDXGIOutputDuplication* output;
         ~Release() { output->ReleaseFrame(); }
       } release{duplication_.Get()};
+      // Mouse state is only valid on pointer updates. An embedded pointer
+      // must not be painted a second time on a composited desktop.
+      pointerUpdated_ = info.LastMouseUpdateTime.QuadPart != 0;
+      if (pointerUpdated_) separatePointer_ = info.PointerPosition.Visible != FALSE;
       // DXGI also wakes for hardware cursor motion alone.
-      if (!info.LastPresentTime.QuadPart && haveFrame_) {
+      if (!info.LastPresentTime.QuadPart && (video || haveFrame_)) {
+        if (!haveFrame_) return false;
         reused = true;
         return true;
       }
       ComPtr<ID3D11Texture2D> texture;
       if (info.LastPresentTime.QuadPart && SUCCEEDED(resource.As(&texture)) &&
-          copy(texture.Get(), width, height, next)) {
+          copy(texture.Get(), width, height, next, video)) {
         // The first frame after (re)initialising has nothing to compare to.
-        dirtyValid = haveFrame_ && frameMetadata(info, dirty);
+        dirtyValid = !video && haveFrame_ && frameMetadata(info, dirty);
         haveFrame_ = true;
         return true;
       }
     }
+    if (video) std::fprintf(stderr, "physical.dxgi acquire=%lx\n", hr);
     duplication_.Reset();
     staging_.Reset();
     haveFrame_ = false;
     retryAt_ = nowMs() + 10'000;
   }
+  // Never spin up a fresh WinRT capture session for every video tick.
+  if (video) return false;
   metrics["fallbackReason"] = "dxgi_unavailable";
   if (device_ && graphicsCapture(monitor, width, height, next)) {
     metrics["captureBackend"] = "wgc";
@@ -215,6 +266,53 @@ bool DesktopCapture::read(HMONITOR monitor, int width, int height, Frame& next, 
   device_.Reset();
   metrics["fallbackReason"] = "gpu_unavailable";
   return false;
+}
+
+MonitorVideo::MonitorVideo() = default;
+MonitorVideo::~MonitorVideo() = default;
+
+const Frame* MonitorVideo::read(HMONITOR monitor, const RECT& area, bool cursor, std::string& error) {
+  MONITORINFO info = {sizeof(info)};
+  if (!monitor || !GetMonitorInfoW(monitor, &info) || !EqualRect(&area, &info.rcMonitor)) {
+    error = "Selected monitor changed";
+    return nullptr;
+  }
+  // Driver initialization can take a second. Keep the same monitor live via
+  // GDI until DXGI is ready. The task owns its device, never borrows the
+  // session or reads frames, and is joined by the future on early stop.
+  if (!desktop && !warmup.valid()) {
+    try {
+      warmup = std::async(std::launch::async, [monitor] {
+        auto capture = std::make_unique<DesktopCapture>();
+        capture->prepare(monitor, true);
+        return capture;
+      });
+    } catch (const std::system_error&) {
+      desktop = std::make_unique<DesktopCapture>();  // Read will initialize synchronously.
+    }
+  }
+  if (warmup.valid()) {
+    if (warmup.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      return captureScreenRect(area, frame, cursor, &error) ? &frame : nullptr;
+    }
+    desktop = warmup.get();
+  }
+  Json metrics = Json::object();
+  std::vector<RECT> dirty;
+  bool reused = false, valid = false;
+  const bool wasGpu = gpu;
+  gpu = desktop->read(monitor, area.right - area.left, area.bottom - area.top,
+                      frame, reused, metrics, dirty, valid, true);
+  unchanged = wasGpu && gpu && reused && cursor == previousCursor && (!cursor || !desktop->pointerUpdated());
+  previousCursor = cursor;
+  if (unchanged) return &frame;
+  // Restore just the old cursor rectangle on mouse-only updates. A new
+  // texture already replaced all pixels, including the previous pointer.
+  if (gpu && reused && !underCursor.empty()) blit(underCursor, frame, cursorOrigin.x, cursorOrigin.y);
+  underCursor.bgra.clear();
+  if (!gpu) return captureScreenRect(area, frame, cursor, &error) ? &frame : nullptr;
+  if (cursor && desktop->separatePointer()) drawCursor(area);
+  return &frame;
 }
 
 bool StillCapture::screen(const RECT& area, bool cursor, bool& reused, Json& metrics, std::string& error) {

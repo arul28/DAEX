@@ -335,12 +335,15 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
   };
 
   /** This computer's own screen: only for a caller the ingress allowed it. */
+  const canSeePhysical = (caller: MachineDesktopCaller): boolean =>
+    caller.physicalScreen === true && physical?.allowsPairing(caller.accountOwnerUserId) !== false;
+
   const requirePhysicalCaller = (caller: MachineDesktopCaller): void => {
-    if (caller.physicalScreen !== true) fail(CODES.physicalNotAllowed, PHYSICAL_CALLER_REFUSAL);
+    if (!canSeePhysical(caller)) fail(CODES.physicalNotAllowed, PHYSICAL_CALLER_REFUSAL);
   };
 
   const visibleTo = (session: SessionRecord, caller: MachineDesktopCaller): boolean =>
-    session.kind !== "physical" || caller.physicalScreen === true;
+    session.kind !== "physical" || canSeePhysical(caller);
 
   const requireSession = (
     caller: MachineDesktopCaller,
@@ -466,7 +469,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       version: MACHINE_DESKTOP_PROTOCOL_VERSION,
       platform,
       private: privateCap,
-      physical: physical && caller.physicalScreen === true
+      physical: physical && canSeePhysical(caller)
         ? await physical.capability()
         : {
             supported: false, optInRequired: true, enabled: false, control: false, expiresAt: null, targets: [],
@@ -485,9 +488,10 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     requirePhysicalCaller(caller);
     const backend = physicalOf();
     const target = parsePhysicalTarget(payload.target);
-    if (payload.resolution != null || payload.fit != null || payload.open != null) {
-      fail(CODES.invalidArgs, "resolution and open are for a private desktop. This computer's own screen keeps its size and apps.");
+    if (payload.open != null || (payload.resolution != null && (target.type !== "display" || payload.resolution !== "fit"))) {
+      fail(CODES.invalidArgs, "Only a display can fit the viewer. Presets and open require a private desktop.");
     }
+    const size = parseMachineDesktopStartSize(payload);
     const id = newSessionId();
     if (!SESSION_ID_RE.test(id) || sessions.has(id)) fail(CODES.invalidArgs, "Could not make a session id.");
     const at = now();
@@ -507,7 +511,10 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     sessions.set(id, session);
     ensureSweep();
     try {
-      recordPhysical(session, await backend.start({ id, target, viewerLabel: cleanLabel(payload.viewerLabel) }));
+      recordPhysical(session, await backend.start({
+        id, target, viewerLabel: cleanLabel(payload.viewerLabel),
+        ...(size.kind === "fit" ? { fit: size.size } : {}),
+      }));
       // The helper may have ended, or the host begun to shut down, while it answered.
       const endedEarly = session.endedWhileStarting;
       if (endedEarly || !backend.isLive(id) || !startStillCurrent(session)) {
@@ -650,7 +657,16 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
      * machine with no project can get past `setupRequired`. Other hosts need
      * a person at the computer (macOS grants, Windows' admin step) and refuse.
      */
-    async setup(_caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<unknown> {
+    async setup(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<unknown> {
+      if (payload.kind === "physical") {
+        requireNotShuttingDown();
+        requirePhysicalCaller(caller);
+        const permission = payload.permission;
+        if (payload.allowPrompt !== true || (permission !== "screenRecording" && permission !== "accessibility")) {
+          fail(CODES.invalidArgs, "Choose a screen permission to request on the Mac.");
+        }
+        return await physicalOf().requestPermission(permission);
+      }
       if (platform !== "linux") {
         fail(CODES.setupRequired, "This computer's desktop setup has to be done at the computer itself.");
       }
@@ -751,6 +767,23 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       const connectionId = sink.connectionId;
       const key = `${connectionId}\n${subscriptionId}`;
       const existing = session.subscriptions.get(key);
+      if (payload.localCursor !== undefined) {
+        if (!existing || session.kind !== "physical" || typeof payload.localCursor !== "boolean") {
+          fail(CODES.invalidArgs, "Cursor updates need an active screen subscription.");
+        }
+        const holder = machineDesktopHolderId(caller, payload.controllerId);
+        requireControl(session, holder);
+        await physicalOf().setLocalCursor(session.id, subscriptionId, sink, holder, payload.localCursor);
+      }
+      if (payload.systemAudioEnabled !== undefined) {
+        // Change only an existing viewer on this connection. Never create a
+        // subscription from a late unmute after the viewer has gone away.
+        if (!existing || session.kind !== "physical" || typeof payload.systemAudioEnabled !== "boolean") {
+          fail(CODES.invalidArgs, "Mac audio needs an active display subscription.");
+        }
+        const enabled = await physicalOf().setAudio(session.id, subscriptionId, sink, payload.systemAudioEnabled);
+        existing.result.systemAudioEnabled = enabled;
+      }
       if (existing) return { ...existing.result, sessionId: session.id };
       if (startingViewers.has(key) || liveSessions().some((candidate) => candidate.subscriptions.has(key))) {
         fail(CODES.invalidArgs, "This screen subscription is already in use.");
@@ -769,6 +802,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
           connectionId,
           ...(viewerLabel ? { viewerLabel } : {}),
           ...(payload.acknowledgements === true ? { acknowledgements: true } : {}),
+          highRefresh: session.kind === "physical" && payload.highRefresh === true,
           sink: {
             ...sink,
             sendEnded: (endedPayload) => {
@@ -781,6 +815,11 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
         if (sessions.get(session.id) !== session || session.state !== "running") {
           stream.unsubscribe(subscriptionId, connectionId);
           fail(CODES.sessionNotFound, "That desktop has ended.");
+        }
+        if (session.kind === "physical") {
+          if (physicalOf().audioAvailable(session.id)) result.systemAudioAvailable = true;
+          if (physicalOf().canSetCursor(session.id)) result.canSetCursor = true;
+          result.orderedInput = true;
         }
         // A cancelled fan-out still resolves with its original start result.
         if (!pending.cancelled) {
@@ -880,7 +919,13 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
         silent: true,
       };
       touch(session);
-      if (session.kind === "physical") return await physicalOf().input(kind as MachineDesktopInputKind, args);
+      if (session.kind === "physical") {
+        const start = performance.now();
+        const result = await physicalOf().input(kind as MachineDesktopInputKind, args);
+        return payload.timing === true && isRecord(result)
+          ? { ...result, hostInputMs: performance.now() - start, hostFinishedMs: performance.now() }
+          : result;
+      }
       const service = await ensureSeat();
       switch (kind as MachineDesktopInputKind) {
         case "move": return await service.move(args as unknown as Parameters<MachineDesktopSeat["move"]>[0]);

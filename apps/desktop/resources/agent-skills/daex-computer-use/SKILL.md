@@ -11,7 +11,7 @@ Use CLI, APIs or tests when they establish the result. For visible behavior, use
 - For Electron use **daex-app-control**. Use a lane screen if the app refuses debugging. Open a specific browser there only on request.
 - For iOS use **daex-apple** and `apple plan preview --ask`. For Expo use **daex-expo** and `expo plan preview --ask`. For Android use **daex-android** and its lane emulator. Never open Simulator.app or run a raw emulator.
 - A Scout whose person asks for help on the screen in front of them uses Screen control (`daex screen-control`, alias `daex copilot`). Read `references/copilot.md` first. No other chat can.
-- For other native UI use the lane's `screen`. Respect the chat's lane and machine. If hardware is missing, check `daex machines list --projects --text` and `daex devices --text`. Ask once naming the machine and why before `--machine`. If none fits, read **daex-cloud** and ask with the cost first. See `references/other-machines.md`.
+- For other native UI use the lane's `screen`. Respect the chat's lane and machine. Before acting across machines (or when hardware/permissions are unclear), run read-only `daex machines list --capabilities --text` or `daex devices --kind screen --text` (or `daex devices --text` / `--json`) to check per-machine screen viewing, input/control and desktop streaming for agent lane vs personal screen without prompting, waking or starting anything. Treat `unknown` honestly (do not guess). Ask once naming the machine and why before `--machine`. If none fits, read **daex-cloud** and ask with the cost first. See `references/other-machines.md`.
 
 ## Private desktop
 
