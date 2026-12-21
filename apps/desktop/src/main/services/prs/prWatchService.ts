@@ -39,11 +39,12 @@ const PR_WATCH_DELIVERY_FAILURE_LOG_EVERY = 5;
  */
 const PR_WATCH_REST_DEADLINE_FAILURE_LIMIT = 10;
 /**
- * How long passes GitHub does not answer in full (it is down, or its limit is
- * spent) keep that computer awake for the next one. A long outage must not run
- * up its hours.
+ * How long an idle chat's watch waits for passes GitHub does not answer in full
+ * (it is down, its limit is spent, or this sign-in may not read a part). After
+ * that a resting computer stops staying awake for it, since a long outage must
+ * not run up its hours, and Ship and inline comments go by what was read.
  */
-const PR_WATCH_REST_INCOMPLETE_LIMIT_MS = 10 * 60_000;
+const PR_WATCH_INCOMPLETE_LIMIT_MS = 10 * 60_000;
 
 /** Maximum number of active watches evaluated concurrently per tick. */
 const PR_WATCH_CONCURRENCY = 3;
@@ -164,6 +165,9 @@ type WatchMemory = {
   /** Since when GitHub left every pass with the chat idle incomplete; null after a full one. */
   incompleteSinceMs: number | null;
 };
+
+const waitedOutAt = (mem: WatchMemory | undefined, nowMs: number): boolean =>
+  mem?.incompleteSinceMs != null && nowMs - mem.incompleteSinceMs >= PR_WATCH_INCOMPLETE_LIMIT_MS;
 
 /**
  * A chat is "mid-turn" while its live turn is running. Liveness that cannot be
@@ -385,13 +389,15 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
   /**
    * Marks the inline comments this pass could tell with their thread's state.
    * GitHub's comment list does not carry it, so it is read only when such a
-   * comment exists. A failed read leaves them unmarked: told rather than lost.
+   * comment exists. After a failed read they wait, until `waitedOut`: then they
+   * are told rather than lost.
    */
   const readThreadStates = async (
     record: PrChatWatchRecord,
     prId: string,
     remarks: PrWatchRemark[] | null,
     ignored: ReadonlySet<string>,
+    waitedOut: boolean,
   ): Promise<void> => {
     const heldIds = new Set(record.state.held.flatMap((change) =>
       change.kind === "remarks" ? change.remarks.map((remark) => remark.id) : []));
@@ -408,6 +414,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         remark.isOutdated = thread.isOutdated;
       }
     } catch (error) {
+      for (const remark of tellable) remark.threadUnread = !waitedOut;
       logger.debug("prs.watch_thread_state_read_failed", { prId, error: getErrorMessage(error) });
     }
   };
@@ -544,7 +551,8 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       if (inlineDigests[remark.id] === digest) ignored.add(remark.id);
       inlineDigests[remark.id] = digest;
     }
-    await readThreadStates(record, pr.id, remarks, ignored);
+    const waitedOut = waitedOutAt(mem, nowMs);
+    await readThreadStates(record, pr.id, remarks, ignored, waitedOut);
     const botSummaryDigests: Record<string, string> = {};
     if (headSha && comments !== null) {
       for (const remark of remarks ?? []) {
@@ -562,6 +570,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       pr: current,
       checks,
       checksComplete: headChecks?.complete,
+      waitedOut,
       remarks,
       ignoredRemarkIds: ignored,
       remarksComplete,
@@ -883,25 +892,24 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         if (!pr) continue;
         const mem = memory.get(record.id);
         if ((mem?.deliveryFailures ?? 0) >= PR_WATCH_REST_DEADLINE_FAILURE_LIMIT) continue;
-        const incompleteForMs = mem?.incompleteSinceMs == null ? null : nowMs - mem.incompleteSinceMs;
-        const waitOver = incompleteForMs !== null && incompleteForMs >= PR_WATCH_REST_INCOMPLETE_LIMIT_MS;
+        const waitedOut = waitedOutAt(mem, nowMs);
         // A `gh:` PR no read has answered for yet: try again next tick.
         if (isUnmappedPrId(record.prId) && !unmappedPrs.has(record.prId)) {
-          if (!waitOver && (minAt == null || retryAt >= minAt)) soonest = soonest === null ? retryAt : Math.min(soonest, retryAt);
+          if (!waitedOut && (minAt == null || retryAt >= minAt)) soonest = soonest === null ? retryAt : Math.min(soonest, retryAt);
           continue;
         }
         let at: number | null;
         if (pr.state === "merged" || pr.state === "closed") {
           // Still live on a merged or closed PR: its last wake has not been delivered.
           at = retryAt;
-        } else if (!waitOver && pr.headSha && pr.headSha !== record.state.headSha && pr.headSha !== mem?.lastHeadSha) {
+        } else if (!waitedOut && pr.headSha && pr.headSha !== record.state.headSha && pr.headSha !== mem?.lastHeadSha) {
           at = retryAt;
-        } else if (incompleteForMs !== null && !waitOver) {
+        } else if (mem?.incompleteSinceMs != null && !waitedOut) {
           // The next pass may have news once GitHub answers. The account server doesn't know of it.
           at = retryAt;
         } else {
           // Past the wait, a deadline already missed gives no more time.
-          at = prWatchStateDeadlineAt(record, pr, nowMs, waitOver ? Math.max(minAt ?? nowMs, nowMs) : minAt);
+          at = prWatchStateDeadlineAt(record, pr, nowMs, waitedOut ? Math.max(minAt ?? nowMs, nowMs) : minAt);
         }
         if (at !== null && (minAt == null || at >= minAt) && (soonest === null || at < soonest)) soonest = at;
       }

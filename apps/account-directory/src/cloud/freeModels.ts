@@ -717,11 +717,13 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     // Counted, as a call Gravity's capacity refused is: the 429 OpenCode waits out, as that one's.
     if (minuteFull) return (await fallbackAfterGravity("busy")) ?? busy();
     const failed = gravityFailed(refused);
+    const passes = clearsByItself(refused);
+    const reported = { status: refused.status, code: refused.code || `http_${refused.status}` };
+    // Before the fallback's own wait: an answer Gravity gives another chat meanwhile must end the streak.
+    if (passes) await keep(noteGravityFailure(env, "cloud.free_models.gravity_refused", reported, refused.status >= 500, Date.now()));
     const answer = failed || atCapacity(refused) ? await fallbackAfterGravity(failed ? "failed" : "busy") : null;
     // The fallback took the call, and DAEX pays for it: the owner still hears what is wrong at Gravity.
-    const reported = { status: refused.status, code: refused.code || `http_${refused.status}`, fallback: answer?.ok ?? false };
-    if (failed && clearsByItself(refused)) await keep(noteGravityFailure(env, "cloud.free_models.gravity_refused", reported, refused.status >= 500, Date.now()));
-    else if (failed && answer && !isUncovered(refused)) reportCloudFailure("cloud.free_models.gravity_refused", reported);
+    if (failed && !passes && answer && !isUncovered(refused)) reportCloudFailure("cloud.free_models.gravity_refused", { ...reported, fallback: answer.ok });
     if (answer) return answer;
     return upstreamRefusal(refused, model, refuse, note, "gravity", fallbackEnabled);
   }

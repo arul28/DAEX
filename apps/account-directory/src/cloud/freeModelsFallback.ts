@@ -143,7 +143,7 @@ export async function gravityPaused(env: GravityEnv, now: number): Promise<boole
 export async function noteGravityFailure(env: GravityEnv, event: string, meta: Record<string, unknown>, down: boolean, now: number): Promise<void> {
   logCloud(event, meta);
   const [streak] = await Promise.all([
-    down ? countInSettings(env, GRAVITY_STREAK, now, { startOverAfterMs: GRAVITY_FAILURE_WINDOW_MS, from: "last" }) : 0,
+    down ? countInSettings(env, GRAVITY_STREAK, now, GRAVITY_FAILURE_WINDOW_MS) : 0,
     reportOutage(env, event, { ...meta, provider: "gravity" }, now, { key: "free_models_gravity", windowMs: GRAVITY_FAILURE_WINDOW_MS }),
   ]);
   if (streak >= GRAVITY_PAUSE_AFTER) logCloud("cloud.free_models.gravity_paused", { streak, seconds: GRAVITY_PAUSE_MS / 1000 });

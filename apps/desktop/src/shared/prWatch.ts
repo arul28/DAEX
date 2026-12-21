@@ -75,9 +75,11 @@ export type PrWatchRemark = {
   kind: "comment" | "review" | "review_comment";
   /** Set on a submitted review. */
   reviewState?: "approved" | "changes_requested" | "commented" | "dismissed" | "pending" | null;
-  /** The inline comment's thread, as last read. Absent when it was not read: treated as open. */
+  /** The inline comment's thread, as last read. Absent when no thread names the comment: treated as open. */
   isResolved?: boolean;
   isOutdated?: boolean;
+  /** GitHub did not give the threads this pass, so it may be resolved: it waits for a pass that knows. */
+  threadUnread?: boolean;
 };
 
 /**
@@ -293,7 +295,7 @@ type PrWatchCurrent = {
   remarks: PrWatchRemark[] | null;
 };
 
-/** Whether a remark still asks for something. A thread that was not read counts as open. */
+/** Whether a remark still asks for something, as far as this pass knows. */
 function isOpenRemark(remark: PrWatchRemark): boolean {
   if (remark.isResolved) return false;
   // A push also moves the code under a person's unanswered comment, and that
@@ -318,7 +320,7 @@ function recheckRemarks(
   for (const held of waiting) {
     const remark = latest.get(held.id) ?? (held.kind === "review" ? held : null);
     if (remark) {
-      if (isOpenRemark(remark)) open.push(remark);
+      if (isOpenRemark(remark)) (remark.threadUnread ? unread : open).push(remark);
     } else if (!complete) {
       unread.push(held);
     }
@@ -475,6 +477,8 @@ export function evaluatePrWatch(args: {
   checks: PrCheck[] | null;
   /** False when `checks` is only part of the list. */
   checksComplete?: boolean;
+  /** GitHub has given only part of it for so long that it may never give the rest: Ship goes by what it has. */
+  waitedOut?: boolean;
   remarks: PrWatchRemark[] | null;
   ignoredRemarkIds?: ReadonlySet<string>;
   /**
@@ -629,6 +633,7 @@ export function evaluatePrWatch(args: {
     // No checks yet right after a push means CI has not registered, not that
     // it finished; a repo with no CI at all is released by the grace.
     const checksTerminal = args.checks !== null
+      && (checksComplete || args.waitedOut === true)
       && (args.checks.length > 0 || graceOver)
       && args.checks.every((check) => check.status === "completed");
     // A conflict blocks CI from ever settling, so it never waits.
@@ -640,8 +645,9 @@ export function evaluatePrWatch(args: {
     const waitable = due.filter((change) => change.kind !== "no_checks");
     // Ship tells the checks and the comments together. "Checks passed" while the
     // comments could not be read would look ready to merge.
+    const remarksRead = args.remarks !== null && !unverified.some((change) => change.kind === "remarks");
     const release = waitable.length > 0
-      && (urgent || (checksTerminal && args.remarks !== null && (botsHeard || graceOver)));
+      && (urgent || (checksTerminal && remarksRead && (botsHeard || graceOver)));
     if (release) {
       changes = due;
       held = unverified;

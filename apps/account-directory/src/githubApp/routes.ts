@@ -569,12 +569,13 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     }
   }
   if (isExchangeLimited(exchanged)) {
-    const parked = await parkForRetry(rt, row, exchanged.retryAfterSec ?? EXCHANGE_DEFAULT_WAIT_SEC);
+    // A park that can't be saved ends the sign-in like any other failure, never leaves it half claimed.
+    const parked = await parkForRetry(rt, row, exchanged.retryAfterSec ?? EXCHANGE_DEFAULT_WAIT_SEC).catch(() => null);
     if (parked) {
       logGithubApp({ event: "github_app.sign_in_waits_for_github", userId: row.user_id, client: row.client_kind, attempts: exchangeAttempts, status: exchanged.status, retryAfterSec: exchanged.retryAfterSec ?? undefined, connectMode });
       // Most people get through on "Try again". Many sign-ins waiting means GitHub limits them all, so each counts once.
       // The page is ready, so a count that can't be written never costs the person their sign-in.
-      const waitedBefore = await overLimit(rt.db, row.id, "exchange_wait", 1, GITHUB_APP_SIGN_IN_TTL_MS, Date.now()).catch(() => 1);
+      const waitedBefore = await overLimit(rt.db, row.id, "exchange_wait", 1, GITHUB_APP_SIGN_IN_TTL_MS, row.expires_at).catch(() => 1);
       if (!waitedBefore) await reportOutage(env, "github_app.sign_in_waits_for_github", { code: `http_${exchanged.status}`, provider: "github" }, Date.now(), { key: "github_sign_in_wait", windowMs: EXCHANGE_WAITS_WINDOW_MS, area: "github_app" });
       return parked;
     }
@@ -664,12 +665,13 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
  * GitHub asked for a longer wait: the sign-in goes back to `pending`, so the
  * same address (its state and GitHub's unused code) finishes it once the
  * person tries again, and a polling client still reads `pending`. Null when a
- * retry can't work (the code would run out first, or too many tries): the
- * caller ends the sign-in.
+ * retry can't work (the code or the sign-in would run out first, or too many
+ * tries): the caller ends the sign-in. Tries are counted at the sign-in's own
+ * end time, so a clock hour passing doesn't start the count over.
  */
 async function parkForRetry(rt: GithubAppRuntime, row: SignInRow, retryAfterSec: number): Promise<Response | null> {
-  if (retryAfterSec > EXCHANGE_LONGEST_WAIT_SEC) return null;
-  if (await overLimit(rt.db, row.id, "exchange_retry", EXCHANGE_PARK_LIMIT, GITHUB_APP_SIGN_IN_TTL_MS, Date.now())) return null;
+  if (retryAfterSec > EXCHANGE_LONGEST_WAIT_SEC || Date.now() + retryAfterSec * 1_000 >= row.expires_at) return null;
+  if (await overLimit(rt.db, row.id, "exchange_retry", EXCHANGE_PARK_LIMIT, GITHUB_APP_SIGN_IN_TTL_MS, row.expires_at)) return null;
   const parked = await rt.db.prepare("update github_app_sign_ins set status = 'pending' where id = ? and status = 'exchanging'").bind(row.id).run();
   return (parked.meta?.changes ?? 0) === 1 ? githubBusyRetryPage(Math.max(1, retryAfterSec)) : null;
 }

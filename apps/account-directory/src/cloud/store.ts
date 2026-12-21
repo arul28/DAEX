@@ -641,13 +641,30 @@ export async function reportOutage(
   how: { key: string; windowMs: number; area?: string },
 ): Promise<void> {
   try {
-    const failures = await countInSettings(env, `${how.key}_failures`, now, { startOverAfterMs: how.windowMs, from: "first" });
+    const failures = await recentFailures(env, `${how.key}_failures`, now, how.windowMs);
     if (failures < OUTAGE_FAILURES || !(await claimEvery(env, `${how.key}_alert_at`, OUTAGE_ALERT_EVERY_MS, now))) return;
     sendCloudFailure(event, meta, how.area, { failures, windowMinutes: how.windowMs / 60_000 });
   } catch {
     // A count that can't be saved must not hide the outage.
     reportCloudFailure(event, meta, how.area);
   }
+}
+
+/**
+ * Adds a failure to the times saved under `key`, in one atomic write, and
+ * returns how many of the last `OUTAGE_FAILURES` are within `windowMs`.
+ */
+async function recentFailures(env: CloudDb, key: string, now: number, windowMs: number): Promise<number> {
+  const row = await env.DB.prepare(`
+    insert into cloud_settings (key, value, updated_at) values (?1, json_array(?2), ?2)
+    on conflict (key) do update set updated_at = excluded.updated_at, value = (
+      select json_group_array(at) from (
+        select value as at from json_each(json_insert(cloud_settings.value, '$[#]', ?2)) where value > ?3 order by value desc limit ?4
+      )
+    )
+    returning json_array_length(value) as failures
+  `).bind(key, now, now - windowMs, OUTAGE_FAILURES).first<{ failures: number }>();
+  return Number(row?.failures ?? 1);
 }
 
 /** Failed ticks in a row before an outage the provider ends by itself reaches Sentry. */
@@ -682,7 +699,7 @@ export async function readForTick<T>(env: CloudDb, event: string, now: number, r
       return null;
     }
     // A count that can't be saved must not hide the outage.
-    const failedTicks = await countInSettings(env, streakKey, now, { startOverAfterMs: FAILURE_STREAK_GAP_MS, from: "last" })
+    const failedTicks = await countInSettings(env, streakKey, now, FAILURE_STREAK_GAP_MS)
       .catch(() => TRANSIENT_FAILURE_ALERT_TICKS);
     if (failedTicks < TRANSIENT_FAILURE_ALERT_TICKS) logCloud(event, { ...meta, failedTicks });
     else reportCloudFailure(event, { ...meta, failedTicks });
@@ -769,18 +786,17 @@ export async function writeSetting(env: CloudEnv, key: string, value: string, no
 
 /**
  * Counts one more under `key` in one atomic write, so counts from several
- * isolates add up. Returns the count with this one. It starts over at 1 once
- * `startOverAfterMs` passed `from` the `last` count (a streak) or the `first`
- * one (a window).
+ * isolates add up. Returns the count with this one: 1 again once
+ * `startOverAfterMs` passed since the last one.
  */
-export async function countInSettings(env: CloudDb, key: string, now: number, how: { startOverAfterMs: number; from: "last" | "first" }): Promise<number> {
+export async function countInSettings(env: CloudDb, key: string, now: number, startOverAfterMs: number): Promise<number> {
   const row = await env.DB.prepare(`
     insert into cloud_settings (key, value, updated_at) values (?1, '1', ?2)
     on conflict (key) do update set
       value = case when cloud_settings.updated_at <= ?3 then '1' else cast(cast(cloud_settings.value as integer) + 1 as text) end,
-      updated_at = case when cloud_settings.updated_at <= ?3 or ?4 = 'last' then ?2 else cloud_settings.updated_at end
+      updated_at = ?2
     returning value
-  `).bind(key, now, now - how.startOverAfterMs, how.from).first<{ value: string }>();
+  `).bind(key, now, now - startOverAfterMs).first<{ value: string }>();
   return Number(row?.value ?? 1);
 }
 

@@ -12633,7 +12633,17 @@ export function createPrService({
   const getHeadChecks = async (prId: string): Promise<PrHeadChecks> => {
     const { row, coords } = await resolveReadPrTarget(prId);
     const read = await getHeadChecksByCoords(coords);
-    if (row) upsertSnapshotRow({ prId: row.id, checks: read.checks });
+    if (row) {
+      upsertSnapshotRow({ prId: row.id, checks: read.checks });
+      // REST could not refresh the row's verdict, and it is about another commit.
+      // `pr_get_checks` shows the two side by side: an old "passing" must not stand beside a new push.
+      if (read.source === "graphql" && read.headSha && row.head_sha && read.headSha !== row.head_sha) {
+        db.run(
+          "update pull_requests set checks_status = 'pending', checks_reason = null, checks_missing_required = null, head_sha = ? where id = ? and project_id = ? and head_sha = ?",
+          [read.headSha, row.id, projectId, row.head_sha],
+        );
+      }
+    }
     return read;
   };
 
