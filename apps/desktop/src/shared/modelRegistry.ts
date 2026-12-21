@@ -518,19 +518,20 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     isCliWrapped: true,
     inputPricePer1M: 8,
     outputPricePer1M: 40,
+    cacheReadPricePer1M: 0.2,
     costTier: "very_high",
   },
   {
-    id: "anthropic/claude-opus-5-5",
+    id: "anthropic/claude-opus-5-6",
     shortId: "opus",
     aliases: [
       "opus",
-      "opus-5.5",
-      "opus-5-5",
-      "claude-opus-5-5",
-      "anthropic/claude-opus-5-5-api",
+      "opus-5.6",
+      "opus-5-6",
+      "claude-opus-5-6",
+      "anthropic/claude-opus-5-6-api",
     ],
-    displayName: "Claude Opus 5.5",
+    displayName: "Claude Opus 5.6",
     family: "anthropic",
     authTypes: ["cli-subscription"],
     contextWindow: 1_000_000,
@@ -538,37 +539,40 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     capabilities: ALL_CAPS,
     reasoningTiers: ["low", "medium", "high", "xhigh", "max", "ultracode"],
     defaultReasoningEffort: "medium",
-    serviceTiers: ["fast"],
+    // No fast tier: Opus 5.6 runs fast only on Google Cloud, and Claude Code
+    // 2.1.354 drops `speed: "fast"` for it everywhere else, so a Fast toggle
+    // would show on while the chat runs and bills at standard speed.
     color: "#D97706",
     providerRoute: "claude-cli",
-    providerModelId: "claude-opus-5-5",
+    providerModelId: "claude-opus-5-6",
     cliCommand: "claude",
     isCliWrapped: true,
     inputPricePer1M: 4,
     outputPricePer1M: 20,
+    cacheReadPricePer1M: 0.2,
     costTier: "very_high",
   },
   {
-    id: "anthropic/claude-sonnet-5-5",
+    id: "anthropic/claude-sonnet-5-6",
     shortId: "sonnet",
     aliases: [
       "sonnet",
-      "sonnet-5.5",
-      "sonnet-5-5",
-      "claude-sonnet-5-5",
-      "anthropic/claude-sonnet-5-5-api",
+      "sonnet-5.6",
+      "sonnet-5-6",
+      "claude-sonnet-5-6",
+      "anthropic/claude-sonnet-5-6-api",
     ],
-    displayName: "Claude Sonnet 5.5",
+    displayName: "Claude Sonnet 5.6",
     family: "anthropic",
     authTypes: ["cli-subscription"],
     contextWindow: 1_000_000,
     maxOutputTokens: 128_000,
     capabilities: ALL_CAPS,
     reasoningTiers: ["low", "medium", "high", "xhigh", "max", "ultracode"],
-    defaultReasoningEffort: "high",
+    defaultReasoningEffort: "medium",
     color: "#8B5CF6",
     providerRoute: "claude-cli",
-    providerModelId: "claude-sonnet-5-5",
+    providerModelId: "claude-sonnet-5-6",
     cliCommand: "claude",
     isCliWrapped: true,
     inputPricePer1M: 2,
@@ -644,7 +648,65 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     isCliWrapped: true,
     inputPricePer1M: 10,
     outputPricePer1M: 50,
+    cacheReadPricePer1M: 0.25,
     costTier: "very_high",
+  },
+  {
+    id: "anthropic/claude-opus-5-5",
+    shortId: "opus-5-5",
+    aliases: [
+      "opus-5.5",
+      "opus-5-5",
+      "claude-opus-5-5",
+      "anthropic/claude-opus-5-5-api",
+    ],
+    displayName: "Claude Opus 5.5",
+    successorId: "anthropic/claude-opus-5-6",
+    family: "anthropic",
+    authTypes: ["cli-subscription"],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    capabilities: ALL_CAPS,
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max", "ultracode"],
+    defaultReasoningEffort: "medium",
+    serviceTiers: ["fast"],
+    color: "#D97706",
+    providerRoute: "claude-cli",
+    providerModelId: "claude-opus-5-5",
+    cliCommand: "claude",
+    isCliWrapped: true,
+    inputPricePer1M: 4,
+    outputPricePer1M: 20,
+    cacheReadPricePer1M: 0.2,
+    costTier: "very_high",
+  },
+  {
+    id: "anthropic/claude-sonnet-5-5",
+    shortId: "sonnet-5-5",
+    aliases: [
+      "sonnet-5.5",
+      "sonnet-5-5",
+      "claude-sonnet-5-5",
+      "anthropic/claude-sonnet-5-5-api",
+    ],
+    displayName: "Claude Sonnet 5.5",
+    successorId: "anthropic/claude-sonnet-5-6",
+    family: "anthropic",
+    authTypes: ["cli-subscription"],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    capabilities: ALL_CAPS,
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max", "ultracode"],
+    defaultReasoningEffort: "high",
+    color: "#8B5CF6",
+    providerRoute: "claude-cli",
+    providerModelId: "claude-sonnet-5-5",
+    cliCommand: "claude",
+    isCliWrapped: true,
+    inputPricePer1M: 2,
+    outputPricePer1M: 10,
+    cacheReadPricePer1M: 0.1,
+    costTier: "medium",
   },
   {
     id: "anthropic/claude-sonnet-5",
@@ -2304,10 +2366,26 @@ export function normalizeAnthropicRuntimeAlias(modelId: string): {
     };
   }
   if (
+    normalized === "claude-sonnet-5-6"
+    || normalized === "sonnet-5.6"
+    || normalized === "sonnet-5-6"
+    || normalized === "sonnet"
+  ) {
+    return {
+      modelId: "claude-sonnet-5-6",
+      displayName: "Claude Sonnet 5.6",
+      contextWindow: 1_000_000,
+      maxOutputTokens: 128_000,
+      capabilities: ALL_CAPS,
+      reasoningTiers: ["low", "medium", "high", "xhigh", "max"],
+      defaultReasoningEffort: "medium",
+      wasAlias: normalized !== "claude-sonnet-5-6",
+    };
+  }
+  if (
     normalized === "claude-sonnet-5-5"
     || normalized === "sonnet-5.5"
     || normalized === "sonnet-5-5"
-    || normalized === "sonnet"
   ) {
     return {
       modelId: "claude-sonnet-5-5",
@@ -2354,10 +2432,26 @@ export function normalizeAnthropicRuntimeAlias(modelId: string): {
     };
   }
   if (
+    normalized === "claude-opus-5-6"
+    || normalized === "opus-5.6"
+    || normalized === "opus-5-6"
+    || normalized === "opus"
+  ) {
+    return {
+      modelId: "claude-opus-5-6",
+      displayName: "Claude Opus 5.6",
+      contextWindow: 1_000_000,
+      maxOutputTokens: 128_000,
+      capabilities: ALL_CAPS,
+      reasoningTiers: ["low", "medium", "high", "xhigh", "max"],
+      defaultReasoningEffort: "medium",
+      wasAlias: normalized !== "claude-opus-5-6",
+    };
+  }
+  if (
     normalized === "claude-opus-5-5"
     || normalized === "opus-5.5"
     || normalized === "opus-5-5"
-    || normalized === "opus"
   ) {
     return {
       modelId: "claude-opus-5-5",

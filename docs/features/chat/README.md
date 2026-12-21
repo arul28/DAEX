@@ -1160,7 +1160,7 @@ maximum context; the running thread's reported limit is authoritative. See
 
 ### Claude Agent SDK pipeline
 
-- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.346 in
+- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.354 in
   `apps/desktop/package.json` and `apps/ade-cli/package.json`). Each chat owns a
   `ClaudeQuery` fed by a `ClaudeInputPump` (`claudeInputPump.ts`) into
   `query.streamInput`; warmup uses `startup()`.
@@ -2582,6 +2582,15 @@ When Claude Code retries a refused turn on its fallback model with session scope
 (`session_meta_updated`).
 `scope: "local"` changes nothing; presets and stored credentials keep their
 model.
+
+A chat on a 5.6 model starts its query with the 5.5 model it replaced as
+`fallbackModel` (`claudeReplacedModelFallback`), for accounts that can't run 5.6
+(zero data retention without the 30-day setting). Claude Code answers on 5.5 and
+sends `system/model_fallback`; DAEX shows a warning and, for `trigger:
+"last_resort"`, follows the fallback the same way and moves the live query onto
+it. Changing the model mid-chat to one that needs a different fallback restarts
+the query (now when idle, else after the turn), so Sonnet 5.6 never falls back
+to Opus 5.5.
 
 ### Title refinement
 

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-11T16:30:00Z",
+  "updatedAt": "2026-12-21T20:45:00Z",
   "defaults": {
     "free": [
       {
@@ -9,11 +9,17 @@
     ],
     "app": [
       {
+        "model": "anthropic/claude-opus-5-6"
+      },
+      {
         "model": "anthropic/claude-opus-5-5"
       }
     ],
     "providers": {
       "claude": [
+        {
+          "model": "anthropic/claude-opus-5-6"
+        },
         {
           "model": "anthropic/claude-opus-5-5"
         }

@@ -3,8 +3,10 @@ import { getModelById } from "./modelRegistry";
 export type ClaudeCliModelAlias =
   | "claude-fable-5-2"
   | "claude-fable-5-1"
+  | "claude-opus-5-6"
   | "claude-opus-5-5"
   | "claude-opus-5"
+  | "claude-sonnet-5-6"
   | "claude-sonnet-5-5"
   | "claude-sonnet-5"
   | "claude-haiku-5-5";
@@ -24,7 +26,12 @@ export const CLAUDE_CLI_MODEL_ALIAS_MAP: Readonly<Record<string, ClaudeCliModelA
   "claude-fable-5": "claude-fable-5-1",
   "anthropic/claude-fable-5": "claude-fable-5-1",
   "anthropic/claude-fable-5-api": "claude-fable-5-1",
-  opus: "claude-opus-5-5",
+  opus: "claude-opus-5-6",
+  "opus-5.6": "claude-opus-5-6",
+  "opus-5-6": "claude-opus-5-6",
+  "claude-opus-5-6": "claude-opus-5-6",
+  "anthropic/claude-opus-5-6": "claude-opus-5-6",
+  "anthropic/claude-opus-5-6-api": "claude-opus-5-6",
   "opus-5.5": "claude-opus-5-5",
   "opus-5-5": "claude-opus-5-5",
   "claude-opus-5-5": "claude-opus-5-5",
@@ -57,7 +64,12 @@ export const CLAUDE_CLI_MODEL_ALIAS_MAP: Readonly<Record<string, ClaudeCliModelA
   "claude-opus-4-7[1m]": "claude-opus-5",
   "claude-opus-4-7-1m": "claude-opus-5",
   "anthropic/claude-opus-4-7-1m": "claude-opus-5",
-  sonnet: "claude-sonnet-5-5",
+  sonnet: "claude-sonnet-5-6",
+  "sonnet-5.6": "claude-sonnet-5-6",
+  "sonnet-5-6": "claude-sonnet-5-6",
+  "claude-sonnet-5-6": "claude-sonnet-5-6",
+  "anthropic/claude-sonnet-5-6": "claude-sonnet-5-6",
+  "anthropic/claude-sonnet-5-6-api": "claude-sonnet-5-6",
   "sonnet-5.5": "claude-sonnet-5-5",
   "sonnet-5-5": "claude-sonnet-5-5",
   "claude-sonnet-5-5": "claude-sonnet-5-5",
@@ -108,12 +120,20 @@ export function resolveClaudeCliModelAlias(
   if (/fable[\s._-]*5[._-]2/.test(normalized)) return "claude-fable-5-2";
   if (normalized.includes("fable")) return "claude-fable-5-1";
   // A generation-qualified Sonnet id resolves to the generation it names: only
-  // the unqualified `sonnet` and explicit 5.5 spellings take the newest row.
-  // Without this a dated Sonnet 5 id (`claude-sonnet-5-20260501`) would snap
-  // forward to 5.5 and run a different model than the caller asked for.
+  // the unqualified `sonnet` takes the newest row. Without this a dated
+  // Sonnet 5 id (`claude-sonnet-5-20260501`) would snap forward and run a
+  // different model than the caller asked for.
+  if (normalized.includes("sonnet-5-6") || normalized.includes("sonnet-5.6")) return "claude-sonnet-5-6";
   if (normalized.includes("sonnet-5-5") || normalized.includes("sonnet-5.5")) return "claude-sonnet-5-5";
   if (normalized.includes("sonnet-5")) return "claude-sonnet-5";
-  if (normalized.includes("sonnet")) return "claude-sonnet-5-5";
+  if (normalized.includes("sonnet")) return "claude-sonnet-5-6";
+  if (
+    normalized.includes("opus-5-6")
+    || normalized.includes("opus-5.6")
+    || normalized.includes("opus 5.6")
+  ) {
+    return "claude-opus-5-6";
+  }
   if (
     normalized.includes("opus-5-5")
     || normalized.includes("opus-5.5")
@@ -127,4 +147,19 @@ export function resolveClaudeCliModelAlias(
 
   // Preserve custom IDs for forward compatibility.
   return raw;
+}
+
+/**
+ * The model a 5.6 chat falls back to when its account cannot run 5.6: the
+ * 5.5 model it replaced. Passed to the Agent SDK as `fallbackModel`, so Claude
+ * Code answers on it, and says so, instead of failing every turn. Null for
+ * every other model: their chats fail as before.
+ */
+const CLAUDE_REPLACED_MODEL_FALLBACKS: Readonly<Record<string, ClaudeCliModelAlias>> = {
+  "claude-opus-5-6": "claude-opus-5-5",
+  "claude-sonnet-5-6": "claude-sonnet-5-5",
+};
+
+export function claudeReplacedModelFallback(cliModel: string | null | undefined): ClaudeCliModelAlias | null {
+  return CLAUDE_REPLACED_MODEL_FALLBACKS[String(cliModel ?? "").trim().toLowerCase()] ?? null;
 }

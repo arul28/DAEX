@@ -24478,8 +24478,9 @@ function AgentChatPaneContent({
       key={`${modelUpgrade.fromModelId}>${modelUpgrade.toModelId}`}
       upgrade={modelUpgrade}
       catalogScopeKey={composerModelCatalogScopeKey}
+      fastOn={fastMode}
     />
-  ) : null), [composerModelCatalogScopeKey, modelUpgrade]);
+  ) : null), [composerModelCatalogScopeKey, fastMode, modelUpgrade]);
   // The chat's fallback chain (`shared/chatFallbackChain.ts`). Read from the
   // session summary (kept live by `session_meta_updated`); the editor reads the
   // host's view only when it opens. Every call goes to the rendered chat's own

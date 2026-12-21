@@ -1556,6 +1556,7 @@ import { buildCodingAgentSystemPrompt } from "../ai/tools/systemPrompt";
 import { buildMacDesktopDirective } from "../ai/tools/macDesktopPrompt";
 import type { MacDesktopRuntimeService } from "../macDesktop/macDesktopService";
 import { resolveClaudeCliModel } from "../ai/claudeModelUtils";
+import { claudeReplacedModelFallback } from "../../../shared/claudeCliModels";
 import {
   isExecutablePath,
   resolveClaudeCodeExecutable,
@@ -2649,7 +2650,7 @@ function resolveClaudeAgentSdkVersion(): string {
   } catch {
     // The package metadata can be unavailable in partial development installs.
   }
-  return "0.3.287";
+  return "0.3.354";
 }
 
 const CLAUDE_AGENT_SDK_VERSION = resolveClaudeAgentSdkVersion();
@@ -4436,6 +4437,8 @@ type ClaudeRuntime = {
    */
   forkResumeSessionAt?: string | null;
   query: ClaudeQuery | null;
+  /** The `fallbackModel` the live or warm query started with (`claudeReplacedModelFallback`). */
+  queryFallbackModel?: string | null;
   /** Permission mode already applied to the live/warm Claude query (avoids redundant setPermissionMode stdio round-trips). */
   appliedPermissionMode: AgentChatClaudePermissionMode | null;
   inputPump: ClaudeInputPump | null;
@@ -43842,6 +43845,42 @@ export function createAgentChatService(args: {
             continue;
           }
 
+        // system:model_fallback — the query's `fallbackModel` answered because
+        // the model asked for failed. `last_resort` is an error that retrying
+        // won't fix (no access to a new model, e.g. data retention off), so the
+        // chat stays on the fallback instead of failing over again every turn.
+        if (msg.type === "system" && (msg as any).subtype === "model_fallback") {
+          const fallbackMsg = msg as any;
+          const label = (value: unknown, otherwise: string): string => {
+            if (typeof value !== "string" || !value.trim()) return otherwise;
+            const id = resolveClaudeCliModelIdFromRuntimeValue(value);
+            return (id ? getModelById(id)?.displayName : undefined) ?? value.trim();
+          };
+          const fallback = label(fallbackMsg.fallback_model, "an older model");
+          const original = label(fallbackMsg.original_model, "the selected model");
+          emitChatEvent(managed, {
+            type: "system_notice",
+            noticeKind: "warning",
+            severity: "warning",
+            status: "model_fallback",
+            message: `Claude switched to ${fallback} because ${original} isn't available.`,
+            detail: typeof fallbackMsg.content === "string" && fallbackMsg.content.trim() ? fallbackMsg.content.trim() : undefined,
+            turnId,
+          });
+          if (fallbackMsg.trigger === "last_resort" && typeof fallbackMsg.fallback_model === "string") {
+            const before = managed.session.modelId;
+            followClaudeRefusalFallbackModel(managed, fallbackMsg.fallback_model);
+            // Claude Code tries the first model again every turn; once the
+            // chat names the fallback, the query runs it from the start.
+            if (managed.session.modelId !== before && typeof runtime.query?.setModel === "function") {
+              void runtime.query.setModel(fallbackMsg.fallback_model).catch((err: unknown) => {
+                logger.warn("agent_chat.claude_set_model_failed", { sessionId: managed.session.id, error: String(err) });
+              });
+            }
+          }
+          continue;
+        }
+
         // system:informational — loop banners such as hook block feedback.
         if (msg.type === "system" && (msg as any).subtype === "informational") {
           const infoMsg = msg as any;
@@ -60376,7 +60415,7 @@ export function createAgentChatService(args: {
       // ADE renders MCP Apps. With this the CLI declares the
       // `io.modelcontextprotocol/ui` extension to each MCP server, so a server
       // that asks before it registers a tool with a page is told so. Read in
-      // the CLI (2.1.293, re-checked 2.1.332 — SDK 0.3.332), not documented:
+      // the CLI (2.1.293, re-checked 2.1.354 — SDK 0.3.354), not documented:
       // recheck on a bump. Without it apps still work for servers that do not
       // ask.
       CLAUDE_CODE_MCP_APPS_HOST: "1",
@@ -60384,7 +60423,7 @@ export function createAgentChatService(args: {
       // two minutes, and the agent is told when it finishes. Not for a chat an
       // automation created: its run ends at the first result and would miss the
       // answer. A run in a person's own bound chat says what is still going.
-      // Read in the CLI (2.1.319, re-checked 2.1.332), not documented: recheck on a bump.
+      // Read in the CLI (2.1.319, re-checked 2.1.354), not documented: recheck on a bump.
       ...(!lightweight && !managed.session.automationRunId ? { CLAUDE_AUTO_BACKGROUND_TASKS: "1" } : {}),
       // The person allowed full access as root on this machine
       // (`claudeRootFullAccess.ts`): Claude is told it runs in a sandbox.
@@ -60426,6 +60465,17 @@ export function createAgentChatService(args: {
     // argv delivery because its version is unknown.
     const claudePluginDelivery = claudePluginDeliveryForSource(claudeExecutable.source);
     const claudeDescriptor = resolveSessionModelDescriptor(managed.session);
+    // A preset states its model in the endpoint's own spelling — an
+    // OpenRouter id, a gateway's alias — so it must reach the harness
+    // unrewritten. `resolveClaudeCliModel` is ADE's substring alias table,
+    // which is right for ADE's catalog and would silently repoint a preset.
+    const claudeQueryModel = claudePresetPlan?.model?.trim()
+      || resolveClaudeCliModel(claudeDescriptor?.providerModelId ?? managed.session.model ?? defaultClaudeModel());
+    // Some accounts cannot run a 5.6 model (zero data retention without the
+    // 30-day setting, or Enterprise before an admin turns it on). Claude Code
+    // then answers on the 5.5 model it replaced and says so
+    // (`system:model_fallback`). A preset's endpoint names its own models.
+    const claudeQueryFallbackModel = claudePresetPlan ? null : claudeReplacedModelFallback(claudeQueryModel);
     const opts: ClaudeSDKOptions = {
       cwd: managed.laneWorktreePath,
       env: withDaexEnvAliases({ ...claudeEnv }),
@@ -60494,12 +60544,8 @@ export function createAgentChatService(args: {
       enableFileCheckpointing: true,
       skills: "all",
       maxBudgetUsd: chatConfig.sessionBudgetUsd ?? undefined,
-      // A preset states its model in the endpoint's own spelling — an
-      // OpenRouter id, a gateway's alias — so it must reach the harness
-      // unrewritten. `resolveClaudeCliModel` is ADE's substring alias table,
-      // which is right for ADE's catalog and would silently repoint a preset.
-      model: claudePresetPlan?.model?.trim()
-        || resolveClaudeCliModel(claudeDescriptor?.providerModelId ?? managed.session.model ?? defaultClaudeModel()),
+      model: claudeQueryModel,
+      ...(claudeQueryFallbackModel ? { fallbackModel: claudeQueryFallbackModel } : {}),
       spawnClaudeCodeProcess: (spawnOptions) => claudeSubprocessReaper.spawnClaudeCodeProcess(spawnOptions, {
         sessionId: managed.session.id,
         sdkSessionId: runtime.sdkSessionId,
@@ -61567,6 +61613,7 @@ export function createAgentChatService(args: {
     }
     assertCurrentStart(sessionQuery);
     runtime.query = sessionQuery;
+    if (!usedWarm) runtime.queryFallbackModel = options.fallbackModel ?? null;
     if (!usedWarm) {
       // A resumed Claude SDK session can retain the permission mode stored in
       // the prior session (and `setPermissionMode` is where stale-session or
@@ -62096,6 +62143,7 @@ export function createAgentChatService(args: {
           return;
         }
         runtime.warmQuery = warm;
+        runtime.queryFallbackModel = options.fallbackModel ?? null;
         runtime.appliedPermissionMode = options.resume
           ? null
           : (normalizePersistedClaudePermissionMode(options.permissionMode) ?? null);
@@ -101543,10 +101591,24 @@ export function createAgentChatService(args: {
 
       // If a query is alive and model changed, notify SDK.
       if (managed.runtime?.kind === "claude" && managed.runtime.query && modelId) {
+        const runtime = managed.runtime;
         const newCliModel = resolveClaudeCliModel(managed.session.model);
-        if (newCliModel && typeof managed.runtime.query.setModel === "function") {
+        // The query's backup model was picked for the model it started on.
+        // A model that needs another one (Sonnet 5.6 must not fall back to
+        // Opus 5.5, Fable not at all) restarts the query: now when idle,
+        // otherwise once the turn and its background work are done.
+        const fallbackStale = Boolean(newCliModel) && !managed.session.presetId?.trim()
+          && (claudeReplacedModelFallback(newCliModel) ?? null) !== (runtime.queryFallbackModel ?? null);
+        if (fallbackStale && !claudeQueryResetMustWait(runtime)) {
+          await resetClaudeQuerySession(managed, runtime, "session_reset");
+          prewarmClaudeQuery(managed);
+        } else if (newCliModel && typeof runtime.query?.setModel === "function") {
+          if (fallbackStale) {
+            if (!runtime.pendingSessionReset) runtime.pendingSessionResetClearSdkSessionId = false;
+            runtime.pendingSessionReset = true;
+          }
           try {
-            await managed.runtime.query.setModel(newCliModel);
+            await runtime.query.setModel(newCliModel);
           } catch (err) {
             logger.warn("agent_chat.claude_set_model_failed", { sessionId: managed.session.id, error: String(err) });
           }
