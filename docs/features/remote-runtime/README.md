@@ -396,10 +396,11 @@ directory; nothing re-pairs on its own. Account adoption keeps its own classifie
   [storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt).
 - **Recent freezes.** The toast says when the machine recovered and how long
   it paused. Desktop and web show the Cloud lane when the account's local
-  index matches the reporting machine. A restart or CPU overload keeps a
-  warning with details. An unexplained pause gets a brief information notice.
-  The Connection
-  Doctor keeps the last five of each machine from the past 24 hours in this
+  index matches the reporting machine. Web maps the reporting environment to
+  its account machine key. If either lookup arrives late, the visible notice
+  updates in place without extending its timer. A restart or CPU overload
+  keeps a warning with details. An unexplained pause gets a brief information
+  notice. The Connection Doctor keeps the last five freezes per machine from the past 24 hours in this
   window (`renderer/lib/hostStallToast.ts` `recordHostStall` /
   `recentHostStalls`) and lists them under **Recent freezes**, one row each:
   time · cause (`hostStallShortCause`: `CPU 21/8`, `restarted`, `folder wait`,
