@@ -137,7 +137,7 @@ struct SettingsIntegrationsPage: View {
         await loadRepoDiagnostics(force: true)
       }
     }
-    .confirmationDialog("Disconnect GitHub from \(Brand.name)?", isPresented: $confirmGitHubDisconnect, titleVisibility: .visible) {
+    .alert("Disconnect GitHub from \(Brand.name)?", isPresented: $confirmGitHubDisconnect) {
       Button("Disconnect", role: .destructive) {
         Task {
           githubDisconnecting = true
@@ -1625,10 +1625,11 @@ private struct SettingsComposioAccountCard: View {
         allowedRow(slug)
       }
       ADESettingsActionRow(title: "Disconnect account", destructive: true) { confirmsDisconnect = true }
-        .confirmationDialog("Disconnect \(title)?", isPresented: $confirmsDisconnect, titleVisibility: .visible) {
+        .alert("Disconnect \(title)?", isPresented: $confirmsDisconnect) {
           Button("Disconnect", role: .destructive) {
             Task { await store.disconnect(connectionId: account.id) }
           }
+          Button("Cancel", role: .cancel) {}
         } message: {
           Text("Agents lose access to this \(app.name) account.")
         }
@@ -1978,7 +1979,7 @@ struct SettingsAppStoreConnectCard: View {
         SettingsInlineNotice(message: appStoreMessage)
       }
     }
-    .confirmationDialog("\(disconnectTitle) from App Store Connect?", isPresented: $confirmAppStoreDisconnect, titleVisibility: .visible) {
+    .alert("\(disconnectTitle) from App Store Connect?", isPresented: $confirmAppStoreDisconnect) {
       Button(disconnectTitle, role: .destructive) { Task { await disconnectAppStore() } }
       Button("Cancel", role: .cancel) {}
     } message: {

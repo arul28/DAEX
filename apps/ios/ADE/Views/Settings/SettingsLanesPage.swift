@@ -991,7 +991,7 @@ private struct SettingsLaneTemplateEditorSheet: View {
           .disabled(!canSubmit)
         }
       }
-      .confirmationDialog("Delete “\(initial.name)”?", isPresented: $confirmDelete, titleVisibility: .visible) {
+      .alert("Delete “\(initial.name)”?", isPresented: $confirmDelete) {
         Button("Delete", role: .destructive) {
           saving = true
           Task {

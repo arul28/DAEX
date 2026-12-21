@@ -26,13 +26,14 @@ import {
   ACCOUNT_MACHINE_SHOW_AGAIN_LABEL,
   THIS_COMPUTER_REMOVE_CONFIRM,
   accountMachineDisplayName,
-  accountMachineForgetConfirmBody,
+  ACCOUNT_MACHINE_FORGET_CONFIRM_BODY,
   accountMachineForgetConfirmTitle,
   accountMachineForgottenToast,
-  accountMachineRemovalConfirmBody,
+  ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
   accountMachineRemoveConfirmTitle,
   accountMachineRemovedToast,
   accountMachineRowLabel,
+  accountMachineSpokenName,
   accountMachineShownAgainToast,
   forgottenAccountMachinesHeading,
   forgottenThisComputerNotice,
@@ -1639,9 +1640,9 @@ export function YourMacsCard({
       */}
       {pendingRemoval ? (
         <ConfirmSheet
-          title={accountMachineRemoveConfirmTitle(accountMachineRowLabel(pendingRemoval))}
+          title={accountMachineRemoveConfirmTitle(accountMachineSpokenName(pendingRemoval))}
           body={[
-            accountMachineRemovalConfirmBody(pendingRemoval),
+            ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
             pendingRemovalScoutWarning,
           ].filter(Boolean).join("\n\n")}
           confirmLabel={ACCOUNT_MACHINE_REMOVE_CONFIRM_LABEL}
@@ -1656,8 +1657,8 @@ export function YourMacsCard({
       ) : null}
       {pendingWipe ? (
         <ConfirmSheet
-          title={`Sign out and wipe ${accountMachineRowLabel(pendingWipe) ?? "Unnamed computer"}?`}
-          body={machineWipeConfirmBody(accountMachineRowLabel(pendingWipe) ?? "This computer")}
+          title={`Sign out and wipe ${accountMachineSpokenName(pendingWipe) ?? "Unnamed computer"}?`}
+          body={machineWipeConfirmBody(pendingWipe.online)}
           confirmLabel="Sign out and wipe"
           danger
           busy={removing}
@@ -1670,8 +1671,8 @@ export function YourMacsCard({
       ) : null}
       {pendingAccountForget ? (
         <ConfirmSheet
-          title={accountMachineForgetConfirmTitle(accountMachineRowLabel(pendingAccountForget))}
-          body={accountMachineForgetConfirmBody(accountMachineDisplayName(pendingAccountForget))}
+          title={accountMachineForgetConfirmTitle(accountMachineSpokenName(pendingAccountForget))}
+          body={ACCOUNT_MACHINE_FORGET_CONFIRM_BODY}
           confirmLabel={ACCOUNT_MACHINE_FORGET_CONFIRM_LABEL}
           busy={removing}
           onConfirm={() => void confirmAccountForget()}

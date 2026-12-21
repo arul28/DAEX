@@ -232,16 +232,15 @@ struct CloudLaneStatusSheet: View {
     .fullScreenCover(item: $macScreen) { target in
       CloudMacScreenSheet(instanceId: target.id)
     }
-    .confirmationDialog(CloudComputerActionWords.clearTitle(laneName), isPresented: $confirmClear, titleVisibility: .visible) {
+    .alert(CloudComputerActionWords.clearTitle(laneName), isPresented: $confirmClear) {
       Button("Clear caches") { clearCaches() }
       Button("Cancel", role: .cancel) {}
     } message: {
       Text(CloudComputerActionWords.clearBody(awake: true))
     }
-    .confirmationDialog(
+    .alert(
       CloudComputerActionWords.freeTitle(laneName, mac: instance?.isMac == true),
-      isPresented: $confirmFree,
-      titleVisibility: .visible
+      isPresented: $confirmFree
     ) {
       Button(CloudComputerActionWords.freeButton(mac: instance?.isMac == true)) { freeComputer() }
       Button("Cancel", role: .cancel) {}

@@ -307,15 +307,15 @@ struct CtoSkillsList<Host: CtoMemoryHost>: View {
     .sheet(item: $openName) { target in
       CtoSkillEditorSheet(store: store, name: target.name, accent: accent)
     }
-    .confirmationDialog(
+    .alert(
       "Delete this skill?",
       isPresented: Binding(get: { confirmingDelete != nil }, set: { if !$0 { confirmingDelete = nil } }),
-      titleVisibility: .visible,
       presenting: confirmingDelete
     ) { skill in
       Button("Delete \(skill.name)", role: .destructive) {
         Task { await store.deleteSkill(skill.name) }
       }
+      Button("Cancel", role: .cancel) {}
     } message: { _ in
       Text("\(ownerName) stops using it at once.")
     }

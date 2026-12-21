@@ -197,10 +197,9 @@ struct RecentlyDeletedSections: View {
       onRestore: { Task { await store.restore(entry, sync: syncService, onRestored: onRestored) } },
       onOpenChat: { store.open(entry.chatEntry($0)) }
     )
-    .confirmationDialog(
+    .alert(
       "Drop this lane’s saved work?",
-      isPresented: pendingBinding(store, \.pendingDrop, id: entry.id),
-      titleVisibility: .visible
+      isPresented: pendingBinding(store, \.pendingDrop, id: entry.id)
     ) {
       Button("Drop", role: .destructive) {
         Task { await store.drop(entry, sync: syncService) }
@@ -251,10 +250,9 @@ struct RecentlyDeletedSections: View {
         }
       }
     )
-    .confirmationDialog(
+    .alert(
       "Remove from Recently deleted?",
-      isPresented: pendingBinding(store, \.pendingRemove, id: entry.id),
-      titleVisibility: .visible
+      isPresented: pendingBinding(store, \.pendingRemove, id: entry.id)
     ) {
       Button("Remove", role: .destructive) {
         Task { await store.remove(entry, sync: syncService) }

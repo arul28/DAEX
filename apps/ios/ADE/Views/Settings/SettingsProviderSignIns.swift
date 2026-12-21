@@ -403,10 +403,9 @@ struct ProviderCloudProviderPage: View {
       }
     }
     .tint(SettingsProviderBrand.of(provider).accent)
-    .confirmationDialog(
+    .alert(
       confirming.map { "Use \(streamerMode ? "Sign-in \($0.number)" : $0.card.name) on \(Brand.cloudName)?" } ?? "",
       isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
-      titleVisibility: .visible,
       presenting: confirming
     ) { choice in
       Button("Use it") { Task { await model.use(choice.card) } }

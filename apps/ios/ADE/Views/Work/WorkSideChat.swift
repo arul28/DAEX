@@ -689,10 +689,9 @@ struct WorkSideChatPanel: View {
           Button("End") { endDialogPresented = true }
             .font(.footnote.weight(.semibold))
             .foregroundStyle(ADEColor.textSecondary)
-            .confirmationDialog(
+            .alert(
               "End the side chat?",
-              isPresented: $endDialogPresented,
-              titleVisibility: .visible
+              isPresented: $endDialogPresented
             ) {
               Button("End side chat", role: .destructive) {
                 Task { await end() }

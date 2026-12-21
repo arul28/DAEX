@@ -60,7 +60,7 @@ enum CloudComputerActionWords {
   static func clearTitle(_ name: String) -> String { "Clear caches on \(name)?" }
 
   static func clearBody(awake: Bool) -> String {
-    "\(awake ? "\(Brand.name) deletes" : "\(Brand.name) wakes the computer, then deletes") package and build caches. Repositories, dependencies, images and emulators stay. It measures its disk again when it's next idle."
+    "\(awake ? "\(Brand.name) deletes" : "\(Brand.name) wakes the computer, then deletes") package and build caches. Repositories, dependencies, images and emulators stay."
   }
 
   static func freeTitle(_ name: String, mac: Bool) -> String {
@@ -72,9 +72,9 @@ enum CloudComputerActionWords {
   static func freeBody(mac: Bool, awake: Bool) -> String {
     if mac {
       // What costs credits and what is lost (desktop's Mac confirm).
-      return "\(awake ? "\(Brand.name) pushes" : "\(Brand.name) starts the Mac (this uses credits for a few minutes), pushes") the lane's work to its branch on GitHub, then deletes the Mac and its drive. The lane, its chats and the work it pushed stay; anything else on the drive is gone. Your next message starts a new Mac."
+      return "\(awake ? "" : "Starts the Mac first, which uses credits for a few minutes. ")The lane's work is pushed to GitHub; anything else on the drive is gone. The lane and its chats stay."
     }
-    return "\(Brand.name) pushes its work to GitHub, then removes the computer. The lane and its chats stay. Your next message makes a new computer."
+    return "\(Brand.name) pushes its work to GitHub, then removes the computer. The lane and its chats stay."
   }
 
   static func freed(_ name: String, mac: Bool) -> String { mac ? "Deleted \(name)'s Mac" : "Freed \(name)'s computer" }

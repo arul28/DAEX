@@ -205,10 +205,9 @@ struct CloudMachineSizeCard: View {
           }
         }
       }
-      .confirmationDialog(
+      .alert(
         confirmTitle(current: current),
         isPresented: Binding(get: { ask != nil }, set: { if !$0 { ask = nil } }),
-        titleVisibility: .visible,
         presenting: ask
       ) { tier in
         if tier.type == current.type {
@@ -219,9 +218,9 @@ struct CloudMachineSizeCard: View {
         Button("Cancel", role: .cancel) {}
       } message: { tier in
         if tier.type == current.type {
-          Text("It restarts on the new size, so running chats and terminals stop. Their chats are saved first. \(rates(current: current, tier: tier))")
+          Text("It restarts, so running chats and terminals stop. Chats are saved first.\n\n\(rates(current: current, tier: tier))")
         } else {
-          Text("\(Brand.name) copies its files to a new computer and deletes this one. Its lane and chats come along. It takes a few minutes and uses \(store.words.unit) on both while it copies. \(rates(current: current, tier: tier))")
+          Text("Its files, lane and chats move to a new computer, and this one is deleted. The copy takes a few minutes and uses \(store.words.unit) on both.\n\n\(rates(current: current, tier: tier))")
         }
       }
     }
@@ -478,8 +477,9 @@ struct CloudMachineControls: View {
     } message: { ask in
       Text(ask.message)
     }
-    .confirmationDialog("Delete \(machine.displayName)?", isPresented: $confirmDelete, titleVisibility: .visible) {
+    .alert("Delete \(machine.displayName)?", isPresented: $confirmDelete) {
       Button("Delete it", role: .destructive) { Task { await store.deleteComputer(machine) } }
+      Button("Cancel", role: .cancel) {}
     } message: {
       Text("Everything on its disk is gone for good: repos, lanes, and any work not pushed.")
     }
@@ -490,7 +490,7 @@ struct CloudMachineControls: View {
       // The free's own reason first, when it gave one.
       let reason = nonEmptyTrimmed(store.freeFailures[machine.instanceId]).map { $0.last.map(".!?".contains) == true ? $0 : $0 + "." }
         ?? "\(Brand.name) couldn't push the lane's work to GitHub."
-      Text("\(reason) The lane and its chats stay, with the work already on GitHub; anything else on the \(machine.isMac ? "drive" : "disk") is gone for good. \(machine.isMac ? "Your next message starts a new Mac." : "Your next message makes a new computer.")")
+      Text("\(reason) Work that isn't on GitHub is lost for good. The lane and its chats stay.")
     }
     .alert(heldWords?.confirmTitle ?? "", isPresented: $confirmDeleteHeld) {
       Button(CloudIdleHeldWords.confirmLabel, role: .destructive) {
@@ -501,10 +501,9 @@ struct CloudMachineControls: View {
     } message: {
       Text(heldWords?.confirmBody ?? "")
     }
-    .confirmationDialog(
+    .alert(
       CloudComputerActionWords.freeTitle(machine.displayName, mac: machine.isMac),
-      isPresented: $confirmFree,
-      titleVisibility: .visible
+      isPresented: $confirmFree
     ) {
       Button(CloudComputerActionWords.freeButton(mac: machine.isMac)) { Task { await store.freeComputer(machine) } }
       Button("Cancel", role: .cancel) {}
@@ -718,10 +717,9 @@ struct CloudSavedLaneWorkCard: View {
       }
     }
     .task(id: ReadKey(machineIds: store.machines.map(\.instanceId), refreshes: store.refreshes)) { await load() }
-    .confirmationDialog(
+    .alert(
       "Delete the saved work of \(forgetAsk.map(name) ?? "this lane")?",
       isPresented: Binding(get: { forgetAsk != nil }, set: { if !$0 { forgetAsk = nil } }),
-      titleVisibility: .visible,
       presenting: forgetAsk
     ) { backup in
       Button("Delete saved work", role: .destructive) { Task { await forget(backup) } }

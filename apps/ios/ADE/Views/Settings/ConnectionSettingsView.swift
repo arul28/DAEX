@@ -602,13 +602,12 @@ private struct SettingsPairingSheetHost: ViewModifier {
         )
         .presentationDetents([.large])
       }
-      .confirmationDialog(
+      .alert(
         pendingPairingConfirmation?.title ?? "",
         isPresented: Binding(
           get: { pendingPairingConfirmation != nil },
           set: { if !$0 { pendingPairingConfirmation = nil } }
         ),
-        titleVisibility: .visible,
         presenting: pendingPairingConfirmation
       ) { pending in
         Button(pending.confirmLabel) {

@@ -56,8 +56,8 @@ function waitText(move: boolean): string {
  */
 function diskOnlyWait(resting: boolean): string {
   return resting
-    ? `A few minutes: ${BRAND.NAME} wakes the computer, grows the disk and starts it again, and it uses credits while it is on. A disk can't shrink later.`
-    : `A few minutes: ${BRAND.NAME} saves the chats, grows the disk and starts again. Chats and agent CLIs that were working continue after it; a command running in a terminal stops. A disk can't shrink later.`;
+    ? `It wakes for a few minutes and uses credits while it is on. A disk can't shrink later.`
+    : `It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later.`;
 }
 
 /** The hours left, the plan's and the earned ones (as the ADE Cloud page counts them); null before the account is read. */

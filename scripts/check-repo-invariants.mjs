@@ -1064,6 +1064,30 @@ export function checkApplePlanWriterPublicKeys(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const IOS_APP_SOURCES_REL = "apps/ios/ADE";
+
+/**
+ * The iPhone app asks a question with `.alert` or a sheet, never
+ * `.confirmationDialog`: iOS 26 draws one as a narrow see-through popover
+ * pointing at nothing, with no Cancel, and long text in it is cut off.
+ */
+export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
+  const dir = path.join(root, IOS_APP_SOURCES_REL);
+  if (!fs.existsSync(dir)) return [];
+  const errors = [];
+  const walk = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".swift") && /(^|[^\w/])\.?confirmationDialog\(/m.test(withoutComments(fs.readFileSync(full, "utf8")))) {
+        errors.push(`${path.relative(root, full)}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+      }
+    }
+  };
+  walk(dir);
+  return errors;
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -1082,6 +1106,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkSyncFileBlobFields(root),
     ...checkDeviceKeyRefusalText(root),
     ...checkApplePlanWriterPublicKeys(root),
+    ...checkIosNoConfirmationDialogs(root),
   ];
 }
 

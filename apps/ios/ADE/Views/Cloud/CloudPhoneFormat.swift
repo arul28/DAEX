@@ -258,7 +258,7 @@ struct CloudIdleHeldWords: Equatable {
     confirmTitle = "Delete \(subject) without saving its work?"
     if laneName != nil {
       let branch = entry.branch.flatMap { nonEmptyTrimmed($0) } ?? "the lane's branch"
-      confirmBody = "Its work that isn't on GitHub is lost for good: changes not pushed to \(branch)\(lost.map { ", and files git ignores (\($0))" } ?? ""). The lane and its chats stay; your next message makes a new computer from \(branch) on GitHub."
+      confirmBody = "Its work that isn't on GitHub is lost for good: changes not pushed to \(branch)\(lost.map { ", and files git ignores (\($0))" } ?? ""). The lane and its chats stay."
     } else {
       confirmBody = "Its work that isn't on GitHub is lost for good\(lost.map { ", with files git ignores (\($0))" } ?? "")."
     }

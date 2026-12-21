@@ -1897,7 +1897,7 @@ export function idleHeldWords(
   const lost = !ignored || (!list && ignored.incomplete) ? "such as .env" : list;
   const body = laneName
     ? `Its work that isn't on GitHub is lost for good: changes not pushed to ${branch ?? "the lane's branch"}${lost ? `, and files git ignores (${lost})` : ""}. `
-      + `The lane and its chats stay; your next message makes a new computer from ${branch ?? "the lane's branch"} on GitHub.`
+      + "The lane and its chats stay."
     : `Its work that isn't on GitHub is lost for good${lost ? `, with files git ignores (${lost})` : ""}.`;
   return {
     title: `${BRAND.NAME} didn't delete ${subject} because it couldn't save its work.`,
