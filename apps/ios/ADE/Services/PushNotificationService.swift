@@ -146,6 +146,8 @@ final class PushNotificationService: ObservableObject {
     /// Set when a token/pref change arrives while a registration is in flight, so
     /// the in-flight run re-registers once more with the latest token state.
     private var registerPending = false
+    /// Computers that took this phone's latest registration since launch.
+    private var registeredMachineKeys: Set<String> = []
     private let prefsSyncRetrier = PushPreferenceSyncRetrier()
     /// Mute changes the relay has not confirmed yet, newest intent per chat.
     /// Overlaid on `accountMutedSessionIds` so a refresh cannot undo a tap.
@@ -328,6 +330,29 @@ final class PushNotificationService: ObservableObject {
             diag.lastError = nil
         }
         Task { await registerDevice() }
+        sendMachineRemovals()
+    }
+
+    /// Computers removed from this phone stop alerting it. See
+    /// `MachineAlertRemovals`.
+    func machineRemoved(machineKeys: [String]) {
+        registeredMachineKeys.subtract(machineKeys)
+        MachineAlertRemovals.shared.noteRemoved(machineKeys: machineKeys)
+        sendMachineRemovals()
+    }
+
+    /// Also run on launch and foreground: a removal made without a network
+    /// stays pending until the relay confirms it.
+    func sendMachineRemovals() {
+        guard MachineAlertRemovals.shared.hasPending else { return }
+        guard let apnsTokenHex else {
+            // Not a prompt: iOS hands back this installation's token, and its
+            // callback above continues here. Needed when no computer and no
+            // account is left to ask for one.
+            UIApplication.shared.registerForRemoteNotifications()
+            return
+        }
+        MachineAlertRemovals.shared.sendPending(apnsToken: apnsTokenHex)
     }
 
     func didFailToRegisterForRemoteNotifications(error: Error) {
@@ -428,6 +453,8 @@ final class PushNotificationService: ObservableObject {
             }
 
             if let sync = SyncService.shared, sync.hasPairedHost {
+                let machineKey = sync.focusedMachineKey
+                if let machineKey { registeredMachineKeys.remove(machineKey) }
                 guard sync.canSendPushCommands else {
                     if accountRegistered {
                         setRegistrationState(.registered)
@@ -458,8 +485,22 @@ final class PushNotificationService: ObservableObject {
                     args["pushToStartToken"] = token
                 }
 
+                let sentAt = Date()
+                if let machineKey { MachineAlertRemovals.shared.noteRegistering(machineKey: machineKey) }
                 do {
-                    _ = try await sync.sendPushCommand(action: "push.registerDevice", args: args)
+                    let status = try await sync.sendPushCommand(action: "push.registerDevice", args: args)
+                    if let machineKey {
+                        if await removalOvertookRegistration(
+                            status,
+                            machineKey: machineKey,
+                            sentAt: sentAt,
+                            sentPushToken: args["apnsToken"] != nil
+                        ) {
+                            registerPending = true
+                        } else if sync.focusedMachineKey == machineKey {
+                            registeredMachineKeys.insert(machineKey)
+                        }
+                    }
                     completeLiveActivityTokenClearIfSatisfied(
                         clearRequested: mutation.clear,
                         accountSatisfied: !accountRouteRequired || accountRegistered,
@@ -1008,6 +1049,42 @@ final class PushNotificationService: ObservableObject {
                 updateDiagnostics { $0.lastError = PushNotificationService.shortError(error) }
             }
         }
+    }
+
+    /// The primary computer is ready for requests. Registers with it unless it
+    /// already took this launch's latest registration: a launch asks for one
+    /// before any computer is connected, and the account's own registration
+    /// succeeds without the computer ever hearing of it.
+    func machineConnected() async {
+        if registrationState == .waitingForMachine {
+            await retryRegistrationIfWaitingForMachine()
+            return
+        }
+        guard let machineKey = SyncService.shared?.focusedMachineKey,
+              !registeredMachineKeys.contains(machineKey),
+              apnsTokenHex != nil || liveActivityPushToStartTokenHex != nil else { return }
+        await registerDevice()
+    }
+
+    /// Keeps what leaving the computer's alerts later takes. True when the
+    /// computer was removed while it answered.
+    private func removalOvertookRegistration(
+        _ status: [String: Any],
+        machineKey: String,
+        sentAt: Date,
+        sentPushToken: Bool
+    ) async -> Bool {
+        guard let relayMachineKey = status["relayMachineKey"] as? String,
+              let relayURL = (status["relayUrl"] as? String).flatMap(URL.init(string:)) else { return false }
+        let overtaken = await MachineAlertRemovals.shared.noteRegistered(
+            machineKey: machineKey,
+            relayMachineKey: relayMachineKey,
+            relayURL: relayURL,
+            since: sentAt,
+            sentPushToken: sentPushToken
+        )
+        sendMachineRemovals()
+        return overtaken
     }
 
     private func retryRegistrationIfWaitingForMachine() async {

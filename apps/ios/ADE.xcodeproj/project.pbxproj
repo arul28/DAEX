@@ -187,6 +187,7 @@
 		AE00000000000000000000B1 /* ADEAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE00000000000000000000A1 /* ADEAppDelegate.swift */; };
 		BE00000000000000000000B1 /* WhatsNew.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE00000000000000000000A1 /* WhatsNew.swift */; };
 		BE00000000000000000000B2 /* InstallHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE00000000000000000000A2 /* InstallHistory.swift */; };
+		AE00000000000000000000F8 /* MachineAlertRemovals.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE00000000000000000000F7 /* MachineAlertRemovals.swift */; };
 		AE00000000000000000000B2 /* PushNotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE00000000000000000000A2 /* PushNotificationService.swift */; };
 		AE00000000000000000000B3 /* LiveActivityService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE00000000000000000000A3 /* LiveActivityService.swift */; };
 		AE00000000000000000000B4 /* SettingsPushDeliverySection.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE00000000000000000000A4 /* SettingsPushDeliverySection.swift */; };
@@ -945,6 +946,7 @@
 		AE00000000000000000000A1 /* ADEAppDelegate.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADEAppDelegate.swift; path = ADE/App/ADEAppDelegate.swift; sourceTree = "<group>"; };
 		BE00000000000000000000A1 /* WhatsNew.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WhatsNew.swift; path = ADE/App/WhatsNew.swift; sourceTree = "<group>"; };
 		BE00000000000000000000A2 /* InstallHistory.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = InstallHistory.swift; path = ADE/App/InstallHistory.swift; sourceTree = "<group>"; };
+		AE00000000000000000000F7 /* MachineAlertRemovals.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineAlertRemovals.swift; path = ADE/Services/MachineAlertRemovals.swift; sourceTree = "<group>"; };
 		AE00000000000000000000A2 /* PushNotificationService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PushNotificationService.swift; path = ADE/Services/PushNotificationService.swift; sourceTree = "<group>"; };
 		AE00000000000000000000A3 /* LiveActivityService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveActivityService.swift; path = ADE/Services/LiveActivityService.swift; sourceTree = "<group>"; };
 		AE00000000000000000000A4 /* SettingsPushDeliverySection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsPushDeliverySection.swift; path = ADE/Views/Settings/SettingsPushDeliverySection.swift; sourceTree = "<group>"; };
@@ -2266,6 +2268,7 @@
 				A1E900000000000000000001 /* MachineCanaryFleetUpdate.swift */,
 				AB4E00000000000000000003 /* MachineMemoryStress.swift */,
 				A1E700000000000000000001 /* ClientUpdateGate.swift */,
+				AE00000000000000000000F7 /* MachineAlertRemovals.swift */,
 				AE00000000000000000000A2 /* PushNotificationService.swift */,
 				AE00000000000000000000A3 /* LiveActivityService.swift */,
 				AF00000000000000000000A1 /* DpopKeyService.swift */,
@@ -3447,6 +3450,7 @@
 				K10000000000000000000002 /* DeepLinkURLParsing.swift in Sources */,
 				K10000000000000000000001 /* SendToMacCard.swift in Sources */,
 				AE00000000000000000000B1 /* ADEAppDelegate.swift in Sources */,
+				AE00000000000000000000F8 /* MachineAlertRemovals.swift in Sources */,
 				AE00000000000000000000B2 /* PushNotificationService.swift in Sources */,
 				AE00000000000000000000B3 /* LiveActivityService.swift in Sources */,
 				AE00000000000000000000B4 /* SettingsPushDeliverySection.swift in Sources */,

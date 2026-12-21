@@ -11,7 +11,7 @@ import {
   verifyClerkAccountAttestation,
   type VerifiedAccountAttestation,
 } from "../account/accountAttestationVerifier";
-import { createSyncPairingStore, PAIRING_ROTATION_WINDOW_MS } from "./syncPairingStore";
+import { createSyncPairingStore, onSyncPairingsRevoked, PAIRING_ROTATION_WINDOW_MS } from "./syncPairingStore";
 import { createSyncPinStore } from "./syncPinStore";
 
 const VALID_DPOP_PUBLIC_KEY = Buffer.concat([
@@ -748,12 +748,23 @@ describe("account adoption of a legacy manual pairing", () => {
     expect(store.verifySecret(peer.deviceId, adopted.secret)).toBe("committed");
   });
 
-  it("still revokes an account-first pairing on sign-out", async () => {
+  it("still revokes an account-first pairing on sign-out, and says which devices lost theirs", async () => {
     const { store } = createStore();
-    store.pairPeerViaAccount(peer, await attestationFor(OWNER_USER_ID));
-    expect(store.getPairingRecord(peer.deviceId)?.localTrustOrigin).not.toBe(true);
-    expect(store.revokeAccountOwnedExcept(null)).toEqual([peer.deviceId]);
-    expect(store.getPairingRecord(peer.deviceId)).toBeNull();
+    const revoked: string[][] = [];
+    const stop = onSyncPairingsRevoked((deviceIds) => revoked.push(deviceIds));
+    try {
+      store.pairPeerViaAccount(peer, await attestationFor(OWNER_USER_ID));
+      expect(store.getPairingRecord(peer.deviceId)?.localTrustOrigin).not.toBe(true);
+      expect(store.revokeAccountOwnedExcept(null)).toEqual([peer.deviceId]);
+      expect(store.getPairingRecord(peer.deviceId)).toBeNull();
+      // Nothing left to drop: the brain is not told to silence it twice.
+      store.revoke(peer.deviceId);
+      store.pairPeer(peer, PIN, { dpopPublicKey: VALID_DPOP_PUBLIC_KEY });
+      store.revoke(peer.deviceId);
+      expect(revoked).toEqual([[peer.deviceId], [peer.deviceId]]);
+    } finally {
+      stop();
+    }
   });
 
   it("refuses to adopt a local pairing whose pinned key is only whitespace", async () => {

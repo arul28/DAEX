@@ -1092,6 +1092,54 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
     expect(tapped).toEqual([{ x: 170, y: 522 }]);
   });
 
+  it("scrolls a bottom-edge target clear of a bar that covers it, and never for the app's full-screen container", async () => {
+    const messageBox = makeElement({
+      role: "TextView",
+      label: "Message",
+      frame: { x: 20, y: 780, width: 300, height: 40 },
+    });
+    const clearedBox = { ...messageBox, frame: { ...messageBox.frame, y: 400 } };
+    const tapWith = async (covering: IosScreenElement) => {
+      let scrolled = 0;
+      const tapped: Array<{ x: number; y: number }> = [];
+      const hub = createIosDeviceHub({
+        run: vi.fn(async () => ({ stdout: "", stderr: "" })),
+        spawnLogStream: () => { throw new Error("unused"); },
+        openSimulatorApp: () => {},
+        resolveDevice: async () => ({ udid: UDID, name: "iPhone 17", state: "Booted", runtime: "iOS 26.0", isAvailable: true }),
+        resolveControlDeviceUdid: async () => UDID,
+        getScreenSnapshot: async () => makeSnapshot([scrolled > 0 ? clearedBox : messageBox]),
+        screenshot: async () => SCREENSHOT,
+        tap: async (args) => { tapped.push({ x: args.x, y: args.y }); return { ok: true }; },
+        longPress: async () => ({ ok: true }),
+        scroll: async () => { scrolled += 1; return { ok: true }; },
+        typeText: async () => ({ ok: true }),
+        readElementAt: async () => [covering],
+        resolveBuildRoot: async () => BUILD_ROOT,
+        getAppSessionOwner: () => null,
+        getAppSessionDeviceUdid: () => null,
+        emit: () => {},
+        bootDevice: async () => false,
+        powerOffDevice: async () => false,
+        logger: { info: () => {}, debug: () => {} },
+        now: () => FIXED_NOW,
+      });
+      const result = await hub.tapElement({ query: { label: "Message" } });
+      return { scrolled, tapped, message: result.message };
+    };
+
+    const container = await tapWith(makeElement({
+      role: "Group", label: null, frame: { x: 0, y: 0, width: 390, height: 844 },
+    }));
+    expect(container).toMatchObject({ scrolled: 0, tapped: [{ x: 170, y: 800 }] });
+
+    const bar = await tapWith(makeElement({
+      role: "Group", label: "Cookie notice", frame: { x: 0, y: 744, width: 390, height: 100 },
+    }));
+    expect(bar).toMatchObject({ scrolled: 1, tapped: [{ x: 170, y: 420 }] });
+    expect(bar.message).toMatch(/scrolled first/i);
+  });
+
   // Shapes captured from SwiftUI on iOS 27: a Toggle is one CheckBox the width
   // of its row, and only the switch at one end of it answers a touch.
   describe("switch rows and placeholder fields", () => {

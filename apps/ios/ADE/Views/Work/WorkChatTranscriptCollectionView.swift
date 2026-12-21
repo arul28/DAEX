@@ -572,6 +572,13 @@ final class WorkChatTranscriptController: UIViewController {
   /// once per update.
   var liveAnchor: Anchor?
   var settleWorkItem: DispatchWorkItem?
+  /// Where the tail was the last time the reader, with the finger already up,
+  /// was on it. Nil while a finger is down and once the reader leaves it. See
+  /// `readerIsAtEnd`.
+  var releasedTailOffsetY: CGFloat?
+  /// Set between UIKit's begin and end of a drag. Not `isTracking`, which a
+  /// touch that only stops a fling also raises.
+  var readerFingerIsDown = false
   /// A scroll write inside a layout pass can re-enter the pass.
   var isHandlingLayoutPass = false
   /// A restore is a scroll write, and a scroll write lays out.

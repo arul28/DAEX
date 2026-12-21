@@ -225,6 +225,9 @@ function isSameSwitch(target: IosScreenElement, read: IosScreenElement): boolean
 // No live frame comparison is available for older helpers and long presses.
 const APPLE_ACTION_EFFECT = notCheckedEffect(IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON);
 const NOTHING_SENT_EFFECT = notCheckedEffect("nothing was sent");
+/** An action that stopped before its tap or typing, but may have scrolled first. */
+const unsentEffect = (scrolled: boolean) =>
+  scrolled ? notCheckedEffect("the screen was scrolled, and nothing else was sent") : NOTHING_SENT_EFFECT;
 const READ_ONLY_EFFECT = notCheckedEffect("this command reads the screen; it does not act");
 
 export type IosDeviceHubDeps = {
@@ -1384,10 +1387,11 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           matchCount: positioned.match?.matchCount ?? 0,
           message: positioned.message,
           waitedMs: null,
-          effect: NOTHING_SENT_EFFECT,
+          effect: unsentEffect(positioned.scrolledSteps > 0),
         };
       }
       let { match, choice, snapshot } = positioned;
+      const { scrolledSteps } = positioned;
       // A switch row answers only at the end that holds its switch.
       const oneTap = holdMs === null && tapCount === 1;
       const aim = (element: IosScreenElement, screen: IosScreenSnapshot["screen"]) =>
@@ -1401,7 +1405,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           matchCount: match.matchCount,
           message: `${describeElement(match.element)} has no usable frame to tap.`,
           waitedMs: null,
-          effect: NOTHING_SENT_EFFECT,
+          effect: unsentEffect(scrolledSteps > 0),
         };
       }
       // Sticky-chrome occlusion guard: when the target lands near the top or
@@ -1422,11 +1426,17 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           return dx <= 8 && dy <= 8 && Math.abs(h.frame.width - el.frame.width) <= 24 && Math.abs(h.frame.height - el.frame.height) <= 24;
         });
       };
+      // A point no element claims (a text field over a scroll view, say) hits
+      // the app's own full-screen container. That covers nothing, and a scroll
+      // for it moves the user's list without a reason.
+      const hitIsScreenContainer = (hits: IosScreenElement[]): boolean =>
+        hits.some((h) => h.frame.height >= screenH * 0.85 && h.frame.width >= (snapshot.screen?.width ?? 0) * 0.9);
+      let scrolledClear = false;
       if (holdMs === null && deps.readElementAt && deps.scroll && inStickyEdgeZone(point.y)) {
         const durableRef = match.ref && !match.ref.startsWith("pos:") ? match.ref : null;
         for (let nudge = 0; nudge < 2 && inStickyEdgeZone(point.y); nudge += 1) {
           const hits = await deps.readElementAt(snapshot.deviceUdid, point.x, point.y).catch(() => null);
-          if (!hits || hits.length === 0 || hitMatchesTarget(hits, match.element)) break;
+          if (!hits || hits.length === 0 || hitMatchesTarget(hits, match.element) || hitIsScreenContainer(hits)) break;
           const scale = snapshot.screen.scale > 0 ? snapshot.screen.scale : 1;
           const nudgeDir = point.y >= screenH * 0.72 ? "down" : "up";
           await deps.scroll({
@@ -1435,6 +1445,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
             amount: Math.round(160 * scale),
             noRecord: args.noRecord,
           });
+          scrolledClear = true;
           await pause(AUTO_SCROLL_SETTLE_MS);
           let next = durableRef
             ? await findMatch({ ...args, query: { ref: durableRef } }, { labelPrefix: true })
@@ -1448,7 +1459,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
               matchCount: 0,
               message: next.reason ?? `${describeElement(match.element)} disappeared after scrolling clear of sticky chrome.`,
               waitedMs: null,
-              effect: NOTHING_SENT_EFFECT,
+              effect: unsentEffect(true),
             };
           }
           const nextPoint = aim(next.match.element, next.snapshot.screen);
@@ -1460,7 +1471,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
               matchCount: next.match.matchCount,
               message: `${describeElement(next.match.element)} has no usable frame to tap after scrolling.`,
               waitedMs: null,
-              effect: NOTHING_SENT_EFFECT,
+              effect: unsentEffect(true),
             };
           }
           const moved = Math.abs(nextPoint.y - point.y) >= 4;
@@ -1513,7 +1524,13 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         action: "tap",
         match,
         matchCount: match.matchCount,
-        message: [flipped?.note, match.note, choice].filter(Boolean).join(" ") || null,
+        message: [
+          flipped?.note,
+          match.note,
+          choice,
+          scrolledSteps > 0 ? "Scrolled first: it was off screen." : null,
+          scrolledClear ? "Scrolled first: another element covered its center." : null,
+        ].filter(Boolean).join(" ") || null,
         waitedMs: null,
         effect,
       };
@@ -1543,7 +1560,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           matchCount: positioned.match?.matchCount ?? 0,
           message: positioned.message,
           waitedMs: null,
-          effect: NOTHING_SENT_EFFECT,
+          effect: unsentEffect(positioned.scrolledSteps > 0),
         };
       }
       const { match, choice, snapshot } = positioned;
@@ -1557,7 +1574,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
             matchCount: match.matchCount,
             message: `${describeElement(match.element)} has no usable frame to focus.`,
             waitedMs: null,
-            effect: NOTHING_SENT_EFFECT,
+            effect: unsentEffect(positioned.scrolledSteps > 0),
           };
         }
         await deps.tap({ deviceUdid: args.deviceUdid ?? null, x: point.x, y: point.y, noRecord: args.noRecord });
