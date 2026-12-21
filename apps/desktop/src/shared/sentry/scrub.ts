@@ -137,6 +137,15 @@ export function scrubFreeText(input: string, options?: { maxLength?: number }): 
  */
 const SCRUB_THEN_CUT_MAX_INPUT = 64_000;
 
+/** The note {@link scrubString} leaves where it cut a long text. */
+const TRUNCATED_NOTE = /… \[truncated \d+ chars\]$/;
+
+/** `text` up to its last whitespace: without the token a cut landed in. */
+function withoutLastToken(text: string): string {
+  const lastSpace = text.search(/\s\S*$/);
+  return lastSpace > 0 ? text.slice(0, lastSpace) : "";
+}
+
 /**
  * {@link scrubFreeText}, then cut to `maxLength`. Scrubbing first means a
  * secret, email or path that straddles the cut is replaced whole, never left
@@ -147,16 +156,17 @@ const SCRUB_THEN_CUT_MAX_INPUT = 64_000;
  * dropping the token the bound landed in: a URL credential or token cut before
  * the part its pattern needs (the `@` of `scheme://user:pass@`) would otherwise
  * be left unmatched. A private key or quoted secret cut there still goes, since
- * those patterns run to the end of the text.
+ * those patterns run to the end of the text. Text that {@link scrubString}
+ * already cut (an error message in a Sentry event) loses its cut token too.
  */
 export function scrubFreeTextThenCut(input: string, maxLength: number): string {
   const bound = Math.max(maxLength, SCRUB_THEN_CUT_MAX_INPUT);
-  let bounded = input;
-  if (input.length > bound) {
-    const head = input.slice(0, bound);
+  const earlierCut = input.search(TRUNCATED_NOTE);
+  let bounded = earlierCut >= 0 ? `${withoutLastToken(input.slice(0, earlierCut))}…` : input;
+  if (bounded.length > bound) {
+    const head = bounded.slice(0, bound);
     // A bound that lands on whitespace cut no token.
-    const lastSpace = /\s/.test(input.charAt(bound)) ? bound : head.search(/\s\S*$/);
-    bounded = lastSpace > 0 ? head.slice(0, lastSpace) : "";
+    bounded = /\s/.test(bounded.charAt(bound)) ? head : withoutLastToken(head);
   }
   const scrubbed = scrubFreeText(bounded, { maxLength: Math.max(bounded.length, 1) });
   return scrubbed.length > maxLength ? `${scrubbed.slice(0, maxLength)}…` : scrubbed;

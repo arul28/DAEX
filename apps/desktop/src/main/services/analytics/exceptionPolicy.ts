@@ -8,10 +8,15 @@ const FRAME_FUNCTION_VALUE = /^[\w$.<>\[\] /:-]{1,160}$/;
 const PROCESS_VALUES = new Set(["main", "renderer", "brain", "worker", "utility"]);
 const MAX_EXCEPTIONS = 5;
 const MAX_FRAMES = 50;
-// One below the 500 and 200 characters PostHog may get: a cut adds a `…`.
-const EXCEPTION_VALUE_CUT = 499;
-const FINGERPRINT_CUT = 199;
+const MAX_EXCEPTION_VALUE_LENGTH = 500;
+const MAX_FINGERPRINT_LENGTH = 200;
 const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Scrubbed text of at most `maxLength` characters, the `…` of a cut included. */
+function scrubWithin(text: string, maxLength: number): string {
+  const scrubbed = scrubFreeTextThenCut(text, maxLength);
+  return scrubbed.length > maxLength ? `${scrubbed.slice(0, maxLength - 1)}…` : scrubbed;
+}
 
 /**
  * A stack frame's file, reduced to where it sits inside ADE: the part after
@@ -88,7 +93,7 @@ export function sanitizeExceptionProperties(
     const type = typeof exception.type === "string" && EXCEPTION_TYPE_VALUE.test(exception.type.trim())
       ? exception.type.trim()
       : "Error";
-    const value = typeof exception.value === "string" ? scrubFreeTextThenCut(exception.value, EXCEPTION_VALUE_CUT) : "";
+    const value = typeof exception.value === "string" ? scrubWithin(exception.value, MAX_EXCEPTION_VALUE_LENGTH) : "";
     const frames = (Array.isArray(exception.frames) ? exception.frames : []).slice(-MAX_FRAMES).flatMap((frame) => {
       if (!frame || typeof frame !== "object") return [];
       const filename = frameFile(frame.filename);
@@ -139,7 +144,7 @@ export function sanitizeExceptionProperties(
     $exception_list: exceptionList,
     $exception_level: payload.level,
     ...(fingerprint
-      ? { $exception_fingerprint: scrubFreeTextThenCut(fingerprint, FINGERPRINT_CUT) }
+      ? { $exception_fingerprint: scrubWithin(fingerprint, MAX_FINGERPRINT_LENGTH) }
       : {}),
     ...(process ? { process } : {}),
     ...(typeof payload.releaseVersion === "string" && ERROR_APP_VERSION_VALUE.test(payload.releaseVersion)
