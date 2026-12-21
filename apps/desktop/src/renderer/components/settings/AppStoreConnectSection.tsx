@@ -312,7 +312,7 @@ export function AppStoreConnectSection() {
             ) : null}
           </div>
           <p className="ade-asc-web-session-detail">
-            {localWebSession?.summary ?? (webSessionLoading ? "Checking local asc web session…" : "Run `asc web auth login` in your terminal to cache an Apple web session for `daex asc web …`.")}
+            {localWebSession?.summary ?? (webSessionLoading ? "Checking local asc web session…" : "Run `daex asc web auth login` in your terminal to cache an Apple web session for `daex asc web …`.")}
           </p>
         </div>
       ) : null}

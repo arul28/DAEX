@@ -50,6 +50,7 @@ caption: The rows now use the lane color.
 ````
 
 - Copy artifact IDs verbatim from `cite:` (a missing ID renders `"DAEX has no proof with the id …"`).
+- With `--json`, `cite` is always one string (the first item, or null when there is no picture or video to cite) and `cites` is always the list of all of them, also for a reused or duplicate file.
 - Caption what each item shows, add honest caveats (demo data, partial state, unchecked step), and prefer DAEX captures over self-composed files.
 - **PRs:** cite proof in the PR body and publish via `daex prs create` or `daex prs body` (they upload the artifacts; see **daex-pr-workflows**). Only proof captured after the PR body is final goes in a comment via `daex proof publish --pr <num|url> <id> …` (`--replace` to update).
 

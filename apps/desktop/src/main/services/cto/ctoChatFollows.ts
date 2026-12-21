@@ -150,8 +150,8 @@ export type CtoChatFollowsDeps = {
   isCtoSession: (sessionId: string) => boolean;
   /** The CTO is mid-turn or blocked on the person: events wait. */
   ctoBusy: (ctoSessionId: string) => boolean;
-  /** Another live brain runs this CTO: that brain tells it. */
-  ownedByAnotherBrain: (sessionId: string) => boolean;
+  /** This CTO runs elsewhere (another live brain, or it moved to another machine): that brain tells it. */
+  idleStateUnknownHere: (sessionId: string) => boolean;
   wakeCto: (ctoSessionId: string, text: string) => Promise<void>;
   /**
    * True when `wakeCto` threw because the wake was held before any turn
@@ -316,7 +316,7 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
   const flush = async (ctoSessionId: string): Promise<void> => {
     const queue = queues.get(ctoSessionId);
     if (!queue || queue.flushing || disposed) return;
-    if (deps.ownedByAnotherBrain(ctoSessionId)) {
+    if (deps.idleStateUnknownHere(ctoSessionId)) {
       queues.delete(ctoSessionId);
       return;
     }

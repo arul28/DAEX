@@ -1200,6 +1200,11 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
     expect(paused.state).toBe("expired");
     expect(paused.summary).toMatch(/paused until/i);
 
+    // `asc` checks the session with Apple and gives an ended one no expiry date, only its account.
+    const ended = JSON.stringify({ authenticated: false, appleId: "person@example.com", autoSignIn: false });
+    expect(parseAscWebAuthStatusJson(ended, now)?.state).toBe("expired");
+    expect(parseAscWebAuthStatusJson(JSON.stringify({ authenticated: false }), now)?.state).toBe("not_signed_in");
+
     const service = createAppStoreConnectService({
       vault: () => null,
       device: () => device.store,

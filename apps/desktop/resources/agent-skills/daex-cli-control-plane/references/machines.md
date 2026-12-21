@@ -13,12 +13,15 @@ git push                                          # your commit must be on origi
 daex shell start --machine "Windows PC" --wait -- npm test   # streams output, exits with its code
 daex terminal list --machine "Windows PC" --text   # this chat's shells there
 daex shell clean --machine "Windows PC"            # delete your code there when done
+daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat you started left there
 ```
 
 - A command that needs no code (`nvidia-smi`, a GPU job, a system check):
   `daex shell start --machine "Windows PC" --no-code --wait -- nvidia-smi`
   runs in an empty folder there, removed when the shell ends. No commit,
-  push or checkout needed. `--clone` instead sets this repository up there
+  push or checkout needed. For one line with shell syntax, use
+  `-c "df -h | tail -1"` in place of `--`: that machine's own shell runs it
+  (PowerShell on Windows). `--clone` instead sets this repository up there
   first (for `shell`, `apple`, `android` and `files`).
 - Put all the steps in one call: `--wait -- sh -c "npm ci && npm test"`, or
   write a script and run it once. Each call opens a new shell there and syncs

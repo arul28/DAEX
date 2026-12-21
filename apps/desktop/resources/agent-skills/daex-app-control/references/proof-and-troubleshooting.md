@@ -22,6 +22,12 @@ daex app-control record stop --text
 - **Demo conversion:** Stopping converts the recording into a demo (still time cut, waits sped up, zoom to actions, pointer + click rings, < 10 MB). Use `--plain` only when explicitly asked.
 - **Limits:** Auto-stops at 5 min (`--max-seconds <n>` for shorter), 2 min without action, low disk, or app close (`stopped: the app closed`). Confirm the final state before `record stop`.
 - **Errors:** If `record stop` prints an `error` line, report it — never substitute an older file. On macOS the first recording may require the Screen Recording grant (the error says so).
+- **No DAEX Desktop on a Linux machine (DAEX Cloud, a server):** `record start` is refused with `APP_CONTROL_RECORDING_NEEDS_DESKTOP`. The app runs on the lane's own screen there, so record that screen instead (`proof` works as usual):
+  ```bash
+  daex screen record start --caption "Settings save the API key" --text
+  # ... drive the app with daex app-control as before ...
+  daex screen record stop --text
+  ```
 
 ## 2. Troubleshooting
 

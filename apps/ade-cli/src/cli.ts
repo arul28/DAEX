@@ -948,6 +948,7 @@ import { createDiskPressureMonitor } from "../../desktop/src/main/services/stora
 import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState } from "./services/power/cloudDiskGuard";
 import { cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
+import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
@@ -2472,7 +2473,8 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
   and explicit remote addresses continue to work while signed out.
 
     $ daex machines list --text
-    $ daex machines show <name|machine-key|device-id> --text
+    $ daex machines show <name|machine-key|device-id> [--projects] --text
+                                                    One machine; --projects lists every project it holds, with folders
     $ daex machines list --projects --text         Agent-safe roster with each machine's projects
     $ daex machines rename <machine-key> "Build workstation"
     $ daex machines rename <machine-key> --clear
@@ -3283,9 +3285,16 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs link --lane <lane> --url <pr-url>    Point a lane at an existing GitHub PR
     $ daex prs checks <pr> --text                   Show the CI rollup + per-check rows ("not run" = nothing verified the commit)
     $ daex prs comments <pr> [--full] --text        Show unresolved review work (--full prints untruncated bodies + replies)
+    $ daex prs comment <pr> --body-file <temp>/reply.md
+                                                    Comment on the PR
     $ daex prs reply <pr> --thread <id> --body "..." Reply to one review thread
     $ daex prs comment-edit <pr> --comment <id> --body "..."
                                                     Edit an issue or review comment
+    $ daex prs review submit <pr> --event approve|comment|request_changes [--body "..."]
+                                                    Submit a review
+                                                    Every command that posts text takes --body "<text>" or
+                                                    --body-file <path|-> (- reads stdin), never both. Use the file for
+                                                    more than one line: on Windows an argument ends at its first newline.
     $ daex prs comment-react <pr> --comment <id> --content +1
                                                     React to a PR comment (GraphQL node id or REST database id)
     $ daex prs github-snapshot --include-external-closed --history-page-limit 4
@@ -3341,8 +3350,14 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
     $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first
     $ daex shell clean --machine <name>              Delete your code there and everything it held
+    $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
+                                                    Unpushed work stays (exit 1) unless --force. The id
+                                                    is workCopy.laneId in that chat's --machine answers.
     $ daex shell start --machine <name> --clone --wait -- npm test  Clone this repo there first if it is missing (GitHub)
     $ daex shell start --machine <name> --no-code --wait -- nvidia-smi  No code needed: an empty folder there, removed after
+    $ daex shell start --machine <name> --no-code --wait -c "df -h | tail -1"
+                                                    -c takes one line with shell syntax; that machine's own shell
+                                                    runs it (PowerShell on Windows). It works with your code too.
   --code synced (the default) makes your code there match this checkout before
   the command runs. Each call opens a new shell there and syncs again, so put
   all the steps in one call: --wait -- sh -c "npm ci && npm test", or one script.
@@ -4132,6 +4147,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex proof capture --real-screen --caption "Done"  Capture the whole real screen
     $ daex proof attach "$TMPDIR/proof.png" --caption "Done" [--reuse] Attach an existing image/video (--reuse returns existing authorized cite on duplicate)
     $ daex proof publish --pr 12 <id> <id>          Post chosen proof to a PR as one comment (gh 2.99+)
+                                                    --note "…" or --note-file <path|-> adds text above it
     $ daex proof publish --pr 12 --replace <id>     Same, and delete your earlier ${BRAND.NAME} proof comments on it
     $ daex proof publish --pr 12 --in-body          Upload the proof the PR text cites, in place (gh 2.99+)
     $ daex proof step "Open the settings page"      Caption the next part of every recording running on this lane (${DEMO_STEP_MAX_CHARS} chars max)
@@ -4176,7 +4192,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   filed and, with --text, end with a line like
   \`Attached 1 artifact to lane <id> / chat <id> (<title>)\`. Anything else is a
   failure: they exit non-zero and print \`daex: proof attach failed — <reason>\`.
-  Pass --no-verify to skip the re-read.
+  Pass --no-verify to skip the re-read. With --json, cite is one string (the
+  first citation, or null) and cites lists them all; a --reuse and a
+  PROOF_DUPLICATE answer carry the same two fields.
 
   Attaching a file that is already proof
 
@@ -6149,7 +6167,7 @@ ${ASC_HELP}`,
     $ daex linear picker-data --text                Workflow states and users (for set-state and assign)
     $ daex linear inbox [--all] --text              Your Linear notifications (unread unless --all)
     $ daex linear comment "Pushed a fix, running CI" Comment on the attached issue (or pass an id first)
-    $ daex linear comment ENG-431 "Done"            Comment on a specific issue
+    $ daex linear comment ENG-431 "Done"            Comment on a specific issue (--body-file <path|-> for longer text)
       An issue synced to GitHub mirrors comments there (\`linear issue\` shows
       \`github sync\`): comment and comment-edit refuse unless --allow-public.
     $ daex linear set-state ENG-431 "In Progress"   Move an issue to a state (name in the issue's team, or id)
@@ -6292,7 +6310,7 @@ ${ASC_HELP}`,
                                                      What arrived and why it ran or was skipped
     $ daex automations webhook delivery <whd-id> [--text]
                                                      One delivery: the prompt the agent got, headers, body
-    $ daex automations webhook test <wh-id> [--body <json>]
+    $ daex automations webhook test <wh-id> [--body <json> | --body-file <path|->]
                                                      Ring the URL like the real service (signed)
     $ daex automations webhook replay <whd-id>       Run a logged delivery again
     $ daex automations webhook url|rotate|retire <wh-id>
@@ -8142,11 +8160,12 @@ function requireLinearIssueId(args: string[]): string {
 function resolveLinearWriteCommand(
   args: string[],
   valueFlagNames: string[],
+  valueFileFlagNames: string[] = [],
 ): { issueId: string; value: string | null } {
   // Everything after `--` is the value as typed, words that look like flags included.
   const literalTail = takeArgsAfterTerminator(args);
   const explicitIssueId = asString(readIssueIdFlag(args));
-  const explicitValue = asString(readValue(args, valueFlagNames)) ?? (literalTail ? asString(literalTail.join(" ")) : null);
+  const explicitValue = asString(readTextOrFileOption(args, valueFlagNames, valueFileFlagNames)) ?? (literalTail ? asString(literalTail.join(" ")) : null);
   const positionals: string[] = [];
   let next = firstPositional(args);
   while (next != null) {
@@ -10109,11 +10128,21 @@ function buildLanePlan(args: string[]): CliPlan {
       readLaneId(args) ?? firstPositional(args),
       "laneId",
     );
+    const force = readFlag(args, ["--force"]);
+    const deleteBranch = readFlag(args, ["--delete-branch"]);
+    const deleteRemoteBranch = readFlag(args, ["--delete-remote-branch"]);
+    if (isRemoteWorkLaneId(laneId)) {
+      // A chat's code on another machine: no lane row, no branch of its own, and nothing to preview.
+      if (dryRun || deleteBranch || deleteRemoteBranch) {
+        throw new CliUsageError(`${laneId} is a chat's code on another machine, not a lane: only --force and --machine go with it.`);
+      }
+      return remoteWorkCopyDeletePlan(laneId, force);
+    }
     const input = collectGenericObjectArgs(args, {
       laneId,
-      force: readFlag(args, ["--force"]),
-      deleteBranch: readFlag(args, ["--delete-branch"]),
-      deleteRemoteBranch: readFlag(args, ["--delete-remote-branch"]),
+      force,
+      deleteBranch,
+      deleteRemoteBranch,
     });
     if (dryRun) {
       return { kind: "static", value: { ok: true, dryRun: true, action: "lane.delete", input }, formatter: "action-result" };
@@ -12282,7 +12311,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     if (laneId) input.laneId = laneId;
     maybePut(input, "baseBranch", readValue(args, ["--base", "--base-branch"]));
     maybePut(input, "title", readValue(args, ["--title"]));
-    const body = readTextOrFileOption(args, ["--body"], ["--body-file"]);
+    const body = readPrText(args);
     maybePut(input, "body", body);
     const labels = readPrLabelValues(args, ["--label", "--labels"]);
     if (labels) input.labels = labels;
@@ -12385,7 +12414,8 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
         ),
       ],
     };
-  if (sub === "comment")
+  if (sub === "comment") {
+    const body = readPrText(args);
     return {
       kind: "execute",
       label: "PR comment",
@@ -12393,14 +12423,14 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
         actionCallStep(
           "result",
           "pr_add_comment",
-          withPr({
-            prId: prId ?? firstPositional(args),
-            body: readValue(args, ["--body"]),
-          }),
+          withPrText("comment", withPr({ prId: prId ?? firstStandalonePositional(args), body })),
         ),
       ],
     };
-  if (sub === "reply")
+  }
+  if (sub === "reply") {
+    const body = readPrText(args);
+    const threadId = assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"]));
     return {
       kind: "execute",
       label: "PR thread reply",
@@ -12408,14 +12438,11 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
         actionCallStep(
           "result",
           "pr_reply_to_review_thread",
-          withPr({
-            prId: prId ?? firstPositional(args),
-            threadId: assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"])),
-            body: readValue(args, ["--body"]),
-          }),
+          withPrText("reply", withPr({ prId: prId ?? firstStandalonePositional(args), threadId, body })),
         ),
       ],
     };
+  }
   if (sub === "resolve-thread")
     return {
       kind: "execute",
@@ -12460,7 +12487,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       throw new CliUsageError("prs body takes one of --body, --body-file or --file.");
     }
     // The text first, so a file path is never read as the PR.
-    const body = readTextOrFileOption(args, ["--body"], ["--body-file", "--file"])?.replace(/^\uFEFF/, "");
+    const body = readTextOrFileOption(args, ["--body"], ["--body-file", "--file"]);
     const allowEmpty = readFlag(args, ["--allow-empty"]);
     const raw = readFlag(args, ["--raw"]);
     const target = prId ?? firstStandalonePositional(args);
@@ -12585,7 +12612,9 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       steps: [actionArgsListStep("result", "pr", PR_SCALAR_ACTIONS[sub]!, [id])],
     };
   }
-  if (sub === "update-description")
+  if (sub === "update-description") {
+    const body = readPrText(args);
+    const title = readValue(args, ["--title"]);
     return {
       kind: "execute",
       label: "PR update description",
@@ -12594,14 +12623,11 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "result",
           "pr",
           "updateDescription",
-          withPr({
-            prId: prId ?? firstPositional(args),
-            title: readValue(args, ["--title"]),
-            body: readValue(args, ["--body"]),
-          }),
+          withPrText("update-description", withPr({ prId: prId ?? firstStandalonePositional(args), title, body })),
         ),
       ],
     };
+  }
   if (sub === "cleanup-branch" || sub === "cleanup") {
     // Branch cleanup is now a step of its own, because merging no longer does it
     // for you: `prs land` keeps the head branch unless `--delete-remote-branch`
@@ -12796,10 +12822,16 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   }
   if (sub === "review") {
+    const body = readPrText(args) ?? "";
+    // GitHub takes these three in capitals and refuses anything else.
+    const event = (readValue(args, ["--event"]) ?? "comment").trim().toUpperCase().replace(/-/g, "_");
+    if (event !== "APPROVE" && event !== "COMMENT" && event !== "REQUEST_CHANGES") {
+      throw new CliUsageError("--event must be approve, comment or request_changes.");
+    }
     const mode = firstPositional(args) ?? "submit";
     if (mode !== "submit")
       throw new CliUsageError("prs review supports submit.");
-    const id = requireValue(prId ?? firstPositional(args), "prId");
+    const id = requireValue(prId ?? firstStandalonePositional(args), "prId");
     return {
       kind: "execute",
       label: "PR review submit",
@@ -12808,11 +12840,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "result",
           "pr",
           "submitReview",
-          collectGenericObjectArgs(args, {
-            prId: id,
-            event: readValue(args, ["--event"]) ?? "comment",
-            body: readValue(args, ["--body"]) ?? "",
-          }),
+          collectGenericObjectArgs(args, { prId: id, event, body }),
         ),
       ],
     };
@@ -12837,16 +12865,14 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   }
   if (sub === "comment-edit" || sub === "update-comment") {
-    const id = requireValue(prId ?? firstPositional(args), "prId");
+    const body = readPrText(args);
     const source = readValue(args, ["--source"]);
     if (source != null && source !== "issue" && source !== "review") {
       throw new CliUsageError("prs comment-edit --source must be issue or review.");
     }
-    const input: JsonObject = {
-      prId: id,
-      commentId: readValue(args, ["--comment", "--comment-id"]),
-      body: readValue(args, ["--body"]),
-    };
+    const commentId = readValue(args, ["--comment", "--comment-id"]);
+    const id = requireValue(prId ?? firstStandalonePositional(args), "prId");
+    const input: JsonObject = { prId: id, commentId, body };
     maybePut(input, "source", source);
     return {
       kind: "execute",
@@ -12856,16 +12882,18 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "result",
           "pr",
           "updateComment",
-          collectGenericObjectArgs(args, input),
+          withPrText("comment-edit", collectGenericObjectArgs(args, input)),
         ),
       ],
     };
   }
   if (sub === "review-comment") {
+    const body = readPrText(args);
+    const threadId = assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"]));
     const mode = firstPositional(args) ?? "post";
     if (mode !== "post")
       throw new CliUsageError("prs review-comment supports post.");
-    const id = requireValue(prId ?? firstPositional(args), "prId");
+    const id = requireValue(prId ?? firstStandalonePositional(args), "prId");
     return {
       kind: "execute",
       label: "PR review comment post",
@@ -12874,11 +12902,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "result",
           "pr",
           "postReviewComment",
-          collectGenericObjectArgs(args, {
-            prId: id,
-            threadId: assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"])),
-            body: readValue(args, ["--body"]),
-          }),
+          withPrText("review-comment", collectGenericObjectArgs(args, { prId: id, threadId, body })),
         ),
       ],
     };
@@ -13051,6 +13075,36 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
   return refuseUnknownSubcommand("prs", "pr", sub);
 }
 
+/**
+ * Delete one chat's code on another machine by its id (`remote-work-…`): the
+ * chat that owns it, one above it, or the person. Work nobody pushed stays
+ * unless `force`, since the caller may not know what that chat left there.
+ */
+function remoteWorkCopyDeletePlan(laneId: string, force: boolean): CliPlan {
+  return {
+    kind: "execute",
+    label: "delete code on another machine",
+    steps: [actionCallStep("result", DELETE_REMOTE_WORK_COPY_TOOL, { laneId, ...(force ? { force: true } : {}) })],
+    // Something is still there: a script chaining on this must not carry on.
+    exitCodeFromResult: (result) => {
+      const value = unwrapActionEnvelope(result);
+      return isRecord(value) && Array.isArray(value.kept) && value.kept.length > 0 ? 1 : 0;
+    },
+    formatText: (result: unknown) => {
+      const value = unwrapActionEnvelope(result);
+      const rows = (key: "removed" | "kept") =>
+        isRecord(value) && Array.isArray(value[key]) ? value[key].filter(isRecord) : [];
+      const kept = rows("kept");
+      const lines = [
+        ...rows("removed").map((entry) => `Deleted ${asString(entry.path) ?? laneId}`),
+        ...kept.map((entry) => `Kept ${asString(entry.path) ?? laneId}: ${asString(entry.reason) ?? "it holds work nobody pushed, or a command still runs in it"}.`),
+        ...(kept.length && !force ? ["Work nobody pushed is deleted too with --force. A command that still runs there has to end first."] : []),
+      ];
+      return lines.length ? lines.join("\n") : `${laneId} has no code on that machine, so nothing was deleted.`;
+    },
+  };
+}
+
 function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteTarget | null = null): CliPlan {
   const sub = firstPositional(args) ?? "start";
   if (sub === "actions")
@@ -13063,7 +13117,19 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
     return buildCliSessionStartPlan(args);
   }
   if (sub === "clean") {
-    // Only with --machine (cliMachineTargeting.ts): delete this chat's work copy there.
+    const force = readFlag(args, ["--force"]);
+    const laneId = readLaneId(args) ?? firstStandalonePositional(args);
+    if (laneId) {
+      if (!isRemoteWorkLaneId(laneId)) {
+        throw new CliUsageError(
+          `shell clean takes the id of code on another machine (remote-work-<id>), not "${laneId}". Delete a lane with ${BRAND.CLI} lanes delete <lane>.`,
+        );
+      }
+      return remoteWorkCopyDeletePlan(laneId, force);
+    }
+    if (!remote) throw new CliUsageError("daex shell clean deletes your code on another machine: add --machine <name>, or name the code by its id (remote-work-<id>).");
+    if (force) throw new CliUsageError("--force goes with an id: daex shell clean remote-work-<id> --force. Without one, your code there is deleted whatever it holds.");
+    // Delete this chat's work copy on that machine.
     return {
       kind: "execute",
       label: "shell clean",
@@ -18424,7 +18490,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
     // not into a comment. The ids come from the text.
     const inBody = readFlag(args, ["--in-body", "--in-text"]);
     const heading = readValue(args, ["--heading", "--title"]);
-    const note = readValue(args, ["--note", "--body"]);
+    const note = readTextOrFileOption(args, ["--note", "--body"], ["--note-file", "--body-file"]) ?? null;
     // `--replace`: the new comment replaces this account's earlier ADE proof comments.
     const replace = readFlag(args, ["--replace"]);
     // `firstPositional` and `readValue` removed "publish" and the flags with
@@ -27219,7 +27285,7 @@ function buildAutomationsPlan(args: string[]): CliPlan {
     if (mode === "test") {
       // Read `--body` before the positional helper so its value is not taken
       // as the hook id.
-      const body = readValue(args, ["--body"]);
+      const body = readTextOrFileOption(args, ["--body"], ["--body-file"]);
       const hookId = requireValue(target(), "webhook id (wh-…)");
       return {
         kind: "execute",
@@ -27493,6 +27559,8 @@ export function readTextOrFileOption(
   }
   if (inline != null) return inline;
   if (filePath == null) return undefined;
+  // Windows editors and PowerShell 5 start a UTF-8 file with a byte-order mark.
+  const withoutBom = (text: string): string => text.replace(/^\uFEFF/, "");
   if (filePath === "-") {
     // On a terminal nothing ends stdin, so the command would wait with no
     // word (as `readDraftPrompt` avoids too).
@@ -27502,14 +27570,30 @@ export function readTextOrFileOption(
         + `Pass a file (${fileNames[0]} notes.md), pipe the text (cat notes.md | daex … ${fileNames[0]} -), or use ${inlineNames[0]} "<text>".`,
       );
     }
-    return readAllStdinSync();
+    return withoutBom(readAllStdinSync());
   }
   try {
-    return fs.readFileSync(path.resolve(filePath), "utf8");
+    return withoutBom(fs.readFileSync(path.resolve(filePath), "utf8"));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new CliUsageError(`Could not read ${fileNames[0]} file '${filePath}': ${message}`);
   }
+}
+
+/**
+ * The text of a PR command. Read it before the command's positionals, so
+ * neither the text nor a file path is taken as the PR.
+ */
+function readPrText(args: string[]): string | undefined {
+  return readTextOrFileOption(args, ["--body"], ["--body-file"]);
+}
+
+/** Refuses a PR command that would post nothing; `--arg body=…` counts as text too. */
+function withPrText(command: string, input: JsonObject): JsonObject {
+  if (!asString(input.body)) {
+    throw new CliUsageError(`prs ${command} needs text: --body "<text>" or --body-file <path|->.`);
+  }
+  return input;
 }
 
 const LINEAR_TRACKER = "linear_issue_tracker";
@@ -27893,7 +27977,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     // An issue synced to GitHub mirrors the comment there; the brain refuses
     // it unless the caller opts in.
     const allowPublic = readConsentFlag(args, "--allow-public");
-    const { issueId, value } = resolveLinearWriteCommand(args, ["--body", "--text", "-m", "--message"]);
+    const { issueId, value } = resolveLinearWriteCommand(args, ["--body", "--text", "-m", "--message"], ["--body-file"]);
     const body = requireValue(value, "comment body");
     return {
       kind: "execute",
@@ -28262,8 +28346,9 @@ function buildLinearPlan(args: string[]): CliPlan {
   }
   if (sub === "project-update" || sub === "project-status") {
     // Posts a project update (the status post on a Linear project).
-    const projectId = requireValue(asString(readValue(args, ["--project", "--project-id"]) ?? firstPositional(args)), "--project <project id>");
-    const body = requireValue(asString(readValue(args, ["--body", "-m", "--message"])), "--body");
+    const text = readTextOrFileOption(args, ["--body", "-m", "--message"], ["--body-file"]);
+    const projectId = requireValue(asString(readValue(args, ["--project", "--project-id"]) ?? firstStandalonePositional(args)), "--project <project id>");
+    const body = requireValue(asString(text), "--body");
     const healthRaw = (asString(readValue(args, ["--health"])) ?? "").toLowerCase().replace(/[^a-z]/g, "");
     const health = ({ ontrack: "onTrack", atrisk: "atRisk", offtrack: "offTrack" } as Record<string, string>)[healthRaw] ?? null;
     return {
@@ -28525,6 +28610,7 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   "--item",
   "--item-id",
   "--body-file",
+  "--note-file",
   // `chat read --tool <n>`: a session after it is not its value.
   "--tool",
   "--tool-output",
@@ -31390,19 +31476,34 @@ function projectNotRegisteredMessage(input: {
     + `Add it (the same steps as in the app): ${add}, or run this from a project folder (--project-root <folder>).`;
 }
 
+let inheritedProjectRootWarned = false;
+
+/** Says once per command, on stderr, that it uses the inherited project and not this folder's. */
+function warnInheritedProjectRoot(conflict: { inherited: string; here: string }): void {
+  if (inheritedProjectRootWarned) return;
+  inheritedProjectRootWarned = true;
+  // `DAEX:`, not `daex:`, which starts a failure (`daex: proof attach failed — …`).
+  process.stderr.write(
+    `${BRAND.NAME}: using ADE_PROJECT_ROOT=${conflict.inherited} (inherited), not this folder's ${conflict.here}. `
+    + `Pass --project-root ${quoteShellArg(conflict.here)} to use this folder.\n`,
+  );
+}
+
 /**
  * `ADE_PROJECT_ROOT` this shell inherited, when the folder the command runs
  * in belongs to a different project: the command uses the inherited one,
- * which a caller pointing `--socket` at another brain rarely means.
+ * which a caller in a test fixture or another checkout rarely means.
  */
 function inheritedProjectRootConflict(
   options: Pick<GlobalOptions, "projectRoot">,
   explicitSocket: boolean,
 ): { inherited: string; here: string } | null {
   if (options.projectRoot != null) return null;
-  // Only parsed project options confirm an explicit socket. For a socket
-  // inherited from the shell, keep the existing advisory behavior.
+  // Only a parsed project option confirms the project for a typed --socket,
+  // which is refused; anything else only gets the warning.
   if (!explicitSocket) {
+    // In no project at all (a scout's own folder, a temp folder): nothing here to mix up.
+    if (isPlainStandaloneFolder(process.cwd())) return null;
     const argv = process.argv.slice(2);
     if (argv.some((token) => /^--(?:project-root|root|workspace-root)(?:=|$)/.test(token))) return null;
     try {
@@ -31417,6 +31518,39 @@ function inheritedProjectRootConflict(
   const inherited = path.resolve(envRoot);
   const here = findProjectRoots(process.cwd()).projectRoot;
   return pathsEqual(realpathIfExists(here), realpathIfExists(inherited)) ? null : { inherited, here };
+}
+
+/** How long `machines show --projects` waits for the machine it shows. */
+const SHOWN_MACHINE_PROJECTS_BUDGET_MS = 15_000;
+
+/** The machine `machines show` answered with; null when it answered with none. */
+function shownMachine(values: JsonObject): Record<string, unknown> | null {
+  const shown = unwrapActionEnvelope(values.result);
+  return isRecord(shown) && isRecord(shown.machine) ? shown.machine : null;
+}
+
+const showsThisMachine = (values: JsonObject): boolean => shownMachine(values)?.isThisMachine === true;
+
+/** `machines show --projects`: the machine's answer plus every project it holds, or why that list is missing. */
+function machineShowWithProjects(values: JsonObject): unknown {
+  const shown = unwrapActionEnvelope(values.result);
+  if (!isRecord(shown) || !isRecord(shown.machine)) return shown;
+  const answer = values.projects;
+  // Another machine's list arrives inside its answer (`machines.call`).
+  const listed = isRecord(answer) && "result" in answer ? answer.result : answer;
+  if (!Array.isArray(listed)) {
+    const reason = (isRecord(answer) ? asString(answer.error) : null) ?? "the machine did not answer";
+    return { ...shown, projects: null, projectsNote: reason };
+  }
+  return {
+    ...shown,
+    projects: listed.filter(isRecord).map((project) => ({
+      projectId: asString(project.projectId),
+      name: asString(project.name) ?? asString(project.displayName),
+      rootPath: asString(project.rootPath),
+      ...(project.exists === false ? { exists: false } : {}),
+    })),
+  };
 }
 
 function buildMachinesPlan(args: string[]): CliPlan {
@@ -31485,6 +31619,7 @@ function buildMachinesPlan(args: string[]): CliPlan {
         `machines ${sub} requires a machine name, machine key, or device id.`,
       );
     }
+    const includeProjects = readFlag(args, ["--projects", "--with-projects"]);
     if (firstStandalonePositional(args)) {
       throw new CliUsageError(`machines ${sub} accepts one machine selector. Quote names with spaces.`);
     }
@@ -31494,7 +31629,28 @@ function buildMachinesPlan(args: string[]): CliPlan {
       formatter: "account-machine-show",
       machineOnly: true,
       machineAutoStart: true,
-      steps: [accountActionStep("result", "showMachine", { machine: machine.trim() })],
+      steps: [
+        accountActionStep("result", "showMachine", { machine: machine.trim() }),
+        // The snapshot names only projects with recent Activity, so the list is
+        // read from that one machine, which a read never wakes.
+        ...(includeProjects ? [
+          { key: "projects", method: "projects.list", params: {}, optional: true, skipWhen: (values) => !showsThisMachine(values) },
+          {
+            key: "projects",
+            method: "machines.call",
+            params: (values) => ({
+              machine: shownMachine(values)?.machineKey ?? machine.trim(),
+              scope: { kind: "machine" },
+              request: { method: "projects.list", params: {} },
+              timeoutMs: SHOWN_MACHINE_PROJECTS_BUDGET_MS,
+              wake: false,
+            }),
+            optional: true,
+            skipWhen: showsThisMachine,
+          },
+        ] satisfies InvocationStep[] : []),
+      ],
+      ...(includeProjects ? { shapeResult: machineShowWithProjects } : {}),
     };
   }
   if (sub === "rename") {
@@ -32248,8 +32404,14 @@ async function createConnection(
     needsLiveRuntime?: string;
   } = {},
 ): Promise<CliConnection> {
+  const autoRegisterProject = args.autoRegisterProject ?? true;
   const remoteMachine = options.machine?.trim() || null;
-  if (remoteMachine) return await createMachineRemoteConnection(options, remoteMachine);
+  if (remoteMachine) {
+    // The project there is found by this project's git origin, unless one was named.
+    const conflict = autoRegisterProject && !options.machineProject?.trim() ? inheritedProjectRootConflict(options, false) : null;
+    if (conflict) warnInheritedProjectRoot(conflict);
+    return await createMachineRemoteConnection(options, remoteMachine);
+  }
   const roots = resolveRoots(options);
   const { resolveAdeLayout } =
     await import("../../desktop/src/shared/adeLayout");
@@ -32261,16 +32423,17 @@ async function createConnection(
     process.env.ADE_RPC_SOCKET_PATH?.trim() ||
     null;
   const legacySocketPath = explicitEndpoint || layout.socketPath;
-  const autoRegisterProject = args.autoRegisterProject ?? true;
+  const namesSocket = Boolean(socketPathOverride) && !options.headless;
+  const conflict = autoRegisterProject ? inheritedProjectRootConflict(options, namesSocket) : null;
   // Refuse before opening either socket, including the legacy fallback.
-  const conflict = explicitEndpoint && autoRegisterProject && !options.headless
-    ? inheritedProjectRootConflict(options, Boolean(socketPathOverride)) : null;
-  if (socketPathOverride && conflict && fs.existsSync(conflict.inherited)) {
+  if (namesSocket && conflict && fs.existsSync(conflict.inherited)) {
     throw new CliToolError(
       `--socket inherited ADE_PROJECT_ROOT=${conflict.inherited}. Confirm the project with --project-root <folder> (here: ${conflict.here}).`,
       conflict,
     );
   }
+  // Said for any command that uses the project, whichever brain (or none) answers it.
+  if (conflict) warnInheritedProjectRoot(conflict);
   /** Why the machine brain was not used, for a live-only call that then has nowhere to go. */
   let machineConnectError: unknown = null;
   /** The refusal for a live-only `feature` that reached no brain, with the reason when one is known. */
@@ -32308,14 +32471,6 @@ async function createConnection(
         close: () => socketClient?.close(),
       };
       if (autoRegisterProject) {
-        // `--socket` at another brain with an inherited root that is not this
-        // folder's project: say which one the command uses.
-        if (conflict) {
-          process.stderr.write(
-            `daex: using ADE_PROJECT_ROOT=${conflict.inherited} (inherited), not this folder's ${conflict.here}. `
-            + `Pass --project-root ${quoteShellArg(conflict.here)} to use this folder.\n`,
-          );
-        }
         const registered = await connection.request(
           "projects.add",
           automaticProjectRegistrationParams(roots.projectRoot),
@@ -46906,7 +47061,7 @@ function formatProjectsList(value: unknown): string {
     // A projects row is a project; it has no other project to name.
     { projectColumn: false },
   );
-  return renderTable(table.headers, table.rows, `${BRAND.NAME} projects\n(no projects registered)`, { fullColumns: ["project"] });
+  return renderTable(table.headers, table.rows, `${BRAND.NAME} projects\n(no projects registered)`, { fullColumns: ["project", "path"] });
 }
 
 function formatLinearQuickView(value: unknown): string {
@@ -47315,7 +47470,20 @@ function formatTextOutput(
         // Same sentences as `machines list` for every non-ok directory state.
         return formatAccountMachines(value);
       }
-      return formatAccountMachineSnapshotText(result.machine as unknown as AccountMachineSnapshot);
+      const snapshot = formatAccountMachineSnapshotText(result.machine as unknown as AccountMachineSnapshot);
+      if (result.projects === undefined) return snapshot;
+      if (!Array.isArray(result.projects)) {
+        return `${snapshot}\nAll projects: not listed (${asString(result.projectsNote) ?? "the machine did not answer"})`;
+      }
+      const projects = result.projects.filter(isRecord);
+      return [
+        snapshot,
+        projects.length ? `All projects (${projects.length}):` : "All projects: none",
+        ...projects.map((project) => {
+          const root = asString(project.rootPath) ?? "";
+          return `  - ${asString(project.name) ?? root}${root ? ` — ${root}` : ""}${project.exists === false ? " (folder missing)" : ""}`;
+        }),
+      ].join("\n");
     }
     case "machines-roster":
       return formatMachinesRoster(value);
@@ -48117,6 +48285,17 @@ function readProofWarnings(record: Record<string, unknown>): string[] {
 }
 
 /**
+ * The citation fields of proof that is in the drawer: just filed, `--reuse`d,
+ * or the earlier one a duplicate was refused for. `cite` is one string (the
+ * first citation, null when none of it is a picture or video); `cites` is
+ * always the whole list.
+ */
+function proofCiteFields(citations: readonly unknown[]): { cite: string | null; cites: string[] } {
+  const cites = citations.map(asString).filter((cite): cite is string => cite !== null);
+  return { cite: cites[0] ?? null, cites };
+}
+
+/**
  * Turns a filing command's raw ingest payload into the one thing its caller
  * actually has to read: did a record land, and where.
  *
@@ -48264,7 +48443,7 @@ function summarizeProofFiling(
     ...(userBrowserTarget ? { userBrowserTarget } : {}),
     // The cite lines and the confirmation close the JSON, so its tail alone
     // reads as a success (a failure ends on `ok: false` and its reason).
-    cite: artifacts.map((artifact) => proofArtifactCitation(artifact)).filter(Boolean),
+    ...proofCiteFields(artifacts.map(proofArtifactCitation)),
     confirmation:
       `Attached ${artifacts.length} artifact${artifacts.length === 1 ? "" : "s"} `
       + `to ${owner} (${title})`,
@@ -48359,7 +48538,7 @@ function summarizeExecution(args: {
         : caption
           ? "not filed"
           : "not filed — start with --caption to file it as proof",
-      ...(proofId ? { proofArtifactId: proofId, cite: proofCitationMarkdown(proofId, caption) } : {}),
+      ...(proofId ? { proofArtifactId: proofId, ...proofCiteFields([proofCitationMarkdown(proofId, caption)]) } : {}),
     };
   }
 
@@ -49958,7 +50137,7 @@ async function executePlan(
                 ok: true,
                 reused: true,
                 existingArtifactId: asString(duplicate.existingArtifactId),
-                cite: existingCite,
+                ...proofCiteFields([existingCite]),
               };
             }
             // Every way a filing command can fail says "failed" in one line,
@@ -49972,7 +50151,7 @@ async function executePlan(
             // tail of the output alone reads as a failure.
             throw new CliToolError(failure, {
               ok: false,
-              ...(duplicate ? { code: duplicate.code, cite: duplicate.cite, existingArtifactId: duplicate.existingArtifactId } : {}),
+              ...(duplicate ? { code: duplicate.code, ...proofCiteFields([duplicate.cite]), existingArtifactId: duplicate.existingArtifactId } : {}),
               command: plan.proofFiling.command,
               step: step.key,
               error: failure,

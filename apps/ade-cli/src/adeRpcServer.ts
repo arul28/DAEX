@@ -54,6 +54,7 @@ import {
   isRemoteWorkSyncMode,
   createRemoteWorkCopyService,
   findRemoteWorkCopyForLane,
+  listMachineRemoteWorkCopies,
   releaseChatRemoteWork,
   remoteWorkCopiesInRepo,
   remoteWorkLaneIdFor,
@@ -74,6 +75,7 @@ import { isRemoteWorkFileOp, REMOTE_WORK_FILE_CHUNK_BYTES, type RemoteWorkFileOp
 import {
   applyRemoteFolderSync,
   findRemoteFolderCopy,
+  findRemoteFolderCopyForLane,
   markRemoteFolderInstalled,
   openRemoteFolderCopy,
   remoteFolderArchiveName,
@@ -83,7 +85,8 @@ import {
 import { remoteRunOnceShellLaunch } from "../../desktop/src/main/services/pty/ptyService";
 import { windowsCommandLineOverLimitMessage } from "../../desktop/src/main/services/shared/processExecution";
 import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
-import { externalChatContext, externalChatLatestTurn } from "../../desktop/src/main/services/chat/externalChats";
+import { externalChatContext, externalChatLatestTurn, getExternalParentRouter } from "../../desktop/src/main/services/chat/externalChats";
+import { DELETE_REMOTE_WORK_COPY_TOOL, mayDeleteRemoteWorkCopy, REMOTE_WORK_COPY_NOT_YOURS } from "./services/account/remoteWorkCopyDelete";
 import path from "node:path";
 import { EXTERNAL_SESSION_PROVIDERS } from "../../desktop/src/shared/types/externalSessions";
 import {
@@ -442,6 +445,20 @@ function remoteWorkSameRepository(logger: Parameters<typeof getMachineAccountSto
   return (left, right) => sameRepositoryOnThisComputer(left, right, getMachineAccountStores(logger).accountUserId());
 }
 
+/** Deletes a chat's work copies here (`releaseChatRemoteWork`), as the tools answer it. */
+async function releaseRemoteWorkCopies(
+  runtime: AdeRuntime,
+  args: Omit<Parameters<typeof releaseChatRemoteWork>[0], "logger">,
+): Promise<Record<string, unknown>> {
+  try {
+    const { removed, kept } = await releaseChatRemoteWork({ ...args, logger: runtime.logger });
+    return { released: removed.length > 0, removed, ...(kept.length ? { kept } : {}) };
+  } catch (error) {
+    if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error.message, { code: error.code });
+    throw error;
+  }
+}
+
 function withoutIncludeThreadComments(args: Record<string, unknown>): Record<string, unknown> {
   if (!("includeThreadComments" in args)) return args;
   const { includeThreadComments: _notTheUser, ...rest } = args;
@@ -452,8 +469,10 @@ function withoutIncludeThreadComments(args: Record<string, unknown>): Record<str
 const STAMP_OWN_CHAT_ACTIONS: ReadonlySet<string> = new Set(["project_secret.exec", "messages.send"]);
 
 /**
- * Who a Passwords use or `secrets exec` is credited to in Activity. An outside
- * AI app on ADE MCP has no chat, but it is still an agent, never the person.
+ * Who is asking: an agent, or the person at a client of theirs. An outside AI
+ * app on ADE MCP has no chat, but it is still an agent, never the person.
+ * Credits a Passwords use or `secrets exec` in Activity, and decides what only
+ * the person may do (delete any chat's work copy, preview a terminal whole).
  */
 function activityCaller(session: SessionState): "agent" | "person" {
   return isUserClientSession(session) && !session.identity.remoteMcpConnectionId ? "person" : "agent";
@@ -10433,22 +10452,72 @@ async function runTool(args: {
     // so at once (the hourly sweep is the fallback); its shells in each
     // copy's project stop first. `keepUnsynced`: a copy holding work nobody
     // pushed stays.
+    // `laneId`: the copy was named by its id, so it must be this chat's own.
     const ended = toolArgs.ended === true;
     const keepUnsynced = toolArgs.keepUnsynced === true;
-    try {
-      const { removed, kept } = await releaseChatRemoteWork({
-        projectRoot: runtime.projectRoot,
-        owner,
-        ended,
-        keepUnsynced,
-        logger: runtime.logger,
-        sameRepository: remoteWorkSameRepository(runtime.logger),
-      });
-      return { released: removed.length > 0, removed, ...(kept.length ? { kept } : {}) };
-    } catch (error) {
-      if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error.message, { code: error.code });
-      throw error;
+    const laneId = asOptionalTrimmedString(toolArgs.laneId);
+    if (laneId && laneId !== remoteWorkLaneIdFor(owner)) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
     }
+    return await releaseRemoteWorkCopies(runtime, {
+      projectRoot: runtime.projectRoot,
+      owner,
+      ended,
+      keepUnsynced,
+      everyProject: Boolean(laneId),
+      sameRepository: remoteWorkSameRepository(runtime.logger),
+    });
+  }
+
+  if (name === DELETE_REMOTE_WORK_COPY_TOOL) {
+    // `daex shell clean remote-work-…` on the machine that holds the copy.
+    // One sent with `--machine` arrives as the owner's own release above.
+    const laneId = assertNonEmptyString(toolArgs.laneId, "laneId");
+    const callerChat = asOptionalTrimmedString(session.identity.chatSessionId) ?? null;
+    if (callerChat && parseForeignCallerSessionId(callerChat)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidRequest,
+        `The computer you ask from runs a ${BRAND.NAME} too old to delete code here by its id: update it there, then try again.`,
+      );
+    }
+    if (findRemoteFolderCopyForLane(laneId)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidRequest,
+        "That id is a copy of an app folder from another computer. It is deleted by itself after a week with no use.",
+        { code: "folder_copy" },
+      );
+    }
+    const listed = listMachineRemoteWorkCopies(undefined, runtime.logger).find((entry) => remoteWorkLaneIdFor(entry.owner) === laneId);
+    // This project's own list too: the machine's list of projects can lack one.
+    const here = listed ? null : findRemoteWorkCopyForLane(runtime.projectRoot, laneId);
+    const copy = listed ?? (here ? { ...here, projectRoot: runtime.projectRoot } : null);
+    if (!copy) {
+      const elsewhere = await runtime.agentChatService?.findRemoteWorkCopyOwner?.(laneId) ?? null;
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidRequest,
+        elsewhere
+          ? `That code is on ${elsewhere.machineName}, not on this computer: ${BRAND.CLI} shell clean ${laneId} --machine "${elsewhere.machineName}".`
+          : `This computer holds no code with the id ${laneId}. It may already be deleted; if it is on another computer, add --machine <name>.`,
+        { code: elsewhere ? "copy_elsewhere" : "copy_not_found" },
+      );
+    }
+    // The owner runs on another machine: the chats here above it are the one that started it, and those above that.
+    const lineage = await getExternalParentRouter()?.localLineageOfRemoteChild?.(copy.owner) ?? null;
+    if (!mayDeleteRemoteWorkCopy({
+      person: activityCaller(session) === "person",
+      callerChatSessionId: callerChat,
+      nearestChatSessionId: lineage?.startedBy ?? null,
+      parentSessionIdFor: lineage?.parentSessionIdFor ?? (() => null),
+    })) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
+    }
+    return await releaseRemoteWorkCopies(runtime, {
+      projectRoot: copy.projectRoot,
+      owner: copy.owner,
+      ended: false,
+      keepUnsynced: toolArgs.force !== true,
+      everyProject: true,
+    });
   }
 
   if (name === "find_remote_work_copy") {

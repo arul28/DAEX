@@ -14,8 +14,9 @@
  *
  * Before each prompt ADE notes the last step index; after it, it reads only
  * the newest step the prompt added, read-only, a bounded prefix of its
- * payload. A file that is missing, unreadable or not a plain file leaves the
- * turn to the typed signal.
+ * payload (and the few before it when that step is agy's empty-answer
+ * refusal: see `endedEmptyAfterToolCall`). A file that is missing,
+ * unreadable or not a plain file leaves the turn to the typed signal.
  */
 
 import fs from "node:fs";
@@ -31,6 +32,17 @@ import { antigravityCliDir } from "../../../ai/antigravityAuth";
 const ERROR_STEP_TYPE = 17;
 /** CORTEX_STEP_TYPE_PLANNER_RESPONSE: the agent's reply. */
 const PLANNER_RESPONSE_STEP_TYPE = 15;
+/** A tool call the agent made, with `status` 3 once it finished. */
+const TOOL_CALL_STEP_TYPE = 132;
+const STEP_STATUS_DONE = 3;
+/**
+ * agy's own refusal of a model answer that holds nothing: "model output must
+ * contain either output text or tool calls, these cannot both be empty,
+ * please try again" (1.5.32).
+ */
+const EMPTY_OUTPUT = /\bmodel output must contain either output text or tool calls\b/i;
+/** How far back a turn's end is read for the tool call before its empty answer. */
+const EMPTY_OUTPUT_LOOKBACK_STEPS = 12;
 /** The error text leads the payload; a Go stack trace follows it. */
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 /** The Go harness's rendering of a Google API error. */
@@ -143,6 +155,37 @@ function lastStepAfter(index: number) {
   };
 }
 
+/**
+ * The turn's work ended on a finished tool call and the model then had nothing
+ * to say, which agy refuses as an error. Other agents end such a turn cleanly
+ * (a CTO turn that closed itself with `noReply` or `react` is one), so this one
+ * ends cleanly too. False when the model answered nothing at all, when the last
+ * tool call did not finish, or when any other error is among the last steps.
+ */
+function endedEmptyAfterToolCall(index: number) {
+  return (db: DatabaseSyncType): boolean => {
+    const rows = db
+      .prepare(
+        "SELECT step_type AS type, status, substr(step_payload, 1, ?) AS payload FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT ?",
+      )
+      .all<{ type?: unknown; status?: unknown; payload?: unknown }>(MAX_ERROR_PAYLOAD_BYTES, index, EMPTY_OUTPUT_LOOKBACK_STEPS);
+    for (const row of rows) {
+      if (row.type === ERROR_STEP_TYPE) {
+        // agy asks the model again before it gives up: each try is a step.
+        if (!EMPTY_OUTPUT.test(errorTextOf(row.payload))) return false;
+        continue;
+      }
+      if (row.type === PLANNER_RESPONSE_STEP_TYPE) continue;
+      return row.type === TOOL_CALL_STEP_TYPE && row.status === STEP_STATUS_DONE;
+    }
+    return false;
+  };
+}
+
+function errorTextOf(payload: unknown): string {
+  return payload instanceof Uint8Array ? new TextDecoder().decode(payload) : "";
+}
+
 function goDurationMs(text: string): number {
   let total = 0;
   for (const [, amount, unit] of text.matchAll(GO_DURATION_PART)) {
@@ -172,7 +215,7 @@ function antigravityTurnFailure(
   nowMs = Date.now(),
 ): AcpTurnFailure | null {
   const errorText = step?.type === ERROR_STEP_TYPE
-    ? new TextDecoder().decode(step.payload ?? new Uint8Array())
+    ? errorTextOf(step.payload)
     : undefined;
   // The agent maps only an exhausted quota to `refusal`.
   if (errorText === undefined && stopReason !== "refusal") return null;
@@ -249,6 +292,12 @@ export async function watchAntigravityTurnOutcome(
   return async (response: AcpPromptResponse | null) => {
     if (response?.stopReason === "cancelled") return null;
     const step = readSteps(file, lastStepAfter(startIndex));
+    if (
+      response?.stopReason !== "refusal"
+      && step?.type === ERROR_STEP_TYPE
+      && EMPTY_OUTPUT.test(errorTextOf(step.payload))
+      && readSteps(file, endedEmptyAfterToolCall(startIndex)) === true
+    ) return null;
     return antigravityTurnFailure(response?.stopReason, step);
   };
 }
