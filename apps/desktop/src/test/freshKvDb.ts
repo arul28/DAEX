@@ -71,7 +71,12 @@ async function migratedTemplate(): Promise<string> {
     return file;
   })();
   cache.set(key, pending);
-  return pending;
+  try {
+    return await pending;
+  } catch (error) {
+    if (cache.get(key) === pending) cache.delete(key);
+    throw error;
+  }
 }
 
 /**
