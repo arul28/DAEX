@@ -2489,6 +2489,8 @@ function parseListSessionsArgs(value: Record<string, unknown>): ListSessionsArgs
     ...(value.excludeSettledSubagents === true ? { excludeSettledSubagents: true } : {}),
     ...(value.settledOnly === true ? { settledOnly: true } : {}),
     ...(settledBefore ? { settledBefore } : {}),
+    // sessionService validates the cursor for both pinned and local callers.
+    ...(value.workPage !== undefined ? { workPage: value.workPage as ListSessionsArgs["workPage"] } : {}),
   };
 }
 

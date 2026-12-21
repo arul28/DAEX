@@ -292,11 +292,19 @@ struct WorkRootSyncInputs: Equatable {
   /// False while the focused machine is off past its reconnect window: its
   /// rows are not listed (`SyncService.focusedMachineListsWork`).
   var primaryListsWork = true
+  /// True when viewing an account-only project scope with no local primary copy.
+  var isAccountProjectScope = false
   /// The last failed wake of an ADE Cloud computer, when none is waking.
   var cloudWakeFailureKey: String?
   var cloudWakeFailureMessage: String?
-  var workHasMoreSettledSessions = false
-  var workLoadingMoreSettledSessions = false
+  var workOlderSessionsMode: WorkOlderSessionsMode = .none
+  var workHasMoreOlderSessions = false
+  var workLoadingMoreSessions = false
+  /// Machine keys of matched `remoteMachineRepos` whose live connection still
+  /// has unloaded older roster chats.
+  var remoteOlderChatMachineKeys: Set<String> = []
+  /// Machine keys of matched `remoteMachineRepos` currently paging older chats.
+  var remoteLoadingOlderChatMachineKeys: Set<String> = []
 
   init() {}
 
@@ -351,14 +359,16 @@ struct WorkRootSyncInputs: Equatable {
       && sync.canInvokeRemoteAction("chat.startCrossMachineHandoff")
     autoHandoffAvailable = sync.autoHandoffRulesAvailable && sync.canInvokeRemoteAction("automations.saveDraft")
     primaryListsWork = sync.focusedMachineListsWork
+    isAccountProjectScope = sync.isAccountProjectScope
     #if DEBUG
     // The fixture owns the local rows even without a paired computer.
     if WorkRootPreviewFixture.active != nil { primaryListsWork = true }
     #endif
     cloudWakeFailureKey = sync.anyCloudWakeFailure?.fleetKey
     cloudWakeFailureMessage = sync.anyCloudWakeFailure?.message
-    workHasMoreSettledSessions = sync.workHasMoreSettledSessions
-    workLoadingMoreSettledSessions = sync.workLoadingMoreSettledSessions
+    workOlderSessionsMode = sync.workOlderSessionsMode
+    workHasMoreOlderSessions = sync.workHasMoreOlderSessions
+    workLoadingMoreSessions = sync.workLoadingMoreSessions
     // Every paired machine with a copy whose work lists: live, reconnecting,
     // or an ADE Cloud computer. An offline, parked or disconnected computer's
     // rows are not listed.
@@ -372,10 +382,24 @@ struct WorkRootSyncInputs: Equatable {
         folderKey: hubProjectFolderKey(activeProject.rootPath, displayName: activeProject.displayName),
         account: sync.accountCopiesOfActiveProject()
       )
+      var remoteHasMoreKeys: Set<String> = []
+      var remoteLoadingKeys: Set<String> = []
+      for repo in remoteMachineRepos {
+        guard let connection = fleet.connection(for: repo.machineKey) else { continue }
+        if connection.hasMoreOlderRosterChats(projectId: repo.projectId) {
+          remoteHasMoreKeys.insert(repo.machineKey)
+        }
+        if connection.isLoadingOlderRosterChats(projectId: repo.projectId) {
+          remoteLoadingKeys.insert(repo.machineKey)
+        }
+      }
+      remoteOlderChatMachineKeys = remoteHasMoreKeys
+      remoteLoadingOlderChatMachineKeys = remoteLoadingKeys
       // Do NOT eagerly download `all: true` older Done chats from every fleet
       // machine on Work open — `rosterChatPagesV1` already delivered all
       // running, waiting, failed, pinned, and 30 most recent chats per machine.
-      // Older remote chats page in on demand when searching or filtering.
+      // Older remote chats page in one page at a time via user Load More (or a
+      // single bounded page on search).
     }
     machineFilterOptions = workMachineFilterOptions(
       primaryName: sync.focusedMachineDisplayName,
@@ -485,17 +509,22 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private var workRemoteSearchPageTaskKey: String? {
-    guard hasActiveFilters, let projectId = inputs.activeProjectId else { return nil }
+    guard hasActiveFilters,
+          let scopeKey = inputs.activeProjectId ?? inputs.accountScopeProjectId
+    else { return nil }
     let fleet = syncService.machineFleet
     let reposKey = inputs.remoteMachineRepos
       .map { repo -> String in
-        let hasUnloaded = (fleet?.connection(for: repo.machineKey)?
-          .rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0) > 0
-        return "\(repo.machineKey)/\(repo.projectId):\(hasUnloaded ? 1 : 0)"
+        let connection = fleet?.connection(for: repo.machineKey)
+        let shouldPrefetch = connection.map {
+          $0.hasMoreOlderRosterChats(projectId: repo.projectId)
+            && !$0.hasLoadedOlderRosterChats(projectId: repo.projectId)
+        } ?? false
+        return "\(repo.machineKey)/\(repo.projectId):\(shouldPrefetch ? 1 : 0)"
       }
       .sorted()
       .joined(separator: ",")
-    return "\(projectId):\(reposKey)"
+    return "\(scopeKey):\(reposKey)"
   }
 
   private func refreshWorkIntegrations() async {
@@ -516,12 +545,110 @@ struct WorkRootListScreen: View, Equatable {
           !inputs.remoteMachineRepos.isEmpty,
           let fleet = syncService.machineFleet
     else { return }
+    let requestedProjectId = inputs.activeProjectId
+    let requestedAccountScopeId = inputs.accountScopeProjectId
+    let accountGeneration = syncService.accountDataGeneration
     for repo in inputs.remoteMachineRepos {
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled,
+            syncService.accountDataGeneration == accountGeneration,
+            syncService.activeProjectId == requestedProjectId,
+            syncService.activeAccountProjectId == requestedAccountScopeId
+      else { return }
       guard let connection = fleet.connection(for: repo.machineKey),
-            connection.rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0 > 0
+            connection.hasMoreOlderRosterChats(projectId: repo.projectId),
+            !connection.hasLoadedOlderRosterChats(projectId: repo.projectId)
       else { continue }
-      await connection.loadOlderRosterChats(projectId: repo.projectId, all: true)
+      // Bounded single-page prefetch on search; users can pull more pages
+      // explicitly with the Load More control without unbounded eager fetches.
+      await connection.loadOlderRosterChats(projectId: repo.projectId, all: false)
+    }
+  }
+
+  private var expandedMachineFilter: Set<String> {
+    workExpandMachineFilter(
+      workParseMachineFilter(machineFilterStorage),
+      options: inputs.machineFilterOptions
+    )
+  }
+
+  private var primaryMachineIncludedInFilter: Bool {
+    guard inputs.activeProjectId != nil,
+          inputs.primaryListsWork,
+          !inputs.isAccountProjectScope
+    else { return false }
+    let filter = expandedMachineFilter
+    return filter.isEmpty || filter.contains(workPrimaryMachineFilterId)
+  }
+
+  private var focusedHasMoreOlderSessions: Bool {
+    primaryMachineIncludedInFilter && inputs.workHasMoreOlderSessions
+  }
+
+  private var filteredRemoteOlderChatRepos: [WorkRemoteMachineRepo] {
+    guard !inputs.remoteOlderChatMachineKeys.isEmpty else { return [] }
+    let filter = expandedMachineFilter
+    return inputs.remoteMachineRepos.filter { repo in
+      inputs.remoteOlderChatMachineKeys.contains(repo.machineKey)
+        && (filter.isEmpty || filter.contains(repo.machineKey))
+    }
+  }
+
+  private var hasMoreRemoteOlderChats: Bool {
+    !filteredRemoteOlderChatRepos.isEmpty
+  }
+
+  private var hasAnyMoreOlderWorkSessions: Bool {
+    focusedHasMoreOlderSessions || hasMoreRemoteOlderChats
+  }
+
+  private var isLoadingAnyMoreOlderWorkSessions: Bool {
+    let filter = expandedMachineFilter
+    let remoteLoading = inputs.remoteLoadingOlderChatMachineKeys.contains { key in
+      filter.isEmpty || filter.contains(key)
+    }
+    return (primaryMachineIncludedInFilter && inputs.workLoadingMoreSessions) || remoteLoading
+  }
+
+  /// True when older sessions can include non-settled rows (focused host hit
+  /// the 200-row cap, or a remote fleet machine has unloaded roster chats).
+  /// In that case Load More must be visible independent of Settled shelf state.
+  private var hasMoreBeyondSettledShelf: Bool {
+    (focusedHasMoreOlderSessions && inputs.workOlderSessionsMode == .allHistory)
+      || hasMoreRemoteOlderChats
+  }
+
+  @MainActor
+  private func loadMoreWorkSessions() async {
+    let loadFocused = focusedHasMoreOlderSessions
+    let remoteRepos = filteredRemoteOlderChatRepos
+    guard loadFocused || !remoteRepos.isEmpty else { return }
+    let syncService = self.syncService
+    let fleet = syncService.machineFleet
+    let requestedProjectId = inputs.activeProjectId
+    let requestedAccountScopeId = inputs.accountScopeProjectId
+    let accountGeneration = syncService.accountDataGeneration
+    await withTaskGroup(of: Void.self) { group in
+      if loadFocused {
+        group.addTask { @MainActor in
+          guard syncService.accountDataGeneration == accountGeneration,
+                syncService.activeProjectId == requestedProjectId
+          else { return }
+          await syncService.loadOlderWorkSessions()
+        }
+      }
+      if let fleet {
+        for repo in remoteRepos {
+          guard let connection = fleet.connection(for: repo.machineKey) else { continue }
+          let remoteProjectId = repo.projectId
+          group.addTask { @MainActor in
+            guard syncService.accountDataGeneration == accountGeneration,
+                  syncService.activeProjectId == requestedProjectId,
+                  syncService.activeAccountProjectId == requestedAccountScopeId
+            else { return }
+            await connection.loadOlderRosterChats(projectId: remoteProjectId, all: false)
+          }
+        }
+      }
     }
   }
 
@@ -2519,10 +2646,10 @@ struct WorkRootListScreen: View, Equatable {
             }
           }
           if selectedStatus != .archived,
-             inputs.activeProjectId != nil,
-             inputs.workHasMoreSettledSessions,
-             !visibleSessionGroups.contains(where: { $0.id == workSettledSectionId }) {
-            workLoadMoreSettledRow()
+             inputs.activeProjectId != nil || inputs.accountScopeProjectId != nil,
+             hasAnyMoreOlderWorkSessions,
+             hasMoreBeyondSettledShelf || !visibleSessionGroups.contains(where: { $0.id == workSettledSectionId }) {
+            workLoadMoreSessionsRow(allHistory: hasMoreBeyondSettledShelf)
           }
           // A deleted chat is not archived: one quiet way to where it is.
           if selectedStatus == .archived, inputs.activeProjectId != nil {
@@ -3232,8 +3359,10 @@ struct WorkRootListScreen: View, Equatable {
             showsDivider: session.id != rows.last?.id
           )
         }
-        if group.id == workSettledSectionId, inputs.workHasMoreSettledSessions {
-          workLoadMoreSettledRow()
+        if group.id == workSettledSectionId,
+           hasAnyMoreOlderWorkSessions,
+           !hasMoreBeyondSettledShelf {
+          workLoadMoreSessionsRow(allHistory: false)
         }
       }
     } header: {
@@ -3278,16 +3407,17 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   @ViewBuilder
-  private func workLoadMoreSettledRow() -> some View {
+  private func workLoadMoreSessionsRow(allHistory: Bool) -> some View {
+    let loading = isLoadingAnyMoreOlderWorkSessions
     Button {
-      Task { await syncService.loadOlderSettledWorkSessions() }
+      Task { await loadMoreWorkSessions() }
     } label: {
       HStack(spacing: 6) {
-        if inputs.workLoadingMoreSettledSessions {
+        if loading {
           ProgressView()
             .controlSize(.small)
         }
-        Text(inputs.workLoadingMoreSettledSessions ? "Loading older…" : "Show older settled")
+        Text(loading ? "Loading older…" : (allHistory ? "Show older sessions" : "Show older settled"))
           .font(.caption.weight(.medium))
           .foregroundStyle(ADEColor.textSecondary)
       }
@@ -3295,7 +3425,7 @@ struct WorkRootListScreen: View, Equatable {
       .padding(.vertical, 8)
     }
     .buttonStyle(.plain)
-    .disabled(inputs.workLoadingMoreSettledSessions)
+    .disabled(loading)
     .listRowInsets(workGroupedRowInsets)
     .listRowBackground(Color.clear)
     .listRowSeparator(.hidden)

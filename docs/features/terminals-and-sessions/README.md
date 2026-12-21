@@ -328,8 +328,8 @@ text. It is a DOM layer, never input. See
 that have ended, are not archived, and nobody typed into. One replaced by a
 relaunch goes at once; exit 0 or a DAEX stop waits 10 minutes; a crash waits
 until the chat settles. Deletion, not archive, because hidden rows still fill
-a `session.list` page (the cross-machine read uses `limit: 200`,
-`settledLimit: 40`).
+the first `session.list` page (the cross-machine read uses `limit: 200`,
+`settledLimit: 60`).
 
 - **Relaunch reuses the shell** when the same chat launches again on the lane: it waits up to 5 s for the old process, checks eligibility (`canRelaunchIn`), and runs the new process in that row (`freshRun`) with a fresh transcript. `daex app-control launch --new-shell` opts out.
 - **Typing makes a shell the person's** (`terminal.write { fromUser }` from a user client); it is never deleted or reused. The RPC server strips `fromUser` from non-user callers.

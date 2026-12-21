@@ -545,6 +545,20 @@ func syncShouldQueueCommandAfterSendFailure(
   return !canSendLiveRequests || isSyncRequestTimeoutError(error) || isSyncHostUnavailableError(error)
 }
 
+/// Which focused-host pagination strategy reaches older Work sessions beyond
+/// the initial 200/60 compact head page.
+enum WorkOlderSessionsMode: Equatable {
+  /// First page returned all eligible sessions (or the host exhausted).
+  case none
+  /// First page was below 200 and filled the 60-row settled budget: walk older
+  /// settled rows via `settledOnly` + `settledBefore`.
+  case settledOnly
+  /// First page filled the 200-row cap (even with zero settled rows): walk ALL
+  /// eligible non-archived regular sessions via `workPage` in strictly
+  /// descending `(startedAt, id)` order.
+  case allHistory
+}
+
 /// The work list after a `work.listSessions` delta: `upserted` rows replace
 /// or join `base`, `removedIds` leave it, and `order` (every id, when the host
 /// sent it) sets the order; without it the base order holds and new rows go
@@ -5965,21 +5979,69 @@ final class SyncService: ObservableObject {
   /// Host-stamped `settledSubagentCount` (from compact `work.listSessions` with
   /// `excludeSettledSubagents: true`), preserved across local SQLite round-trips.
   private var sessionSettledSubagentCounts: [String: Int] = [:]
-  /// Extra Work sessions retained beyond the initial compact page (on-demand
-  /// `work.getSession` hydrations and older settled pages) so periodic
-  /// `refreshWorkSessions` prunes do not evict them. Ordered LRU and cleared on
-  /// project switch.
-  private var workExtraRetainedSessions: [String: TerminalSessionSummary] = [:]
-  private var workExtraRetainedSessionOrder: [String] = []
-  private var workLoadingMoreSettledToken: Int = 0
+  /// Lightweight projection metadata kept for explicitly retained off-page Work
+  /// sessions (never stale row snapshots that could resurrect remote deletes or
+  /// overwrite live SQLite edits).
+  private struct RetainedWorkSessionMeta: Equatable {
+    var parentIdentityKey: String?
+    var parentBotId: String?
+    var settledSubagentCount: Int?
+
+    init(_ row: TerminalSessionSummary) {
+      let trimmedKey = row.parentIdentityKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+      self.parentIdentityKey = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
+      self.parentBotId = row.parentBotId
+      self.settledSubagentCount = (row.settledSubagentCount ?? 0) > 0 ? row.settledSubagentCount : nil
+    }
+  }
+
+  /// Strict `(startedAt, id)` keyset cursor for `workPage` history pagination,
+  /// matching SQLite's binary tuple order `(s.started_at, s.id) < (?, ?)`.
+  private struct WorkHistoryCursor: Equatable {
+    let startedAt: String
+    let id: String
+
+    var payload: [String: Any] {
+      ["startedAt": startedAt, "id": id]
+    }
+
+    func isStrictlyOlder(than other: WorkHistoryCursor) -> Bool {
+      if startedAt != other.startedAt {
+        return startedAt.utf8.lexicographicallyPrecedes(other.startedAt.utf8)
+      }
+      return id.utf8.lexicographicallyPrecedes(other.id.utf8)
+    }
+  }
+
+  /// Extra Work sessions retained beyond the initial compact 200/60 page
+  /// (on-demand `work.getSession` hydrations, older settled pages, and
+  /// `workPage` history pages) so periodic `refreshWorkSessions` prunes do not
+  /// evict them. Cleared on project switch, account leave, and explicit
+  /// `clearRetained` refresh; never truncated by a hard retention cap.
+  private var workExtraRetainedSessions: [String: RetainedWorkSessionMeta] = [:]
+  // Only the outstanding read can resurrect an eviction. Do not retain a
+  // tombstone for every deletion over the lifetime of a project.
+  private var workEvictedDuringPage = Set<String>()
+  private var workLoadingMoreSessionsToken: Int = 0
   private var workHasLoadedOlderSettledPage = false
   private var workSettledCursor: [String: Any]? = nil
   private var workSettledExhausted = false
-  @Published private(set) var workHasMoreSettledSessions = false
-  @Published private(set) var workLoadingMoreSettledSessions = false
+  private var workHistoryCursor: WorkHistoryCursor? = nil
+  private var workHistoryExhausted = false
+  private var workHistoryUnsupported = false
+  @Published private(set) var workOlderSessionsMode: WorkOlderSessionsMode = .none
+  @Published private(set) var workHasMoreOlderSessions = false
+  @Published private(set) var workLoadingMoreSessions = false
   private let workSettledPageSize = 60
   private let workSessionListLimit = 200
-  private let maxWorkExtraRetainedSessions = 600
+  private let workHistoryPageSize = 120
+  private let workHistoryMaxReadsPerAction = 5
+  /// Bounded steady-state SQLite unarchived read budget (800), expanded only
+  /// when the user explicitly pages or hydrates more sessions so paged rows
+  /// are never truncated while normal refreshes never full-scan SQLite.
+  private var workUnarchivedFetchLimit: Int {
+    max(800, workSessionListLimit + workExtraRetainedSessions.count + 64)
+  }
   /// The host's `toolUse` and `currentTurnStartedAt` for each session, kept
   /// out of the database for the reason `sessionParentIdentityKeys` is: both
   /// are read-time projections with no `terminal_sessions` column. The row's
@@ -13772,6 +13834,7 @@ final class SyncService: ObservableObject {
     chatThreadRegistry.purgeAll()
     workSessionsConditionalCache = nil
     workSessionsCacheLoadedKeys = []
+    resetWorkSessionPagingAndRetentionState()
     clearPullRequestCaches()
     if let dir = Self.workSessionsCacheDirectory {
       try? FileManager.default.removeItem(at: dir)
@@ -14025,6 +14088,7 @@ final class SyncService: ObservableObject {
     // folder goes too, so a save already on its way to the disk fails.
     workSessionsConditionalCache = nil
     workSessionsCacheLoadedKeys = []
+    resetWorkSessionPagingAndRetentionState()
     lastFocusedActivityRows = nil
     activityOtherMachines = []
     activityHiddenChatIds = []
@@ -14483,12 +14547,8 @@ final class SyncService: ObservableObject {
     let scope = try captureHydrationProjectScope()
     try requireCurrentHydrationProjectScope(scope)
     if clearRetained {
-      workExtraRetainedSessions.removeAll()
-      workExtraRetainedSessionOrder.removeAll()
-      workHasLoadedOlderSettledPage = false
-      workSettledExhausted = false
-      workLoadingMoreSettledToken += 1
-      workLoadingMoreSettledSessions = false
+      workLoadingMoreSessionsToken += 1
+      if workLoadingMoreSessions { workLoadingMoreSessions = false }
     }
     let statusAttempt = beginDomainHydrationAttempt([.work])
     do {
@@ -14636,54 +14696,34 @@ final class SyncService: ObservableObject {
         // A head row speaks for itself; the others keep what they had.
         ingestSessionToolUse(from: sessions, stamp: toolUseStamp, partial: true)
       } else {
+        if clearRetained { resetWorkSessionPagingAndRetentionState() }
+        updateWorkPagingState(from: sessions)
+        if !workExtraRetainedSessions.isEmpty {
+          let freshIds = Set(sessions.map(\.id))
+          for session in sessions where workExtraRetainedSessions[session.id] != nil {
+            workExtraRetainedSessions[session.id] = RetainedWorkSessionMeta(session)
+          }
+          let offPageIds = workExtraRetainedSessions.keys.filter { !freshIds.contains($0) }
+          if !offPageIds.isEmpty {
+            // Reconcile off-page retained ids against live SQLite in one
+            // batched PK lookup so remote deletes/archives are evicted instead
+            // of preserved, without full-DB reads or overwriting live edits.
+            let presence = await readDatabaseOffMain { $0.fetchSessionPresence(ids: offPageIds) }
+            try requireCurrentHydrationProjectScope(scope)
+            for id in offPageIds {
+              guard let isArchived = presence[id], !isArchived else {
+                workExtraRetainedSessions.removeValue(forKey: id)
+                continue
+              }
+            }
+          }
+        }
         ingestSessionParentIdentityKeys(from: sessions)
         ingestSessionToolUse(from: sessions, stamp: toolUseStamp, partial: false)
       }
-      if !partialList {
-        updateWorkSettledPagingState(from: sessions)
-      }
-      let sessionsToPersist: [TerminalSessionSummary]
-      if partialList || workExtraRetainedSessions.isEmpty {
-        sessionsToPersist = sessions
-      } else {
-        // Reconcile retained off-page snapshots against the live local DB by PK
-        // so deletes/archives replicated from another device are evicted instead
-        // of resurrected on refresh (without being bounded by `fetchSessions`'s limit).
-        let retainedIds = workExtraRetainedSessionOrder
-        let existingDbRowsById: [String: TerminalSessionSummary] = await readDatabaseOffMain { db in
-          var found: [String: TerminalSessionSummary] = [:]
-          found.reserveCapacity(retainedIds.count)
-          for id in retainedIds {
-            if let row = db.fetchSession(id: id) {
-              found[id] = row
-            }
-          }
-          return found
-        }
-        try requireCurrentHydrationProjectScope(scope)
-        let freshIds = Set(sessions.map(\.id))
-        var merged = sessions
-        for extraId in workExtraRetainedSessionOrder {
-          guard let extraRow = workExtraRetainedSessions[extraId] else { continue }
-          if freshIds.contains(extraId) {
-            // Fresh list now includes this row directly: drop duplicate retained copy.
-            evictWorkExtraRetainedSession(id: extraId)
-          } else if let dbRow = existingDbRowsById[extraId] {
-            if dbRow.archivedAt != nil {
-              evictWorkExtraRetainedSession(id: extraId)
-            } else {
-              merged.append(extraRow)
-            }
-          } else {
-            // Row was removed from the local replica (e.g. deleted remotely): do not resurrect.
-            evictWorkExtraRetainedSession(id: extraId)
-          }
-        }
-        sessionsToPersist = merged
-      }
       let knownLaneIds = Set(await readDatabaseOffMain { $0.fetchLanes(includeArchived: true) }.map(\.id))
       try requireCurrentHydrationProjectScope(scope)
-      if !syncMissingWorkSessionLaneIds(sessions: sessionsToPersist, knownLaneIds: knownLaneIds).isEmpty {
+      if !syncMissingWorkSessionLaneIds(sessions: sessions, knownLaneIds: knownLaneIds).isEmpty {
         // Fetch only the cheap lane identity/status projection needed to
         // satisfy the session foreign-key boundary. Rich git/conflict/rebase
         // decorations stay lazy and must not turn a Work refresh into a large
@@ -14695,22 +14735,16 @@ final class SyncService: ObservableObject {
         )
       }
       try requireCurrentHydrationProjectScope(scope)
-      // Synchronously include any older-page or on-demand rows retained while
-      // lane hydration was suspended so this refresh cannot prune them.
-      var finalSessionsToPersist = sessionsToPersist
-      if !partialList, !workExtraRetainedSessionOrder.isEmpty {
-        let alreadyIncluded = Set(finalSessionsToPersist.map(\.id))
-        for extraId in workExtraRetainedSessionOrder where !alreadyIncluded.contains(extraId) {
-          if let extraRow = workExtraRetainedSessions[extraId] {
-            finalSessionsToPersist.append(extraRow)
-          }
-        }
-      }
+      // Synchronously capture all currently retained ids (including any older
+      // page that landed while lane hydration awaited) so pruneAbsent keeps
+      // their live SQLite rows untouched without re-inserting stale copies.
+      let preserveIds = partialList ? Set<String>() : Set(workExtraRetainedSessions.keys)
       try database.replaceTerminalSessions(
-        finalSessionsToPersist,
+        sessions,
         expectedProjectId: scope.projectId,
         pruneAbsent: !partialList,
-        pruneScope: .unarchivedOnly
+        pruneScope: .unarchivedOnly,
+        preserveSessionIds: preserveIds
       )
       finishDomainHydrationAttempt(statusAttempt, phase: .ready)
     } catch is CancellationError {
@@ -15939,7 +15973,8 @@ final class SyncService: ObservableObject {
   }
 
   func fetchSessions() async throws -> [TerminalSessionSummary] {
-    let rows = await readDatabaseOffMain { $0.fetchSessions() }
+    let unarchivedLimit = workUnarchivedFetchLimit
+    let rows = await readDatabaseOffMain { $0.fetchSessions(unarchivedLimit: unarchivedLimit) }
     return overlayLocalSessions(rows)
   }
 
@@ -15959,11 +15994,16 @@ final class SyncService: ObservableObject {
     archivedLanes: [LaneSummary]
   ) {
     let database = self.database
-    let read = {
+    let read: (Int) async -> (
+      sessions: [TerminalSessionSummary],
+      lanes: [LaneSummary],
+      pullRequests: [PullRequestListItem],
+      archivedLanes: [LaneSummary]
+    ) = { unarchivedLimit in
       await Task.detached(priority: .userInitiated) {
         let allLanes = database.fetchLanes(includeArchived: true)
         return (
-          sessions: database.fetchSessions(),
+          sessions: database.fetchSessions(unarchivedLimit: unarchivedLimit),
           lanes: allLanes.filter { $0.archivedAt == nil },
           pullRequests: database.fetchPullRequestListItems(),
           archivedLanes: allLanes.filter { $0.archivedAt != nil }
@@ -15971,10 +16011,10 @@ final class SyncService: ObservableObject {
       }.value
     }
     let accountGeneration = accountDataGeneration
-    var rows = await read()
+    var rows = await read(workUnarchivedFetchLimit)
     // An account change during the read reset the replica: these rows are
     // the former account's. Read the new replica instead.
-    if accountGeneration != accountDataGeneration { rows = await read() }
+    if accountGeneration != accountDataGeneration { rows = await read(workUnarchivedFetchLimit) }
     return (overlayLocalSessions(rows.sessions), rows.lanes, rows.pullRequests, rows.archivedLanes)
   }
 
@@ -15996,7 +16036,7 @@ final class SyncService: ObservableObject {
   /// Safe from a render path — the bump is debounced, and the pass it triggers
   /// re-prunes, finds nothing, and stops.
   private func localSessions() -> [TerminalSessionSummary] {
-    overlayLocalSessions(database.fetchSessions())
+    overlayLocalSessions(database.fetchSessions(unarchivedLimit: workUnarchivedFetchLimit))
   }
 
   /// `localSessions()` for rows already read from the database.
@@ -16038,6 +16078,7 @@ final class SyncService: ObservableObject {
   /// the app was relaunched, and "identity, but stale" is the one failure a
   /// lineage chip must not have.
   func ingestSessionParentIdentityKeys(from sessions: [TerminalSessionSummary]) {
+    let freshIds = Set(sessions.map(\.id))
     var next: [String: String] = [:]
     next.reserveCapacity(sessions.count)
     for session in sessions {
@@ -16045,19 +16086,27 @@ final class SyncService: ObservableObject {
         .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { continue }
       next[session.id] = key
     }
-    let botIds = Dictionary(sessions.compactMap { session in session.parentBotId.map { (session.id, $0) } }) { _, last in last }
-    if botIds != sessionParentBotIds { sessionParentBotIds = botIds }
+    var botIds = Dictionary(sessions.compactMap { session in session.parentBotId.map { (session.id, $0) } }) { _, last in last }
     var nextSettledCounts: [String: Int] = [:]
     for session in sessions {
       if let count = session.settledSubagentCount, count > 0 {
         nextSettledCounts[session.id] = count
       }
     }
-    for (extraId, extraRow) in workExtraRetainedSessions {
-      if nextSettledCounts[extraId] == nil, let count = extraRow.settledSubagentCount, count > 0 {
+    // Preserve projection metadata for off-page retained rows without ever
+    // overriding a row present in the fresh authoritative head list.
+    for (extraId, meta) in workExtraRetainedSessions where !freshIds.contains(extraId) {
+      if next[extraId] == nil, let key = meta.parentIdentityKey {
+        next[extraId] = key
+      }
+      if botIds[extraId] == nil, let botId = meta.parentBotId {
+        botIds[extraId] = botId
+      }
+      if nextSettledCounts[extraId] == nil, let count = meta.settledSubagentCount, count > 0 {
         nextSettledCounts[extraId] = count
       }
     }
+    if botIds != sessionParentBotIds { sessionParentBotIds = botIds }
     if nextSettledCounts != sessionSettledSubagentCounts {
       sessionSettledSubagentCounts = nextSettledCounts
     }
@@ -16250,7 +16299,37 @@ final class SyncService: ObservableObject {
     return payload
   }
 
-  private func updateWorkSettledPagingState(from sessions: [TerminalSessionSummary]) {
+  private func recomputeWorkHasMoreOlderSessions() {
+    let nextHasMore: Bool
+    switch workOlderSessionsMode {
+    case .none:
+      nextHasMore = false
+    case .settledOnly:
+      nextHasMore = !workSettledExhausted && workSettledCursor != nil
+    case .allHistory:
+      nextHasMore = !workHistoryExhausted
+    }
+    if workHasMoreOlderSessions != nextHasMore {
+      workHasMoreOlderSessions = nextHasMore
+    }
+  }
+
+  private func updateWorkPagingState(from sessions: [TerminalSessionSummary]) {
+    if !workHistoryUnsupported && (sessions.count >= workSessionListLimit || workHistoryCursor != nil) {
+      if workSettledCursor == nil && !workSettledExhausted {
+        workSettledCursor = workSettledCursorPayload(from: sessions)
+      }
+      // First page hit the 200-row cap (even with zero settled rows): walk ALL
+      // eligible non-archived regular sessions via `workPage`.
+      if workOlderSessionsMode != .allHistory {
+        workOlderSessionsMode = .allHistory
+      }
+      recomputeWorkHasMoreOlderSessions()
+      return
+    }
+
+    // First page is below 200: all unsettled sessions fit, so only older
+    // settled rows can remain via the cheap `settledOnly` cursor path.
     let settledCount = sessions.reduce(into: 0) { count, row in
       if let settledAt = row.settledAt?.trimmingCharacters(in: .whitespacesAndNewlines), !settledAt.isEmpty {
         count += 1
@@ -16259,36 +16338,59 @@ final class SyncService: ObservableObject {
     let unsettledCount = sessions.count - settledCount
     let expectedSettledRoom = min(workSettledPageSize, max(0, workSessionListLimit - unsettledCount))
     let legacyHostIgnoredSettledLimit = settledCount > workSettledPageSize
-    let pageWasFull = !legacyHostIgnoredSettledLimit && expectedSettledRoom > 0 && settledCount >= expectedSettledRoom
-    if !pageWasFull {
+    let settledPageWasFull = !legacyHostIgnoredSettledLimit && expectedSettledRoom > 0 && settledCount >= expectedSettledRoom
+    if !settledPageWasFull {
       workSettledExhausted = false
       workSettledCursor = nil
-      if workHasMoreSettledSessions { workHasMoreSettledSessions = false }
+      if workOlderSessionsMode != .none {
+        workOlderSessionsMode = .none
+      }
+      recomputeWorkHasMoreOlderSessions()
       return
     }
-    if !workHasLoadedOlderSettledPage && !workSettledExhausted {
+    if workOlderSessionsMode != .settledOnly {
+      workOlderSessionsMode = .settledOnly
+    }
+    if (!workHasLoadedOlderSettledPage || workSettledCursor == nil) && !workSettledExhausted {
       workSettledCursor = workSettledCursorPayload(from: sessions)
     }
-    let nextHasMore = !workSettledExhausted && workSettledCursor != nil
-    if workHasMoreSettledSessions != nextHasMore {
-      workHasMoreSettledSessions = nextHasMore
-    }
+    recomputeWorkHasMoreOlderSessions()
   }
 
   private func resetWorkSessionPagingAndRetentionState() {
     workExtraRetainedSessions.removeAll()
-    workExtraRetainedSessionOrder.removeAll()
+    workEvictedDuringPage.removeAll()
     workHasLoadedOlderSettledPage = false
     workSettledCursor = nil
     workSettledExhausted = false
-    workHasMoreSettledSessions = false
-    workLoadingMoreSettledSessions = false
-    workLoadingMoreSettledToken += 1
+    workHistoryCursor = nil
+    workHistoryExhausted = false
+    workHistoryUnsupported = false
+    if workOlderSessionsMode != .none { workOlderSessionsMode = .none }
+    if workHasMoreOlderSessions { workHasMoreOlderSessions = false }
+    if workLoadingMoreSessions { workLoadingMoreSessions = false }
+    workLoadingMoreSessionsToken += 1
   }
 
-  private func evictWorkExtraRetainedSession(id: String) {
-    if workExtraRetainedSessions.removeValue(forKey: id) != nil {
-      workExtraRetainedSessionOrder.removeAll { $0 == id }
+  private func evictWorkExtraRetainedSession(id: String, recordTombstone: Bool = true) {
+    let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    workExtraRetainedSessions.removeValue(forKey: trimmed)
+    if recordTombstone && workLoadingMoreSessions {
+      workEvictedDuringPage.insert(trimmed)
+    }
+  }
+
+  private func recordRetainedWorkSessionMeta(id: String, meta: RetainedWorkSessionMeta) {
+    workExtraRetainedSessions[id] = meta
+    if let key = meta.parentIdentityKey {
+      sessionParentIdentityKeys[id] = key
+    }
+    if let botId = meta.parentBotId {
+      sessionParentBotIds[id] = botId
+    }
+    if let count = meta.settledSubagentCount, count > 0 {
+      sessionSettledSubagentCounts[id] = count
     }
   }
 
@@ -16334,128 +16436,121 @@ final class SyncService: ObservableObject {
       return false
     }
     for row in rows {
+      let meta = RetainedWorkSessionMeta(row)
       if retainAcrossRefreshes {
-        if workExtraRetainedSessions[row.id] != nil {
-          workExtraRetainedSessionOrder.removeAll { $0 == row.id }
-        }
-        workExtraRetainedSessions[row.id] = row
-        workExtraRetainedSessionOrder.append(row.id)
+        recordRetainedWorkSessionMeta(id: row.id, meta: meta)
+      } else {
+        if let key = meta.parentIdentityKey { sessionParentIdentityKeys[row.id] = key }
+        if let botId = meta.parentBotId { sessionParentBotIds[row.id] = botId }
+        if let count = meta.settledSubagentCount, count > 0 { sessionSettledSubagentCounts[row.id] = count }
       }
-      if let key = row.parentIdentityKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
-        sessionParentIdentityKeys[row.id] = key
-      }
-      if let botId = row.parentBotId {
-        sessionParentBotIds[row.id] = botId
-      }
-      if let count = row.settledSubagentCount, count > 0 {
-        sessionSettledSubagentCounts[row.id] = count
-      }
-    }
-    while workExtraRetainedSessionOrder.count > maxWorkExtraRetainedSessions {
-      let oldestId = workExtraRetainedSessionOrder.removeFirst()
-      workExtraRetainedSessions.removeValue(forKey: oldestId)
     }
     localStateRevision += 1
     return true
   }
 
-  func loadOlderSettledWorkSessions() async {
-    guard !workLoadingMoreSettledSessions, workHasMoreSettledSessions, !workSettledExhausted,
-          let cursor = workSettledCursor, canSendLiveRequests() else { return }
+  func loadOlderWorkSessions() async {
+    guard !workLoadingMoreSessions, workHasMoreOlderSessions, canSendLiveRequests() else { return }
     guard let scope = try? captureHydrationProjectScope() else { return }
-    workLoadingMoreSettledToken += 1
-    let requestToken = workLoadingMoreSettledToken
-    workLoadingMoreSettledSessions = true
+    let mode = workOlderSessionsMode
+    guard mode != .none else { return }
+    workLoadingMoreSessionsToken += 1
+    let requestToken = workLoadingMoreSessionsToken
+    workEvictedDuringPage.removeAll()
+    workLoadingMoreSessions = true
     defer {
-      if workLoadingMoreSettledToken == requestToken {
-        workLoadingMoreSettledSessions = false
+      if workLoadingMoreSessionsToken == requestToken {
+        workLoadingMoreSessions = false
+        workEvictedDuringPage.removeAll()
       }
     }
+
+    let mixed = mode == .allHistory
+    let limit = mixed ? workHistoryPageSize : workSettledPageSize
+    let settledBefore = workSettledCursor
+    var before = workHistoryCursor
+    func stillCurrent() -> Bool {
+      workLoadingMoreSessionsToken == requestToken && workOlderSessionsMode == mode
+        && (try? requireCurrentHydrationProjectScope(scope)) != nil
+    }
     do {
-      let raw = try await sendCommand(
-        action: "work.listSessions",
-        args: [
-          "limit": workSettledPageSize,
-          "settledLimit": workSettledPageSize,
-          "includeArchived": false,
-          "excludeSettledSubagents": true,
-          "settledOnly": true,
-          "settledBefore": cursor,
-        ],
-        targetProjectId: scope.projectId,
-        targetProjectRootPath: scope.rootPath,
-        fallbackToActiveProjectScope: false
-      )
-      try requireCurrentHydrationProjectScope(scope)
-      let page = try await decodeHydrationPayloadOffMain(
-        raw,
-        as: [TerminalSessionSummary].self,
-        domainLabel: "older settled work sessions",
-        decoder: decoder
-      )
-      try requireCurrentHydrationProjectScope(scope)
-      guard workLoadingMoreSettledToken == requestToken else { return }
-      let settledPage = page.filter { !($0.settledAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && $0.archivedAt == nil }
-      if !settledPage.isEmpty {
-        // Check which rows already exist in SQLite by PK so we insert genuinely
-        // missing rows without overwriting newer local edits (e.g. renames) on
-        // existing rows, while still retaining every page row across refreshes.
-        let pageIds = settledPage.map(\.id)
-        let existingById: [String: TerminalSessionSummary] = await readDatabaseOffMain { db in
-          var found: [String: TerminalSessionSummary] = [:]
-          found.reserveCapacity(pageIds.count)
-          for id in pageIds {
-            if let row = db.fetchSession(id: id) {
-              found[id] = row
-            }
+      // The mixed walk can overlap the whole activity-ranked first page.
+      // Skip overlaps in a bounded number of requests, retaining the boundary
+      // even when this tap encounters no new rows.
+      for _ in 0..<(mixed ? workHistoryMaxReadsPerAction : 1) {
+        var args: [String: Any] = [
+          "limit": limit, "includeArchived": false, "excludeSettledSubagents": true,
+        ]
+        if mixed {
+          var marker: [String: Any] = [:]
+          if let before { marker["before"] = before.payload }
+          args["workPage"] = marker
+        } else if let settledBefore {
+          args["settledLimit"] = limit
+          args["settledOnly"] = true
+          args["settledBefore"] = settledBefore
+        } else {
+          return
+        }
+        let raw = try await sendCommand(
+          action: "work.listSessions", args: args,
+          targetProjectId: scope.projectId, targetProjectRootPath: scope.rootPath,
+          fallbackToActiveProjectScope: false
+        )
+        guard stillCurrent() else { return }
+        let page = try await decodeHydrationPayloadOffMain(
+          raw, as: [TerminalSessionSummary].self,
+          domainLabel: "older work sessions", decoder: decoder
+        )
+        guard stillCurrent() else { return }
+        if mixed {
+          guard let last = page.last, !last.startedAt.isEmpty, !last.id.isEmpty else {
+            workHistoryExhausted = true
+            break
           }
-          return found
-        }
-        try requireCurrentHydrationProjectScope(scope)
-        guard workLoadingMoreSettledToken == requestToken else { return }
-        let missingRows = settledPage.filter { existingById[$0.id] == nil }
-        if !missingRows.isEmpty {
-          let persisted = await retainExtraWorkSessions(missingRows, scope: scope, retainAcrossRefreshes: true)
-          guard persisted, workLoadingMoreSettledToken == requestToken else { return }
-        }
-        // Re-read existing rows after any lane hydration await so we retain
-        // their newest local DB snapshot rather than an older wire copy.
-        let existingRowsToRetain: [TerminalSessionSummary] = settledPage.compactMap { wireRow in
-          guard existingById[wireRow.id] != nil else { return nil }
-          var current = database.fetchSession(id: wireRow.id) ?? wireRow
-          if current.settledSubagentCount == nil { current.settledSubagentCount = wireRow.settledSubagentCount }
-          return current
-        }
-        for row in existingRowsToRetain {
-          if workExtraRetainedSessions[row.id] != nil {
-            workExtraRetainedSessionOrder.removeAll { $0 == row.id }
+          let next = WorkHistoryCursor(startedAt: last.startedAt, id: last.id)
+          if let before, !next.isStrictlyOlder(than: before) {
+            // Hosts predating workPage can still page from a settled cursor.
+            workHistoryUnsupported = true
+            workOlderSessionsMode = workSettledCursor == nil ? .none : .settledOnly
+            break
           }
-          workExtraRetainedSessions[row.id] = row
-          workExtraRetainedSessionOrder.append(row.id)
-          if let count = row.settledSubagentCount, count > 0 {
-            sessionSettledSubagentCounts[row.id] = count
+          before = next
+        }
+        let eligible = page.filter { $0.archivedAt == nil && (mixed || $0.settledAt != nil) }
+        let ids = eligible.map(\.id)
+        let presence = await readDatabaseOffMain { $0.fetchSessionPresence(ids: ids) }
+        guard stillCurrent() else { return }
+        var missing = eligible.filter { presence[$0.id] == nil && !workEvictedDuringPage.contains($0.id) }
+        if !missing.isEmpty {
+          guard await ensureMissingLanesHydrated(for: missing, scope: scope), stillCurrent() else { return }
+          // Lane hydration can yield to a newer head refresh or a delete.
+          // Check again immediately before this one-page write.
+          let now = database.fetchSessionPresence(ids: missing.map(\.id))
+          missing.removeAll { now[$0.id] != nil || workEvictedDuringPage.contains($0.id) }
+          if !missing.isEmpty {
+            try database.replaceTerminalSessions(missing, expectedProjectId: scope.projectId, pruneAbsent: false)
           }
         }
-        while workExtraRetainedSessionOrder.count > maxWorkExtraRetainedSessions {
-          let oldestId = workExtraRetainedSessionOrder.removeFirst()
-          workExtraRetainedSessions.removeValue(forKey: oldestId)
+        for row in eligible where presence[row.id] != true && !workEvictedDuringPage.contains(row.id) {
+          recordRetainedWorkSessionMeta(id: row.id, meta: RetainedWorkSessionMeta(row))
         }
-        workHasLoadedOlderSettledPage = true
+        if !missing.isEmpty { localStateRevision += 1 }
+        if mixed {
+          workHistoryCursor = before
+          workHistoryExhausted = page.count < limit
+          if workHistoryExhausted || !missing.isEmpty { break }
+        } else {
+          let next = workSettledCursorPayload(from: eligible)
+          let advanced = workSettledCursorIsStrictlyOlder(next, than: settledBefore)
+          workHasLoadedOlderSettledPage = true
+          if advanced { workSettledCursor = next }
+          workSettledExhausted = !advanced || eligible.count < limit
+        }
       }
-      try requireCurrentHydrationProjectScope(scope)
-      guard workLoadingMoreSettledToken == requestToken else { return }
-      let pageOldestCursor = workSettledCursorPayload(from: settledPage)
-      let advanced = workSettledCursorIsStrictlyOlder(pageOldestCursor, than: cursor)
-      if advanced {
-        workSettledCursor = pageOldestCursor
-      }
-      let reachedCap = workExtraRetainedSessions.count >= maxWorkExtraRetainedSessions
-      if !advanced || settledPage.count < workSettledPageSize || reachedCap {
-        workSettledExhausted = true
-        workHasMoreSettledSessions = false
-      }
+      recomputeWorkHasMoreOlderSessions()
     } catch {
-      // Keep the button retryable on transient network error.
+      // The last committed cursor remains available for retry.
     }
   }
 
@@ -23182,7 +23277,10 @@ final class SyncService: ObservableObject {
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
-    evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
+    evictWorkExtraRetainedSession(
+      id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines),
+      recordTombstone: false
+    )
   }
 
   func deleteChatSession(sessionId: String) async throws {
@@ -35132,7 +35230,9 @@ extension SyncService {
       rosterOlderChats[projectId] = state
       var payload: [String: Any] = ["projectId": projectId, "limit": all ? 500 : 100]
       if let next = state.next { payload["before"] = next.payload }
-      guard let page = await requestRosterChats(payload: payload) else {
+      guard let page = await requestRosterChats(payload: payload),
+            page.projectId == projectId
+      else {
         if var failed = rosterOlderChats[projectId] {
           failed.loading = false
           rosterOlderChats[projectId] = failed
@@ -35157,6 +35257,7 @@ extension SyncService {
           let project = rosterProjects.first(where: { $0.projectId == projectId }),
           project.chatTotal != nil,
           let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
+          page.projectId == projectId,
           !page.chats.isEmpty
     else { return false }
     RosterChatLiveMetaStore.shared.ingest(page.chats)
@@ -35194,6 +35295,7 @@ extension SyncService {
 
   private func requestRosterChats(payload: [String: Any]) async -> RemoteRosterChatsPayload? {
     let generation = rosterOlderChatsGeneration
+    let accountGeneration = accountDataGeneration
     let requestId = makeRequestId()
     do {
       let raw = try await awaitResponse(
@@ -35203,9 +35305,13 @@ extension SyncService {
       ) {
         self.sendEnvelope(type: "roster_chats_request", requestId: requestId, payload: payload)
       }
-      guard generation == rosterOlderChatsGeneration else { return nil }
+      guard generation == rosterOlderChatsGeneration,
+            accountGeneration == accountDataGeneration
+      else { return nil }
       let page = await machineConnectionDecodeOffMain(raw, as: RemoteRosterChatsPayload.self)
-      guard generation == rosterOlderChatsGeneration else { return nil }
+      guard generation == rosterOlderChatsGeneration,
+            accountGeneration == accountDataGeneration
+      else { return nil }
       return page
     } catch {
       syncConnectLog.info("roster chats request failed error=\(String(describing: error), privacy: .public)")
@@ -35368,7 +35474,7 @@ extension SyncService {
     guard activeProjectId != nil else { return nil }
     return buildActiveProjectLocalRoster(
       lanes: database.fetchLanes(includeArchived: false),
-      sessionRows: database.fetchSessions()
+      sessionRows: database.fetchSessions(unarchivedLimit: workUnarchivedFetchLimit)
     )
   }
 
@@ -35378,8 +35484,9 @@ extension SyncService {
   /// new one.
   func buildActiveProjectLocalRosterOffMain() async -> RemoteRosterProject? {
     guard let projectId = activeProjectId else { return nil }
+    let unarchivedLimit = workUnarchivedFetchLimit
     let rows = await readDatabaseOffMain { database in
-      (lanes: database.fetchLanes(includeArchived: false), sessions: database.fetchSessions())
+      (lanes: database.fetchLanes(includeArchived: false), sessions: database.fetchSessions(unarchivedLimit: unarchivedLimit))
     }
     guard activeProjectId == projectId else { return nil }
     return buildActiveProjectLocalRoster(lanes: rows.lanes, sessionRows: rows.sessions)
@@ -35626,7 +35733,10 @@ extension SyncService {
       targetProjectRootPath: foreign ? project.rootPath : nil
     )
     if !foreign, action == "chat.delete" || action == "chat.archive" || action == "chat.unarchive" {
-      evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
+      evictWorkExtraRetainedSession(
+        id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines),
+        recordTombstone: action != "chat.unarchive"
+      )
     }
     requestRosterSnapshot()
   }

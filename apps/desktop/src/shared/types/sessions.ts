@@ -1282,6 +1282,10 @@ export type ListSessionsArgs = {
    * order `(settled_at desc, coalesce(last_output_at, started_at) desc, started_at desc, id desc)`.
    */
   settledBefore?: SettledSessionCursor;
+  /** Browse the whole Work roster independently of the activity-ranked first
+   * page. An empty object starts at the newest creation. The last wire row
+   * supplies the exclusive cursor, even if the client already has that row. */
+  workPage?: { before?: { startedAt: string; id: string } };
 };
 
 /**

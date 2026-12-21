@@ -1397,6 +1397,7 @@ export function createSessionService({
     excludeSettledSubagents,
     settledOnly,
     settledBefore,
+    workPage,
   }: ListSessionsArgs = {}) => {
     const where: string[] = [];
     const params: (string | number | null)[] = [];
@@ -1587,6 +1588,33 @@ export function createSessionService({
       const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
       return rows.filter((row) => keptIds.has(row.id));
     };
+
+    if (workPage !== undefined) {
+      // The head can contain a mixture of active, settled and rescued parent
+      // rows in display order. It is not a contiguous prefix of history.
+      // Walk the creation index instead, so settling, typing or deleting the
+      // cursor row between requests cannot move the page boundary.
+      if (!workPage || typeof workPage !== "object" || Array.isArray(workPage)
+        || !rollUpSettledSubagents || includeArchived !== false || openOnly || status
+        || normalizedToolTypes.length || settledOnly || settledBefore || settledLimit != null) {
+        throw new Error("Work history requires an unfiltered, non-archived Work list.");
+      }
+      const before = workPage.before;
+      const clauses = [`(s.settled_at is null or ${SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL})`];
+      const values: string[] = [];
+      if (before !== undefined) {
+        if (!before || typeof before.startedAt !== "string" || !before.startedAt.trim()
+          || typeof before.id !== "string" || !before.id.trim()) {
+          throw new Error("Invalid Work history cursor.");
+        }
+        clauses.push("(s.started_at, s.id) < (?, ?)");
+        values.push(before.startedAt, before.id);
+      }
+      const pageSize = effectiveLimit != null && Number.isFinite(effectiveLimit) && effectiveLimit > 0
+        ? Math.min(Math.trunc(effectiveLimit), 200) : 120;
+      const page = queryRows(clauses, values, pageSize, "s.started_at desc, s.id desc");
+      return attachSettledSubagentCounts(page.map(mapRow) as TerminalSessionSummary[]);
+    }
 
     if (normalizedToolTypes.length > 0) {
       const legacyChatClauses: string[] = [];

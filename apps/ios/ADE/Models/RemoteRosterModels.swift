@@ -580,8 +580,9 @@ extension RosterOlderChats {
       }
     }
     if !isIdRequest {
-      next.next = page.hasMore ? page.next : nil
-      next.reachedEnd = !page.hasMore || page.next == nil
+      let noProgress = page.hasMore && page.next != nil && page.next == next.next
+      next.next = (page.hasMore && !noProgress) ? page.next : nil
+      next.reachedEnd = !page.hasMore || page.next == nil || noProgress
     }
     next.loading = false
     return next

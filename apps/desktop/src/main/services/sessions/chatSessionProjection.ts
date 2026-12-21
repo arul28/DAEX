@@ -378,6 +378,7 @@ export async function rescueTruncatedSubagentParents(
     || args.status
     || args.chatSessionId?.trim()
     || args.settledOnly
+    || args.workPage
     || Boolean(args.settledBefore)
     || sessions.length === 0
   ) {

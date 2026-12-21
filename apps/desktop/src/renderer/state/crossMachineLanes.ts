@@ -48,8 +48,10 @@ import {
   isSettledCursorStrictlyOlder,
   mergeSessionsByStartedAtDesc,
   oldestSettledSessionCursor,
+  settledCursorOfRow,
   settledRoomFor,
 } from "../../shared/sessionPagination";
+import { readWorkHistoryPage, type WorkHistoryCursor } from "../lib/workHistoryPage";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import {
   buildOptimisticChatSessionSummary,
@@ -259,7 +261,6 @@ const FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = {
  * asked for 200 summaries on every tick.
  */
 const LEGACY_FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = { limit: 60, includeArchived: false };
-const MAX_OLDER_SETTLED_SESSIONS_PER_BINDING = 600;
 /** Match the local optimistic-session window while a foreign list catches up. */
 const FOREIGN_OPTIMISTIC_SESSION_TTL_MS = 2 * 60 * 1000;
 
@@ -280,9 +281,10 @@ const pendingForeignOptimisticSessionsByBinding = new Map<
  */
 const hydratedForeignSessionsByBinding = new Map<string, Map<string, TerminalSessionSummary>>();
 /**
- * Older settled top-level rows explicitly paged in by the user ("Load older")
- * beyond the initial `FOREIGN_SETTLED_SESSION_LIMIT` page. Kept append-only so
- * periodic background refreshes never re-fetch historical settled pages.
+ * Older Work rows explicitly paged in by the user ("Load older") beyond the
+ * initial 200/60 page — both settled-only rows and supplemental `workPage`
+ * history rows (settled or unsettled). Kept append-only with no arbitrary cap
+ * so periodic background refreshes never re-fetch historical pages.
  */
 const olderSettledForeignSessionsByBinding = new Map<string, Map<string, TerminalSessionSummary>>();
 type ForeignSettledPagingEntry = {
@@ -292,24 +294,79 @@ type ForeignSettledPagingEntry = {
   hasMore: boolean;
   loading: boolean;
   loadingToken?: number;
+  /** True while the settled-only track can page older settled rows. */
+  settledEligible: boolean;
+  /** True once settled-only paging has run for this binding. */
+  settledPaged: boolean;
   exhausted: boolean;
   cursor: SettledSessionCursor | null;
+  /** True when a full first page (>=200) requires supplemental `workPage` history. */
+  workHistoryActive: boolean;
+  /** True once `readWorkHistoryPage` has run for this binding. */
+  workHistoryPaged: boolean;
+  workHistoryExhausted: boolean;
+  workHistoryCursor: WorkHistoryCursor | null;
 };
 let foreignSettledLoadingTokenSeq = 0;
 const foreignSettledPagingByMachineId = new Map<string, ForeignSettledPagingEntry>();
+const inFlightForeignPagingDropsByToken = new Map<number, { bindingKey: string; droppedIds: Set<string> }>();
 const foreignSettledPagingListeners = new Set<() => void>();
 let foreignSettledPagingSnapshot: { hasMore: boolean; loading: boolean } = { hasMore: false, loading: false };
 
-function isForeignMachineOnline(machineId: string): boolean {
-  const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId];
-  return slice?.online === true;
+function hasMoreSettledTrack(
+  entry: Pick<ForeignSettledPagingEntry, "settledEligible" | "exhausted" | "cursor">,
+): boolean {
+  return entry.settledEligible && !entry.exhausted && entry.cursor != null;
+}
+
+function hasMoreWorkHistoryTrack(
+  entry: Pick<ForeignSettledPagingEntry, "workHistoryActive" | "workHistoryExhausted">,
+): boolean {
+  return entry.workHistoryActive && !entry.workHistoryExhausted;
+}
+
+function computeForeignPagingHasMore(
+  entry: Pick<
+    ForeignSettledPagingEntry,
+    "settledEligible" | "exhausted" | "cursor" | "workHistoryActive" | "workHistoryExhausted"
+  >,
+): boolean {
+  return hasMoreWorkHistoryTrack(entry) || hasMoreSettledTrack(entry);
+}
+
+function noteForeignSessionDroppedDuringPaging(bindingKey: string, sessionIds: readonly string[]): void {
+  if (inFlightForeignPagingDropsByToken.size === 0 || sessionIds.length === 0) return;
+  for (const tracker of inFlightForeignPagingDropsByToken.values()) {
+    if (tracker.bindingKey !== bindingKey) continue;
+    for (const sessionId of sessionIds) tracker.droppedIds.add(sessionId);
+  }
+}
+
+function isForeignPagingEntryActive(entry: ForeignSettledPagingEntry): boolean {
+  const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[entry.machineId];
+  if (!slice || slice.online !== true) return false;
+  if (slice.binding && slice.binding.key !== entry.binding.key) return false;
+  if (runtime.scope.tabBinding && runtime.scope.tabBinding.key === entry.binding.key) return false;
+  const activeMachineId = runtime.scope.boundTargetId ?? (runtime.scope.scopeKey != null ? THIS_MACHINE_ID : null);
+  if (activeMachineId && entry.machineId === activeMachineId) return false;
+  return true;
+}
+
+function isPagingRequestCurrent(
+  machineId: string,
+  requestedBindingKey: string,
+  requestToken: number,
+): boolean {
+  const latest = foreignSettledPagingByMachineId.get(machineId);
+  return !!latest && latest.binding.key === requestedBindingKey
+    && latest.loadingToken === requestToken && isForeignPagingEntryActive(latest);
 }
 
 function emitForeignSettledPagingChange(): void {
   let hasMore = false;
   let loading = false;
   for (const entry of foreignSettledPagingByMachineId.values()) {
-    if (!isForeignMachineOnline(entry.machineId)) continue;
+    if (!isForeignPagingEntryActive(entry)) continue;
     if (entry.hasMore) hasMore = true;
     if (entry.loading) loading = true;
   }
@@ -1219,6 +1276,7 @@ function evictCrossMachineHydratedSessions(
   binding: OpenProjectBinding,
   sessionIds: readonly string[],
 ): void {
+  noteForeignSessionDroppedDuringPaging(binding.key, sessionIds);
   const bucket = hydratedForeignSessionsByBinding.get(binding.key);
   if (bucket?.size) {
     for (const sessionId of sessionIds) bucket.delete(sessionId);
@@ -1333,6 +1391,7 @@ export function cancelCrossMachineOptimisticChatSession(
   binding: OpenProjectBinding,
   sessionId: string,
 ): void {
+  noteForeignSessionDroppedDuringPaging(binding.key, [sessionId]);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
   pending?.delete(sessionId);
   if (pending && pending.size === 0) {
@@ -1364,14 +1423,40 @@ export function reconcileCrossMachineOptimisticSessions(
   binding: OpenProjectBinding,
   incoming: TerminalSessionSummary[],
   nowMs: number = Date.now(),
-  options: { isFullFirstPage?: boolean } = {},
+  options: {
+    isFullFirstPage?: boolean;
+    previousSessions?: readonly TerminalSessionSummary[];
+    machineId?: string;
+  } = {},
 ): TerminalSessionSummary[] {
   const sessions = applyPendingForeignPins(binding, incoming, nowMs);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
   const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
-  const older = olderSettledForeignSessionsByBinding.get(binding.key);
-  if (!pending?.size && !hydrated?.size && !older?.size) return sessions;
+  let older = olderSettledForeignSessionsByBinding.get(binding.key);
+  const pagingEntry = options.machineId
+    ? foreignSettledPagingByMachineId.get(options.machineId)
+    : undefined;
+  // Mixed history already retains every overlap by ID. The settled-only
+  // cursor starts below the head, so retain settled rows pushed past that
+  // boundary on a later refresh as well.
+  const pagedSettled = pagingEntry?.binding.key === binding.key && pagingEntry.settledPaged;
+  if (!pending?.size && !hydrated?.size && !older?.size && !pagedSettled) return sessions;
   const authoritativeById = new Map(sessions.map((session) => [session.id, session] as const));
+  if (pagedSettled && options.isFullFirstPage && options.previousSessions?.length) {
+    const cutoff = oldestSettledSessionCursor(sessions);
+    const settledCount = sessions.reduce((count, row) => count + (row.settledAt ? 1 : 0), 0);
+    if (cutoff && (sessions.length >= FOREIGN_SESSION_LIMIT || settledCount >= FOREIGN_SETTLED_SESSION_LIMIT)) {
+      for (const row of options.previousSessions) {
+        if (!row.settledAt || row.archivedAt || authoritativeById.has(row.id) || older?.has(row.id)
+          || hydrated?.has(row.id) || pending?.has(row.id) || !isSettledCursorStrictlyOlder(settledCursorOfRow(row), cutoff)) continue;
+        if (!older) {
+          older = new Map();
+          olderSettledForeignSessionsByBinding.set(binding.key, older);
+        }
+        older.set(row.id, row);
+      }
+    }
+  }
   const retainedOptimistic: TerminalSessionSummary[] = [];
   const retainedHydrated: TerminalSessionSummary[] = [];
   const retainedIds = new Set<string>();
@@ -1406,14 +1491,10 @@ export function reconcileCrossMachineOptimisticSessions(
     for (const [sessionId, entry] of older) {
       const authoritative = authoritativeById.get(sessionId);
       if (authoritative) {
-        // Retire from the older bucket ONLY when confirmed on a genuine full
-        // first-page list (never when reconciling a narrow cadence or event patch
-        // that echoed the already-merged slice back to us).
-        if (options.isFullFirstPage) {
-          older.delete(sessionId);
-        } else {
-          older.set(sessionId, authoritative);
-        }
+        // Keep the retained snapshot fresh rather than dropping it so a row
+        // that temporarily re-enters a full head does not vanish if later
+        // pushed back past the head cutoff.
+        older.set(sessionId, authoritative);
       } else if (!retainedIds.has(sessionId)) {
         retainedHydrated.push(entry);
         retainedIds.add(sessionId);
@@ -2131,6 +2212,8 @@ onKeptSlicesForgotten(() => {
   const machineIds = Object.keys(store.crossMachineLanesByMachineId);
   if (machineIds.length > 0) store.dropCrossMachineLanes(machineIds);
   clearRetainedSlots();
+  hydratedForeignSessionsByBinding.clear();
+  clearForeignSettledPagingState();
   sessionFeeds.forgetUnlistedChats();
   runtime.laneReadAtMsByMachineId.clear();
   runtime.laneStatusReadAtMsByMachineId.clear();
@@ -2300,133 +2383,293 @@ function noteForeignSessionPage(
   const isLegacy = runtime.legacySessionPageMachineIds.has(machineId);
   const unsettled = sessions.length - settled;
   const expectedSettledRoom = settledRoomFor(FOREIGN_SETTLED_SESSION_LIMIT, FOREIGN_SESSION_LIMIT, unsettled);
+  const settledPageWasFull = !isLegacy && expectedSettledRoom > 0 && settled >= expectedSettledRoom;
+  const totalPageWasFull = !isLegacy && sessions.length >= FOREIGN_SESSION_LIMIT;
   const existing = foreignSettledPagingByMachineId.get(machineId);
-  const pageWasFull = expectedSettledRoom > 0 && settled >= expectedSettledRoom;
-  if (isLegacy || !pageWasFull) {
-    if (existing) {
+  const sameBinding = existing != null && existing.binding.key === binding.key;
+  const preserveWorkHistory = !isLegacy && sameBinding && existing.workHistoryPaged;
+  const workHistoryActive = totalPageWasFull || preserveWorkHistory;
+
+  if (isLegacy || (!settledPageWasFull && !workHistoryActive)) {
+    if (sameBinding) {
       foreignSettledPagingByMachineId.set(machineId, {
         ...existing,
         binding,
         machineName: machineName ?? existing.machineName,
+        settledEligible: false,
+        workHistoryActive: false,
         hasMore: false,
       });
+      emitForeignSettledPagingChange();
+    } else if (existing) {
+      foreignSettledPagingByMachineId.delete(machineId);
       emitForeignSettledPagingChange();
     }
     return;
   }
-  const firstPageCursor = oldestSettledSessionCursor(sessions);
-  const hasOlderLoaded = (olderSettledForeignSessionsByBinding.get(binding.key)?.size ?? 0) > 0;
-  if (existing && existing.binding.key === binding.key && (existing.exhausted || hasOlderLoaded)) {
-    foreignSettledPagingByMachineId.set(machineId, {
+
+  const firstPageSettledCursor = settledPageWasFull ? oldestSettledSessionCursor(sessions) : null;
+  if (sameBinding) {
+    const keepSettledProgress = existing.exhausted || existing.settledPaged;
+    const settledEligible = settledPageWasFull
+      || (expectedSettledRoom === 0 && existing.settledEligible && !existing.exhausted && existing.cursor != null);
+    const cursor = keepSettledProgress
+      ? (existing.cursor ?? firstPageSettledCursor)
+      : (firstPageSettledCursor ?? existing.cursor);
+    const next: ForeignSettledPagingEntry = {
       ...existing,
       binding,
       machineName: machineName ?? existing.machineName,
-      hasMore: !existing.exhausted && existing.cursor != null,
-    });
+      settledEligible,
+      cursor,
+      workHistoryActive,
+      hasMore: false,
+    };
+    next.hasMore = computeForeignPagingHasMore(next);
+    foreignSettledPagingByMachineId.set(machineId, next);
   } else {
-    foreignSettledPagingByMachineId.set(machineId, {
+    const next: ForeignSettledPagingEntry = {
       machineId,
       machineName: machineName ?? machineId,
       binding,
-      hasMore: firstPageCursor != null,
-      loading: existing?.loading ?? false,
-      ...(existing?.loadingToken !== undefined ? { loadingToken: existing.loadingToken } : {}),
+      hasMore: false,
+      loading: false,
+      settledEligible: settledPageWasFull,
+      settledPaged: false,
       exhausted: false,
-      cursor: firstPageCursor,
-    });
+      cursor: firstPageSettledCursor,
+      workHistoryActive,
+      workHistoryPaged: false,
+      workHistoryExhausted: false,
+      workHistoryCursor: null,
+    };
+    next.hasMore = computeForeignPagingHasMore(next);
+    foreignSettledPagingByMachineId.set(machineId, next);
   }
   emitForeignSettledPagingChange();
 }
 
+function retainWorkHistoryOverlap(
+  machineId: string,
+  binding: OpenProjectBinding,
+  overlap: readonly TerminalSessionSummary[],
+  droppedDuringRequest: ReadonlySet<string>,
+): void {
+  if (overlap.length === 0) return;
+  const store = rootAppStoreApi.getState();
+  const existingSlice = store.crossMachineLanesByMachineId[machineId];
+  const sliceMatchesBinding = existingSlice != null && (!existingSlice.binding || existingSlice.binding.key === binding.key);
+  const liveById = sliceMatchesBinding
+    ? new Map(existingSlice.sessions.map((session) => [session.id, session] as const))
+    : null;
+  let olderBucket = olderSettledForeignSessionsByBinding.get(binding.key);
+  for (const row of overlap) {
+    if (row.archivedAt || droppedDuringRequest.has(row.id)) continue;
+    if (!olderBucket) {
+      olderBucket = new Map();
+      olderSettledForeignSessionsByBinding.set(binding.key, olderBucket);
+    }
+    if (!olderBucket.has(row.id)) {
+      olderBucket.set(row.id, liveById?.get(row.id) ?? row);
+    }
+  }
+}
+
+function mergeOlderForeignSessions(
+  machineId: string,
+  binding: OpenProjectBinding,
+  incoming: readonly TerminalSessionSummary[],
+  droppedDuringRequest: ReadonlySet<string>,
+): TerminalSessionSummary[] {
+  const store = rootAppStoreApi.getState();
+  const existingSlice = store.crossMachineLanesByMachineId[machineId];
+  const sliceMatchesBinding = existingSlice != null && (!existingSlice.binding || existingSlice.binding.key === binding.key);
+  const existingIds = new Set<string>();
+  if (sliceMatchesBinding) {
+    for (const session of existingSlice.sessions) existingIds.add(session.id);
+  }
+  let olderBucket = olderSettledForeignSessionsByBinding.get(binding.key);
+  if (olderBucket) {
+    for (const sessionId of olderBucket.keys()) existingIds.add(sessionId);
+  }
+  const newlyAdded = incoming.filter(
+    (session) => !session.archivedAt && !droppedDuringRequest.has(session.id) && !existingIds.has(session.id),
+  );
+  if (newlyAdded.length === 0) return newlyAdded;
+  if (!olderBucket) {
+    olderBucket = new Map();
+    olderSettledForeignSessionsByBinding.set(binding.key, olderBucket);
+  }
+  const pinnedAdded = applyPendingForeignPins(binding, newlyAdded, Date.now());
+  for (const row of pinnedAdded) {
+    olderBucket.set(row.id, row);
+  }
+  if (sliceMatchesBinding) {
+    store.mergeCrossMachineLanes({
+      machineId,
+      machineName: existingSlice.machineName,
+      sessions: mergeSessionsByStartedAtDesc(existingSlice.sessions, pinnedAdded),
+    });
+  }
+  return pinnedAdded;
+}
+
 /**
- * Loads the next page of older top-level settled sessions from every online
- * foreign machine that still has more settled history beyond its initial page.
+ * Loads the next page of older Work sessions from every online foreign machine
+ * that still has more history beyond its initial page — via supplemental
+ * `workPage` history when the first page hit the total cap (>=200), or
+ * settled-only paging when below it.
  */
 export async function loadMoreForeignSettledSessions(): Promise<void> {
   const listSessions = window.ade?.sessions?.list;
   if (!isAdeAvailable(listSessions)) return;
   const candidates = [...foreignSettledPagingByMachineId.values()].filter(
-    (entry) => entry.hasMore && !entry.loading && !entry.exhausted && entry.cursor != null && isForeignMachineOnline(entry.machineId),
+    (entry) => entry.hasMore && !entry.loading && computeForeignPagingHasMore(entry) && isForeignPagingEntryActive(entry),
   );
   if (candidates.length === 0) return;
   await Promise.all(
     candidates.map(async (entry) => {
       const current = foreignSettledPagingByMachineId.get(entry.machineId);
-      if (!current || current.loading || !current.hasMore || !current.cursor || !isForeignMachineOnline(entry.machineId)) return;
-      const requestedCursor = current.cursor;
-      const requestedBindingKey = current.binding.key;
+      if (
+        !current
+        || current.loading
+        || !current.hasMore
+        || !computeForeignPagingHasMore(current)
+        || !isForeignPagingEntryActive(current)
+      ) {
+        return;
+      }
+      const requestedBinding = current.binding;
+      const requestedBindingKey = requestedBinding.key;
+      const requestedMachineName = current.machineName;
       const requestToken = ++foreignSettledLoadingTokenSeq;
+      const droppedDuringRequest = new Set<string>();
+      inFlightForeignPagingDropsByToken.set(requestToken, {
+        bindingKey: requestedBindingKey,
+        droppedIds: droppedDuringRequest,
+      });
       foreignSettledPagingByMachineId.set(entry.machineId, { ...current, loading: true, loadingToken: requestToken });
       emitForeignSettledPagingChange();
       try {
-        const timeoutMs = entry.binding.kind === "remote"
-          ? machineReadTimeoutMs(entry.binding.targetId, "light")
+        const timeoutMs = requestedBinding.kind === "remote"
+          ? machineReadTimeoutMs(requestedBinding.targetId, "light")
           : MACHINE_READ_TIMEOUT_MS;
-        const raw = await withTimeout(
-          trackMachineCall(
-            entry.machineId,
-            listSessions(
-              {
-                limit: FOREIGN_SETTLED_SESSION_LIMIT,
-                settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
-                includeArchived: false,
-                excludeSettledSubagents: true,
-                settledOnly: true,
-                settledBefore: requestedCursor,
-              },
-              entry.binding,
-              { authoritative: true },
-            ),
-          ),
-          timeoutMs,
-          `session.list older settled on ${entry.machineName}`,
-        );
-        // Scope changes clear `foreignSettledPagingByMachineId`, so checking
-        // `latest.binding.key` and `latest.loadingToken` guards against stale
-        // scopes without discarding valid reads across 10s background refreshes.
-        const latest = foreignSettledPagingByMachineId.get(entry.machineId);
-        if (!latest || latest.binding.key !== requestedBindingKey || latest.loadingToken !== requestToken) return;
-        const decoded = decodeForeignSessions(raw).filter((session) => Boolean(session.settledAt));
-        const store = rootAppStoreApi.getState();
-        const existingSlice = store.crossMachineLanesByMachineId[entry.machineId];
-        const existingIds = new Set((existingSlice?.sessions ?? []).map((session) => session.id));
-        const newlyAdded = decoded.filter((session) => !existingIds.has(session.id));
-        let olderBucket = olderSettledForeignSessionsByBinding.get(entry.binding.key);
-        if (newlyAdded.length > 0) {
-          if (!olderBucket) {
-            olderBucket = new Map();
-            olderSettledForeignSessionsByBinding.set(entry.binding.key, olderBucket);
+        let activeEntry = foreignSettledPagingByMachineId.get(entry.machineId);
+        if (!activeEntry || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
+
+        let runSettledFallback = false;
+        if (hasMoreWorkHistoryTrack(activeEntry)) {
+          const knownIds = new Set<string>();
+          const initialSlice = rootAppStoreApi.getState().crossMachineLanesByMachineId[entry.machineId];
+          if (initialSlice && (!initialSlice.binding || initialSlice.binding.key === requestedBindingKey)) {
+            for (const session of initialSlice.sessions) knownIds.add(session.id);
           }
-          for (const row of newlyAdded) {
-            olderBucket.set(row.id, row);
-            if (olderBucket.size > MAX_OLDER_SETTLED_SESSIONS_PER_BINDING) {
-              const oldestKey = olderBucket.keys().next().value;
-              if (oldestKey !== undefined) olderBucket.delete(oldestKey);
-            }
+          const existingOlder = olderSettledForeignSessionsByBinding.get(requestedBindingKey);
+          if (existingOlder) {
+            for (const sessionId of existingOlder.keys()) knownIds.add(sessionId);
           }
-          if (existingSlice) {
-            store.mergeCrossMachineLanes({
-              machineId: entry.machineId,
-              machineName: existingSlice.machineName,
-              sessions: mergeSessionsByStartedAtDesc(existingSlice.sessions, newlyAdded),
-            });
+          const existingHydrated = hydratedForeignSessionsByBinding.get(requestedBindingKey);
+          if (existingHydrated) {
+            for (const sessionId of existingHydrated.keys()) knownIds.add(sessionId);
+          }
+          const existingPending = pendingForeignOptimisticSessionsByBinding.get(requestedBindingKey);
+          if (existingPending) {
+            for (const sessionId of existingPending.keys()) knownIds.add(sessionId);
+          }
+          const page = await readWorkHistoryPage({
+            before: activeEntry.workHistoryCursor,
+            knownIds,
+            read: async (args) => {
+              if (!isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) {
+                return [];
+              }
+              const raw = await withTimeout(
+                trackMachineCall(
+                  entry.machineId,
+                  listSessions(args, requestedBinding, { authoritative: true }),
+                ),
+                timeoutMs,
+                `session.list work history on ${requestedMachineName}`,
+              );
+              return decodeForeignSessions(raw);
+            },
+          });
+          const latest = foreignSettledPagingByMachineId.get(entry.machineId);
+          if (!latest || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
+          if (!page.repeated) {
+            retainWorkHistoryOverlap(entry.machineId, requestedBinding, page.overlap, droppedDuringRequest);
+          }
+          mergeOlderForeignSessions(entry.machineId, requestedBinding, page.rows, droppedDuringRequest);
+          const workHistoryExhausted = page.next == null;
+          const workHistoryCursor = page.next ?? latest.workHistoryCursor;
+          const settledExhausted = latest.exhausted || (workHistoryExhausted && !page.repeated);
+          const updated: ForeignSettledPagingEntry = {
+            ...latest,
+            workHistoryPaged: true,
+            workHistoryExhausted,
+            workHistoryCursor,
+            exhausted: settledExhausted,
+            hasMore: false,
+          };
+          updated.hasMore = computeForeignPagingHasMore(updated);
+          if (workHistoryExhausted && page.repeated && hasMoreSettledTrack(updated)) {
+            // An older host that supports `settledBefore` but ignores `workPage`
+            // repeated its head page; fall back immediately to settled-only
+            // paging so older settled rows remain reachable.
+            foreignSettledPagingByMachineId.set(entry.machineId, updated);
+            activeEntry = updated;
+            runSettledFallback = true;
+          } else {
+            foreignSettledPagingByMachineId.set(entry.machineId, { ...updated, loading: false });
+            return;
           }
         }
-        const pageOldestCursor = oldestSettledSessionCursor(decoded);
-        const advanced = isSettledCursorStrictlyOlder(pageOldestCursor, requestedCursor);
-        const nextCursor = advanced ? pageOldestCursor : requestedCursor;
-        const reachedCap = (olderBucket?.size ?? 0) >= MAX_OLDER_SETTLED_SESSIONS_PER_BINDING;
-        const exhausted = !advanced || decoded.length < FOREIGN_SETTLED_SESSION_LIMIT || reachedCap;
-        foreignSettledPagingByMachineId.set(entry.machineId, {
-          ...latest,
-          loading: false,
-          exhausted,
-          hasMore: !exhausted && nextCursor != null,
-          cursor: nextCursor,
-        });
+
+        if (runSettledFallback || hasMoreSettledTrack(activeEntry)) {
+          const requestedCursor = activeEntry.cursor;
+          if (!requestedCursor) return;
+          const raw = await withTimeout(
+            trackMachineCall(
+              entry.machineId,
+              listSessions(
+                {
+                  limit: FOREIGN_SETTLED_SESSION_LIMIT,
+                  settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
+                  includeArchived: false,
+                  excludeSettledSubagents: true,
+                  settledOnly: true,
+                  settledBefore: requestedCursor,
+                },
+                requestedBinding,
+                { authoritative: true },
+              ),
+            ),
+            timeoutMs,
+            `session.list older settled on ${requestedMachineName}`,
+          );
+          const latest = foreignSettledPagingByMachineId.get(entry.machineId);
+          if (!latest || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
+          const decoded = decodeForeignSessions(raw).filter((session) => Boolean(session.settledAt));
+          mergeOlderForeignSessions(entry.machineId, requestedBinding, decoded, droppedDuringRequest);
+          const pageOldestCursor = oldestSettledSessionCursor(decoded);
+          const advanced = isSettledCursorStrictlyOlder(pageOldestCursor, requestedCursor);
+          const nextCursor = advanced ? pageOldestCursor : requestedCursor;
+          const exhausted = !advanced || decoded.length < FOREIGN_SETTLED_SESSION_LIMIT;
+          const updated: ForeignSettledPagingEntry = {
+            ...latest,
+            loading: false,
+            settledPaged: true,
+            exhausted,
+            cursor: nextCursor,
+            hasMore: false,
+          };
+          updated.hasMore = computeForeignPagingHasMore(updated);
+          foreignSettledPagingByMachineId.set(entry.machineId, updated);
+        }
       } catch {
         // Handled by finally: releases loading if this request still owns the slot.
       } finally {
+        inFlightForeignPagingDropsByToken.delete(requestToken);
         const latest = foreignSettledPagingByMachineId.get(entry.machineId);
         if (latest && latest.loading && latest.loadingToken === requestToken) {
           foreignSettledPagingByMachineId.set(entry.machineId, { ...latest, loading: false });
@@ -2739,6 +2982,7 @@ async function readMachine(
       || (connForKey ? cloudConnectionMachineKey(connForKey.target.id) : null)
       || savedChatsMachineKey(machineId)
       || null;
+    const latestSliceSessions = rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId]?.sessions;
     store.mergeCrossMachineLanes({
       machineId,
       machineName,
@@ -2758,6 +3002,8 @@ async function readMachine(
       ...(prResult ? { prs: prResult } : {}),
       sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
         isFullFirstPage: sessionsAnswer.full,
+        previousSessions: sessionsAnswer.full ? latestSliceSessions : undefined,
+        machineId,
       }),
       error: null,
     });
@@ -2899,6 +3145,7 @@ async function readThisMachine(
     // off-cadence catch-up, so a slow PR read never holds back lanes and chats.
     const prs = duePrs ?? (lanes && !lanesDue ? await readPrs() : null);
     if (generation !== runtime.generation) return;
+    const latestSliceSessions = rootAppStoreApi.getState().crossMachineLanesByMachineId[slotId]?.sessions;
     store.mergeCrossMachineLanes({
       machineId: slotId,
       machineName: THIS_MACHINE_NAME,
@@ -2910,6 +3157,8 @@ async function readThisMachine(
       ...(prs ? { prs } : {}),
       sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
         isFullFirstPage: true,
+        previousSessions: latestSliceSessions,
+        machineId: slotId,
       }),
       error: null,
     });
@@ -3581,8 +3830,12 @@ function applyReachability(): void {
       runtime.unresolvedLaneIdsByMachineId.delete(machineId);
       runtime.legacySessionPageMachineIds.delete(machineId);
       const pagingEntry = foreignSettledPagingByMachineId.get(machineId);
+      const forgottenBindingKey = pagingEntry?.binding.key
+        ?? store.crossMachineLanesByMachineId[machineId]?.binding?.key;
+      if (forgottenBindingKey) {
+        olderSettledForeignSessionsByBinding.delete(forgottenBindingKey);
+      }
       if (pagingEntry) {
-        olderSettledForeignSessionsByBinding.delete(pagingEntry.binding.key);
         foreignSettledPagingByMachineId.delete(machineId);
       }
     }
@@ -4154,7 +4407,7 @@ function connectWokenCloudComputer(targetId: string, machineKey: string): void {
 }
 
 /** Forgets every per-machine record. Used by teardown and by scope changes. */
-function resetMachineTracking(): void {
+function resetMachineTracking(options: { preserveSessionHistory?: boolean } = {}): void {
   if (runtime.graceTimer) {
     clearTimeout(runtime.graceTimer);
     runtime.graceTimer = null;
@@ -4179,9 +4432,27 @@ function resetMachineTracking(): void {
   runtime.laneStatusReadAtMsByMachineId.clear();
   runtime.unresolvedLaneIdsByMachineId.clear();
   runtime.legacySessionPageMachineIds.clear();
-  hydratedForeignSessionsByBinding.clear();
-  clearForeignSettledPagingState();
+  if (!options.preserveSessionHistory) {
+    hydratedForeignSessionsByBinding.clear();
+    clearForeignSettledPagingState();
+  }
   runtime.connectionsReadSignature = null;
+}
+
+/** Whether two sync scopes refer to the same repository (e.g. a rebind across machines). */
+function isSameRepoScope(prev: CrossMachineLaneScope, next: CrossMachineLaneScope): boolean {
+  if (prev.scopeKey == null || next.scopeKey == null) return false;
+  if (prev.scopeKey === next.scopeKey) return true;
+  const prevAccountProjectId = prev.repoAccountProjectId?.trim() || null;
+  const nextAccountProjectId = next.repoAccountProjectId?.trim() || null;
+  if (prevAccountProjectId && nextAccountProjectId) return prevAccountProjectId === nextAccountProjectId;
+  const prevOrigin = prev.repoOriginUrl ?? resolveBoundRepoOriginUrl(prev);
+  const nextOrigin = next.repoOriginUrl ?? resolveBoundRepoOriginUrl(next);
+  const prevRepoKey = prevOrigin ? cachedGitRemoteIdentity(prevOrigin) : null;
+  const nextRepoKey = nextOrigin ? cachedGitRemoteIdentity(nextOrigin) : null;
+  if (prevRepoKey && nextRepoKey && prevRepoKey === nextRepoKey) return true;
+  if (prevOrigin && nextOrigin && sameRepositoryNow(prevOrigin, nextOrigin)) return true;
+  return false;
 }
 
 /**
@@ -4297,6 +4568,7 @@ function attach(): void {
     if (state.crossMachineLanesByMachineId === lastSlices) return;
     lastSlices = state.crossMachineLanesByMachineId;
     syncCloudTurnWatch();
+    emitForeignSettledPagingChange();
     // What a project switch back, or the next launch, shows before these machines answer.
     rememberUnionSlices();
   }));
@@ -4395,7 +4667,7 @@ function detach(): void {
     clearTimeout(runtime.refreshTimer);
     runtime.refreshTimer = null;
   }
-  resetMachineTracking();
+  resetMachineTracking({ preserveSessionHistory: true });
   runtime.refreshQueued = false;
   runtime.refreshQueuedStatus = false;
   runtime.refreshInFlight = false;
@@ -4518,7 +4790,8 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
     // The new scope does wipe every machine slice, though, so a deadline carried
     // over from the old one could hide a machine with no grace at all the moment
     // it reappears here.
-    resetMachineTracking();
+    const preserveSessionHistory = isSameRepoScope(runtime.scope, scope);
+    resetMachineTracking({ preserveSessionHistory });
     keptReadClocks = null;
     resetSliceFreshness();
     refusedLocalCopyKeys.clear();
@@ -4528,6 +4801,7 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
     // Every kept slice comes in offline; `applyReachability` decides from the
     // live snapshot which machines are reachable.
     seedKeptSlices(scope, resolveRefillIntendedMachineIds(resolveReadTargets(), preserveExistingIntent));
+    emitForeignSettledPagingChange();
     takeSavedSeedPending();
   }
   runtime.scope = scope;
@@ -4565,6 +4839,7 @@ export function resetCrossMachineLaneSyncForTest(): void {
   runtime.connections = [];
   pendingForeignOptimisticSessionsByBinding.clear();
   hydratedForeignSessionsByBinding.clear();
+  inFlightForeignPagingDropsByToken.clear();
   clearForeignSettledPagingState();
   pendingForeignPinsByBinding.clear();
   clearRetainedSlots();
