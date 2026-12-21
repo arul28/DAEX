@@ -349,6 +349,8 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
   };
 
   const deleteOne = async (ref: ArchiveItemRef, lanes: LaneArchiveIndex, force: boolean): Promise<void> => {
+    // Gone already: a chat selected with the subagent it takes along deletes both.
+    if ((ref.kind === "chat" || ref.kind === "shell") && ref.id && !deps.sessionService.get(ref.id)) return;
     await requireArchived(ref, lanes);
     if (ref.kind === "lane") {
       const teardownEnv = await buildLaneEnvTeardown(deps, ref.id, { includeArchived: true });

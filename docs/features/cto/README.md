@@ -527,8 +527,10 @@ for the line itself.
 
 ### Reports from a chat the CTO did not start
 
-A subagent whose parent is deleted reports to the nearest live chat above it,
-else to the project's CTO, and its relink line names that chat. When the CTO is
+Deleting a chat deletes its subagents with it. A subagent that is still there
+after its parent went reports to the nearest live chat above it, else to the
+project's CTO, and its relink line names that chat. One that had already
+reported its last turn is settled instead of going to the CTO. When the CTO is
 that chat, only a failed turn or a PR event wakes it: a PR opened, its checks
 failed (once per head commit), or it merged, each once per chat
 (`ctoOrphanReports.ts`, in memory, so a restart may repeat one). Every other

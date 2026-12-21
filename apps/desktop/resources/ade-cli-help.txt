@@ -586,6 +586,10 @@ Shell sessions
     $ daex shell start --lane <lane> -- npm test    Start a tracked shell session
     $ daex shell start -- npm test                  Without --lane: your own lane, else the project's main checkout
     $ daex shell start --lane <lane> -c "npm test"  Start with a command string
+    $ daex shell start --lane <lane> --script-file <path>  Run the script in a file, as -c would
+    $ cat build.ps1 | daex shell start --lane <lane> --stdin  Run a piped script
+                                                    On Windows use these for a command with double quotes or
+                                                    several lines: an argument loses both.
     $ daex new chat --mode cli --lane <lane> --provider codex --model openai/gpt-5.6-sol --permission-mode edit --prompt "fix tests"
     $ daex shell start-cli codex --lane <lane> --model openai/gpt-5.6-sol --permission-mode edit
     $ daex shell start-cli claude --lane <lane> --model claude-opus-5-5 --reasoning-effort ultracode --prompt "fix tests"
@@ -776,7 +780,8 @@ Work chats
                                                     (--session <subagent>), never one the user raised.
                                                     Clear it when you asked and then kept working anyway, so the
                                                     row stops saying "Needs you" about a question nobody is on.
-    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat
+    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat. A delete
+                                                    takes the chat's subagents too, at every depth
     $ daex chat deleted list --text                 Recently deleted chats this machine can still reopen (--query <text>)
     $ daex chat deleted reopen <id> [--lane <lane>]  Reopen one with its history; a chat whose lane is gone needs --lane
                                                     A deleted CLI session (AGENT "claude CLI") relaunches in its lane,
@@ -1560,7 +1565,14 @@ Proof and computer use
 
   Where proof files may live
 
-  Attach/ingest only import from these roots: the project root, the lane
+  An image or video anywhere else on this computer (~/Desktop, ~/Downloads,
+  another drive) can be attached by its path: `attach` checks its contents
+  and copies it in. Links, network shares, files over 512 MiB, and folders that
+  hold credentials or agent data (.ssh, .aws, .env*, .ade, .daex, .claude,
+  .codex, …) are refused. Logs, archives and other files are not taken from
+  outside the workspace.
+
+  Otherwise attach/ingest only import from these roots: the project root, the lane
   worktree, .ade/artifacts, .ade/cache, .ade/tmp, the OS temp directory
   (`$TMPDIR` on macOS/Linux — under /var/folders on macOS; `%TEMP%` on
   Windows), the conventional `/tmp` (`/private/tmp` on macOS; not a root on
@@ -1568,8 +1580,8 @@ Proof and computer use
 
   `.ade/secrets` is denied even though it sits under the project root, and the
   check resolves symlinks on both sides — a link pointing into it is refused
-  too. Anywhere else (~/Desktop, ~/Downloads) is rejected: copy the file into
-  one of the roots above and retry.
+  too. `ingest` rejects any other path, and so does `attach --machine`:
+  copy the file into one of the roots above and retry.
 
   Which directory the call claims
 
@@ -1634,9 +1646,10 @@ DAEX secrets
   export is in the
   DAEX desktop app (Settings › Passwords & Secrets).
   --env NAME (repeatable or A,B) passes only those; any other option before
-  `--` is refused. --timeout 10m (at most 60m). --cwd <dir> runs it there
+  `--` is refused. --timeout is in minutes: 25 and 25m are the same, and 90s
+  or 1h work too (default 10m, at most 60m). --cwd <dir> runs it there
   (inside this project or a lane only). --raw prints just its masked stdout
-  (stderr to stderr), no JSON.
+  (stderr to stderr), no JSON. On Windows, sh and bash run in Git Bash.
   The command inherits the brain's environment and reconstructed PATH.
   Caller shell exports stay local. Set non-secret overrides in a wrapper,
   for example daex secrets exec -- sh -c 'MODE=preview npm run deploy'.

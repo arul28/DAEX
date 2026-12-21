@@ -1251,6 +1251,18 @@ export function createSessionService({
     return missingChatIds;
   };
 
+  /** The sessions whose indexed spawn lineage says they are subagents of `parentSessionId`. */
+  const listIndexedSubagentIds = (parentSessionId: string): string[] =>
+    db.all<{ id: string }>(
+      `
+        select sl.session_id as id
+        from session_spawn_lineage sl
+        join terminal_sessions s on s.id = sl.session_id
+        where sl.orchestration_parent_session_id = ? and sl.spawn_kind = 'subagent'
+      `,
+      [parentSessionId],
+    ).map((row) => row.id);
+
   const countSettledNestedSubagents = (parentIds: readonly string[]): Map<string, number> => {
     const uniqueIds = [...new Set(parentIds.map((id) => id.trim()).filter(Boolean))];
     const counts = new Map<string, number>();
@@ -2138,6 +2150,7 @@ export function createSessionService({
     list,
     upsertSpawnLineage,
     listMissingSpawnLineageSessionIds,
+    listIndexedSubagentIds,
     countSettledNestedSubagents,
 
     upsertClaudeSessionPointer(args: {

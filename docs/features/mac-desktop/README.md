@@ -229,7 +229,10 @@ panel service itself owns is never taken. A bare Escape/Return aimed at a lane
 dialog presses its cancel/default button through Accessibility (`pressedButton`),
 because posted keys never reach the out-of-process panel content. When the
 sweep cannot move a lane app's panel, `observe` returns a `warnings` line so the
-agent stops instead of typing into the user's display.
+agent stops instead of typing into the user's display. A window that gave no
+elements is named in `warnings` too, with the reason (`UnreadWindow`): the app
+refused, does not list it, or describes nothing. When a whole observation reads
+no element, the driver asks once more after 250 ms before it answers.
 
 **Opening a document** (`documentInstance` in `AppLauncher.swift`): if only the
 lane runs the app, the file goes to the lane's copy; if the lane and someone

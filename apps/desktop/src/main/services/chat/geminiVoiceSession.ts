@@ -52,7 +52,7 @@ import {
   GEMINI_VOICE_TOOL_DECLARATIONS,
   type VoiceActionServicesMap,
 } from "./geminiVoiceTools";
-import { scrubVoiceFileContent, scrubVoiceTraceText, type VoiceLiveTraceSnapshot } from "./voiceLiveTrace";
+import { scrubVoiceFileContent, scrubVoiceTraceText, scrubVoiceUserMessage, type VoiceLiveTraceSnapshot } from "./voiceLiveTrace";
 
 const HISTORY_ENTRIES = 16;
 const HISTORY_ENTRY_CHARS = 900;
@@ -316,7 +316,9 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       rawThread = chat.recentConversationEntries
         .map((entry) => ({
           role: entry.role,
-          text: scrubVoiceFileContent(entry.displayText?.trim() || entry.text.trim(), HISTORY_ENTRY_CHARS).trim(),
+          text: (entry.role === "user"
+            ? scrubVoiceUserMessage(entry, HISTORY_ENTRY_CHARS)
+            : scrubVoiceFileContent(entry.text.trim(), HISTORY_ENTRY_CHARS)).trim(),
         }))
         .filter((entry) => entry.text.length > 0);
     }
@@ -738,8 +740,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
   ): void => {
     if (event.metadata?.voiceInput?.realtimeSessionId === session.token) return;
     if (event.deliveryState === "failed" || event.deliveryState === "unprocessed") return;
-    const written = event.displayText?.trim() || event.text?.trim() || "";
-    if (!written) return;
+    const written = scrubVoiceUserMessage(event, MAX_UNFOLLOWED_RELAY_CHARS);
     const cleaned = scrubVoiceTraceText(written, MAX_UNFOLLOWED_RELAY_CHARS);
     if (!cleaned) return;
 

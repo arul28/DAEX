@@ -432,8 +432,8 @@ export function ArchiveSection() {
     const ok = await confirmDialog({
       title: `Delete ${describeRefs(refs)}?`,
       message: hasLane
-        ? "Gone for good — transcripts and lane folders too. Branches stay."
-        : "Gone for good — transcripts too.",
+        ? "Gone for good — transcripts and lane folders too. Branches stay. Any subagents are deleted too."
+        : "Gone for good — transcripts too. Any subagents are deleted too.",
       confirmLabel: "Delete",
       destructive: true,
     });

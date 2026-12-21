@@ -6,7 +6,9 @@
  * renderer (which shows the sent card) and the tests share one format.
  */
 
+import { unwrapCtoMidTaskText } from "./chatOutputContext";
 import { cut } from "./cutText";
+import { withoutMessageSourceNote } from "./messageSourceNote";
 import { isSessionMetaOnly } from "./sessionMetaEvents";
 import type { AdeMessageAuthor } from "./types/chat";
 
@@ -357,6 +359,65 @@ export function splitLeadingThreadReview(text: string): { block: string | null; 
 export function prependThreadReview(text: string, block: string | null): string {
   if (!block) return text;
   return text.trim() ? `${block}\n\n${text}` : block;
+}
+
+/**
+ * The review block a sent message starts with, or null. The host may have put
+ * a sender note or the mid-task wrapper above it.
+ */
+function sentReviewBlock(text: string): string | null {
+  const { block } = splitLeadingThreadReview(unwrapCtoMidTaskText(withoutMessageSourceNote(text)));
+  return block && parseThreadReviewBlock(block) ? block : null;
+}
+
+/**
+ * The start of a block whose end a bounded transcript read cut off, closed
+ * again, or null. Everything after the opening tag is still the block.
+ */
+function cutReviewBlock(text: string): string | null {
+  const start = unwrapCtoMidTaskText(withoutMessageSourceNote(text)).trimStart();
+  if (!start.startsWith(THREAD_REVIEW_OPEN) || start.includes(THREAD_REVIEW_CLOSE)) return null;
+  return start.includes('<comment n="1"') ? `${start}\n${THREAD_REVIEW_CLOSE}` : null;
+}
+
+/** `clip`, with its ellipsis inside `max`. */
+const clipWithin = (value: string, max: number): string =>
+  value.length <= max ? value : max > 0 ? clip(value, max - 1) : "";
+
+/** The block in at most `max` characters, still closed, or null when that leaves nothing. */
+function reviewBlockWithin(block: string, max: number): string | null {
+  if (block.length <= max) return block;
+  const inner = max - THREAD_REVIEW_CLOSE.length - 1;
+  return inner > THREAD_REVIEW_OPEN.length ? `${clipWithin(block, inner)}\n${THREAD_REVIEW_CLOSE}` : null;
+}
+
+/**
+ * What the person sent, for a model or a reader that has no comment cards: the
+ * words they typed, under the review comments that went with them. Nothing
+ * else in `text` comes along: with a `displayText`, the rest of it is host
+ * directives, pasted files and mention blocks.
+ *
+ * `maxChars` cuts the comments before the typed words.
+ */
+export function userMessageTextWithReview(
+  message: { text?: string | null; displayText?: string | null },
+  maxChars = Number.POSITIVE_INFINITY,
+): string {
+  const text = message.text ?? "";
+  const typed = unwrapCtoMidTaskText(message.displayText ?? "");
+  const block = message.displayText == null ? null : sentReviewBlock(text) ?? cutReviewBlock(text);
+  if (!block || sentReviewBlock(typed)) return clipWithin(typed.trim() ? typed : unwrapCtoMidTaskText(text), maxChars);
+  return clipWithin(prependThreadReview(typed, reviewBlockWithin(block, maxChars - typed.length - 2)), maxChars);
+}
+
+/**
+ * The transcript text of a message whose row shows only what the person typed.
+ * Its review block is kept in `text`, or no later reader could find it.
+ */
+export function visibleRowWithReview(submittedText: string, visibleText: string): { text: string; displayText?: string } {
+  const block = sentReviewBlock(submittedText);
+  if (!block || sentReviewBlock(visibleText) === block) return { text: visibleText };
+  return { text: prependThreadReview(visibleText, block), displayText: visibleText };
 }
 
 function anchorIndex(raw: unknown): number | null {

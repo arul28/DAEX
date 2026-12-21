@@ -1060,6 +1060,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           <>
             <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
             <span className="block whitespace-nowrap">A chat with messages can come back from Recently deleted.</span>
+            <span className="block whitespace-nowrap">Its subagents are deleted too.</span>
           </>
         ),
         icon: <Trash size={16} weight="duotone" />,
@@ -1140,7 +1141,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const confirmed = await confirmDialog({
         title: `Delete "${label}"?`,
         message: agentCli
-          ? `A CLI session can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it.`
+          ? `A CLI session can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
           : `This permanently removes the saved terminal session from ${BRAND.NAME}.`,
         confirmLabel: "Delete",
         destructive: true,
@@ -1191,7 +1192,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const confirmed = await confirmDialog({
           title: "Stop and delete session",
           message: agentCli
-            ? `Stop "${label}" and delete it?\n\nIt can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it.`
+            ? `Stop "${label}" and delete it?\n\nIt can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
             : `Stop the runtime for "${label}" and permanently delete it?\n\nThis terminates the running process and removes the saved session from ${BRAND.NAME}.`,
           confirmLabel: "Stop & delete",
           destructive: true,
@@ -1325,7 +1326,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     }
     const confirmed = await confirmDialog({
       title: `Delete ${deletable.length} selected session${deletable.length === 1 ? "" : "s"}?`,
-      message: "Chats and CLI sessions can come back from Recently deleted; shells are removed for good.",
+      message: "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Any subagents are deleted too.",
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -1402,7 +1403,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const runningCount = targets.filter(canBulkStopSession).length;
       const confirmed = await confirmDialog({
         title: "Stop and delete sessions",
-        message: `Stop ${runningCount} running runtime${runningCount === 1 ? "" : "s"} and permanently delete ${targets.length} selected session${targets.length === 1 ? "" : "s"}?\n\nThis terminates running CLI and shell processes, then removes every selected session from ${BRAND.NAME}.`,
+        message: `Stop ${runningCount} running runtime${runningCount === 1 ? "" : "s"} and permanently delete ${targets.length} selected session${targets.length === 1 ? "" : "s"}?\n\nThis terminates running CLI and shell processes, then removes every selected session from ${BRAND.NAME}. Any subagents are deleted too.`,
         confirmLabel: "Stop & delete",
         destructive: true,
       });

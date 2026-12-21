@@ -32,6 +32,7 @@ import {
 } from "./applePlanResolver";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
 import { buildCloudAccountStatus } from "../adeCloud/cloudAccountStatus";
+import { applicationTargets, iosBuildSetting, iphoneApplicationTargets, parseXcodeProject, releaseConfiguration } from "./xcodeProjectFile";
 import { buildApplePlanDomainMethods, measureCloudIphoneMinutesTodayUtc } from "./applePlanRuntime";
 
 const tempDirs: string[] = [];
@@ -48,6 +49,29 @@ afterEach(() => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** A small, real `project.pbxproj`: one iPhone app, and a test target when asked. */
+function xcodeProjectText(options: { tests?: boolean; team?: string; bundleId?: string } = {}): string {
+  const app = [
+    "SDKROOT = iphoneos;",
+    `PRODUCT_BUNDLE_IDENTIFIER = ${options.bundleId ?? "dev.daex.app"};`,
+    options.team ? `DEVELOPMENT_TEAM = ${options.team};` : "",
+  ].join(" ");
+  const target = (id: string, name: string, type: string, list: string) =>
+    `${id} = { isa = PBXNativeTarget; name = ${name}; productType = "com.apple.product-type.${type}"; buildConfigurationList = ${list}; };`;
+  return `// !$*UTF8*$!
+{
+  objects = {
+    ROOT = { isa = PBXProject; targets = (APP${options.tests ? ", TESTS" : ""}); };
+    ${target("APP", "App", "application", "APPLIST")}
+    ${options.tests ? target("TESTS", "AppTests", "bundle.unit-test", "APPLIST") : ""}
+    APPLIST = { isa = XCConfigurationList; buildConfigurations = (APPRELEASE); };
+    APPRELEASE = { isa = XCBuildConfiguration; name = Release; buildSettings = { ${app} }; };
+  };
+  rootObject = ROOT;
+}
+`;
+}
 
 function baseFacts(overrides: Partial<MobilePlanFacts> = {}): MobilePlanFacts {
   return {
@@ -272,7 +296,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     const project = path.join(nested, "App.xcodeproj");
     fs.mkdirSync(project, { recursive: true });
     const pbx = path.join(project, "project.pbxproj");
-    fs.writeFileSync(pbx, "SDKROOT = iphoneos;");
+    fs.writeFileSync(pbx, xcodeProjectText());
     fs.writeFileSync(path.join(nested, "App.swift"), "import StoreKit\nregisterForRemoteNotifications()");
     let now = 100;
     let ascDelay = 0;
@@ -299,7 +323,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     const test = await resolver.plan({ ...scope, intent: "test" });
     expect(test.facts.host.ageMs).toBe(250);
     expect(test.block?.code).toBe("no_xctest_target");
-    fs.appendFileSync(pbx, '\nproductType = "com.apple.product-type.bundle.unit-test";');
+    fs.writeFileSync(pbx, xcodeProjectText({ tests: true }));
     const schemeDir = path.join(path.dirname(pbx), "xcshareddata", "xcschemes");
     fs.mkdirSync(schemeDir, { recursive: true });
     fs.writeFileSync(path.join(schemeDir, "App.xcscheme"), "<Scheme/>");
@@ -339,10 +363,58 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(probeHost).toHaveBeenCalledTimes(2);
   });
 
+  it("signs a ship with the project's own team, else Apple's for the uploading key, and never sends an unreadable project to a run", async () => {
+    const root = makeTempDir("apple-signing-");
+    const container = path.join(root, "mobile", "App.xcodeproj");
+    fs.mkdirSync(path.join(container, "xcshareddata", "xcschemes"), { recursive: true });
+    fs.writeFileSync(path.join(container, "xcshareddata", "xcschemes", "App.xcscheme"), "<Scheme/>");
+    const pbx = path.join(container, "project.pbxproj");
+    const questions: Array<{ developerTeam?: boolean }> = [];
+    let appleTeam: { id: string; source: "certificate" | "app-id-prefix" } | null = { id: "APPLE12345", source: "app-id-prefix" };
+    const build = () => createApplePlanResolver({
+      projectId: "signing", projectRoot: root, resolveLaneRoot: async () => root, prefs: createApplePlanPrefsStore({ db: null }),
+      probeHost: async () => ({ platform: "win32", readiness: "windows" }),
+      probeFleet: async () => [{ machineKey: "peer", name: "Peer Mac", online: true }],
+      probeCloudIphone: async () => baseFacts().cloudIphone,
+      probeAsc: async () => ({ connected: true, defaultTeamId: "issuer-a", teamCount: 1, allowLocalAscLogin: false }),
+      lookupAscAppRecord: async (question) => {
+        questions.push(question);
+        return { state: "found", bundleIdRegistered: true, appName: "App", appId: "1", ...(question.developerTeam ? { developerTeam: appleTeam } : {}) };
+      },
+    });
+    const teamFlag = (plan: Awaited<ReturnType<ReturnType<typeof build>["plan"]>>) => {
+      const argv = plan.options.find((option) => option.steps[0]?.argv.includes("peer"))?.steps[0]?.argv ?? [];
+      return argv.includes("--team-id") ? argv[argv.indexOf("--team-id") + 1] : null;
+    };
+    // The project names its team: nothing is asked of Apple, and nothing overrides it.
+    fs.writeFileSync(pbx, xcodeProjectText({ team: "OWNTEAM123", tests: true }));
+    const own = await build().plan({ intent: "ship" });
+    expect(own.facts.app.release?.developmentTeam).toBe("OWNTEAM123");
+    expect(teamFlag(own)).toBeNull();
+    expect(questions.some((question) => question.developerTeam)).toBe(false);
+    // It names none: Apple's team for the key that uploads, said to be an App ID prefix.
+    fs.writeFileSync(pbx, xcodeProjectText({ tests: true }));
+    const asked = await build().plan({ intent: "ship" });
+    expect(teamFlag(asked)).toBe("APPLE12345");
+    expect(asked.options.flatMap((option) => option.caveats ?? []).join(" ")).toContain("App ID prefix");
+    // Nobody knows it: an open line, never a guess.
+    appleTeam = null;
+    const unknown = await build().plan({ intent: "ship" });
+    expect(teamFlag(unknown)).toBeNull();
+    expect(unknown.checklist?.find((line) => line.id === "signing-team")).toMatchObject({ ok: false });
+    // Another Mac tests the exact project and scheme this one would.
+    const test = await build().plan({ intent: "test" });
+    expect(test.options[0]?.steps[0]?.argv).toEqual(expect.arrayContaining(["--machine", "peer", "--project", "mobile/App.xcodeproj", "--scheme", "App"]));
+    fs.writeFileSync(pbx, `<<<<<<< HEAD\n${xcodeProjectText()}`);
+    for (const intent of ["test", "preview"] as const) {
+      expect((await build().plan({ intent })).block?.code).toBe("unreadable_xcode_project");
+    }
+  });
+
   it("plans the person's own app folder on every route, each step naming it, and refuses another project's lane", async () => {
     const xcodeApp = (dir: string) => {
       fs.mkdirSync(path.join(dir, "Own.xcodeproj"), { recursive: true });
-      fs.writeFileSync(path.join(dir, "Own.xcodeproj", "project.pbxproj"), "SDKROOT = iphoneos;");
+      fs.writeFileSync(path.join(dir, "Own.xcodeproj", "project.pbxproj"), xcodeProjectText());
     };
     const lane = makeTempDir("apple-own-lane-");
     const primary = makeTempDir("apple-own-primary-");
@@ -1631,5 +1703,65 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
     } finally {
       db.close();
     }
+  });
+});
+
+// The same project in the two forms Xcode opens: OpenStep (what Xcode writes) and XML (what `plutil` and generators write).
+const OPENSTEP_PROJECT = `// !$*UTF8*$!
+{
+	objects = {
+		ROOT /* Project object */ = { isa = PBXProject; buildConfigurationList = PLIST; targets = (WIDGET /* Widget */, APP); };
+		PLIST = { isa = XCConfigurationList; buildConfigurations = (PREL); };
+		PREL = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; DEVELOPMENT_TEAM = TEAM123456; }; };
+		WIDGET = { isa = PBXNativeTarget; name = Widget; productType = "com.apple.product-type.app-extension"; buildConfigurationList = WLIST; };
+		WLIST = { isa = XCConfigurationList; buildConfigurations = (WREL); };
+		WREL = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo.widget; }; };
+		APP = { isa = PBXNativeTarget; name = "Demo App"; productType = "com.apple.product-type.application"; buildConfigurationList = ALIST; };
+		ALIST = { isa = XCConfigurationList; buildConfigurations = (AREL); };
+		AREL = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = "dev.daex.demo"; DEVELOPMENT_TEAM = "$(inherited)"; /* } "quoted */ }; };
+	};
+	rootObject = ROOT /* Project object */;
+}
+`;
+
+const plistDict = (entries: Record<string, string>) =>
+  `<dict>${Object.entries(entries).map(([key, value]) => `<key>${key}</key>${value.startsWith("<") ? value : `<string>${value}</string>`}`).join("")}</dict>`;
+const plistIds = (...values: string[]) => `<array>${values.map((value) => `<string>${value}</string>`).join("")}</array>`;
+const XML_PROJECT = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">${plistDict({
+    objects: plistDict({
+      ROOT: plistDict({ isa: "PBXProject", buildConfigurationList: "PLIST", targets: plistIds("WIDGET", "APP") }),
+      PLIST: plistDict({ isa: "XCConfigurationList", buildConfigurations: plistIds("PREL") }),
+      PREL: plistDict({ isa: "XCBuildConfiguration", name: "Release", buildSettings: plistDict({ SDKROOT: "iphoneos", DEVELOPMENT_TEAM: "TEAM123456" }) }),
+      WIDGET: plistDict({ isa: "PBXNativeTarget", name: "Widget", productType: "com.apple.product-type.app-extension", buildConfigurationList: "WLIST" }),
+      WLIST: plistDict({ isa: "XCConfigurationList", buildConfigurations: plistIds("WREL") }),
+      WREL: plistDict({ isa: "XCBuildConfiguration", name: "Release", buildSettings: plistDict({ PRODUCT_BUNDLE_IDENTIFIER: "dev.daex.demo.widget" }) }),
+      APP: plistDict({ isa: "PBXNativeTarget", name: "Demo App", productType: "com.apple.product-type.application", buildConfigurationList: "ALIST" }),
+      ALIST: plistDict({ isa: "XCConfigurationList", buildConfigurations: plistIds("AREL") }),
+      AREL: plistDict({ isa: "XCBuildConfiguration", name: "Release", buildSettings: plistDict({ PRODUCT_BUNDLE_IDENTIFIER: "dev.daex.demo", DEVELOPMENT_TEAM: "$(inherited)" }) }),
+    }),
+    rootObject: "ROOT",
+  })}</plist>`;
+
+describe("Xcode project file reader", () => {
+  it("reads the OpenStep and XML forms to the same targets, with project settings handed down", () => {
+    const openStep = parseXcodeProject(OPENSTEP_PROJECT);
+    const xml = parseXcodeProject(XML_PROJECT);
+    expect(xml?.targets).toEqual(openStep?.targets);
+    const [app] = iphoneApplicationTargets(openStep!);
+    expect(applicationTargets(openStep!)).toHaveLength(1);
+    const settings = releaseConfiguration(app!)!.settings;
+    expect(app!.name).toBe("Demo App");
+    expect(iosBuildSetting(settings, "PRODUCT_BUNDLE_IDENTIFIER")).toBe("dev.daex.demo");
+    expect(iosBuildSetting(settings, "DEVELOPMENT_TEAM")).toBe("TEAM123456");
+  });
+
+  it("answers nothing for a cut-off, conflicted or endless file, rather than half its targets", () => {
+    expect(parseXcodeProject(OPENSTEP_PROJECT.slice(0, OPENSTEP_PROJECT.indexOf("ALIST")))).toBeNull();
+    expect(parseXcodeProject(`<<<<<<< HEAD\n${OPENSTEP_PROJECT}`)).toBeNull();
+    // Eight settings that each repeat the next: a kilobyte that asks for 20^8 steps.
+    const bomb = Array.from({ length: 8 }, (_, i) => `A${i} = "${`$(A${i + 1})`.repeat(20)}";`).join(" ");
+    expect(parseXcodeProject(OPENSTEP_PROJECT.replace("SDKROOT = iphoneos;", `${bomb} A8 = "";`))).toBeNull();
   });
 });

@@ -72,7 +72,9 @@ function writeMinimalXcodeProject(
   const targetId = "PROXTARGET00000000000001";
   const projectPath = path.join(projectRoot, `${projectName}.xcodeproj`);
   fs.mkdirSync(projectPath, { recursive: true });
-  fs.writeFileSync(path.join(projectPath, "project.pbxproj"), `
+  fs.writeFileSync(path.join(projectPath, "project.pbxproj"), `// !$*UTF8*$!
+{
+	objects = {
 /* Begin PBXGroup section */
 		PROXGROUP0000000000000001 /* Products */ = {
 			isa = PBXGroup;
@@ -98,6 +100,8 @@ function writeMinimalXcodeProject(
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
 /* End PBXNativeTarget section */
+	};
+}
 `);
   if (options.schemeName) {
     const schemeDir = path.join(projectPath, "xcshareddata", "xcschemes");

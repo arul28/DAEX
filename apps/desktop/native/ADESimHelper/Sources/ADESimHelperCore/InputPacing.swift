@@ -162,18 +162,23 @@ public struct InputEffectCheck: Equatable, Sendable {
 }
 
 /// Compares post-input frames against a pre-input baseline with adaptive early-exit
-/// settle checking: snappy taps/swipes exit as soon as 2 consecutive post-change
-/// frames stabilize (~50–120 ms), while still allowing up to `budgetMs` (400 ms)
-/// for slow animations/transitions and preserving rubber-band snap-back safety.
+/// settle checking: snappy taps exit as soon as 2 consecutive post-change
+/// frames stabilize (~50–120 ms), while still allowing up to `budgetMs` for slow
+/// animations/transitions. A swipe that rubber-bands back to where it started is
+/// "no change" as soon as it rests there. A tap never is: its first frames are
+/// often a highlight that fades before the app has answered, so "no change" is
+/// only said once the whole window has passed.
 public enum InputEffectPoller {
     /// Default wait budget for post-input observation (400 ms).
     public static let defaultBudgetMs = 400
+    /// How long a tap is watched before it is called "no change". Only a tap
+    /// that changes nothing waits this long: one whose change is still moving
+    /// (a switch's spring) is answered after `defaultBudgetMs`.
+    public static let defaultTapBudgetMs = 800
     /// Default motion settle window for swipes and scrolls (120 ms).
     public static let defaultSwipeSettleMs = 120
     /// Adaptive early-exit minimum stable window for snappy taps (~32 ms = 2 stable frames).
     public static let defaultTapMinSettleMs = 32
-    /// Adaptive early-exit minimum stable window for swipes/scrolls (~64 ms, preserves bounce-back check).
-    public static let defaultAdaptiveSwipeMinSettleMs = 64
     /// Consecutive matching post-change frames required before adaptive early exit.
     public static let defaultMinStableFrames = 2
     public static let defaultPollIntervalMs = 16
@@ -236,18 +241,13 @@ public enum InputEffectPoller {
                 // For taps (which never rubber-band), 3+ distinct consecutive
                 // non-baseline frames over >= 48 ms unambiguously confirm an
                 // active transition animation (e.g. UINavigationController push)
-                // without waiting out the full 400 ms animation budget.
+                // without waiting out the full animation budget.
                 if allowActiveTransitionExit && current != before && distinctChangedFrames >= 3 && (now - start) >= 48 {
                     return finish(true, current)
                 }
-                // Rubber-band snap-back safety: if the screen bounced away and
-                // returned to baseline, confirm it stays at baseline for the full
-                // settle window before reporting `changed: false`.
-                let revertSettle = Double(max(adaptiveMs, settleMs))
-                if sawTransientChange && current == before && consecutiveSame >= requiredFrames && stableFor >= revertSettle {
-                    return finish(false, current)
-                }
-                if now >= deadline {
+                // Back at the baseline is not an answer here (a tap's highlight
+                // fades before a slow app reacts): keep watching to the deadline.
+                if now >= deadline || (current != before && now - start >= Double(defaultBudgetMs)) {
                     return finish(current != before, current)
                 }
             } else if settleMs <= 0 {

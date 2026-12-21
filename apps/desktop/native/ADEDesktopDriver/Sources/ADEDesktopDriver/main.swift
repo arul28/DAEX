@@ -138,6 +138,8 @@ final class DriverRuntime: NSObject {
     /// granularity on a 15-second deadline is noise, and the sweep is a lock
     /// and a dictionary walk over at most a handful of entries.
     private static let watchdogInterval: TimeInterval = 1
+    /// Before an observation that read no elements at all asks once more.
+    private static let emptyTreeRetryDelay: TimeInterval = 0.25
 
     // -----------------------------------------------------------------------
     // Lifecycle
@@ -1013,12 +1015,26 @@ final class DriverRuntime: NSObject {
                     > ($1.element.layer, $1.element.sheetOf == nil ? 0 : 1, -$1.offset)
             }
             .map(\.element)
-        let observation = accessibility.observe(
+        var observation = accessibility.observe(
             windows: walkOrder,
             limit: limit,
             windowControl: windows,
             timeBudget: AXTimeouts.observeWalk
         )
+        // Windows on the display and not one element: an app that has just
+        // opened answers a moment later. Asked once more, never in a loop, and
+        // not when the walk already spent its time on an app that stalled.
+        if observation.elementCount == 0, observation.truncatedReason == nil, !walkOrder.isEmpty {
+            // Slept, not pumped: a queued request that ran here could stop the
+            // display this reply still describes.
+            Thread.sleep(forTimeInterval: Self.emptyTreeRetryDelay)
+            observation = accessibility.observe(
+                windows: walkOrder,
+                limit: limit,
+                windowControl: windows,
+                timeBudget: AXTimeouts.observeWalk - Double(observation.walkMs) / 1000
+            )
+        }
         if let reason = observation.truncatedReason, reason == .timeout || reason == .stalled {
             let stalled = observation.stalledApps.isEmpty
                 ? ""
@@ -1137,7 +1153,8 @@ final class DriverRuntime: NSObject {
         if let captureFailure {
             result["captureError"] = .string(captureFailure)
         }
-        let warnings = windows.offLaneWarnings(laneId: laneId)
+        let warnings = [UnreadWindow.warning(observation.unreadWindows)].compactMap { $0 }
+            + windows.offLaneWarnings(laneId: laneId)
         if !warnings.isEmpty {
             result["warnings"] = .array(warnings.map(JSONValue.string))
         }

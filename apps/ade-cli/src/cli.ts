@@ -19,6 +19,8 @@ import {
 export { asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, proofCallerRootArgs } from "./lib/cliRequest";
 import { isCliMainArgv } from "./lib/cliDelegation";
 import { parseCoordinatePair, parseDragPath } from "./lib/cliDragPath";
+import { focusedSubcommandHelp } from "./cliFocusedHelp";
+import { readShellStartScript } from "./cliShellScript";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
@@ -341,7 +343,7 @@ import { prBriefHints } from "../../desktop/src/shared/prBrief";
 import { PR_THREAD_CLOSEOUT_RULE } from "../../desktop/src/shared/prWatch";
 import { prBodyHasUploadedProof, prBodyProofIds } from "../../desktop/src/shared/prBodyProof";
 import { effectiveCursorModeId } from "../../desktop/src/shared/cursorModes";
-import { stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../../desktop/src/shared/parentAgentEnv";
+import { INHERITED_PROVIDER_HOME_ENV_KEYS, stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../../desktop/src/shared/parentAgentEnv";
 import {
   accountMachineDisplayName,
   accountMachineConnectionState,
@@ -442,6 +444,7 @@ import {
   type ChatTurnStatusPhase,
   type ChatTurnStatusSnapshot,
 } from "../../desktop/src/shared/chatTurnStatus";
+import { userMessageTextWithReview } from "../../desktop/src/shared/threadComments";
 import { chatWaitsOnUser, chatWaitTargetMatches } from "../../desktop/src/shared/chatWait";
 import { CHAT_SETTING_FIELDS } from "../../desktop/src/shared/chatTurnStatus";
 import { chatWebhookUrlProblem } from "../../desktop/src/main/services/chat/chatWebhookRegistry";
@@ -2200,6 +2203,15 @@ function commandHelpText(key: string): string | undefined {
   return withoutHiddenCloudHelp(HELP_BY_COMMAND[key]);
 }
 
+/** The page of `<command> <subcommand>`, else its part of the command's page, else that page. */
+function helpTextWithSubcommand(key: string, helpKey: string): string | undefined {
+  const own = commandHelpText(helpKey);
+  if (own || helpKey === key) return own;
+  const page = commandHelpText(key);
+  if (!page || !helpKey.startsWith(`${key} `)) return page;
+  return focusedSubcommandHelp(page, key, helpKey.slice(key.length + 1)) ?? page;
+}
+
 function helpCatalogTopic(key: string): string {
   if (key === "screen-control" || key === "co-pilot") return "copilot";
   if (key === "windows-desktop" || key === "windows-desk") return "screen";
@@ -3332,6 +3344,10 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex shell start --lane <lane> -- npm test    Start a tracked shell session
     $ daex shell start -- npm test                  Without --lane: your own lane, else the project's main checkout
     $ daex shell start --lane <lane> -c "npm test"  Start with a command string
+    $ daex shell start --lane <lane> --script-file <path>  Run the script in a file, as -c would
+    $ cat build.ps1 | daex shell start --lane <lane> --stdin  Run a piped script
+                                                    On Windows use these for a command with double quotes or
+                                                    several lines: an argument loses both.
     $ daex new chat --mode cli --lane <lane> --provider codex --model openai/gpt-5.6-sol --permission-mode edit --prompt "fix tests"
     $ daex shell start-cli codex --lane <lane> --model openai/gpt-5.6-sol --permission-mode edit
     $ daex shell start-cli claude --lane <lane> --model claude-opus-5-5 --reasoning-effort ultracode --prompt "fix tests"
@@ -3588,7 +3604,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     (--session <subagent>), never one the user raised.
                                                     Clear it when you asked and then kept working anyway, so the
                                                     row stops saying "Needs you" about a question nobody is on.
-    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat
+    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat. A delete
+                                                    takes the chat's subagents too, at every depth
     $ daex chat deleted list --text                 Recently deleted chats this machine can still reopen (--query <text>)
     $ daex chat deleted reopen <id> [--lane <lane>]  Reopen one with its history; a chat whose lane is gone needs --lane
                                                     A deleted CLI session (AGENT "claude CLI") relaunches in its lane,
@@ -4169,7 +4186,14 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Where proof files may live
 
-  Attach/ingest only import from these roots: the project root, the lane
+  An image or video anywhere else on this computer (~/Desktop, ~/Downloads,
+  another drive) can be attached by its path: \`attach\` checks its contents
+  and copies it in. Links, network shares, files over 512 MiB, and folders that
+  hold credentials or agent data (.ssh, .aws, .env*, .ade, .daex, .claude,
+  .codex, …) are refused. Logs, archives and other files are not taken from
+  outside the workspace.
+
+  Otherwise attach/ingest only import from these roots: the project root, the lane
   worktree, .ade/artifacts, .ade/cache, .ade/tmp, the OS temp directory
   (\`$TMPDIR\` on macOS/Linux — under /var/folders on macOS; \`%TEMP%\` on
   Windows), the conventional \`/tmp\` (\`/private/tmp\` on macOS; not a root on
@@ -4177,8 +4201,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   \`.ade/secrets\` is denied even though it sits under the project root, and the
   check resolves symlinks on both sides — a link pointing into it is refused
-  too. Anywhere else (~/Desktop, ~/Downloads) is rejected: copy the file into
-  one of the roots above and retry.
+  too. \`ingest\` rejects any other path, and so does \`attach --machine\`:
+  copy the file into one of the roots above and retry.
 
   Which directory the call claims
 
@@ -5811,9 +5835,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   export is in the
   ${BRAND.NAME} desktop app (Settings › Passwords & Secrets).
   --env NAME (repeatable or A,B) passes only those; any other option before
-  \`--\` is refused. --timeout 10m (at most 60m). --cwd <dir> runs it there
+  \`--\` is refused. --timeout is in minutes: 25 and 25m are the same, and 90s
+  or 1h work too (default 10m, at most 60m). --cwd <dir> runs it there
   (inside this project or a lane only). --raw prints just its masked stdout
-  (stderr to stderr), no JSON.
+  (stderr to stderr), no JSON. On Windows, sh and bash run in Git Bash.
   The command inherits the brain's environment and reconstructed PATH.
   Caller shell exports stay local. Set non-secret overrides in a wrapper,
   for example daex secrets exec -- sh -c 'MODE=preview npm run deploy'.
@@ -6834,10 +6859,11 @@ function parseScheduledWorkDelaySeconds(value: string): number {
 /**
  * Parse `ade session snooze --for <duration>`. The grammar and the 30-day cap
  * live in `sessionSnoozeDuration.ts`; this wrapper only turns its result union
- * into the `CliUsageError` the argv layer already knows how to report.
+ * into the `CliUsageError` the argv layer already knows how to report. Other
+ * commands read their own duration flag with it and pass its name for the error.
  */
-export function parseSnoozeDurationMs(value: string): number {
-  const parsed = parseSnoozeDuration(value);
+export function parseSnoozeDurationMs(value: string, flag = "--for"): number {
+  const parsed = parseSnoozeDuration(value, flag);
   if (!parsed.ok) throw new CliUsageError(parsed.message);
   return parsed.ms;
 }
@@ -7038,7 +7064,7 @@ function buildIosSimulatorHelp(args: string[]): string {
 function buildAppControlHelp(args: string[]): string {
   const rawSubcommand = peekFirstPositional(args)?.toLowerCase() ?? "";
   if (!rawSubcommand) return HELP_BY_COMMAND["app-control"];
-  const focused = `${HELP_BY_COMMAND["app-control"]}
+  const focused = `${focusedSubcommandHelp(HELP_BY_COMMAND["app-control"], "app-control", rawSubcommand) ?? HELP_BY_COMMAND["app-control"]}
   Focused help for '${rawSubcommand}':
     Most subcommands accept --input-json and --arg/--arg-json as escape hatches.
     Use "daex app-control actions --text" to inspect the exact service methods.
@@ -13106,6 +13132,23 @@ function remoteWorkCopyDeletePlan(laneId: string, force: boolean): CliPlan {
   };
 }
 
+/**
+ * The provider account homes this shell runs under (`CLAUDE_CONFIG_DIR`,
+ * `CODEX_HOME`), for a terminal the brain opens on this computer: the brain
+ * drops them from its own environment, so a command started there would use
+ * the machine's default account instead of the caller's. Nothing for a
+ * terminal on another machine: the folder is this computer's.
+ */
+function callerProviderHomeEnv(remote: boolean): { env?: JsonObject } {
+  if (remote) return {};
+  const env: JsonObject = {};
+  for (const key of INHERITED_PROVIDER_HOME_ENV_KEYS) {
+    const value = process.env[key]?.trim();
+    if (value) env[key] = value;
+  }
+  return Object.keys(env).length ? { env } : {};
+}
+
 function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteTarget | null = null): CliPlan {
   const sub = firstPositional(args) ?? "start";
   if (sub === "actions")
@@ -13168,9 +13211,10 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
         "--session-id",
       ]) ?? process.env.ADE_CHAT_SESSION_ID,
     );
+    const script = readShellStartScript(args, startupCommandArgs != null);
     const startupCommand = startupCommandArgs
       ? startupCommandArgs.map(shellEscapeToken).join(" ")
-      : readValue(args, ["--command", "-c"]);
+      : script;
     // Only with --machine (cliMachineTargeting.ts checks): follow the command to its end.
     const wait = readFlag(args, ["--wait"]);
     if (wait && !startupCommand) throw new CliUsageError("--wait needs a command: daex shell start --machine <name> --wait -- <command>.");
@@ -13180,6 +13224,7 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
       cwd: readValue(args, ["--cwd"]),
       title: readValue(args, ["--title"]),
       startupCommand,
+      ...callerProviderHomeEnv(remote != null || inWorkCopy),
       toolType: readValue(args, ["--tool-type"]) ?? "shell",
       cols: readIntOption(args, ["--cols"], 120),
       rows: readIntOption(args, ["--rows"], 36),
@@ -13588,7 +13633,7 @@ function buildSearchPlan(args: string[]): CliPlan {
   };
 }
 
-function buildTerminalPlan(args: string[]): CliPlan {
+function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = null): CliPlan {
   const sub = firstPositional(args) ?? "active";
   if (sub === "actions")
     return {
@@ -13733,7 +13778,9 @@ function buildTerminalPlan(args: string[]): CliPlan {
     };
     maybePut(input, "match", readValue(args, ["--match", "--grep"]) ?? undefined);
     maybePut(input, "lifetime", readValue(args, ["--lifetime", "--for"]) ?? undefined);
-    maybePut(input, "command", readValue(args, ["--command", "-c"]) ?? undefined);
+    const command = readValue(args, ["--command", "-c"]);
+    maybePut(input, "command", command ?? undefined);
+    if (command?.trim()) Object.assign(input, callerProviderHomeEnv(remote != null));
     maybePut(input, "laneId", readValue(args, ["--lane", "--lane-id"]) ?? undefined);
     maybePut(input, "ptyId", readValue(args, ["--pty", "--pty-id"]) ?? undefined);
     maybePut(
@@ -13744,6 +13791,7 @@ function buildTerminalPlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "terminal watch",
+      formatText: (result: unknown) => formatTerminalWatch(result, remote),
       steps: [actionStep("result", "terminal", "watch", input)],
       // Watches live in the running brain; an in-process runtime would drop them on exit.
       needsLiveRuntime: "Terminal watches",
@@ -13765,6 +13813,7 @@ function buildTerminalPlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "terminal unwatch",
+      formatText: formatTerminalUnwatch,
       steps: [actionStep("result", "terminal", "unwatch", input)],
       // Watches live in the running brain; an in-process runtime would drop them on exit.
       needsLiveRuntime: "Terminal watches",
@@ -13785,6 +13834,7 @@ function buildTerminalPlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "terminal watches",
+      formatText: formatTerminalWatches,
       steps: [actionStep("result", "terminal", "listWatches", input)],
       // Watches live in the running brain; an in-process runtime would drop them on exit.
       needsLiveRuntime: "Terminal watches",
@@ -16308,7 +16358,7 @@ function buildChatPlan(args: string[]): CliPlan {
   if (sub === "delete" || sub === "rm") {
     const input = withSession();
     if (dryRun) {
-      return { kind: "static", value: { ok: true, dryRun: true, action: "chat.deleteSession", input }, formatter: "action-result" };
+      return { kind: "static", value: { ok: true, dryRun: true, action: "chat.deleteSession", input, note: "The chat's subagents are deleted too." }, formatter: "action-result" };
     }
     return {
       kind: "execute",
@@ -17905,7 +17955,7 @@ function warnInlineChatTextThroughCmd(args: string[], inlineFlags: readonly stri
  */
 let stdinTextRead: string | null = null;
 
-function readAllStdinSync(bound?: { maxBytes: number; label: string }): string {
+export function readAllStdinSync(bound?: { maxBytes: number; label: string }): string {
   stdinTextRead ??= readStdinSync(bound);
   return stdinTextRead;
 }
@@ -18330,7 +18380,7 @@ function proofVerifyStep(): InvocationStep {
   };
 }
 
-function buildProofPlan(args: string[], explicitProjectRoot: string | null = null): CliPlan {
+function buildProofPlan(args: string[], explicitProjectRoot: string | null = null, remote = false): CliPlan {
   const sub = firstPositional(args) ?? "status";
   const proofOwnerBase = () => readProofOwnerBase(args);
   const inferAttachedProofKind = (filePath: string): string => {
@@ -18624,31 +18674,48 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
       readValue(args, ["--title", "--name"]) ??
       caption ??
       path.basename(attachedPath);
+    const input: JsonObject = {
+      kind: inferAttachedProofKind(attachedPath),
+      title,
+      ...(caption ? { description: caption } : {}),
+      path: attachedPath,
+    };
+    // With --machine the path is that machine's, and its own rules decide.
+    const importExternalMedia = async (): Promise<void> => {
+      const { importExternalProofMedia } = await import("./cliProofImport");
+      const roots = findProjectRoots(process.cwd());
+      const media = importExternalProofMedia(attachedPath, {
+        projectRoot: explicitProjectRoot ?? (process.env.ADE_PROJECT_ROOT?.trim() || roots.projectRoot),
+        // The lane the brain checks against, also from a shell parked outside it.
+        workspaceRoot: proofCallerRootArgs().callerRoot ?? roots.workspaceRoot,
+      });
+      if (!media.imported) return;
+      // The brain files its own copy; this one goes when the command ends.
+      process.once("exit", () => fs.rmSync(media.path, { force: true }));
+      input.path = media.path;
+      input.kind = inferAttachedProofKind(media.path);
+    };
     return {
       kind: "execute",
       label: "proof attach",
       formatter: "proof-filed",
       proofFiling: { command: "proof attach", verify, reuse },
       steps: [
-        actionCallStep(
-          "result",
-          "ingest_computer_use_artifacts",
-          collectGenericObjectArgs(args, {
-            backendStyle: "manual",
-            backendName: "ade-cli",
-            toolName: "proof attach",
-            ...proofCallerRootArgs(),
-            ...readProofOwnerBase(args),
-            inputs: [
-              {
-                kind: inferAttachedProofKind(attachedPath),
-                title,
-                ...(caption ? { description: caption } : {}),
-                path: attachedPath,
-              },
-            ],
-          }),
-        ),
+        {
+          ...actionCallStep(
+            "result",
+            "ingest_computer_use_artifacts",
+            collectGenericObjectArgs(args, {
+              backendStyle: "manual",
+              backendName: "ade-cli",
+              toolName: "proof attach",
+              ...proofCallerRootArgs(),
+              ...readProofOwnerBase(args),
+              inputs: [input],
+            }),
+          ),
+          ...(remote ? {} : { prepare: importExternalMedia }),
+        },
         ...(verify ? [proofVerifyStep()] : []),
       ],
     };
@@ -19649,8 +19716,12 @@ function buildIosSimulatorPlan(
   const readCoordinate = (flag: string, index: number): number => {
     const value =
       readNumberOption(args, [flag]) ?? Number(numericPositionals()[index]);
-    if (!Number.isFinite(value))
-      throw new CliUsageError(`${flag} is required and must be a number.`);
+    if (!Number.isFinite(value)) {
+      const byElement = ["tap", "long-press", "longpress", "press-and-hold"].includes(sub)
+        ? " Or use `daex apple tap-element --label <text>` to tap an element without coordinates."
+        : "";
+      throw new CliUsageError(`${flag} is required and must be a number.${byElement}`);
+    }
     return value;
   };
   /**
@@ -21781,14 +21852,14 @@ const APP_CONTROL_SESSIONLESS_SUBCOMMANDS = new Set(["help", "actions", "drivers
  * the app in its own throwaway runtime (pid 0) and lose the session on exit,
  * so every call that needs a session must reach the running brain.
  */
-function buildAppControlPlan(args: string[]): CliPlan {
+function buildAppControlPlan(args: string[], remote = false): CliPlan {
   const sub = args.find((value) => value !== "--" && !value.startsWith("-")) ?? "status";
-  const plan = buildAppControlSubcommandPlan(args);
+  const plan = buildAppControlSubcommandPlan(args, remote);
   if (plan.kind !== "execute" || APP_CONTROL_SESSIONLESS_SUBCOMMANDS.has(sub)) return plan;
   return { ...plan, needsLiveRuntime: "App Control" };
 }
 
-function buildAppControlSubcommandPlan(args: string[]): CliPlan {
+function buildAppControlSubcommandPlan(args: string[], remote: boolean): CliPlan {
   const sub = firstPositional(args) ?? "status";
   if (sub === "help") return { kind: "help", text: buildAppControlHelp(args) };
   // App Control keeps one session per lane, so every call names its lane
@@ -21955,6 +22026,7 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
             projectRoot,
             laneId,
             command: launchCommand,
+            ...callerProviderHomeEnv(remote),
             cwd,
             debugPort,
             cdpPort,
@@ -22755,7 +22827,7 @@ export function buildToolHandoffPlan(
   const chatSessionId = requireHoldChat(scope, "handoff");
   const timeoutMs = Math.min(
     MAX_TOOL_HOLD_MS,
-    timeoutValue ? parseSnoozeDurationMs(timeoutValue) : timeoutMsValue ?? DEFAULT_AGENT_TOOL_HANDOFF_MS,
+    timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : timeoutMsValue ?? DEFAULT_AGENT_TOOL_HANDOFF_MS,
   );
   return {
     kind: "execute",
@@ -22789,7 +22861,7 @@ function toolHoldWaitExitCode(result: unknown): number {
 function buildToolHoldWaitPlan(args: string[], scope: ToolClaimArgs): CliPlan {
   const kind = readToolHoldKind(args, null);
   const timeoutValue = readValue(args, ["--timeout", "--for"]);
-  const timeoutMs = timeoutValue ? Math.min(MAX_TOOL_HOLD_MS, parseSnoozeDurationMs(timeoutValue)) : null;
+  const timeoutMs = timeoutValue ? Math.min(MAX_TOOL_HOLD_MS, parseSnoozeDurationMs(timeoutValue, "--timeout")) : null;
   const chatSessionId = requireHoldChat(scope, "ui wait");
   return {
     kind: "execute",
@@ -22883,7 +22955,7 @@ function buildBrowserHandoffPlan(args: string[], literalTail: string[] = []): Cl
   // into the free-text reason below and end up quoted back at the human.
   const timeoutMsValue = readNumberOption(args, ["--timeout-ms"]);
   const timeoutMs = timeoutValue
-    ? parseSnoozeDurationMs(timeoutValue)
+    ? parseSnoozeDurationMs(timeoutValue, "--timeout")
     : timeoutMsValue ?? DEFAULT_BUILT_IN_BROWSER_HANDOFF_TIMEOUT_MS;
   const target = readBrowserTabTargetArgs(args);
   // Everything left over after the flags is the reason, so
@@ -25498,7 +25570,7 @@ function buildIntegrationsPlan(args: string[]): CliPlan {
     if (!reason?.trim()) {
       throw new CliUsageError("integrations connect needs --reason \"…\": one line telling the person why you need it.");
     }
-    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
+    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
     return {
       kind: "execute",
       label: "integrations connect",
@@ -25738,7 +25810,7 @@ function buildCloudPlan(args: string[]): CliPlan {
       const wait = readFlag(args, ["--wait"]);
       if (waitRaw != null && !wait) throw new CliUsageError("daex cloud wake <machine> --wait --timeout 5m (--timeout goes with --wait).");
       if (!wait) return cloudStep("wake", "wake", { machine: target() }, "cloud-result", true);
-      const waitMs = waitRaw == null ? MACHINE_HEALTH_DEFAULT_WAIT_MS : parseSnoozeDurationMs(waitRaw);
+      const waitMs = waitRaw == null ? MACHINE_HEALTH_DEFAULT_WAIT_MS : parseSnoozeDurationMs(waitRaw, "--timeout");
       if (!Number.isFinite(waitMs) || waitMs <= 0) throw new CliUsageError("daex cloud wake <machine> --wait --timeout <duration> (e.g. 90s, 5m; at most 30m).");
       return machineHealthPlan(target(), "cloud-wake", Math.min(waitMs, MACHINE_HEALTH_MAX_WAIT_MS));
     }
@@ -26158,7 +26230,7 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     if (imported && describes) {
       throw new CliUsageError("--import copies a server another tool has. Leave out --command, -- and --url with it.");
     }
-    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
+    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
     return {
       kind: "execute",
       label: "mcp servers add",
@@ -26188,7 +26260,7 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     const sessionId = readValue(args, ["--session", "--session-id"]);
     const name = (readValue(args, ["--name"]) ?? firstPositional(args) ?? "").trim();
     if (!name) throw new CliUsageError("Name the server: daex mcp servers remove <name>");
-    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
+    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
     return {
       kind: "execute",
       label: "mcp servers remove",
@@ -26257,7 +26329,7 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
     const stdin = forwardStdin
       ? readAllStdinSync({ maxBytes: 1_000_000, label: "secrets exec stdin" })
       : undefined;
-    const askedTimeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : 10 * 60_000;
+    const askedTimeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : 10 * 60_000;
     // The brain caps a run at 60 minutes; say so rather than stop the command early in silence.
     const timeoutMs = Math.min(askedTimeoutMs, SECRETS_EXEC_MAX_TIMEOUT_MS);
     const notices = [];
@@ -26370,7 +26442,7 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
     if (!reason?.trim()) {
       throw new CliUsageError("secrets request needs --reason \"…\": one line telling the person what the secret is for.");
     }
-    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
+    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
     return {
       kind: "execute",
       label: "secrets request",
@@ -26383,7 +26455,7 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
         ...(sessionId ? { chatSessionId: sessionId } : {}),
         ...(deliveryValue ? { delivery: deliveryValue } : {}),
         ...(requestId ? { requestId } : {}),
-        ...(ttlValue ? { ttlMs: parseSnoozeDurationMs(ttlValue) } : {}),
+        ...(ttlValue ? { ttlMs: parseSnoozeDurationMs(ttlValue, "--ttl") } : {}),
       })],
       // The wait for the person is the point of the command; the transport
       // must outlive it.
@@ -28731,6 +28803,8 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   // `chat create|send|message|steer`: the text's file, or `-` for stdin.
   "--prompt-file",
   "--text-file",
+  // `shell start`: the script to run.
+  "--script-file",
   "--group",
   "--group-id",
   "--head",
@@ -29034,7 +29108,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     if (primaryHelpKey === "app-control") {
       return buildHelpPlan(buildAppControlHelp(args), helpCatalogTopic(helpKey), options);
     }
-    const text = commandHelpText(helpKey) ?? commandHelpText(primaryHelpKey) ?? topLevelHelpText();
+    const text = helpTextWithSubcommand(primaryHelpKey, helpKey) ?? topLevelHelpText();
     return buildHelpPlan(text, helpCatalogTopic(helpKey), options);
   }
   if (primary === "help") {
@@ -29073,7 +29147,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
       );
     }
     const text = key
-      ? commandHelpText(helpKey) ?? commandHelpText(key) ?? topLevelHelpText()
+      ? helpTextWithSubcommand(key, helpKey) ?? topLevelHelpText()
       : topLevelHelpText();
     return buildHelpPlan(text, key ? helpCatalogTopic(helpKey) : null, options);
   }
@@ -29418,11 +29492,11 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (primary === "files" || primary === "file") return buildFilesPlan(args, options.machine ?? null);
   if (primary === "search") return buildSearchPlan(args);
   if (primary === "prs" || primary === "pr") return buildPrPlan(args, options.projectRoot ?? null);
-  if (primary === "shell" || primary === "pty") return buildShellPlan(args, options.machineWorkCopy != null, options.machine?.trim()
+  const shellRemote: ShellRemoteTarget | null = options.machine?.trim()
     ? { machine: options.machine.trim(), project: options.machineProject?.trim() || null }
-    : null);
-  if (primary === "terminal" || primary === "term")
-    return buildTerminalPlan(args);
+    : null;
+  if (primary === "shell" || primary === "pty") return buildShellPlan(args, options.machineWorkCopy != null, shellRemote);
+  if (primary === "terminal" || primary === "term") return buildTerminalPlan(args, shellRemote);
   if (primary === "history") return buildHistoryPlan(args);
   if (primary === "session" || primary === "sessions")
     return buildSessionPlan(args);
@@ -29455,7 +29529,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "computer" ||
     primary === "artifact"
   ) {
-    return buildProofPlan(args, options.projectRoot ?? null);
+    return buildProofPlan(args, options.projectRoot ?? null, Boolean(options.machine?.trim()));
   }
   // `daex screen|apple|android handoff`: the tool's own spelling of `daex ui handoff <tool>`.
   {
@@ -29493,7 +29567,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "app" ||
     primary === "electron"
   )
-    return buildAppControlPlan(args);
+    return buildAppControlPlan(args, Boolean(options.machine?.trim()));
   if (
     primary === "browser" ||
     primary === "ade-browser" ||
@@ -31720,7 +31794,7 @@ function buildMachinesPlan(args: string[]): CliPlan {
       throw new CliUsageError(`machines ${sub} accepts one machine key.`);
     }
     const timeoutMs = fromChat
-      ? (timeoutValue ? parseSnoozeDurationMs(timeoutValue) : CARD_REQUEST_DEFAULT_TIMEOUT_MS)
+      ? (timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : CARD_REQUEST_DEFAULT_TIMEOUT_MS)
       : null;
     return {
       kind: "execute",
@@ -38336,6 +38410,14 @@ async function runServe(
           }
         : null,
       deliverRemote: async (machineKey, payload) => (await getAgentMachineBridge()).deliverWake(machineKey, payload),
+      callRemote: async ({ machineKey, scope, method, params, callerChatSessionId }) => (await (await getAgentMachineBridge()).call({
+        machine: machineKey,
+        scope,
+        method,
+        params,
+        caller: { chatSessionId: callerChatSessionId, permissionLevel: null },
+        wake: false,
+      })).result,
       stateDir: crossMachineStateDir,
       // Brains sharing this home keep one outbox file each, named by their
       // endpoint; the machine's own brain also takes over the old shared one.
@@ -45199,7 +45281,7 @@ function formatChatRead(value: unknown): string {
     text: [asString(failure.message), asString(failure.detail)].filter(Boolean).join("\n"),
   }));
   const messages = entries.map((entry) => {
-    const text = asString(entry.displayText) ?? asString(entry.text) ?? "";
+    const text = userMessageTextWithReview({ text: asString(entry.text), displayText: asString(entry.displayText) });
     // A message's pictures, one line each, by the path `files read` takes.
     const pictures = firstArray(entry, ["attachments"]).flatMap((picture) => {
       const at = asString(picture.path);
@@ -46075,7 +46157,7 @@ function formatAppControlRecording(value: unknown): string {
             : "not filed — start with --caption to file it as proof",
     ],
     ["cite", proofArtifactId ? proofCitationMarkdown(proofArtifactId, asString(status.caption)) : null],
-  ]);
+  ], ["cite", "caption"]);
 }
 
 const TEMP_SCREENSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -46611,10 +46693,7 @@ function formatPtyCreate(value: unknown, remote: ShellRemoteTarget | null = null
   const result = isRecord(value) ? value : {};
   const sessionId = typeof result.sessionId === "string" ? result.sessionId : null;
   const ptyId = typeof result.ptyId === "string" ? result.ptyId : null;
-  const onMachine = remote
-    ? ` --machine ${quoteShellArg(remote.machine)}${remote.project ? ` --machine-project ${quoteShellArg(remote.project)}` : ""}`
-    : "";
-  const readCommand = sessionId ? `daex terminal read --terminal ${sessionId}${onMachine} --text` : null;
+  const readCommand = sessionId ? `daex terminal read --terminal ${sessionId}${onMachineFlags(remote)} --text` : null;
   const details = renderKeyValues(`${BRAND.NAME} shell session`, [
     ["session", sessionId],
     ["pty", ptyId],
@@ -46623,6 +46702,59 @@ function formatPtyCreate(value: unknown, remote: ShellRemoteTarget | null = null
   ], ["link"]);
   // Last and whole: the table clips a long value, and this one is to be copied.
   return readCommand ? `${details}\nread with  ${readCommand}` : details;
+}
+
+/** Flags that send the next `daex terminal` command to the machine this one ran on. */
+function onMachineFlags(remote: ShellRemoteTarget | null): string {
+  if (!remote) return "";
+  return ` --machine ${quoteShellArg(remote.machine)}${remote.project ? ` --machine-project ${quoteShellArg(remote.project)}` : ""}`;
+}
+
+/** `terminal watch`: both ids whole, since the next command takes them. */
+function formatTerminalWatch(value: unknown, remote: ShellRemoteTarget | null): string {
+  const result = isRecord(value) ? value : {};
+  const watch = isRecord(result.watch) ? result.watch : {};
+  const watchId = asString(watch.watchId);
+  const terminalId = asString(watch.terminalId);
+  const details = renderKeyValues(`${BRAND.NAME} terminal watch`, [
+    ["watch", watchId],
+    ["terminal", terminalId],
+    ["title", watch.terminalTitle],
+    ["wakes on", asString(watch.match) ?? "any new output"],
+    ["until", watch.expiresAt],
+    ["replaced", result.replaced === true ? "this chat's earlier watch on the terminal" : null],
+  ], ["watch", "terminal", "wakes on"]);
+  return [
+    details,
+    ...(terminalId ? [`read with  daex terminal read --terminal ${terminalId}${onMachineFlags(remote)} --text`] : []),
+    ...(watchId ? [`stop with  daex terminal unwatch ${watchId}${onMachineFlags(remote)}`] : []),
+  ].join("\n");
+}
+
+function terminalWatchTable(watches: JsonObject[], emptyMessage: string): string {
+  return renderTable(
+    ["watch", "terminal", "status", "wakes on", "until", "title"],
+    watches.map((watch) => [
+      watch.watchId,
+      watch.terminalId,
+      asString(watch.stopReason) ?? watch.status,
+      asString(watch.match) ?? "any new output",
+      watch.expiresAt,
+      watch.terminalTitle,
+    ]),
+    emptyMessage,
+    { fullColumns: ["watch", "terminal"] },
+  );
+}
+
+function formatTerminalUnwatch(value: unknown): string {
+  const stopped = firstArray(isRecord(value) ? value : {}, ["stopped"]);
+  return terminalWatchTable(stopped, "No watch was running, so nothing was stopped.");
+}
+
+function formatTerminalWatches(value: unknown): string {
+  const watches = Array.isArray(value) ? value.filter(isRecord) : firstArray(isRecord(value) ? value : {}, ["watches"]);
+  return terminalWatchTable(watches, "No terminal watches.");
 }
 
 function formatTerminalRead(value: unknown): string {

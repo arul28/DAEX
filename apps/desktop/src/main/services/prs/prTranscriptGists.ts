@@ -1,6 +1,7 @@
 import os from "node:os";
 import type { AgentChatSessionSummary, AgentChatTranscriptEntry } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 import { redactSecrets } from "../shared/utils";
 
 export const MAX_PR_TRANSCRIPT_GIST_SESSIONS = 20;
@@ -84,7 +85,7 @@ export function formatPrTranscriptGistMarkdown(context: PrTranscriptGistContext)
       const timestamp = inlineText(entry.timestamp);
       lines.push(`### ${role}${timestamp ? ` - ${timestamp}` : ""}`);
       lines.push("");
-      const rawText = (entry.displayText || entry.text || "").trim();
+      const rawText = (entry.role === "user" ? userMessageTextWithReview(entry) : entry.text).trim();
       const text = rawText ? sanitizeForGist(rawText, localRoots) : "";
       lines.push(text || "_Empty message._");
       if (index < context.entries.length - 1) lines.push("");
