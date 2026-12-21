@@ -28,6 +28,7 @@ import { discoverPhysicalDevices } from "./applePhysicalDevice";
 import { normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import type { AppleDeviceListResult } from "../../../shared/types/iosSimulator";
+import { APPLE_LAST_DEVICE_TYPE_KEY } from "../ios/laneDeviceRegistry";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { memoryPressureReader } from "../machineStats/memoryPressure";
 import { readExpoCliAccount } from "../expo/expoCliAccount";
@@ -81,7 +82,7 @@ function readSimulatorModels(service: ApplePlanRuntimeHost["iosSimulatorService"
 export type ApplePlanRuntimeHost = {
   projectId: string;
   projectRoot: string | null;
-  db: ApplePlanPrefsDb | null;
+  db: (ApplePlanPrefsDb & { getJson?<T>(key: string): T | null }) | null;
   iosSimulatorService?: {
     getClaimedDevice?(args?: { laneId?: string | null }): string | null;
     getStatus?(args?: unknown): Promise<{
@@ -475,6 +476,23 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     readExpoAccount: () => readExpoCliAccount(),
     // The models this Mac's runtimes run, for the card's simulator line.
     readSimulatorModels: readSimulatorModels(host.iosSimulatorService ?? null),
+    readLastSimulatorModel: host.db?.getJson
+      ? () => {
+        try {
+          const value = host.db?.getJson?.<string>(APPLE_LAST_DEVICE_TYPE_KEY);
+          return typeof value === "string" && value.trim() ? value.trim() : null;
+        } catch (error) {
+          captureProblem("Apple plan could not read last simulator model", {
+            level: "warning",
+            handled: true,
+            fingerprint: ["apple", "plan_last_sim_model_read_failed"],
+            tags: { area: "apple_plan" },
+            extra: { error: error instanceof Error ? error.message : String(error) },
+          });
+          return null;
+        }
+      }
+      : null,
   });
 
   const requireValidHumanWriter = (record: Record<string, unknown>) => {

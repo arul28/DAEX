@@ -525,7 +525,7 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
   const offScreen = usePaneOffScreen(bodyRef, { parked: true });
   const hidden = hiddenProp || offScreen;
   const control = useCloudPhoneControl(pin, hidden);
-  const { ready, link, device, model, family, minutesLine, off, refresh, run, setError, pinRef } = control;
+  const { ready, link, device, model, family, minutesLine, off, busy, refresh, run, setError, pinRef } = control;
   const frames = useCloudPhoneFrames({ url: link?.url ?? null, family, pointSize: model.points, hidden });
 
   const [mode, setModeState] = useState<AppleViewMode>(() => readAppleViewMode(null));
@@ -568,7 +568,7 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
 
   const switchDevice = async (next: CloudPhoneDevice) => {
     setConfirmSwitch(false);
-    if (next === device && !off) return;
+    if (busy || (next === device && !off)) return;
     noteControlInput();
     if (!off) await run("stop");
     await run("start", next);
@@ -651,7 +651,7 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
               onResetView={() => setViewNonce((nonce) => nonce + 1)}
               onToggleRecording={toggleRecording}
               onSwitchDevice={() => setConfirmSwitch(true)}
-              onPowerOff={() => { noteControlInput(); void run("stop"); }}
+              onPowerOff={() => { if (busy) return; noteControlInput(); void run("stop"); }}
               extraControls={<WorkToolPreviewControls tool="ios" chatSessionId={sessionId} />}
             />
           ) : null}

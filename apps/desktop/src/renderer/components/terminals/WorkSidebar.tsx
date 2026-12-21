@@ -755,10 +755,11 @@ export function WorkSidebar({
   useEffect(() => {
     const kind = openTile?.kind;
     if (!toolFrame || !openTile || !kind || !panelChatSessionId) return;
-    const onDeviceInput = () => {
+    const onDeviceInput = (event: Event) => {
+      const continuous = (event as CustomEvent<{ continuous?: boolean }>).detail?.continuous === true;
       // The agent works in short calls: between two of them the device is still its own.
       const act = activityByTool[DEVICE_KINDS[kind].activity];
-      touch(openTile, turnRunning && act != null && (act.running || Date.now() - act.at < AGENT_DEVICE_USE_MS));
+      touch(openTile, turnRunning && act != null && (act.running || Date.now() - act.at < AGENT_DEVICE_USE_MS), { continuous });
     };
     toolFrame.addEventListener(DEVICE_INPUT_EVENT, onDeviceInput);
     return () => toolFrame.removeEventListener(DEVICE_INPUT_EVENT, onDeviceInput);

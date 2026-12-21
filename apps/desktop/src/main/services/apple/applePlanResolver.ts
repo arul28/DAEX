@@ -188,6 +188,8 @@ export type ApplePlanResolverDeps = {
    * no Xcode): the card then has no simulator line.
    */
   readSimulatorModels?: ((laneId: string) => Promise<AppleSimulatorModels | null>) | null;
+  /** Live read of this project's last-used simulator model, outside the runtime cache. */
+  readLastSimulatorModel?: (() => string | null) | null;
   introspectDynamicConfig?: DynamicExpoConfigIntrospector;
   snapshotFreshMs?: number;
   snapshotMaxStaleMs?: number;
@@ -3187,12 +3189,15 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     const readSimulatorModels = deps.readSimulatorModels;
     if (laneId && simulatorOptionIds.length && readSimulatorModels) {
       const models = (await simulatorModelCache.read("", () => readSimulatorModels(laneId), null)).value;
+      // Read the mutable last-used model live (outside the runtime cache) so a
+      // newly created primary device on another lane updates the next plan at once.
+      const lastDeviceType = deps.readLastSimulatorModel ? deps.readLastSimulatorModel() : (models?.lastDeviceType ?? null);
       const simulatorModel = models
         ? buildApplePlanSimulatorModel({
           optionIds: simulatorOptionIds,
           runtimes: models.runtimes,
           preferred: prefState.projectDefaults.sim_model?.value ?? null,
-          last: models.lastDeviceType,
+          last: lastDeviceType,
         })
         : null;
       if (simulatorModel) {

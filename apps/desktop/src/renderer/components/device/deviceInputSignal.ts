@@ -17,22 +17,21 @@ import type { DeviceDrawerActions } from "./deviceDrawerState";
  */
 export const DEVICE_INPUT_EVENT = "ade:device-input";
 
-/** A drag's moves and a scroll's wheels say so at most this often: enough to re-arm a minute's countdown. */
-const CONTINUOUS_SIGNAL_MS = 1_000;
-const lastSignalAt = new WeakMap<EventTarget, number>();
+export type DeviceInputEventDetail = {
+  /** A drag's moves, a wheel of a scroll, or one step of a pinch (throttled when extending an active hold timer). */
+  continuous: boolean;
+};
 
 /**
  * Dispatch the signal from the view's picture element. Call it as the input
  * is handed to the pane, not after. `continuous`: the move of a drag, one wheel
- * of a scroll, one step of a pinch, which are thinned out.
+ * of a scroll, one step of a pinch — never dropped before the hold listener
+ * sees it, so the first wheel after an idle tap can still request take-over.
  */
 export function noteDeviceInput(target: EventTarget | null | undefined, options: { continuous?: boolean } = {}): void {
   if (!target) return;
-  const now = Date.now();
-  const last = lastSignalAt.get(target);
-  if (options.continuous && last != null && now - last < CONTINUOUS_SIGNAL_MS) return;
-  lastSignalAt.set(target, now);
-  target.dispatchEvent(new CustomEvent(DEVICE_INPUT_EVENT, { bubbles: true }));
+  const detail: DeviceInputEventDetail = { continuous: options.continuous === true };
+  target.dispatchEvent(new CustomEvent<DeviceInputEventDetail>(DEVICE_INPUT_EVENT, { bubbles: true, detail }));
 }
 
 /**

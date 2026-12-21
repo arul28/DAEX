@@ -169,12 +169,15 @@ export function useToolHandoff(args: {
    * `endTouchHold()` with no kind stops them all.
    */
   const touchTimersRef = useRef(new Map<ToolHoldKind, number>());
+  /** When each kind's touch timer was last armed, so continuous drags/wheels re-arm at most once a second. */
+  const lastTouchExtendRef = useRef(new Map<ToolHoldKind, number>());
   const endTouchHold = useCallback((kind?: ToolHoldKind) => {
     const timers = touchTimersRef.current;
     for (const [timedKind, timer] of [...timers]) {
       if (kind && timedKind !== kind) continue;
       window.clearTimeout(timer);
       timers.delete(timedKind);
+      lastTouchExtendRef.current.delete(timedKind);
     }
   }, []);
 
@@ -241,15 +244,23 @@ export function useToolHandoff(args: {
    * still on its way to the brain counts as taken, so a scroll's stream of
    * wheels asks once.
    */
-  const touch = useCallback((tile: CatalogCardView, agentUses: boolean) => {
+  const touch = useCallback((tile: CatalogCardView, agentUses: boolean, options?: { continuous?: boolean }) => {
     const kind = holdKindForWorkTool(tile.tool);
     if (!kind) return;
     const timers = touchTimersRef.current;
-    if (agentUses && !holdsRef.current.get(kind) && !takenHereRef.current.has(kind)) takeOver(tile, { quiet: true });
-    else if (!timers.has(kind)) return;
+    const needsTakeOver = agentUses && !holdsRef.current.get(kind) && !takenHereRef.current.has(kind);
+    if (needsTakeOver) {
+      takeOver(tile, { quiet: true });
+    } else {
+      if (!timers.has(kind)) return;
+      const last = lastTouchExtendRef.current.get(kind) ?? 0;
+      if (options?.continuous && Date.now() - last < 1_000) return;
+    }
     endTouchHold(kind);
+    lastTouchExtendRef.current.set(kind, Date.now());
     timers.set(kind, window.setTimeout(() => {
       timers.delete(kind);
+      lastTouchExtendRef.current.delete(kind);
       handBackKind(kind, null, true);
     }, TOUCH_HOLD_MS));
   }, [endTouchHold, handBackKind, takeOver]);

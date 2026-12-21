@@ -341,6 +341,7 @@ const BROWSER_MOCK_RUNTIME_DEVICE_TYPES = [
   { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", name: "iPhone 17 Pro", family: "iphone" },
   { identifier: "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M4", name: "iPad Air 11-inch (M4)", family: "ipad" },
 ];
+const mockApplePlanDefaults: Record<string, { value: string; label: string | null }> = {};
 
 const resolved =
   <T>(v: T) =>
@@ -13206,10 +13207,21 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       setPosture: resolvedArg({ applied: false, posture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } } as any),
       getPosture: resolvedArg({ supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } as any),
       getDuoModel: resolved({ base64: null, path: null } as any),
-      setPlanPreference: resolvedArg(null as any),
+      setPlanPreference: async (args?: { slot?: string; value?: string; label?: string | null }) => {
+        if (args?.slot && typeof args.value === "string") {
+          mockApplePlanDefaults[args.slot] = { value: args.value, label: args.label ?? null };
+        }
+        return null as any;
+      },
       // `slots` says the brain knows `sim_model`, so Settings shows the Default simulator row.
-      getPlanPreferences: resolvedArg({ projectDefaults: {}, slots: [...APPLE_PLAN_PREF_SLOTS] } as any),
-      clearPlanPreference: resolvedArg(null as any),
+      getPlanPreferences: async () => ({
+        projectDefaults: { ...mockApplePlanDefaults },
+        slots: [...APPLE_PLAN_PREF_SLOTS],
+      } as any),
+      clearPlanPreference: async (args?: { slot?: string }) => {
+        if (args?.slot) delete mockApplePlanDefaults[args.slot];
+        return null as any;
+      },
       duoAppStoreScreenshots: resolvedArg({ shots: [] } as any),
       addDuoSkill: resolvedArg({ skill: "app-resizability", path: "", added: false } as any),
       attachRenderProof: resolvedArg({ proofArtifactId: null } as any),
