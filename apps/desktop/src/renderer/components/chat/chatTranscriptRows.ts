@@ -4132,7 +4132,7 @@ export function appendCollapsedChatTranscriptEvent(
   }
 
   if (event.type === "text") {
-    if (!event.text.trim().length) return;
+    if (!event.text.length) return;
     const previous = rows[rows.length - 1];
     if (previous?.event.type === "text" && shouldMergeTextRows(previous.event, event)) {
       const nextTurn = event.turnId ?? null;
@@ -4190,6 +4190,9 @@ export function appendCollapsedChatTranscriptEvent(
         return;
       }
     }
+    // A fragment can be the only space between words, or the newline
+    // between Markdown rows. Drop it only if it would start an empty row.
+    if (!event.text.trim().length) return;
   }
 
   if (event.type === "system_notice") {

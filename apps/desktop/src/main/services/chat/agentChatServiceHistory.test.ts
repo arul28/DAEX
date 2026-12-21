@@ -28,6 +28,7 @@ import {
 } from "./agentChatService.testHarness";
 import { describe, expect, it, test, vi } from "vitest";
 import { symlinksSupported } from "../../../test/symlinks";
+import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/chatTranscriptRows";
 
 describe("createAgentChatService", () => {
   // --------------------------------------------------------------------------
@@ -1808,20 +1809,24 @@ describe("createAgentChatService", () => {
       return envelopes;
     };
 
-    it("opens a streamed reply from its first fragment without eating the previous message or moving the paging seam", async () => {
+    it("opens the complete streamed reply across a command and preserves standalone Markdown line breaks", async () => {
       const { service } = createService();
       const { id } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       const rows = seedTurnFixture(id);
-      for (const row of rows) {
-        if (row.event.type !== "text") continue;
-        row.event.messageId = "one-id";
-        row.event.phase = row.sequence === 3 ? "commentary" : "final_answer";
-      }
+      const final = { type: "text", turnId: "turn-2", itemId: "answer", phase: "final_answer" } as const;
+      rows[2]!.event = { ...final, messageId: "before", phase: "commentary", text: "Working" };
+      rows[3]!.event = { ...final, messageId: "before", text: "- One" };
+      rows[4]!.event = { type: "command", command: "pwd", cwd: "/repo", output: "/repo", status: "completed", itemId: "other", turnId: "turn-2" };
+      rows[5]!.event = { ...final, messageId: "after", text: "\n" };
+      rows[6]!.event = { ...final, messageId: "after", text: "- Two" };
+      rows[7]!.event = { ...final, messageId: "after", text: "." };
       const options = { maxEvents: 2, maxBytes: 8192, separatePinnedEvents: true };
       const exact = await service.getChatEventHistory(id, options);
       expect(exact.events.map((row) => row.sequence)).toEqual([7, 8]);
       const opened = await service.getChatEventHistory(id, { ...options, includeLeadingMessage: true });
       expect(opened.events.map((row) => row.sequence)).toEqual([4, 5, 6, 7, 8]);
+      const replies = collapseChatTranscriptEvents(opened.events).flatMap(({ event }) => event.type === "text" ? [event.text] : []);
+      expect(replies).toEqual(["- One\n- Two."]);
       expect(opened.pinnedEvents?.map((row) => row.sequence)).toEqual([1]);
       expect(opened.hasOlderHistory).toBe(true);
     });

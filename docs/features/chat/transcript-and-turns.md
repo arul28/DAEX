@@ -60,7 +60,9 @@ so chats survive restarts.
   returned fragment. Raw requests keep their count limit by default.
 - A command can finish between fragments of one Codex item. Keep the
   message ID across that command only for the same turn, item and phase.
-  Desktop and web also join older transcripts where the ID changed.
+  Desktop and web also join older transcripts where the ID changed. A
+  fragment containing only whitespace can separate words or Markdown
+  rows. Preserve it when it continues an existing message.
 - **A failed history read is not a missing chat:** `unavailable: true`, never
   `sessionFound: false`.
 - **`tailStartOffset > 0` does not mean older history.** Gate on
