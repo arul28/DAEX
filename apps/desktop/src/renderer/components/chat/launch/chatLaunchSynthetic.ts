@@ -63,11 +63,10 @@ export function selectRosterChatLaunches(
   sources: readonly ChatLaunchRowSource[],
   activeBindingKey: string,
   sameProjectBindingKeys: ReadonlySet<string>,
-): ChatLaunchSnapshot[] {
+): ChatLaunchRowSource[] {
   return sources
     .filter((source) => source.bindingKey === activeBindingKey || sameProjectBindingKeys.has(source.bindingKey))
-    .filter((source) => shouldListChatLaunchRow(source.snapshot) || chatLaunchAwaitsHostRow(source))
-    .map((source) => source.snapshot);
+    .filter((source) => shouldListChatLaunchRow(source.snapshot) || chatLaunchAwaitsHostRow(source));
 }
 
 /**
@@ -133,17 +132,17 @@ export function buildChatLaunchSessionRow(snapshot: ChatLaunchSnapshot): Termina
  */
 export function mergeChatLaunchRows(
   sessions: TerminalSessionSummary[],
-  launches: readonly ChatLaunchSnapshot[],
+  launches: readonly Pick<ChatLaunchRowSource, "snapshot" | "hostRow">[],
   knownIds?: ReadonlySet<string>,
 ): TerminalSessionSummary[] {
   if (launches.length === 0) return sessions;
   const present = new Set(sessions.map((session) => session.id));
   const additions: TerminalSessionSummary[] = [];
-  for (const launch of launches) {
-    const id = launch.sessionId ?? launch.launchId;
+  for (const { snapshot, hostRow } of launches) {
+    const id = snapshot.sessionId ?? snapshot.launchId;
     if (present.has(id) || knownIds?.has(id)) continue;
     present.add(id);
-    additions.push(buildChatLaunchSessionRow(launch));
+    additions.push(hostRow ?? buildChatLaunchSessionRow(snapshot));
   }
   if (additions.length === 0) return sessions;
   return [...additions, ...sessions].sort((left, right) => {
