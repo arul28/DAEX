@@ -4214,6 +4214,10 @@ enum AgentChatNoticeKind: String, Codable, Equatable {
   case hostAsleep = "host_asleep"
   /// Resumed half of the same chip.
   case hostAwake = "host_awake"
+  /// A Claude fallback moved the chat to an older model (`status:
+  /// "model_fallback"`). Promoted from `status` so the turn fold keeps it in
+  /// view, as desktop does (`classifySystemNotice`).
+  case modelFallback = "model_fallback"
   /// Provider handoff divider. Synthesized locally from the `model_handoff`
   /// event — see `workModelHandoffNoticeDetail`.
   case modelHandoff = "model_handoff"
@@ -4297,6 +4301,7 @@ func normalizedSystemNoticeKind(from status: String?) -> AgentChatNoticeKind? {
   case AgentChatNoticeKind.claudeKeychainRetry.rawValue: return .claudeKeychainRetry
   case AgentChatNoticeKind.ctoContextRefreshed.rawValue: return .ctoContextRefreshed
   case AgentChatNoticeKind.claudeRootFullAccess.rawValue: return .claudeRootFullAccess
+  case AgentChatNoticeKind.modelFallback.rawValue: return .modelFallback
   default: return nil
   }
 }

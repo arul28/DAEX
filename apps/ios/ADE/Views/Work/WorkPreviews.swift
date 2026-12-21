@@ -566,6 +566,7 @@ func workPreviewChatSessionView(
   isStreaming: Bool = false,
   ctoLive: CtoLiveModel? = nil,
   modelUpgradeCandidates: [String]? = nil,
+  editSummary: ((inout AgentChatSessionSummary) -> Void)? = nil,
   chatGoal: ChatGoal? = nil,
   codexGoal: AgentChatCodexGoal? = nil,
   artifacts: [ComputerUseArtifactSummary] = [WorkPreviewData.artifact],
@@ -581,6 +582,7 @@ func workPreviewChatSessionView(
     summary.model = provider
     summary.modelId = nil
   }
+  editSummary?(&summary)
   summary.chatGoal = chatGoal
   summary.codexGoal = codexGoal
   if isSideChat {
@@ -2082,6 +2084,12 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The real chat on Sonnet 5 on a machine that lists Sonnet 5.5: the
   /// composer offers the switch (ADE-300).
   case chatModelUpgrade = "chat-model-upgrade"
+  /// A chat on Opus 5.5 with Fast on, on a machine that lists Opus 5.6: the
+  /// strip says the switch turns Fast off.
+  case chatModelUpgradeOpus = "chat-model-upgrade-opus"
+  /// That chat after Opus 5.6 failed over to 5.5 (data retention off): the
+  /// warning in the transcript and no strip (`WorkModelFallbackPreviewData`).
+  case chatModelFallback = "chat-model-fallback"
   /// The real model picker with fixture Custom harnesses. See
   /// `WorkModelPickerPreviewHost`.
   case modelPicker = "model-picker"
@@ -2728,6 +2736,21 @@ struct ADEPreviewScreenHost: View {
       NavigationStack {
         workPreviewChatSessionView(
           modelUpgradeCandidates: ["anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5"]
+        )
+      }
+    case .chatModelUpgradeOpus:
+      NavigationStack {
+        workPreviewChatSessionView(
+          modelUpgradeCandidates: WorkModelFallbackPreviewData.candidates,
+          editSummary: WorkModelFallbackPreviewData.onOpus55
+        )
+      }
+    case .chatModelFallback:
+      NavigationStack {
+        workPreviewChatSessionView(
+          transcript: WorkModelFallbackPreviewData.transcript,
+          modelUpgradeCandidates: WorkModelFallbackPreviewData.candidates,
+          editSummary: WorkModelFallbackPreviewData.fellBack
         )
       }
     case .modelPicker:
@@ -4323,6 +4346,40 @@ private enum WorkSideChatPreviewData {
         turnId: "s-3", itemId: "s-a3"
       )),
     ]
+  }
+}
+
+/// `chat-model-upgrade-opus` and `chat-model-fallback`: an Opus 5.5 chat with
+/// Fast on, before and after Opus 5.6 failed over to it.
+@MainActor
+enum WorkModelFallbackPreviewData {
+  static let candidates = ["anthropic/claude-opus-5-6", "anthropic/claude-opus-5-5"]
+
+  nonisolated static func onOpus55(_ summary: inout AgentChatSessionSummary) {
+    summary.model = "claude-opus-5-5"
+    summary.modelId = "anthropic/claude-opus-5-5"
+    summary.fastMode = true
+  }
+
+  nonisolated static func fellBack(_ summary: inout AgentChatSessionSummary) {
+    onOpus55(&summary)
+    summary.fastMode = false
+    summary.fellBackToModelId = "anthropic/claude-opus-5-5"
+  }
+
+  /// The host's warning (desktop `handleClaudeModelFallback`), then the answer.
+  static var transcript: [WorkChatEnvelope] {
+    let session = WorkPreviewData.chatSummary.sessionId
+    let events: [(Int, String)] = [
+      (3, #"{"type":"user_message","text":"Shorten the onboarding headings.","turnId":"t-1"}"#),
+      (3, #"{"type":"system_notice","noticeKind":"warning","severity":"warning","status":"model_fallback","message":"Opus 5.6 needs data retention turned on, so this chat switched to Opus 5.5.","detail":"Once data retention is on for your organization, pick Opus 5.6 again from the model menu.","turnId":"t-1"}"#),
+      (2, #"{"type":"text","text":"Done: the three onboarding screens now use shorter headings.","turnId":"t-1","itemId":"a-1"}"#),
+      (2, #"{"type":"done","turnId":"t-1","status":"completed"}"#),
+    ]
+    let lines = events.enumerated().map { index, entry in
+      #"{"sessionId":"\#(session)","timestamp":"\#(WorkPreviewData.iso(minutesAgo: entry.0))","sequence":\#(index + 1),"event":\#(entry.1)}"#
+    }
+    return parseWorkChatTranscript(lines.joined(separator: "\n"))
   }
 }
 

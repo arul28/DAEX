@@ -2549,8 +2549,8 @@ private let workTurnFoldTrivialEventKinds: Set<String> = [
 ]
 
 /// Desktop `classifySystemNotice` for the phone's `notice` card: failures,
-/// sign-in and usage limits stay; warnings, info, hooks, spawn chips and host
-/// sleep chips are a record of the turn and fold.
+/// sign-in, usage limits and a model fallback stay; warnings, info, hooks,
+/// spawn chips and host sleep chips are a record of the turn and fold.
 private func workTurnFoldNoticeRole(_ card: WorkEventCardModel) -> WorkTurnFoldRole {
   if card.spawnCompletionChildId != nil { return .history }
   if card.tint == .danger { return .keep }
@@ -2562,7 +2562,7 @@ private func workTurnFoldNoticeRole(_ card: WorkEventCardModel) -> WorkTurnFoldR
   let kind = card.noticeKind?.lowercased()
     ?? (card.metadata.first ?? "").lowercased().replacingOccurrences(of: " ", with: "_")
   switch kind {
-  case "auth", "provider_health", "thread_error", "error", "rate_limit":
+  case "auth", "provider_health", "thread_error", "error", "rate_limit", "model_fallback":
     return .keep
   case "warning", "info", "hook", "file_persist", "config", "subagent_spawned", "spawn_completed":
     return .history
@@ -5662,6 +5662,23 @@ func eventCard(
           title: message.trimmingCharacters(in: .whitespacesAndNewlines),
           icon: "arrow.clockwise",
           tint: .secondary,
+          timestamp: envelope.timestamp,
+          body: nil,
+          bullets: [],
+          metadata: [],
+          noticeKind: kind
+        )
+      }
+      // A Claude fallback to an older model: the host's sentence says what
+      // happened and why, so the line is that sentence, whole. Its detail (how
+      // to get the newer model back) stays on desktop, behind the caret.
+      if kind == AgentChatNoticeKind.modelFallback.rawValue {
+        return WorkEventCardModel(
+          id: envelope.id,
+          kind: "notice",
+          title: nonEmptyWorkTimelineText(message) ?? "Claude switched to an older model.",
+          icon: "arrow.left.arrow.right",
+          tint: .warning,
           timestamp: envelope.timestamp,
           body: nil,
           bullets: [],

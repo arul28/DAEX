@@ -60249,19 +60249,23 @@ export function createAgentChatService(args: {
     }
     const fallbackName = claudeModelLabel(fallbackModel, "an older model");
     const originalName = claudeModelLabel(record.original_model, "");
+    const original = originalName || "The model you picked";
     const content = compactString(record.content);
+    // Opus 5.6 and Sonnet 5.6 refuse an organization with data retention off.
+    const retention = /data retention/i.test(content ?? "");
     emitChatEvent(managed, {
       type: "system_notice",
       noticeKind: "warning",
       severity: "warning",
       status: "model_fallback",
-      message: followed
-        ? `${originalName || "The model you picked"} isn't available on this account, so this chat switched to ${fallbackName}.`
-        : `${originalName || "The model you picked"} isn't available right now, so ${fallbackName} answered.`,
-      // The data-retention refusal (Opus 5.6 and Sonnet 5.6 need it) says
-      // what to change; any other reason is Claude Code's own words.
-      detail: /data retention/i.test(content ?? "")
-        ? `${originalName || "That model"} needs data retention turned on for your organization. Once it is, pick it again from the model menu.`
+      // One sentence says what happened and why: the phone shows only it.
+      message: !followed
+        ? `${original} isn't available right now, so ${fallbackName} answered.`
+        : retention
+          ? `${original} needs data retention turned on, so this chat switched to ${fallbackName}.`
+          : `${original} isn't available on this account, so this chat switched to ${fallbackName}.`,
+      detail: retention
+        ? `Once data retention is on for your organization, pick ${originalName || "it"} again from the model menu.`
         : content,
       ...(turnId ? { turnId } : {}),
     });

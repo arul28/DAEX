@@ -2596,8 +2596,10 @@ Claude runtime, so its fallback always matches its model.
 Both follows also record the model as `fellBackToModelId` (saved, in the
 summary, and in `session_meta_updated` with the model group). While the chat is
 on that model, desktop and iPhone hide the "newer version" strip, which would
-offer back the model that just failed. The warning says the chat switched and,
-for the data-retention error, what to turn on.
+offer back the model that just failed. The warning says in one sentence what
+changed and why, and stays in view when the turn folds (`classifySystemNotice`;
+iPhone `workTurnFoldNoticeRole`). For the data-retention error its detail says
+how to get the newer model back.
 
 ### Title refinement
 
