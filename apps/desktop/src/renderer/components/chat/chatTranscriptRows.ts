@@ -1,3 +1,4 @@
+import { samePhasedTextItem } from "../../../shared/chatSnapshotBoundary";
 import { isRestartResumeScheduleId } from "../../../shared/chatAutoResume";
 import { isQuietAgentLedgerCommand, isQuietAgentLedgerToolCall } from "../../../shared/agentLedger";
 import {
@@ -1043,8 +1044,8 @@ type CollapseTranscriptContext = {
   workLogRowIndexByCollapseKey: Map<string, number>;
   /**
    * Text rows that a later fragment of the same message joined across a tool
-   * (or other) row because the row stopped inside open code (see
-   * `unclosedCodeTextRowIndex`), keyed by row key, with the row count at that
+   * (or other) row because the row stopped inside open code or a provider item (see
+   * `continuedTextRowIndex`), keyed by row key, with the row count at that
    * join. Once the code closed, the rest of the message keeps joining the row
    * only while no row was added after it; a new tool row ends that.
    */
@@ -2138,7 +2139,7 @@ function shouldMergeTextRows(
 
   if (previousIdentity || nextIdentity) {
     if (previousIdentity && nextIdentity) {
-      return previousIdentity === nextIdentity;
+      return previousIdentity === nextIdentity || samePhasedTextItem(previous, next);
     }
     return turnAndItemMatch(previous, next);
   }
@@ -2188,14 +2189,15 @@ function endedTurnTextRowIndex(
 /**
  * The text row a fragment continues across the non-text rows after it (a
  * tool row that opened mid-reply, a reasoning row): the nearest earlier text
- * row of the same turn, when it is the same message and it stopped inside an
+ * row of the same turn, when it continues the same phased provider item,
+ * or the same message stopped inside an
  * open code span or fence, or a fragment continued it and no row was added
  * since. Splitting there leaves `` `0 `` in one bubble and `` 640` `` in the
  * next, and every code span after it inverted. A reply that ended cleanly
  * before the tool, or that goes on after a later tool row, starts a new row
  * after it. -1 otherwise.
  */
-function unclosedCodeTextRowIndex(
+function continuedTextRowIndex(
   rows: readonly ChatTranscriptRenderEnvelope[],
   event: Extract<AgentChatEvent, { type: "text" }>,
   context: CollapseTranscriptContext | undefined,
@@ -2207,7 +2209,7 @@ function unclosedCodeTextRowIndex(
     if (candidate.type === "user_message" || candidate.type === "done") return -1;
     if (candidate.type !== "text") continue;
     if ((candidate.turnId ?? null) !== (event.turnId ?? null) || !shouldMergeTextRows(candidate, event)) return -1;
-    if (markdownEndsInsideCode(candidate.text)) return index;
+    if (samePhasedTextItem(candidate, event) || markdownEndsInsideCode(candidate.text)) return index;
     return context?.continuedTextRowWatermarks.get(row.key) === (rows.at(-1)?.key ?? "") ? index : -1;
   }
   return -1;
@@ -4159,9 +4161,9 @@ export function appendCollapsedChatTranscriptEvent(
       };
       return;
     }
-    // Text that goes on inside open code after a tool row opened mid-reply
+    // A provider item or open code span interrupted by a tool row
     // joins its row in place, so no index moves.
-    const continuedIndex = previous ? unclosedCodeTextRowIndex(rows, event, context) : -1;
+    const continuedIndex = previous ? continuedTextRowIndex(rows, event, context) : -1;
     if (continuedIndex >= 0) {
       const target = rows[continuedIndex]!;
       if (target.event.type === "text") {

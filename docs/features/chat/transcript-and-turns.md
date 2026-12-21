@@ -53,6 +53,14 @@ so chats survive restarts.
   runtime death (`planApprovals: "preserve-cards"`).
 - **Claude idle turns close on the SDK's `session_state_changed` idle event,
   never a timer.** Do not add a time-based idle watchdog.
+- **Open a reply from its beginning.** Desktop and web ask for
+  `includeLeadingMessage`. When the event count cuts through a streamed
+  message, the host includes its earlier fragments in the bounded tail,
+  up to one extra byte budget. Older history still pages from the first
+  returned fragment. Raw requests keep their count limit by default.
+- A command can finish between fragments of one Codex item. Keep the
+  message ID across that command only for the same turn, item and phase.
+  Desktop and web also join older transcripts where the ID changed.
 - **A failed history read is not a missing chat:** `unavailable: true`, never
   `sessionFound: false`.
 - **`tailStartOffset > 0` does not mean older history.** Gate on

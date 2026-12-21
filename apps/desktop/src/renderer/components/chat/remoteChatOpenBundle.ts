@@ -263,6 +263,7 @@ export type RemoteChatOpenBundleApi = {
       sessionId: string;
       maxEvents: number;
       maxBytes: number;
+      includeLeadingMessage?: boolean;
       afterOffset?: number;
       historyGeneration?: number;
     },
@@ -344,6 +345,7 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
         ...(laneId ? { laneId } : {}),
         maxEvents,
         maxBytes,
+        includeLeadingMessage: true,
         includeSummary,
         // The host awaits every requested field before returning any events.
         includeAiStatus: false,
@@ -402,6 +404,7 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
     sessionId,
     maxEvents,
     maxBytes,
+    includeLeadingMessage: true,
     ...(resumeFrom ? { afterOffset: resumeFrom.offset, historyGeneration: resumeFrom.generation } : {}),
   }, chatPin);
 }

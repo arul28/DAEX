@@ -11185,6 +11185,7 @@ const adeBridge = {
     getEventHistory: async (
       args: {
         sessionId: string;
+        includeLeadingMessage?: boolean;
         maxEvents?: number;
         maxBytes?: number;
         /** Resume from a held snapshot; see `AgentChatEventHistorySnapshot.tailEndOffset`. */
@@ -11195,6 +11196,7 @@ const adeBridge = {
     ): Promise<AgentChatEventHistorySnapshot> => {
       const historyOptions = {
         ...(args.maxEvents != null ? { maxEvents: args.maxEvents } : {}),
+        ...(args.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
         ...(args.maxBytes != null ? { maxBytes: args.maxBytes } : {}),
         ...(args.afterOffset != null && args.historyGeneration != null
           ? { afterOffset: args.afterOffset, historyGeneration: args.historyGeneration }

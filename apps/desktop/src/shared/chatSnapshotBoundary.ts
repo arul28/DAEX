@@ -1,4 +1,43 @@
-import type { AgentChatEventEnvelope } from "./types";
+import type { AgentChatEvent, AgentChatEventEnvelope } from "./types";
+
+type TextFragment = Pick<Extract<AgentChatEvent, { type: "text" }>, "turnId" | "itemId" | "phase">;
+
+/** A command can rotate DAEX's local message id while Codex is still
+ * streaming a single provider item. Never stitch across phases or turns. */
+export function samePhasedTextItem(a: TextFragment, b: TextFragment): boolean {
+  return !!a.phase && a.phase === b.phase && !!a.turnId && a.turnId === b.turnId
+    && !!a.itemId && a.itemId === b.itemId;
+}
+
+/** A count limit can cut even a short reply into hundreds of deltas. Keep
+ * its prefix when present in the bounded tail. Include intervening command
+ * rows only if earlier text actually belongs to this message. */
+export function messageAlignedSnapshotStart(
+  events: readonly AgentChatEventEnvelope[],
+  start: number,
+  maxExtraBytes: number,
+  sizeOf: (index: number) => number,
+): number {
+  const first = events[start]?.event;
+  if (first?.type !== "text" || (!first.messageId && !first.itemId)) return start;
+  let result = start;
+  for (let index = start - 1; index >= 0; index--) {
+    const candidate = events[index]!.event;
+    if (candidate.type === "text") {
+      if (candidate.turnId !== first.turnId || candidate.phase !== first.phase) break;
+      const sameId = first.messageId
+        ? candidate.messageId === first.messageId
+        : !candidate.messageId && candidate.itemId === first.itemId;
+      if (!sameId && !samePhasedTextItem(candidate, first)) break;
+    } else if (candidate.type !== "activity" && candidate.type !== "command") {
+      break;
+    }
+    maxExtraBytes -= sizeOf(index);
+    if (maxExtraBytes < 0) break;
+    if (candidate.type === "text") result = index;
+  }
+  return result;
+}
 
 /**
  * Turn-boundary alignment for byte-capped chat snapshots (`chatLogV2`).

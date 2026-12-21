@@ -1808,6 +1808,24 @@ describe("createAgentChatService", () => {
       return envelopes;
     };
 
+    it("opens a streamed reply from its first fragment without eating the previous message or moving the paging seam", async () => {
+      const { service } = createService();
+      const { id } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const rows = seedTurnFixture(id);
+      for (const row of rows) {
+        if (row.event.type !== "text") continue;
+        row.event.messageId = "one-id";
+        row.event.phase = row.sequence === 3 ? "commentary" : "final_answer";
+      }
+      const options = { maxEvents: 2, maxBytes: 8192, separatePinnedEvents: true };
+      const exact = await service.getChatEventHistory(id, options);
+      expect(exact.events.map((row) => row.sequence)).toEqual([7, 8]);
+      const opened = await service.getChatEventHistory(id, { ...options, includeLeadingMessage: true });
+      expect(opened.events.map((row) => row.sequence)).toEqual([4, 5, 6, 7, 8]);
+      expect(opened.pinnedEvents?.map((row) => row.sequence)).toEqual([1]);
+      expect(opened.hasOlderHistory).toBe(true);
+    });
+
     it("cuts a byte-capped snapshot at the turn boundary and reports old approvals separately", async () => {
       const { service } = createService();
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });

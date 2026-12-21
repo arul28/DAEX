@@ -1934,6 +1934,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const afterOffset = readOptionalIntegerActionField(options.afterOffset, "afterOffset");
       const historyGeneration = readOptionalIntegerActionField(options.historyGeneration, "historyGeneration");
       return agentChatService.getChatEventHistory(sessionId, {
+        ...(options.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
         ...(maxEvents !== undefined ? { maxEvents } : {}),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
         ...(afterOffset !== undefined ? { afterOffset } : {}),
@@ -1982,6 +1983,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
 
       const historyPromise = Promise.resolve().then(() =>
         agentChatService.getChatEventHistory(sessionId, {
+          ...(record.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
           ...(maxEvents !== undefined ? { maxEvents } : {}),
           ...(maxBytes !== undefined ? { maxBytes } : {}),
           ...(afterOffset !== undefined ? { afterOffset } : {}),

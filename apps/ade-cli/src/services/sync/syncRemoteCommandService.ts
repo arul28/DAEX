@@ -6174,6 +6174,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(maxEvents != null ? { maxEvents } : {}),
       ...(maxBytes != null ? { maxBytes } : {}),
       ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
+      ...(payload.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
       ...(context.signal ? { signal: context.signal } : {}),
     };
     const historyOptions = Object.keys(options).length > 0 ? options : undefined;
@@ -6196,6 +6197,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(maxEvents != null ? { maxEvents } : {}),
       ...(maxBytes != null ? { maxBytes } : {}),
       ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
+      ...(payload.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
       ...(context.signal ? { signal: context.signal } : {}),
     };
     const historyOptions = Object.keys(historyOptionsObj).length > 0 ? historyOptionsObj : undefined;

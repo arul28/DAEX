@@ -8830,6 +8830,8 @@ export type ChatEventsResult = {
  */
 export type AgentChatOpenBundleArgs = {
   sessionId: string;
+  /** Let the opening window include earlier fragments of the first visible reply. */
+  includeLeadingMessage?: boolean;
   laneId?: string;
   maxEvents?: number;
   maxBytes?: number;
