@@ -2574,23 +2574,24 @@ its own permission and AskUser elicitations; Pi's MCP client (`pi-mcp` 1.8.0)
 has no `elicitation/create` handler; Muse 1.4.28 has no elicitation API;
 OpenCode 2.4.x forms carry its `question` tool, not MCP elicitation.
 
-### Refusal fallback follows the model
+### Fallback models follow the chat
 
 When Claude Code retries a refused turn on its fallback model with session scope
 (`system/model_refusal_fallback`), DAEX writes the fallback model to the session
-(`followClaudeRefusalFallbackModel`); the save sends the model notice
+(`followClaudeFallbackModel`); the save sends the model notice
 (`session_meta_updated`).
 `scope: "local"` changes nothing; presets and stored credentials keep their
 model.
 
-A chat on a 5.6 model starts its query with the 5.5 model it replaced as
-`fallbackModel` (`claudeReplacedModelFallback`), for accounts that can't run 5.6
-(zero data retention without the 30-day setting). Claude Code answers on 5.5 and
-sends `system/model_fallback`; DAEX shows a warning and, for `trigger:
-"last_resort"`, follows the fallback the same way and moves the live query onto
-it. Changing the model mid-chat to one that needs a different fallback restarts
-the query (now when idle, else after the turn), so Sonnet 5.6 never falls back
-to Opus 5.5.
+A query on a 5.6 model names the 5.5 model it replaced as its fallback model
+(`claudeReplacedModelFallback`), for accounts that can't run 5.6 (zero data
+retention without the 30-day setting). Chats and one-shot tasks
+(`providerTaskRunner`) pass it; presets, stored keys, `--bg` runs and terminal
+launches do not. Claude Code answers on 5.5 and sends `system/model_fallback`
+(read in the CLI, not in the SDK types). DAEX shows a warning and, for
+`trigger: "last_resort"`, follows the fallback the same way and moves the live
+query onto it, so later turns don't fail over again. A model switch starts a new
+Claude runtime, so its fallback always matches its model.
 
 ### Title refinement
 

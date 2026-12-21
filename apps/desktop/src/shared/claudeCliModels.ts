@@ -149,17 +149,18 @@ export function resolveClaudeCliModelAlias(
   return raw;
 }
 
-/**
- * The model a 5.6 chat falls back to when its account cannot run 5.6: the
- * 5.5 model it replaced. Passed to the Agent SDK as `fallbackModel`, so Claude
- * Code answers on it, and says so, instead of failing every turn. Null for
- * every other model: their chats fail as before.
- */
+// Each 5.6 model's predecessor (the 5.5 rows' `successorId` in modelRegistry.ts).
 const CLAUDE_REPLACED_MODEL_FALLBACKS: Readonly<Record<string, ClaudeCliModelAlias>> = {
   "claude-opus-5-6": "claude-opus-5-5",
   "claude-sonnet-5-6": "claude-sonnet-5-5",
 };
 
+/**
+ * The model a 5.6 chat falls back to when its account cannot run 5.6: the
+ * 5.5 model it replaced. Passed to Claude Code as its fallback model, so it
+ * answers on it, and says so, instead of failing every turn. Null for every
+ * other model: they fail as before.
+ */
 export function claudeReplacedModelFallback(cliModel: string | null | undefined): ClaudeCliModelAlias | null {
   return CLAUDE_REPLACED_MODEL_FALLBACKS[String(cliModel ?? "").trim().toLowerCase()] ?? null;
 }

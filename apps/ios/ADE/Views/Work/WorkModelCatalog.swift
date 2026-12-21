@@ -1382,62 +1382,9 @@ func workCanonicalClaudeRegistryId(for raw: String) -> String? {
   }
 }
 
+/// The id Claude Code runs: the registry id without its `anthropic/` prefix.
 private func workClaudeRuntimeModelId(for raw: String) -> String? {
-  switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-  case "opus", "opus-5.6", "opus-5-6",
-       "claude-opus-5-6", "anthropic/claude-opus-5-6", "anthropic/claude-opus-5-6-api",
-       "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-6":
-    return "claude-opus-5-6"
-  case "opus-5.5", "opus-5-5",
-       "claude-opus-5-5", "anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5-api",
-       "opencode/anthropic/claude-opus-5-5":
-    return "claude-opus-5-5"
-  case "claude-fable-5-2", "anthropic/claude-fable-5-2", "anthropic/claude-fable-5-2-api",
-       "opencode/anthropic/claude-fable-5-2":
-    return "claude-fable-5-2"
-  case "fable", "fable-5.1", "fable-5-1", "claude-fable-5-1", "anthropic/claude-fable-5-1",
-       "anthropic/claude-fable-5-1-api", "fable-5", "fable-5.0",
-       "claude-fable-5", "anthropic/claude-fable-5", "anthropic/claude-fable-5-api",
-       "opencode/anthropic/claude-fable-5-1", "opencode/anthropic/claude-fable-5":
-    return "claude-fable-5-1"
-  case "opus-5", "opus-5.0", "opus-5-0",
-       "claude-opus-5", "anthropic/claude-opus-5", "anthropic/claude-opus-5-api",
-       "opencode/anthropic/claude-opus-5":
-    return "claude-opus-5"
-  case "claude-opus-4-8", "anthropic/claude-opus-4-8", "anthropic/claude-opus-4-8-api",
-       "opus-4.8", "opus-4-8", "opus-4.8-1m", "opus-4.8[1m]", "opus-4-8-1m",
-       "claude-opus-4-8-1m", "claude-opus-4-8[1m]", "anthropic/claude-opus-4-8-1m",
-       "opencode/anthropic/claude-opus-4-8":
-    return "claude-opus-5"
-  case "claude-opus-4-7", "anthropic/claude-opus-4-7", "anthropic/claude-opus-4-7-api",
-       "opus-4.6", "opus-4-6", "claude-opus-4-6", "anthropic/claude-opus-4-6":
-    return "claude-opus-5"
-  case "opus[1m]", "opus-1m", "claude-opus-4-7-1m", "claude-opus-4-7[1m]", "anthropic/claude-opus-4-7-1m",
-       "opus-4-6-1m", "claude-opus-4-6-1m", "claude-opus-4-6[1m]", "anthropic/claude-opus-4-6-1m":
-    return "claude-opus-5"
-  case "sonnet", "sonnet-5.6", "sonnet-5-6",
-       "claude-sonnet-5-6", "anthropic/claude-sonnet-5-6", "anthropic/claude-sonnet-5-6-api",
-       "opencode/anthropic/claude-sonnet-5-6":
-    return "claude-sonnet-5-6"
-  case "sonnet-5.5", "sonnet-5-5",
-       "claude-sonnet-5-5", "anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-5-api",
-       "opencode/anthropic/claude-sonnet-5-5":
-    return "claude-sonnet-5-5"
-  case "claude-sonnet-5", "sonnet-5", "anthropic/claude-sonnet-5",
-       "claude-sonnet-4-6", "anthropic/claude-sonnet-4-6",
-       "opencode/anthropic/claude-sonnet-5":
-    return "claude-sonnet-5"
-  case "haiku", "haiku-5.5", "haiku-5-5",
-       "claude-haiku-5-5", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-5-5-api",
-       "opencode/anthropic/claude-haiku-5-5",
-       "haiku-4.5", "haiku-4-5", "claude-haiku-4-5", "claude-haiku-4-5-20251001",
-       "anthropic/claude-haiku-4-5", "anthropic/claude-haiku-4-5-api":
-    return "claude-haiku-5-5"
-  case "opencode/anthropic/claude-haiku-4-5":
-    return "claude-haiku-4-5"
-  default:
-    return nil
-  }
+  workCanonicalClaudeRegistryId(for: raw).map { String($0.dropFirst("anthropic/".count)) }
 }
 
 /// Unranked models follow preferred families and precede the previous Sol/Astra generation.

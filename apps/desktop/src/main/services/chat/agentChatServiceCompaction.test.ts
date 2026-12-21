@@ -3112,7 +3112,7 @@ describe("createAgentChatService", () => {
       )).toBe(true);
       expect(notices.some((event) =>
         event.status === "model_refusal_fallback"
-        && event.message === "Claude retried with claude-sonnet-5 after claude-opus-4-8 refused the request.",
+        && event.message === "Claude retried with Sonnet 5 after Opus 5 refused the request.",
       )).toBe(true);
       const refusalFallbackNotice = notices.find((event) => event.status === "model_refusal_fallback");
       expect(refusalFallbackNotice?.detail).toContain("retracted 2 SDK messages: refused-message-1, refused-tool-result-1");

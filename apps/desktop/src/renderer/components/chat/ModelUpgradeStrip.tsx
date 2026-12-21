@@ -16,12 +16,12 @@ import type { ModelUpgradeSuggestion } from "./useModelUpgradeSuggestion";
 export const ModelUpgradeStrip = memo(function ModelUpgradeStrip({
   upgrade,
   catalogScopeKey,
-  fastOn = false,
+  fastOn,
 }: {
   upgrade: ModelUpgradeSuggestion;
   catalogScopeKey: string;
   /** The composer has Fast on now. */
-  fastOn?: boolean;
+  fastOn: boolean;
 }) {
   const next = resolveModelDescriptorWithRuntimeCatalog(upgrade.toModelId, catalogScopeKey);
   const current = resolveModelDescriptorWithRuntimeCatalog(upgrade.fromModelId, catalogScopeKey);

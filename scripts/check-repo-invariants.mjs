@@ -946,6 +946,24 @@ export function checkDeviceKeyRefusalText(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const CLAUDE_SDK_VERSION_FALLBACK_REL = "apps/desktop/src/main/services/chat/agentChatService.ts";
+
+/**
+ * `resolveClaudeAgentSdkVersion` falls back to a written-out version when the
+ * SDK's package.json can't be read. It names the SDK in telemetry, so it moves
+ * with the desktop pin (it once trailed it by 59 releases).
+ */
+export function checkClaudeSdkVersionFallback(root = DEFAULT_ROOT) {
+  const pkgPath = path.join(root, "apps/desktop/package.json");
+  const srcPath = path.join(root, CLAUDE_SDK_VERSION_FALLBACK_REL);
+  if (!fs.existsSync(pkgPath) || !fs.existsSync(srcPath)) return [];
+  const pin = JSON.parse(fs.readFileSync(pkgPath, "utf8")).dependencies?.["@anthropic-ai/claude-agent-sdk"];
+  const body = fs.readFileSync(srcPath, "utf8").split("function resolveClaudeAgentSdkVersion(")[1]?.split("\n}")[0] ?? "";
+  const fallback = body.match(/return "([^"]+)";/)?.[1];
+  if (!pin || !fallback || fallback === pin) return [];
+  return [`${CLAUDE_SDK_VERSION_FALLBACK_REL}: \`resolveClaudeAgentSdkVersion\` falls back to "${fallback}", but apps/desktop pins @anthropic-ai/claude-agent-sdk ${pin}.`];
+}
+
 const KV_DB_SCHEMA_FINGERPRINT_BUILD_REL = "scripts/build/kvDbSchemaFingerprint.ts";
 const KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL = "apps/desktop/src/main/services/state/kvDbSchemaFingerprint.ts";
 const KV_DB_DDL_IMPORT_RE = /\b(?:create\s+(?:unique\s+|virtual\s+|temp(?:orary)?\s+)?(?:table|index|view|trigger)|alter\s+table|drop\s+(?:table|index|view|trigger))\b/i;
@@ -1081,6 +1099,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkRendererWorkerErrorHandlers(root),
     ...checkSyncFileBlobFields(root),
     ...checkDeviceKeyRefusalText(root),
+    ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
   ];
 }
