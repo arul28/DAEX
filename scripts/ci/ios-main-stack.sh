@@ -33,7 +33,7 @@ if (( ${#screens[@]} == 0 )); then
     duo-shell duo-home hub-composer duo-lanes duo-lane-diff lanes-state
     prs-list pr-detail pr-conversation pr-files
     duo-files cto-thread bot-screen
-    settings-machines settings-chat duo-cloud activity-hub
+    hub-account settings-machines settings-chat duo-cloud activity-hub
   )
 fi
 # For a name it does not know the app shows its normal root or a line of text,
