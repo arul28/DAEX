@@ -264,8 +264,9 @@ export function noteLentLoginUse(provider: string): void {
  * (`noteLentLoginUse`). Reads and checks never record one, so a background
  * request cannot keep itself alive. No record means no request, also where tool
  * downloads are off (`ADE_DISABLE_TOOLS_FETCH=1`) and a run of the CLI leaves
- * none. What a person asks for (Grok's page in the model picker, a Refresh,
- * open usage limits) does not come through here.
+ * none. What a person asks for (Grok's page in the model picker, a Refresh of
+ * the limits) does not come through here. Limits that are on screen do: pages
+ * show them by themselves.
  *
  * Only Grok, on purpose. Another provider joins once its use is recorded the
  * same way and its lists and meters are right without the background read.

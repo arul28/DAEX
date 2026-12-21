@@ -13,9 +13,9 @@ import { recheckSignedOutLogins } from "../usage/usageTrackingService";
  */
 export async function refreshProviderAccounts(
   args: { provider?: ProviderInstanceProvider; instanceId?: string },
-  usage: { forceRefresh: () => Promise<unknown> } | null | undefined,
+  usage: { forceRefresh: (options?: { unattended?: boolean }) => Promise<unknown> } | null | undefined,
 ): Promise<ProviderInstance[]> {
   const restored = await recheckSignedOutLogins(args).catch(() => []);
-  if (restored.length > 0 || args.instanceId) void usage?.forceRefresh().catch(() => undefined);
+  if (restored.length > 0 || args.instanceId) void usage?.forceRefresh({ unattended: true }).catch(() => undefined);
   return getMachineProviderInstanceStore().refreshAccounts(args.provider);
 }

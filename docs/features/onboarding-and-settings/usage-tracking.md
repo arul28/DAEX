@@ -68,6 +68,8 @@ snapshot). A window with no local project borrows a booted brain scope
 - **Switched-off providers are not polled**, on the timer or on a Refresh, and
   their windows leave the snapshot. One poll serves every project, so
   `ai.disabledProviders` counts when each open project has the provider off.
+  With no project open, the desktop reads this computer's own list from the
+  saved account settings (`ai/disabledProvidersHere.ts`).
 - **Quota refresh never scans history.** `forceRefresh()` is quota-only;
   `refreshHistory()` owns ledger scans.
 - **Stale is visible.** Each provider keeps unexpired last-good windows with
@@ -135,10 +137,11 @@ their own weekly and 5-hour buckets, so each becomes its own labelled window
 Grok is read in the background only when this computer uses it: a chat, a
 terminal, a one-shot task or a sign-in made in DAEX, or another agent launched
 on its sign-in, in the last 30 days (`tools/agentToolDemand.ts`). A sign-in on
-disk alone is not use, and no record means no request. Such a Grok is read when
-a usage surface is on screen, on a Refresh, or when another computer asks for
-this one's limits. In between, the last reading stays until its reset, for the
-same login only. The same gate stops the background refresh of Grok's model
+disk alone is not use, and no record means no request. Such a Grok's limits are
+read only on a person's Refresh. Limits on screen do not count, because the
+project home page, the header panel and the phone's new-chat page start that
+read by themselves; nor does another computer that asks for this one's limits.
+The last reading stays until its reset, for the same login only. The same gate stops the background refresh of Grok's model
 list; its saved or curated rows stay, and its page in the model picker still
 reads it. An off switch wins over recent use.
 

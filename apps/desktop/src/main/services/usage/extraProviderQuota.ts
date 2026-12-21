@@ -940,16 +940,18 @@ export async function pollCopilotQuota(
 
 /**
  * Whether the last snapshot still has a current reading of this same login. A
- * reading past its reset, a failed one, or another account's is not kept while
- * nothing asks xAI: it could only get older or name the wrong person.
+ * failed reading, one past its reset or with no reset time, or one whose
+ * account is not proved to be this login's is not kept while nothing asks xAI:
+ * it could only get older or name the wrong person.
  */
 function holdsGrokReading(snapshot: UsageSnapshot | undefined, email: string | null, nowMs: number): boolean {
   const status = snapshot?.providerStatus?.grok;
   if (!snapshot || status?.state !== "ok") return false;
   const previousEmail = status.accountEmail?.trim().toLowerCase();
   const currentEmail = email?.trim().toLowerCase();
-  if (previousEmail && currentEmail && previousEmail !== currentEmail) return false;
-  return snapshot.windows.some((window) => window.provider === "grok" && !(Date.parse(window.resetsAt) <= nowMs));
+  if (!currentEmail || previousEmail !== currentEmail) return false;
+  const windows = snapshot.windows.filter((window) => window.provider === "grok");
+  return windows.length > 0 && windows.every((window) => Date.parse(window.resetsAt) > nowMs);
 }
 
 export async function pollGrokQuota(
@@ -970,8 +972,9 @@ export async function pollGrokQuota(
   const bearer = readGrokBearer(parsed, resolved.nowMs, resolved.env.GROK_OAUTH_TOKEN);
   if (!bearer) return notSignedIn();
   if (context.localOnly) {
-    const held = holdsGrokReading(context.previousSnapshot, bearer.email, resolved.nowMs);
-    return { disposition: held ? "preserve_previous" : "not_signed_in", windows: [], errors: [], requestHeldBack: true };
+    return holdsGrokReading(context.previousSnapshot, bearer.email, resolved.nowMs)
+      ? { disposition: "preserve_previous", windows: [], errors: [] }
+      : notSignedIn();
   }
   const response = await fetchJson(resolved.fetchImpl, GROK_BILLING_URL, {
     Authorization: `Bearer ${bearer.token}`,

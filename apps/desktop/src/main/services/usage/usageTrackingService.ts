@@ -4857,6 +4857,12 @@ function defaultTranscriptRoots(
 
 type PollOptions = {
   reason?: UsageRefreshReason;
+  /**
+   * A person pressed Refresh. Only then may the poll ask a Grok that this
+   * computer does not use: limits that are on screen are not enough, because
+   * the home page and the phone's new-chat page show them by themselves.
+   */
+  personAsked?: boolean;
 };
 
 function providerBackoffMs(result: UsageProviderPollResult, failureCount: number): number {
@@ -4883,6 +4889,7 @@ export function createUsageTrackingService({
   dependencies,
   projectRoot,
   db,
+  disabledProviders,
   museQuota = createMuseQuotaStore(),
 }: {
   logger: Logger;
@@ -4891,6 +4898,8 @@ export function createUsageTrackingService({
   dependencies?: UsageTrackingDependencies;
   projectRoot?: string | null;
   db?: AdeDb | null;
+  /** The switched-off providers, for a host that attaches no project scope. */
+  disabledProviders?: () => ReadonlySet<string>;
   /** The process's Muse quota store (the chat service records into it). Absent gets a private one. */
   museQuota?: MuseQuotaStore;
 }) {
@@ -5001,6 +5010,7 @@ export function createUsageTrackingService({
   let pollingEnabled = false;
   let inFlightPoll: Promise<UsageSnapshot> | null = null;
   let inFlightPollReason: UsageRefreshReason | null = null;
+  let inFlightPersonAsked = false;
   let inFlightHistoryRefresh: Promise<UsageSnapshot> | null = null;
   let demandLeaseUntilMs = 0;
   let lastDemandAtMs = Date.now();
@@ -5131,6 +5141,7 @@ export function createUsageTrackingService({
     logger,
     captureAnalytics: dependencies?.captureAnalytics,
     onUpdate,
+    disabledProviders,
   });
   const attachedScopes = new Map<string, AttachedScope>();
   const allScopes = (): AttachedScope[] => [defaultScope, ...attachedScopes.values()];
@@ -5154,10 +5165,6 @@ export function createUsageTrackingService({
       isProviderOffHere(provider)
       || (disabledByScope.length > 0 && disabledByScope.every((disabled) => disabled.has(provider)))));
   };
-  /** Grok is signed in, and the last poll sent it no request: nobody asked, and it is not in use here. */
-  let grokHeldBack = false;
-  /** Another machine asked for this one's limits since the last poll. */
-  let peerAskedSinceLastPoll = false;
   const scopeProjectRoots = (): string[] => {
     const seen = new Set<string>();
     const roots: string[] = [];
@@ -6492,8 +6499,9 @@ export function createUsageTrackingService({
 
   async function poll(options: PollOptions = {}): Promise<UsageSnapshot> {
     const reason = options.reason ?? "automatic";
+    const personAsked = options.personAsked === true;
     while (inFlightPoll) {
-      if (reason === "automatic" || inFlightPollReason === "user") {
+      if (reason === "automatic" || (inFlightPollReason === "user" && (inFlightPersonAsked || !personAsked))) {
         return await inFlightPoll;
       }
       await inFlightPoll.catch(() => null);
@@ -6501,6 +6509,7 @@ export function createUsageTrackingService({
 
     let currentPoll!: Promise<UsageSnapshot>;
     inFlightPollReason = reason;
+    inFlightPersonAsked = personAsked;
     currentPoll = Promise.resolve().then(async () => {
       const errors: string[] = [];
       let allWindows: UsageWindow[] = [];
@@ -6509,12 +6518,7 @@ export function createUsageTrackingService({
       try {
         const off = providersOff();
         const onScreen = demandLeaseUntilMs > refreshStartedAt;
-        const grokLocalOnly = reason === "automatic"
-          && !onScreen
-          && !peerAskedSinceLastPoll
-          && !mayAskProviderInBackground("grok");
-        peerAskedSinceLastPoll = false;
-        grokHeldBack = false;
+        const grokLocalOnly = !personAsked && !mayAskProviderInBackground("grok");
         const providerTasks = providerStrategies.map(async (strategy) => {
           if (off.has(strategy.provider)) {
             return {
@@ -6552,7 +6556,6 @@ export function createUsageTrackingService({
               ...(strategy.provider === "grok" && grokLocalOnly ? { localOnly: true } : {}),
             });
             if (result.disposition === "preserve_previous" || result.disposition === "not_signed_in") {
-              if (strategy.provider === "grok" && result.requestHeldBack) grokHeldBack = true;
               if (result.disposition === "not_signed_in") {
                 providerFailureCount[strategy.provider] = 0;
                 providerNextRetryAtMs[strategy.provider] = 0;
@@ -6966,18 +6969,13 @@ export function createUsageTrackingService({
     // is looking at it, so poll now. A completed poll that legitimately found
     // no windows is not a reason to poll again on every open. Antigravity is
     // read only while a surface is on screen, so its reading being past its
-    // cache is a reason too. So is a Grok reading that the last poll left out.
+    // cache is a reason too.
     if (
       !hasCompletedPoll
       || nowMs - Date.parse(snapshot.lastPolledAt) > ACTIVE_POLL_INTERVAL_MS
       || (!antigravityPollsDisabled() && antigravityQuota.wantsRead(nowMs))
-      || grokHeldBack
     ) {
-      const joiningExistingPoll = Boolean(inFlightPoll);
-      void poll({ reason: "automatic" }).catch(() => {}).then(() => {
-        // The poll it joined can have left Grok out before anyone looked.
-        if (joiningExistingPoll && grokHeldBack) return poll({ reason: "automatic" });
-      }).catch(() => {});
+      void poll({ reason: "automatic" }).catch(() => {});
     }
     // Someone is looking at limits: pull the other machines' readings too, so a
     // login this machine cannot read right now still shows its real numbers.
@@ -6993,11 +6991,9 @@ export function createUsageTrackingService({
    * would stay as old as the last time someone looked at this machine.
    * Claude and Codex already poll on their own cadence, so the general demand
    * lease is not extended. Returns the providers whose read just started (the
-   * answer's `pending`); never waits for it. A Grok that is not in use here is
-   * left out of the automatic polls, so the ask lets the next one read it.
+   * answer's `pending`); never waits for it.
    */
   function noteRemoteQuotaDemand(): UsageProvider[] {
-    peerAskedSinceLastPoll = true;
     if (antigravityPollsDisabled()) return [];
     if (antigravityQuota.isReading?.()) return ["antigravity"];
     const retryAt = lastSnapshot.providerStatus?.antigravity?.nextRetryAt;
@@ -7071,9 +7067,13 @@ export function createUsageTrackingService({
   const accountQuotaReads = {
     getUsageSnapshot,
     noteProviderTurnActivity,
-    async forceRefresh(options: { allowInteractiveAuth?: boolean } = {}): Promise<UsageSnapshot> {
+    /** A person's Refresh, unless `unattended` says DAEX refreshes by itself. */
+    async forceRefresh(options: { allowInteractiveAuth?: boolean; unattended?: boolean } = {}): Promise<UsageSnapshot> {
       peerQuota.refresh({ force: true });
-      return quotaForDisplay(await forceRefresh(options));
+      return quotaForDisplay(await forceRefresh({
+        allowInteractiveAuth: options.allowInteractiveAuth,
+        personAsked: options.unattended !== true,
+      }));
     },
     async refreshHistory(options: { reason?: UsageRefreshReason } = {}): Promise<UsageSnapshot> {
       return quotaForDisplay(await refreshHistory(options));
@@ -7088,7 +7088,7 @@ export function createUsageTrackingService({
   };
 
   async function forceRefresh(
-    options: { allowInteractiveAuth?: boolean } = {},
+    options: { allowInteractiveAuth?: boolean; personAsked?: boolean } = {},
   ): Promise<UsageSnapshot> {
     lastDemandAtMs = Date.now();
     const reason: UsageRefreshReason = options.allowInteractiveAuth === false ? "remote" : "user";
@@ -7102,7 +7102,7 @@ export function createUsageTrackingService({
       }, QUOTA_REFRESH_RESPONSE_TIMEOUT_MS).unref?.();
     });
     try {
-      return await Promise.race([poll({ reason }), timeoutSnapshot]);
+      return await Promise.race([poll({ reason, personAsked: options.personAsked }), timeoutSnapshot]);
     } finally {
       if (timeout) clearTimeout(timeout);
     }

@@ -20,6 +20,7 @@ import {
   readOpenCodeConsoleAccountFromDisk,
   resetQuotaIdentityCacheForTests,
 } from "./extraProviderQuota";
+import type { UsageSnapshot } from "../../../shared/types";
 
 const NOW = Date.parse("2026-09-21T16:00:00.000Z");
 
@@ -574,8 +575,21 @@ describe("extra provider quota polls", () => {
         },
       }),
     };
-    // A sign-in this computer does not use sends no request.
-    expect(await pollGrokQuota({ reason: "automatic", localOnly: true }, grokIo)).toMatchObject({ requestHeldBack: true });
+    // A sign-in this computer does not use sends no request, and keeps a
+    // current reading of its own account only.
+    const heldBack = async (accountEmail: string | undefined, resetsAt: string) => (await pollGrokQuota({
+      reason: "automatic",
+      localOnly: true,
+      previousSnapshot: {
+        windows: [{ provider: "grok", resetsAt }],
+        providerStatus: { grok: { state: "ok", ...(accountEmail ? { accountEmail } : {}) } },
+      } as unknown as UsageSnapshot,
+    }, grokIo)).disposition;
+    const nextReset = new Date(NOW + 60_000).toISOString();
+    expect(await heldBack("Ada@example.com", nextReset)).toBe("preserve_previous");
+    expect(await heldBack("bob@example.com", nextReset)).toBe("not_signed_in");
+    expect(await heldBack(undefined, nextReset)).toBe("not_signed_in");
+    expect(await heldBack("ada@example.com", "")).toBe("not_signed_in");
     expect(grokFetch).not.toHaveBeenCalled();
     const grok = await pollGrokQuota({ reason: "automatic" }, grokIo);
     expect(grok.windows[0]).toMatchObject({
