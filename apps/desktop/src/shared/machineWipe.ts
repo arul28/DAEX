@@ -113,14 +113,14 @@ export const MACHINE_WIPE_REMOVES = [
   `${BRAND.NAME} sign-in, API keys and pairing`,
   "Chats, CTO memory, logs and caches",
   "Personal chats and their folders",
-  `AI sign-ins saved by ${BRAND.NAME}`,
+  "Extra AI accounts and copied sign-ins",
   "In-app browser sign-ins",
 ] as const;
 
 export const MACHINE_WIPE_KEEPS = [
   "Repos, lane folders and unpushed commits",
   "Templates, skills and workflows",
-  `AI sign-ins made outside ${BRAND.NAME}`,
+  "Each AI tool's main sign-in",
   `The ${BRAND.NAME} app`,
 ] as const;
 

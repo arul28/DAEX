@@ -271,14 +271,14 @@ struct SettingsMachineWipeSheet: View {
     "\(Brand.name) sign-in, API keys and pairing",
     "Chats, CTO memory, logs and caches",
     "Personal chats and their folders",
-    "AI sign-ins saved by \(Brand.name)",
+    "Extra AI accounts and copied sign-ins",
     "In-app browser sign-ins",
   ]
 
   static let keeps = [
     "Repos, lane folders and unpushed commits",
     "Templates, skills and workflows",
-    "AI sign-ins made outside \(Brand.name)",
+    "Each AI tool's main sign-in",
     "The \(Brand.name) app",
   ]
 
@@ -296,7 +296,7 @@ struct SettingsMachineWipeSheet: View {
           }
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-          Text(machine.online && !machine.isAsleep
+          Text(machine.isLive || (machine.online && !machine.isAsleep)
             ? "It leaves your account now, then wipes itself."
             : "It leaves your account now and wipes itself when it’s next online.")
             .font(.subheadline)

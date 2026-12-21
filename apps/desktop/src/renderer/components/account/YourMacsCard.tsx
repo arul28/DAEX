@@ -1657,7 +1657,7 @@ export function YourMacsCard({
       {pendingWipe ? (
         <ConfirmSheet
           title={`Sign out and wipe ${accountMachineSpokenName(pendingWipe) ?? "Unnamed computer"}?`}
-          body={machineWipeConfirmBody(machineIsAwake(accountMachinePresence(pendingWipe)))}
+          body={machineWipeConfirmBody(machineIsAwake(accountMachinePresence(pendingWipe, { connected: isMachineConnected(pendingWipe, connectedIds) })))}
           confirmLabel="Sign out and wipe"
           danger
           busy={removing}

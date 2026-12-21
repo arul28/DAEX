@@ -635,7 +635,7 @@ final class SettingsMachineController: ObservableObject {
   func wipeFromAccount(_ machine: SettingsMachine, onSuccess: (@MainActor () -> Void)? = nil) {
     guard let accountMachine = machine.account else { return }
     errors[machine.id] = nil
-    let wipesWhen = machine.online && !machine.isAsleep ? "It wipes itself shortly." : "It wipes when it’s next online."
+    let wipesWhen = machine.isLive || (machine.online && !machine.isAsleep) ? "It wipes itself shortly." : "It wipes when it’s next online."
     run(machine, success: "\(machine.spokenName) signed out. \(wipesWhen)", onSuccess: onSuccess) {
       do {
         // The account changed while it was sent: the wipe stands, but this
