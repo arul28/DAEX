@@ -230,15 +230,26 @@ async function makeCopyInWorker(request: SceneCopyRequest): Promise<Blob | null>
   return new Promise<Blob | null>((resolve) => {
     // One worker per copy, ended after it answers: its decode of the full
     // picture is freed with it.
+    let settled = false;
     const finish = (blob: Blob | null) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       worker.terminate();
       resolve(blob);
     };
     const timer = setTimeout(() => finish(null), COPY_TIMEOUT_MS);
     worker.onmessage = (event: MessageEvent<SceneCopyResponse>) => finish("blob" in event.data ? event.data.blob : null);
-    worker.onerror = () => finish(null);
-    worker.postMessage(request);
+    worker.onerror = (event: ErrorEvent) => {
+      event.preventDefault();
+      finish(null);
+    };
+    worker.onmessageerror = () => finish(null);
+    try {
+      worker.postMessage(request);
+    } catch {
+      finish(null);
+    }
   });
 }
 

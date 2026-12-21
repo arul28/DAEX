@@ -13,6 +13,8 @@ vi.mock("./git", async () => {
   };
 });
 
+import { expectedErrorKind } from "../../../shared/expectedError";
+import { classifyGitPushFailure, runGitPushOrThrow } from "./gitPushFailure";
 import { readGitTransportStatus, runGitWithGithubAuthFallback } from "./gitTransportAuth";
 
 const TOKEN = "ghp_adeTokenValue123";
@@ -117,5 +119,26 @@ describe("runGitWithGithubAuthFallback", () => {
     expect(fixed.exitCode).toBe(0);
     expect(calls.map((call) => call.withToken)).toEqual([true, false]);
     expect(await readGitTransportStatus(cwd, readToken)).toMatchObject({ state: "ok", via: "system" });
+  });
+
+  it("classifies unborn-branch refspec push failures as expected user errors", async () => {
+    const cwd = nextRepo();
+    const unbornStderr = "error: src refspec main does not match any\nerror: failed to push some refs to 'https://github.com/acme/app.git'";
+    fakeRepo({ pushUrl: "https://github.com/acme/app.git", system: { exitCode: 1, stderr: unbornStderr } });
+
+    expect(classifyGitPushFailure(unbornStderr, { branch: "main" })).toEqual({
+      kind: "unborn_branch",
+      message: "This branch has no commits yet. Commit first, then push.",
+    });
+
+    let caught: unknown;
+    try {
+      await runGitPushOrThrow(["push", "-u", "origin", "main"], { cwd, branch: "main" });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain("This branch has no commits yet. Commit first, then push.");
+    expect(expectedErrorKind(caught)).toBe("user");
   });
 });

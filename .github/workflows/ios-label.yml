@@ -26,44 +26,80 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ios-label:
+  # Run the iOS path gate and earlier-pass lookup on Ubuntu first so adding
+  # `ios-ci` to a PR with no iOS changes (or an already-passing fingerprint)
+  # never boots a macOS runner.
+  ios-gate:
     if: github.event.action == 'labeled' && github.event.label.name == 'ios-ci' && github.event.pull_request.state == 'open'
-    runs-on: xcode-27
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      pass-key: ${{ steps.fingerprint.outputs.key }}
     steps:
       - uses: actions/checkout@v7
         with:
           # Depth 2 keeps the PR merge commit's parents available for ios-gate.
           fetch-depth: 2
-          # xcodebuild executes PR-controlled build phases; never leave the
-          # token in .git/config.
           persist-credentials: false
+
+      - name: Decide whether iOS inputs changed
+        id: gate
+        run: |
+          set -euo pipefail
+          scripts/ci/ios-gate.sh >> "$GITHUB_OUTPUT"
 
       - name: Fingerprint the iOS inputs
         id: fingerprint
+        if: steps.gate.outputs.run == 'true'
         run: echo "key=ios-pass-v1-$(scripts/ci/ios-gate.sh --fingerprint)" >> "$GITHUB_OUTPUT"
 
       - name: Look for an earlier pass with the same iOS inputs
         id: earlier-pass
+        if: steps.fingerprint.outputs.key != ''
         uses: actions/cache/restore@v6
         with:
           path: .ios-pass
           key: ${{ steps.fingerprint.outputs.key }}
           lookup-only: true
 
+      - name: Final decision
+        id: decide
+        env:
+          AFFECTED: ${{ steps.gate.outputs.run }}
+          EARLIER_PASS: ${{ steps.earlier-pass.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [[ "$AFFECTED" == "true" && "$EARLIER_PASS" == "true" ]]; then
+            echo "Skipping iOS: this pull request already passed with the same iOS inputs." >&2
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=$AFFECTED" >> "$GITHUB_OUTPUT"
+          fi
+
+  ios-label:
+    needs: ios-gate
+    if: needs.ios-gate.outputs.run == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # xcodebuild executes PR-controlled build phases; never leave the
+          # token in .git/config.
+          persist-credentials: false
+
       - name: Build and test
-        if: steps.earlier-pass.outputs.cache-hit != 'true'
         uses: ./.github/actions/ios-build-test
 
       # Save the same ios-pass-v1 entry ci.yml looks up so subsequent
       # non-iOS pushes on this PR do not rebuild iOS again.
       - name: Record the pass
-        if: steps.earlier-pass.outputs.cache-hit != 'true'
+        if: needs.ios-gate.outputs.pass-key != ''
         shell: bash
         run: mkdir -p .ios-pass && echo "$GITHUB_SHA" > .ios-pass/sha
       - name: Save the pass
-        if: steps.earlier-pass.outputs.cache-hit != 'true'
+        if: needs.ios-gate.outputs.pass-key != ''
         uses: actions/cache/save@v6
         with:
           path: .ios-pass
-          key: ${{ steps.fingerprint.outputs.key }}
+          key: ${{ needs.ios-gate.outputs.pass-key }}

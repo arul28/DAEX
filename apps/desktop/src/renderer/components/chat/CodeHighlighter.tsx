@@ -134,7 +134,11 @@ function acquireHighlightWorker(): Promise<Worker | null> {
           if (pendingWorkerRequests.size === 0) scheduleWorkerIdleTerminate();
         };
         worker.onerror = (event: ErrorEvent) => {
+          event.preventDefault();
           failHighlightWorker(event.error ?? new Error(event.message || "Code highlighter worker failed"));
+        };
+        worker.onmessageerror = () => {
+          failHighlightWorker(new Error("Code highlighter worker message could not be deserialized"));
         };
         workerInstance = worker;
         return worker;

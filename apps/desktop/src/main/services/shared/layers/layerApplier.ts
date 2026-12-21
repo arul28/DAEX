@@ -452,6 +452,25 @@ class LayerDownloadError extends Error {
   }
 }
 
+function isDownloadTimeoutError(error: unknown, signal: AbortSignal): boolean {
+  if (signal.aborted) return true;
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  if (name === "TimeoutError" || name === "AbortError") return true;
+  const code = (error as { code?: unknown }).code;
+  if (
+    code === "UND_ERR_CONNECT_TIMEOUT"
+    || code === "UND_ERR_HEADERS_TIMEOUT"
+    || code === "UND_ERR_BODY_TIMEOUT"
+    || code === "ETIMEDOUT"
+  ) {
+    return true;
+  }
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause && cause !== error) return isDownloadTimeoutError(cause, signal);
+  return false;
+}
+
 /**
  * Downloads `url` with a hard byte cap and timeout. Never sends credentials:
  * no auth headers, `credentials: "omit"`. Integrity comes from the caller's
@@ -462,6 +481,7 @@ async function fetchBoundedBytes(
   url: string,
   options: { maxBytes: number; timeoutMs: number; onBytes?: (delta: number) => void },
 ): Promise<Buffer> {
+  const timeoutSignal = AbortSignal.timeout(options.timeoutMs);
   let response: Response;
   try {
     response = await fetchImpl(url, {
@@ -470,10 +490,11 @@ async function fetchBoundedBytes(
       credentials: "omit",
       cache: "no-store",
       redirect: "follow",
-      signal: AbortSignal.timeout(options.timeoutMs),
+      signal: timeoutSignal,
     });
   } catch (error) {
-    throw new LayerDownloadError("network", error instanceof Error ? error.message : String(error));
+    const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+    throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
@@ -508,7 +529,8 @@ async function fetchBoundedBytes(
     }
   } catch (error) {
     if (error instanceof LayerDownloadError) throw error;
-    throw new LayerDownloadError("network", error instanceof Error ? error.message : String(error));
+    const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+    throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
   }
   return Buffer.concat(chunks, total);
 }

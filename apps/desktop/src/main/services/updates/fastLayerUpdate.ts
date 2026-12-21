@@ -1,4 +1,4 @@
-import { captureError } from "../../../shared/sentry/capture";
+import { addSentryBreadcrumb, captureError, sendSentryLog } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import {
   fetchTrafficCopLayerOffer,
@@ -113,11 +113,47 @@ const SHELL_INCOMPATIBLE_GATE_REASONS = new Set([
  * `tar_hash_mismatch` still report).
  */
 const EXPECTED_PATCH_FALLBACK_REASONS = new Set(["no_cached_base", "no_matching_base"]);
+const TRANSIENT_FAILURE_SENTRY_THRESHOLD = 3;
+const MAX_TRANSIENT_FAILURE_KEYS = 64;
+const consecutiveTransientFailures = new Map<string, number>();
 const MAX_INCOMPATIBLE_OFFER_CACHE = 64;
 const incompatibleOfferCache = new Map<string, string>();
 
 export function resetIncompatibleOfferCacheForTests(): void {
   incompatibleOfferCache.clear();
+  consecutiveTransientFailures.clear();
+}
+
+export function resetTransientLayerFailureStateForTests(): void {
+  consecutiveTransientFailures.clear();
+}
+
+function isTransientLayerFailureReason(reason: string): boolean {
+  return reason === "network"
+    || reason === "timeout"
+    || reason === "http_429"
+    || reason === "http_408"
+    || /^http_5(?:\d\d|xx)$/.test(reason);
+}
+
+function recordTransientLayerFailure(key: string): number {
+  const next = (consecutiveTransientFailures.get(key) ?? 0) + 1;
+  if (consecutiveTransientFailures.has(key)) {
+    // Refresh insertion order so active keys stay at the back of the LRU map.
+    consecutiveTransientFailures.delete(key);
+  } else if (consecutiveTransientFailures.size >= MAX_TRANSIENT_FAILURE_KEYS) {
+    const oldest = consecutiveTransientFailures.keys().next().value;
+    if (oldest !== undefined) consecutiveTransientFailures.delete(oldest);
+  }
+  consecutiveTransientFailures.set(key, next);
+  return next;
+}
+
+function clearTransientLayerFailuresForRoot(layersRootDir: string, surface: FastLayerSurface): void {
+  const prefix = `${layersRootDir}\n${surface}\n`;
+  for (const key of consecutiveTransientFailures.keys()) {
+    if (key.startsWith(prefix)) consecutiveTransientFailures.delete(key);
+  }
 }
 
 function incompatibleOfferCacheKey(
@@ -194,18 +230,57 @@ export function captureLayerFailure(
   reason: string,
   extra: Record<string, unknown> = {},
   platform: NodeJS.Platform = process.platform,
+  layerKey?: string,
 ): void {
   const tagReason = safeReason(reason);
-  // An offer refused by a safety gate (older than the floor, skipped, or built
-  // for another shell/schema) is the gate working: the caller logs it, and it
-  // is never a Sentry issue, whichever call site reaches here.
-  if (
-    step === "layer_offer_rejected"
-    && (EXPECTED_GATE_REASONS.has(tagReason) || SHELL_INCOMPATIBLE_GATE_REASONS.has(tagReason))
-  ) return;
+  // Safety-gate and shell-compatibility declines are expected across EVERY
+  // fast-layer step (offer, verify, stage, apply) — not only offer_rejected.
+  // Keep `layer_revoked_revert` (`revoked`/`halted`) reporting so emergency
+  // remote revocations remain visible.
+  const isExpectedDecline = SHELL_INCOMPATIBLE_GATE_REASONS.has(tagReason)
+    || tagReason === "layer_not_newer_than_shell"
+    || (step !== "layer_revoked_revert" && EXPECTED_GATE_REASONS.has(tagReason));
+  if (isExpectedDecline) {
+    const attributes = { area: "auto_update", surface, platform, step, reason: tagReason };
+    addSentryBreadcrumb("auto_update", `Fast layer ${step} (${tagReason})`, attributes);
+    sendSentryLog("info", "fastLayer.expected_decline", attributes);
+    return;
+  }
+
+  let consecutiveFailures: number | undefined;
+  if (isTransientLayerFailureReason(tagReason)) {
+    // Patch fallback immediately tries the full-tar download in the same check;
+    // only full-stage transient failures should count toward the alert streak.
+    if (step === "layer_patch_fallback") {
+      const attributes = { area: "auto_update", surface, platform, step, reason: tagReason };
+      addSentryBreadcrumb("auto_update", `Fast layer ${step} (${tagReason})`, attributes);
+      sendSentryLog("info", "fastLayer.transient_patch_fallback", attributes);
+      return;
+    }
+    const streakKey = layerKey ?? `${surface}\n${step}\n${tagReason}`;
+    consecutiveFailures = recordTransientLayerFailure(streakKey);
+    const attributes = {
+      area: "auto_update",
+      surface,
+      platform,
+      step,
+      reason: tagReason,
+      consecutive_failures: consecutiveFailures,
+    };
+    addSentryBreadcrumb("auto_update", `Fast layer transient ${step} (${tagReason}, #${consecutiveFailures})`, attributes);
+    sendSentryLog("warn", "fastLayer.transient_failure", attributes);
+    if (consecutiveFailures < TRANSIENT_FAILURE_SENTRY_THRESHOLD) return;
+  }
+
   const level: "warning" | "error" = step === "layer_verify_failed" || step === "layer_stage_failed" || step === "layer_apply_failed"
     ? "error"
     : "warning";
+  const scrubbedExtra = Object.fromEntries(
+    Object.entries(extra).map(([key, value]) => [key, typeof value === "string" ? scrubFreeTextThenCut(value, 200) : value]),
+  );
+  if (consecutiveFailures !== undefined) {
+    scrubbedExtra.consecutiveFailures = consecutiveFailures;
+  }
   captureError(new Error(`Fast layer ${step} (${tagReason})`), {
     handled: true,
     level,
@@ -219,9 +294,7 @@ export function captureLayerFailure(
       reason: tagReason,
     },
     fingerprint: ["auto_update", step, tagReason],
-    extra: Object.fromEntries(
-      Object.entries(extra).map(([key, value]) => [key, typeof value === "string" ? scrubFreeTextThenCut(value, 200) : value]),
-    ),
+    extra: scrubbedExtra,
   });
 }
 
@@ -352,11 +425,20 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   }
   if (!result.ok) {
     const outcome = fallbackOutcomeForStage(result.stage);
+    const transientLayerKey = `${deps.layersRootDir}\n${deps.surface}\n${offer.version}\n${offer.seq}`;
     deps.logger?.warn("fastLayer.fallback_to_full", { stage: result.stage, reason: result.reason, kind: offer.kind, platform: deps.platform });
-    captureLayerFailure(stepForStage(result.stage), deps.surface, result.reason, { stage: result.stage, kind: offer.kind }, deps.platform);
+    captureLayerFailure(
+      stepForStage(result.stage),
+      deps.surface,
+      result.reason,
+      { stage: result.stage, kind: offer.kind },
+      deps.platform,
+      transientLayerKey,
+    );
     captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_fallback_to_full", outcome);
     return { kind: "fallback", stage: result.stage, reason: result.reason };
   }
+  clearTransientLayerFailuresForRoot(deps.layersRootDir, deps.surface);
   deps.logger?.info("fastLayer.staged", {
     kind: result.staged.kind,
     version: result.staged.version,

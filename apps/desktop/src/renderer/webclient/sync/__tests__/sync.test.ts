@@ -2479,6 +2479,7 @@ describe("browser sync connection and client", () => {
       lastGoodEndpoint: directUrl,
       accountOwnerUserId: null,
     });
+    vi.useFakeTimers();
     const script = createSocketFactory((socket, envelope) => {
       if (envelope.type === "hello") {
         expect(envelope.payload).not.toMatchObject({
@@ -2493,7 +2494,9 @@ describe("browser sync connection and client", () => {
     });
     const client = new AdeSyncClient({ storage, socketFactory: script.factory, document: null });
 
-    await client.connect(environment.envId);
+    const connecting = client.connect(environment.envId);
+    await vi.advanceTimersByTimeAsync(0);
+    await connecting;
 
     expect(script.sockets.map((socket) => socket.url)).toEqual([directUrl]);
     client.dispose();
@@ -2746,13 +2749,17 @@ describe("browser sync connection and client", () => {
           },
         });
       }, { relayReady: true });
+      vi.useFakeTimers();
       const connection = new SyncConnection({ socketFactory: script.factory, document: null });
       const endpoints = [
         { url: "ws://192.168.1.10:8787", kind: "candidate" as const, dialable: true },
         { url: "ws://studio.example.ts.net:8787", kind: "candidate" as const, dialable: true },
       ];
 
-      await expect(connection.connect(environment, endpoints)).rejects.toMatchObject({ code });
+      const connecting = connection.connect(environment, endpoints);
+      const rejection = expect(connecting).rejects.toMatchObject({ code });
+      await vi.advanceTimersByTimeAsync(0);
+      await rejection;
       expect(script.sockets).toHaveLength(1);
       expect(connection.getStatus().error).toBe(message);
       connection.dispose();
@@ -4741,50 +4748,58 @@ describe("decodeChatLaunchEventPayload", () => {
     const listSpy = vi.spyOn(storage, "list");
     const putSpy = vi.spyOn(storage, "put");
 
-    const script = createSocketFactory((socket, envelope) => {
-      if (envelope.type === "hello") {
-        socket.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: helloOk() });
-      }
-    });
-    const client = new AdeSyncClient({ storage, socketFactory: script.factory, document: null });
-    await client.adoptDirectoryTailnetRoutes(
-      [{
-        machineKey: "mk-1",
-        deviceId: environment.hostDeviceId,
-        name: "Studio Mac",
-        online: true,
-        reachableEndpoints: [{ url: tailnetUrl, kind: "tailnet" }],
-        relayUrl: null,
-      } as unknown as AdeAccountMachine],
-      "account-user-1",
-      [],
-    );
-    expect(listSpy).toHaveBeenCalledTimes(1);
-    expect(putSpy).not.toHaveBeenCalled();
+    vi.useFakeTimers();
+    try {
+      const script = createSocketFactory((socket, envelope) => {
+        if (envelope.type === "hello") {
+          socket.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: helloOk() });
+        }
+      }, { relayReady: true });
+      const client = new AdeSyncClient({ storage, socketFactory: script.factory, document: null });
+      await client.adoptDirectoryTailnetRoutes(
+        [{
+          machineKey: "mk-1",
+          deviceId: environment.hostDeviceId,
+          name: "Studio Mac",
+          online: true,
+          reachableEndpoints: [{ url: tailnetUrl, kind: "tailnet" }],
+          relayUrl: null,
+        } as unknown as AdeAccountMachine],
+        "account-user-1",
+        [],
+      );
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(putSpy).not.toHaveBeenCalled();
 
-    const connecting = client.connect(environment.envId, signedInRelayAccess);
-    await completeRelayReadyV2AfterOpen(script.sockets, 0);
-    await connecting;
+      const connecting = client.connect(environment.envId, signedInRelayAccess);
+      await vi.advanceTimersByTimeAsync(0);
+      await connecting;
 
-    const projectEvents: string[] = [];
-    const personalEvents: string[] = [];
-    client.onChatEvent((payload) => projectEvents.push(payload.sessionId));
-    client.subscribeChat("proj-chat", {}, {});
-    client.subscribeChat("pers-chat", { chatScope: "personal" }, {
-      event: (payload) => personalEvents.push(payload.sessionId),
-    });
+      const activeSocket = script.sockets.find((socket) => socket.readyState === 1);
+      expect(activeSocket).toBeDefined();
 
-    script.sockets[0]!.serverSend({
-      type: "chat_event",
-      payload: { sessionId: "pers-chat", seq: 1, timestamp: "2026-01-01T00:00:00Z", event: { kind: "delta" } },
-    });
-    script.sockets[0]!.serverSend({
-      type: "chat_event",
-      payload: { sessionId: "proj-chat", seq: 1, timestamp: "2026-01-01T00:00:00Z", event: { kind: "delta" } },
-    });
-    expect(personalEvents).toEqual(["pers-chat"]);
-    expect(projectEvents).toEqual(["proj-chat"]);
-    client.dispose();
+      const projectEvents: string[] = [];
+      const personalEvents: string[] = [];
+      client.onChatEvent((payload) => projectEvents.push(payload.sessionId));
+      client.subscribeChat("proj-chat", {}, {});
+      client.subscribeChat("pers-chat", { chatScope: "personal" }, {
+        event: (payload) => personalEvents.push(payload.sessionId),
+      });
+
+      activeSocket!.serverSend({
+        type: "chat_event",
+        payload: { sessionId: "pers-chat", seq: 1, timestamp: "2026-01-01T00:00:00Z", event: { kind: "delta" } },
+      });
+      activeSocket!.serverSend({
+        type: "chat_event",
+        payload: { sessionId: "proj-chat", seq: 1, timestamp: "2026-01-01T00:00:00Z", event: { kind: "delta" } },
+      });
+      expect(personalEvents).toEqual(["pers-chat"]);
+      expect(projectEvents).toEqual(["proj-chat"]);
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drops malformed or unknown payloads", () => {

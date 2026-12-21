@@ -13,13 +13,35 @@ const CLOSED_LAYER_REASON_RE = /^[a-z0-9_]{1,64}$/;
 /** Expected post-shell-upgrade retirement, not an actual boot failure. */
 const NON_FAILURE_LAYER_REASONS = new Set(["layer_not_newer_than_shell"]);
 /**
- * Verifier declines that are the anti-downgrade floor doing its job: a layer
- * older than what this machine already accepted (a newer layer or a shell
- * update raised the floor). The layer is still refused; it is a Sentry log and
- * breadcrumb, never an issue. A boot that had to fall back because of it still
- * reports as `layer_boot_fallback`.
+ * Verifier declines that are expected safety/compatibility gates doing their
+ * job (anti-downgrade floor or a layer built for a newer/different shell).
+ * The layer is still refused; it is a Sentry log and breadcrumb, never an issue.
  */
-const EXPECTED_VERIFICATION_REASONS = new Set(["seq_below_floor"]);
+const EXPECTED_VERIFICATION_REASONS = new Set([
+  "seq_below_floor",
+  "shell_too_old",
+  "shell_too_new",
+  "shell_native_hash_mismatch",
+  "abi_hash_mismatch",
+  "schema_changed",
+  "db_compat_changed",
+  "sync_protocol_incompatible",
+]);
+/**
+ * Boot fallbacks that self-heal cleanly (e.g. a previously staged layer folder
+ * was pruned/missing on disk or targets a newer shell): still recorded in
+ * PostHog analytics and structured Sentry logs, never a Sentry error issue.
+ */
+const EXPECTED_BOOT_FALLBACK_REASONS = new Set([
+  "manifest_missing",
+  "shell_too_old",
+  "shell_too_new",
+  "shell_native_hash_mismatch",
+  "abi_hash_mismatch",
+  "schema_changed",
+  "db_compat_changed",
+  "sync_protocol_incompatible",
+]);
 const MAX_REPORTED_SENTRY_KEYS = 256;
 const reportedSentryKeys = new Set<string>();
 
@@ -60,6 +82,18 @@ export function reportLayerTelemetryToSentry(event: LayerTelemetryEvent): void {
     const attributes = { area: "auto_update", component, layer_event: event.kind, reason };
     addSentryBreadcrumb("auto_update", `Layer ${event.kind} (${component}: ${reason})`, attributes);
     sendSentryLog("info", "layer.expected_decline", attributes);
+    return;
+  }
+  if (event.kind === "layer_boot_fallback" && EXPECTED_BOOT_FALLBACK_REASONS.has(reason)) {
+    const attributes = {
+      area: "auto_update",
+      component,
+      layer_event: event.kind,
+      reason,
+      ...(event.fallbackTarget ? { fallback_target: event.fallbackTarget } : {}),
+    };
+    addSentryBreadcrumb("auto_update", `Layer ${event.kind} (${component}: ${reason})`, attributes);
+    sendSentryLog("info", "layer.expected_boot_fallback", attributes);
     return;
   }
   const dedupeKey = `${event.kind}:${component}:${event.layerId ?? ""}:${reason}`;

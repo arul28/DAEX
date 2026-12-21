@@ -751,6 +751,9 @@ const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
 const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
 const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
 const PAPAPARSE_WORKER_RE = /["']?\bworker["']?\s*:\s*true\b/;
+const RENDERER_WORKER_CREATION_RE = /["'][^"'\n]+\?worker(?:&[^"'\n]*)?["']|\bnew\s+(?:Shared)?Worker\s*\(/;
+const WORKER_ERROR_LISTENER_RE = /\.onerror\s*=|\.addEventListener\(\s*["']error["']/;
+const WORKER_PREVENT_DEFAULT_RE = /\.preventDefault\(\s*\)/;
 
 /**
  * Source with its comments removed, so a commented-out setting never counts
@@ -845,6 +848,31 @@ export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
       if (text.includes("papaparse") && PAPAPARSE_WORKER_RE.test(withoutComments(text))) {
         errors.push(`${path.relative(root, file).replace(/\\/g, "/")}: papaparse \`worker: true\` hangs in packaged builds; use files/v2/viewers/csvParse.ts.`);
       }
+    }
+  }
+  return errors;
+}
+
+/**
+ * Every renderer module that instantiates a Web Worker (`?worker` or `new Worker`)
+ * must wire an `error` listener (`onerror =` or `addEventListener("error", ...)`)
+ * and call `event.preventDefault()` so handled worker failures never bubble to
+ * `window.onerror` as opaque uncaught Sentry errors (ADE-DESKTOP-KJ).
+ */
+export function checkRendererWorkerErrorHandlers(root = DEFAULT_ROOT) {
+  const srcDir = path.join(root, RENDERER_SRC_REL);
+  if (!fs.existsSync(srcDir)) return [];
+  const errors = [];
+  for (const { file, text } of readRendererSources(srcDir)) {
+    if (/(?:\.worker\.tsx?|\.d\.ts)$/.test(file)) continue;
+    const code = withoutComments(text);
+    if (!RENDERER_WORKER_CREATION_RE.test(code)) continue;
+    const rel = path.relative(root, file).replace(/\\/g, "/");
+    if (!WORKER_ERROR_LISTENER_RE.test(code)) {
+      errors.push(`${rel}: Web Worker creation must attach an \`onerror\` or \`addEventListener("error", ...)\` handler.`);
+    }
+    if (!WORKER_PREVENT_DEFAULT_RE.test(code)) {
+      errors.push(`${rel}: Web Worker error handler must call \`event.preventDefault()\` so handled failures do not bubble to \`window.onerror\`.`);
     }
   }
   return errors;
@@ -964,6 +992,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkSkillAppleExpoCliVerbs(root),
     ...checkLightPlaceholderList(root),
     ...checkStrictWorkerBundles(root),
+    ...checkRendererWorkerErrorHandlers(root),
     ...checkSyncFileBlobFields(root),
   ];
 }

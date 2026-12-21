@@ -91,14 +91,15 @@ function createDiffWorker(): Worker {
     disableWorkerPool(error);
     throw error;
   }
-  const onPreReadyError = (event: ErrorEvent) => {
-    if (activePoolReady) {
-      worker.removeEventListener("error", onPreReadyError);
-      return;
-    }
-    disableWorkerPool(event.error ?? new Error(event.message || "Diff highlighter worker failed to start"));
+  const onWorkerError = (event: ErrorEvent) => {
+    event.preventDefault();
+    disableWorkerPool(event.error ?? new Error(event.message || "Diff highlighter worker failed"));
   };
-  worker.addEventListener("error", onPreReadyError);
+  const onWorkerMessageError = () => {
+    disableWorkerPool(new Error("Diff highlighter worker message could not be deserialized"));
+  };
+  worker.addEventListener("error", onWorkerError);
+  worker.addEventListener("messageerror", onWorkerMessageError);
   return worker;
 }
 

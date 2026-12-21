@@ -9,6 +9,7 @@ import {
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
   checkKvDbSchemaFingerprintCoverage,
+  checkRendererWorkerErrorHandlers,
   checkLinuxBrowserLists,
   checkNoSubAppSelfInstall,
   checkPackagedAdeCliHelp,
@@ -319,6 +320,36 @@ describe("check-repo-invariants", () => {
       assert.equal(errors.length, 2);
       assert.match(errors.join("\n"), /apps\/ade-cli\/tsup\.config\.ts/);
       assert.match(errors.join("\n"), /extraSchema\.ts/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces renderer Web Worker error handlers and event.preventDefault()", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write(
+        "apps/desktop/src/renderer/good.ts",
+        'import MyWorker from "./foo.worker?worker";\nconst w = new MyWorker();\nw.onerror = (e) => { e.preventDefault(); };\n',
+      );
+      write(
+        "apps/desktop/src/renderer/missing-handler.ts",
+        'const w = new Worker(new URL("./bar.ts", import.meta.url));\nvoid w;\n',
+      );
+      write(
+        "apps/desktop/src/renderer/missing-prevent.ts",
+        'import BadWorker from "./baz.worker?worker";\nconst w = new BadWorker();\nw.addEventListener("error", () => {});\n',
+      );
+
+      const errors = checkRendererWorkerErrorHandlers(dir);
+      assert.equal(errors.length, 3);
+      assert.match(errors.join("\n"), /missing-handler\.ts.*onerror/);
+      assert.match(errors.join("\n"), /missing-prevent\.ts.*preventDefault/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
