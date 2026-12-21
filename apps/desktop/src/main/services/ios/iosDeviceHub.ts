@@ -1426,7 +1426,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       // the app's own full-screen container. That covers nothing, and a scroll
       // for it moves the user's list without a reason.
       const hitIsScreenContainer = (hits: IosScreenElement[]): boolean =>
-        hits.some((h) => h.frame.height >= screenH * 0.6 && h.frame.width >= (snapshot.screen?.width ?? 0) * 0.9);
+        hits.some((h) => h.frame.height >= screenH * 0.85 && h.frame.width >= (snapshot.screen?.width ?? 0) * 0.9);
       let scrolledClear = false;
       if (holdMs === null && deps.readElementAt && deps.scroll && inStickyEdgeZone(point.y)) {
         const durableRef = match.ref && !match.ref.startsWith("pos:") ? match.ref : null;

@@ -37193,13 +37193,25 @@ async function runServe(
     void Promise.all([
       import("./services/push/pushPublisherService"),
       import("./services/push/pushRegistrationStore"),
-    ]).then(async ([{ peekSharedPushPublisherService, resolvePushRelayStateFile }, { createPushRegistrationStore }]) => {
+      import("./services/push/pushRelayClient"),
+    ]).then(async ([
+      { peekSharedPushPublisherService, resolvePushRelayStateFile },
+      { createPushRegistrationStore },
+      { createPushRelayClient },
+    ]) => {
       const filePath = resolvePushRelayStateFile(layout.secretsDir);
       const publisher = peekSharedPushPublisherService(filePath);
       // All at once: one phone's slow relay answer must not keep the next one's alerts coming.
       await Promise.all(deviceIds.map(async (deviceId) => {
-        if (publisher) await publisher.handleUnregister(deviceId);
-        else createPushRegistrationStore({ filePath, logger: headlessProjectLogger }).removeDevice(deviceId);
+        if (publisher) return await publisher.handleUnregister(deviceId);
+        // The publisher starts later than the pairings do.
+        const store = createPushRegistrationStore({ filePath, logger: headlessProjectLogger });
+        if (!store.getDevice(deviceId)) return;
+        try {
+          store.removeDevice(deviceId);
+        } finally {
+          await createPushRelayClient({ store, logger: headlessProjectLogger }).unregisterDevice(deviceId);
+        }
       }));
     }).catch((error: unknown) => {
       headlessProjectLogger.warn("push.unregister_revoked_device_failed", {
