@@ -972,6 +972,34 @@ describe("createUsageTrackingService", () => {
     }
   });
 
+  it("polls no provider every project has off, and an unused Grok only once someone looks", async () => {
+    // Nothing records a CLI run where tool downloads are off: still no request.
+    vi.stubEnv("ADE_DISABLE_TOOLS_FETCH", "1");
+    const dependencies = createFastDependencies();
+    const pollGrokUsage = vi.fn(async (context?: UsageProviderPollContext) => ({
+      disposition: "not_signed_in" as const,
+      windows: [] as [],
+      errors: [] as [],
+      ...(context?.localOnly ? { requestHeldBack: true as const } : {}),
+    }));
+    const service = createUsageTrackingService({ logger: createLogger(), dependencies: { ...dependencies, pollGrokUsage } });
+    try {
+      service.attachProjectScope({ key: "a", disabledProviders: () => new Set(["codex", "claude"]) });
+      const scope = service.attachProjectScope({ key: "b", disabledProviders: () => new Set(["codex"]) });
+      scope.start();
+      await vi.waitFor(() => expect(pollGrokUsage).toHaveBeenCalledTimes(1));
+      expect(pollGrokUsage.mock.calls[0]?.[0]?.localOnly).toBe(true);
+
+      scope.noteQuotaDemand();
+      await vi.waitFor(() => expect(pollGrokUsage).toHaveBeenCalledTimes(2));
+      expect(pollGrokUsage.mock.calls[1]?.[0]?.localOnly).toBeUndefined();
+      expect(dependencies.pollClaudeUsage).toHaveBeenCalled();
+      expect(dependencies.pollCodexUsage).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("adds changed quota readings to the turn ledger and answers the router summary from it", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-turn-ledger-"));
     const tick = () => new Promise((resolve) => setTimeout(resolve, 5));

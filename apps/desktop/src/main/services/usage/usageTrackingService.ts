@@ -234,6 +234,8 @@ import {
 import { createMuseQuotaStore, type MuseQuotaStore } from "./museLiveQuota";
 import { createAntigravityQuotaReader, type AntigravityQuotaReader } from "./antigravityLiveQuota";
 import { onProviderLoginChanged } from "../ai/providerLoginChanged";
+import { isProviderOffHere } from "../ai/providerOffHere";
+import { mayAskProviderInBackground } from "../tools/agentToolDemand";
 import { PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { localDayKey, localDayOffset, localDayStart } from "./localDay";
 import {
@@ -4558,6 +4560,8 @@ export type UsageTrackingProjectScopeInput = {
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
   /** Receives every snapshot the shared tracker publishes. */
   onUpdate?: (snapshot: UsageSnapshot) => void;
+  /** The providers this project has switched off in Settings, read at each poll. */
+  disabledProviders?: () => ReadonlySet<string>;
 };
 
 /** Who this machine is, for the account directory. */
@@ -5095,6 +5099,7 @@ export function createUsageTrackingService({
     logger: Logger;
     captureAnalytics?: (input: ProductAnalyticsCapture) => void;
     onUpdate?: (snapshot: UsageSnapshot) => void;
+    disabledProviders?: () => ReadonlySet<string>;
     rollupStore: AccountUsageRollupStore;
   };
 
@@ -5108,6 +5113,7 @@ export function createUsageTrackingService({
       logger: scopeLogger,
       captureAnalytics: input.captureAnalytics,
       onUpdate: input.onUpdate,
+      disabledProviders: input.disabledProviders,
       rollupStore: dependencies?.accountRollupStore
         ?? createAccountUsageRollupStore({ db: scopeDb, logger: scopeLogger }),
     };
@@ -5128,6 +5134,30 @@ export function createUsageTrackingService({
   });
   const attachedScopes = new Map<string, AttachedScope>();
   const allScopes = (): AttachedScope[] => [defaultScope, ...attachedScopes.values()];
+  /**
+   * The providers this machine's poll leaves out. One poll serves every
+   * project, so a provider switched off in Settings counts only when each open
+   * project that can answer has it off. A list that cannot be read turns
+   * nothing off.
+   */
+  const providersOff = (): ReadonlySet<UsageProvider> => {
+    const disabledByScope = allScopes().flatMap((scope) => {
+      if (!scope.disabledProviders) return [];
+      try {
+        return [scope.disabledProviders()];
+      } catch (error) {
+        scope.logger.warn("usage.poll.disabled_providers_unreadable", { error: getErrorMessage(error) });
+        return [new Set<string>()];
+      }
+    });
+    return new Set(providerStrategies.map((strategy) => strategy.provider).filter((provider) =>
+      isProviderOffHere(provider)
+      || (disabledByScope.length > 0 && disabledByScope.every((disabled) => disabled.has(provider)))));
+  };
+  /** Grok is signed in, and the last poll sent it no request: nobody asked, and it is not in use here. */
+  let grokHeldBack = false;
+  /** Another machine asked for this one's limits since the last poll. */
+  let peerAskedSinceLastPoll = false;
   const scopeProjectRoots = (): string[] => {
     const seen = new Set<string>();
     const roots: string[] = [];
@@ -6477,7 +6507,24 @@ export function createUsageTrackingService({
       const refreshStartedAt = Date.now();
 
       try {
+        const off = providersOff();
+        const onScreen = demandLeaseUntilMs > refreshStartedAt;
+        const grokLocalOnly = reason === "automatic"
+          && !onScreen
+          && !peerAskedSinceLastPoll
+          && !mayAskProviderInBackground("grok");
+        peerAskedSinceLastPoll = false;
+        grokHeldBack = false;
         const providerTasks = providerStrategies.map(async (strategy) => {
+          if (off.has(strategy.provider)) {
+            return {
+              provider: strategy.provider,
+              skipped: true as const,
+              backoffSkipped: false,
+              absent: true,
+              result: { windows: [], errors: [] } satisfies UsageProviderPollResult,
+            };
+          }
           const previousStatus = lastSnapshot.providerStatus?.[strategy.provider] ?? null;
           const nextRetryMs = providerNextRetryAtMs[strategy.provider] ?? 0;
           const shouldHonorBackoff = reason === "automatic" || previousStatus?.errorKind === "rate_limited";
@@ -6501,9 +6548,11 @@ export function createUsageTrackingService({
             const result = await strategy.poll({
               reason,
               previousSnapshot: lastSnapshot,
-              onScreen: demandLeaseUntilMs > Date.now(),
+              onScreen,
+              ...(strategy.provider === "grok" && grokLocalOnly ? { localOnly: true } : {}),
             });
             if (result.disposition === "preserve_previous" || result.disposition === "not_signed_in") {
+              if (strategy.provider === "grok" && result.requestHeldBack) grokHeldBack = true;
               if (result.disposition === "not_signed_in") {
                 providerFailureCount[strategy.provider] = 0;
                 providerNextRetryAtMs[strategy.provider] = 0;
@@ -6682,7 +6731,10 @@ export function createUsageTrackingService({
         const pacingByProvider = calculatePacingByProvider(allWindows);
         const extraUsage: ExtraUsage[] = [];
         if (claudeResult.extraUsage) extraUsage.push(claudeResult.extraUsage);
-        else if (claudePollEntry?.skipped || providerStatus.claude?.state === "stale" || providerStatus.claude?.state === "unauthed") {
+        else if (
+          !off.has("claude")
+          && (claudePollEntry?.skipped || providerStatus.claude?.state === "stale" || providerStatus.claude?.state === "unauthed")
+        ) {
           const previousClaudeExtra = lastSnapshot.extraUsage.find((extra) => extra.provider === "claude");
           if (previousClaudeExtra) extraUsage.push(previousClaudeExtra);
         }
@@ -6706,7 +6758,7 @@ export function createUsageTrackingService({
           ...(antigravityResult?.providerMessages ?? []),
         ];
         let spendControlReached = codexResult.spendControlReached;
-        if (typeof spendControlReached !== "boolean" && (codexPollEntry?.skipped || codexResult.windows.length === 0)) {
+        if (typeof spendControlReached !== "boolean" && !off.has("codex") && (codexPollEntry?.skipped || codexResult.windows.length === 0)) {
           // Codex wasn't polled this round — retain the last known spend-control state.
           spendControlReached = lastSnapshot.spendControlReached;
         }
@@ -6730,12 +6782,12 @@ export function createUsageTrackingService({
         // because a Refresh that does not refresh is a lie. Neither throws: a
         // machine without Codex or without a readable Claude login has none.
         await Promise.all([
-          ...readQuotaInstances("codex").map((instance) => probeCodexResetCredits({
+          ...(off.has("codex") ? [] : readQuotaInstances("codex")).map((instance) => probeCodexResetCredits({
             logger,
             ...(scopedConfigHome("codex", instance) ? { configHome: scopedConfigHome("codex", instance)! } : {}),
             force: reason === "user",
           })),
-          ...readQuotaInstances("claude")
+          ...(off.has("claude") ? [] : readQuotaInstances("claude"))
             .filter((instance) => {
               const id = usageAccountId({ provider: "claude", instanceId: instance.id });
               return !rejectedClaudeTokens.has(id) && accountLogins.get(id) !== "signed_out";
@@ -6914,13 +6966,18 @@ export function createUsageTrackingService({
     // is looking at it, so poll now. A completed poll that legitimately found
     // no windows is not a reason to poll again on every open. Antigravity is
     // read only while a surface is on screen, so its reading being past its
-    // cache is a reason too.
+    // cache is a reason too. So is a Grok reading that the last poll left out.
     if (
       !hasCompletedPoll
       || nowMs - Date.parse(snapshot.lastPolledAt) > ACTIVE_POLL_INTERVAL_MS
       || (!antigravityPollsDisabled() && antigravityQuota.wantsRead(nowMs))
+      || grokHeldBack
     ) {
-      void poll({ reason: "automatic" }).catch(() => {});
+      const joiningExistingPoll = Boolean(inFlightPoll);
+      void poll({ reason: "automatic" }).catch(() => {}).then(() => {
+        // The poll it joined can have left Grok out before anyone looked.
+        if (joiningExistingPoll && grokHeldBack) return poll({ reason: "automatic" });
+      }).catch(() => {});
     }
     // Someone is looking at limits: pull the other machines' readings too, so a
     // login this machine cannot read right now still shows its real numbers.
@@ -6936,9 +6993,11 @@ export function createUsageTrackingService({
    * would stay as old as the last time someone looked at this machine.
    * Claude and Codex already poll on their own cadence, so the general demand
    * lease is not extended. Returns the providers whose read just started (the
-   * answer's `pending`); never waits for it.
+   * answer's `pending`); never waits for it. A Grok that is not in use here is
+   * left out of the automatic polls, so the ask lets the next one read it.
    */
   function noteRemoteQuotaDemand(): UsageProvider[] {
+    peerAskedSinceLastPoll = true;
     if (antigravityPollsDisabled()) return [];
     if (antigravityQuota.isReading?.()) return ["antigravity"];
     const retryAt = lastSnapshot.providerStatus?.antigravity?.nextRetryAt;

@@ -52,6 +52,7 @@ import { acpProbeConfigHome } from "../../ai/acpAuthProbe";
 import { resolveAcpExecutable } from "../../ai/acpExecutables";
 import { pinnedToolNotReadyError } from "../../ai/pinnedProviderTools";
 import { prepareAcpProbeSpawnPlan } from "../../ai/acpProbeSpawnPlan";
+import { mayAskProviderInBackground } from "../../tools/agentToolDemand";
 import { ACP_HANDSHAKE_TIMEOUT_MS, createAcpConnection, initializeAcpConnection } from "./acpConnection";
 import { ensureAcpProbeCwd, openAcpProbeSession } from "./acpProbeSession";
 import { acpDialectFor } from "./acpDialects";
@@ -576,8 +577,9 @@ export async function refreshAcpModelCatalog(
  * Refresh one provider's live list in the background when it is missing or
  * older than the TTL. Call for a signed-in provider. Only from ADE's copy
  * already on this machine: while it is not here yet (it downloads on first
- * use) this does nothing and counts no failure. Never throws, never blocks:
- * the read that calls this serves the cache.
+ * use) this does nothing and counts no failure. Nor does it start a provider
+ * this computer does not use (`mayAskProviderInBackground`). Never throws, never
+ * blocks: the read that calls this serves the cache or the curated rows.
  */
 export function warmAcpModelCatalog(
   provider: AcpModelProviderGroup,
@@ -594,6 +596,7 @@ export function warmAcpModelCatalog(
   if (inFlight.has(provider) || hasCurrentRun(provider)) return;
   if (!providerFailureBackoff(provider).canAttempt()) return;
   if (Date.now() - (lastEmptyAt.get(provider) ?? 0) < CATALOG_TTL_MS) return;
+  if (!mayAskProviderInBackground(provider, options?.env)) return;
   // A model list read never downloads an agent; the curated rows stand in until it is here.
   if (!providerOnDisk(provider, options)) return;
   inFlight.add(provider);

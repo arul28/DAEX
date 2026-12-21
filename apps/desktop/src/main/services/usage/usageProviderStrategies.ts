@@ -20,6 +20,12 @@ export type UsageProviderPollContext = {
    * only then or on a person's Refresh.
    */
   onScreen?: boolean;
+  /**
+   * Nobody asked for this reading and DAEX has not run the provider lately
+   * (`mayAskProviderInBackground`). The reader answers from the credential on disk
+   * and sends no request.
+   */
+  localOnly?: boolean;
 };
 
 export type FreshUsageProviderPollResult = {
@@ -56,6 +62,8 @@ type PreserveUsageProviderPollResult = {
   disposition: "preserve_previous";
   windows: [];
   errors: [];
+  /** A `localOnly` poll found a sign-in it would have asked about. */
+  requestHeldBack?: true;
   source?: UsageProviderSource;
   spendControlReached?: never;
   errorKind?: never;
@@ -76,6 +84,8 @@ type AbsentUsageProviderPollResult = {
   disposition: "not_signed_in";
   windows: [];
   errors: [];
+  /** A `localOnly` poll found a sign-in it would have asked about. */
+  requestHeldBack?: true;
   source?: never;
   spendControlReached?: never;
   errorKind?: never;

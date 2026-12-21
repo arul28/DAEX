@@ -560,11 +560,11 @@ describe("extra provider quota polls", () => {
         currentPeriod: { start: "2026-09-01T00:00:00.000Z", end: "2026-10-01T00:00:00.000Z" },
       },
     });
-    const grok = await pollGrokQuota({ reason: "automatic" }, {
+    const grokIo = {
       nowMs: NOW,
       env,
       homeDir: home,
-      platform: "darwin",
+      platform: "darwin" as const,
       fetchImpl: grokFetch,
       readText: async () => JSON.stringify({
         "https://auth.x.ai::s": {
@@ -573,7 +573,11 @@ describe("extra provider quota polls", () => {
           expires_at: "2026-09-28T00:00:00.000Z",
         },
       }),
-    });
+    };
+    // A sign-in this computer does not use sends no request.
+    expect(await pollGrokQuota({ reason: "automatic", localOnly: true }, grokIo)).toMatchObject({ requestHeldBack: true });
+    expect(grokFetch).not.toHaveBeenCalled();
+    const grok = await pollGrokQuota({ reason: "automatic" }, grokIo);
     expect(grok.windows[0]).toMatchObject({
       provider: "grok",
       percentUsed: 15,

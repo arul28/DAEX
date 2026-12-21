@@ -14,6 +14,7 @@ import { access, readFile } from "node:fs/promises";
 import type {
   UsageProvider,
   UsageProviderErrorKind,
+  UsageSnapshot,
   UsageWindow,
 } from "../../../shared/types";
 import { boundedAgentReason } from "../../../shared/chatErrorPresentation";
@@ -937,8 +938,22 @@ export async function pollCopilotQuota(
   return freshResult("copilot", parsed.windows, { email: identity.email, plan: parsed.plan }, "usage response had no premium quota");
 }
 
+/**
+ * Whether the last snapshot still has a current reading of this same login. A
+ * reading past its reset, a failed one, or another account's is not kept while
+ * nothing asks xAI: it could only get older or name the wrong person.
+ */
+function holdsGrokReading(snapshot: UsageSnapshot | undefined, email: string | null, nowMs: number): boolean {
+  const status = snapshot?.providerStatus?.grok;
+  if (!snapshot || status?.state !== "ok") return false;
+  const previousEmail = status.accountEmail?.trim().toLowerCase();
+  const currentEmail = email?.trim().toLowerCase();
+  if (previousEmail && currentEmail && previousEmail !== currentEmail) return false;
+  return snapshot.windows.some((window) => window.provider === "grok" && !(Date.parse(window.resetsAt) <= nowMs));
+}
+
 export async function pollGrokQuota(
-  _context: UsageProviderPollContext = { reason: "automatic" },
+  context: UsageProviderPollContext = { reason: "automatic" },
   io: ExtraQuotaIo = {},
 ): Promise<UsageProviderPollResult> {
   const resolved = resolveIo(io);
@@ -954,6 +969,10 @@ export async function pollGrokQuota(
   }
   const bearer = readGrokBearer(parsed, resolved.nowMs, resolved.env.GROK_OAUTH_TOKEN);
   if (!bearer) return notSignedIn();
+  if (context.localOnly) {
+    const held = holdsGrokReading(context.previousSnapshot, bearer.email, resolved.nowMs);
+    return { disposition: held ? "preserve_previous" : "not_signed_in", windows: [], errors: [], requestHeldBack: true };
+  }
   const response = await fetchJson(resolved.fetchImpl, GROK_BILLING_URL, {
     Authorization: `Bearer ${bearer.token}`,
     "x-xai-token-auth": "xai-grok-cli",
