@@ -100,7 +100,9 @@ function ToastStackCard({ toast }: { toast: Toast }) {
   // but is not on screen, so it is not delivered yet.
   const held = useNoticeCornerHeld();
   useEffect(() => {
-    if (!held) onRendered?.();
+    // A notice following live data releases its listeners while hidden,
+    // when replaced, and when it leaves the stack.
+    if (!held) return onRendered?.();
   }, [held, onRendered]);
   // A card can go away under the pointer (dismissed, or the stack held) with
   // no mouse-leave: drop its hover pause so the countdown is not stuck. A hold
