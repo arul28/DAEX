@@ -297,6 +297,8 @@ export function createAppleDeviceNamespace(
     getDuoModel: (async () => invoke("getDuoModel", {}, true)) as never,
     clearSpendConsent: (args) => call("apple.clearSpendConsent", args, { cleared: false }, false),
     setPlanPreference: (async (args?: unknown) => call("apple.setPlanPreference", args ?? {}, null, false)) as never,
+    getPlanPreferences: (async (args?: unknown) => call("apple.getPlanPreferences", args ?? {}, null, true)) as never,
+    clearPlanPreference: (async (args?: unknown) => call("apple.clearPlanPreference", args ?? {}, null, false)) as never,
     duoAppStoreScreenshots: (async (args?: unknown) => invoke("duoAppStoreScreenshots", args ?? {}, false)) as never,
     addDuoSkill: (async (args?: unknown) => invoke("addDuoSkill", args ?? {}, false)) as never,
     attachRenderProof: (async (args?: unknown) => invoke("attachRenderProof", args ?? {}, false)) as never,

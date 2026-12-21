@@ -1,4 +1,5 @@
 import { reportSearchFailure } from "../shared/searchDiagnostics";
+import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
 import type {
   AgentChatGeminiVoiceStartArgs,
   AgentChatGeminiVoiceStartResult,
@@ -12025,15 +12026,25 @@ const adeBridge = {
       callPinnedRuntimeAction(pin, "ios_simulator", "clearSpendConsent", { args: { ...args, writer: "plan-ask-card" } }),
     setPlanPreference: (
       args: {
-        slot: string;
+        slot: ApplePlanPrefSlot;
         value: string;
         laneId?: string | null;
         label?: string | null;
-        writer?: "device-picker" | "question-card" | "plan-ask-card";
+        writer: ApplePlanWriterKind;
       },
       pin?: OpenProjectBinding | null,
     ): Promise<unknown> =>
       callIosSimulatorActionOr(pin, "setPlanPreference", { args }, async () => null),
+    getPlanPreferences: (
+      args: { laneId?: string | null } | undefined,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ projectDefaults: ApplePlanPrefDefaults; slots?: ApplePlanPrefSlot[] } | null> =>
+      callIosSimulatorActionOr(pin, "getPlanPreferences", { args: args ?? {} }, async () => null),
+    clearPlanPreference: (
+      args: { slot: ApplePlanPrefSlot; laneId?: string | null; writer: ApplePlanWriterKind },
+      pin?: OpenProjectBinding | null,
+    ): Promise<unknown> =>
+      callIosSimulatorActionOr(pin, "clearPlanPreference", { args }, async () => null),
     /**
      * The helper's own scroll gesture, by viewport direction.
      *

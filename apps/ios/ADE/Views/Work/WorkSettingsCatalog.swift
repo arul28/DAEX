@@ -190,6 +190,7 @@ enum WorkSettingsCatalog {
     "appearance.apple-recordings-warn": Setting(path: "Apple devices › Recordings storage warning", locked: false),
     "apple.xcode": Setting(path: "Apple devices › Xcode", locked: false),
     "apple.disk-space": Setting(path: "Apple devices › Simulator and Xcode disk space", locked: false),
+    "apple.default-simulator": Setting(path: "Apple devices › Default simulator", locked: false),
     "apple.simulators": Setting(path: "Apple devices › Simulators", locked: false),
     "apple.runtimes": Setting(path: "Apple devices › Simulator runtimes", locked: false),
     "apple.build-data": Setting(path: "Apple devices › Xcode build data", locked: false),

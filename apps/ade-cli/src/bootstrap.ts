@@ -530,6 +530,7 @@ import { CTO_ACCOUNT_COPY_VAULT_KEY, CTO_ACCOUNT_COPY_VAULT_KIND } from "../../d
 import { projectCtoBotId, runProjectSkillMigration, writeProjectCtoRows } from "./services/bots/botMigration";
 import { settleCtoHome } from "../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
 import { githubRepoIdentityFromOrigin } from "../../desktop/src/shared/accountProject";
+import { readProjectSimModel } from "../../desktop/src/main/services/apple/applePlanPrefs";
 import { readOrCreateLocalDeviceId, thisMachineDisplayName } from "./services/sync/deviceRegistryService";
 import {
   noteChatDeletedForMcp,
@@ -2773,6 +2774,8 @@ export async function createAdeRuntime(args: {
         // The lanes DB backs `lane_apple_devices`; without it a lane device is
         // remembered only for the life of the process.
         laneDeviceStore: db,
+        // The model the person chose for this project's new simulators (Settings or the plan card).
+        readPreferredDeviceType: () => readProjectSimModel(db, projectId),
         // The recording halves that live outside the simulator service: the
         // proof-drawer broker that files a pinned recording, and the overlay
         // switches from account settings. Without these the constructed

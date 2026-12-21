@@ -140,6 +140,12 @@ export type AppleDeviceStream = {
   /** True once any frame has been decoded. Set once, not per frame. */
   hasFrame: boolean;
   /**
+   * A frame of this device arrived since the viewer last started asking for
+   * it (mounted, came back into view, Reconnect). The automatic reconnects
+   * keep it: they are the same try. False is "connected, nothing drawn".
+   */
+  videoArrived: boolean;
+  /**
    * Tells listeners about each decoded frame without a React render. A state
    * bumped per frame re-rendered the whole pane (rail, menus, toolbar) at the
    * stream's frame rate; the 3D presenter is the only thing that needs every
@@ -193,6 +199,8 @@ export function useAppleDeviceStream({
   const [dial, setDial] = useState(0);
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [hasFrame, setHasFrame] = useState(false);
+  /** The device the last frame was of, since the viewer last started asking (`videoArrived`). */
+  const [videoOf, setVideoOf] = useState<string | null>(null);
   const frameListenersRef = useRef(new Set<() => void>());
   const frames = useMemo<AppleFrameFeed>(() => ({
     subscribe(listener) {
@@ -249,12 +257,15 @@ export function useAppleDeviceStream({
   deviceUdidRef.current = deviceUdid;
   const urlRef = useRef<string | null>(null);
   urlRef.current = url;
+  /** The device that owns `url`, so a superseded reader's late frame cannot claim the new device's video. */
+  const urlDeviceUdidRef = useRef<string | null>(null);
   /** A start is in flight: what the reader says is about the address it replaces. */
   const dialingRef = useRef(false);
   /** Why the stream failed last, for when the automatic reconnects run out. */
   const failureRef = useRef<string | null>(null);
   useEffect(() => {
     failureRef.current = null;
+    setVideoOf(null);
   }, [deviceUdid]);
 
   // Before, a viewer whose capture ended kept a dead address — a frozen
@@ -279,6 +290,7 @@ export function useAppleDeviceStream({
 
   const reconnect = useCallback(() => {
     forget();
+    setVideoOf(null);
     failureRef.current = null;
     setError(null);
     redial();
@@ -307,6 +319,7 @@ export function useAppleDeviceStream({
   useEffect(() => {
     if (!deviceUdid) {
       setState("idle");
+      urlDeviceUdidRef.current = null;
       setUrl(null);
       setToken(null);
       // A device that went away still owes its lease back. This effect run is
@@ -321,8 +334,10 @@ export function useAppleDeviceStream({
       // "its" is load-bearing: a hidden corner card gives up ITS lease, and the
       // column beside it keeps the frames it is still holding a lease for.
       setState(hidden ? "paused" : "idle");
+      urlDeviceUdidRef.current = null;
       setUrl(null);
       setToken(null);
+      setVideoOf(null);
       releaseLease({ laneId, chatSessionId });
       return;
     }
@@ -331,10 +346,13 @@ export function useAppleDeviceStream({
     const bound = useAppStore.getState().projectBinding;
     const pinKey = workRuntimeScopeKey(pin, bound);
     const leaseKey = appleStreamLeaseKey({ pin, bound, laneId, deviceUdid });
-    // A device swap inside one mounted viewer: the old capture's lease is this
-    // viewer's to give back, or the count never reaches zero and the helper
-    // keeps encoding a device nobody is watching.
+    // A device swap inside one mounted viewer: tear down the previous device's
+    // reader immediately and release its lease before starting the new capture.
     if (leaseRef.current && leaseRef.current.key.id !== leaseKey.id) {
+      urlDeviceUdidRef.current = null;
+      setUrl(null);
+      setToken(null);
+      setVideoOf(null);
       releaseLease({ laneId, chatSessionId });
     }
     if (!leaseRef.current) {
@@ -385,6 +403,7 @@ export function useAppleDeviceStream({
         throw new Error(resolved.error ?? "The live view returned no address.");
       }
       dialingRef.current = false;
+      urlDeviceUdidRef.current = deviceUdid;
       setReconnectNonce(dial);
       setUrl(resolved.url);
       setToken(streamToken);
@@ -454,6 +473,12 @@ export function useAppleDeviceStream({
     forget();
     setError(null);
     setHasFrame(true);
+    // While a start is in flight the reader still holds the address it
+    // replaces: a late frame of that stream is not this device's video. The
+    // new stream's first frame comes after its address is set, past the dial.
+    if (!dialingRef.current && urlDeviceUdidRef.current && urlDeviceUdidRef.current === deviceUdidRef.current) {
+      setVideoOf(urlDeviceUdidRef.current);
+    }
     for (const listener of frameListenersRef.current) listener();
     setState((current) => (current === "live" ? current : "live"));
   }, [forget]);
@@ -585,6 +610,7 @@ export function useAppleDeviceStream({
     error,
     chip,
     hasFrame,
+    videoArrived: videoOf != null && videoOf === deviceUdid,
     frames,
     streamStatus,
     handleReaderStatus,

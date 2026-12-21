@@ -1,5 +1,6 @@
 import { BRAND } from "../shared/brand";
 import { emptyAppStoreConnectStatus } from "../shared/appStoreConnect";
+import { APPLE_PLAN_PREF_SLOTS } from "../shared/applePlan";
 import { projectRecordScope } from "../shared/projectRecord";
 import { DEFAULT_PROVIDER_MACHINE_SETTINGS, type ProviderMachineSettingsSnapshot, type ProviderMachineSettingsUpdate } from "../shared/providerMachineSettings";
 import { createBrowserMockMusic } from "./browserMockMusic";
@@ -340,6 +341,7 @@ const BROWSER_MOCK_RUNTIME_DEVICE_TYPES = [
   { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", name: "iPhone 17 Pro", family: "iphone" },
   { identifier: "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M4", name: "iPad Air 11-inch (M4)", family: "ipad" },
 ];
+const mockApplePlanDefaults: Record<string, { value: string; label: string | null }> = {};
 
 const resolved =
   <T>(v: T) =>
@@ -5270,9 +5272,26 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
       linkCard(3, "simulator", `Habit Tracker is running on this Mac's simulator. Watch it live in ${BRAND.NAME} on your iPhone.`, { kind: "simulator", laneId: "lane-mobile" }),
     ];
   }
-  const key = variant === "waiting" || variant === "replaced" ? "preview" : variant;
-  const card = Object.hasOwn(BROWSER_MOCK_APPLE_PLAN_CARDS, key) ? BROWSER_MOCK_APPLE_PLAN_CARDS[key] : null;
-  if (!card) return null;
+  // `sim-model` / `sim-model-choose`: the preview card with the "Simulator:
+  // <model> · Change" line, with a model already known and with none chosen yet.
+  const simModel = variant === "sim-model" || variant === "sim-model-choose";
+  const key = variant === "waiting" || variant === "replaced" || simModel ? "preview" : variant;
+  const base = Object.hasOwn(BROWSER_MOCK_APPLE_PLAN_CARDS, key) ? BROWSER_MOCK_APPLE_PLAN_CARDS[key] : null;
+  if (!base) return null;
+  const simChoices = ["iPhone 18 Pro", "iPhone 18 Pro Max", "iPhone 18", "iPhone Duo", "iPad Pro 13-inch (M5)"].map((label) => ({
+    id: `com.apple.CoreSimulator.SimDeviceType.${label.replace(/[^A-Za-z0-9]+/g, "-").replace(/-$/, "")}`,
+    label,
+  }));
+  const card = simModel
+    ? {
+      ...base,
+      simulatorModel: {
+        optionIds: (base.options as Array<{ id: string }>).slice(0, 1).map((option) => option.id),
+        current: variant === "sim-model" ? simChoices[0] : null,
+        choices: simChoices,
+      },
+    }
+    : base;
   const itemId = variant === "receipt" || variant === "replaced" ? "mock-apple-plan-closed" : "mock-question-blocking";
   const request = {
     sessionId,
@@ -13188,7 +13207,21 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       setPosture: resolvedArg({ applied: false, posture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } } as any),
       getPosture: resolvedArg({ supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } as any),
       getDuoModel: resolved({ base64: null, path: null } as any),
-      setPlanPreference: resolvedArg(null as any),
+      setPlanPreference: async (args?: { slot?: string; value?: string; label?: string | null }) => {
+        if (args?.slot && typeof args.value === "string") {
+          mockApplePlanDefaults[args.slot] = { value: args.value, label: args.label ?? null };
+        }
+        return null as any;
+      },
+      // `slots` says the brain knows `sim_model`, so Settings shows the Default simulator row.
+      getPlanPreferences: async () => ({
+        projectDefaults: { ...mockApplePlanDefaults },
+        slots: [...APPLE_PLAN_PREF_SLOTS],
+      } as any),
+      clearPlanPreference: async (args?: { slot?: string }) => {
+        if (args?.slot) delete mockApplePlanDefaults[args.slot];
+        return null as any;
+      },
       duoAppStoreScreenshots: resolvedArg({ shots: [] } as any),
       addDuoSkill: resolvedArg({ skill: "app-resizability", path: "", added: false } as any),
       attachRenderProof: resolvedArg({ proofArtifactId: null } as any),

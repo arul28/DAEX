@@ -4139,6 +4139,8 @@ export type SyncRemoteCommandAction =
   | "apple.input"
   | "apple.invoke"
   | "apple.setPlanPreference"
+  | "apple.getPlanPreferences"
+  | "apple.clearPlanPreference"
   | "apple.clearSpendConsent"
   | "apple.deviceList"
   | "apple.deviceCreate"

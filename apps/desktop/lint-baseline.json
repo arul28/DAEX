@@ -944,9 +944,6 @@
     "apps/desktop/src/renderer/components/terminals/WorkManageLaneDialogHost.tsx": {
       "ade-ui/no-pin-object-effect-dep": 3
     },
-    "apps/desktop/src/renderer/components/terminals/WorkSidebar.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 3
-    },
     "apps/desktop/src/renderer/components/terminals/importSessions/ImportSessionBrowser.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
     },

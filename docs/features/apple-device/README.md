@@ -23,6 +23,8 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../ios/laneDeviceRegistry.ts` | One device per lane: create, attach, takeover, extras, the cleanup pass (`reconcile`), `releaseLaneAppleDevice`. |
 | `.../ios/laneDeviceRows.ts`, `appleDeviceMarker.ts`, `laneDeviceRelease.ts` | `lane_apple_devices` / extra rows, the ownership marker, ending a lane on disk. |
 | `.../ios/laneDeviceLifecycle.ts` | `deviceDetach`, `deviceDelete`, takeover release, `deviceDeleteInstalled`; one teardown order. |
+| `.../ios/laneBusyReasons.ts` | Everything using a lane's device right now, each with what ends it; `shutdown` reports the list, `devicePromote` ends the passive part and refuses for the rest. |
+| `.../ios/xcresultTestSummary.ts` | A test run's verdict read from its `.xcresult` bundle, so a test whose process died counts as failed. |
 | `.../ios/laneDeviceMaintenance.ts` | Background cleanup timer, idle power-off, the shared activity file. |
 | `.../ios/simulatorPower.ts` | The one place DAEX boots or powers off a simulator. |
 | `.../ios/simulatorMemoryReclaim.ts` | Pure memory-guard rules (`classifySimulatorForMemoryReclaim`) and the "a tool uses this device" check. |
@@ -38,6 +40,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../apple/appDropShareService.ts` (account pinning, lane fence, badges), `.../apple/appDropShareProvider.ts` (AppDrop HTTP), `.../apple/appDropVault.ts` (key storage), `.../apple/unsignedIpaBuilder.ts`, `apps/ade-cli/src/cliAppleShare.ts`, `apps/ade-cli/src/cliStrictFlags.ts` | `daex apple share` ($0 AppDrop link from an unsigned `.ipa`). The parser is strict: an unknown flag or a misplaced `crashes`/`revoke` exits 2 and never uploads. `--dry-run` reads the project or `.ipa` and the saved link and sends nothing; `share revoke` asks AppDrop to delete the link (`DELETE /api/drops/<id>`) and drops DAEX's saved key only when that worked or with `--forget`. Manage keys live in the account vault under an origin-keyed scope (same link from every computer; the older path key is read once and moved), else this computer's encrypted store; they are never in a result. The `.ipa` is read once and its ZIP directory parsed once; a clean archive is uploaded from the read bytes, and a cleaned one is never rebuilt whole (each request copies at most its own part: 90 MB single PUT, 50 MB chunks). `--dry-run` is its own read-only action (`shareDryRun`), so an older runtime refuses it instead of publishing. Saved links are read merged from both stores and every key; any unreadable store stops the share. A share whose lane is archived or whose account switches stops before its next request to AppDrop. Links are scoped by the lane that ran the share; a share run through `--machine` uses that machine's work-copy lane, so revoke and crashes for it run there too. |
 | `.../apple/appleLocalRelease.ts`, `.../apple/appleReleasePreflight.ts`, `apps/ade-cli/src/cliAppleRelease.ts` | `daex apple release` on this Mac or `--machine "<Mac>"`. `--dry-run` is a preflight checklist (`checks`: Xcode, App Store Connect, project, scheme, bundle id, version, Developer team, Info.plist, app icon, export compliance) that keeps going past a failure and exits 1 when anything would stop a real release. The project's bound App Store Connect team comes from `resolveProjectKeysForRoot` (same keys on a peer Mac's synced copy). `--machine cloud` is parsed strictly and refused when the project is bound to a team other than the account default, which is the only key the cloud signs with. `--machine cloud --dry-run` checks the App Store Connect connection and team, the app and its bundle ID here, and builds and sends nothing. Flags are parsed before the macOS check, so a typo is the answer on Windows too. |
 | `apps/ade-cli/src/services/sync/expoMetroTunnelHost.ts` | The relay link DAEX Mobile opens in Expo Go. A simulator preview publishes it only with `--phone` (`physicalPreview`, Expo Go route only); `apple expo-tunnel-start` asks for it outright. Each link closes after 4 hours; an agent's result carries `phonePreview` (ready, SDK fit) and never the URL or token, which only the controller-only `apple.previewLink` returns. A Metro that `expo-tunnel-start` started is stopped again if the tunnel does not open. A person can also publish it for a lane's running preview: DAEX Mobile's **Open on this iPhone** (`apple.sendPreviewToPhone`, controller-only, never queued, no device lock; `apple.status` reports `expoPreview.running`) and the desktop iOS tool's **Send to my iPhone** (`AppleExpoPhoneBar.tsx`, also on a non-Mac lane's machine picker) both call the person-only `expoSendToPhone` with the `previewId` they saw (a restart since is refused, not published). Concurrent asks for one preview share one publish. It never starts a Metro, checks `expoGoPhysicalCompat` (and Metro's own `supportsExpoGo`) before and after opening, takes the link down if the final verdict is a development build, keeps a live link for the same Metro, opens a new one through `expoTunnelStart` (its generation tokens) otherwise, and returns no link: the phone then fetches it with `apple.previewLink`. `expoPreview` and `expoTunnelStart` results never carry the link for any caller; a lane's `expoPreviewStop` closes only the stopped Metros' link. |
+| `.../apple/applePlanSimulatorLine.ts` | The Apple plan card's "Simulator: <model> · Change" line: option matching, installed model list, and saving an explicit pick to `sim_model`. |
 | `.../apple/applePhysicalDevice.ts` | `devicectl` discovery; `summarizePhysicalDeliveryReadiness` is the one verdict `apple devices --physical`, status and the planner share. A paired phone with no USB or Wi-Fi link is never ready and says how to connect it. |
 | `.../ios/iosDeviceHub.ts`, `simHelperClient.ts` | Device sessions; the NDJSON client that supervises the helper. |
 | `.../ios/appleStreamRelay.ts`, `appleStreamRelayForService.ts`, `appleStreamPacing.ts`, `appleLocalViewers.ts` | Remote stream forwarding, per-viewer pacing and adaptive cap, which lanes have a local viewer. |
@@ -55,7 +58,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/workTools/workToolShowRequests.ts` | `daex apple show` / `daex ui show` on the brain. |
 | `apps/desktop/resources/agent-skills/daex-apple/SKILL.md` | Agent skill. |
 | `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
-| `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift`, `WorkApplePlanModel.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"), promote `Stream it here` (`watch-in-mobile`) to the top as Recommended when ready on `my-iphone`, and leave "Use this next time" unchecked by default for streaming. |
+| `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift`, `WorkApplePlanModel.swift`, `WorkApplePlanPickLine.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist, team/simulator pick line, and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"), promote `Stream it here` (`watch-in-mobile`) to the top as Recommended when ready on `my-iphone`, and leave "Use this next time" unchecked by default for streaming. |
 | `apps/ios/ADE/Views/Work/WorkApplePhoneLinkCard.swift` | Phone handoff card (`ade_card` variant `apple_phone_link`): an install link shows the short URL and optional app version with Copy, `?` first-time setup steps, `Open install link` (opens in the browser), and native `Share`; an Expo preview carries only its lane and asks `apple.previewLink` for the tokened `exp://` link on tap; a simulator card opens the chat's live stream. `-adePreviewScreen apple-plan-link`. |
 | `apps/ios/ADE/Services/SyncService+AppleDevice.swift` | Phone `apple.*` calls, sent to the lane's machine. |
 | `apps/ios/ADE/Debug/ADEInspectorKit/` | DEBUG-only inspector kit; see [inspector.md](./inspector.md). |
@@ -205,16 +208,39 @@ ticked. The ship card carries a checklist from real release state (Apple
 account, a real bundle ID, the app record in App Store Connect via
 `lookupAppRecord`, export compliance, app icon); each open line has a
 one-change fix, and no upload is accepted while a line is open.
+A preview, test or Stream to DAEX Mobile whose lane has no device yet carries
+a "Simulator: <model> · Change" line under the routes on this Mac's simulator
+(`simulatorModel`: the project's
+chosen model, else its last-used one, while a runtime runs it; the models this
+Mac's iOS runtimes run, iPhones then iPads). With no model yet the card asks
+even where it would have run on its own (only for an interactive `--ask`), and
+Send stays off until a model is picked. Only an explicit pick or Change sends
+`apple_plan_sim_model` (so confirming an untouched card never overwrites a
+newer Settings choice); it is checked against the models that card offered and
+saved as the project's `sim_model` preference whatever "Use this next time"
+says; a missing one (an older client or an untouched card) saves nothing, and
+one the card never offered saves nothing and leaves a warning. A remembered
+route's receipt names the model a new device will be.
+Settings › Apple Development › Default simulator sets or clears the same
+preference.
 
 ## Per-lane devices
 
 A lane gets no device until asked (the pane, or an agent's `launch`,
 `open-device`, `start`, `test`, `device-create`). The first ask runs
 `simctl create` from an installed runtime, named `ADE · <lane>`. Nothing is
-copied from another simulator. Defaults: the newest installed iOS runtime and
-the project's last device type (KV `apple:last-device-type`), else the newest
-iPhone. A model named with no runtime gets the newest installed runtime that
-runs it. Errors: `APPLE_NO_INSTALLED_SIMULATORS`, `APPLE_RUNTIME_NOT_INSTALLED`.
+copied from another simulator. Defaults: the model the person chose for the
+project (the `sim_model` plan preference), else its last device type (KV
+`apple:last-device-type`), each on the newest installed iOS runtime that runs
+it; when none does, the newest iOS runtime and the first iPhone it lists. An
+agent's `--device-type` or `--from` wins for that one device and never changes
+the chosen model. A model
+named with no runtime gets the newest installed runtime that runs it. `--from`
+copies a simulator's model and its runtime by exact identifier. A runtime named
+by name or version that two installed runtimes share resolves to the one that
+runs the model (the named one, else the chosen or last-used one); at an equal version the runtime that runs more models sorts
+first (`pickAppleDeviceSpec`). Errors: `APPLE_NO_INSTALLED_SIMULATORS`,
+`APPLE_RUNTIME_NOT_INSTALLED`.
 A lane may instead `device-attach` a simulator the user names.
 
 `origin` on the row is `created` (DAEX's), `clone` (older DAEX device, treated
@@ -241,10 +267,13 @@ re-adopted as an extra), and they end with the lane.
   (`ios_simulator.installApp`), which builds once into the lane's DerivedData.
   One xcodebuild runs per lane DerivedData at a time (`APPLE_BUILD_BUSY`).
 - `daex apple device-promote --device <id>` makes an extra the lane's device,
-  keeping what is installed on it. Refused with `APPLE_LANE_DEVICE_BUSY` while
-  the old device streams, records, tests, launches, or another chat holds the
-  lane's lease. The old device becomes an extra (DAEX's) or is detached
-  (attached).
+  keeping what is installed on it. It ends the old device's live view and the
+  caller's own automatic recording itself. Refused with
+  `APPLE_LANE_DEVICE_BUSY` while the old device runs tests, a launch or an
+  install, makes a manual recording or another chat's recording, or another
+  chat holds the lane's lease; the error names each reason and what ends it
+  (`laneBusyReasons.ts`). The old device becomes an extra (DAEX's) or is
+  detached (attached).
 - `device-attach` refuses an extra (`APPLE_DEVICE_IS_EXTRA`).
 
 ### Device leases
@@ -668,7 +697,9 @@ row in [the performance baseline](../../perf/macos-baseline.md#brain-and-service
 Over the tunnel relay the Mac's config and keyframe can arrive before the
 brain's `{t:"ready"}`; the relay buffers them (up to 4 MiB per pipe). The phone
 redials transient closes up to three times; web and bound desktops ask for a new
-stream up to three times, then show "Video stopped." with Reconnect.
+stream up to three times, then show "Video stopped." with Reconnect ("No video
+is arriving", naming the remote computer, when no frame came since the viewer
+started asking).
 
 ### The phone: watch and control
 

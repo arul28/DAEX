@@ -29,6 +29,9 @@
  *      the light-theme placeholder rule in `foundation.css`. The rule names
  *      its classes because a `[class*=...]::placeholder` selector restyled
  *      the whole document on any root class change.
+ *  10. Every `ios_simulator` action whose domain method requires a human
+ *      `writer` (`requireValidHumanWriter` in `applePlanRuntime.ts`) lists
+ *      `writer` in its input contract's `publicKeys`.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -993,6 +996,49 @@ export function checkKvDbSchemaFingerprintCoverage(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const APPLE_PLAN_RUNTIME_REL = "apps/desktop/src/main/services/apple/applePlanRuntime.ts";
+const ACTION_INPUT_CONTRACTS_REL = "apps/desktop/src/main/services/adeActions/actionInputContracts.ts";
+
+/**
+ * The brain refuses any input key an action's contract does not list in
+ * `publicKeys`, so a user-only Apple plan action whose domain method requires
+ * `writer` but whose contract omits it fails for every caller.
+ */
+export function checkApplePlanWriterPublicKeys(root = DEFAULT_ROOT) {
+  const runtimePath = path.join(root, APPLE_PLAN_RUNTIME_REL);
+  const contractsPath = path.join(root, ACTION_INPUT_CONTRACTS_REL);
+  if (!fs.existsSync(runtimePath) || !fs.existsSync(contractsPath)) return [];
+  const runtime = withoutComments(fs.readFileSync(runtimePath, "utf8"));
+  const contracts = fs.readFileSync(contractsPath, "utf8");
+  // Domain methods are `    name: (rawArgs?: unknown)…`; each runs to the next one.
+  const heads = [...runtime.matchAll(/^ {4}(\w+): (?:async )?\(rawArgs\?: unknown\)/gm)];
+  const writerActions = heads
+    .filter((head, i) => runtime.slice(head.index, heads[i + 1]?.index ?? runtime.length).includes("requireValidHumanWriter("))
+    .map((head) => head[1]);
+  if (!writerActions.length) {
+    return [`${APPLE_PLAN_RUNTIME_REL}: no domain method calls \`requireValidHumanWriter\`; update checkApplePlanWriterPublicKeys.`];
+  }
+  const start = contracts.indexOf("\n  ios_simulator: {");
+  const next = start < 0 ? -1 : contracts.slice(start + 1).search(/\n {2}\w+: \{/);
+  const section = start < 0 ? "" : withoutComments(contracts.slice(start, next < 0 ? contracts.length : start + 1 + next));
+  const errors = [];
+  for (const action of writerActions) {
+    const at = section.search(new RegExp(`\\n {4}${action}: `));
+    if (at < 0) continue;
+    const rest = section.slice(at + 1);
+    const end = rest.slice(1).search(/\n {4}\w+: /);
+    const entry = end < 0 ? rest : rest.slice(0, end + 1);
+    // `appleInput({ … })` derives publicKeys from its fields; an object entry lists them.
+    const keys = entry.startsWith(`    ${action}: appleInput(`)
+      ? /appleInput\(\{([^}]*)\}/.exec(entry)?.[1] ?? ""
+      : /publicKeys:\s*\[([^\]]*)\]/.exec(entry)?.[1];
+    if (keys !== undefined && !/["']writer\??["']/.test(keys)) {
+      errors.push(`${ACTION_INPUT_CONTRACTS_REL}: ios_simulator.${action} must list "writer" in publicKeys (its domain method requires a human writer).`);
+    }
+  }
+  return errors;
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -1009,6 +1055,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),
     ...checkSyncFileBlobFields(root),
+    ...checkApplePlanWriterPublicKeys(root),
   ];
 }
 
