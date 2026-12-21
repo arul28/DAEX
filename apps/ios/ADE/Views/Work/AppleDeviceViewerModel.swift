@@ -92,7 +92,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     status = preview.status
     stream.contentPixelSize = CGSize(width: 1206, height: 2622)
     stream.health.frameDecoded(at: Date())
-    stream.speed = preview.speed
+    stream.speedStore.update(preview.speed)
     mode = preview.mode
   }
   #endif
@@ -266,7 +266,7 @@ final class AppleDeviceViewerModel: ObservableObject {
       endControl(notice: "\(owner) took the simulator. You're watching.")
     }
     // Down with no live picture: present the clean Start placeholder.
-    if !booted, next.device != nil, health.phase != .streaming, stream.started {
+    if !deviceOff, !booted, next.device != nil, health.phase != .streaming, stream.started {
       deviceOff = true
     }
     // It booted (from this phone's Start or on the Mac): connect immediately.

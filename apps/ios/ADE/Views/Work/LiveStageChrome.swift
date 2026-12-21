@@ -184,6 +184,10 @@ struct LiveStageMenuButton<Panel: View>: View {
   @State private var stored: LiveStageButtonSpot?
   @State private var dragOffset: CGSize = .zero
   @State private var dragging = false
+  /// Prevents a late `onEnded` after `cancelDrag()` (e.g. scene deactivation
+  /// mid-drag) from falling through into the tap / untuck branches.
+  @State private var dragCancelled = false
+  @GestureState private var gestureActive = false
   @State private var awake = true
   /// Non-reactive holder so cancelling/scheduling the fade timer never
   /// invalidates SwiftUI state during a drag.
@@ -239,7 +243,7 @@ struct LiveStageMenuButton<Panel: View>: View {
         .offset(dragOffset)
     }
     .frame(width: container.width, height: container.height, alignment: .topLeading)
-    .coordinateSpace(name: stageSpace)
+    .coordinateSpace(.named(stageSpace))
     .animation(.spring(response: 0.3, dampingFraction: 0.82), value: isOpen)
     .animation(.easeOut(duration: 0.18), value: note)
     .onAppear {
@@ -250,9 +254,18 @@ struct LiveStageMenuButton<Panel: View>: View {
       wake()
     }
     .onChange(of: alert) { _, _ in wake() }
+    .onChange(of: gestureActive) { _, active in
+      guard !active else { return }
+      if dragging {
+        cancelDrag(markInterrupted: false)
+      } else if !sleepTimer.isScheduled {
+        wake()
+      }
+      dragCancelled = false
+    }
     .onChange(of: scenePhase) { _, phase in
       if phase != .active, dragging {
-        cancelDrag()
+        cancelDrag(markInterrupted: gestureActive)
       }
     }
     .onDisappear {
@@ -261,6 +274,7 @@ struct LiveStageMenuButton<Panel: View>: View {
         dragging = false
         dragOffset = .zero
       }
+      dragCancelled = false
     }
   }
 
@@ -293,7 +307,11 @@ struct LiveStageMenuButton<Panel: View>: View {
         // on a view moved by `.position`/`.offset` feeds its own motion back
         // into `translation`, causing half-speed trailing and oscillation.
         DragGesture(minimumDistance: 0, coordinateSpace: .named(stageSpace))
+          .updating($gestureActive) { _, state, _ in
+            if !state { state = true }
+          }
           .onChanged { value in
+            guard !dragCancelled else { return }
             if dragging {
               dragOffset = value.translation
               return
@@ -306,6 +324,10 @@ struct LiveStageMenuButton<Panel: View>: View {
             }
           }
           .onEnded { value in
+            if dragCancelled {
+              dragCancelled = false
+              return
+            }
             if dragging {
               drop(at: CGPoint(
                 x: restingCenter.x + value.translation.width,
@@ -342,7 +364,7 @@ struct LiveStageMenuButton<Panel: View>: View {
     if spot.tucked {
       x = spot.trailing ? container.width - half * 0.35 : half * 0.35
     } else if let beside {
-      x = spot.trailing ? beside.maxX + Self.margin + half : beside.minX - Self.margin + half
+      x = spot.trailing ? beside.maxX + Self.margin + half : beside.minX - Self.margin - half
     } else {
       x = spot.trailing
         ? container.width - insets.trailing - Self.margin - half
@@ -371,7 +393,8 @@ struct LiveStageMenuButton<Panel: View>: View {
     wake()
   }
 
-  private func cancelDrag() {
+  private func cancelDrag(markInterrupted: Bool) {
+    if markInterrupted { dragCancelled = true }
     withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
       dragOffset = .zero
       dragging = false
@@ -393,11 +416,9 @@ struct LiveStageMenuButton<Panel: View>: View {
 
   /// Full strength for a few seconds after anything happens, then faded.
   private func wake() {
-    if !awake { withAnimation(.easeOut(duration: 0.2)) { awake = true } }
-    sleepTimer.cancel()
-    sleepTimer.task = Task { @MainActor in
-      try? await Task.sleep(for: .seconds(3))
-      guard !Task.isCancelled else { return }
+    holdAwake()
+    guard !dragging else { return }
+    sleepTimer.schedule(after: .seconds(3)) {
       withAnimation(.easeInOut(duration: 0.6)) { awake = false }
     }
   }
@@ -466,7 +487,23 @@ struct LiveStageMenuButton<Panel: View>: View {
 /// Non-reactive timer handle for `LiveStageMenuButton`'s idle fade, so
 /// cancelling or replacing the sleep task never invalidates SwiftUI view state.
 private final class LiveStageButtonSleepTimer {
-  var task: Task<Void, Never>?
+  private var task: Task<Void, Never>?
+
+  var isScheduled: Bool { task != nil }
+
+  deinit {
+    task?.cancel()
+  }
+
+  func schedule(after delay: Duration, action: @escaping @MainActor () -> Void) {
+    cancel()
+    task = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: delay)
+      guard !Task.isCancelled else { return }
+      self?.task = nil
+      action()
+    }
+  }
 
   func cancel() {
     task?.cancel()

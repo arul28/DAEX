@@ -94,7 +94,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
     status = preview.status
     stream.contentPixelSize = CGSize(width: 1080, height: 2424)
     stream.health.frameDecoded(at: Date())
-    stream.speed = preview.speed
+    stream.speedStore.update(preview.speed)
     mode = preview.mode
   }
   #endif
@@ -214,11 +214,11 @@ final class AndroidDeviceViewerModel: ObservableObject {
     }
     // Down with no picture: the card with Start. A brain with no live view
     // keeps its own message.
-    if !booted, androidDeviceState(next) != "starting", health.phase != .streaming, stream.started, !liveViewMissing {
+    if !deviceOff, !booted, androidDeviceState(next) != "starting", health.phase != .streaming, stream.started, !liveViewMissing {
       deviceOff = true
     }
     // Running now: a memory refusal is history.
-    if booted { lowMemorySentence = nil }
+    if booted, lowMemorySentence != nil { lowMemorySentence = nil }
     // It booted (this phone's Start, or someone else's): connect now.
     if booted, deviceOff, stream.started {
       deviceOff = false

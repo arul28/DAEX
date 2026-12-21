@@ -3,11 +3,17 @@ import Foundation
 import OSLog
 
 /// Isolated publisher for live stream telemetry (FPS, bitrate, RTT, latency).
-/// Observed ONLY by `LiveStageSpeedOverlay`, so 4 Hz telemetry ticks never
-/// invalidate the full `AppleDeviceViewer` or `AndroidDeviceViewer` view body.
+/// Observed only by isolated telemetry leaves (`LiveStageSpeedOverlay` and
+/// `DeviceControlSpeedFooter`), so 4 Hz telemetry ticks never invalidate the
+/// full `AppleDeviceViewer` or `AndroidDeviceViewer` view body.
 @MainActor
 final class AppleStreamSpeedStore: ObservableObject {
-  @Published var speed = AppleViewerSpeed()
+  @Published private(set) var speed = AppleViewerSpeed()
+
+  func update(_ next: AppleViewerSpeed) {
+    guard speed != next else { return }
+    speed = next
+  }
 }
 
 /// The part of a live device stream both viewers share: the socket, the
@@ -37,16 +43,8 @@ final class AppleStreamSession {
       }
     }
   }
-  /// Isolated telemetry store observed only when the speed pill is visible.
+  /// Isolated telemetry store observed only by speed readout leaves.
   let speedStore = AppleStreamSpeedStore()
-  var speed: AppleViewerSpeed {
-    get { speedStore.speed }
-    set {
-      if speedStore.speed != newValue {
-        speedStore.speed = newValue
-      }
-    }
-  }
   /// The decoded picture's pixel size, set only when it changes: a rotation
   /// or a Duo fold resizes the stage once, not per frame.
   var contentPixelSize = CGSize(width: 9, height: 19.5) {
@@ -248,18 +246,18 @@ final class AppleStreamSession {
     }
   }
 
-  /// At most four times a second: the readout is for people, and publishing
-  /// per frame would re-render the whole viewer at the stream's frame rate.
+  /// At most four times a second: the readout is for people, and updating the
+  /// isolated speed leaves per frame would churn telemetry text at video FPS.
   func publishSpeed(now: Date, force: Bool) {
     guard force || now.timeIntervalSince(lastSpeedPublish) >= 0.25 else { return }
     lastSpeedPublish = now
     rateMeter.trim(now: now)
-    speed = AppleViewerSpeed(
+    speedStore.update(AppleViewerSpeed(
       fps: health.phase == .streaming ? rateMeter.framesPerSecond : nil,
       kbps: health.phase == .streaming ? rateMeter.kilobitsPerSecond : nil,
       rttMs: networkStats?.rttMs,
       tapToFrameMs: latency.medianMs,
       skipped: networkStats?.skipped
-    )
+    ))
   }
 }
