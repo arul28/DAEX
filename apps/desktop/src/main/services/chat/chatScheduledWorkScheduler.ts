@@ -1497,7 +1497,14 @@ export function createChatScheduledWorkScheduler(
         schedule.terminalAt = now();
       }
       schedules.set(schedule.id, schedule);
-      await persist();
+      try {
+        await persist();
+      } catch (error) {
+        // A retry looks up the same durable id. Never let a failed insert
+        // look like an already armed routine, or undo a newer upsert.
+        if (!existing && schedules.get(schedule.id) === schedule) schedules.delete(schedule.id);
+        throw error;
+      }
       await emitTransition(schedule, schedule.status);
       arm(schedule);
       return cloneSchedule(schedule);

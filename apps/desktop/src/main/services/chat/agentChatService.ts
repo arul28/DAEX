@@ -106992,8 +106992,8 @@ export function createAgentChatService(args: {
   scheduledWorkScheduler = createScheduledWorkScheduler({
     loadState: () => db?.getJson(scheduledWorkStateKey) ?? fallbackScheduledWorkState,
     saveState: (state) => {
-      fallbackScheduledWorkState = state;
       db?.setJson(scheduledWorkStateKey, state);
+      fallbackScheduledWorkState = state;
     },
     isGlobalPaused: () =>
       projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true,
