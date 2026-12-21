@@ -271,6 +271,14 @@ describe("apple test pass/fail verdict", () => {
     expect(logOnly(started, boom, restart, started, passed, "Failing tests:", "\tA.loads()")).toMatchObject(crashedOnce);
     expect(logOnly(started, boom, restart, "Test case 'A/loads()' passed on 'iPhone 17' (0.003 seconds)"))
       .toMatchObject({ testsExecuted: 1, testsFailed: 0, crashedTests: [] });
+    // A test that crashed and then failed is one test with one failure.
+    const retried = logOnly(
+      "Test Case '-[AppTests.A testLoads]' started.", boom, restart,
+      "Test Case '-[AppTests.A testLoads]' started.", "/x/A.swift:9: error: -[AppTests.A testLoads] : no product",
+      "Test Case '-[AppTests.A testLoads]' failed (0.003 seconds).",
+    );
+    expect(retried).toMatchObject({ testsExecuted: 1, testsFailed: 1, crashedTests: ["AppTests/A/testLoads"] });
+    expect(retried.failures).toEqual([expect.objectContaining({ line: 9, message: `no product\n${boom}` })]);
 
     // A build that failed leaves a bundle with no test in it: the log decides.
     expect(parseXcresultTestSummary(JSON.stringify({ result: "unknown", totalTestCount: 0, failedTests: 0, testFailures: [] }))).toBeNull();
