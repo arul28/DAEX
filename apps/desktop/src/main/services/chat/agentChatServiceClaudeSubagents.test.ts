@@ -25,6 +25,7 @@ import {
   getSessionMessages,
   gzipSync,
   installRealTranscriptParser,
+  loadWholeExternalSessionHistory,
   mockState,
   parkCursorSend,
   parseAgentChatTranscript,
@@ -1937,6 +1938,71 @@ describe("createAgentChatService", () => {
         && event.event.type === "user_message"
         && event.event.metadata?.spawnCompletion?.childSessionId === child.id)).toEqual([]);
       restarted.service.forceDisposeAll();
+    });
+
+    it("files a recovered child under its parent and reports only what it does next", async () => {
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send: vi.fn().mockResolvedValue(undefined),
+        stream: vi.fn(() => (async function* () {
+          yield { type: "system", subtype: "init", session_id: "sdk-recovered-child", slash_commands: [] };
+          yield { type: "assistant", message: { id: "msg-next", content: [{ type: "text", text: "New work done." }], usage: { input_tokens: 1, output_tokens: 1 } } };
+          yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+        })()),
+        close: vi.fn(),
+        sessionId: "sdk-recovered-child",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any);
+      // Text only, as a provider log leaves it: nothing says that the last turn ended.
+      vi.mocked(loadWholeExternalSessionHistory).mockResolvedValue({
+        events: [
+          { sessionId: "import-preview", timestamp: "2026-09-23T10:00:01.000Z", event: { type: "user_message", text: "Check the parser." } },
+          { sessionId: "import-preview", timestamp: "2026-09-23T10:00:02.000Z", event: { type: "text", text: "Old result." } },
+        ],
+        partial: null,
+      });
+      const reports: ExternalParentWake[] = [];
+      const clearRouter = setExternalParentRouter({
+        route: () => false,
+        queueLocal: (wake) => { reports.push(wake); return true; },
+      });
+      try {
+        const { service } = createService();
+        const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+        const recover = async (agentId: string, laneId: string, parentChatSessionId: string | null = parent.id) => (await service.recoverExternalChatSession(
+          { provider: "claude", externalSessionId: `11111111-1111-4111-8111-111111111111:${agentId}`, laneId, cwd: tmpRoot, fork: true },
+          { record: {} as never, replay: true, parentChatSessionId },
+        )).chatSummary;
+        const child = await recover("a1b2c3d4", "lane-1");
+        const later = await recover("a5b6c7d8", "lane-1");
+        const elsewhere = await recover("a9b0c1d2", "lane-2");
+        expect(child).toMatchObject({ orchestrationParentSessionId: parent.id, spawnKind: "subagent", status: "idle" });
+        // Work does not file a child of another lane, so it must not look filed.
+        expect(elsewhere).toMatchObject({ orchestrationParentSessionId: parent.id, spawnKind: "peer" });
+
+        // A child that ran on another provider comes back alone and is linked by hand.
+        const linkedLater = await recover("a3b4c5d6", "lane-1", null);
+        expect(linkedLater.orchestrationParentSessionId).toBeUndefined();
+        expect(service.setParent({ sessionId: linkedLater.sessionId, parentSessionId: parent.id }).spawnKind).toBe("subagent");
+
+        await flushAllQueuedTranscriptWrites();
+        service.forceDisposeAll();
+        installRealTranscriptParser();
+        const restarted = createService();
+        for (const { sessionId } of [child, linkedLater]) {
+          await restarted.service.resumeSession({ sessionId });
+          await restarted.service.deleteSession({ sessionId });
+        }
+        expect(reports).toEqual([]);
+
+        await restarted.service.sendMessage({ sessionId: later.sessionId, text: "Check it again." });
+        await vi.waitFor(() => { expect(reports).toHaveLength(1); });
+        expect(reports[0]).toMatchObject({ parentSessionId: parent.id, childSessionId: later.sessionId, spawnKind: "subagent", resultStatus: "completed" });
+        expect(reports[0]!.summary).not.toContain("Old result.");
+        restarted.service.forceDisposeAll();
+      } finally {
+        clearRouter();
+        vi.mocked(loadWholeExternalSessionHistory).mockResolvedValue({ events: [], partial: null });
+      }
     });
 
     it("notes a deleted parent once in the child and stops retrying", async () => {

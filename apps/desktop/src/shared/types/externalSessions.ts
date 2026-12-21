@@ -360,6 +360,11 @@ export type ExternalSessionImportResult =
         partial: ExternalSessionHistoryLoss | null;
         /** The DAEX parent this chat is linked to, for a recovered child. */
         parentSessionId: string | null;
+        /**
+         * How it is linked: a `subagent` is filed under its parent in Work and
+         * reports its next turns there; a `peer` does neither. Null without a parent.
+         */
+        spawnKind: "subagent" | "peer" | null;
       };
     };
 import type { AgentChatSessionSummary } from "./chat";

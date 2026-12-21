@@ -48,7 +48,7 @@ import { withClaudeSubagentCompactWindow } from "../../../shared/claudeBuiltinAg
 import { claudeToolProfileOrNull, noteClaudeCodeInit } from "../ai/claudeCodeInit";
 import { waitForClaudeAccountSkillSync } from "../ai/claudeAccountSkillSync";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
-import { withImportedTurnBoundaries } from "../../../shared/importedTurnBoundaries";
+import { restsOnRecoveredHistory, withImportedTurnBoundaries, withRecoveredHistoryEnd } from "../../../shared/importedTurnBoundaries";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
@@ -63651,6 +63651,18 @@ export function createAgentChatService(args: {
       delete managed.session.launchedBySessionId;
     }
     persistChatState(managed);
+    if (
+      managed.session.spawnKind === "subagent"
+      && sessionIdentityKeyNow(nextParent) === "cto"
+      && restsOnRecoveredHistory(mergeEnvelopeStreams(readTranscriptEnvelopes(managed), eventHistoryBySession.get(childId) ?? []))
+    ) {
+      // A recovered chat has no news. Without this the CTO's stall check would
+      // wake it for a child that rests and never reported.
+      ctoKitFor(ctoKitKeyOfCtoSession(nextParent))?.host.noteChildReportDelivered({
+        ctoSessionId: nextParent,
+        childSessionId: childId,
+      });
+    }
     emitTransientChatEnvelope(childId, {
       type: "session_meta_updated",
       orchestrationParentSessionId: managed.session.orchestrationParentSessionId ?? null,
@@ -73752,6 +73764,20 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * A recovered child is a subagent only where Work files it under its parent:
+   * a chat in the same lane. Under a terminal or a chat in another lane it is
+   * a `peer`, which keeps its own row, never reports, and outlives the parent.
+   * So is a chat on a free model, which cannot report.
+   */
+  const recoveredChildSpawnKind = (childSessionId: string, parentSessionId: string): AgentChatSpawnKind => {
+    const child = ensureManagedSession(childSessionId).session;
+    const parent = sessionService.get(parentSessionId);
+    return parent && isChatToolType(parent.toolType) && parent.laneId === child.laneId && !isAdeFreeModelId(child.modelId)
+      ? "subagent"
+      : "peer";
+  };
+
+  /**
    * Import a session DAEX itself ran whose chat is gone (the external
    * sessions service found it and proved its parent). Not a chat action: the
    * source names a file, so only that service may call it.
@@ -73773,13 +73799,17 @@ export function createAgentChatService(args: {
       laneId: args.laneId,
     });
     const result = await importExternalChatSessionWithOptions(args, undefined, {
-      recovery: { envelopes: history.events, replay: source.replay },
+      recovery: { envelopes: withRecoveredHistoryEnd(history.events), replay: source.replay },
     });
     if (parentSessionId) {
       try {
-        // A finished subagent: linked for the person, but it does not report
-        // to the parent or wake it, and a delete of the parent keeps it.
-        setParent({ sessionId: result.chatSessionId, parentSessionId, spawnKind: "peer" });
+        // The link is made after the old turns are written, so none of them is
+        // reported: the parent hears from the next turn on.
+        setParent({
+          sessionId: result.chatSessionId,
+          parentSessionId,
+          spawnKind: recoveredChildSpawnKind(result.chatSessionId, parentSessionId),
+        });
       } catch (error) {
         await deleteSession({ sessionId: result.chatSessionId }).catch((cleanupError) => {
           logger.warn("agent_chat.external_import_cleanup_failed", {

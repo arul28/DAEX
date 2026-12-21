@@ -44427,6 +44427,7 @@ function formatExternalSessions(value: unknown): string {
               ? "not whole: a notice in the chat says what is left out"
               : recovery.partial === "shortened" ? "every record, but very long ones show only their start" : "whole"],
             ["parent chat", recovery.parentSessionId],
+            ["linked as", recovery.spawnKind],
           ] satisfies Array<[string, unknown]>
         : []),
     ]);

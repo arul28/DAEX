@@ -1556,6 +1556,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           restored: null,
           partial: null,
           parentSessionId: chatSummary.orchestrationParentSessionId ?? null,
+          spawnKind: chatSummary.orchestrationParentSessionId ? chatSummary.spawnKind ?? null : null,
         },
       };
     }
@@ -1605,6 +1606,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         .find((session) => session.id === parentChatSessionId)?.laneId ?? null;
       if (enforceLaneScopeCwd && parentLaneId !== laneId) {
         throw new Error("The chat of this subagent's parent is in another lane, so this lane cannot link to it.");
+      }
+      // An agent may not give the CTO or a scout a child; `chat.setParent` refuses it too.
+      if (enforceLaneScopeCwd && (await importer.getSessionSummary?.(parentChatSessionId))?.identityKey) {
+        throw new Error(`The parent of this subagent is a ${BRAND.NAME} scout. Recover it from your own terminal.`);
       }
       const homeLaneId = summary.home?.kind === "lane" ? summary.home.laneId : null;
       if (homeLaneId && laneId !== homeLaneId && laneId !== parentLaneId) {
@@ -1660,6 +1665,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         restored: history ? "history" : "session",
         partial: result.historyPartial,
         parentSessionId: parentChatSessionId,
+        spawnKind: parentChatSessionId ? result.chatSummary.spawnKind ?? null : null,
       },
     };
   };
