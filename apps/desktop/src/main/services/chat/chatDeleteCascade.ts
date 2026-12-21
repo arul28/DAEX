@@ -48,26 +48,17 @@ export function createChatDeleteCascade(deps: ChatDeleteCascadeDeps) {
   const goingWithParent = new Set<string>();
   const underWay = new Map<string, Promise<AgentChatDeleteResult>>();
 
-  const subagentIdsOf = (parentSessionId: string): string[] =>
-    [...new Set(deps.candidatesOf(parentSessionId))].filter((id) => {
-      if (id === parentSessionId) return false;
-      const lineage = deps.lineageOf(id);
-      return lineage?.spawnKind === "subagent"
-        && lineage.orchestrationParentSessionId?.trim() === parentSessionId
-        && !deps.isWorkOfItsOwn(id);
-    });
-
-  /** Every subagent below the chat, by level: its own first, then theirs. */
-  const levelsBelow = (rootSessionId: string): string[][] => {
-    deps.indexLineage();
-    const seen = new Set([rootSessionId]);
-    const levels: string[][] = [];
-    for (let level = [rootSessionId]; level.length;) {
-      level = level.flatMap(subagentIdsOf).filter((id) => !seen.has(id) && Boolean(seen.add(id)));
-      if (level.length) levels.push(level);
-    }
-    return levels;
+  /** Whether the chat is still this parent's subagent: read again before each delete, since a person may take it over meanwhile. */
+  const isSubagentOf = (id: string, parentSessionId: string): boolean => {
+    if (id === parentSessionId) return false;
+    const lineage = deps.lineageOf(id);
+    return lineage?.spawnKind === "subagent"
+      && lineage.orchestrationParentSessionId?.trim() === parentSessionId
+      && !deps.isWorkOfItsOwn(id);
   };
+
+  const subagentIdsOf = (parentSessionId: string): string[] =>
+    [...new Set(deps.candidatesOf(parentSessionId))].filter((id) => isSubagentOf(id, parentSessionId));
 
   /** Deletes the one chat; a second request for it joins the first. */
   const deleteOnce = (args: AgentChatDeleteArgs): Promise<AgentChatDeleteResult> => {
@@ -82,41 +73,41 @@ export function createChatDeleteCascade(deps: ChatDeleteCascadeDeps) {
     return work;
   };
 
-  /**
-   * Deletes every subagent below the chat, deepest first, so what is left when
-   * one fails still has its parent. A failed one never stops the rest.
-   */
-  const deleteSubagentsBelow = async (rootSessionId: string): Promise<void> => {
-    const gone: string[] = [];
-    const tried = new Set<string>();
-    for (let pass = 0; pass < MAX_PASSES; pass += 1) {
-      const levels = levelsBelow(rootSessionId)
-        .map((level) => level.filter((id) => !tried.has(id)))
-        .filter((level) => level.length > 0);
-      if (!levels.length) break;
-      const ids = levels.flat();
-      for (const id of ids) {
-        tried.add(id);
-        goingWithParent.add(id);
-      }
-      try {
-        for (const level of levels.reverse()) {
-          await runWithConcurrency(level, SUBAGENTS_AT_ONCE, async (id) => {
-            deps.onSubagentGoing(id);
-            try {
-              await deleteOnce({ sessionId: id });
-              gone.push(id);
-            } catch (error) {
-              deps.logger.warn("agent_chat.subagent_delete_failed", { sessionId: id, rootSessionId, error: getErrorMessage(error) });
-            }
-          });
-        }
-      } finally {
-        for (const id of ids) goingWithParent.delete(id);
-      }
+  /** Stops a chat's own turn, so it neither starts more subagents nor reacts to the ones that go. */
+  const stopFirst = async (sessionId: string): Promise<void> => {
+    try {
+      await deps.awaitStep(sessionId, "stop_with_subagents", deps.stopTurn(sessionId));
+    } catch (error) {
+      deps.logger.warn("agent_chat.stop_before_delete_failed", { sessionId, error: getErrorMessage(error) });
     }
-    // Here, not in the caller: a delete that stopped waiting still gets to these.
-    if (gone.length) deps.deleteSubagentsElsewhere(gone);
+  };
+
+  /**
+   * Deletes every subagent below the chat. Each one stops, loses its own
+   * subagents, then goes, so what is left when one fails still has its parent.
+   * A failed one never stops the rest. `tried` also ends a cycle.
+   */
+  const deleteSubagentsBelow = async (parentSessionId: string, tried = new Set([parentSessionId])): Promise<void> => {
+    for (let pass = 0; pass < MAX_PASSES; pass += 1) {
+      const ids = subagentIdsOf(parentSessionId).filter((id) => !tried.has(id) && Boolean(tried.add(id)));
+      if (!ids.length) return;
+      await runWithConcurrency(ids, SUBAGENTS_AT_ONCE, async (id) => {
+        goingWithParent.add(id);
+        try {
+          deps.onSubagentGoing(id);
+          await stopFirst(id);
+          await deleteSubagentsBelow(id, tried);
+          if (!isSubagentOf(id, parentSessionId)) return;
+          await deleteOnce({ sessionId: id });
+          // Here, not in the caller: a delete that stopped waiting still gets to these.
+          deps.deleteSubagentsElsewhere([id]);
+        } catch (error) {
+          deps.logger.warn("agent_chat.subagent_delete_failed", { sessionId: id, parentSessionId, error: getErrorMessage(error) });
+        } finally {
+          goingWithParent.delete(id);
+        }
+      });
+    }
   };
 
   return {
@@ -131,18 +122,18 @@ export function createChatDeleteCascade(deps: ChatDeleteCascadeDeps) {
      */
     deleteSession: async (args: AgentChatDeleteArgs): Promise<AgentChatDeleteResult> => {
       const id = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
+      const expectedParent = args?.onlyIfSubagentOf?.trim();
+      const released = (): boolean => Boolean(expectedParent) && !isSubagentOf(id, expectedParent!);
+      if (released()) return { recoverable: false };
       if (!id || args.keepSubagents || !deps.exists(id) || deps.isWorkOfItsOwn(id)) return await deleteOnce(args);
-      try {
-        // Its own turn stops first, so it neither starts more nor reacts to the ones that go.
-        if (subagentIdsOf(id).length > 0) await deps.awaitStep(id, "stop_with_subagents", deps.stopTurn(id));
-      } catch (error) {
-        deps.logger.warn("agent_chat.stop_before_delete_failed", { sessionId: id, error: getErrorMessage(error) });
-      }
+      deps.indexLineage();
+      if (subagentIdsOf(id).length > 0) await stopFirst(id);
       try {
         await deps.awaitStep(id, "subagents", deleteSubagentsBelow(id), SUBAGENTS_TIMEOUT_MS);
       } catch (error) {
         deps.logger.warn("agent_chat.subagents_delete_failed", { sessionId: id, error: getErrorMessage(error) });
       }
+      if (released()) return { recoverable: false };
       const result = await deleteOnce(args);
       deps.deleteSubagentsElsewhere([id]);
       return result;
@@ -150,6 +141,7 @@ export function createChatDeleteCascade(deps: ChatDeleteCascadeDeps) {
 
     /** Subagents here of chats deleted in another project of this machine. */
     deleteSubagentsOfDeletedParents: async (parentSessionIds: readonly string[]): Promise<void> => {
+      deps.indexLineage();
       for (const id of parentSessionIds) {
         if (!deps.exists(id)) await deleteSubagentsBelow(id);
       }

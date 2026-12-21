@@ -89,6 +89,35 @@ const notMedia = (file: string): CliUsageError => refuse(
   `${file} is not a picture or video DAEX can file. From outside the workspace only images and videos can be attached (PNG, JPEG, WebP, GIF, HEIC, AVIF, MP4, MOV, WebM), and the file's contents decide, not its name. Move a log or other file into your lane worktree to attach it.`,
 );
 
+/**
+ * On Windows a folder link can lead to a network share, and only looking
+ * through it signs in to that server. So each part of the path is read as a
+ * link, top down, before anything follows it.
+ */
+function leadsToNetworkShare(folder: string): boolean {
+  if (process.platform !== "win32") return false;
+  let pending = path.resolve(folder);
+  for (let hops = 0; hops < 40; hops += 1) {
+    if (/^[\\/]{2}(?![?.][\\/][a-z]:)/i.test(pending)) return true;
+    const root = path.parse(pending).root;
+    const parts = pending.slice(root.length).split(/[\\/]+/).filter(Boolean);
+    let at = root;
+    let next: string | null = null;
+    for (const [index, part] of parts.entries()) {
+      const entry = path.join(at, part);
+      if (fs.lstatSync(entry).isSymbolicLink()) {
+        const target = fs.readlinkSync(entry);
+        next = path.resolve(at, target, ...parts.slice(index + 1));
+        break;
+      }
+      at = entry;
+    }
+    if (next == null) return false;
+    pending = next;
+  }
+  return true;
+}
+
 /** The folders the brain imports from itself: a file there is attached where it is. */
 function workspaceRoots(roots: { projectRoot: string; workspaceRoot: string }): string[] {
   return [
@@ -122,6 +151,13 @@ export function importExternalProofMedia(
   }
   let parent: string;
   let before: fs.Stats;
+  let onNetwork: boolean;
+  try {
+    onNetwork = leadsToNetworkShare(path.dirname(file));
+  } catch {
+    throw refuse(`No file at ${file}.`);
+  }
+  if (onNetwork) throw refuse(`${file} is on a network share. Copy it to a local folder first.`);
   try {
     // The folder's own links are resolved (`/tmp` and `/var` are links on a
     // Mac); both spellings are checked below. The file itself may not be one.

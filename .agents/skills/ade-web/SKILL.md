@@ -81,9 +81,10 @@ Wait for `ready` in the log, then open `http://localhost:<port>/work` (the port
 is in `.ade/cache/ade-web-vite.port`). Mock
 switches go in the URL (for example `?mockCloud=free`; see `browserMockCloud.ts`).
 
-To open straight on one chat, add its id: `/work?sessionId=<id>`. The demo data
-has `mock-session-claude-1` and `mock-session-codex-1`; with a real snapshot (step
-3), use a session id from it. An id the data does not have opens the plain Work tab.
+To open straight on one chat, add its id: `/work?sessionId=<id>`. Take the id from
+the snapshot of step 3 (its `sessions`). Without a snapshot, the built-in fallback
+data has `mock-session-claude-1` and `mock-session-codex-1`. An id the data does
+not have opens the plain Work tab.
 
 ### 5. Open in the DAEX browser (optional)
 
@@ -91,7 +92,7 @@ Load the page out of sight, wait until it is ready, then show the tab. A tab
 shown first is a blank page for as long as Vite compiles:
 
 ```bash
-daex browser open "http://localhost:<port>/work?sessionId=mock-session-claude-1" --new-tab --no-panel --text   # prints the tab id
+daex browser open "http://localhost:<port>/work?sessionId=<id>" --new-tab --background --no-panel --text   # prints the tab id
 daex browser wait --tab <tab-id> --load-state network-idle --text
 daex browser switch --tab <tab-id> --text
 daex browser panel --text

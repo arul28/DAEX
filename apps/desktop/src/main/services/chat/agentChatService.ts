@@ -69605,7 +69605,7 @@ export function createAgentChatService(args: {
         branchRef,
         headSha,
         originUrl,
-        ...(sourceWorkGroup ? { workGroup: sourceWorkGroup } : {}),
+        workGroup: sourceWorkGroup ?? null,
         ...(managed.session.orchestrationParentSessionId?.trim()
           ? {
             orchestrationParentSessionId: managed.session.orchestrationParentSessionId.trim(),
@@ -70039,7 +70039,7 @@ export function createAgentChatService(args: {
         branchRef,
         headSha,
         originUrl,
-        ...(row.workGroup ? { workGroup: row.workGroup } : {}),
+        workGroup: row.workGroup ?? null,
         ...(parentId ? { orchestrationParentSessionId: parentId, spawnKind: metadata?.spawnKind ?? "subagent" } : {}),
       },
       sourceLane: batchMove?.sourceLane ?? { laneId: lane.id, parentLaneId: null, name: sourceLaneName },
@@ -71345,7 +71345,11 @@ export function createAgentChatService(args: {
       // owed: chats here that reported to that copy report here, and the
       // machine it left forwards the rest (its own children, and reports
       // other machines still send it), as after any move. Its PR watches and
-      // held messages come home with it.
+      // held messages come home with it. So does the Workstream Group it was
+      // last in, or that it left its group; an older source says neither.
+      if (capsule.source.workGroup !== undefined) {
+        sessionService.setWorkGroup(returned.session.id, normalizeSessionWorkGroup(capsule.source.workGroup));
+      }
       const finished = await finishCrossMachineArrival(
         capsule,
         returned.session.id,

@@ -3148,13 +3148,22 @@ export const SessionListPane = React.memo(function SessionListPane({
     const isHeaderlessRoster = (
       roster: readonly TerminalSessionSummary[],
       excluded: ReadonlySet<string>,
-    ): boolean => countLaneOwnRows(roster, excluded) === 1;
+      isQuiet: (sessionId: string) => boolean,
+    ): boolean => {
+      if (countLaneOwnRows(roster, excluded) !== 1) return false;
+      // Its one own row is snoozed or settled while a grouped chat keeps the
+      // lane live: only the header's quiet tail keeps that row put away.
+      const own = roster.find((session) => !session.workGroup && !excluded.has(session.id));
+      return !own || !isQuiet(own.id)
+        || roster.every((session) => !session.workGroup || isQuiet(session.id));
+    };
     for (const lane of orderedLanes) {
       if (workPinnedLaneIdSet.has(lane.id)) continue;
       if ((unfilteredHandoffCountByLaneId.get(lane.id) ?? 0) > 0) continue;
       if (isHeaderlessRoster(
         unfilteredSessionsByLane.get(lane.id) ?? [],
         unfilteredNesting.excludedTopLevelIds,
+        (sessionId) => unfilteredQuietIdSet.has(sessionId),
       )) ids.add(lane.id);
     }
     // `foreignRows`, NOT `visibleForeignRows`: the latter is already search- and
@@ -3180,13 +3189,17 @@ export const SessionListPane = React.memo(function SessionListPane({
       if ((unfilteredHandoffCountByLaneId.get(compositeLaneId) ?? 0) > 0) continue;
       const nesting = unfilteredForeignNestingByCompositeId.get(compositeLaneId);
       if (!nesting) continue;
-      if (isHeaderlessRoster(row.sessions, nesting.excludedTopLevelIds)) ids.add(compositeLaneId);
+      const { active } = partitionQuietSessions(row.sessions, filingBucketsForForeignSessions(row.sessions));
+      const liveIds = new Set(active.map((session) => session.id));
+      if (isHeaderlessRoster(row.sessions, nesting.excludedTopLevelIds, (sessionId) => !liveIds.has(sessionId))) ids.add(compositeLaneId);
     }
     return ids;
   }, [
     orderedLanes,
     foreignRows,
+    filingBucketsForForeignSessions,
     unfilteredHandoffCountByLaneId,
+    unfilteredQuietIdSet,
     unfilteredSessionsByLane,
     workLaneSortMode,
     workPinnedLaneIdSet,

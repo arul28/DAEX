@@ -168,6 +168,17 @@ type GeminiVoiceSession = {
   endReason: AgentChatVoiceEndReason | null;
 };
 
+/** A written message with its review comments. Scrubbed whole and then cut: a cut secret no longer looks like one. */
+function scrubbedUserMessage(
+  message: { text?: string | null; displayText?: string | null },
+  scrub: (raw: string, maxChars: number) => string,
+  maxChars: number,
+): string {
+  const whole = (value: string | null | undefined): string | null =>
+    value == null ? null : scrub(value, Number.POSITIVE_INFINITY);
+  return userMessageTextWithReview({ text: whole(message.text), displayText: whole(message.displayText) }, maxChars);
+}
+
 export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
   deps: GeminiVoiceSessionDeps<TChat>,
 ) {
@@ -317,10 +328,9 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       rawThread = chat.recentConversationEntries
         .map((entry) => ({
           role: entry.role,
-          text: scrubVoiceFileContent(
-            entry.role === "user" ? userMessageTextWithReview(entry, HISTORY_ENTRY_CHARS) : entry.text.trim(),
-            HISTORY_ENTRY_CHARS,
-          ).trim(),
+          text: (entry.role === "user"
+            ? scrubbedUserMessage(entry, scrubVoiceFileContent, HISTORY_ENTRY_CHARS)
+            : scrubVoiceFileContent(entry.text.trim(), HISTORY_ENTRY_CHARS)).trim(),
         }))
         .filter((entry) => entry.text.length > 0);
     }
@@ -742,8 +752,7 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
   ): void => {
     if (event.metadata?.voiceInput?.realtimeSessionId === session.token) return;
     if (event.deliveryState === "failed" || event.deliveryState === "unprocessed") return;
-    const written = userMessageTextWithReview(event, MAX_UNFOLLOWED_RELAY_CHARS).trim();
-    if (!written) return;
+    const written = scrubbedUserMessage(event, scrubVoiceFileContent, MAX_UNFOLLOWED_RELAY_CHARS);
     const cleaned = scrubVoiceTraceText(written, MAX_UNFOLLOWED_RELAY_CHARS);
     if (!cleaned) return;
 

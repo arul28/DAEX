@@ -380,6 +380,17 @@ function cutReviewBlock(text: string): string | null {
   return start.includes('<comment n="1"') ? `${start}\n${THREAD_REVIEW_CLOSE}` : null;
 }
 
+/** `clip`, with its ellipsis inside `max`. */
+const clipWithin = (value: string, max: number): string =>
+  value.length <= max ? value : max > 0 ? clip(value, max - 1) : "";
+
+/** The block in at most `max` characters, still closed, or null when that leaves nothing. */
+function reviewBlockWithin(block: string, max: number): string | null {
+  if (block.length <= max) return block;
+  const inner = max - THREAD_REVIEW_CLOSE.length - 1;
+  return inner > THREAD_REVIEW_OPEN.length ? `${clipWithin(block, inner)}\n${THREAD_REVIEW_CLOSE}` : null;
+}
+
 /**
  * What the person sent, for a model or a reader that has no comment cards: the
  * words they typed, under the review comments that went with them. Nothing
@@ -395,10 +406,8 @@ export function userMessageTextWithReview(
   const text = message.text ?? "";
   const typed = unwrapCtoMidTaskText(message.displayText ?? "");
   const block = message.displayText == null ? null : sentReviewBlock(text) ?? cutReviewBlock(text);
-  if (!block || sentReviewBlock(typed)) return clip(typed.trim() ? typed : unwrapCtoMidTaskText(text), maxChars);
-  const room = maxChars - typed.length - 2;
-  if (room <= 0) return clip(typed, maxChars);
-  return prependThreadReview(typed, clip(block, room));
+  if (!block || sentReviewBlock(typed)) return clipWithin(typed.trim() ? typed : unwrapCtoMidTaskText(text), maxChars);
+  return clipWithin(prependThreadReview(typed, reviewBlockWithin(block, maxChars - typed.length - 2)), maxChars);
 }
 
 /**

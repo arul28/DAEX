@@ -1034,7 +1034,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
         "patch_too_large",
         `The uncommitted changes are over ${REMOTE_WORK_MAX_PATCH_BYTES / (1024 * 1024)} MiB. Commit and push them, then run the command again, `
         + "or pass --no-code (for commands that do not need repo files) or --code as-is to reuse the copy without syncing. "
-        + "Or carry them over yourself: tar the changed files, copy the bundle with daex files push --machine <name> (up to 256 MiB per file), and unpack it there with --code as-is.",
+        + "Or carry them over yourself: check out the same commit there, tar the changed files, copy the bundle with daex files push --machine <name> (up to 256 MiB per file), then unpack it and delete the files you deleted, with --code as-is.",
       );
     }
     return await withLock(owner, async () => {

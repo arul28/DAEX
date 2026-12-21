@@ -1201,23 +1201,26 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const scope = isRecord(located) && isRecord(located.scope) ? located.scope : null;
     if (scope?.kind !== "project" || typeof scope.projectId !== "string") return;
     const selector = scope.projectId;
-    const act = async (action: string) => remoteActionResult(await callRemote({
+    const act = async (action: string, extra: Record<string, string> = {}) => remoteActionResult(await callRemote({
       machineKey,
       scope: { kind: "project", selector },
       method: "ade/actions/call",
-      params: { name: "run_ade_action", arguments: { domain: "chat", action, args: { sessionId } } },
+      params: { name: "run_ade_action", arguments: { domain: "chat", action, args: { sessionId, ...extra } } },
       callerChatSessionId: parentChatSessionId,
     }));
     const summary = await act("getSessionSummary");
     const parent = typeof summary?.orchestrationParentSessionId === "string" ? summary.orchestrationParentSessionId : null;
-    if (summary?.spawnKind !== "subagent" || parseForeignCallerSessionId(parent)?.chatSessionId !== parentChatSessionId) return;
-    await act("deleteSession");
+    if (!parent || summary?.spawnKind !== "subagent" || parseForeignCallerSessionId(parent)?.chatSessionId !== parentChatSessionId) return;
+    // Checked there again with the delete: it may be taken over in between.
+    await act("deleteSession", { onlyIfSubagentOf: parent });
     logger?.info("cross_scope_chats.remote_subagent_deleted", { machineKey, childSessionId: sessionId, parentChatSessionId });
   };
 
   const router: ExternalParentRouter = {
     deleteSubagentsElsewhere(parentSessionIds) {
       const parents = new Set(parentSessionIds);
+      // Another brain on this home may have recorded a child since this one read the file.
+      mergeChildrenFromDisk();
       const remote = remoteChildren.filter((entry) => parents.has(entry.parentChatSessionId));
       const warn = (step: string) => (error: unknown): void => {
         logger?.warn("cross_scope_chats.subagent_delete_failed", { step, parentSessionIds: [...parents], error: errorMessage(error) });
