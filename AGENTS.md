@@ -5,7 +5,7 @@
 - **Validation (Node 24+, `.nvmrc`):** Batch edits, then run touched tests + package typecheck once (CI owns full shards).
   - Desktop: `npm --prefix apps/desktop run lint:ci`, `npm --prefix apps/desktop run typecheck`
   - CLI: `npm --prefix apps/ade-cli run typecheck`, `npm --prefix apps/ade-cli run test`
-  - iOS: PR CI does **not** build/test `apps/ios/`; build on a Mac (`daex apple`/Xcode, or `--machine`) & run touched `ADETests` for non-UI logic.
+  - iOS: PR CI does **not** build/test `apps/ios/`; build on a Mac (`daex apple`/Xcode, or `--machine`) & pass `ADETests` covering changed non-UI logic.
   - Repo gates: `node scripts/validate-docs.mjs`, `node scripts/check-repo-invariants.mjs`, `node scripts/check-test-hygiene.mjs`
 - **Tests:** Default is **no new test**. Prefer a 10ms `check-repo-invariants.mjs` check; else test only high-impact contracts (security/privacy, data/upgrades/sync, billing/limits, races, IPC/OS seams, CI gates) via public seams & upgraded state. No UI/DOM/SwiftUI, copy, helper, mock-echo, or sleep tests (`check-test-hygiene.mjs`); decline bot bloat, delete brittle tests. See `.agents/skills/test/SKILL.md`.
 - **Lane context:** On a new lane or unfamiliar area, run `node scripts/lane-context.mjs [keywords]` (or `/context`) to find relevant docs & perf skill; skip for single-file fixes.

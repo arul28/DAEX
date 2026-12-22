@@ -236,12 +236,14 @@ install), as a short concrete list in the blocked summary.
 compile, build, or run `ADETests` for `apps/ios/` (only `ios-testflight.yml`
 archives asynchronously after desktop betas). Never treat green GitHub PR CI as
 iOS verification. Whenever the branch diff touches `apps/ios/`, require a
-passing Xcode build on a Mac (locally or via `--machine` on an online Mac) plus
-touched `ADETests` for non-UI logic (`Models/`, `Services/`, sync, auth,
-decoding) and simulator screenshots for changed screens — bound to the exact
-pushed head (re-run if `/ship` mutates `apps/ios/`). If no Mac is available to
-compile/test `apps/ios/` edits, stop with `blocked` rather than landing
-uncompiled Swift.
+passing Xcode build on a Mac (locally or via `--machine` on an online Mac),
+passing `ADETests` suites covering any changed non-UI logic (`Models/`,
+`Services/`, sync, auth, decoding — falling back to full `ADETests` when no
+narrower suite can be identified), and simulator screenshots for changed
+screens — bound to the exact pushed head (re-run if `/ship` mutates
+`apps/ios/`). If no Mac is available to compile/test `apps/ios/` edits or any
+required `ADETests` suite fails, stop with `blocked` rather than landing
+uncompiled or failing Swift.
 
 **Demo proof gate.** Before the merge, ask: would this change make a good
 demo? A new feature or a visible improvement someone would want to see in
