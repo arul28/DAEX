@@ -1179,6 +1179,20 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
   return errors;
 }
 
+/** Project surfaces must inherit the theme, including the light and named palettes. */
+export function checkProjectFlowNoRawHex(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const file of ["projectFlow.css", "PublishToGitHubDialog.css"]) {
+    const rel = `apps/desktop/src/renderer/components/projects/${file}`;
+    const lines = fs.readFileSync(path.join(root, rel), "utf8").split(/\r?\n/);
+    lines.forEach((line, index) => {
+      const hex = line.match(/#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})\b/i);
+      if (hex) errors.push(`${rel}:${index + 1}: replace ${hex[0]} with a theme or sky token.`);
+    });
+  }
+  return errors;
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -1192,6 +1206,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
     ...checkLightPlaceholderList(root),
+    ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),
     ...checkSyncFileBlobFields(root),

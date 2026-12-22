@@ -25,14 +25,16 @@ means something: a status, a brand, a limit. Every number is real.
    `--kit-track`). Colour appears only for status (ok, warn, crit), for brands
    (a provider's colour and logo, GitHub's PR states) and for the accent on the
    one thing that is selected. A grey meter that turns amber says more than a
-   rainbow of meters.
+   rainbow of meters. The horizon is the one decorative colour. Use it once
+   per window.
 4. **Show it, don't abbreviate it.** Use logos, avatars, state icons and full
    names. No two-letter machine chips, no `wk`/`5h` shorthand, no initials in a
    circle where a real name or picture fits. When a list is long, collapse it
    into one quiet chip ("3 machines") with a menu, not a row of tokens.
 5. **Fit the window.** A dashboard does not scroll. It adapts: container queries
    drop the least important card or row as the window shrinks. Settings pages
-   do scroll, as one calm column.
+   do scroll, as one calm column. A dialog keeps its height and top edge when
+   its content changes.
 6. **Real data only.** Every number on screen comes from a real source. A
    metric whose source is unreliable is removed, not faked or estimated. Mock
    data lives in `browserMock.ts`, never in a component.
@@ -104,8 +106,9 @@ Code: `apps/desktop/src/renderer/scene/`, styles in `styles/scene.css`.
 - **Modes.** `plain` (the theme's flat background: no picture, no mesh),
   `gradient` (the theme's animated mesh), `image` (one picture) or `shuffle` (a
   picture from the library, changed on launch, wake, hourly or daily). The
-  desktop default is `shuffle` with no texture and a 30% veil; the hosted web
-  client defaults to `plain`, chosen at read time and never persisted.
+  desktop default is `image` with `ade:twilight-sky`. Shuffle is a choice in
+  Settings. The hosted web client stores `plain` as its default and draws the
+  CSS twilight on Home (see Twilight).
   Bumping `SCENE_DEFAULTS_REVISION` in `scenePreferences.ts` puts every user
   back on the default once, whatever they had picked; use it only for a
   deliberate product reset.
@@ -162,6 +165,63 @@ Choosing pictures to bundle: 3840×2400 for ordinary screens and 5120×1440 for
 for 16:10 pictures. A calm area where the cards will sit, no text or watermarks, and the right orientation in the
 pixels themselves (check with `sips -g pixelWidth -g pixelHeight`; EXIF rotation
 is not honoured everywhere).
+
+## Twilight: DAEX's atmosphere
+
+The signature picture, `twilight-sky`, frames a clear centre with midnight
+indigo and clouds on both sides, above a rose and gold horizon.
+
+- **Stage.** Keep content in the clear centre column. Anchor the picture at
+  `50% 100%` so a crop keeps the horizon visible. Keep cards off that line.
+- **Glass.** Blur the dialog panel once over a picture. The overlay only
+  tints. With no picture, the panel has no blur.
+- **Horizon.** Soft light falls from the top of a panel. Mix `--sky-dusk`,
+  `--sky-rose` and `--sky-gold` with `--color-accent` so the sky follows the
+  theme. Light themes get dawn, with just rose and gold on brighter glass.
+- **Strength.** Use 55% over a picture, which already supplies colour, and
+  100% without one. A sleeping computer gets 25%.
+- **Where.** Use Twilight on first run, Home, sign-in and project dialogs.
+  Keep Settings rows, Work panes, lists and toasts clear. Drawn stars, moons,
+  clouds, cities and moving borders belong exclusively to DAEX Cloud.
+
+On the hosted web client, Home owns the sky layer. Leave the scene preference
+alone. The headline and an editable composer lead the first paint.
+
+| Place | Atmosphere | Image cost |
+| --- | --- | --- |
+| First paint with no projects | Static `.ade-twilight` CSS sky | None |
+| Same page after idle | Fade in `scenes/1920/twilight-sky.webp` over 600ms | One picture only at 1024px or wider with data saving off |
+| Home with projects | Static CSS sky | None |
+| Project dialogs | Horizon light without blur | None |
+| Other pages | Plain | None |
+
+## Tactile craft
+
+Key entry surfaces (Add a project, Publish to GitHub, first-run Home) pair the
+twilight atmosphere with sculpted physical-digital objects instead of flat form
+wireframes. Every token derives from the active theme, with zero raw hex values.
+
+1. **One light, from above.** Raised objects carry a 1px top specular catch
+   (`--craft-specular`), a hairline border, and one soft shadow. In light themes
+   the specular catch mixes from `--color-card` rather than foreground ink.
+2. **Three depths only.** Recessed (`--craft-recessed` stages and inputs),
+   resting (cards), and raised (`--craft-raised` thumbs, miniatures, and primary
+   CTAs). Never stack a raised object inside another raised object.
+3. **Objects explain state.** A miniature represents a real noun (a folder, a
+   repository, a computer, a handoff flow). If removing it loses no information,
+   omit it.
+4. **Sky is the only atmosphere.** Ambient tint comes from `--sky-dusk`,
+   `--sky-rose`, and `--sky-gold`. The accent marks selection and the one filled
+   CTA per screen; `--kit-ok` marks confirmed success only.
+5. **Motion answers an action, then stops.** Animate only `transform` and
+   `opacity`. Run no loops at idle (active publishing is the one permitted
+   progress pulse). Reduced motion shows the final state immediately.
+
+Shared constants: radii `24px` modal, `18px` stage, `12px` tile, `999px` pill
+(inner radius equals outer minus padding); spring transitions with no visible
+overshoot (`160ms` fades, `260ms` moves); and at most one `backdrop-filter` per
+screen (miniatures render depth with layered gradients and specular rims, never
+nested blur).
 
 ## Layout
 

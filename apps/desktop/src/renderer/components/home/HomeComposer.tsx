@@ -383,6 +383,8 @@ export default function HomeComposer({
   destinationsError = null,
   onRetryDestinations,
   autoFocus = false,
+  firstPrompt = false,
+  onReady,
   className,
 }: {
   groups: HomeProjectPickerGroups;
@@ -410,6 +412,8 @@ export default function HomeComposer({
   destinationsError?: string | null;
   onRetryDestinations?: () => void;
   autoFocus?: boolean;
+  firstPrompt?: boolean;
+  onReady?: (ready: boolean) => void;
   className?: string;
 }) {
   const navigate = useNavigate();
@@ -440,6 +444,11 @@ export default function HomeComposer({
   // Send pressed with nowhere to send: one line above the box, gone once a destination is picked.
   const [sendHint, setSendHint] = useState<string | null>(null);
   const [queuedSendWhileHydrating, setQueuedSendWhileHydrating] = useState(false);
+  useEffect(() => {
+    onReady?.(true);
+    return () => onReady?.(false);
+  }, [onReady]);
+
   const [focusRequest, setFocusRequest] = useState(() => (autoFocus ? 1 : 0));
   const [aiStatusEntry, setAiStatusEntry] = useState<{ scopeKey: string; status: AiSettingsStatus } | null>(null);
   // The destination whose model status could not be read after every try.
@@ -887,13 +896,15 @@ export default function HomeComposer({
     }
   }, [destinationsError, destinationsLoading, queuedSendWhileHydrating, selected]);
 
-  const placeholder = selected == null
-    ? `${homePickerPlaceholder({ webMode, hasOwnComputer })}, then ask anything`
-    : selected.kind === "personal"
-      ? "Ask anything"
-      : selected.kind === "new"
-        ? (selected.name.trim() ? `Ask anything about ${selected.name.trim()}` : "What do you want to build?")
-        : `Ask anything about ${selected.displayName}`;
+  const placeholder = firstPrompt && (!selected || (selected.kind === "new" && !selected.name.trim()))
+    ? "Describe your idea..."
+    : selected == null
+      ? `${homePickerPlaceholder({ webMode, hasOwnComputer })}, then ask anything`
+      : selected.kind === "personal"
+        ? "Ask anything"
+        : selected.kind === "new"
+          ? (selected.name.trim() ? `Ask anything about ${selected.name.trim()}` : "What do you want to build?")
+          : `Ask anything about ${selected.displayName}`;
 
   // Run on: the project's computers, then DAEX Cloud, always listed (as in
   // Work). A projectless chat runs on the person's own computer, so DAEX

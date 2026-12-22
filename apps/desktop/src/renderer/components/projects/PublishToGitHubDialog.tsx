@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowSquareOut,
+  Check,
   CheckCircle,
+  Copy,
   GithubLogo,
   GlobeHemisphereWest,
   Key,
   LockSimple,
+  SpinnerGap,
 } from "@phosphor-icons/react";
 import type { PublishProjectResult } from "../../../shared/types";
 import { extractCodeFromMessage, parseCodedErrorMessage } from "../../lib/codedError";
@@ -14,10 +17,12 @@ import { extractError } from "../../lib/format";
 import { connectGithubForCloud } from "../../lib/githubConnect";
 import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus";
 import { useGithubConnectMode } from "../../lib/githubConnectMode";
+import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY } from "../../../shared/types";
 import { GITHUB_OWNER_NOT_FOUND_CODE } from "../../../shared/githubApiPath";
 import { Dialog, type DialogAction } from "../ui/dialog";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
+import { ProjectCraftStage } from "./ProjectCraftStage";
 import "./projectFlow.css";
 import "./PublishToGitHubDialog.css";
 import { useOnlineCopyPins } from "../../state/repositoryScope";
@@ -172,11 +177,14 @@ export function PublishToGitHubDialog({
   const [tokenError, setTokenError] = useState<TokenError | null>(null);
   const [storeUnreadable, setStoreUnreadable] = useState(false);
   const [credentialSource, setCredentialSource] = useState<PublishCredentialSource>("none");
+  const [copiedUrl, setCopiedUrl] = useState(false);
   const attemptedRef = useRef(false);
 
   const nameRef = useRef<HTMLInputElement | null>(null);
   const ownerRef = useRef<HTMLInputElement | null>(null);
   const tokenRef = useRef<HTMLInputElement | null>(null);
+  const doneButtonRef = useRef<HTMLButtonElement | null>(null);
+  const copyResetTimerRef = useRef<number | null>(null);
 
   // Reset all local state whenever the dialog opens.
   useEffect(() => {
@@ -196,6 +204,11 @@ export function PublishToGitHubDialog({
     setTokenError(null);
     setStoreUnreadable(false);
     setCredentialSource("none");
+    setCopiedUrl(false);
+    if (copyResetTimerRef.current != null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
     attemptedRef.current = false;
     if (!pinRef.current) return undefined;
     void window.ade.github.getStatus({ forceRefresh: false }, pinRef.current).then((status) => {
@@ -210,6 +223,10 @@ export function PublishToGitHubDialog({
     }).catch(() => {});
     return () => {
       cancelled = true;
+      if (copyResetTimerRef.current != null) {
+        window.clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
     };
   }, [open, defaultRepoName, pin?.key]);
 
@@ -381,6 +398,18 @@ export function PublishToGitHubDialog({
     onOpenChange(false);
   }, [onOpenChange]);
 
+  const handleCopyUrl = useCallback((url: string) => {
+    void copyTextToClipboard(url).then((ok) => {
+      if (!ok) return;
+      setCopiedUrl(true);
+      if (copyResetTimerRef.current != null) window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = window.setTimeout(() => {
+        setCopiedUrl(false);
+        copyResetTimerRef.current = null;
+      }, 2000);
+    });
+  }, []);
+
   const closeUnpublished = useCallback((next: boolean) => {
     if (!next && !success && (attemptedRef.current || connectMode)) {
       capturePublishToGithub({
@@ -406,7 +435,8 @@ export function PublishToGitHubDialog({
     const repoPrivate = success.isPrivate ?? publishedPrivate;
     return (
       <Dialog
-        panelClassName="ade-project-panel"
+        panelClassName="ade-project-panel ade-gh-publish-panel--success"
+        panelStyle={{ ["--hz" as string]: "1" }}
         material="none"
         open={open}
         onOpenChange={(next) => (next ? onOpenChange(true) : handleDone())}
@@ -416,27 +446,62 @@ export function PublishToGitHubDialog({
         tone="success"
         size="md"
         focusKey="success"
-        actions={[
-          { label: "Done", variant: "solid", onClick: handleDone, autoFocus: true },
-          {
-            label: "Open on GitHub",
-            variant: "secondary",
-            icon: <ArrowSquareOut size={12} />,
-            onClick: () => void window.ade.app.openExternal(success.htmlUrl),
-          },
-        ]}
+        initialFocusRef={doneButtonRef}
+        footer={
+          <div className="ade-project-actions ade-gh-publish-actions">
+            <button
+              ref={doneButtonRef}
+              type="button"
+              className="kit-btn ade-project-primary"
+              onClick={handleDone}
+            >
+              Done
+            </button>
+          </div>
+        }
       >
         <div className="ade-gh-publish-body">
-          <div className="kit-panel ade-gh-publish-repo">
-            <OwnerAvatar login={success.owner} size={32} />
-            <div className="ade-gh-publish-repo-text">
-              <span className="ade-gh-publish-repo-name">{success.fullName || success.htmlUrl}</span>
-              <span className="ade-gh-publish-repo-url">{success.htmlUrl}</span>
+          <ProjectCraftStage
+            mode="publish"
+            destination="github"
+            projectName={defaultRepoName || success.name || "Starter folder"}
+            ownerLogin={success.owner}
+            repoSlug={success.name || trimmedName}
+            isPrivate={repoPrivate}
+            status="success"
+          />
+          <div className="ade-gh-publish-repo">
+            <div className="ade-gh-publish-repo-top">
+              <OwnerAvatar login={success.owner} size={32} />
+              <div className="ade-gh-publish-repo-text">
+                <span className="ade-gh-publish-repo-name">{success.fullName || success.htmlUrl}</span>
+                <span className="ade-gh-publish-repo-url">{success.htmlUrl}</span>
+              </div>
+              <span className="kit-tag">
+                {repoPrivate ? <LockSimple size={10} weight="bold" /> : <GlobeHemisphereWest size={10} weight="bold" />}
+                {repoPrivate ? "Private" : "Public"}
+              </span>
             </div>
-            <span className="kit-tag">
-              {repoPrivate ? <LockSimple size={10} weight="bold" /> : <GlobeHemisphereWest size={10} weight="bold" />}
-              {repoPrivate ? "Private" : "Public"}
-            </span>
+            <div className="ade-gh-publish-repo-actions">
+              <button
+                type="button"
+                className="kit-btn"
+                data-size="sm"
+                onClick={() => handleCopyUrl(success.htmlUrl)}
+              >
+                {copiedUrl ? <Check size={12} weight="bold" aria-hidden /> : <Copy size={12} aria-hidden />}
+                {copiedUrl ? "Copied" : "Copy link"}
+              </button>
+              <button
+                type="button"
+                className="kit-btn"
+                data-size="sm"
+                onClick={() => void window.ade.app.openExternal(success.htmlUrl)}
+              >
+                <ArrowSquareOut size={12} aria-hidden />
+                Open on GitHub
+              </button>
+            </div>
           </div>
           {!pushed ? (
             <Banner
@@ -584,7 +649,7 @@ export function PublishToGitHubDialog({
                   className="kit-input ade-gh-publish-input"
                   type="password"
                   value={tokenDraft}
-                  placeholder="ghp_… or github_pat_…"
+                  placeholder="ghp_... or github_pat_..."
                   onChange={(event) => setTokenDraft(event.target.value)}
                   disabled={tokenSaving}
                   spellCheck={false}
@@ -620,6 +685,7 @@ export function PublishToGitHubDialog({
 
   const ownerInvalid = !ownerValidation.ok;
   const nameInvalid = !validation.ok && name.length > 0;
+  const repoInvalid = ownerInvalid || nameInvalid;
   return (
     <Dialog
       panelClassName="ade-project-panel"
@@ -633,17 +699,28 @@ export function PublishToGitHubDialog({
       focusKey="form"
       initialFocusRef={nameRef}
       dismissible={!pending}
-      actions={[
-        {
-          // A stable label keeps the button (keyed on it) in place; `busy` shows progress.
-          label: isPrivate ? "Publish to GitHub" : "Publish publicly",
-          variant: "solid",
-          onClick: () => void handleSubmit(),
-          disabled: !canSubmit && !pending,
-          busy: pending,
-        },
-        { label: "Cancel", variant: "secondary", onClick: () => closeUnpublished(false), disabled: pending },
-      ]}
+      footer={
+        <div className="ade-project-actions ade-gh-publish-actions">
+          <button
+            type="button"
+            className="kit-btn kit-btn-ghost"
+            disabled={pending}
+            onClick={() => closeUnpublished(false)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="kit-btn ade-project-primary"
+            disabled={!canSubmit && !pending}
+            aria-busy={pending}
+            onClick={() => void handleSubmit()}
+          >
+            {pending ? <SpinnerGap size={14} weight="bold" className="motion-safe:animate-spin" aria-hidden /> : null}
+            {isPrivate ? "Publish to GitHub" : "Publish publicly"}
+          </button>
+        </div>
+      }
     >
       <form
         className="ade-gh-publish-body"
@@ -652,33 +729,45 @@ export function PublishToGitHubDialog({
           void handleSubmit();
         }}
       >
+        <ProjectCraftStage
+          mode="publish"
+          destination="github"
+          projectName={defaultRepoName || trimmedName || "Starter folder"}
+          ownerLogin={trimmedOwner}
+          repoSlug={trimmedName}
+          isPrivate={isPrivate}
+          status={pending ? "publishing" : error ? "error" : "idle"}
+        />
         <div className="ade-gh-publish-field">
           <span className="ade-gh-publish-label" id="ade-gh-publish-repo-label">Repository</span>
-          <div className="ade-gh-publish-path" role="group" aria-labelledby="ade-gh-publish-repo-label">
-            <div className="kit-input ade-gh-publish-owner" aria-invalid={ownerInvalid}>
-              <OwnerAvatar login={trimmedOwner} />
-              <input
-                ref={ownerRef}
-                aria-label="Owner"
-                aria-invalid={ownerInvalid}
-                // The hint shows the name's error when only the name is wrong; not the owner's description then.
-                aria-describedby={ownerInvalid || !nameInvalid ? "ade-gh-publish-repo-hint" : undefined}
-                type="text"
-                value={owner}
-                placeholder="owner"
-                onChange={(event) => setOwner(event.target.value)}
-                disabled={pending}
-                spellCheck={false}
-                autoComplete="off"
-              />
-            </div>
+          <div
+            className="ade-gh-publish-joined"
+            data-invalid={repoInvalid ? "true" : undefined}
+            role="group"
+            aria-labelledby="ade-gh-publish-repo-label"
+          >
+            <OwnerAvatar login={trimmedOwner} size={24} />
+            <input
+              ref={ownerRef}
+              aria-label="Owner"
+              aria-invalid={ownerInvalid}
+              aria-describedby={ownerInvalid || !nameInvalid ? "ade-gh-publish-repo-hint" : undefined}
+              className="ade-gh-publish-joined-input ade-gh-publish-joined-owner"
+              type="text"
+              value={owner}
+              placeholder="owner"
+              onChange={(event) => setOwner(event.target.value)}
+              disabled={pending}
+              spellCheck={false}
+              autoComplete="off"
+            />
             <span className="ade-gh-publish-slash" aria-hidden>/</span>
             <input
               ref={nameRef}
               aria-label="Repository name"
               aria-invalid={nameInvalid}
               aria-describedby={nameInvalid && !ownerInvalid ? "ade-gh-publish-repo-hint" : undefined}
-              className="kit-input ade-gh-publish-input"
+              className="ade-gh-publish-joined-input ade-gh-publish-joined-name"
               type="text"
               value={name}
               placeholder="my-project"
@@ -688,7 +777,7 @@ export function PublishToGitHubDialog({
               autoComplete="off"
             />
           </div>
-          {ownerInvalid || nameInvalid ? (
+          {repoInvalid ? (
             <span className="ade-gh-publish-hint" id="ade-gh-publish-repo-hint" data-tone="crit" role="alert">
               {!ownerValidation.ok ? ownerValidation.reason : !validation.ok ? validation.reason : null}
             </span>
@@ -748,6 +837,11 @@ export function PublishToGitHubDialog({
                     <b>{option.label}</b>
                     <small>{option.detail}</small>
                   </span>
+                  {selected ? (
+                    <span className="ade-gh-publish-check" aria-hidden>
+                      <Check size={11} weight="bold" />
+                    </span>
+                  ) : null}
                 </button>
               );
             })}
@@ -812,7 +906,7 @@ export function PublishToGitHubDialog({
                   href: `https://github.com/new?name=${encodeURIComponent(trimmedName)}${trimmedOwner ? `&owner=${encodeURIComponent(trimmedOwner)}` : ""}&visibility=${isPrivate ? "private" : "public"}`,
                 },
                 {
-                  label: githubCliOnly ? "Use GitHub CLI" : "Use gh CLI · Paste a token",
+                  label: githubCliOnly ? "Use GitHub CLI" : "Use gh CLI or paste a token",
                   onClick: () => {
                     setError(null);
                     setConnectMode(true);

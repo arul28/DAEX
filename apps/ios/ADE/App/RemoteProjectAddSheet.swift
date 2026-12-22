@@ -64,14 +64,124 @@ private struct ProjectAddOutcome: Equatable {
   var accountNotice: String?
 }
 
+/// Static 180pt twilight sky gradient behind the transparent navigation bar.
+/// Uses MeshGradient on iOS 18+, LinearGradient fallback before that, and a
+/// solid fill when Reduce Transparency is enabled.
+private struct TwilightSkyHeader: View {
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+  var body: some View {
+    Group {
+      if reduceTransparency {
+        ADEColor.surfaceBackground
+      } else if colorScheme == .dark {
+        darkSky
+      } else {
+        lightDawn
+      }
+    }
+    .frame(height: 180)
+    .frame(maxWidth: .infinity)
+    .mask(
+      LinearGradient(
+        stops: [
+          .init(color: .white, location: 0.0),
+          .init(color: .white, location: 0.62),
+          .init(color: .clear, location: 1.0),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+      )
+    )
+    .ignoresSafeArea(edges: .top)
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+
+  @ViewBuilder
+  private var darkSky: some View {
+    if #available(iOS 18, *) {
+      let base = ADEColor.pageBackground
+      let indigo = ADEColor.accent.mix(with: Color(red: 0.14, green: 0.12, blue: 0.34), by: 0.58)
+      let dusk = ADEColor.accent.mix(with: Color(red: 0.28, green: 0.20, blue: 0.48), by: 0.45)
+      let rose = ADEColor.accent.mix(with: Color(red: 0.86, green: 0.44, blue: 0.56), by: 0.68)
+      let gold = ADEColor.accent.mix(with: Color(red: 0.94, green: 0.72, blue: 0.42), by: 0.80)
+      MeshGradient(
+        width: 3,
+        height: 3,
+        points: [
+          SIMD2(0.0, 0.0), SIMD2(0.5, 0.0), SIMD2(1.0, 0.0),
+          SIMD2(0.0, 0.55), SIMD2(0.5, 0.5), SIMD2(1.0, 0.55),
+          SIMD2(0.0, 1.0), SIMD2(0.5, 1.0), SIMD2(1.0, 1.0),
+        ],
+        colors: [
+          indigo.opacity(0.85), dusk.opacity(0.65), indigo.opacity(0.85),
+          dusk.opacity(0.45), rose.opacity(0.36), dusk.opacity(0.45),
+          base, gold.opacity(0.32), base,
+        ]
+      )
+    } else {
+      LinearGradient(
+        stops: [
+          .init(color: ADEColor.accentDeep.opacity(0.42), location: 0.0),
+          .init(color: Color(red: 0.86, green: 0.44, blue: 0.56).opacity(0.24), location: 0.58),
+          .init(color: Color(red: 0.94, green: 0.72, blue: 0.42).opacity(0.20), location: 0.82),
+          .init(color: ADEColor.pageBackground, location: 1.0),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+      )
+    }
+  }
+
+  @ViewBuilder
+  private var lightDawn: some View {
+    if #available(iOS 18, *) {
+      let base = ADEColor.pageBackground
+      let rose = ADEColor.accent.mix(with: Color(red: 0.94, green: 0.56, blue: 0.64), by: 0.72)
+      let gold = ADEColor.accent.mix(with: Color(red: 0.97, green: 0.78, blue: 0.48), by: 0.82)
+      MeshGradient(
+        width: 3,
+        height: 3,
+        points: [
+          SIMD2(0.0, 0.0), SIMD2(0.5, 0.0), SIMD2(1.0, 0.0),
+          SIMD2(0.0, 0.52), SIMD2(0.5, 0.48), SIMD2(1.0, 0.52),
+          SIMD2(0.0, 1.0), SIMD2(0.5, 1.0), SIMD2(1.0, 1.0),
+        ],
+        colors: [
+          rose.opacity(0.22), gold.opacity(0.20), rose.opacity(0.22),
+          rose.opacity(0.14), gold.opacity(0.22), rose.opacity(0.14),
+          base, base, base,
+        ]
+      )
+    } else {
+      LinearGradient(
+        stops: [
+          .init(color: Color(red: 0.94, green: 0.56, blue: 0.64).opacity(0.22), location: 0.0),
+          .init(color: Color(red: 0.97, green: 0.78, blue: 0.48).opacity(0.20), location: 0.55),
+          .init(color: ADEColor.pageBackground, location: 1.0),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+      )
+    }
+  }
+}
+
 struct RemoteProjectAddSheet: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   private var syncService: SyncService { syncPublishes.service }
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  @Environment(\.duoLayout) private var duoLayout
+  @Namespace private var doorNamespace
 
   @State private var screen: RemoteProjectAddScreen = .chooser
+  @State private var doorSelectionTrigger = 0
   /// The computer the flow works on (a phone key; nil = the primary).
   @State private var targetPhoneKey: String?
   @State private var targetName: String?
@@ -106,95 +216,78 @@ struct RemoteProjectAddSheet: View {
     case .chooser: return "Add a project"
     case .chooseComputer: return "Choose a computer"
     case .open: return "From a computer"
-    case .create: return "Create a new project"
+    case .create: return "New project"
     case .clone: return "Clone from GitHub"
     case .gitHub: return "From GitHub"
-    case .parentPicker: return "Choose parent directory"
+    case .parentPicker: return "Choose a folder"
     case .openChoices: return "Open project"
     // The card says what was added.
     case .success: return ""
     }
   }
 
+  private var canCreateProject: Bool {
+    let trimmed = createName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          !trimmed.hasPrefix("."),
+          !trimmed.contains("/"),
+          !trimmed.contains("\\") else { return false }
+    if governsAccount {
+      if publishOnCreate {
+        return accountGitHub.state.isConnected && !publishOwner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      }
+      return true
+    }
+    return !createParentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  private var canCloneProject: Bool {
+    let trimmedUrl = cloneUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedName = cloneName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasHost: Bool
+    if trimmedUrl.lowercased().hasPrefix("git@github.com:") {
+      hasHost = true
+    } else if let host = URL(string: trimmedUrl)?.host?.lowercased() {
+      hasHost = host == "github.com" || host.hasSuffix(".github.com")
+    } else {
+      hasHost = false
+    }
+    return hasHost && !trimmedName.isEmpty && !cloneParentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  private var usesOwnScrollContainer: Bool {
+    switch screen {
+    case .open, .parentPicker: return true
+    default: return false
+    }
+  }
+
   var body: some View {
     NavigationStack {
-      ZStack {
+      ZStack(alignment: .top) {
         ADEColor.pageBackground.ignoresSafeArea()
-        ScrollView {
-          VStack(spacing: 16) {
-            switch screen {
-            case .chooser:
-              projectChooser
-            case .openChoices:
-              openChoices
-            case .chooseComputer(let flow):
-              computerChooser(for: flow)
-            case .open:
+        TwilightSkyHeader()
+
+        if usesOwnScrollContainer {
+          VStack(spacing: 0) {
+            if screen == .open {
               targetLine
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+            }
+            if screen == .open {
               RemoteProjectDirectoryBrowser(
                 mode: .open,
                 machineKey: callKey,
                 path: $browsePath,
                 isSubmitting: isSubmitting,
-                onCancel: { screen = .chooser },
+                onCancel: { screen = .openChoices },
                 onChoose: { rootPath in
                   guard !isSubmitting else { return }
                   Task { await openProject(rootPath: rootPath) }
                 }
               )
-            case .create:
-              if !governsAccount { targetLine }
-              RemoteProjectCreateForm(
-                name: $createName,
-                parentDir: $createParentDir,
-                publish: governsAccount ? Binding(get: { publishOnCreate }, set: { publishOnCreate = $0; publishEdited = true }) : nil,
-                connected: accountGitHub.state.isConnected,
-                owner: $publishOwner,
-                isPrivate: $repositoryPrivate,
-                createdRepositoryVisibility: matchingCreatedRepositoryVisibility,
-                onConnect: { Task { await accountGitHub.connect() } },
-                isSubmitting: isSubmitting,
-                onChooseParent: { screen = .parentPicker(.create) },
-                onCancel: { screen = .chooser },
-                onCreate: { Task { await createProject() } }
-              )
-            case .clone:
-              targetLine
-              RemoteProjectCloneForm(
-                machineKey: callKey,
-                tab: $cloneTab,
-                url: $cloneUrl,
-                name: $cloneName,
-                parentDir: $cloneParentDir,
-                isSubmitting: isSubmitting,
-                onChooseParent: { screen = .parentPicker(.clone) },
-                onCancel: { screen = .chooser },
-                onClone: { Task { await cloneProject() } }
-              )
-            case .gitHub where gitHubDirect:
-              ProjectAccountGitHubRepoPicker(
-                isSubmitting: isSubmitting,
-                onPick: { repo in Task { await addGitHubRepo(repo) } },
-                onCloneURL: targets.isEmpty ? nil : {
-                  gitHubDirect = false
-                  cloneTab = .url
-                  begin(.clone)
-                }
-              )
-            case .gitHub:
-              targetLine
-              ProjectGitHubRepoPicker(
-                machineKey: callKey,
-                computerName: targetName ?? syncService.focusedMachineDisplayName,
-                isSubmitting: isSubmitting,
-                onPick: { repo in Task { await addGitHubRepo(repo) } },
-                onAccountConnected: governsAccount ? { gitHubDirect = true } : nil,
-                onCloneURL: {
-                  cloneTab = .url
-                  screen = .clone
-                }
-              )
-            case .parentPicker(let target):
+            } else if case .parentPicker(let target) = screen {
               RemoteProjectDirectoryBrowser(
                 mode: .parent,
                 machineKey: callKey,
@@ -211,30 +304,109 @@ struct RemoteProjectAddSheet: View {
                   }
                 }
               )
-            case .success:
-              if let outcome {
-                RemoteProjectSuccessView(
-                  title: successTitle(outcome),
-                  detail: successDetail(outcome),
-                  notice: outcome.accountNotice,
-                  canOpen: outcome.folder != nil || outcome.accountProject != nil,
-                  onStay: { dismiss() },
-                  onOpen: { open(outcome) }
-                )
-              }
             }
-
             if let actionError {
               InlineProjectNotice(message: actionError, tone: .danger)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
             }
           }
-          .padding(20)
-          .frame(maxWidth: 560)
-          .frame(maxWidth: .infinity)
+        } else {
+          ScrollView {
+            VStack(spacing: 16) {
+              switch screen {
+              case .chooser:
+                projectChooser
+              case .openChoices:
+                openChoices
+              case .chooseComputer(let flow):
+                computerChooser(for: flow)
+              case .create:
+                if !governsAccount { targetLine }
+                RemoteProjectCreateForm(
+                  name: $createName,
+                  parentDir: $createParentDir,
+                  publish: governsAccount ? Binding(get: { publishOnCreate }, set: { publishOnCreate = $0; publishEdited = true }) : nil,
+                  connected: accountGitHub.state.isConnected,
+                  owner: $publishOwner,
+                  isPrivate: $repositoryPrivate,
+                  createdRepositoryVisibility: matchingCreatedRepositoryVisibility,
+                  onConnect: { Task { await accountGitHub.connect() } },
+                  isSubmitting: isSubmitting,
+                  showFooterButtons: false,
+                  onChooseParent: { screen = .parentPicker(.create) },
+                  onCancel: { screen = .chooser },
+                  onCreate: { Task { await createProject() } }
+                )
+              case .clone:
+                targetLine
+                RemoteProjectCloneForm(
+                  machineKey: callKey,
+                  tab: $cloneTab,
+                  url: $cloneUrl,
+                  name: $cloneName,
+                  parentDir: $cloneParentDir,
+                  isSubmitting: isSubmitting,
+                  showFooterButtons: false,
+                  onChooseParent: { screen = .parentPicker(.clone) },
+                  onCancel: { screen = .openChoices },
+                  onClone: { Task { await cloneProject() } }
+                )
+              case .gitHub where gitHubDirect:
+                ProjectAccountGitHubRepoPicker(
+                  isSubmitting: isSubmitting,
+                  onPick: { repo in Task { await addGitHubRepo(repo) } },
+                  onCloneURL: targets.isEmpty ? nil : {
+                    gitHubDirect = false
+                    cloneTab = .url
+                    begin(.clone)
+                  }
+                )
+              case .gitHub:
+                targetLine
+                ProjectGitHubRepoPicker(
+                  machineKey: callKey,
+                  computerName: targetName ?? syncService.focusedMachineDisplayName,
+                  isSubmitting: isSubmitting,
+                  onPick: { repo in Task { await addGitHubRepo(repo) } },
+                  onAccountConnected: governsAccount ? { gitHubDirect = true } : nil,
+                  onCloneURL: {
+                    cloneTab = .url
+                    screen = .clone
+                  }
+                )
+              case .success:
+                if let outcome {
+                  RemoteProjectSuccessView(
+                    title: successTitle(outcome),
+                    detail: successDetail(outcome),
+                    notice: outcome.accountNotice,
+                    canOpen: outcome.folder != nil || outcome.accountProject != nil,
+                    onStay: { dismiss() },
+                    onOpen: { open(outcome) }
+                  )
+                }
+              case .open, .parentPicker:
+                EmptyView()
+              }
+
+              if let actionError {
+                InlineProjectNotice(message: actionError, tone: .danger)
+              }
+            }
+            .padding(20)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
+          }
+          .safeAreaInset(edge: .bottom) {
+            pinnedBottomAction
+          }
         }
       }
       .navigationTitle(title)
       .navigationBarTitleDisplayMode(.inline)
+      .toolbarBackground(.clear, for: .navigationBar)
+      .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
           if canGoBack {
@@ -252,6 +424,7 @@ struct RemoteProjectAddSheet: View {
         }
       }
     }
+    .sensoryFeedback(.selection, trigger: doorSelectionTrigger)
     .presentationDetents([.large])
     .presentationDragIndicator(.visible)
     .task(id: targetPhoneKey ?? "primary") {
@@ -265,28 +438,129 @@ struct RemoteProjectAddSheet: View {
     }
   }
 
+  @ViewBuilder
+  private var pinnedBottomAction: some View {
+    switch screen {
+    case .create:
+      ProjectPinnedCTABar {
+        Button {
+          Task { await createProject() }
+        } label: {
+          if isSubmitting {
+            ProgressView()
+              .tint(.white)
+          } else {
+            Text(governsAccount && publishOnCreate ? "Create and publish" : "Create project")
+          }
+        }
+        .buttonStyle(ProjectPinnedPrimaryButtonStyle())
+        .disabled(!canCreateProject || isSubmitting)
+      }
+    case .clone:
+      ProjectPinnedCTABar {
+        Button {
+          Task { await cloneProject() }
+        } label: {
+          if isSubmitting {
+            ProgressView()
+              .tint(.white)
+          } else {
+            Text("Clone repository")
+          }
+        }
+        .buttonStyle(ProjectPinnedPrimaryButtonStyle())
+        .disabled(!canCloneProject || isSubmitting)
+      }
+    default:
+      EmptyView()
+    }
+  }
+
   // MARK: Chooser
 
   private var projectChooser: some View {
-    VStack(spacing: 12) {
-      RemoteProjectChoiceCard(icon: .system("plus"), title: "New project",
-        subtitle: "Start with a name. Publish to GitHub anytime.", enabled: governsAccount || !targets.isEmpty) {
-        if governsAccount { screen = .create } else { begin(.create) }
+    let stackVertically = dynamicTypeSize.isAccessibilitySize
+    let sideBySide = !stackVertically && (horizontalSizeClass == .regular || duoLayout.isWide)
+    let foldGap: CGFloat = {
+      if case .sideBySide(let rect) = duoLayout.fold {
+        return max(16, rect.width + 16)
       }
-      RemoteProjectChoiceCard(icon: .system("folder"), title: "Open project",
-        subtitle: "From GitHub or a local folder.", enabled: true) { screen = .openChoices }
+      return 14
+    }()
+
+    return Group {
+      if sideBySide {
+        HStack(alignment: .top, spacing: foldGap) {
+          newProjectDoorCard
+            .frame(maxWidth: .infinity)
+          openProjectDoorCard
+            .frame(maxWidth: .infinity)
+        }
+      } else {
+        VStack(spacing: 14) {
+          newProjectDoorCard
+          openProjectDoorCard
+        }
+      }
     }
+  }
+
+  private var newProjectDoorCard: some View {
+    RemoteProjectDoorCard(
+      icon: .glassFolder,
+      title: "New project",
+      subtitle: "Start with a name. Publish to GitHub anytime.",
+      enabled: governsAccount || !targets.isEmpty
+    ) {
+      doorSelectionTrigger += 1
+      if governsAccount { screen = .create } else { begin(.create) }
+    }
+    .modifier(DoorTransitionSourceModifier(id: "door-new", namespace: doorNamespace))
+  }
+
+  private var openProjectDoorCard: some View {
+    RemoteProjectDoorCard(
+      icon: .layeredGitHub,
+      title: "Open project",
+      subtitle: "From GitHub, a computer, or a URL.",
+      enabled: true
+    ) {
+      doorSelectionTrigger += 1
+      screen = .openChoices
+    }
+    .modifier(DoorTransitionSourceModifier(id: "door-open", namespace: doorNamespace))
   }
 
   private var openChoices: some View {
     VStack(spacing: 12) {
-      RemoteProjectChoiceCard(icon: .asset("ProviderGitHub"), title: "From GitHub",
-        subtitle: "Choose a repository or enter its address.", enabled: governsAccount || !targets.isEmpty) {
+      RemoteProjectChoiceCard(
+        icon: .asset("ProviderGitHub"),
+        title: "From GitHub",
+        subtitle: "Choose a repository or enter its address.",
+        enabled: governsAccount || !targets.isEmpty
+      ) {
+        doorSelectionTrigger += 1
         if governsAccount { gitHubDirect = true; screen = .gitHub } else { begin(.gitHub) }
       }
-      RemoteProjectChoiceCard(icon: .system("folder"), title: "Open local folder",
+      RemoteProjectChoiceCard(
+        icon: .system("folder"),
+        title: "From a computer",
         subtitle: targets.isEmpty ? "Connect a computer to browse its folders." : "Choose a folder on a computer.",
-        enabled: !targets.isEmpty) { begin(.open) }
+        enabled: !targets.isEmpty
+      ) {
+        doorSelectionTrigger += 1
+        begin(.open)
+      }
+      RemoteProjectChoiceCard(
+        icon: .system("link"),
+        title: "Clone from a URL",
+        subtitle: targets.isEmpty ? "Connect a computer to clone a repository." : "Paste a GitHub address and pick a folder.",
+        enabled: !targets.isEmpty
+      ) {
+        doorSelectionTrigger += 1
+        cloneTab = .url
+        begin(.clone)
+      }
     }
   }
 
@@ -326,7 +600,7 @@ struct RemoteProjectAddSheet: View {
       }
       if targets.contains(where: { !$0.isLive }) {
         Text("\(Brand.name) connects a computer that is not connected when you pick it.")
-          .font(.system(size: 12))
+          .font(.footnote)
           .foregroundStyle(ADEColor.textMuted)
           .padding(.horizontal, 4)
       }
@@ -370,9 +644,9 @@ struct RemoteProjectAddSheet: View {
     if targets.count > 1, let targetName {
       HStack(spacing: 6) {
         Image(systemName: "desktopcomputer")
-          .font(.system(size: 11, weight: .semibold))
+          .font(.caption.weight(.semibold))
         Text("On \(targetName)")
-          .font(.system(size: 12.5, weight: .medium))
+          .font(.footnote.weight(.medium))
         Spacer()
       }
       .foregroundStyle(ADEColor.textSecondary)
@@ -586,6 +860,20 @@ struct RemoteProjectAddSheet: View {
   }
 }
 
+private struct DoorTransitionSourceModifier: ViewModifier {
+  let id: String
+  let namespace: Namespace.ID
+
+  @ViewBuilder
+  func body(content: Content) -> some View {
+    if #available(iOS 18, *) {
+      content.matchedTransitionSource(id: id, in: namespace)
+    } else {
+      content
+    }
+  }
+}
+
 struct RemoteProjectSuccessView: View {
   let title: String
   let detail: String?
@@ -606,7 +894,7 @@ struct RemoteProjectSuccessView: View {
           .multilineTextAlignment(.center)
         if let detail, !detail.isEmpty {
           Text(detail)
-            .font(projectTextIsPath(detail) ? .system(.caption, design: .monospaced) : .system(size: 13.5))
+            .font(projectTextIsPath(detail) ? .system(.caption, design: .monospaced) : .subheadline)
             .foregroundStyle(ADEColor.textMuted)
             .lineLimit(3)
             .multilineTextAlignment(.center)
@@ -626,9 +914,9 @@ struct RemoteProjectSuccessView: View {
     }
     .padding(24)
     .frame(maxWidth: .infinity)
-    .background(ADEColor.cardBackground.opacity(0.72), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .background(ADEColor.cardBackground.opacity(0.72), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     .overlay(
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
+      RoundedRectangle(cornerRadius: 16, style: .continuous)
         .stroke(ADEColor.success.opacity(0.38), lineWidth: 1)
     )
   }

@@ -415,70 +415,72 @@ struct PhoneCopySheet: View {
 
   var body: some View {
     NavigationStack {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 16) {
-          if browsing {
-            RemoteProjectDirectoryBrowser(mode: .parent, machineKey: key, path: $path, isSubmitting: working,
-              onCancel: { browsing = false }, onChoose: { folder in
-                browsing = false
-                Task { await preview(parent: folder) }
-              })
-          } else {
-            Text(name).font(.headline)
-            if let plan {
-              ADESettingsRows {
-                ADESettingsRow(
-                  title: plan.placement == "found" || chosenMatch != nil ? "Found in" : "Copies to",
-                  hint: chosenMatch ?? plan.displayPath
-                ) {
-                  Button("Change") { browsing = true }.disabled(working)
+      Group {
+        if browsing {
+          RemoteProjectDirectoryBrowser(mode: .parent, machineKey: key, path: $path, isSubmitting: working,
+            onCancel: { browsing = false }, onChoose: { folder in
+              browsing = false
+              Task { await preview(parent: folder) }
+            })
+        } else {
+          ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+              Text(name).font(.headline)
+              if let plan {
+                ADESettingsRows {
+                  ADESettingsRow(
+                    title: plan.placement == "found" || chosenMatch != nil ? "Found in" : "Copies to",
+                    hint: chosenMatch ?? plan.displayPath
+                  ) {
+                    Button("Change") { browsing = true }.disabled(working)
+                  }
                 }
-              }
-              if plan.placement == "choose", let matches = plan.matches, !matches.isEmpty {
-                ADESettingsSection("Choose an existing folder") {
-                  ADESettingsRows {
-                    ForEach(matches, id: \.self) { match in
-                      Button {
-                        chosenMatch = match
-                      } label: {
-                        ADESettingsRow(title: match) {
-                          if chosenMatch == match {
-                            Image(systemName: "checkmark")
-                              .foregroundStyle(ADEColor.accent)
+                if plan.placement == "choose", let matches = plan.matches, !matches.isEmpty {
+                  ADESettingsSection("Choose an existing folder") {
+                    ADESettingsRows {
+                      ForEach(matches, id: \.self) { match in
+                        Button {
+                          chosenMatch = match
+                        } label: {
+                          ADESettingsRow(title: match) {
+                            if chosenMatch == match {
+                              Image(systemName: "checkmark")
+                                .foregroundStyle(ADEColor.accent)
+                            }
                           }
                         }
+                        .buttonStyle(ADEKitRowButtonStyle())
+                        .disabled(working)
                       }
-                      .buttonStyle(ADEKitRowButtonStyle())
-                      .disabled(working)
                     }
                   }
                 }
+                if let reason = plan.reason { Text(reason).foregroundStyle(.secondary) }
+                let canSubmit = (plan.allowed || (plan.placement == "choose" && chosenMatch != nil)) && !working
+                Button(working ? "Copying project..." : (plan.placement == "found" || chosenMatch != nil) ? "Use this folder" : "Add copy") {
+                  guard let key else { return }
+                  if plan.isExpired {
+                    Task { await preview() }
+                    return
+                  }
+                  working = true
+                  Task {
+                    defer { working = false }
+                    do {
+                      let folder = try await sync.ensureProjectCopy(plan, key: key, chosenMatch: chosenMatch)
+                      dismiss()
+                      onReady(folder, key)
+                    } catch { problem = error.localizedDescription }
+                  }
+                }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(!canSubmit)
+              } else if problem == nil { ProgressView("Checking folder...") }
+              if let problem {
+                Text(problem).foregroundStyle(.secondary)
+                Button("Check again") { Task { await preview() } }
               }
-              if let reason = plan.reason { Text(reason).foregroundStyle(.secondary) }
-              let canSubmit = (plan.allowed || (plan.placement == "choose" && chosenMatch != nil)) && !working
-              Button(working ? "Copying project..." : (plan.placement == "found" || chosenMatch != nil) ? "Use this folder" : "Add copy") {
-                guard let key else { return }
-                if plan.isExpired {
-                  Task { await preview() }
-                  return
-                }
-                working = true
-                Task {
-                  defer { working = false }
-                  do {
-                    let folder = try await sync.ensureProjectCopy(plan, key: key, chosenMatch: chosenMatch)
-                    dismiss()
-                    onReady(folder, key)
-                  } catch { problem = error.localizedDescription }
-                }
-              }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(!canSubmit)
-            } else if problem == nil { ProgressView("Checking folder...") }
-            if let problem {
-              Text(problem).foregroundStyle(.secondary)
-              Button("Check again") { Task { await preview() } }
-            }
+            }.padding(20)
           }
-        }.padding(20)
+        }
       }
       .navigationTitle(project.name)
       .navigationBarTitleDisplayMode(.inline)
@@ -658,9 +660,9 @@ struct StartOnAccountHost<Content: View>: View {
 
 // MARK: - The list
 
-/// The Start-on list: one copy row per computer, the chosen one checked.
-/// A row that is not live connects when picked; an offline row cannot be
-/// picked, and offers Wake when the computer is only asleep.
+/// The Start-on list: one computer row per machine, the chosen one checked.
+/// Online rows show device symbol, name, status dot, and checkmark; offline
+/// rows are dimmed with a clear reason and offer Wake when asleep.
 struct StartOnSection: View {
   let candidates: [StartOnCandidate]
   let selectedId: String?
@@ -673,7 +675,7 @@ struct StartOnSection: View {
     ADESettingsSection("Start on") {
       if candidates.allSatisfy({ $0.kind == .offline }) {
         Text("No computer can start this. Wake one or connect another computer.")
-          .font(.system(size: 13))
+          .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, 4)
@@ -684,37 +686,81 @@ struct StartOnSection: View {
         }
       }
     }
+    .sensoryFeedback(.selection, trigger: selectedId)
   }
 
   @ViewBuilder
   private func row(_ candidate: StartOnCandidate) -> some View {
     let busy = busyIds.contains(candidate.id)
     let selected = selectedId == candidate.id
-    let content = HubCopyRow(
-      name: candidate.name,
-      reach: reach(candidate, busy: busy),
-      detail: detail(candidate),
-      symbol: candidate.symbol
-    ) {
-      if busy {
-        ProgressView().controlSize(.small)
-      } else if candidate.kind == .offline {
-        if candidate.canWake {
-          Button("Wake") { onWake(candidate) }
-            .buttonStyle(ADEKitButtonStyle())
-            .accessibilityLabel("Wake \(candidate.name)")
+    let isOffline = candidate.kind == .offline
+    let rowReach = reach(candidate, busy: busy)
+    let rowDetail = detail(candidate)
+
+    let content = HStack(spacing: 12) {
+      HStack(spacing: 12) {
+        ADESettingsIconTile(
+          symbol: candidate.symbol,
+          tint: selected && !isOffline ? .accent : .slate,
+          size: 30
+        )
+        VStack(alignment: .leading, spacing: 3) {
+          Text(candidate.name)
+            .font(.subheadline.weight(selected && !isOffline ? .semibold : .medium))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+          HStack(spacing: 6) {
+            ADEKitDot(tone: rowReach.tone, size: 6)
+            Text(statusText(for: rowReach))
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(1)
+          }
+          if let rowDetail, !rowDetail.isEmpty {
+            Text(rowDetail)
+              .font(.caption)
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(2)
+              .fixedSize(horizontal: false, vertical: true)
+          }
         }
-      } else if selected {
-        Image(systemName: "checkmark")
-          .font(.system(size: 14, weight: .semibold))
-          .foregroundStyle(ADEColor.accent)
+        .layoutPriority(1)
       }
+      .opacity(isOffline ? 0.56 : 1)
+
+      Spacer(minLength: 8)
+
+      Group {
+        if busy {
+          ProgressView().controlSize(.small)
+        } else if isOffline {
+          if candidate.canWake {
+            Button("Wake") { onWake(candidate) }
+              .buttonStyle(ADEKitButtonStyle())
+              .accessibilityLabel("Wake \(candidate.name)")
+          }
+        } else if selected {
+          Image(systemName: "checkmark")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.accent)
+            .accessibilityHidden(true)
+        }
+      }
+      .fixedSize()
+      .layoutPriority(2)
     }
-    if candidate.kind == .offline {
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+    .contentShape(Rectangle())
+
+    if isOffline {
       content
+        .accessibilityElement(children: candidate.canWake ? .contain : .combine)
     } else {
       Button { onPick(candidate) } label: { content }
         .buttonStyle(ADEKitRowButtonStyle())
+        .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
   }
@@ -724,6 +770,16 @@ struct StartOnSection: View {
     switch candidate.kind {
     case .offline: return .offline(lastSeen: candidate.lastSeen)
     case .copy, .cloneFirst: return candidate.isLive ? .live : .online
+    }
+  }
+
+  private func statusText(for reach: HubCopyReach) -> String {
+    switch reach {
+    case .live: return "Connected"
+    case .online: return "Online"
+    case .connecting: return "Connecting..."
+    case .copying: return "Copying..."
+    case .offline(let lastSeen): return lastSeen.map { "Offline, last seen \($0)" } ?? "Offline"
     }
   }
 
@@ -738,8 +794,11 @@ struct StartOnSection: View {
   private func detail(_ candidate: StartOnCandidate) -> String? {
     switch candidate.kind {
     case .copy: return candidate.isMain && mainMarkTellsApart ? "Main copy" : nil
-    case .cloneFirst: return "No copy yet"
-    case .offline: return nil
+    case .cloneFirst: return "Copies project before starting"
+    case .offline:
+      return candidate.canWake
+        ? "Computer is asleep. Wake to connect."
+        : "Open \(Brand.name) on this computer to start work."
     }
   }
 }

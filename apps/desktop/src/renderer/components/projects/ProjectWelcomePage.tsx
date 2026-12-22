@@ -15,6 +15,7 @@ import {
   Eye,
   FolderOpen,
   GitMerge,
+  GithubLogo,
   Globe,
   Laptop,
   MusicNotes,
@@ -67,7 +68,8 @@ import {
   type HomePickerSelection,
 } from "../home/homeProjectPickerModel";
 import type { HomeProjectAction } from "../home/HomeProjectPicker";
-import { subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
+import { useAppearanceStore } from "../../state/appearanceStore";
+import { scheduleAfterIdleAndTyping, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
   clearFirstRunPreferredProject,
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
@@ -127,6 +129,51 @@ const MergeWorktreeProjectDialog = lazy(() =>
   import("./MergeWorktreeProjectDialog").then((m) => ({ default: m.MergeWorktreeProjectDialog })),
 );
 
+/** The web default stays plain outside Home. Do not even assign an image
+ * source until the composer is ready, the catalog is empty and input is idle. */
+function TwilightPicture() {
+  const [requested, setRequested] = useState(false);
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const wide = window.matchMedia("(min-width: 1024px)");
+    const connection = (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } }).connection;
+    let cancel: (() => void) | undefined;
+    const update = () => {
+      cancel?.();
+      if (!wide.matches || connection?.saveData) {
+        setRequested(false);
+        setReady(false);
+        return;
+      }
+      // A parked tab can run timers before it has painted a single frame.
+      const frame = requestAnimationFrame(() => {
+        cancel = scheduleAfterIdleAndTyping(() => setRequested(true));
+      });
+      cancel = () => cancelAnimationFrame(frame);
+    };
+    update();
+    wide.addEventListener("change", update);
+    connection?.addEventListener?.("change", update);
+    return () => {
+      cancel?.();
+      wide.removeEventListener("change", update);
+      connection?.removeEventListener?.("change", update);
+    };
+  }, []);
+  if (!requested) return null;
+  return (
+    <img
+      className="ade-home-twilight-picture"
+      data-ready={ready}
+      alt=""
+      draggable={false}
+      decoding="async"
+      src={`${import.meta.env.BASE_URL}scenes/1920/twilight-sky.webp`}
+      onLoad={() => setReady(true)}
+    />
+  );
+}
+
 function recentKey(rp: RecentProjectSummary): string {
   return recentProjectLocationKey(rp);
 }
@@ -154,7 +201,9 @@ export function ProjectWelcomePage() {
   );
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
-  const [projectIntent, setProjectIntent] = useState<"project-add" | HomeProjectAction | null>(null);
+  const [projectIntent, setProjectIntent] = useState<HomeProjectAction | "github" | "open" | "project-browse" | null>(null);
+  const webTwilight = useAppearanceStore((s) => webMode && !s.interfacePreferences.scene?.choiceMade);
+  const [composerReady, setComposerReady] = useState(false);
   const openAddProject = useCallback(() => setProjectIntent("project-add"), []);
   useAddProjectRequest(openAddProject);
   const [remoteSnapshot, setRemoteSnapshot] =
@@ -817,6 +866,9 @@ export function ProjectWelcomePage() {
     ? accountListState !== "unknown"
     : (recentsLoaded && (!accountStatus.signedIn || accountListState !== "unknown"));
 
+  const emptyHome = !homeList.accountCount && !homeRows.length && !homeList.hiddenRows.length && !recentListError;
+  const firstPrompt = homeMode === "chat" && emptyHome && !editingHome;
+
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
     if (manualSelection) {
       if (manualSelection.kind === "personal") {
@@ -845,20 +897,16 @@ export function ProjectWelcomePage() {
     if (existingDefault) return existingDefault;
     // Only default to New project after hydration confirms 0 live projects
     // (including hidden/offline account rows) so existing projects never get bypassed.
-    const totalKnownProjects = (homeList.accountCount ?? 0) + homeRows.length + homeList.hiddenRows.length;
-    if (destinationsHydrated && totalKnownProjects === 0 && !recentListError) {
+    if (destinationsHydrated && emptyHome) {
       return DEFAULT_HOME_NEW_PROJECT_SELECTION;
     }
     return null;
   }, [
     destinationsHydrated,
-    homeList.accountCount,
-    homeList.hiddenRows.length,
-    homeRows.length,
+    emptyHome,
     manualSelection,
     pickerGroups.allProjectItems,
     preferredFirstRunRoot,
-    recentListError,
     showChatWithoutProject,
   ]);
   const composerDestinationsLoading = !destinationsHydrated && selectedComposerTarget == null;
@@ -1083,9 +1131,10 @@ export function ProjectWelcomePage() {
         transition: "outline-color 0.15s ease",
       }}
     >
-      {/* The welcome screen is one field with the top bar's gradient. */}
-      <div aria-hidden style={{ position: "absolute", inset: 0, zIndex: -1, pointerEvents: "none" }}>
-        <WorkToolPickerBackdrop theme={theme} field="window" />
+      <div aria-hidden className={webTwilight ? "ade-home-backdrop ade-twilight" : "ade-home-backdrop"}>
+        {webTwilight
+          ? firstPrompt && destinationsHydrated && composerReady && <TwilightPicture />
+          : <WorkToolPickerBackdrop theme={theme} field="window" />}
       </div>
       {isDragOver ? (
         <div
@@ -1163,17 +1212,21 @@ export function ProjectWelcomePage() {
         } as CSSProperties}
       >
         {homeMode === "chat" ? (
-          <div className="ade-home-chat-stage">
+          <div className="ade-home-chat-stage" data-first-prompt={firstPrompt || undefined}>
             <div className="ade-home-chat-column">
-              <div className="ade-home-chat-brand">
-                <div className="ade-home-chat-wordmark">
-                  <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
+              {firstPrompt ? (
+                <h1 className="ade-home-question">What do you want to build?</h1>
+              ) : (
+                <div className="ade-home-chat-brand">
+                  <div className="ade-home-chat-wordmark">
+                    <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
+                  </div>
+                  <h1 className="ade-home-chat-greeting">
+                    {greetingFor(new Date().getHours())}
+                    {firstName ? `, ${firstName}` : ""}.
+                  </h1>
                 </div>
-                <h1 className="ade-home-chat-greeting">
-                  {greetingFor(new Date().getHours())}
-                  {firstName ? `, ${firstName}` : ""}.
-                </h1>
-              </div>
+              )}
 
               {rowError ? (
                 <Banner
@@ -1201,10 +1254,21 @@ export function ProjectWelcomePage() {
                   }}
                 />
               ) : null}
-              {webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
+              {!firstPrompt && webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
 
-              <Suspense fallback={<div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
+              <Suspense fallback={firstPrompt ? (
+                <textarea
+                  autoFocus
+                  aria-label="Message"
+                  className="ade-home-first-draft"
+                  placeholder="Describe your idea..."
+                  value={composerDraft}
+                  onChange={(event) => setComposerDraft(event.target.value)}
+                />
+              ) : <div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
                 <HomeComposer
+                  firstPrompt={firstPrompt}
+                  onReady={webTwilight ? setComposerReady : undefined}
                   groups={pickerGroups}
                   selected={selectedComposerTarget}
                   onSelectTarget={handleSelectComposerTarget}
@@ -1227,31 +1291,47 @@ export function ProjectWelcomePage() {
                 />
               </Suspense>
 
-              <div
-                className="ade-home-chat-widgets"
-                data-multi={layoutCells(homeItems).length > 2 ? "true" : undefined}
-              >
-                <HomeWidgetGrid
-                  style={appearanceStyle}
-                  renderWidget={renderWidget}
-                  minColumnWidth={260}
-                  fillWidth
-                />
-              </div>
+              {firstPrompt ? (
+                <div className="ade-home-quick-actions">
+                  <button type="button" onClick={() => setProjectIntent("project-create")}>
+                    <Plus size={16} aria-hidden />New project
+                  </button>
+                  <button type="button" onClick={() => setProjectIntent("github")}>
+                    <GithubLogo size={16} weight="fill" aria-hidden />From GitHub
+                  </button>
+                  <button type="button" onClick={() => setProjectIntent(webMode ? "open" : "project-browse")}>
+                    <FolderOpen size={16} weight="duotone" aria-hidden />Open a folder
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div
+                    className="ade-home-chat-widgets"
+                    data-multi={layoutCells(homeItems).length > 2 ? "true" : undefined}
+                  >
+                    <HomeWidgetGrid
+                      style={appearanceStyle}
+                      renderWidget={renderWidget}
+                      minColumnWidth={260}
+                      fillWidth
+                    />
+                  </div>
 
-              {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
-              {webMode && !hasOwnComputer && homeRows.length === 0 ? (
-                <button
-                  type="button"
-                  className="ade-home-install-link"
-                  data-testid="home-install-desktop-pill"
-                  onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
-                >
-                  <Laptop size={13} aria-hidden />
-                  <span>Download {BRAND.NAME} Desktop</span>
-                  <ArrowUpRight size={12} aria-hidden />
-                </button>
-              ) : null}
+                  {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
+                  {webMode && !hasOwnComputer && homeRows.length === 0 ? (
+                    <button
+                      type="button"
+                      className="ade-home-install-link"
+                      data-testid="home-install-desktop-pill"
+                      onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+                    >
+                      <Laptop size={13} aria-hidden />
+                      <span>Download {BRAND.NAME} Desktop</span>
+                      <ArrowUpRight size={12} aria-hidden />
+                    </button>
+                  ) : null}
+                </>
+              )}
             </div>
           </div>
         ) : (
@@ -1433,7 +1513,8 @@ export function ProjectWelcomePage() {
           <CommandPalette
             open
             onOpenChange={(open) => { if (!open) setProjectIntent(null); }}
-            intent={projectIntent}
+            intent={projectIntent === "github" || projectIntent === "open" ? "project-add" : projectIntent}
+            projectEntry={projectIntent === "github" || projectIntent === "open" ? projectIntent : undefined}
           />
         </Suspense>
       ) : null}

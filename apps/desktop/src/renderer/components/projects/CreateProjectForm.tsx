@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import type {
   CreateProjectInput,
   CreateProjectResult,
@@ -29,6 +30,8 @@ export type CreateProjectFormProps = {
   ) => Promise<CreateProjectResult & { projectId?: string }>;
   /** True while Create runs (until the project opens or the create fails). */
   onBusyChange?: (busy: boolean) => void;
+  /** Share the same account and machine probe with the Open project card. */
+  onGithubLoginChange?: (login: string | null) => void;
 };
 
 /**
@@ -43,6 +46,7 @@ export function CreateProjectForm({
   getDefaultParentDir,
   createProject,
   onBusyChange,
+  onGithubLoginChange,
 }: CreateProjectFormProps) {
   const state = useProjectCreation({
     targetId,
@@ -53,6 +57,10 @@ export function CreateProjectForm({
     onCreated,
     onBusyChange,
   });
+
+  useEffect(() => {
+    onGithubLoginChange?.(state.githubConnected ? state.githubWriteLogin : null);
+  }, [onGithubLoginChange, state.githubConnected, state.githubWriteLogin]);
 
   return (
     <NewProjectFields

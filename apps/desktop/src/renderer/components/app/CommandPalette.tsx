@@ -278,10 +278,12 @@ export function CommandPalette({
   open,
   onOpenChange,
   intent = "default",
+  projectEntry,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
+  projectEntry?: "github" | "open";
 }) {
   // The palette lists settings, so it has to agree with the settings page about
   // which ones exist. On web that depends on whether a project tab is bound —
@@ -312,6 +314,7 @@ export function CommandPalette({
       open={open}
       onOpenChange={onOpenChange}
       intent={intent}
+      projectEntry={projectEntry}
       onExitComplete={handleExitComplete}
     />
   );
@@ -321,11 +324,13 @@ function CommandPaletteBody({
   open,
   onOpenChange,
   intent = "default",
+  projectEntry,
   onExitComplete,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
+  projectEntry?: "github" | "open";
   onExitComplete: () => void;
 }) {
   const location = useLocation();
@@ -501,7 +506,7 @@ function CommandPaletteBody({
   // a disabled "Offline" chip, so it never silently drops off the list.
   const addProjectPlaces = useMemo(
     () => [
-      { key: LOCAL_PLACE_KEY, name: LOCAL_PROJECT_LOCATION.name, isLocal: true },
+      ...(isWebClientMode() ? [] : [{ key: LOCAL_PLACE_KEY, name: LOCAL_PROJECT_LOCATION.name, isLocal: true }]),
       ...remoteLocations.map((location) => ({
         key: location.kind === "remote" ? location.targetId : LOCAL_PLACE_KEY,
         name: location.name,
@@ -2179,7 +2184,8 @@ function CommandPaletteBody({
     mode === "project-clone" ||
     mode === "project-remote" ||
     mode === "project-success";
-  const isWideAddFlow = mode === "project-add" || mode === "project-clone" || mode === "project-remote";
+  const isLauncher = mode === "project-add" || mode === "project-create";
+  const isWideAddFlow = mode === "project-clone" || mode === "project-remote";
   // Percentages, not vh/vw: the hosted client scales the UI with `body { zoom }`
   // (`webclient/adapter/misc.ts`), and viewport units ignore that zoom while
   // everything they size gets painted `zoom`x larger. At 110% a `86vh` cap is
@@ -2200,11 +2206,13 @@ function CommandPaletteBody({
       : isAddFlow
         ? "w-[640px]"
         : "w-[680px]";
-  const positionClass = isBrowsing
-    ? "fixed inset-0 m-auto"
-    : isAddFlow
-      ? "fixed inset-0 m-auto h-fit"
-      : "fixed left-1/2 top-[12%] -translate-x-1/2";
+  const positionClass = isLauncher
+    ? "fixed inset-x-0 mx-auto ade-project-launcher"
+    : isBrowsing
+      ? "fixed inset-0 m-auto"
+      : isAddFlow
+        ? "fixed inset-0 m-auto h-fit"
+        : "fixed left-1/2 top-[12%] -translate-x-1/2";
   const inputPlaceholder = isBrowsing
     ? activeRemoteTargetId
       ? `Browse ${browseMachineName} by path…`
@@ -2332,22 +2340,13 @@ function CommandPaletteBody({
     />
   );
 
-  /**
-   * A new project on the picked computer. Keyed by that computer: a change of
-   * computer (or a fallback to this one) starts the form over, so a folder
-   * read from one computer is never created on another. `standalone` (its own
-   * screen) names the computer; on Add project the list above it does.
-   */
-  const createProjectForm = (
-    onCancel: () => void,
-    standalone: boolean,
-    extra: { onBusyChange?: (busy: boolean) => void; copyTo?: CopyPlace[] } = {},
-  ) => (
+  // The standalone form can be opened on a remote computer. Keep its
+  // folder and create operation pinned to the same target.
+  const createProjectForm = (onCancel: () => void) => (
     <CreateProjectForm
-      onBusyChange={extra.onBusyChange}
       key={activeRemoteTargetId ?? LOCAL_PLACE_KEY}
       targetId={activeRemoteTargetId ?? null}
-      machineName={standalone && activeRemoteTargetId ? browseMachineName : undefined}
+      machineName={activeRemoteTargetId ? browseMachineName : undefined}
       unavailableReason={
         placeDisconnected
           ? `${browseMachineName} is not connected. Create waits until it connects again.`
@@ -2395,11 +2394,13 @@ function CommandPaletteBody({
           <Dialog.Portal forceMount>
             <Dialog.Overlay asChild>
               <motion.div
-                // The app's one dialog scrim (its tint and light blur; the fade
-                // is this motion's). `blur-2xl` over the whole window read as a
-                // different app taking over — and it is a full-window backdrop
-                // filter per frame of the fade.
-                style={{ ...DIALOG_SCRIM_STYLE, zIndex: Z_LAYERS.commandPalette }}
+                style={isAddFlow ? {
+                  ...DIALOG_SCRIM_STYLE,
+                  backdropFilter: "none",
+                  WebkitBackdropFilter: "none",
+                  background: "color-mix(in srgb, var(--color-bg) 50%, transparent)",
+                  zIndex: Z_LAYERS.commandPalette,
+                } : { ...DIALOG_SCRIM_STYLE, zIndex: Z_LAYERS.commandPalette }}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
@@ -2440,7 +2441,7 @@ function CommandPaletteBody({
                     : "0 36px 100px -28px rgba(0,0,0,0.88), 0 0 0 1px rgba(167,139,250,0.22), 0 18px 48px -24px rgba(167,139,250,0.28)",
                   transition: "box-shadow 160ms ease",
                 }}
-                variants={reducedMotion ? undefined : fadeScale}
+                variants={reducedMotion || isLauncher ? undefined : fadeScale}
                 initial="initial"
                 animate="animate"
                 exit="exit"
@@ -2496,7 +2497,7 @@ function CommandPaletteBody({
 
                 {isAddFlow ? (
                   <div
-                    className="ade-project-heading relative grid gap-2 px-4 py-3"
+                    className="ade-project-heading relative flex gap-2"
                   >
                     {showAddFlowBack ? (
                       <button
@@ -2511,9 +2512,7 @@ function CommandPaletteBody({
                         <ArrowLeft size={14} weight="regular" />
                         Back
                       </button>
-                    ) : (
-                      <span className="inline-flex h-8 w-8" aria-hidden />
-                    )}
+                    ) : null}
                     <div key={mode} className="ade-project-title">
                       <h2 className="max-w-full truncate text-fg" title={addFlowTitle}>{addFlowTitle}</h2>
                     </div>
@@ -2596,6 +2595,8 @@ function CommandPaletteBody({
                       // 2-Door Add Project UX on both Desktop and Web:
                       // New project (default) and Open project (From GitHub | Open local folder).
                       <AddProjectWays
+                        initialDoor={projectEntry ? "open" : "new"}
+                        initialOpenSubdoor={projectEntry === "github" ? "github" : "choose"}
                         repoForm={addProjectRepoForm}
                         places={addProjectPlaces}
                         onPlaceChange={(key) => {
@@ -2606,16 +2607,22 @@ function CommandPaletteBody({
                           startProjectBrowse();
                           folderCopiesRef.current = [];
                         }}
-                        newProjectForm={(onBusyChange) => createProjectForm(() => onOpenChange(false), false, { onBusyChange })}
+                        // A folder source belongs to Open project. Changing it must
+                        // neither reset the other draft nor redirect a web create.
+                        newProjectForm={(onBusyChange, onGithubLoginChange) => (
+                          <CreateProjectForm
+                            onBusyChange={onBusyChange}
+                            onGithubLoginChange={onGithubLoginChange}
+                            onCancel={() => onOpenChange(false)}
+                            onCreated={(result) => openCreatedOrClonedProject(result, LOCAL_PROJECT_LOCATION)}
+                          />
+                        )}
                         onCancel={() => onOpenChange(false)}
                       />
                     ) : mode === "project-create" ? (
                       // Opened straight to New project (the Home picker, a
                       // menu): Cancel closes. From the chooser, it goes back.
-                      createProjectForm(
-                        () => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add")),
-                        true,
-                      )
+                      createProjectForm(() => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add")))
                     ) : mode === "project-clone" ? (
                       <AddProjectForm
                         initialMachineIds={

@@ -1,5 +1,5 @@
-import React, { useCallback, useRef, useState } from "react";
-import { ArrowCounterClockwise, CheckCircle, GitMerge, Warning } from "@phosphor-icons/react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowCounterClockwise, ArrowRight, CheckCircle, GitBranch, Warning } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { extractError } from "../../lib/format";
 import { useLaneChatHandoff } from "../../lib/laneChatHandoff";
@@ -40,6 +40,66 @@ type MergeState =
   | { kind: "undo_conflict"; targetBranch: string; mergeCommitSha: string; conflictingFiles: string[] }
   | { kind: "undo_error"; targetBranch: string; mergeCommitSha: string; message: string }
   | { kind: "error"; message: string };
+
+function middleTruncateBranch(raw: string, maxChars = 22): string {
+  if (raw.length <= maxChars) return raw;
+  const keepStart = Math.ceil((maxChars - 3) / 2);
+  const keepEnd = Math.floor((maxChars - 3) / 2);
+  return `${raw.slice(0, keepStart)}...${raw.slice(raw.length - keepEnd)}`;
+}
+
+/** Draws a crisp checkmark stroke in 240ms while respecting reduced motion. */
+function AnimatedMergeCheck() {
+  const pathRef = useRef<SVGPathElement | null>(null);
+
+  useEffect(() => {
+    const path = pathRef.current;
+    if (!path || typeof path.animate !== "function") return;
+    const reduced =
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+      || document.documentElement.dataset.motion === "reduced";
+    if (reduced) return;
+    const length = typeof path.getTotalLength === "function" ? path.getTotalLength() : 20;
+    path.style.strokeDasharray = `${length}`;
+    path.style.strokeDashoffset = `${length}`;
+    const animation = path.animate(
+      [{ strokeDashoffset: length }, { strokeDashoffset: 0 }],
+      { duration: 240, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" },
+    );
+    return () => {
+      animation.cancel();
+    };
+  }, []);
+
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden
+      className="shrink-0"
+      style={{ color: "var(--kit-ok)" }}
+    >
+      <circle
+        cx="8"
+        cy="8"
+        r="7"
+        fill="color-mix(in srgb, var(--kit-ok) 15%, transparent)"
+        stroke="currentColor"
+        strokeWidth="1.25"
+      />
+      <path
+        ref={pathRef}
+        d="M5 8.2L7.1 10.3L11.2 5.9"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 /**
  * Safe off-worktree Merge-to-main + Undo surface for non-GitHub child lanes.
@@ -177,71 +237,91 @@ export function FinishLaneReview({
   if (!canFinishLaneClient()) return null;
 
   const busy = state.kind === "merging" || state.kind === "undoing";
+  const sourceLabel = laneName?.trim() || "this lane";
+  const targetChip = state.kind === "merged" || state.kind === "already_merged"
+    ? state.targetBranch
+    : branchLabel;
 
   return (
     <div className="kit-panel flex flex-col gap-2 p-2.5" data-testid="finish-lane-review">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2 text-[12px]">
-          {state.kind === "merged" ? (
-            <>
-              <CheckCircle size={15} weight="fill" style={{ color: "var(--kit-ok)" }} aria-hidden />
-              <span className="font-medium text-fg">
-                Merged to {state.targetBranch}
-              </span>
-              {state.primaryNeedsUpdate ? (
-                <span className="text-muted-fg">New version available on main checkout.</span>
-              ) : null}
-            </>
-          ) : state.kind === "already_merged" ? (
-            <>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12px]">
+          <span
+            className="inline-flex h-7 min-w-0 items-center gap-1.5 font-mono text-[11.5px]"
+            aria-label={`${sourceLabel} to ${targetChip}`}
+          >
+            <span className="kit-tag inline-flex items-center gap-1" title={sourceLabel}>
+              <GitBranch size={10} weight="bold" aria-hidden />
+              <span>{middleTruncateBranch(sourceLabel)}</span>
+            </span>
+            {state.kind === "merged" ? (
+              <AnimatedMergeCheck />
+            ) : state.kind === "already_merged" ? (
               <CheckCircle size={15} weight="regular" style={{ color: "var(--kit-ok)" }} aria-hidden />
-              <span className="text-muted-fg">Already up to date with {state.targetBranch}.</span>
-            </>
-          ) : (
-            <>
-              <GitMerge size={14} className="shrink-0 text-muted-fg" aria-hidden />
-              <span className="font-medium text-fg">Merge to {branchLabel}</span>
-              {typeof fileCount === "number" && fileCount > 0 ? (
-                <span className="kit-num text-[11.5px] text-muted-fg">
-                  {fileCount} {fileCount === 1 ? "file" : "files"}
-                  {typeof additions === "number" && typeof deletions === "number"
-                    ? ` (+${additions} -${deletions})`
-                    : ""}
+            ) : (
+              <ArrowRight size={11} style={{ color: "var(--kit-text-3)" }} aria-hidden />
+            )}
+            <span className="kit-tag inline-flex shrink-0 items-center gap-1" data-tone="accent">
+              <span>{targetChip}</span>
+            </span>
+          </span>
+
+          {state.kind === "merged" ? (
+            <span className="text-[12px] font-medium text-fg">
+              Merged
+              {state.primaryNeedsUpdate ? (
+                <span className="ml-1.5 font-normal" style={{ color: "var(--kit-text-2)" }}>
+                  Your main folder needs an update.
                 </span>
               ) : null}
-            </>
-          )}
+            </span>
+          ) : state.kind === "already_merged" ? (
+            <span className="text-[12px]" style={{ color: "var(--kit-text-2)" }}>
+              Already up to date.
+            </span>
+          ) : typeof fileCount === "number" && fileCount > 0 ? (
+            <span className="kit-num inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--kit-text-2)" }}>
+              <span>{fileCount} {fileCount === 1 ? "file" : "files"}</span>
+              {typeof additions === "number" && typeof deletions === "number" ? (
+                <span className="inline-flex items-center gap-1">
+                  <span style={{ color: "var(--kit-ok)" }}>+{additions}</span>
+                  <span style={{ color: "var(--kit-crit)" }}>-{deletions}</span>
+                </span>
+              ) : null}
+            </span>
+          ) : null}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {state.kind === "merged" ? (
+        <div className="flex shrink-0 items-center justify-end gap-1.5">
+          {state.kind !== "merged" && state.kind !== "undoing" && onSeeChanges ? (
             <button
               type="button"
               className="kit-btn kit-btn-ghost"
               data-size="sm"
-              data-testid="finish-lane-undo"
-              onClick={() => void handleUndo(state.targetBranch, state.mergeCommitSha)}
+              disabled={busy}
+              onClick={onSeeChanges}
             >
-              <ArrowCounterClockwise size={13} aria-hidden />
-              Undo
+              See changes
             </button>
-          ) : state.kind === "undoing" ? (
-            <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" disabled>
-              Undoing...
-            </button>
-          ) : (
-            <>
-              {onSeeChanges ? (
-                <button
-                  type="button"
-                  className="kit-btn kit-btn-ghost"
-                  data-size="sm"
-                  disabled={busy}
-                  onClick={onSeeChanges}
-                >
-                  See changes
-                </button>
-              ) : null}
+          ) : null}
+
+          <div className="flex min-w-[104px] shrink-0 justify-end">
+            {state.kind === "merged" ? (
+              <button
+                type="button"
+                className="kit-btn kit-btn-ghost"
+                data-size="sm"
+                data-testid="finish-lane-undo"
+                onClick={() => void handleUndo(state.targetBranch, state.mergeCommitSha)}
+              >
+                <ArrowCounterClockwise size={13} aria-hidden />
+                Undo merge
+              </button>
+            ) : state.kind === "undoing" ? (
+              <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" disabled>
+                Undoing...
+              </button>
+            ) : (
               <button
                 type="button"
                 className="kit-btn kit-btn-primary"
@@ -252,8 +332,8 @@ export function FinishLaneReview({
               >
                 {state.kind === "merging" ? "Merging..." : `Merge to ${branchLabel}`}
               </button>
-            </>
-          )}
+            )}
+          </div>
         </div>
       </div>
 

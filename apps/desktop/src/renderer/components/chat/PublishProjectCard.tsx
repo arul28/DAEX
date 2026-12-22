@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { GithubLogo, GlobeHemisphereWest, LockSimple, Warning } from "@phosphor-icons/react";
+import { GithubLogo, GlobeHemisphereWest, LockSimple, Warning, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import {
   publishToGithubAnswers,
@@ -16,7 +16,7 @@ import {
   classifyPublishFailureKind,
 } from "../projects/publishAnalytics";
 import { Banner } from "../ui/notice";
-import { AgentCardFrame, CardError, cardEscapeHandler } from "./composerCardParts";
+import { CardError, cardEscapeHandler } from "./composerCardParts";
 
 export type PublishProjectCardProps = {
   request: PendingInputRequest;
@@ -33,9 +33,9 @@ export type PublishProjectCardProps = {
 
 /**
  * In-chat native card rendered for `nativeInputCards` `kind === "project-publish"`
- * (`daexProjectPublishCard`). Lets the user review owner, repository name, and
- * visibility (defaulting Private) and confirm publishing all committed branches
- * and tags to GitHub without leaving the chat.
+ * (`daexProjectPublishCard`). Compact floating `.kit-card` beside the composer:
+ * GitHub mark, crisp title, mono destination preview, inline validation on
+ * blur/edit, small accent primary CTA, and quiet dismiss. No decorative horizon.
  */
 export function PublishProjectCard({
   request,
@@ -175,31 +175,117 @@ export function PublishProjectCard({
     ? ownerErrorId
     : (!trimmedOwner && personalLogin ? ownerHintId : undefined);
 
+  const primaryButtonStyle = {
+    borderColor: "transparent",
+    background: canSubmit || !confirming
+      ? "var(--project-accent, var(--color-accent))"
+      : "color-mix(in srgb, var(--project-accent, var(--color-accent)) 28%, transparent)",
+    color: canSubmit || !confirming
+      ? "var(--project-on-accent, var(--color-bg))"
+      : "var(--kit-text-2)",
+    fontWeight: 600,
+  };
+
   return (
-    <AgentCardFrame
-      testId="publish-project-card"
-      askerFamily={askerFamily}
-      askerName={askerName}
-      headline="Publish this project to GitHub?"
-      tile={<GithubLogo size={15} weight="fill" aria-hidden />}
-      onDecline={handleDecline}
-      responding={busy}
+    <section
+      role="group"
+      aria-label="Publish to GitHub"
+      data-testid="publish-project-card"
+      className="kit-card"
+      data-float="true"
       onKeyDown={onKeyDown}
+      tabIndex={-1}
     >
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-col gap-1">
-          <p className="m-0 text-[13px] font-semibold text-fg">
-            Publish this project to GitHub?
-          </p>
-          {card.reason ? (
-            <p className="m-0 text-[12px] leading-snug text-muted-fg">
-              {card.reason}
-            </p>
-          ) : null}
-          <p className="m-0 text-[11.5px] text-muted-fg">
-            All committed branches and tags will be published. Your chats and lanes stay here.
-          </p>
+      {/* Compact 56px top row: GitHub mark, title, mono destination, accent CTA, quiet dismiss. */}
+      <div
+        className="flex min-h-[56px] flex-wrap items-center gap-3 px-3.5 py-2.5"
+        style={{ borderBottom: "1px solid var(--kit-rule)" }}
+      >
+        <span
+          className="inline-grid h-8 w-8 shrink-0 place-items-center rounded-[9px]"
+          style={{
+            background: "var(--project-inset, var(--kit-hover))",
+            border: "1px solid var(--project-edge, var(--kit-card-edge))",
+            color: "var(--color-fg)",
+          }}
+          aria-hidden
+        >
+          <GithubLogo size={16} weight="fill" />
+        </span>
+
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-[13px] font-semibold text-fg">
+              Publish to GitHub
+            </span>
+            <span className="kit-tag inline-flex items-center gap-1">
+              {isPrivate ? <LockSimple size={10} weight="bold" aria-hidden /> : <GlobeHemisphereWest size={10} weight="bold" aria-hidden />}
+              {isPrivate ? "Private" : "Public"}
+            </span>
+          </div>
+          <span className="truncate font-mono text-[11.5px]" style={{ color: "var(--kit-text-2)" }}>
+            {destinationLabel ?? `${askerName} wants to publish this project`}
+          </span>
         </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {confirming ? (
+            <>
+              <button
+                type="button"
+                className="kit-btn kit-btn-ghost"
+                data-size="sm"
+                disabled={busy}
+                onClick={() => setConfirming(false)}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                className="kit-btn"
+                data-size="sm"
+                style={primaryButtonStyle}
+                disabled={!canSubmit}
+                data-testid="publish-project-card-confirm"
+                onClick={handlePublish}
+              >
+                {busy ? "Publishing..." : isPrivate ? "Confirm publish" : "Confirm public"}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="kit-btn"
+              data-size="sm"
+              style={primaryButtonStyle}
+              disabled={busy}
+              data-testid="publish-project-card-review"
+              onClick={handleReview}
+            >
+              Publish
+            </button>
+          )}
+          <button
+            type="button"
+            className="kit-icon-btn"
+            disabled={busy}
+            title="Not now (Esc)"
+            aria-label="Not now"
+            data-testid="publish-project-card-decline"
+            onClick={handleDecline}
+          >
+            <X size={13} weight="bold" aria-hidden />
+          </button>
+        </div>
+      </div>
+
+      {/* Compact inline details and live validation. */}
+      <div className="flex flex-col gap-2.5 px-3.5 py-2.5">
+        {card.reason ? (
+          <p className="m-0 text-[12px] leading-snug" style={{ color: "var(--kit-text-2)" }}>
+            {card.reason}
+          </p>
+        ) : null}
 
         {sizeWarningDetail ? (
           <Banner
@@ -236,77 +322,76 @@ export function PublishProjectCard({
           />
         ) : null}
 
-        <div className="kit-panel flex flex-col gap-2.5 p-2.5">
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <label className="flex flex-col gap-1">
-              <span className="text-[11px] font-medium text-muted-fg">Owner</span>
-              <input
-                type="text"
-                className="kit-input w-full"
-                data-size="sm"
-                placeholder={personalLogin || "Personal account or org"}
-                value={owner}
-                disabled={busy}
-                aria-invalid={showOwnerError ? "true" : undefined}
-                aria-describedby={ownerDescribedBy}
-                onChange={(event) => {
-                  setOwner(event.target.value);
-                  setOwnerTouched(true);
-                  setConfirming(false);
-                }}
-                onBlur={() => setOwnerTouched(true)}
-              />
-              {showOwnerError ? (
-                <span id={ownerErrorId} role="alert" className="text-[11px]" style={{ color: "var(--kit-crit)" }}>
-                  {ownerError}
-                </span>
-              ) : !trimmedOwner && personalLogin ? (
-                <span id={ownerHintId} className="text-[11px] text-muted-fg">
-                  Uses personal account <span className="font-mono text-fg/85">{personalLogin}</span>.
-                </span>
-              ) : null}
-            </label>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)_auto] sm:items-start">
+          <label className="flex min-w-0 flex-col gap-1">
+            <span className="text-[11px] font-medium" style={{ color: "var(--kit-text-3)" }}>Owner</span>
+            <input
+              type="text"
+              className="kit-input w-full font-mono"
+              data-size="sm"
+              placeholder={personalLogin || "account or org"}
+              value={owner}
+              disabled={busy}
+              aria-invalid={showOwnerError ? "true" : undefined}
+              aria-describedby={ownerDescribedBy}
+              onChange={(event) => {
+                setOwner(event.target.value);
+                setOwnerTouched(true);
+                setConfirming(false);
+              }}
+              onBlur={() => setOwnerTouched(true)}
+            />
+            {showOwnerError ? (
+              <span id={ownerErrorId} role="alert" className="text-[11px]" style={{ color: "var(--kit-crit)" }}>
+                {ownerError}
+              </span>
+            ) : !trimmedOwner && personalLogin ? (
+              <span id={ownerHintId} className="text-[11px]" style={{ color: "var(--kit-text-3)" }}>
+                Uses <span className="font-mono text-fg">{personalLogin}</span>
+              </span>
+            ) : null}
+          </label>
 
-            <label className="flex flex-col gap-1">
-              <span className="text-[11px] font-medium text-muted-fg">Repository name</span>
-              <input
-                type="text"
-                className="kit-input w-full font-mono"
-                data-size="sm"
-                placeholder="my-project"
-                value={name}
-                disabled={busy}
-                aria-invalid={showNameError ? "true" : undefined}
-                aria-describedby={showNameError ? nameErrorId : undefined}
-                onChange={(event) => {
-                  setName(event.target.value);
-                  setNameTouched(true);
-                  setConfirming(false);
-                }}
-                onBlur={() => setNameTouched(true)}
-              />
-              {showNameError ? (
-                <span id={nameErrorId} role="alert" className="text-[11px]" style={{ color: "var(--kit-crit)" }}>
-                  {nameError}
-                </span>
-              ) : null}
-            </label>
-          </div>
+          <label className="flex min-w-0 flex-col gap-1">
+            <span className="text-[11px] font-medium" style={{ color: "var(--kit-text-3)" }}>Repository</span>
+            <input
+              type="text"
+              className="kit-input w-full font-mono"
+              data-size="sm"
+              placeholder="my-project"
+              value={name}
+              disabled={busy}
+              aria-invalid={showNameError ? "true" : undefined}
+              aria-describedby={showNameError ? nameErrorId : undefined}
+              onChange={(event) => {
+                setName(event.target.value);
+                setNameTouched(true);
+                setConfirming(false);
+              }}
+              onBlur={() => setNameTouched(true)}
+            />
+            {showNameError ? (
+              <span id={nameErrorId} role="alert" className="text-[11px]" style={{ color: "var(--kit-crit)" }}>
+                {nameError}
+              </span>
+            ) : null}
+          </label>
 
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium" style={{ color: "var(--kit-text-3)" }}>Visibility</span>
             <div className="kit-seg" data-case="sentence" role="radiogroup" aria-label="Repository visibility">
               <button
                 type="button"
                 role="radio"
                 aria-checked={isPrivate}
                 disabled={busy}
-                className="inline-flex items-center justify-center gap-1.5"
+                className="inline-flex items-center justify-center gap-1"
                 onClick={() => {
                   setIsPrivate(true);
                   setConfirming(false);
                 }}
               >
-                <LockSimple size={12} aria-hidden />
+                <LockSimple size={11} aria-hidden />
                 Private
               </button>
               <button
@@ -314,29 +399,17 @@ export function PublishProjectCard({
                 role="radio"
                 aria-checked={!isPrivate}
                 disabled={busy}
-                className="inline-flex items-center justify-center gap-1.5"
+                className="inline-flex items-center justify-center gap-1"
                 onClick={() => {
                   setIsPrivate(false);
                   setConfirming(false);
                 }}
               >
-                <GlobeHemisphereWest size={12} aria-hidden />
+                <GlobeHemisphereWest size={11} aria-hidden />
                 Public
               </button>
             </div>
-            <span className="text-[11px] text-muted-fg">
-              {isPrivate ? "Only people you give access to can see this repository." : "Anyone can read the code and its history."}
-            </span>
           </div>
-
-          {destinationLabel ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-fg/[0.07] pt-2 text-[11.5px]">
-              <span className="text-muted-fg">Destination</span>
-              <span className="font-mono text-fg/90">
-                {destinationLabel} ({isPrivate ? "Private" : "Public"})
-              </span>
-            </div>
-          ) : null}
         </div>
 
         {confirming && destinationLabel ? (
@@ -346,62 +419,18 @@ export function PublishProjectCard({
               id: "publish-project-card-confirm-destination",
               tone: isPrivate ? "info" : "warning",
               title: isPrivate ? "Confirm GitHub destination" : "Confirm public GitHub repository",
-              detail: `This will create ${destinationLabel} (${isPrivate ? "Private" : "Public"}) and push all committed branches and tags.`,
+              detail: `Creates ${destinationLabel} (${isPrivate ? "Private" : "Public"}) and pushes all committed branches and tags. Your chats and lanes stay here.`,
               report: false,
             }}
           />
-        ) : null}
+        ) : (
+          <p className="m-0 text-[11px]" style={{ color: "var(--kit-text-3)" }}>
+            Publishes committed branches and tags. Your chats and lanes stay here.
+          </p>
+        )}
 
         {error ? <CardError id="publish-project-card-error" message={error} /> : null}
-
-        <div className="flex items-center justify-end gap-2">
-          {confirming ? (
-            <button
-              type="button"
-              className="kit-btn kit-btn-ghost"
-              data-size="sm"
-              disabled={busy}
-              onClick={() => setConfirming(false)}
-            >
-              Edit details
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="kit-btn kit-btn-ghost"
-              data-size="sm"
-              disabled={busy}
-              data-testid="publish-project-card-decline"
-              onClick={handleDecline}
-            >
-              Not now
-            </button>
-          )}
-          {confirming ? (
-            <button
-              type="button"
-              className="kit-btn kit-btn-primary"
-              data-size="sm"
-              disabled={!canSubmit}
-              data-testid="publish-project-card-confirm"
-              onClick={handlePublish}
-            >
-              {busy ? "Publishing..." : isPrivate ? "Confirm publish" : "Confirm public publish"}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="kit-btn kit-btn-primary"
-              data-size="sm"
-              disabled={busy}
-              data-testid="publish-project-card-review"
-              onClick={handleReview}
-            >
-              Review and publish
-            </button>
-          )}
-        </div>
       </div>
-    </AgentCardFrame>
+    </section>
   );
 }

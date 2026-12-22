@@ -3,7 +3,7 @@ import { isWebClientMode } from "../../../lib/webClientMode";
 import { useAccountUserId } from "../../../lib/account";
 import { webAnalyticsAllowed } from "../../../webclient/preConnectAnalytics";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChatCircleText } from "@phosphor-icons/react";
+import { ChatCircleText, Check } from "@phosphor-icons/react";
 import {
   SURVEY_RESPONSE_MAX_LENGTH,
   SURVEY_REWARD_HOURS,
@@ -50,14 +50,52 @@ async function deliverSurveyDismissal(args: {
   }
 }
 
-/** Layout only: the kit classes own colour and type. */
-const STACK: CSSProperties = { display: "flex", flexDirection: "column", gap: 6, marginTop: 2 };
-const CHOICES: CSSProperties = { display: "flex", flexDirection: "column", alignItems: "stretch" };
-const CHOICE_BUTTON: CSSProperties = { height: "auto", minHeight: 24, padding: "3px 8px", textAlign: "left", whiteSpace: "normal" };
-const RATING: CSSProperties = { display: "flex", flexWrap: "wrap", justifyContent: "space-between" };
+const ANSWER_WRAP: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 6,
+  marginTop: 2,
+  border: 0,
+  background: "transparent",
+  boxShadow: "none",
+  backdropFilter: "none",
+  WebkitBackdropFilter: "none",
+  overflow: "visible",
+};
+const CHOICES: CSSProperties = { display: "flex", flexDirection: "column", gap: 6, alignItems: "stretch" };
+const RATING: CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(36px, 1fr))", gap: 6 };
 const RATING_LABELS: CSSProperties = { display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--kit-text-3)" };
-const TEXTAREA: CSSProperties = { height: 72, width: "100%", padding: "6px 10px", resize: "none", boxSizing: "border-box" };
-const OTHER_INPUT: CSSProperties = { width: "100%", boxSizing: "border-box" };
+const TEXTAREA: CSSProperties = { height: 76, width: "100%", padding: "8px 10px", borderRadius: 10, resize: "none", boxSizing: "border-box" };
+const OTHER_INPUT: CSSProperties = { width: "100%", height: 36, borderRadius: 10, boxSizing: "border-box" };
+const TITLE_ROW: CSSProperties = { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, minWidth: 0, width: "100%" };
+const STEP_NUM: CSSProperties = { flexShrink: 0, fontSize: 11, fontWeight: 500, color: "var(--kit-text-3)" };
+
+function answerButtonStyle(selected: boolean, centered = false): CSSProperties {
+  return {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: centered ? "center" : "space-between",
+    gap: 8,
+    minHeight: 34,
+    padding: centered ? "0 10px" : "6px 14px",
+    borderRadius: 999,
+    border: selected
+      ? "1.5px solid var(--project-accent, var(--color-accent))"
+      : "1px solid var(--kit-panel-edge)",
+    background: selected
+      ? "color-mix(in srgb, var(--project-accent, var(--color-accent)) 14%, transparent)"
+      : "var(--kit-panel-bg)",
+    boxShadow: selected ? "inset 0 1px var(--craft-specular, transparent)" : undefined,
+    color: selected ? "var(--color-fg)" : "var(--kit-text-2)",
+    fontFamily: "var(--font-sans)",
+    fontSize: 12.5,
+    fontWeight: selected ? 600 : 500,
+    lineHeight: 1.35,
+    textAlign: centered ? "center" : "left",
+    whiteSpace: "normal",
+    cursor: "pointer",
+  };
+}
 
 function ratingValues(question: Extract<ProductSurveyQuestion, { type: "rating" }>): number[] {
   return Array.from({ length: question.max - question.min + 1 }, (_, index) => question.min + index);
@@ -273,7 +311,7 @@ export default function SurveyCard({
     const answer = choices[question.id];
     if (question.type === "open") {
       return (
-        <div style={STACK}>
+        <div style={ANSWER_WRAP}>
           <textarea
             key={question.id}
             className="kit-input"
@@ -292,19 +330,24 @@ export default function SurveyCard({
     }
     if (question.type === "rating") {
       return (
-        <div style={STACK}>
-          <div className="kit-seg" data-case="sentence" role="radiogroup" aria-label={question.question} style={RATING}>
-            {ratingValues(question).map((value) => (
-              <button
-                key={value}
-                type="button"
-                role="radio"
-                aria-checked={answer === String(value)}
-                onClick={() => pick(question, String(value))}
-              >
-                {value}
-              </button>
-            ))}
+        <div className="kit-card" data-float="true" style={ANSWER_WRAP}>
+          <div role="radiogroup" aria-label={question.question} style={RATING}>
+            {ratingValues(question).map((value) => {
+              const selected = answer === String(value);
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className="kit-num"
+                  style={answerButtonStyle(selected, true)}
+                  onClick={() => pick(question, String(value))}
+                >
+                  {value}
+                </button>
+              );
+            })}
           </div>
           {question.lowerBoundLabel || question.upperBoundLabel ? (
             <div style={RATING_LABELS}>
@@ -320,10 +363,8 @@ export default function SurveyCard({
       const other = otherLabel(question);
       const otherPicked = other != null && (multiple ? Array.isArray(answer) && answer.includes(other) : answer === other);
       return (
-        <div style={STACK}>
+        <div className="kit-card" data-float="true" style={ANSWER_WRAP}>
           <div
-            className="kit-seg"
-            data-case="sentence"
             role={multiple ? "group" : "radiogroup"}
             aria-label={question.question}
             style={CHOICES}
@@ -336,10 +377,13 @@ export default function SurveyCard({
                   type="button"
                   role={multiple ? "checkbox" : "radio"}
                   aria-checked={checked}
-                  style={CHOICE_BUTTON}
+                  style={answerButtonStyle(checked)}
                   onClick={() => pick(question, choice)}
                 >
-                  {choice}
+                  <span>{choice}</span>
+                  {checked ? (
+                    <Check size={14} weight="bold" style={{ flexShrink: 0, color: "var(--project-accent, var(--color-accent))" }} aria-hidden />
+                  ) : null}
                 </button>
               );
             })}
@@ -391,9 +435,14 @@ export default function SurveyCard({
     return [primary, { label: "Not now", variant: "secondary", title: "Hide this question", onClick: dismiss }];
   }, [advance, dismiss, filled, last, question, retry, send]);
 
-  const icon = useMemo(() => <ChatCircleText size={21} weight="duotone" />, []);
+  const icon = useMemo(() => <ChatCircleText size={20} weight="duotone" />, []);
   const hasOpenQuestion = useMemo(() => survey.questions.some((q) => q.type === "open"), [survey.questions]);
-  const rewardSuffix = !isWebClientMode() && hasOpenQuestion ? ` · +${SURVEY_REWARD_HOURS} free Cloud hrs` : "";
+  const desktopRewardHint = !isWebClientMode() && hasOpenQuestion
+    ? `+${SURVEY_REWARD_HOURS} free ${BRAND.CLOUD_NAME} hours for a short note`
+    : null;
+  const detailText = retry
+    ? "Could not save your response. Try again."
+    : question?.description ?? desktopRewardHint ?? undefined;
 
   useAppBanner(
     question
@@ -401,11 +450,19 @@ export default function SurveyCard({
           id: BANNER_ID,
           tone: "accent",
           icon,
-          eyebrow: survey.questions.length > 1
-            ? `Quick question · ${step + 1} of ${survey.questions.length}${rewardSuffix}`
-            : `Quick question${rewardSuffix}`,
-          title: question.question,
-          detail: retry ? "Could not save your response. Try again." : question.description ?? undefined,
+          eyebrow: null,
+          ariaLabel: question.question,
+          title: (
+            <span style={TITLE_ROW}>
+              <span>{question.question}</span>
+              {survey.questions.length > 1 ? (
+                <span className="kit-num" style={STEP_NUM}>
+                  {step + 1} of {survey.questions.length}
+                </span>
+              ) : null}
+            </span>
+          ),
+          detail: detailText,
           extra,
           actions,
         }

@@ -14,9 +14,11 @@ export type CopyDestinationRowProps = {
 export function CopyDestinationRow(props: CopyDestinationRowProps): React.ReactElement {
   const path = props.foundMatchPath || props.path;
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-[color:var(--kit-text-2)]" aria-live="polite">
-      <FolderSimple size={15} />
-      <span>{props.loading ? "Checking folder..." : props.foundMatchPath ? "Found in" : props.prefix ?? "Copies to"}</span>
+    <div className="ade-project-copy-row flex min-w-0 flex-wrap items-center gap-2 text-xs text-[color:var(--kit-text-2)]" aria-live="polite">
+      <FolderSimple size={15} className="shrink-0" aria-hidden />
+      <span className={props.prefix === "Folder" && !props.loading && !props.foundMatchPath ? "sr-only" : undefined}>
+        {props.loading ? "Checking folder..." : props.foundMatchPath ? "Found in" : props.prefix ?? "Copies to"}
+      </span>
       {!props.loading && path && (
         <span className="min-w-0 flex-1 overflow-hidden font-mono" aria-label={path}>
           <MiddleTruncatedPath path={welcomeDisplayPath(path)} title={path} />
