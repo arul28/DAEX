@@ -49722,7 +49722,7 @@ function createLinkOwnershipResolver(
       const linked = await connectForLink(options);
       connection = linked.connection;
       // The brain names this project only for what is this project's.
-      const subject: JsonObject = target.kind === "session"
+      const subject: JsonObject = (target.kind === "session" || target.kind === "call")
         ? { sessionId: target.sessionId, ...(target.laneId ? { laneId: target.laneId } : {}) }
         : target.kind === "lane"
           ? { laneId: target.laneId }
@@ -49752,7 +49752,9 @@ function createLinkOwnershipResolver(
     // A chat this folder's project does not hold (another project here, or
     // another machine): its machine and project from where it lives, so the
     // link opens it in the app instead of as a web page.
-    const sessionId = target.kind === "session" || target.kind === "automation-run" ? target.sessionId?.trim() : null;
+    const sessionId = (target.kind === "session" || target.kind === "automation-run" || target.kind === "call")
+      ? target.sessionId?.trim()
+      : null;
     if (!sessionId) return null;
     return await chatLinkOwnershipFromAccount(options, sessionId).catch(() => null);
   };

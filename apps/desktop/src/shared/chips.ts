@@ -326,6 +326,13 @@ export function chipFromDeeplinkTarget(url: string, target: DeeplinkTarget): Chi
     case "bot":
       // An address only: the scout's name is the account's, read where it opens.
       return { kind: "ade_link", token: url, label: `${BRAND.NAME} ${BRAND.BOT_NOUN}`, source };
+    case "call":
+      return {
+        kind: "ade_link",
+        token: url,
+        label: target.targetKind === "bot" ? `Call ${BRAND.BOT_NOUN}` : "Voice call",
+        source,
+      };
     case "automation-run":
       return { kind: "ade_link", token: url, label: "Automation run", source };
     case "open": {

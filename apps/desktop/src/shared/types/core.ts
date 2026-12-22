@@ -770,6 +770,11 @@ export type AppNavigationTarget =
        */
       missingOnMachine?: boolean;
       /**
+       * From a `type=call` deeplink: start a live DAEX Voice call as soon as
+       * this chat's composer mounts and is ready.
+       */
+      startVoiceCall?: boolean;
+      /**
        * From Activity: the chat's computer can't answer (deleted, asleep or
        * unreachable), so it opens from the account's saved copy, as the Work
        * list shows it. Never a pair or a wake.

@@ -619,7 +619,8 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       { callId: args.callId, name: args.name, arguments: args.arguments },
     );
 
-    if (args.name !== "end_call" && args.name !== "send_to_chat" && session.lookups.length < MAX_LOOKUPS) {
+    const isSilentWatchTick = args.name === "look_at_surface" && args.arguments?.liveWatchTick === true;
+    if (args.name !== "end_call" && args.name !== "send_to_chat" && !isSilentWatchTick && session.lookups.length < MAX_LOOKUPS) {
       session.lookups.push(result.lookup);
     }
     return result;

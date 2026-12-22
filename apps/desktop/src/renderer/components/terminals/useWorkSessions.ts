@@ -102,6 +102,7 @@ import {
 } from "./cliLaunch";
 import { sortLanesForTabs } from "../lanes/laneUtils";
 import { setPendingSessionAnchor } from "./pendingSessionAnchors";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useWorkSendStarts } from "./useWorkSendStarts";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
 import {
@@ -1162,6 +1163,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     laneFilter: string | null;
     sessionListOrganization: WorkSessionListOrganization | null;
     expandSectionId: string | null;
+    workViewMode?: "list" | null;
+    workFocusGrid?: false | null;
   } | null>(null);
 
   const projectViewState = useMemo(() => {
@@ -1174,6 +1177,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       laneFilter: deeplinkViewOverride.laneFilter ?? persisted.laneFilter,
       sessionListOrganization:
         deeplinkViewOverride.sessionListOrganization ?? persisted.sessionListOrganization,
+      workViewMode: deeplinkViewOverride.workViewMode ?? persisted.workViewMode,
+      workFocusGrid:
+        deeplinkViewOverride.workFocusGrid === false ? false : persisted.workFocusGrid,
       workCollapsedSectionIds: deeplinkViewOverride.expandSectionId
         ? [
           ...(persisted.workCollapsedSectionIds ?? []).filter(
@@ -1957,7 +1963,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const stripUrlFilterParams = useCallback(() => {
     if (!isWorkRoute) return;
     const nextParams = new URLSearchParams(searchParams);
-    for (const key of ["laneId", "lane", "status", "sessionId", "event", "offset", LAUNCH_URL_OPEN_PARAM]) {
+    for (const key of ["laneId", "lane", "status", "sessionId", "event", "offset", "call", LAUNCH_URL_OPEN_PARAM]) {
       nextParams.delete(key);
     }
     // Use URLSearchParams.toString() as the stable comparison anchor: if stripping
@@ -2924,7 +2930,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // session at a different event/offset must set a fresh pending anchor.
     const eventRaw = (searchParams.get("event") ?? "").trim();
     const offsetRaw = (searchParams.get("offset") ?? "").trim();
-    const applyKey = `${sessionParam}|${eventRaw}|${offsetRaw}`;
+    const callRaw = (searchParams.get("call") ?? "").trim();
+    const applyKey = `${sessionParam}|${eventRaw}|${offsetRaw}|${callRaw}`;
     if (appliedQuerySessionIdRef.current === applyKey) return;
     if (pendingProjectSwitchRef.current != null) return;
 
@@ -2944,6 +2951,20 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       event: /^\d+$/.test(eventRaw) ? Number(eventRaw) : undefined,
       offset: /^\d+$/.test(offsetRaw) ? Number(offsetRaw) : undefined,
     });
+    const wantsCall = searchParams.get("call") === "1";
+    if (wantsCall) {
+      requestPendingVoiceCall({ kind: "session", sessionId: session.id });
+      // Transiently leave board mode and focus grid so the session's chat
+      // composer mounts and consumes the pending voice call without overwriting
+      // the user's persisted view preferences.
+      setDeeplinkViewOverride((prev) => ({
+        laneFilter: prev?.laneFilter ?? null,
+        sessionListOrganization: prev?.sessionListOrganization ?? null,
+        expandSectionId: prev?.expandSectionId ?? null,
+        workViewMode: "list",
+        workFocusGrid: false,
+      }));
+    }
     selectLaneForActiveTab(session.id);
     focusSession(session.id);
     setProjectViewState((prev) => {
