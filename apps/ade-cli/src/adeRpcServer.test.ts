@@ -4736,6 +4736,10 @@ describe("adeRpcServer", () => {
       if (sessionId === "chat-1") return ownChat;
       return null;
     });
+    fixture.runtime.agentChatService = {
+      ...fixture.runtime.agentChatService,
+      getPermissionCeiling: vi.fn(() => "auto-edit"),
+    };
     const lane1Cwd = path.resolve(fixture.runtime.laneService.getLaneWorktreePath("lane-1"));
     const lane2Cwd = path.resolve(fixture.runtime.laneService.getLaneWorktreePath("lane-2"));
     const outsideCwd = path.resolve(fixture.runtime.projectRoot, "..", "outside-project");
@@ -4863,6 +4867,7 @@ describe("adeRpcServer", () => {
       target: "cli",
       mode: "resume",
       enforceLaneScopeCwd: lane1Cwd,
+      permissionCeiling: "auto-edit",
     });
 
     const importedOwnCliFork = await callTool(handler, "run_ade_action", {
@@ -4884,6 +4889,7 @@ describe("adeRpcServer", () => {
       target: "cli",
       mode: "fork",
       enforceLaneScopeCwd: lane1Cwd,
+      permissionCeiling: "auto-edit",
     });
 
     const importedOwnChat = await callTool(handler, "run_ade_action", {
@@ -4895,6 +4901,8 @@ describe("adeRpcServer", () => {
         laneId: "lane-1",
         target: "chat",
         mode: "resume",
+        // The runtime's field: a caller cannot raise its own access.
+        permissionCeiling: "full-auto",
       },
     });
     expect(importedOwnChat?.isError).toBeUndefined();
@@ -4905,6 +4913,7 @@ describe("adeRpcServer", () => {
       target: "chat",
       mode: "resume",
       enforceLaneScopeCwd: lane1Cwd,
+      permissionCeiling: "auto-edit",
     });
 
     const deniedOtherLaneImport = await callTool(handler, "run_ade_action", {

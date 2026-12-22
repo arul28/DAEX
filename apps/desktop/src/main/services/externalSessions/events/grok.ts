@@ -72,7 +72,7 @@ export const grokRecordsToEvents: JsonlConverter = (records, ctx) => {
       default:
     }
   });
-  return sink.out;
+  return sink.out.filter(({ event }) => (event.type !== "text" && event.type !== "reasoning") || event.text.trim());
 };
 
 /** One `session/update` row of `updates.jsonl`. Its text rows are pieces of one message. */
@@ -87,8 +87,8 @@ function grokUpdateToEvents(
     const text = textOf(update.content);
     const last = sink.out.at(-1)?.event;
     if (last?.type === type) last.text += text;
-    else if (type === "text") sink.text(text, timestamp, `${key}:text`);
-    else sink.reasoning(text, timestamp, `${key}:reasoning`);
+    // Past the sink's own check for blank text: the first piece can be the indent of what follows.
+    else if (text) sink.push({ type, text, itemId: `${key}:${type}` }, timestamp, `${key}:${type}`);
   };
   const itemId = str(update.toolCallId) ?? `${key}:tool`;
   switch (str(update.sessionUpdate)) {

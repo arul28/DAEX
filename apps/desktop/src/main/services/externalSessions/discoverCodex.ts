@@ -39,6 +39,7 @@ import {
   type ExternalSessionFileCandidate,
 } from "./discoveryUtils";
 import { providerConfigHomeDirs } from "./adeConfigHomes";
+import { scanJsonlBackward } from "./events/paging";
 import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexSandbox,
@@ -46,15 +47,10 @@ import type {
   TerminalResumeLaunchConfig,
 } from "../../../shared/types";
 
-const CODEX_LAUNCH_BACKWARD_SCAN_CHUNK_BYTES = 256 * 1024;
-const CODEX_LAUNCH_BACKWARD_SCAN_MAX_BYTES = 64 * 1024 * 1024;
-const CODEX_LAUNCH_BACKWARD_SCAN_MAX_LINE_BYTES = 1024 * 1024;
-const CODEX_HEAD_BYTES = 64 * 1024;
-const CODEX_TAIL_BYTES = 64 * 1024;
 const CODEX_ZST_MAX_OUT_BYTES = 128 * 1024;
 const CODEX_ZST_MAX_IN_BYTES = 256 * 1024;
-/** Second, larger read when the first window ends before the person's first prompt (project rules and DAEX guidance come first). */
-const CODEX_FIRST_PROMPT_MAX_BYTES = 1024 * 1024;
+/** Second, larger read of a compressed rollout whose first window ends before the person's first prompt. */
+const CODEX_ZST_FIRST_PROMPT_BYTES = 1024 * 1024;
 const CODEX_RECENT_SCAN_FLOOR = 1000;
 
 /** Codex's own thread store. Present since the multi-agent rewrite; absent on older installs. */
@@ -238,7 +234,10 @@ function readZstdPrefix(
       }
     });
     dec.on("end", () => finish(true));
-    dec.on("error", () => finish(false));
+    dec.on("error", () => {
+      rs.destroy();
+      finish(false);
+    });
     rs.on("error", () => {
       dec.destroy();
       finish(false);
@@ -296,19 +295,21 @@ async function readCodexRolloutCached(
       return { whole, rollout: buildParsedRollout(records, records, whole ? records : null, whole) };
     };
     let result = await read();
-    if (!result) return null;
+    if (!result) {
+      if (scanStats) scanStats.unreadable += 1;
+      return null;
+    }
     if (!result.rollout.preview && !result.whole) {
-      result = await read(CODEX_FIRST_PROMPT_MAX_BYTES, CODEX_FIRST_PROMPT_MAX_BYTES) ?? result;
+      result = await read(CODEX_ZST_FIRST_PROMPT_BYTES, CODEX_ZST_FIRST_PROMPT_BYTES) ?? result;
     }
     parsed = result.rollout;
   } else {
-    let bounded = readBoundedJsonlFile(filePath, size, CODEX_HEAD_BYTES, CODEX_TAIL_BYTES);
-    if (!bounded) return null;
-    parsed = buildParsedRollout(bounded.head, bounded.tail, bounded.all, true);
-    if (!parsed.preview && !bounded.coveredWholeFile) {
-      bounded = readBoundedJsonlFile(filePath, size, CODEX_FIRST_PROMPT_MAX_BYTES, CODEX_TAIL_BYTES) ?? bounded;
-      parsed = buildParsedRollout(bounded.head, bounded.tail, bounded.all, true);
+    const bounded = readBoundedJsonlFile(filePath, size, (rows) => firstCodexUserText(rows) != null);
+    if (!bounded) {
+      if (scanStats) scanStats.unreadable += 1;
+      return null;
     }
+    parsed = buildParsedRollout(bounded.head, bounded.tail, bounded.all, true);
   }
   codexRolloutCache.set(filePath, size, mtimeMs, parsed);
   return parsed;
@@ -433,6 +434,28 @@ function structuredCodexSource(rawSource: unknown): boolean {
 }
 
 /**
+ * What an import list leaves out: runs without a person at a terminal, and the
+ * threads DAEX's own chats and helpers start. The state DB filters on the same
+ * lists in SQL, so its row ceiling counts sessions that can be listed.
+ */
+const CODEX_HIDDEN_SOURCES = ["exec", "vscode"];
+const CODEX_HIDDEN_ORIGINATORS = ["ade", "ade_desktop", "codex desktop", "codex_exec"];
+const CODEX_HIDDEN_ORIGINATOR_PREFIXES = ["codex_sdk", "ade-title"];
+
+const sqlList = (values: readonly string[]): string => values.map((value) => `'${value}'`).join(", ");
+
+const CODEX_IMPORTABLE_SOURCE_SQL = `COALESCE(t.agent_role, '') = ''
+       AND (t.source IS NULL
+            OR (lower(t.source) NOT IN (${sqlList(CODEX_HIDDEN_SOURCES)})
+                AND substr(t.source, 1, 1) NOT IN ('{', '[')))`;
+
+const CODEX_IMPORTABLE_ORIGINATOR_SQL = `(t.originator IS NULL
+            OR (lower(t.originator) NOT IN (${sqlList(CODEX_HIDDEN_ORIGINATORS)})
+                ${CODEX_HIDDEN_ORIGINATOR_PREFIXES
+                  .map((prefix) => `AND substr(lower(t.originator), 1, ${prefix.length}) <> '${prefix}'`)
+                  .join(" ")}))`;
+
+/**
  * External import is for interactive CLI/user-shell rollouts. Known
  * non-interactive entrypoints are dropped; an unrecognized *string* source is
  * listed anyway, because a new Codex entrypoint silently disappearing from the
@@ -443,7 +466,7 @@ function isImportableCodexSource(rawSource: unknown, ctx: CodexClassifyContext):
   if (structuredCodexSource(rawSource)) return false;
   const source = asString(rawSource)?.toLowerCase();
   if (!source) return true;
-  if (source === "exec" || source === "vscode") return false;
+  if (CODEX_HIDDEN_SOURCES.includes(source)) return false;
   if (source === "cli" || source === "user_shell") return true;
   if (!ctx.warnedSources.has(source)) {
     ctx.warnedSources.add(source);
@@ -455,14 +478,8 @@ function isImportableCodexSource(rawSource: unknown, ctx: CodexClassifyContext):
 function isImportableCodexOriginator(originator: string | null): boolean {
   if (!originator) return true;
   const value = originator.toLowerCase();
-  return !(
-    value === "ade"
-    || value === "ade_desktop"
-    || value === "codex desktop"
-    || value === "codex_exec"
-    || value.startsWith("codex_sdk")
-    || value.startsWith("ade-title")
-  );
+  return !CODEX_HIDDEN_ORIGINATORS.includes(value)
+    && !CODEX_HIDDEN_ORIGINATOR_PREFIXES.some((prefix) => value.startsWith(prefix));
 }
 
 function isImportableCodexSession(meta: CodexSessionMeta, ctx: CodexClassifyContext): boolean {
@@ -552,73 +569,28 @@ async function latestCodexLaunchFromFile(
   filePath: string,
   logger: ExternalSessionDiscoveryArgs["logger"],
 ): Promise<TerminalResumeLaunchConfig | null> {
-  if (filePath.endsWith(".jsonl.zst")) return null;
-  let handle: fs.promises.FileHandle | null = null;
   let launch: TerminalResumeLaunchConfig | null = null;
-  try {
-    handle = await fs.promises.open(filePath, "r");
-    const stat = await handle.stat();
-    let position = stat.size;
-    let bytesScanned = 0;
-    let partialLeadingLine = Buffer.alloc(0);
-    while (position > 0 && bytesScanned < CODEX_LAUNCH_BACKWARD_SCAN_MAX_BYTES) {
-      const bytesToRead = Math.min(
-        CODEX_LAUNCH_BACKWARD_SCAN_CHUNK_BYTES,
-        position,
-        CODEX_LAUNCH_BACKWARD_SCAN_MAX_BYTES - bytesScanned,
+  const scan = await scanJsonlBackward(filePath, {
+    markers: ["turn_context"],
+    visit: (record) => {
+      const older = codexLaunchFromRecords([record]);
+      if (older) launch = { ...older, ...(launch ?? {}) };
+      return Boolean(
+        launch?.model?.trim()
+        && launch.reasoningEffort?.trim()
+        && launch.codexApprovalPolicy
+        && launch.codexSandbox,
       );
-      const start = position - bytesToRead;
-      const chunk = Buffer.allocUnsafe(bytesToRead);
-      const { bytesRead } = await handle.read(chunk, 0, bytesToRead, start);
-      if (bytesRead <= 0) break;
-      const combined = Buffer.concat([chunk.subarray(0, bytesRead), partialLeadingLine]);
-      let completeStart = 0;
-      if (start > 0) {
-        const firstNewline = combined.indexOf(0x0a);
-        if (firstNewline < 0) {
-          partialLeadingLine = combined.length <= CODEX_LAUNCH_BACKWARD_SCAN_MAX_LINE_BYTES
-            ? combined
-            : Buffer.alloc(0);
-          position = start;
-          bytesScanned += bytesRead;
-          continue;
-        }
-        partialLeadingLine = Buffer.from(combined.subarray(0, firstNewline));
-        completeStart = firstNewline + 1;
-      } else {
-        partialLeadingLine = Buffer.alloc(0);
-      }
-      const lines = combined.subarray(completeStart).toString("utf8").split(/\r?\n/u);
-      for (let index = lines.length - 1; index >= 0; index -= 1) {
-        const line = lines[index];
-        if (!line?.includes("turn_context")) continue;
-        const record = safeParseJson(line);
-        const olderLaunch = record ? codexLaunchFromRecords([record]) : null;
-        if (!olderLaunch) continue;
-        launch = { ...olderLaunch, ...(launch ?? {}) };
-        if (
-          launch.model?.trim()
-          && launch.reasoningEffort?.trim()
-          && launch.codexApprovalPolicy
-          && launch.codexSandbox
-        ) return launch;
-      }
-      position = start;
-      bytesScanned += bytesRead;
-    }
-    if (position > 0) {
-      logger?.warn?.("external_sessions.codex_launch_scan_truncated", {
-        filePath,
-        bytesScanned,
-        fileSize: stat.size,
-      });
-    }
-    return launch;
-  } catch {
-    return launch;
-  } finally {
-    await handle?.close().catch(() => {});
+    },
+  });
+  if (scan?.truncated) {
+    logger?.warn?.("external_sessions.codex_launch_scan_truncated", {
+      filePath,
+      bytesScanned: scan.bytesScanned,
+      fileSize: scan.size,
+    });
   }
+  return launch;
 }
 
 async function codexLaunchForSeed(
@@ -763,26 +735,17 @@ function codexThreadRow(value: unknown): CodexThreadRow | null {
  * parent id at all. `archived` rollouts move out of `sessions/`, so excluding
  * them here matches what the file scan can see.
  */
-export const CODEX_TOP_LEVEL_THREAD_WHERE = `t.archived = 0
+const CODEX_TOP_LEVEL_THREAD_WHERE = `t.archived = 0
        AND NOT EXISTS (
              SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id = t.id
            )`;
 
 export const CODEX_IMPORTABLE_THREAD_WHERE = `${CODEX_TOP_LEVEL_THREAD_WHERE}
-       AND COALESCE(t.agent_role, '') = ''
-       AND (t.source IS NULL
-            OR (lower(t.source) NOT IN ('exec', 'vscode')
-                AND substr(t.source, 1, 1) NOT IN ('{', '[')))`;
+       AND ${CODEX_IMPORTABLE_SOURCE_SQL}`;
 
 export const CODEX_THREAD_UPDATED_AT_MS_SQL = "COALESCE(NULLIF(t.updated_at_ms, 0), t.updated_at * 1000)";
 
 function codexThreadRowsSql(exactLookup: boolean, hasOriginatorCol: boolean, includeAdeOwned: boolean): string {
-  const originatorFilter = !includeAdeOwned && hasOriginatorCol
-    ? `AND (t.originator IS NULL OR lower(t.originator) NOT IN ('ade', 'ade_desktop', 'codex desktop', 'codex_exec') AND lower(t.originator) NOT LIKE 'codex_sdk%' AND lower(t.originator) NOT LIKE 'ade-title%')`
-    : "";
-  const sourceFilter = !includeAdeOwned
-    ? `AND COALESCE(t.agent_role, '') = '' AND (t.source IS NULL OR (lower(t.source) NOT IN ('exec', 'vscode') AND substr(t.source, 1, 1) NOT IN ('{', '[')))`
-    : "";
   return `
     SELECT t.id AS id,
            t.rollout_path AS rolloutPath,
@@ -794,9 +757,8 @@ function codexThreadRowsSql(exactLookup: boolean, hasOriginatorCol: boolean, inc
            COALESCE(NULLIF(t.created_at_ms, 0), t.created_at * 1000) AS createdAtMs,
            ${CODEX_THREAD_UPDATED_AT_MS_SQL} AS updatedAtMs
       FROM threads t
-     WHERE ${CODEX_TOP_LEVEL_THREAD_WHERE}
-       ${sourceFilter}
-       ${originatorFilter}
+     WHERE ${includeAdeOwned ? CODEX_TOP_LEVEL_THREAD_WHERE : CODEX_IMPORTABLE_THREAD_WHERE}
+       ${!includeAdeOwned && hasOriginatorCol ? `AND ${CODEX_IMPORTABLE_ORIGINATOR_SQL}` : ""}
        ${exactLookup ? "AND t.id = ?" : ""}
      ORDER BY updatedAtMs DESC, t.id DESC
      LIMIT ?
@@ -880,19 +842,11 @@ async function codexSeedsFromStateDb(
   if (!db) return null;
   if (ctx.scanStats) ctx.scanStats.filesRead += 1;
   try {
-    let rowIter: IterableIterator<Record<string, unknown>>;
-    try {
-      const hasOriginatorCol = hasColumn(db, "threads", "originator");
-      const statement = db.prepare(codexThreadRowsSql(lookupId != null, hasOriginatorCol, ctx.includeAdeOwned === true));
-      rowIter = (lookupId != null
-        ? statement.iterate(lookupId, CODEX_STATE_DB_ROW_CEILING)
-        : statement.iterate(CODEX_STATE_DB_ROW_CEILING)) as IterableIterator<Record<string, unknown>>;
-    } catch (error) {
-      args.logger?.warn?.("external_sessions.codex_state_db_query_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return null;
-    }
+    const hasOriginatorCol = hasColumn(db, "threads", "originator");
+    const statement = db.prepare(codexThreadRowsSql(lookupId != null, hasOriginatorCol, ctx.includeAdeOwned === true));
+    const rowIter = (lookupId != null
+      ? statement.iterate(lookupId, CODEX_STATE_DB_ROW_CEILING)
+      : statement.iterate(CODEX_STATE_DB_ROW_CEILING)) as IterableIterator<Record<string, unknown>>;
 
     const forkedAtById = new Map<string, number>();
     const forkSeedsByParent = new Map<string, CodexRecordSeed[]>();
@@ -961,6 +915,12 @@ async function codexSeedsFromStateDb(
     }
     if (!sawAnyRow && !codexStateDbHasThreads(db)) return null;
     return seeds;
+  } catch (error) {
+    // A damaged page fails in the middle of the rows. The rollout files still hold every session.
+    args.logger?.warn?.("external_sessions.codex_state_db_query_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
   } finally {
     closeExternalSessionDb(db);
   }
@@ -1140,10 +1100,10 @@ async function codexRecordFromSeed(
     launch,
     filePath: seed.rolloutPath,
     sourceMtimeMs: seed.mtimeMs,
+    sizeBytes: seed.size,
   });
   if (seed.lineageIds?.length) record.lineageIds = seed.lineageIds;
   if (seed.recoveryOrigin) record.recoveryOrigin = seed.recoveryOrigin;
-  record.sizeBytes = seed.size;
   return record;
 }
 

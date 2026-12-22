@@ -612,9 +612,12 @@ export type AntigravityConversationMeta = {
    * subagent (a hidden conversation, or a bare `source_metadata` id).
    */
   parentConversationId: string | null;
+  /** What a subagent's parent asked it, from the opening message; null for any other conversation. */
+  openingMessage: string | null;
 };
 
-function workspacePath(url: string): string | null {
+/** The local path of agy's `file://` workspace URL. */
+export function antigravityWorkspacePath(url: string): string | null {
   if (!url.startsWith("file://")) return null;
   try {
     return fileURLToPath(url);
@@ -640,45 +643,57 @@ function keyedText(bytes: Uint8Array, key: string, depth: number): string | null
 }
 
 export function readAntigravityConversationMeta(file: string): AntigravityConversationMeta | undefined {
-  return withLog(file, (db) => {
-    const first = db
-      .prepare(
-        `SELECT step_type AS type, CASE WHEN step_type = ${STEP_TYPE_MESSAGE} THEN substr(step_payload, 1, ?) END AS payload FROM steps ORDER BY idx LIMIT 1`,
-      )
-      .get<{ type?: unknown; payload?: unknown }>(MAX_PAYLOAD_BYTES);
-    const isSubagentStep = first?.type === STEP_TYPE_MESSAGE;
-    const opening = isSubagentStep && first?.payload instanceof Uint8Array
-      ? parseAntigravityStep(0, STEP_TYPE_MESSAGE, first.payload)
-      : null;
-    const sender = opening?.kind === "message" ? opening.senderId : null;
-    const senderId = sender && isAgentConversationId(sender) ? sender : null;
-    if (!hasTable(db, "trajectory_metadata_blob")) {
-      return { workspace: null, createdAtMs: null, systemPrompt: null, isSubagent: isSubagentStep, parentConversationId: senderId };
-    }
-    const row = db
-      .prepare("SELECT substr(data, 1, ?) AS data FROM trajectory_metadata_blob LIMIT 1")
-      .get<{ data?: unknown }>(MAX_PAYLOAD_BYTES);
-    const blob = row?.data instanceof Uint8Array ? row.data : undefined;
-    const seconds = varintAt(sub(blob, 2), 1);
-    // Workflow agents (`run_workflow`) open with a user step (14) rather than
-    // a parent message (101); agy links them via `source_metadata` (12: tool
-    // parent conversation 12.1.1, direct conversation_id 12.4, or
-    // hide_from_conversation_list 12.3 = 1) and, since 1.5.22,
-    // `parent_conversation_id` (5). Top-level conversations set none of those.
-    const hasParentLink = Boolean(
-      text(blob, 5)
-      || text(blob, 12, 1, 1)
-      || text(blob, 12, 4)
-      || varintAt(sub(blob, 12), 3) === 1,
-    );
+  return withLog(file, antigravityMetaFromDb);
+}
+
+/** The same, from a log the caller already opened. */
+export function antigravityMetaFromDb(db: DatabaseSyncType): AntigravityConversationMeta {
+  const first = db
+    .prepare(
+      `SELECT step_type AS type, CASE WHEN step_type = ${STEP_TYPE_MESSAGE} THEN substr(step_payload, 1, ?) END AS payload FROM steps ORDER BY idx LIMIT 1`,
+    )
+    .get<{ type?: unknown; payload?: unknown }>(MAX_PAYLOAD_BYTES);
+  const isSubagentStep = first?.type === STEP_TYPE_MESSAGE;
+  const opening = isSubagentStep && first?.payload instanceof Uint8Array
+    ? parseAntigravityStep(0, STEP_TYPE_MESSAGE, first.payload)
+    : null;
+  const sender = opening?.kind === "message" ? opening.senderId : null;
+  const senderId = sender && isAgentConversationId(sender) ? sender : null;
+  const openingMessage = opening?.kind === "message" ? opening.content || opening.title || null : null;
+  if (!hasTable(db, "trajectory_metadata_blob")) {
     return {
-      workspace: workspacePath(text(blob, 1, 1)) ?? workspacePath(text(blob, 7)),
-      createdAtMs: seconds && seconds > 0 ? seconds * 1000 : null,
-      systemPrompt: blob ? keyedText(blob, SYSTEM_PROMPT_KEY, META_SEARCH_DEPTH) : null,
-      isSubagent: isSubagentStep || hasParentLink,
-      parentConversationId: text(blob, 5) || text(blob, 12, 1, 1) || senderId,
+      workspace: null,
+      createdAtMs: null,
+      systemPrompt: null,
+      isSubagent: isSubagentStep,
+      parentConversationId: senderId,
+      openingMessage,
     };
-  });
+  }
+  const row = db
+    .prepare("SELECT substr(data, 1, ?) AS data FROM trajectory_metadata_blob LIMIT 1")
+    .get<{ data?: unknown }>(MAX_PAYLOAD_BYTES);
+  const blob = row?.data instanceof Uint8Array ? row.data : undefined;
+  const seconds = varintAt(sub(blob, 2), 1);
+  // Workflow agents (`run_workflow`) open with a user step (14) rather than
+  // a parent message (101); agy links them via `source_metadata` (12: tool
+  // parent conversation 12.1.1, direct conversation_id 12.4, or
+  // hide_from_conversation_list 12.3 = 1) and, since 1.5.22,
+  // `parent_conversation_id` (5). Top-level conversations set none of those.
+  const hasParentLink = Boolean(
+    text(blob, 5)
+    || text(blob, 12, 1, 1)
+    || text(blob, 12, 4)
+    || varintAt(sub(blob, 12), 3) === 1,
+  );
+  return {
+    workspace: antigravityWorkspacePath(text(blob, 1, 1)) ?? antigravityWorkspacePath(text(blob, 7)),
+    createdAtMs: seconds && seconds > 0 ? seconds * 1000 : null,
+    systemPrompt: blob ? keyedText(blob, SYSTEM_PROMPT_KEY, META_SEARCH_DEPTH) : null,
+    isSubagent: isSubagentStep || hasParentLink,
+    parentConversationId: text(blob, 5) || text(blob, 12, 1, 1) || senderId,
+    openingMessage,
+  };
 }
 
 /**
@@ -760,27 +775,43 @@ export type AntigravityMessageWindow = {
 
 const WINDOW_PAYLOAD_BYTES = 64 * 1024;
 
+const WINDOW_HEAD_STEPS = 20;
+const WINDOW_TAIL_STEPS = 40;
+
 /** The user's messages and the agent's replies at both ends of a conversation, bounded. */
-export function readAntigravityMessageWindow(
-  file: string,
-  size: { head: number; tail: number } = { head: 20, tail: 40 },
-): AntigravityMessageWindow | undefined {
-  return withLog(file, (db) => {
-    const messages = (order: "ASC" | "DESC", limit: number) => db
-      .prepare(
-        `SELECT idx, step_type AS type, substr(step_payload, 1, ?) AS payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ${order} LIMIT ?`,
-      )
-      .all<{ idx?: unknown; type?: unknown; payload?: unknown }>(WINDOW_PAYLOAD_BYTES, limit)
-      .flatMap((row) => {
-        if (typeof row.idx !== "number" || typeof row.type !== "number") return [];
-        const step = parseAntigravityStep(row.idx, row.type, row.payload instanceof Uint8Array ? row.payload : null);
-        return step.kind === "user" || step.kind === "reply" ? [step] : [];
-      });
-    const count = db.prepare("SELECT count(*) AS count FROM steps WHERE step_type = 14").get<{ count?: unknown }>()?.count;
-    return {
-      userMessageCount: typeof count === "number" ? count : 0,
-      head: messages("ASC", size.head),
-      tail: messages("DESC", size.tail).reverse(),
-    };
-  });
+export function antigravityWindowFromDb(db: DatabaseSyncType): AntigravityMessageWindow {
+  const messages = (order: "ASC" | "DESC", limit: number) => db
+    .prepare(
+      `SELECT idx, step_type AS type, substr(step_payload, 1, ?) AS payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ${order} LIMIT ?`,
+    )
+    .all<{ idx?: unknown; type?: unknown; payload?: unknown }>(WINDOW_PAYLOAD_BYTES, limit)
+    .flatMap((row) => {
+      if (typeof row.idx !== "number" || typeof row.type !== "number") return [];
+      const step = parseAntigravityStep(row.idx, row.type, row.payload instanceof Uint8Array ? row.payload : null);
+      return step.kind === "user" || step.kind === "reply" ? [step] : [];
+    });
+  const count = db.prepare("SELECT count(*) AS count FROM steps WHERE step_type = 14").get<{ count?: unknown }>()?.count;
+  return {
+    userMessageCount: typeof count === "number" ? count : 0,
+    head: messages("ASC", WINDOW_HEAD_STEPS),
+    tail: messages("DESC", WINDOW_TAIL_STEPS).reverse(),
+  };
+}
+
+/** The model id sits in the first KB of a `gen_metadata` row; a whole row can pass 1 MB. */
+const GEN_METADATA_BYTES = 4096;
+
+/**
+ * The model of the last answer (`gen_metadata.data` 3.28). agy records a full
+ * id (`gemini-4-neon-high`): the model DAEX lists plus the thinking level.
+ */
+export function antigravityLaunchFromDb(db: DatabaseSyncType): { model: string; reasoningEffort?: string } | null {
+  if (!hasTable(db, "gen_metadata")) return null;
+  const row = db
+    .prepare("SELECT substr(data, 1, ?) AS data FROM gen_metadata ORDER BY idx DESC LIMIT 1")
+    .get<{ data?: unknown }>(GEN_METADATA_BYTES);
+  const fullId = text(row?.data instanceof Uint8Array ? row.data : undefined, 3, 28).trim();
+  if (!/^[\w.-]+$/u.test(fullId)) return null;
+  const [, model, reasoningEffort] = /^(.+)-(minimal|low|medium|high|xhigh|max)$/u.exec(fullId) ?? [];
+  return model && reasoningEffort ? { model, reasoningEffort } : { model: fullId };
 }

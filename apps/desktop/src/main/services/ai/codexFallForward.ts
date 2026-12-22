@@ -50,6 +50,7 @@ import {
 } from "./providerFallForward";
 import { detectCodexVersionRejectionInExecEvents, type CodexVersionRejection } from "./providerVersionRejection";
 import { BRAND } from "../../../shared/brand";
+import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 
 const TOOL = "codex";
 const NPM_HOSTS = ["registry.npmjs.org"] as const;
@@ -151,7 +152,7 @@ type ModelProbe = "accepted" | "refused" | { failed: string };
  * means exit 0 and a completed turn without the refusal.
  */
 async function probeModel(executable: string, model: string, accountEnv: NodeJS.ProcessEnv): Promise<ModelProbe> {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-probe-"));
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), HELPER_RUN_FOLDERS.codexModelProbe));
   try {
     const cwd = path.join(scratch, "cwd");
     const state = path.join(scratch, "state");

@@ -47,11 +47,13 @@ import { fillMissingPromptCounts } from "./promptCounts";
 import { createSessionHomeResolver, type SessionHomeLane, type SessionHomeResolver } from "./sessionHome";
 import {
   comparableShellOutput,
+  SHELL_CLOCK_SLACK_MS,
   SHELL_OUTPUT_MAX_BYTES,
   shellSessionEvidence,
   type ShellSessionEvidence,
 } from "./shellAgentSessions";
 import { importRejectionReason } from "../../../shared/externalSessionPolicy";
+import { clampGenericPermissionMode, type PermissionLevel } from "../../../shared/permissionLadder";
 import { PROVIDER_INSTANCE_ENV_KEY } from "../../../shared/types/providerInstances";
 import {
   EXTERNAL_SESSION_PROVIDER_CAPABILITIES,
@@ -218,8 +220,11 @@ export type ExternalSessionImportOutcome = {
   outcome: "completed" | "failed";
 };
 
+/** What the runtime adds to an agent's import; a caller's own value never gets here. */
 type LaneScopedExternalSessionImportArgs = ExternalSessionImportArgs & {
   enforceLaneScopeCwd?: string | null;
+  /** The agent's own access: what it imports runs with no more. */
+  permissionCeiling?: PermissionLevel | null;
 };
 
 const PROVIDERS: ExternalSessionProvider[] = [...EXTERNAL_SESSION_PROVIDERS];
@@ -988,7 +993,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
             },
             logger: args.logger,
           });
-          const rows = found.map((session) => withCopiedChildIds(session, imported)).filter(listed);
+          const candidates = found.map((session) => withCopiedChildIds(session, imported)).filter(listed);
+          await fillMissingPromptCounts(candidates);
+          // A long session shows only now that it holds no prompt.
+          const rows = candidates.filter(listed);
           if (rows.length >= limit || found.length < ask || sessionId || ask >= MAX_EXTERNAL_SESSION_LIMIT) return rows;
         }
       } catch (error) {
@@ -1013,22 +1021,16 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       .slice(0, limit);
   };
 
-  /** A plain shell's lifetime, folder and output, for the sessions the person ran in it. Null for any other row. */
+  /** A plain shell's lifetime, lane and output, for the sessions the person ran in it. Null for any other row. */
   const loadShellRun = async (terminalId: string) => {
     const session = args.sessionService.get?.(terminalId) ?? null;
     const startedAt = Date.parse(session?.startedAt ?? "");
     if (!session || !Number.isFinite(startedAt) || (session.toolType && session.toolType !== "shell")) return null;
     const endedAt = Date.parse(session.endedAt ?? "");
-    let folder: string | null = null;
-    try {
-      folder = resolveLaneCwd(args.laneService, session.laneId);
-    } catch {
-      // The lane is gone; the output still names its sessions.
-    }
     const raw = await args.ptyService.readTranscriptTail?.({ sessionId: terminalId, maxBytes: SHELL_OUTPUT_MAX_BYTES, raw: true });
     return {
       run: { startedAt, endedAt: Number.isFinite(endedAt) ? endedAt : null },
-      folder,
+      laneId: session.laneId,
       output: await comparableShellOutput(raw ?? ""),
     };
   };
@@ -1045,9 +1047,12 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     const projectScoped = rawArgs.scope !== "all";
     const discoveryLimit = requestedSessionId
       ? 1
-      : projectScoped
-        ? Math.max(limit, PROJECT_SCOPE_DISCOVERY_LIMIT)
-        : limit;
+      : shell
+        // An old shell's sessions are behind every newer one.
+        ? MAX_EXTERNAL_SESSION_LIMIT
+        : projectScoped
+          ? Math.max(limit, PROJECT_SCOPE_DISCOVERY_LIMIT)
+          : limit;
     const requestedProviders = providerSet(rawArgs.providers);
     const providers = requestedSessionId
       ? requestedProviders.filter((provider) => {
@@ -1060,7 +1065,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         })
       : requestedProviders;
     if (providers.length === 0) return [];
-    const requestedLaneCwd = rawArgs.laneId ? resolveLaneCwd(args.laneService, rawArgs.laneId) : null;
+    // A shell outlives its lane, and its output still names its sessions.
+    const requestedLaneCwd = rawArgs.laneId && !shell ? resolveLaneCwd(args.laneService, rawArgs.laneId) : null;
     const requestedCwd = rawArgs.cwd?.trim() ? realishPath(rawArgs.cwd) : requestedLaneCwd;
     const scopeRoots = projectScoped ? await projectScopeRoots() : [];
     const discoveryArgs: ExternalSessionDiscoveryArgs = {
@@ -1072,6 +1078,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       sessionId: requestedSessionId,
       scopeRoots: projectScoped ? scopeRoots : null,
       logger: args.logger,
+      ...(shell ? { updatedSinceMs: shell.run.startedAt - SHELL_CLOCK_SLACK_MS } : {}),
     };
 
     // The dialog scans each provider in its own call, and each call used to
@@ -1084,7 +1091,16 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     const scanScope = projectScoped ? "project" : "all";
     const settled = await Promise.all(providers.map(async (provider) => {
       const startedAt = performance.now();
-      const scanStats: ExternalSessionDiscoveryStats = { filesRead: 0, longestBlockMs: 0 };
+      const scanStats: ExternalSessionDiscoveryStats = { filesRead: 0, unreadable: 0, longestBlockMs: 0 };
+      const scanFields = (rows: number) => ({
+        provider,
+        scope: scanScope,
+        ms: Math.round(performance.now() - startedAt),
+        rows,
+        filesRead: scanStats.filesRead,
+        unreadable: scanStats.unreadable,
+        longestBlockMs: Math.round(scanStats.longestBlockMs),
+      });
       try {
         // OpenCode is the one provider with two stores: the user's own and
         // ADE's managed server. Both hold sessions the person expects to see.
@@ -1094,26 +1110,11 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           ...(EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE.has(provider) ? { includeAdeOwned: true } : {}),
         });
         await fillMissingPromptCounts(rows);
-        args.logger.info?.("external_sessions.scan", {
-          provider,
-          scope: scanScope,
-          ms: Math.round(performance.now() - startedAt),
-          rows: rows.length,
-          filesRead: scanStats.filesRead,
-          longestBlockMs: Math.round(scanStats.longestBlockMs),
-        });
+        args.logger.info?.("external_sessions.scan", scanFields(rows.length));
         return rows;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        args.logger.warn("external_sessions.scan", {
-          provider,
-          scope: scanScope,
-          ms: Math.round(performance.now() - startedAt),
-          rows: 0,
-          filesRead: scanStats.filesRead,
-          longestBlockMs: Math.round(scanStats.longestBlockMs),
-          error: message,
-        });
+        args.logger.warn("external_sessions.scan", { ...scanFields(0), error: message });
         if (providers.length === 1) throw error;
         return [] as ExternalSessionDiscoveryRecord[];
       }
@@ -1159,7 +1160,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       const evidence = shellSessionEvidence(session, {
         run: shell.run,
         output: shell.output,
-        inShellFolder: shell.folder !== null && cwdIsInScope(session.cwd, [shell.folder]),
+        // By the lane that owns the folder: the main checkout also holds every lane's worktree.
+        inShellLane: homeOf(session.cwd)?.laneId === shell.laneId,
       });
       // A session DAEX holds stays on its shell's list, and its row opens it.
       // One DAEX started itself beside the shell only shares its time and folder.
@@ -1397,7 +1399,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
    * The CLI finds a session by id only inside the home it runs with, so using
    * another account means placing the transcript there first (`moveProviderThread`
    * copies; the source account keeps its copy). Call it only after every
-   * refusal check, so a rejected import mutates nothing.
+   * refusal check here. The chat service can still refuse; the copy then stays,
+   * and the next import uses it.
    */
   const placeTranscriptInAccount = async (
     provider: "claude" | "codex",
@@ -1745,6 +1748,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       ...(importArgs.model?.trim() ? { model: importArgs.model.trim() } : {}),
       sourceModel: record.launch?.model?.trim() || null,
       sourceReasoningEffort: record.launch?.reasoningEffort?.trim() || null,
+      ...(importArgs.permissionCeiling ? { permissionCeiling: importArgs.permissionCeiling } : {}),
       ...(instanceId ? { instanceId } : {}),
       ...(record.configHome?.dir ? { configHome: record.configHome.dir } : {}),
     }, { record, replay, parentChatSessionId });
@@ -1888,9 +1892,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         ...(importArgs.model?.trim() ? { model: importArgs.model.trim() } : {}),
         sourceModel: summary.launch?.model?.trim() || null,
         sourceReasoningEffort: summary.launch?.reasoningEffort?.trim() || null,
-        // An agent's import opens on the project's default access instead: the
-        // source may have run with more than the agent has.
-        ...(!enforceLaneScopeCwd && summary.launch?.permissionMode ? { sourcePermissionMode: summary.launch.permissionMode } : {}),
+        ...(summary.launch?.permissionMode ? { sourcePermissionMode: summary.launch.permissionMode } : {}),
+        ...(importArgs.permissionCeiling ? { permissionCeiling: importArgs.permissionCeiling } : {}),
         // The chat resumes from its account's home, and the importer reads the
         // source transcript from the home it was discovered in. A session from
         // an account home defaults to that account, not ADE's own default.
@@ -2021,7 +2024,13 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // chose. Normalized once so a blank string arriving over IPC counts as "no
     // explicit mode" for both decisions rather than discarding the discovered
     // triple and then falling back to defaults anyway.
-    const requestedPermissionMode = importArgs.permissionMode?.trim() || null;
+    const askedPermissionMode = importArgs.permissionMode?.trim() || null;
+    // A CLI started with no mode uses its own settings, which DAEX does not see,
+    // so an agent with less than full access always names one.
+    const ceiling = importArgs.permissionCeiling;
+    const requestedPermissionMode = ceiling && ceiling !== "full-auto"
+      ? clampGenericPermissionMode(askedPermissionMode ?? summary.launch?.permissionMode?.trim() ?? "full-auto", ceiling)
+      : askedPermissionMode;
     const preserveDiscoveredCodexPermissions = provider === "codex" && requestedPermissionMode == null;
     const overrides: LaunchOverrides = {
       model: importArgs.model?.trim() || summary.launch?.model?.trim() || null,

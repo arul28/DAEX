@@ -4,10 +4,8 @@ import {
   asRecord,
   asString,
   cleanSessionTitle,
-  createFileRecordCache,
-  cwdIsInScope,
   normalizeExternalSessionLimit,
-  normalizeProviderCwd,
+  parseJsonlTextRecords,
   readFilePrefix,
   realishPath,
   resolveHomeDir,
@@ -18,13 +16,11 @@ import {
   type ExternalSessionDiscoveryRecord,
 } from "./discoveryUtils";
 import {
-  acpDiscoveryRecord,
   collectNewestSessions,
   compact,
+  createSessionReader,
   neutralRecord,
-  readJsonlWindow,
   safeLookupId,
-  summarizeNeutralRecords,
   type NeutralSessionRecord,
 } from "./discoverAcpShared";
 
@@ -203,15 +199,13 @@ function headerFromRecords(records: Record<string, unknown>[]): MuseSessionHeade
 
 /** The header of one session log, read from its first few hundred KB. */
 export function readMuseSessionHeader(logPath: string): MuseSessionHeader {
-  const text = readFilePrefix(logPath, HEADER_MAX_BYTES) ?? "";
-  const lines = compact(text.split(/\r?\n/u).map((line) => (line.trim() ? asRecord(safeParseJson(line)) : null)));
-  return headerFromRecords(flattenMuseRecords(lines));
+  return headerFromRecords(flattenMuseRecords(parseJsonlTextRecords(readFilePrefix(logPath, HEADER_MAX_BYTES) ?? "")));
 }
 
 export type MuseSessionCandidate = {
   id: string;
   sessionDir: string;
-  logPath: string;
+  filePath: string;
   /** From the UUIDv7 id, else the log's birth time. */
   createdAtMs: number;
   mtimeMs: number;
@@ -242,13 +236,13 @@ export function listMuseSessionCandidates(
         for (const id of ids) {
           if (!UUID_V7.test(id)) continue;
           const sessionDir = path.join(dayDir, id);
-          const logPath = path.join(sessionDir, MUSE_SESSION_LOG);
-          const stat = safeStat(logPath);
+          const filePath = path.join(sessionDir, MUSE_SESSION_LOG);
+          const stat = safeStat(filePath);
           if (!stat?.isFile()) continue;
           candidates.push({
             id: id.toLowerCase(),
             sessionDir,
-            logPath,
+            filePath,
             createdAtMs: museSessionCreatedAtMs(id) ?? Math.floor(stat.birthtimeMs || stat.mtimeMs),
             mtimeMs: Math.floor(stat.mtimeMs),
             size: stat.size,
@@ -292,101 +286,30 @@ export function findMuseSessionForCwd(args: {
   });
   let best: { candidate: MuseSessionCandidate; delta: number } | null = null;
   for (const candidate of eligible) {
-    const header = readMuseSessionHeader(candidate.logPath);
+    const header = readMuseSessionHeader(candidate.filePath);
     if (header.clientInfoName) continue;
     if (!workspaceMatches(header.workspaceRoot, args.cwd)) continue;
     const delta = Math.abs(candidate.createdAtMs - startedAtMs);
     if (!best || delta < best.delta) best = { candidate, delta };
   }
-  return best ? { id: best.candidate.id, logPath: best.candidate.logPath } : null;
+  return best ? { id: best.candidate.id, logPath: best.candidate.filePath } : null;
 }
 
-type CachedMuseSession = {
-  skip: boolean;
-  isAdeClient: boolean;
-  cwd: string | null;
-  title: string | null;
-  preview: string | null;
-  messages: ReturnType<typeof summarizeNeutralRecords>["messages"];
-  updatedAt: number | null;
-  messageCount: number | null;
-};
-
-const museSessionCache = createFileRecordCache<CachedMuseSession>(2_000);
-
-function readMuseSessionCached(
-  candidate: MuseSessionCandidate,
-  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
-): CachedMuseSession {
-  const hit = museSessionCache.get(candidate.logPath, candidate.size, candidate.mtimeMs);
-  if (hit) return hit;
-
-  if (scanStats) scanStats.filesRead += 1;
-  const window = readJsonlWindow(candidate.logPath, candidate.size);
-  const headRecords = flattenMuseRecords(window.head);
-  const allRecords = window.all ? flattenMuseRecords(window.all) : null;
-  const header = headerFromRecords(allRecords ?? headRecords);
-  const isAdeClient = header.clientInfoName === "ade";
-  const cwd = normalizeProviderCwd(header.workspaceRoot);
-
-  const head = compact(headRecords.map(neutralMuseRecord));
-  const tailRecords = flattenMuseRecords(window.tail);
-  const summary = summarizeNeutralRecords("muse", {
-    head,
-    tail: compact(tailRecords.map(neutralMuseRecord)),
-    all: allRecords ? compact(allRecords.map(neutralMuseRecord)) : null,
-  });
-  if (!summary.hasPrompt) {
-    const entry: CachedMuseSession = {
-      skip: true, isAdeClient, cwd, title: null, preview: null,
-      messages: [], updatedAt: null, messageCount: null,
+const readMuseSession = createSessionReader<MuseSessionCandidate>({
+  provider: "muse",
+  unwrap: flattenMuseRecords,
+  turns: (records) => compact(records.map(neutralMuseRecord)),
+  describe: (file, { tail, records }) => {
+    const header = headerFromRecords(records);
+    return {
+      cwd: header.workspaceRoot,
+      title: cleanSessionTitle(header.name),
+      createdAt: file.createdAtMs,
+      updatedAt: compact(tail.map(museRecordTimeMs)).at(-1),
+      ownChat: header.clientInfoName === "ade",
     };
-    museSessionCache.set(candidate.logPath, candidate.size, candidate.mtimeMs, entry);
-    return entry;
-  }
-
-  const tailTimes = compact(tailRecords.map(museRecordTimeMs));
-  const entry: CachedMuseSession = {
-    skip: false,
-    isAdeClient,
-    cwd,
-    title: cleanSessionTitle(header.name),
-    preview: summary.preview,
-    messages: summary.messages,
-    updatedAt: Math.max(candidate.mtimeMs, tailTimes.length ? Math.max(...tailTimes) : 0) || null,
-    messageCount: summary.messageCount,
-  };
-  museSessionCache.set(candidate.logPath, candidate.size, candidate.mtimeMs, entry);
-  return entry;
-}
-
-function museRecordFromCandidate(
-  candidate: MuseSessionCandidate,
-  scopeRoots: readonly string[] | null | undefined,
-  includeAdeOwned: boolean,
-  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
-): ExternalSessionDiscoveryRecord | null {
-  const parsed = readMuseSessionCached(candidate, scanStats);
-  if (parsed.skip) return null;
-  if (parsed.isAdeClient && !includeAdeOwned) return null;
-  if (!cwdIsInScope(parsed.cwd, scopeRoots)) return null;
-
-  return acpDiscoveryRecord({
-    provider: "muse",
-    id: candidate.id,
-    cwd: parsed.cwd,
-    title: parsed.title,
-    preview: parsed.preview,
-    messages: parsed.messages,
-    createdAt: candidate.createdAtMs,
-    updatedAt: parsed.updatedAt,
-    messageCount: parsed.messageCount,
-    launch: null,
-    filePath: candidate.logPath,
-    sourceMtimeMs: candidate.mtimeMs,
-    sizeBytes: candidate.size,
-  });
-}
+  },
+});
 
 /** Lists Muse TUI sessions from Muse's own on-disk store. */
 export async function discoverMuseSessions(
@@ -401,6 +324,6 @@ export async function discoverMuseSessions(
     limit: normalizeExternalSessionLimit(args.limit),
     lookupId: lookupId ? lookupId.toLowerCase() : null,
     scanStats: args.scanStats,
-    read: (candidate) => museRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true, args.scanStats),
+    read: (candidate) => readMuseSession(candidate, args),
   });
 }

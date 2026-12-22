@@ -22,7 +22,7 @@ const CHUNK_CHARS = 1024 * 1024;
 const MIN_PROMPT_CHARS = 12;
 const MAX_PROMPT_CHARS = 48;
 /** A CLI writes its first record a moment after the shell starts, its last one while the shell closes. */
-const CLOCK_SLACK_MS = 60_000;
+export const SHELL_CLOCK_SLACK_MS = 60_000;
 
 const CONTROL_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b[ -/]*[0-~]/gu;
 
@@ -51,25 +51,25 @@ export async function comparableShellOutput(raw: string): Promise<string> {
 /**
  * How it is known that a session ran in this shell, or null when nothing says
  * so. `output`: the shell printed the session's id or its first prompt while
- * the session was in use. `time`: it began in the shell's folder while the
+ * the session was in use. `time`: it began in the shell's lane while the
  * shell was open, so another terminal could have run it too.
  */
 export function shellSessionEvidence(
   session: Candidate,
-  args: { run: ShellRun; output: string; inShellFolder: boolean },
+  args: { run: ShellRun; output: string; inShellLane: boolean },
 ): ShellSessionEvidence | null {
-  const { run, output, inShellFolder } = args;
+  const { run, output, inShellLane } = args;
   const id = comparable(session.id);
   if (id.length >= MIN_PROMPT_CHARS && output.includes(id)) return "output";
   if (session.createdAt === null) return null;
-  const shellEnd = (run.endedAt ?? Number.POSITIVE_INFINITY) + CLOCK_SLACK_MS;
+  const shellEnd = (run.endedAt ?? Number.POSITIVE_INFINITY) + SHELL_CLOCK_SLACK_MS;
   const overlaps = session.createdAt <= shellEnd
-    && (session.updatedAt ?? session.createdAt) >= run.startedAt - CLOCK_SLACK_MS;
+    && (session.updatedAt ?? session.createdAt) >= run.startedAt - SHELL_CLOCK_SLACK_MS;
   if (!overlaps) return null;
   const prompt = comparable(session.preview?.replace(/(?:\.{3}|…)$/u, "") ?? "").slice(0, MAX_PROMPT_CHARS);
   // A missing prompt proves nothing: a CLI shows a long paste as a placeholder.
   if (prompt.length >= MIN_PROMPT_CHARS && output.includes(prompt)) return "output";
-  const ranInside = session.createdAt >= run.startedAt - CLOCK_SLACK_MS
+  const ranInside = session.createdAt >= run.startedAt - SHELL_CLOCK_SLACK_MS
     && (session.updatedAt ?? session.createdAt) <= shellEnd;
-  return inShellFolder && ranInside ? "time" : null;
+  return inShellLane && ranInside ? "time" : null;
 }

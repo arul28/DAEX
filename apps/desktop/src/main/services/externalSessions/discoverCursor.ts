@@ -23,7 +23,7 @@ import {
   normalizeProviderCwd,
   openExternalSessionDb,
   readBoundedJsonlFile,
-  readFilePrefix,
+  readSmallJson,
   recordWithFile,
   resolveCursorCwdFromSlug,
   resolveHomeDir,
@@ -32,6 +32,7 @@ import {
   safeStat,
   slugMatchesScopeRoots,
   sortDiscoveryRecords,
+  sqliteFileStamp,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
   type SlugDirCache,
@@ -42,8 +43,6 @@ import {
  * conversation. Grouping them would fuse strangers into one session.
  */
 const CURSOR_BLOCKED_SESSION_IDS = new Set(["00000000-0000-4000-8000-000000000000"]);
-const CURSOR_HEAD_BYTES = 64 * 1024;
-const CURSOR_TAIL_BYTES = 64 * 1024;
 
 function isCursorConversationId(id: string): boolean {
   return id.length > 0 && !id.startsWith("agent-") && !CURSOR_BLOCKED_SESSION_IDS.has(id);
@@ -58,9 +57,7 @@ function cursorWorkspaceHash(cwd: string): string {
 }
 
 function trustedCursorWorkspacePath(projectDir: string): string | null {
-  const text = readFilePrefix(path.join(projectDir, ".workspace-trusted"), 64 * 1024);
-  const record = text ? asRecord(safeParseJson(text)) : null;
-  return asString(record?.workspacePath);
+  return asString(readSmallJson(path.join(projectDir, ".workspace-trusted"))?.workspacePath);
 }
 
 type CursorScope = "in" | "unknown" | "out";
@@ -86,8 +83,7 @@ type CursorChatMeta = {
 };
 
 function readCursorChatMeta(sessionDir: string): CursorChatMeta | null {
-  const text = readFilePrefix(path.join(sessionDir, "meta.json"), 64 * 1024);
-  const record = text ? asRecord(safeParseJson(text)) : null;
+  const record = readSmallJson(path.join(sessionDir, "meta.json"));
   if (!record) return null;
   return {
     cwd: normalizeProviderCwd(asString(record.cwd)),
@@ -109,8 +105,7 @@ export function cursorCliChatIdsCreatedBetween(args: {
   const ids: string[] = [];
   for (const entry of safeReadDir(bucket)) {
     if (!entry.isDirectory() || !isCursorConversationId(entry.name)) continue;
-    const text = readFilePrefix(path.join(bucket, entry.name, "meta.json"), 64 * 1024);
-    const record = text ? asRecord(safeParseJson(text)) : null;
+    const record = readSmallJson(path.join(bucket, entry.name, "meta.json"));
     if (!record || record.hasConversation === false) continue;
     const createdAt = asEpochMs(record.createdAtMs);
     if (createdAt == null || createdAt < args.startMs || createdAt > args.endMs) continue;
@@ -121,22 +116,11 @@ export function cursorCliChatIdsCreatedBetween(args: {
   return ids;
 }
 
-function cursorStoreMtime(sessionDir: string, storeStat: { mtimeMs: number }): number {
-  const storePath = path.join(sessionDir, "store.db");
-  const walStat = safeStat(`${storePath}-wal`);
-  const walMtime = walStat?.isFile() && walStat.size > 0 ? walStat.mtimeMs : 0;
-  return Math.max(
-    storeStat.mtimeMs,
-    walMtime,
-    safeStat(path.join(sessionDir, "meta.json"))?.mtimeMs ?? 0,
-  );
-}
-
 /** Bounds for reading prompts out of a store with no transcript beside it. */
 const CURSOR_STORE_PROMPT_SCAN_MESSAGES = 1000;
 const CURSOR_STORE_PROMPT_MAX_BLOB_BYTES = 256 * 1024;
 
-export type CursorStorePrompts = {
+type CursorStorePrompts = {
   firstUserText: string | null;
   userCount: number | null;
   adeOrigin: boolean;
@@ -150,21 +134,6 @@ function blobText(value: unknown): string | null {
 
 export function isCursorEnvironmentMessage(raw: string): boolean {
   return /^<user_info>/u.test(raw.trim());
-}
-
-export function readCursorStorePrompts(
-  storePath: string,
-  logger: ExternalSessionDiscoveryArgs["logger"],
-): CursorStorePrompts | null {
-  const conversation = openCursorStoreConversation(storePath, logger);
-  if (!conversation) return null;
-  try {
-    return extractPromptsFromConversation(conversation);
-  } catch {
-    return null;
-  } finally {
-    conversation.close();
-  }
 }
 
 function extractPromptsFromConversation(conversation: CursorStoreConversation): CursorStorePrompts {
@@ -266,6 +235,12 @@ function decodeCursorMetaJson(encoded: string): Record<string, unknown> | null {
   return asRecord(safeParseJson(json));
 }
 
+/** The store's own header: the chat's name, its id, and the root of its newest state. */
+function readCursorStoreHeader(db: NonNullable<ReturnType<typeof openExternalSessionDb>>): Record<string, unknown> | null {
+  const row = db.prepare("SELECT value FROM meta WHERE key = '0'").get() as { value?: unknown } | undefined;
+  return decodeCursorMetaJson(typeof row?.value === "string" ? row.value.trim() : "");
+}
+
 function buildConversationFromDb(
   db: NonNullable<ReturnType<typeof openExternalSessionDb>>,
   rootId: string,
@@ -319,9 +294,7 @@ export function openCursorStoreConversation(
   const db = openExternalSessionDb(storePath, logger);
   if (!db) return null;
   try {
-    const metaRow = db.prepare("SELECT value FROM meta WHERE key = '0'").get() as { value?: unknown } | undefined;
-    const encoded = typeof metaRow?.value === "string" ? metaRow.value.trim() : "";
-    const rootId = asString(decodeCursorMetaJson(encoded)?.latestRootBlobId);
+    const rootId = asString(readCursorStoreHeader(db)?.latestRootBlobId);
     if (!rootId) {
       closeExternalSessionDb(db);
       return null;
@@ -366,9 +339,7 @@ function readCursorStoreCached(
   if (!db) return { meta: null, ...(needPrompts ? { prompts: null } : {}) };
   if (scanStats) scanStats.filesRead += 1;
   try {
-    const row = db.prepare("SELECT value FROM meta WHERE key = '0'").get() as { value?: unknown } | undefined;
-    const encoded = typeof row?.value === "string" ? row.value.trim() : "";
-    const record = decodeCursorMetaJson(encoded);
+    const record = readCursorStoreHeader(db);
     const agentId = asString(record?.agentId);
     const meta = agentId && isCursorConversationId(agentId)
       ? { title: cleanSessionTitle(asString(record?.name)), createdAt: asEpochMs(record?.createdAt) }
@@ -383,9 +354,9 @@ function readCursorStoreCached(
     cursorStoreCache.set(artifact.filePath, artifact.size, artifact.mtimeMs, entry);
     return entry;
   } catch {
-    const entry: CachedCursorStore = { meta: hit?.meta ?? null, ...(needPrompts ? { prompts: null } : {}) };
-    cursorStoreCache.set(artifact.filePath, artifact.size, artifact.mtimeMs, entry);
-    return entry;
+    // Not cached: Cursor can hold the store locked for a moment, so the next scan reads it again.
+    if (scanStats) scanStats.unreadable += 1;
+    return { meta: hit?.meta ?? null, ...(needPrompts ? { prompts: null } : {}) };
   } finally {
     closeExternalSessionDb(db);
   }
@@ -399,16 +370,21 @@ function readCursorTranscriptCached(
   if (hit) return hit;
 
   if (scanStats) scanStats.filesRead += 1;
-  const bounded = readBoundedJsonlFile(artifact.filePath, artifact.size, CURSOR_HEAD_BYTES, CURSOR_TAIL_BYTES);
+  const bounded = readBoundedJsonlFile(
+    artifact.filePath,
+    artifact.size,
+    (rows) => firstUserTextFromRecords(rows) != null,
+  );
   const head = bounded?.head ?? [];
-  const first = asRecord(head[0]);
+  const first = head[0];
   const entry: CachedCursorTranscript = {
     cwd: cursorCwdFromRecords(head),
     preview: head.length ? firstUserTextFromRecords(head) : null,
     createdAt: asEpochMs(first?.timestamp) ?? asEpochMs(asRecord(first?.message)?.timestamp),
     messageCount: bounded?.all ? countExternalSessionUserMessages(bounded.all, "cursor") : null,
   };
-  cursorTranscriptCache.set(artifact.filePath, artifact.size, artifact.mtimeMs, entry);
+  if (bounded) cursorTranscriptCache.set(artifact.filePath, artifact.size, artifact.mtimeMs, entry);
+  else if (scanStats) scanStats.unreadable += 1;
   return entry;
 }
 
@@ -519,14 +495,15 @@ async function collectCursorStores(
       if (!isCursorConversationId(id)) continue;
       const sessionDir = path.join(workspaceDir, id);
       const storePath = path.join(sessionDir, "store.db");
-      const stat = safeStat(storePath);
-      if (!stat?.isFile()) continue;
+      const stamp = sqliteFileStamp(storePath);
+      if (!stamp) continue;
       const meta = readCursorChatMeta(sessionDir);
+      const metaMtimeMs = Math.floor(safeStat(path.join(sessionDir, "meta.json"))?.mtimeMs ?? 0);
       const cwd = meta?.cwd ?? hashedCwd;
       upsertCursorGroup(groups, id, "store", {
         filePath: storePath,
-        mtimeMs: Math.floor(cursorStoreMtime(sessionDir, stat)),
-        size: stat.size,
+        mtimeMs: Math.max(stamp.mtimeMs, metaMtimeMs),
+        size: stamp.size,
         cwd,
         meta,
       }, cursorScopeForCwd(cwd, args.scopeRoots));
@@ -684,8 +661,8 @@ export async function discoverCursorSessions(
           : storePrompts?.userCount ?? null,
         filePath: group.transcript?.filePath ?? group.store?.filePath ?? null,
         sourceMtimeMs: group.mtimeMs,
+        sizeBytes: group.transcript?.size ?? group.store?.size,
       });
-      record.sizeBytes = group.transcript?.size ?? group.store?.size ?? null;
       records.push(record);
     }
 

@@ -7,31 +7,29 @@ import {
   asString,
   cleanSessionTitle,
   createBatchYielder,
-  createFileRecordCache,
   cwdIsInScope,
   extractText,
   normalizeExternalSessionLimit,
-  normalizeProviderCwd,
   readJsonlRecordsFromSuffix,
+  readSmallJson,
   resolveHomeDir,
   safeReadDir,
   safeStat,
+  sessionFileCandidate,
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
 } from "./discoveryUtils";
 import { adeHarnessConfigHomes, uniqueByPath } from "./adeConfigHomes";
 import {
-  acpDiscoveryRecord,
   collectNewestSessions,
   compact,
+  createSessionReader,
   neutralRecord,
-  readJsonlWindow,
-  readSmallJson,
   safeLookupId,
   startsWithAdeGuidance,
-  summarizeNeutralRecords,
   type NeutralSessionRecord,
+  type SessionHistoryFile,
 } from "./discoverAcpShared";
 
 /**
@@ -94,10 +92,9 @@ export function readKimiWorkspaceRoots(home: string): Map<string, string> {
 function readSessionIndex(home: string): { workDirs: Map<string, string>; deleted: Set<string> } {
   const workDirs = new Map<string, string>();
   const deleted = new Set<string>();
-  for (const row of readJsonlRecordsFromSuffix(path.join(home, "session_index.jsonl"))) {
-    const record = asRecord(row);
-    const sessionId = asString(record?.sessionId);
-    if (!record || !sessionId) continue;
+  for (const record of readJsonlRecordsFromSuffix(path.join(home, "session_index.jsonl"))) {
+    const sessionId = asString(record.sessionId);
+    if (!sessionId) continue;
     if (record.deleted === true) {
       deleted.add(sessionId);
       workDirs.delete(sessionId);
@@ -132,7 +129,7 @@ export function isKimiUserOrigin(message: Record<string, unknown>): boolean {
   return false;
 }
 
-function neutralKimiRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
+export function neutralKimiRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
   if (record.type === "context.append_message") {
     const message = asRecord(record.message);
     const role = asString(message?.role);
@@ -164,29 +161,15 @@ function neutralKimiRecords(records: Record<string, unknown>[]): NeutralSessionR
     .map(neutralKimiRecord));
 }
 
-type KimiCandidate = {
-  id: string;
-  sessionDir: string;
-  workspaceRoot: string | null;
-  historyPath: string;
-  mtimeMs: number;
-  size: number;
-};
+type KimiCandidate = SessionHistoryFile & { sessionDir: string };
 
-type KimiHomeCandidate = KimiCandidate & {
-  indexWorkDirs: Map<string, string>;
-  configHome: ExternalSessionConfigHome | null;
-};
+function kimiHistoryFile(id: string, sessionDir: string, fallbackCwd: string | null): KimiCandidate | null {
+  return sessionFileCandidate(path.join(sessionDir, "agents", "main", "wire.jsonl"), { id, sessionDir, fallbackCwd })
+    ?? sessionFileCandidate(path.join(sessionDir, "context.jsonl"), { id, sessionDir, fallbackCwd });
+}
 
-function kimiHistoryFile(sessionDir: string): { filePath: string; stat: NonNullable<ReturnType<typeof safeStat>> } | null {
-  for (const filePath of [
-    path.join(sessionDir, "agents", "main", "wire.jsonl"),
-    path.join(sessionDir, "context.jsonl"),
-  ]) {
-    const stat = safeStat(filePath);
-    if (stat?.isFile()) return { filePath, stat };
-  }
-  return null;
+function kimiStateFile(sessionDir: string): string {
+  return path.join(sessionDir, "state.json");
 }
 
 async function listKimiCandidates(
@@ -209,17 +192,8 @@ async function listKimiCandidates(
     for (const id of ids) {
       const y = yielder.maybeYield();
       if (y) await y;
-      const sessionDir = path.join(workspaceDir, id);
-      const history = kimiHistoryFile(sessionDir);
-      if (!history) continue;
-      candidates.push({
-        id,
-        sessionDir,
-        workspaceRoot,
-        historyPath: history.filePath,
-        mtimeMs: Math.floor(history.stat.mtimeMs),
-        size: history.stat.size,
-      });
+      const candidate = kimiHistoryFile(id, path.join(workspaceDir, id), workspaceRoot);
+      if (candidate) candidates.push(candidate);
     }
   }
   return candidates;
@@ -229,133 +203,34 @@ async function listKimiCandidates(
  * The model and thinking level in use last. Kimi writes both in the log when
  * it opens a session and with each model call; older logs name neither.
  */
-function kimiLaunch(records: readonly unknown[], fallbackModel: string | null): TerminalResumeLaunchConfig | null {
-  for (let index = records.length - 1; index >= 0; index -= 1) {
-    const record = asRecord(records[index]);
-    const model = asString(record?.modelAlias);
-    if (!model) continue;
-    const effort = asString(record?.thinkingEffort);
-    return { model, ...(effort && effort !== "off" ? { reasoningEffort: effort } : {}) };
-  }
-  return fallbackModel ? { model: fallbackModel } : null;
+function kimiLaunch(records: Record<string, unknown>[], fallbackModel: string | null): TerminalResumeLaunchConfig | null {
+  const last = records.filter((record) => asString(record.modelAlias)).at(-1);
+  const model = asString(last?.modelAlias) ?? fallbackModel;
+  const effort = asString(last?.thinkingEffort);
+  return model ? { model, ...(effort && effort !== "off" ? { reasoningEffort: effort } : {}) } : null;
 }
 
-type CachedKimiSession = {
-  skip: boolean;
-  isAdeGuided: boolean;
-  cwd: string | null;
-  title: string | null;
-  preview: string | null;
-  messages: ReturnType<typeof summarizeNeutralRecords>["messages"];
-  createdAt: number | null;
-  updatedAt: number | null;
-  messageCount: number | null;
-  launch: TerminalResumeLaunchConfig | null;
-};
-
-const kimiSessionCache = createFileRecordCache<CachedKimiSession>(4_000);
-
-function readKimiSessionCached(
-  candidate: KimiCandidate,
-  indexWorkDirs: Map<string, string>,
-  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
-): CachedKimiSession {
-  const hit = kimiSessionCache.get(candidate.historyPath, candidate.size, candidate.mtimeMs);
-  if (hit) return hit;
-
-  if (scanStats) scanStats.filesRead += 1;
-  const state = readSmallJson(path.join(candidate.sessionDir, "state.json"));
-  const custom = asRecord(state?.custom);
-  const skip = state?.archived === true
-    || asString(custom?.child_session_kind) === "child"
-    || Boolean(asString(custom?.parent_session_id));
-  const cwd = normalizeProviderCwd(
-    asString(state?.workDir)
-      ?? asString(state?.cwd)
-      ?? asString(custom?.cwd)
-      ?? indexWorkDirs.get(candidate.id)
-      ?? candidate.workspaceRoot,
-  );
-  if (skip) {
-    const entry: CachedKimiSession = {
-      skip: true, isAdeGuided: false, cwd, title: null, preview: null,
-      messages: [], createdAt: null, updatedAt: null, messageCount: null, launch: null,
+const readKimiSession = createSessionReader<KimiCandidate>({
+  provider: "kimi",
+  turns: neutralKimiRecords,
+  sidecars: (file) => [kimiStateFile(file.sessionDir)],
+  describe: (file, { records, openingPrompt }) => {
+    const state = readSmallJson(kimiStateFile(file.sessionDir));
+    const custom = asRecord(state?.custom);
+    if (state?.archived === true || asString(custom?.child_session_kind) === "child" || asString(custom?.parent_session_id)) {
+      return null;
+    }
+    const times = compact(records.map((record) => asEpochMs(recordTime(record))));
+    return {
+      cwd: asString(state?.workDir) ?? asString(state?.cwd) ?? asString(custom?.cwd),
+      title: cleanSessionTitle(kimiTitle(state)),
+      createdAt: asEpochMs(state?.createdAt) ?? times[0],
+      updatedAt: Math.max(asEpochMs(state?.updatedAt) ?? 0, times.at(-1) ?? 0),
+      launch: kimiLaunch(records, asString(state?.model) ?? asString(custom?.model)),
+      ownChat: startsWithAdeGuidance(openingPrompt),
     };
-    kimiSessionCache.set(candidate.historyPath, candidate.size, candidate.mtimeMs, entry);
-    return entry;
-  }
-
-  let window = readJsonlWindow(candidate.historyPath, candidate.size);
-  let head = neutralKimiRecords(window.head);
-  // Kimi's opening system/tool records can exceed 64 KiB; grow the head once
-  // (bounded to 512 KiB) only when no user turn appeared in the initial window.
-  if (!window.all && !head.some((record) => record.type === "user") && candidate.size > 64 * 1024) {
-    window = readJsonlWindow(candidate.historyPath, candidate.size, 512 * 1024, 64 * 1024);
-    head = neutralKimiRecords(window.head);
-  }
-  const firstUser = head.find((record) => record.type === "user");
-  const isAdeGuided = startsWithAdeGuidance(firstUser?.message.content);
-  const summary = summarizeNeutralRecords("kimi", {
-    head,
-    tail: neutralKimiRecords(window.tail),
-    all: window.all ? neutralKimiRecords(window.all) : null,
-  });
-  if (!summary.hasPrompt) {
-    const entry: CachedKimiSession = {
-      skip: true, isAdeGuided, cwd, title: null, preview: null,
-      messages: [], createdAt: null, updatedAt: null, messageCount: null, launch: null,
-    };
-    kimiSessionCache.set(candidate.historyPath, candidate.size, candidate.mtimeMs, entry);
-    return entry;
-  }
-
-  const times = [...window.head, ...window.tail]
-    .map((record) => asEpochMs(recordTime(record)))
-    .filter((value): value is number => value != null);
-  const entry: CachedKimiSession = {
-    skip: false,
-    isAdeGuided,
-    cwd,
-    title: cleanSessionTitle(kimiTitle(state)),
-    preview: summary.preview,
-    messages: summary.messages,
-    createdAt: asEpochMs(state?.createdAt) ?? (times.length ? Math.min(...times) : null),
-    updatedAt: Math.max(asEpochMs(state?.updatedAt) ?? 0, times.length ? Math.max(...times) : 0, candidate.mtimeMs) || null,
-    messageCount: summary.messageCount,
-    launch: kimiLaunch([...window.head, ...window.tail], asString(state?.model) ?? asString(custom?.model)),
-  };
-  kimiSessionCache.set(candidate.historyPath, candidate.size, candidate.mtimeMs, entry);
-  return entry;
-}
-
-function kimiRecordFromCandidate(
-  candidate: KimiCandidate,
-  indexWorkDirs: Map<string, string>,
-  scopeRoots: readonly string[] | null | undefined,
-  includeAdeOwned: boolean,
-  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
-): ExternalSessionDiscoveryRecord | null {
-  const parsed = readKimiSessionCached(candidate, indexWorkDirs, scanStats);
-  if (parsed.skip) return null;
-  if (!includeAdeOwned && parsed.isAdeGuided) return null;
-  if (!cwdIsInScope(parsed.cwd, scopeRoots)) return null;
-
-  return acpDiscoveryRecord({
-    provider: "kimi",
-    id: candidate.id,
-    cwd: parsed.cwd,
-    title: parsed.title,
-    preview: parsed.preview,
-    messages: parsed.messages,
-    createdAt: parsed.createdAt,
-    updatedAt: parsed.updatedAt,
-    messageCount: parsed.messageCount,
-    launch: parsed.launch,
-    filePath: candidate.historyPath,
-    sourceMtimeMs: candidate.mtimeMs,
-    sizeBytes: candidate.size,
-  });
-}
+  },
+});
 
 /** Lists Kimi sessions from the provider's own on-disk store. */
 export async function discoverKimiSessions(
@@ -364,7 +239,7 @@ export async function discoverKimiSessions(
   const lookupId = safeLookupId(args.sessionId);
   if (lookupId === false) return [];
   const yielder = createBatchYielder(args.scanStats);
-  const candidates: KimiHomeCandidate[] = [];
+  const candidates: KimiCandidate[] = [];
   for (const { home, configHome } of kimiHomes(args)) {
     if (!safeStat(path.join(home, "sessions"))?.isDirectory()) continue;
     const found = await listKimiCandidates(args, home, lookupId, yielder);
@@ -372,7 +247,7 @@ export async function discoverKimiSessions(
     const index = readSessionIndex(home);
     for (const candidate of found) {
       if (index.deleted.has(candidate.id)) continue;
-      candidates.push({ ...candidate, indexWorkDirs: index.workDirs, configHome });
+      candidates.push({ ...candidate, fallbackCwd: index.workDirs.get(candidate.id) ?? candidate.fallbackCwd, configHome });
     }
   }
   yielder.finish();
@@ -381,17 +256,6 @@ export async function discoverKimiSessions(
     limit: normalizeExternalSessionLimit(args.limit),
     lookupId,
     scanStats: args.scanStats,
-    read: (candidate) => {
-      const record = kimiRecordFromCandidate(
-        candidate,
-        candidate.indexWorkDirs,
-        args.scopeRoots,
-        args.includeAdeOwned === true,
-        args.scanStats,
-      );
-      // The ADE home the session lives in, so an import resumes it there.
-      if (record && candidate.configHome) record.configHome = candidate.configHome;
-      return record;
-    },
+    read: (candidate) => readKimiSession(candidate, args),
   });
 }

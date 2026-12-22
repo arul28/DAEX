@@ -1092,13 +1092,6 @@ describe("createAgentChatService", () => {
         const { service, sessionService } = createService();
 
         await expect(service.importExternalChatSession({
-          provider: "grok",
-          externalSessionId: "grok-session-2",
-          laneId: "lane-1",
-          cwd: tmpRoot,
-          fork: false,
-        })).rejects.toThrow("Grok sessions can't be continued as a DAEX chat. Open a copy instead.");
-        await expect(service.importExternalChatSession({
           provider: "cursor",
           externalSessionId: "cursor-session-1",
           laneId: "lane-1",

@@ -13,6 +13,8 @@ import {
   MAX_IMPORT_TRANSCRIPT_BYTES,
   type ExternalChatHistoryImportOptions,
 } from "../../chat/externalChatHistoryImport";
+import { claudeSessionTree } from "../../chat/claudeImportRecords";
+import { dropLeftBranches, type SessionRecordTree } from "../../chat/sessionEntryChain";
 import type { ExternalSessionDiscoveryRecord } from "../discoveryUtils";
 import { loadAntigravityStorePage } from "./antigravity";
 import { claudeRecordsToEvents } from "./claude";
@@ -24,9 +26,9 @@ import { grokRecordsToEvents } from "./grok";
 import { kimiRecordsToEvents } from "./kimi";
 import { museRecordsToEvents } from "./muse";
 import { loadOpenCodeStoreEvents } from "./opencode";
-import { cutPage, decodeEventsCursor, readJsonlWindow, type EventsCursor } from "./paging";
-import { piRecordsToEvents } from "./pi";
-import { qwenRecordsToEvents } from "./qwen";
+import { cutPage, decodeEventsCursor, openByteSource, readJsonlWindow, type ByteSource, type EventsCursor } from "./paging";
+import { piRecordsToEvents, piSessionTree } from "./pi";
+import { qwenRecordsToEvents, qwenSessionTree } from "./qwen";
 import { discoverExternalSessionRecord } from "./records";
 
 export { discoverExternalSessionRecord } from "./records";
@@ -108,6 +110,13 @@ const JSONL_CONVERTERS: Partial<Record<ExternalSessionProvider, JsonlConverter>>
   muse: museRecordsToEvents,
 };
 
+/** The providers that keep the turns of a rewind or a left branch in the file. */
+const JSONL_TREES: Partial<Record<ExternalSessionProvider, SessionRecordTree>> = {
+  claude: claudeSessionTree,
+  pi: piSessionTree,
+  qwen: qwenSessionTree,
+};
+
 /**
  * The JSONL file a provider's converter reads. Discovery may point at the
  * session folder or a sibling file for the ACP stores, so those resolve the
@@ -163,9 +172,10 @@ type RawPage = {
   shortened?: true;
 };
 
-async function loadJsonlPage(args: {
+type JsonlPageArgs = {
   filePath: string;
   convert: JsonlConverter;
+  tree: SessionRecordTree | null;
   options: ExternalChatHistoryImportOptions;
   cursor: EventsCursor | null;
   maxEvents: number;
@@ -174,16 +184,33 @@ async function loadJsonlPage(args: {
   /** Whole windows with no conversation to skip before giving up (0 for import). */
   maxEmptyWindows: number;
   fallbackBaseMs: number;
-}): Promise<RawPage | null> {
+};
+
+async function loadJsonlPage(args: JsonlPageArgs): Promise<RawPage | null> {
+  // One source for all the windows a page tries: a compressed log is inflated whole each time it is opened.
+  const source = await openByteSource(args.filePath).catch(() => null);
+  if (!source) return null;
+  try {
+    return await readJsonlPage(source, args);
+  } finally {
+    await source.close().catch(() => undefined);
+  }
+}
+
+async function readJsonlPage(source: ByteSource, args: JsonlPageArgs): Promise<RawPage | null> {
   let end = args.cursor?.end ?? null;
   const index = args.cursor?.index ?? null;
   let bytes = Math.min(args.maxBytes, args.cursor?.bytes ?? args.initialBytes);
+  let leaf = args.cursor?.leaf;
   let emptyWindows = 0;
   let skippedRecord = false;
   for (;;) {
-    const window = await readJsonlWindow(args.filePath, { end, maxBytes: bytes });
+    const window = await readJsonlWindow(source, { end, maxBytes: bytes });
     if (!window) return null;
-    const events = args.convert(window.records, {
+    const { records, olderLeafId } = args.tree
+      ? dropLeftBranches(window.records, args.tree, leaf)
+      : { records: window.records, olderLeafId: undefined };
+    const events = args.convert(records, {
       options: args.options,
       lineKeys: window.offsets.map(String),
       // Offsets are absolute, so undated rows stay ordered across windows.
@@ -200,6 +227,7 @@ async function loadJsonlPage(args: {
       if (events.length === 0 && emptyWindows < args.maxEmptyWindows) {
         emptyWindows += 1;
         end = window.start;
+        leaf = olderLeafId;
         bytes = args.initialBytes;
         continue;
       }
@@ -210,6 +238,8 @@ async function loadJsonlPage(args: {
       windowStart: window.start,
       windowEnd: window.readEnd,
       windowBytes: bytes,
+      leaf,
+      olderLeaf: olderLeafId,
     });
     return { ...cut, bytesTruncated: window.start > 0, ...(skippedRecord ? { skippedRecord: true } : {}) };
   }
@@ -328,6 +358,7 @@ export async function loadExternalSessionEvents(
         raw = await loadJsonlPage({
           filePath,
           convert,
+          tree: JSONL_TREES[args.provider] ?? null,
           options,
           cursor,
           maxEvents,

@@ -24,7 +24,7 @@ import type { OpenProjectBinding } from "../../../shared/types/core";
 import {
   PROVIDER_TOOL_TYPE,
   type ExternalSessionImportResult,
-  type ExternalSessionSource,
+  type ImportedSessionOwner,
   type ExternalSessionSummary,
 } from "./importSessions/contract";
 import {
@@ -3820,7 +3820,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     (
       summary: ExternalSessionSummary,
       result: ExternalSessionImportResult,
-      source?: ExternalSessionSource,
+      source?: ImportedSessionOwner,
     ) => {
       const runtimePin = source?.binding ?? null;
       machineRouter.rememberSessionPin(
@@ -3934,7 +3934,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const openExistingImportedSession = useCallback(
     (
       ref: { kind: "chat" | "cli"; sessionId: string },
-      source?: ExternalSessionSource,
+      source?: ImportedSessionOwner,
     ) => {
       machineRouter.rememberSessionPin(
         { sessionId: ref.sessionId },

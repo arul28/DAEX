@@ -1,4 +1,4 @@
-import { leftBranchEntries } from "./sessionEntryChain";
+import type { SessionRecordTree } from "./sessionEntryChain";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -25,24 +25,18 @@ function hasToolResult(content: unknown): boolean {
 }
 
 /**
- * The records of turns the person rewound. Claude keeps a session as a tree:
- * after a rewind the new prompt hangs off an older record, and the turns it
+ * After a rewind the new prompt hangs off an older record, and the turns it
  * replaced stay in the file. Only a prompt that left the live chain, and what
  * follows from it, is dropped: parallel tool calls also branch the tree, and
  * those branches are part of the conversation.
  */
-export function rewoundClaudeRecords(records: readonly unknown[]): ReadonlySet<unknown> {
-  return leftBranchEntries(
-    records.filter((record): record is JsonRecord => isRecord(record) && str(record.uuid) !== null),
-    (entry) => entry.uuid as string,
-    (entry) => str(entry.parentUuid) ?? str(entry.logicalParentUuid),
-    {
-      isLeaf: (entry) => entry.isSidechain !== true && (entry.type === "user" || entry.type === "assistant"),
-      startsBranch: (entry) => entry.type === "user" && entry.isMeta !== true
-        && !hasToolResult(isRecord(entry.message) ? entry.message.content : null),
-    },
-  );
-}
+export const claudeSessionTree: SessionRecordTree = {
+  idOf: (record) => str(record.uuid),
+  parentOf: (record) => str(record.parentUuid) ?? str(record.logicalParentUuid),
+  isLeaf: (record) => record.isSidechain !== true && (record.type === "user" || record.type === "assistant"),
+  startsBranch: (record) => record.type === "user" && record.isMeta !== true
+    && !hasToolResult(isRecord(record.message) ? record.message.content : null),
+};
 
 /** What another agent told this session: a subagent's report, or a teammate's message. */
 export type ClaudeAgentReport = {
@@ -54,6 +48,9 @@ export type ClaudeAgentReport = {
 };
 
 const TEAMMATE_MESSAGE = /<teammate-message\b([^>]*)>([\s\S]*?)<\/teammate-message>/gu;
+const AGENT_MESSAGE = /<agent-message\b([^>]*)>([\s\S]*)<\/agent-message>/u;
+/** Two notifications can share one message. */
+const BETWEEN_NOTIFICATIONS = /(?<=<\/task-notification>)\s*(?=<task-notification>)/u;
 
 function tag(text: string, name: string): string | null {
   // The last close: a report can hold the same tag itself.
@@ -77,6 +74,17 @@ function teammateText(body: string): string | null {
   }
 }
 
+function agentReport(origin: JsonRecord, text: string, sender?: string): ClaudeAgentReport[] {
+  const name = str(origin.name) ?? sender ?? null;
+  return text.trim() ? [{
+    agentId: str(origin.senderTaskId) ?? str(origin.from) ?? name ?? "agent",
+    name,
+    status: "completed",
+    text: text.trim(),
+    parentToolUseId: null,
+  }] : [];
+}
+
 /**
  * The agent reports in one message, or null when the person wrote it. Claude
  * stores these as user messages; shown as such they read as the person's own
@@ -87,30 +95,32 @@ export function claudeAgentReports(origin: unknown, content: unknown): ClaudeAge
   const text = plainText(content).trim();
   const kind = isRecord(origin) ? str(origin.kind) : null;
   if (isRecord(origin) && origin.handback === true) {
-    const report = str(origin.handbackReportText) ?? str(origin.body) ?? text;
-    return report ? [{
-      agentId: str(origin.senderTaskId) ?? str(origin.from) ?? "agent",
-      name: str(origin.name),
-      status: "completed",
-      text: report.trim(),
-      parentToolUseId: null,
-    }] : [];
+    return agentReport(origin, str(origin.handbackReportText) ?? str(origin.body) ?? text);
   }
   if (text.startsWith("<task-notification>")) {
-    const result = tag(text, "result");
-    if (!result) return [];
-    const status = tag(text, "status")?.toLowerCase();
-    return [{
-      agentId: tag(text, "task-id") ?? "agent",
-      name: /^Agent "(.+?)"/u.exec(tag(text, "summary") ?? "")?.[1] ?? null,
-      status: status === "failed" || status === "error" ? "failed" : !status || status === "completed" ? "completed" : "stopped",
-      text: result,
-      parentToolUseId: tag(text, "tool-use-id"),
-    }];
+    return text.split(BETWEEN_NOTIFICATIONS).flatMap((block): ClaudeAgentReport[] => {
+      const result = tag(block, "result");
+      if (!result) return [];
+      const status = tag(block, "status")?.toLowerCase();
+      return [{
+        agentId: tag(block, "task-id") ?? "agent",
+        name: /^Agent "(.+?)"/u.exec(tag(block, "summary") ?? "")?.[1] ?? null,
+        status: status === "failed" || status === "error" ? "failed" : !status || status === "completed" ? "completed" : "stopped",
+        text: result,
+        parentToolUseId: tag(block, "tool-use-id"),
+      }];
+    });
   }
-  if (kind !== "peer" && !/^(?:Another Claude session sent a message:\s*)?<teammate-message\b/u.test(text)) return null;
+  if (kind !== "peer" && !/^(?:Another Claude session sent a message:\s*)?<(?:teammate|agent)-message\b/u.test(text)) return null;
+  const teammates = [...text.matchAll(TEAMMATE_MESSAGE)];
+  if (!teammates.length) {
+    // The body Claude keeps apart is the message without the notes for the model around it.
+    const message = AGENT_MESSAGE.exec(text);
+    const sender = isRecord(origin) ? origin : {};
+    return agentReport(sender, str(sender.body) ?? message?.[2] ?? text, /\bfrom="([^"]+)"/u.exec(message?.[1] ?? "")?.[1]);
+  }
   const reports: ClaudeAgentReport[] = [];
-  for (const match of text.matchAll(TEAMMATE_MESSAGE)) {
+  for (const match of teammates) {
     const body = teammateText(match[2]!.trim());
     if (!body) continue;
     const name = /\bteammate_id="([^"]+)"/u.exec(match[1]!)?.[1] ?? null;

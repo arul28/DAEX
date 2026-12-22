@@ -10,48 +10,41 @@ import {
   normalizeListResult,
   PROVIDER_TOOL_TYPE,
   type ExternalSessionImportResult,
-  type ExternalSessionSource,
   type ExternalSessionSummary,
+  type ImportedSessionOwner,
 } from "./contract";
-import { defaultForkModel, readImportedSessionRef, sessionKey, type ImportedSessionRef } from "./importBrowserModel";
+import {
+  defaultForkModel,
+  importRequest,
+  LIVE_CONFIRM_MS,
+  readImportedSessionRef,
+  sessionKey,
+  type ImportedSessionRef,
+} from "./importBrowserModel";
 import { MetaSeparator } from "./ImportSessionParts";
 import { formatPromptCount, formatUpdatedAt, sessionHeading } from "./sessionPresentation";
 import "./importSessions.css";
 
-/** How long "Continue anyway" stays armed after the first click on a live session. */
-const LIVE_CONFIRM_MS = 4000;
-
 export type ShellAgentSessionsProps = {
   /** An ended plain shell. */
   shell: Pick<TerminalSessionSummary, "id" | "laneId" | "endedAt">;
-  /** The shell's own computer; the sessions are on its disk. */
-  runtimePin: OpenProjectBinding | null;
-  onImported: (summary: ExternalSessionSummary, result: ExternalSessionImportResult, source?: ExternalSessionSource) => void;
-  onOpenExisting?: (ref: ImportedSessionRef, source?: ExternalSessionSource) => void;
+  /** The shell's own computer; the sessions are on its disk. Held by its key (`useStableBinding`): a new object lists again. */
+  stablePin: OpenProjectBinding;
+  onImported: (summary: ExternalSessionSummary, result: ExternalSessionImportResult, source: ImportedSessionOwner) => void;
+  onOpenExisting?: (ref: ImportedSessionRef, source: ImportedSessionOwner) => void;
 };
-
-/** The import handlers read only the computer from their source. */
-function sourceForPin(pin: OpenProjectBinding | null): ExternalSessionSource | undefined {
-  return pin
-    ? { machineId: pin.key, machineName: "", lanes: [], binding: pin, runtimePin: pin, online: true }
-    : undefined;
-}
 
 /**
  * The agent sessions the person ran by hand in an ended shell, each one press
  * away from a chat. Renders nothing for a shell that ran none.
  */
-export function ShellAgentSessions({ shell, runtimePin, onImported, onOpenExisting }: ShellAgentSessionsProps) {
+export function ShellAgentSessions({ shell, stablePin, onImported, onOpenExisting }: ShellAgentSessionsProps) {
   const [rows, setRows] = useState<ExternalSessionSummary[]>([]);
   const [running, setRunning] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const confirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { id: shellId, laneId, endedAt } = shell;
-  // A lane refresh rebuilds the pin with the same key; only another computer is another list.
-  const pinKey = runtimePin?.key ?? null;
-  const pinRef = useRef(runtimePin);
-  pinRef.current = runtimePin;
 
   useEffect(() => {
     let alive = true;
@@ -61,8 +54,7 @@ export function ShellAgentSessions({ shell, runtimePin, onImported, onOpenExisti
     const api = getExternalSessionsApi();
     if (!api) return;
     const request = { ranInTerminal: true, sessionId: shellId, scope: "project" as const, laneId };
-    const pin = pinKey ? pinRef.current : null;
-    void (pin ? api.list(request, pin) : api.list(request)).then(
+    void api.list(request, stablePin).then(
       (result) => {
         if (alive) setRows(normalizeListResult(result).filter((row) => row.ranInTerminal));
       },
@@ -73,7 +65,7 @@ export function ShellAgentSessions({ shell, runtimePin, onImported, onOpenExisti
     return () => {
       alive = false;
     };
-  }, [endedAt, laneId, pinKey, shellId]);
+  }, [endedAt, laneId, stablePin, shellId]);
 
   useEffect(() => () => {
     if (confirmTimer.current) clearTimeout(confirmTimer.current);
@@ -93,23 +85,14 @@ export function ShellAgentSessions({ shell, runtimePin, onImported, onOpenExisti
     setRunning(key);
     setError(null);
     try {
-      const request = {
-        provider: summary.provider,
-        sessionId: summary.id,
-        laneId: targetLaneId,
-        target: action.target,
-        mode: action.mode,
-        ...(action.needsModel ? { model: defaultForkModel(summary) } : {}),
-      };
-      const pin = pinRef.current;
-      const result = pin ? await api.import(request, pin) : await api.import(request);
-      onImported(summary, result, sourceForPin(pin));
+      const request = importRequest(summary, action, targetLaneId, { model: defaultForkModel(summary) });
+      onImported(summary, await api.import(request, stablePin), { binding: stablePin });
     } catch {
       setError(`Couldn't open "${sessionHeading(summary)}" ${action.target === "chat" ? "as a chat" : "in the CLI"}. Try again, or use Import on the new chat page.`);
     } finally {
       setRunning(null);
     }
-  }, [confirming, onImported]);
+  }, [confirming, onImported, stablePin]);
 
   if (!rows.length) return null;
   return (
@@ -165,7 +148,7 @@ export function ShellAgentSessions({ shell, runtimePin, onImported, onOpenExisti
                 type="button"
                 className="kit-btn kit-btn-primary"
                 data-size="sm"
-                onClick={() => onOpenExisting(opened, sourceForPin(runtimePin))}
+                onClick={() => onOpenExisting(opened, { binding: stablePin })}
               >
                 Open in {BRAND.NAME}
               </button>

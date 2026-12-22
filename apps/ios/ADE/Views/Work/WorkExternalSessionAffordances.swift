@@ -36,9 +36,9 @@ let workImportSurfaces = ["chat", "cli"]
 /// The provider table. Host capabilities can only narrow it
 /// (see `workEffectiveImportRules`).
 ///
-/// Chat continue for Droid, OpenCode, Pi and Copilot seeds the provider's own
-/// session pointer. Cursor, Qwen, Kimi and Grok stay `none` until a live run
-/// proves their CLI session can be loaded by ADE's chat runtime.
+/// Chat continue seeds the provider's own session pointer. Cursor stays `none`
+/// because its chats run on the Cursor SDK, which cannot open a `cursor-agent`
+/// chat.
 let workProviderImportRules: [String: WorkProviderImportRules] = [
   "claude": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .any),
   "codex": WorkProviderImportRules(chatContinue: .any, chatCopy: .any, cliContinue: .any, cliCopy: .any),

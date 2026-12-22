@@ -27,7 +27,9 @@ import {
   defaultLaneOf,
   hasPrompts,
   homeLaneIdIn,
+  importRequest,
   laneFilterKey,
+  LIVE_CONFIRM_MS,
   matchesLaneFilter,
   matchesProviderFilter,
   matchesSearch,
@@ -52,13 +54,12 @@ import { captureProblem } from "../../../../shared/sentry/capture";
 import "./importSessions.css";
 import { sessionDateGroup } from "./sessionPresentation";
 import { isImeComposing } from "../../../lib/imeComposition";
+import { useStableBinding } from "../../../state/laneMachineRouting";
 import { BRAND } from "../../../../shared/brand";
 
 export { DEFAULT_FORK_MODEL } from "./importBrowserModel";
 
 const BROWSE_LIMIT = 200;
-/** How long "Continue anyway" stays armed after the first click on a live session. */
-const LIVE_CONFIRM_MS = 4000;
 const SCAN_ATTEMPTS = 2;
 const SCAN_RETRY_DELAY_MS = 2500;
 
@@ -191,12 +192,9 @@ export function ImportSessionBrowser({
   const sourceName = selectedSource?.machineName ?? THIS_MACHINE_NAME;
   /** Always used inside a sentence. */
   const machineName = sourceName === THIS_MACHINE_NAME ? THIS_MACHINE_NAME.toLowerCase() : sourceName;
-  const runtimePin = selectedSource?.runtimePin ?? null;
-  // A lane refresh can rebuild the pin with the same key; keyed on the object,
-  // each one restarted the scan and dropped the rows already on their way.
-  const sourcePinKey = runtimePin?.key ?? null;
-  const runtimePinRef = useRef(runtimePin);
-  runtimePinRef.current = runtimePin;
+  // Held by its key: a lane refresh rebuilds the pin, and each new object would
+  // restart the scan and drop the rows already on their way.
+  const stablePin = useStableBinding(selectedSource?.runtimePin ?? null);
   const availableLanes = useMemo<Array<LaneComboboxLane & { laneType?: string | null }>>(
     () => selectedSource?.lanes.length ? selectedSource.lanes : fallbackLanes,
     [fallbackLanes, selectedSource],
@@ -285,8 +283,7 @@ export function ImportSessionBrowser({
             ...(scanLaneId ? { laneId: scanLaneId } : {}),
             limit: BROWSE_LIMIT,
           };
-          const pin = sourcePinKey ? runtimePinRef.current : null;
-          const result = pin ? await api.list(request, pin) : await api.list(request);
+          const result = stablePin ? await api.list(request, stablePin) : await api.list(request);
           if (seq !== requestSeq.current) return;
           const rows = normalizeListResult(result).filter(hasPrompts);
           // A refresh swaps each provider's rows in place, so the list never
@@ -304,7 +301,7 @@ export function ImportSessionBrowser({
     setFailedProviders(left);
     setScanDone(true);
     if (left.length === EXTERNAL_SESSION_PROVIDERS.length) setLoadError(scanFailureMessage(machineName));
-  }, [machineName, sourcePinKey, scanLaneId]);
+  }, [machineName, stablePin, scanLaneId]);
 
   useEffect(() => {
     if (!open) return;
@@ -459,7 +456,7 @@ export function ImportSessionBrowser({
       setAccountsState(null);
       return;
     }
-    const api = pinnedProviderInstances(runtimePinRef.current ?? null);
+    const api = pinnedProviderInstances(stablePin);
     if (!api) {
       setAccountsState(null);
       return;
@@ -485,7 +482,7 @@ export function ImportSessionBrowser({
     return () => {
       alive = false;
     };
-  }, [accountProvider, open, sourcePinKey]);
+  }, [accountProvider, open, stablePin]);
   // A list fetched for another provider (the user just moved between a Claude
   // and a Codex row) must never be offered for this session's provider.
   const accounts = accountsState && accountsState.provider === accountProvider
@@ -553,18 +550,10 @@ export function ImportSessionBrowser({
     setImporting({ key, mode: action.mode });
     setImportError(null);
     try {
-      const request = {
-        provider: summary.provider,
-        sessionId: summary.id,
-        laneId: laneForImport,
-        target: action.target,
-        mode: action.mode,
-        ...(action.needsModel && model ? { model } : {}),
-        // Only a provider with accounts can honor this; the host refuses it for
-        // the rest. The session's own account is the default and needs no copy.
-        ...(accountForActive ? { accountId: accountForActive } : {}),
-      };
-      const result = runtimePin ? await api.import(request, runtimePin) : await api.import(request);
+      // Only a provider with accounts can honor an account; the host refuses it
+      // for the rest. The session's own account is the default and needs no copy.
+      const request = importRequest(summary, action, laneForImport, { model, accountId: accountForActive });
+      const result = stablePin ? await api.import(request, stablePin) : await api.import(request);
       onImported(summary, result, selectedSource ?? undefined);
       onOpenChange(false);
     } catch {
@@ -573,7 +562,7 @@ export function ImportSessionBrowser({
     } finally {
       setImporting(null);
     }
-  }, [accountForActive, machineName, model, onImported, onOpenChange, runtimePin, selectedSource]);
+  }, [accountForActive, machineName, model, onImported, onOpenChange, stablePin, selectedSource]);
 
   const handleRun = useCallback((action: ImportPlanAction) => {
     if (!active || !plan || importing || !plan.targetLaneId) return;
@@ -761,7 +750,7 @@ export function ImportSessionBrowser({
                     key={activeKey}
                     summary={active}
                     place={activePlace}
-                    runtimePin={runtimePin}
+                    runtimePin={stablePin}
                   />
                   <ImportActionBar
                     plan={plan}

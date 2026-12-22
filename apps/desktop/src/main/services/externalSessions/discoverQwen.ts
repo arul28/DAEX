@@ -5,31 +5,25 @@ import {
   asRecord,
   asString,
   cleanSessionTitle,
-  createFileRecordCache,
-  cwdIsInScope,
   normalizeExternalSessionLimit,
-  normalizeProviderCwd,
-  readFilePrefix,
+  readSmallJson,
   resolveHomeDir,
-  safeParseJson,
   safeReadDir,
   sessionFileCandidate,
   slugMatchesScopeRoots,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
-  type ExternalSessionFileCandidate,
 } from "./discoveryUtils";
 import {
-  acpDiscoveryRecord,
   collectNewestSessions,
   compact,
+  createSessionReader,
   expandHomePath,
   neutralRecord,
-  readJsonlWindow,
   safeLookupId,
   startsWithAdeGuidance,
-  summarizeNeutralRecords,
   type NeutralSessionRecord,
+  type SessionHistoryFile,
 } from "./discoverAcpShared";
 
 /**
@@ -79,7 +73,7 @@ export function isQwenPromptRecord(record: Record<string, unknown>): boolean {
   return provenance == null || provenance === "real_user";
 }
 
-function neutralQwenRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
+export function neutralQwenRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
   const message = asRecord(record.message);
   if (isQwenPromptRecord(record)) return neutralRecord("user", qwenPartsText(message), asString(record.timestamp));
   if (record.type === "assistant") return neutralRecord("assistant", qwenPartsText(message), asString(record.timestamp));
@@ -90,14 +84,12 @@ function systemSubtype(record: Record<string, unknown>): string | null {
   return record.type === "system" ? asString(record.subtype) : null;
 }
 
-type QwenCandidate = ExternalSessionFileCandidate<{ id: string }>;
-
 function listQwenCandidates(
   projectsDir: string,
   scopeRoots: readonly string[] | null | undefined,
   lookupId: string | null,
-): QwenCandidate[] {
-  const candidates: QwenCandidate[] = [];
+): SessionHistoryFile[] {
+  const candidates: SessionHistoryFile[] = [];
   for (const projectEntry of safeReadDir(projectsDir)) {
     if (!projectEntry.isDirectory()) continue;
     // The folder is Qwen's lossy slug of the project root. It cannot be turned
@@ -120,123 +112,38 @@ function listQwenCandidates(
   return candidates;
 }
 
-function runtimeWorkDir(sessionFile: string): string | null {
-  const sidecar = sessionFile.replace(/\.jsonl$/u, ".runtime.json");
-  const text = readFilePrefix(sidecar, 64 * 1024);
-  return text ? asString(asRecord(safeParseJson(text))?.work_dir) : null;
+function runtimeSidecar(sessionFile: string): string {
+  return sessionFile.replace(/\.jsonl$/u, ".runtime.json");
 }
 
-type CachedQwenSession = {
-  skip: boolean;
-  isAdeChat: boolean;
-  id: string;
-  cwd: string | null;
-  title: string | null;
-  preview: string | null;
-  messages: ReturnType<typeof summarizeNeutralRecords>["messages"];
-  createdAt: number | null;
-  updatedAt: number | null;
-  messageCount: number | null;
-  model: string | null;
-};
-
-const qwenSessionCache = createFileRecordCache<CachedQwenSession>(4_000);
-
-function readQwenSessionCached(
-  candidate: QwenCandidate,
-  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
-): CachedQwenSession {
-  const hit = qwenSessionCache.get(candidate.filePath, candidate.size, candidate.mtimeMs);
-  if (hit) return hit;
-
-  if (scanStats) scanStats.filesRead += 1;
-  const window = readJsonlWindow(candidate.filePath, candidate.size);
-  const head = window.head;
-  const tail = window.tail;
-  const everything = window.all ?? [...head, ...tail];
-
-  const recordCwd = [...tail].reverse().map((record) => asString(record.cwd)).find(Boolean)
-    ?? head.map((record) => asString(record.cwd)).find(Boolean)
-    ?? runtimeWorkDir(candidate.filePath);
-  const cwd = normalizeProviderCwd(recordCwd);
-
-  const hasAttribution = head.some((record) => systemSubtype(record) === "attribution_snapshot");
-  const firstPrompt = head.find(isQwenPromptRecord);
-  const isAdeChat = !hasAttribution && startsWithAdeGuidance(qwenPartsText(asRecord(firstPrompt?.message)));
-
-  const summary = summarizeNeutralRecords("qwen", {
-    head: compact(head.map(neutralQwenRecord)),
-    tail: compact(tail.map(neutralQwenRecord)),
-    all: window.all ? compact(window.all.map(neutralQwenRecord)) : null,
-  });
-  if (!summary.hasPrompt) {
-    const entry: CachedQwenSession = {
-      skip: true, isAdeChat, id: candidate.id, cwd, title: null, preview: null,
-      messages: [], createdAt: null, updatedAt: null, messageCount: null, model: null,
-    };
-    qwenSessionCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, entry);
-    return entry;
-  }
-
-  const customTitle = everything
-    .filter((record) => systemSubtype(record) === "custom_title")
-    .map((record) => asString(asRecord(record.systemPayload)?.customTitle))
-    .filter(Boolean)
-    .at(-1);
-  const model = everything
-    .map((record) => (
+const readQwenSession = createSessionReader({
+  provider: "qwen",
+  turns: (records) => compact(records.map(neutralQwenRecord)),
+  sidecars: (file) => [runtimeSidecar(file.filePath)],
+  describe: (file, { head, tail, records, openingPrompt }) => {
+    const lastOf = (read: (record: Record<string, unknown>) => string | null) => compact(records.map(read)).at(-1) ?? null;
+    const recordCwd = (record: Record<string, unknown>) => asString(record.cwd);
+    const model = lastOf((record) => (
       systemSubtype(record) === "session_model"
         ? asString(asRecord(record.systemPayload)?.modelId)
         : record.type === "assistant" ? asString(record.model) : null
-    ))
-    .filter((value): value is string => Boolean(value))
-    .at(-1);
-  const lastAt = [...tail].reverse().map((record) => asEpochMs(record.timestamp)).find((value) => value != null);
-
-  const entry: CachedQwenSession = {
-    skip: false,
-    isAdeChat,
-    id: asString(head[0]?.sessionId) ?? candidate.id,
-    cwd,
-    title: cleanSessionTitle(customTitle),
-    preview: summary.preview,
-    messages: summary.messages,
-    createdAt: head.map((record) => asEpochMs(record.timestamp)).find((value) => value != null) ?? null,
-    updatedAt: Math.max(lastAt ?? 0, candidate.mtimeMs) || null,
-    messageCount: summary.messageCount,
-    model: model ?? null,
-  };
-  qwenSessionCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, entry);
-  return entry;
-}
-
-function qwenRecordFromCandidate(
-  candidate: QwenCandidate,
-  scopeRoots: readonly string[] | null | undefined,
-  includeAdeOwned: boolean,
-  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
-): ExternalSessionDiscoveryRecord | null {
-  const parsed = readQwenSessionCached(candidate, scanStats);
-  if (parsed.skip) return null;
-  if (!cwdIsInScope(parsed.cwd, scopeRoots)) return null;
-  if (!includeAdeOwned && parsed.isAdeChat) return null;
-
-  return acpDiscoveryRecord({
-    provider: "qwen",
-    id: parsed.id,
-    cwd: parsed.cwd,
-    title: parsed.title,
-    preview: parsed.preview,
-    messages: parsed.messages,
-    createdAt: parsed.createdAt,
-    updatedAt: parsed.updatedAt,
-    messageCount: parsed.messageCount,
-    launch: parsed.model ? { model: parsed.model } : null,
-    filePath: candidate.filePath,
-    sourceMtimeMs: candidate.mtimeMs,
-    sizeBytes: candidate.size,
-  });
-}
+    ));
+    return {
+      id: asString(head[0]?.sessionId),
+      cwd: compact(tail.map(recordCwd)).at(-1)
+        ?? compact(head.map(recordCwd))[0]
+        ?? asString(readSmallJson(runtimeSidecar(file.filePath))?.work_dir),
+      title: cleanSessionTitle(lastOf((record) => (
+        systemSubtype(record) === "custom_title" ? asString(asRecord(record.systemPayload)?.customTitle) : null
+      ))),
+      createdAt: compact(head.map((record) => asEpochMs(record.timestamp)))[0],
+      updatedAt: compact(tail.map((record) => asEpochMs(record.timestamp))).at(-1),
+      launch: model ? { model } : null,
+      ownChat: startsWithAdeGuidance(openingPrompt)
+        && !head.some((record) => systemSubtype(record) === "attribution_snapshot"),
+    };
+  },
+});
 
 /** Lists Qwen sessions from the provider's own on-disk store. */
 export async function discoverQwenSessions(
@@ -250,6 +157,6 @@ export async function discoverQwenSessions(
     limit: normalizeExternalSessionLimit(args.limit),
     lookupId,
     scanStats: args.scanStats,
-    read: (candidate) => qwenRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true, args.scanStats),
+    read: (candidate) => readQwenSession(candidate, args),
   });
 }

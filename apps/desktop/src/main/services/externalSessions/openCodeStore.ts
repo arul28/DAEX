@@ -124,9 +124,14 @@ function textOrNull(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+/** True or false, never null: `=` would give null for metadata without the key, and `NOT null` drops the row. */
+function isAdeChatSql(alias: "s" | "v"): string {
+  return `(json_valid(${alias}.metadata) AND json_extract(${alias}.metadata, '$.adeSurface') IS 'chat')`;
+}
+
 function adeChatFilterSql(db: DatabaseSyncType, tableName: "session" | "session_v2", excludeAdeChat: boolean): string {
   if (!excludeAdeChat || !hasColumn(db, tableName, "metadata")) return "";
-  return "AND (s.metadata IS NULL OR NOT (json_valid(s.metadata) AND json_extract(s.metadata, '$.adeSurface') = 'chat'))";
+  return `AND NOT ${isAdeChatSql("s")}`;
 }
 
 function querySchemaSessions(
@@ -139,7 +144,7 @@ function querySchemaSessions(
   // A session the v2 table hides (archived, a subagent, a DAEX chat) must not come back as its old v1 row.
   const hiddenInV2 = schema === "v1" && args.hasV2
     ? `AND NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = s.id AND (v.parent_id IS NOT NULL OR v.time_archived IS NOT NULL
-         ${args.excludeAdeChat && hasColumn(db, "session_v2", "metadata") ? "OR (json_valid(v.metadata) AND json_extract(v.metadata, '$.adeSurface') = 'chat')" : ""}))`
+         ${args.excludeAdeChat && hasColumn(db, "session_v2", "metadata") ? `OR ${isAdeChatSql("v")}` : ""}))`
     : "";
   const params: Array<string | number> = [...(args.sessionId ? [args.sessionId] : []), Math.max(1, args.limit)];
   const sql = schema === "v2"
@@ -176,31 +181,31 @@ function querySchemaSessions(
 }
 
 /**
- * Picks the better copy when the same session id exists in both v1 and v2.
- * Newer `updatedAt` wins, unless the newer copy has 0 messages and the other
- * still holds the conversation (a partial migration or 1.x write-back).
+ * The copy to read when a store holds a session in both formats: the newer one,
+ * unless only the other still has the prompts (an unfinished migration, or a
+ * 1.x write after it).
  */
-function shouldReplaceSessionRow(
+function schemaToRead(
   db: DatabaseSyncType,
-  existing: OpenCodeStoreSessionRow,
-  candidate: OpenCodeStoreSessionRow,
-): boolean {
-  // If v2 reports 0 messages for this session id while v1 has rows (partial migration
-  // or 1.x write-back), prefer the v1 copy so the session remains readable.
-  if (existing.sourceSchema === "v2" && existing.userMessageCount === 0 && candidate.sourceSchema === "v1") {
-    const v1HasMsg = db.prepare("SELECT 1 AS present FROM message WHERE session_id = ? LIMIT 1").get(candidate.id) != null;
-    if (v1HasMsg) return true;
-  }
-  const existingUpdated = existing.updatedAt ?? 0;
-  const candidateUpdated = candidate.updatedAt ?? 0;
-  if (candidateUpdated !== existingUpdated) return candidateUpdated > existingUpdated;
-  return candidate.sourceSchema === "v2";
+  sessionId: string,
+  updated: { v1: number | null; v2: number | null },
+): OpenCodeStoreSchema {
+  const [newer, older] = (updated.v1 ?? 0) > (updated.v2 ?? 0) ? ["v1", "v2"] as const : ["v2", "v1"] as const;
+  return !hasPrompt(db, sessionId, newer) && hasPrompt(db, sessionId, older) ? older : newer;
+}
+
+const V1_PROMPT_SQL = `session_id = ? AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'user'`;
+
+function hasPrompt(db: DatabaseSyncType, sessionId: string, schema: OpenCodeStoreSchema): boolean {
+  return db.prepare(schema === "v2"
+    ? "SELECT 1 AS present FROM session_message WHERE session_id = ? AND type = 'user' LIMIT 1"
+    : `SELECT 1 AS present FROM message WHERE ${V1_PROMPT_SQL} LIMIT 1`).get(sessionId) != null;
 }
 
 /**
  * Top-level, unarchived sessions, newest first. Child sessions are subagent
- * runs, not something a user picks to continue. When both v1 and v2 tables
- * exist, reads both and keeps the newer copy per session id.
+ * runs, not something a user picks to continue. A session in both formats
+ * comes from the copy its history is read from (`schemaToRead`).
  */
 export function listOpenCodeStoreSessions(
   store: OpenCodeStoreHandle,
@@ -210,16 +215,16 @@ export function listOpenCodeStoreSessions(
   const queryArgs = { limit: args.limit, sessionId: args.sessionId, excludeAdeChat, hasV2: store.hasV2 };
   const v2Rows = store.hasV2 ? querySchemaSessions(store.db, "v2", queryArgs) : [];
   const v1Rows = store.hasV1 ? querySchemaSessions(store.db, "v1", queryArgs) : [];
-  if (!v1Rows.length) return v2Rows;
-  if (!v2Rows.length) return v1Rows;
+  if (!store.hasV1) return v2Rows;
+  if (!store.hasV2) return v1Rows;
 
-  const merged = new Map<string, OpenCodeStoreSessionRow>();
-  for (const row of v2Rows) merged.set(row.id, row);
-  for (const row of v1Rows) {
-    const existing = merged.get(row.id);
-    if (!existing || shouldReplaceSessionRow(store.db, existing, row)) {
-      merged.set(row.id, row);
-    }
+  const merged = new Map(v1Rows.map((row) => [row.id, row]));
+  for (const v2 of v2Rows) {
+    // An old v1 copy can be past the limit; it matters only when v2 has no prompt.
+    const v1 = merged.get(v2.id)
+      ?? (v2.userMessageCount === 0 ? querySchemaSessions(store.db, "v1", { ...queryArgs, limit: 1, sessionId: v2.id })[0] : undefined);
+    const schema = v1 ? schemaToRead(store.db, v2.id, { v1: v1.updatedAt, v2: v2.updatedAt }) : "v2";
+    merged.set(v2.id, schema === "v1" ? v1! : v2);
   }
   return Array.from(merged.values())
     .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
@@ -236,14 +241,23 @@ export function readOpenCodeV1UserMessageCount(
     const row = store.db.prepare(`
       SELECT count(*) AS c
         FROM message
-       WHERE session_id = ?
-         AND substr(data, 1, 256) LIKE '%"role":"user"%'
+       WHERE ${V1_PROMPT_SQL}
     `).get(sessionId) as { c?: unknown } | undefined;
     return numberOrNull(row?.c);
   } catch {
     return null;
   }
 }
+
+/**
+ * A row's JSON, small enough to parse. A long one keeps only the fields a
+ * preview reads: a pasted file or image beside the text would fill any cut.
+ */
+const PREVIEW_JSON_SQL = `CASE
+    WHEN length(data) <= ${PREVIEW_JSON_MAX_CHARS} OR NOT json_valid(data) THEN substr(data, 1, ${PREVIEW_JSON_MAX_CHARS})
+    ELSE json_object('role', json_extract(data, '$.role'), 'type', json_extract(data, '$.type'),
+                     'text', substr(json_extract(data, '$.text'), 1, ${PREVIEW_JSON_MAX_CHARS}))
+  END`;
 
 /**
  * First user prompt preview for a single OpenCode session row, read from the
@@ -258,12 +272,12 @@ export function readOpenCodeSessionPreview(
   try {
     if (schema === "v2" && store.hasV2) {
       const rows = store.db.prepare(`
-        SELECT substr(data, 1, ?) AS data
+        SELECT ${PREVIEW_JSON_SQL} AS data
           FROM session_message
          WHERE session_id = ? AND type = 'user'
          ORDER BY seq ASC
          LIMIT 5
-      `).all(PREVIEW_JSON_MAX_CHARS, sessionId) as Array<{ data?: unknown }>;
+      `).all(sessionId) as Array<{ data?: unknown }>;
       for (const row of rows) {
         if (typeof row.data !== "string") continue;
         const parsed = asRecord(safeParseJson(row.data));
@@ -275,14 +289,14 @@ export function readOpenCodeSessionPreview(
     }
     if (store.hasV1) {
       const messageRows = store.db.prepare(`
-        SELECT id AS id, substr(data, 1, ?) AS data
+        SELECT id AS id, ${PREVIEW_JSON_SQL} AS data
           FROM message
          WHERE session_id = ?
          ORDER BY time_created ASC, id ASC
          LIMIT 12
-      `).all(PREVIEW_JSON_MAX_CHARS, sessionId) as Array<{ id?: unknown; data?: unknown }>;
+      `).all(sessionId) as Array<{ id?: unknown; data?: unknown }>;
       const partsStmt = store.db.prepare(`
-        SELECT substr(data, 1, ?) AS data
+        SELECT ${PREVIEW_JSON_SQL} AS data
           FROM part
          WHERE message_id = ?
          ORDER BY id ASC
@@ -293,7 +307,7 @@ export function readOpenCodeSessionPreview(
         if (!msgId || typeof msg.data !== "string") continue;
         const parsed = asRecord(safeParseJson(msg.data));
         if (asString(parsed?.role) !== "user") continue;
-        const parts = partsStmt.all(PREVIEW_JSON_MAX_CHARS, msgId) as Array<{ data?: unknown }>;
+        const parts = partsStmt.all(msgId) as Array<{ data?: unknown }>;
         const texts: string[] = [];
         for (const part of parts) {
           if (typeof part.data !== "string") continue;
@@ -427,33 +441,16 @@ function readOpenCodeMessagesV1(
   return { messages: messages.reverse(), truncated };
 }
 
-/**
- * A session's messages, oldest first, newest kept when the byte budget runs
- * out. When both v1 and v2 tables exist, picks the newer schema copy for this
- * session id and falls back to the other if the chosen copy has no messages.
- */
+/** A session's messages, oldest first, newest kept when the byte budget runs out, and the format they are in. */
 export function readOpenCodeStoreMessages(
   store: OpenCodeStoreHandle,
   args: { sessionId: string; maxBytes: number },
-): { messages: OpenCodeStoreMessageRow[]; truncated: boolean } {
-  if (store.hasV2 && store.hasV1) {
-    const v2Updated = numberOrNull(
-      (store.db.prepare("SELECT time_updated AS u FROM session_v2 WHERE id = ?").get(args.sessionId) as { u?: unknown } | undefined)?.u,
-    );
-    const v1Updated = numberOrNull(
-      (store.db.prepare("SELECT time_updated AS u FROM session WHERE id = ?").get(args.sessionId) as { u?: unknown } | undefined)?.u,
-    );
-    const preferV1 = v1Updated != null && (v2Updated == null || v1Updated > v2Updated);
-    const first = preferV1
-      ? readOpenCodeMessagesV1(store.db, args)
-      : readOpenCodeMessagesV2(store.db, args);
-    if (first.messages.length > 0) return first;
-    const second = preferV1
-      ? readOpenCodeMessagesV2(store.db, args)
-      : readOpenCodeMessagesV1(store.db, args);
-    return second.messages.length > 0 ? second : first;
-  }
-  return store.hasV2
-    ? readOpenCodeMessagesV2(store.db, args)
-    : readOpenCodeMessagesV1(store.db, args);
+): { schema: OpenCodeStoreSchema; messages: OpenCodeStoreMessageRow[]; truncated: boolean } {
+  const updatedIn = (table: "session" | "session_v2"): number | null => numberOrNull(
+    (store.db.prepare(`SELECT time_updated AS u FROM ${table} WHERE id = ?`).get(args.sessionId) as { u?: unknown } | undefined)?.u,
+  );
+  const schema = store.hasV2 && store.hasV1
+    ? schemaToRead(store.db, args.sessionId, { v1: updatedIn("session"), v2: updatedIn("session_v2") })
+    : store.hasV2 ? "v2" : "v1";
+  return { schema, ...(schema === "v2" ? readOpenCodeMessagesV2(store.db, args) : readOpenCodeMessagesV1(store.db, args)) };
 }

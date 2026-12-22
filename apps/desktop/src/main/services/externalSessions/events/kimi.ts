@@ -67,7 +67,7 @@ export const kimiRecordsToEvents: JsonlConverter = (records, ctx) => {
           bufferKey = key;
           bufferTimestamp = timestamp;
         }
-        if (str(event.part.type) === "think") thinkBuffer += str(event.part.think) ?? "";
+        if (str(event.part.type) === "think") thinkBuffer += typeof event.part.think === "string" ? event.part.think : "";
         else textBuffer += textOf(event.part);
         return;
       }

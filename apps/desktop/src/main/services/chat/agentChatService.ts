@@ -101,6 +101,7 @@ import {
   isExternalSessionProvider,
   type ExternalSessionHistoryLoss,
 } from "../../../shared/types/externalSessions";
+import { PROVIDER_IMPORT_RULES } from "../../../shared/externalSessionPolicy";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -68141,14 +68142,8 @@ export function createAgentChatService(args: {
         ...(context.model ? { sourceModel: context.model } : {}),
       }, undefined, { forceReplay: cliTargetLaneChanged, differentLane: cliTargetLaneChanged, preserveSourceTimestamps: false });
       if (row.workGroup) sessionService.setWorkGroup(imported.chatSessionId, row.workGroup);
-      // The import creates the chat with the project's defaults. An agent may
-      // not start a chat with more access than its own, so cap it before
-      // anything (the handoff note) runs in it, as chat creation does.
-      const ceiling = resolvePermissionCeiling({ actor: args.runtimeActor ?? null });
-      if (ceiling) {
-        const clamp = permissionCeilingClamp(ensureManagedSession(imported.chatSessionId).session, ceiling);
-        if (clamp) await updateSession({ sessionId: imported.chatSessionId, ...clamp.patch });
-      }
+      // Before anything (the handoff note) runs in it.
+      await capImportedChatAccess(imported.chatSessionId, resolvePermissionCeiling({ actor: args.runtimeActor ?? null }));
       if (handoffNote) {
         await sendMessage({ sessionId: imported.chatSessionId, text: handoffNote, displayText: handoffNote }, { awaitDispatch: true });
       }
@@ -72854,10 +72849,10 @@ export function createAgentChatService(args: {
     EXTERNAL_SESSION_PROVIDER_LABELS[provider] ?? provider;
 
   /**
-   * Providers whose own session an ADE chat continues in place, by seeding the
-   * provider pointer the chat already restores from after a restart. Each one
-   * is here because its runtime opens that pointer from the store the CLI
-   * writes: Droid's SDK `resumeSession` (`droid.load_session`, same binary and
+   * Whether an ADE chat continues this provider's own session in place, by
+   * seeding the provider pointer the chat already restores from after a
+   * restart. The rule table says so where the chat's runtime opens that pointer
+   * from the store the CLI writes: Droid's SDK `resumeSession` (`droid.load_session`, same binary and
    * `~/.factory/sessions`), OpenCode's `session.get` on the user-env server
    * (same data dir as the CLI), Pi's `SessionManager.list(cwd)` over the one
    * store chat and CLI share. Copilot's SDK `resumeSession` opens a
@@ -72870,17 +72865,9 @@ export function createAgentChatService(args: {
    * grok 1.0.116; Grok and agy also from their full-screen mode). Cursor is
    * out: the SDK's agent store holds no `cursor-agent` chat.
    */
-  const NATIVE_CHAT_CONTINUE_PROVIDERS: ReadonlySet<AgentChatImportProvider> = new Set<AgentChatImportProvider>([
-    "droid",
-    "opencode",
-    "pi",
-    "muse",
-    "copilot",
-    "qwen",
-    "kimi",
-    "grok",
-    "antigravity",
-  ]);
+  const continuesNativeSession = (provider: AgentChatImportProvider): boolean =>
+    // Claude and Codex have import paths of their own; nothing here seeds their pointer.
+    provider !== "claude" && provider !== "codex" && PROVIDER_IMPORT_RULES[provider].chatContinue !== "none";
 
   const importedChatTitle = (
     envelopes: AgentChatEventEnvelope[],
@@ -72985,7 +72972,7 @@ export function createAgentChatService(args: {
       ?? null;
     const row = listed();
     if (row) return row;
-    await refreshAcpModelCatalog(provider, { logger });
+    await refreshAcpModelCatalog(provider, { logger, force: true });
     return listed()
       ?? (hasLiveAcpModelCatalog(provider) ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
   };
@@ -73862,7 +73849,7 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Continue a session of a `NATIVE_CHAT_CONTINUE_PROVIDERS` provider as an ADE
+   * Continue a session of a provider `continuesNativeSession` accepts as an ADE
    * chat: a chat in the session's own lane whose provider pointer is the external session id, so
    * the first turn opens that session the same way a restart reopens one of
    * ADE's own chats. The history is written for display only — the provider
@@ -73879,7 +73866,7 @@ export function createAgentChatService(args: {
     const provider = args.provider;
     const label = importProviderLabel(provider);
     const externalSessionId = args.externalSessionId;
-    if (!NATIVE_CHAT_CONTINUE_PROVIDERS.has(provider)) {
+    if (!continuesNativeSession(provider)) {
       throw externalChatImportError(
         "EXTERNAL_CHAT_SESSION_INVALID_ARGS",
         `${label} sessions can't be continued as a ${BRAND.NAME} chat. Open a copy instead.`,
@@ -74058,6 +74045,26 @@ export function createAgentChatService(args: {
       await dropCreated();
       throw error;
     }
+  };
+
+  /**
+   * An import opens the chat with the access of its source or the project. An
+   * agent may not start a chat with more access than its own, so this caps it,
+   * as chat creation does. True when it changed the chat. A chat that cannot be
+   * capped is not left behind.
+   */
+  const capImportedChatAccess = async (sessionId: string, ceiling: PermissionLevel | null): Promise<boolean> => {
+    const clamp = ceiling ? permissionCeilingClamp(ensureManagedSession(sessionId).session, ceiling) : null;
+    if (!clamp) return false;
+    try {
+      await updateSession({ sessionId, ...clamp.patch });
+    } catch (error) {
+      await deleteSession({ sessionId }).catch((cleanupError) => {
+        logger.warn("agent_chat.external_import_cleanup_failed", { sessionId, error: getErrorMessage(cleanupError) });
+      });
+      throw error;
+    }
+    return true;
   };
 
   /**
@@ -74332,6 +74339,7 @@ export function createAgentChatService(args: {
     const result = await importExternalChatSessionWithOptions(args, undefined, {
       recovery: { envelopes: withRecoveredHistoryEnd(history.events), replay: source.replay },
     });
+    await capImportedChatAccess(result.chatSessionId, args.permissionCeiling ?? null);
     if (parentSessionId) {
       try {
         // The link is made after the old turns are written, so none of them is
@@ -74358,10 +74366,14 @@ export function createAgentChatService(args: {
     };
   };
 
-  const importExternalChatSession = (
+  const importExternalChatSession = async (
     args: AgentChatImportExternalSessionArgs,
     reopen?: ImportReopenSource,
-  ): Promise<AgentChatImportExternalSessionResult> => importExternalChatSessionWithOptions(args, reopen);
+  ): Promise<AgentChatImportExternalSessionResult> => {
+    const result = await importExternalChatSessionWithOptions(args, reopen);
+    const capped = await capImportedChatAccess(result.chatSessionId, args.permissionCeiling ?? null);
+    return capped ? { ...result, chatSummary: await getSessionSummary(result.chatSessionId) ?? result.chatSummary } : result;
+  };
 
   const materializePastedTextPrompt = async <T extends {
     sessionId: string;

@@ -705,7 +705,9 @@ struct WorkImportSessionScreen: View {
         .padding(.bottom, 32)
       }
       .scrollContentBackground(.hidden)
-      .refreshable { await loadSessions() }
+      // A task of its own: SwiftUI cancels the refresh when the list it was
+      // pulled on is rebuilt, and that would stop the scan half way.
+      .refreshable { await Task { await loadSessions() }.value }
     }
   }
 
@@ -955,7 +957,11 @@ struct WorkImportSessionScreen: View {
     for attempt in 0..<workImportScanAttempts where !left.isEmpty {
       if attempt > 0 {
         try? await Task.sleep(nanoseconds: workImportScanRetryNanos)
-        guard seq == loadSeq, !Task.isCancelled else { return }
+        guard seq == loadSeq else { return }
+        guard !Task.isCancelled else {
+          pendingProviders = []
+          return
+        }
       }
       var failed: Set<String> = []
       await withTaskGroup(of: (String, [ExternalSessionSummary]?, Error?).self) { group in
@@ -995,7 +1001,11 @@ struct WorkImportSessionScreen: View {
           }
         }
       }
-      guard seq == loadSeq, !Task.isCancelled else { return }
+      guard seq == loadSeq else { return }
+      guard !Task.isCancelled else {
+        pendingProviders = []
+        return
+      }
       left = left.filter { failed.contains($0) }
     }
 

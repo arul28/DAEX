@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { nativePermissionToCliMode } from "../../../shared/modelPermissions";
 import type { AgentChatPermissionMode } from "../../../shared/types/chat";
 import type { TerminalResumeLaunchConfig } from "../../../shared/types/sessions";
@@ -7,6 +8,7 @@ import {
   asEpochMs,
   asRecord,
   asString,
+  EXTERNAL_SESSION_HEAD_GROW_BYTES,
   claudeProjectSlugForCwd,
   cleanSessionTitle,
   countExternalSessionUserMessages,
@@ -18,13 +20,11 @@ import {
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
   parseJsonlTextRecords,
-  readBoundedJsonlFile,
   readFileWindow,
   recentExternalSessionMessagesFromRecords,
   recordWithFile,
   resolveHomeDir,
   safeReadDir,
-  safeStat,
   sessionFileCandidate,
   slugMatchesScopeRoots,
   sortDiscoveryRecords,
@@ -35,24 +35,17 @@ import {
   type ExternalSessionFileCandidate,
 } from "./discoveryUtils";
 import { providerConfigHomeDirs } from "./adeConfigHomes";
+import { scanJsonlBackward } from "./events/paging";
 
-/** Small initial head read to classify SDK origin before doing any other work. */
-const CLAUDE_SDK_PROBE_BYTES = 16 * 1024;
-/** Window size for bounded probes when record 1 is oversized (e.g. a pasted image). */
-const CLAUDE_PROBE_CHUNK_BYTES = 32 * 1024;
-const CLAUDE_ENTRYPOINT_PROBE_OFFSETS = [
-  128 * 1024,
-  256 * 1024,
-  512 * 1024,
-  1024 * 1024,
-  2 * 1024 * 1024,
-  4 * 1024 * 1024,
-] as const;
+/**
+ * Head reads that classify SDK origin before any other work. Almost every file
+ * is decided by the first; a pasted image can push the first entrypoint megabytes down.
+ */
+const CLAUDE_ORIGIN_HEAD_BYTES = [16 * 1024, 128 * 1024, 1024 * 1024, 8 * 1024 * 1024] as const;
 /** Initial head/tail windows for surviving sessions; files <= 128 KiB are read whole. */
 const CLAUDE_HEAD_INITIAL_BYTES = 64 * 1024;
 const CLAUDE_TAIL_INITIAL_BYTES = 64 * 1024;
 /** Bounded growth when a needed field sits past the initial window. */
-const CLAUDE_HEAD_GROW_SIZES = [512 * 1024, 2 * 1024 * 1024] as const;
 const CLAUDE_TAIL_GROW_BYTES = 256 * 1024;
 /** How far into a transcript the walk for the first record uuid may go. */
 const CLAUDE_CHAIN_HEAD_MAX_BYTES = 2 * 1024 * 1024;
@@ -66,6 +59,8 @@ const CLAUDE_CHAIN_SAMPLE_BYTES = 64 * 1024;
 const CLAUDE_CHAIN_SAMPLE_FRACTIONS = [0.25, 0.5, 0.75] as const;
 /** Entrypoint rows inspected at the head of a transcript to classify its origin. */
 const CLAUDE_ENTRYPOINT_SAMPLE_SIZE = 20;
+/** Entrypoints that settle the origin early when they all agree. */
+const CLAUDE_ENTRYPOINT_AGREEING_SIZE = 3;
 const CLAUDE_ENTRYPOINT_PATTERN = /"entrypoint"\s*:\s*"([^"]+)"/gu;
 const CLAUDE_CWD_PATTERN = /"cwd"\s*:\s*"((?:[^"\\]|\\.)+)"/u;
 const CLAUDE_UUID_PATTERN = /"uuid"\s*:\s*"([0-9a-fA-F-]{36})"/gu;
@@ -93,6 +88,8 @@ type ClaudeParsedDetails = {
   createdAt: number | null;
   messageCount: number | null;
   launch: TerminalResumeLaunchConfig | null;
+  /** False when the windows missed the newest model or access mode, so `launch` can be old or incomplete. */
+  launchIsLatest: boolean;
   signature: ClaudeChainSignature;
 };
 
@@ -172,26 +169,6 @@ function explicitClaudeTitleFromRecords(records: unknown[]): string | null {
   return null;
 }
 
-export function claudeScanRecords(filePath: string, size?: number): {
-  prefix: unknown[];
-  suffix: unknown[];
-  combined: unknown[];
-  all: unknown[] | null;
-} {
-  const fileSize = typeof size === "number" ? size : (safeStat(filePath)?.size ?? 0);
-  const bounded = readBoundedJsonlFile(filePath, fileSize, CLAUDE_HEAD_INITIAL_BYTES, CLAUDE_TAIL_INITIAL_BYTES);
-  if (!bounded) return { prefix: [], suffix: [], combined: [], all: null };
-  if (bounded.all) {
-    return { prefix: bounded.all, suffix: bounded.all, combined: bounded.all, all: bounded.all };
-  }
-  return {
-    prefix: bounded.head,
-    suffix: bounded.tail,
-    combined: [...bounded.head, ...bounded.tail],
-    all: null,
-  };
-}
-
 function isIgnoredClaudeLaunchRecord(record: Record<string, unknown>): boolean {
   return record.isMeta === true || record.isSidechain === true;
 }
@@ -222,11 +199,13 @@ function latestClaudeEffort(records: unknown[]): string | null {
   return null;
 }
 
+/** Claude writes the access mode on each prompt, and some versions also on a record of its own. */
 function latestClaudePermissionMode(records: unknown[]): AgentChatPermissionMode | null {
   for (let index = records.length - 1; index >= 0; index -= 1) {
     const record = asRecord(records[index]);
     if (!record || isIgnoredClaudeLaunchRecord(record)) continue;
-    if (asString(record.type) !== "permission-mode") continue;
+    const type = asString(record.type);
+    if (type !== "permission-mode" && type !== "user") continue;
     const raw = asString(record.permissionMode);
     if (!raw) continue;
     const mapped = nativePermissionToCliMode("claude", raw);
@@ -241,9 +220,33 @@ function claudeLaunchFromWindows(
 ): TerminalResumeLaunchConfig | null {
   const model = latestClaudeModel(suffix) ?? latestClaudeModel(prefix);
   const reasoningEffort = latestClaudeEffort(suffix) ?? latestClaudeEffort(prefix);
-  const permissionMode = latestClaudePermissionMode(suffix) ?? latestClaudePermissionMode(prefix);
+  // The opening mode is no answer: the person can have changed it since.
+  const permissionMode = latestClaudePermissionMode(suffix);
   if (!model && !reasoningEffort && !permissionMode) return null;
   return {
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+  };
+}
+
+/** The settings of the newest turn, for an exact lookup whose windows missed them. */
+async function latestClaudeLaunchFromFile(filePath: string): Promise<TerminalResumeLaunchConfig | null> {
+  let model: string | null = null;
+  let reasoningEffort: string | null = null;
+  let permissionMode: AgentChatPermissionMode | null = null;
+  const scan = await scanJsonlBackward(filePath, {
+    markers: ['"permissionMode"', '"model"'],
+    visit: (record) => {
+      permissionMode ??= latestClaudePermissionMode([record]);
+      if (!model) {
+        model = latestClaudeModel([record]);
+        if (model) reasoningEffort = latestClaudeEffort([record]);
+      }
+      return Boolean(model && permissionMode);
+    },
+  });
+  return scan && {
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(permissionMode ? { permissionMode } : {}),
@@ -283,40 +286,35 @@ function fallbackCwdFromRawText(text: string): string | null {
 }
 
 /**
- * Raw-text majority check over the first `CLAUDE_ENTRYPOINT_SAMPLE_SIZE`
- * `"entrypoint":"..."` matches. Runs before JSON parsing so a huge record 1
- * (e.g. a pasted image) never hides an SDK entrypoint.
- */
-function classifyClaudeSdkOriginText(text: string): boolean | null {
-  const entrypoints: string[] = [];
-  CLAUDE_ENTRYPOINT_PATTERN.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = CLAUDE_ENTRYPOINT_PATTERN.exec(text)) !== null) {
-    const value = match[1]?.trim().toLowerCase();
-    if (value) entrypoints.push(value);
-    if (entrypoints.length >= CLAUDE_ENTRYPOINT_SAMPLE_SIZE) break;
-  }
-  if (!entrypoints.length) return null;
-  const sdkCount = entrypoints.filter((entrypoint) => entrypoint.startsWith("sdk")).length;
-  return sdkCount * 2 > entrypoints.length;
-}
-
-/**
  * A transcript is SDK-origin when the entrypoints it *starts* with are SDK ones,
  * which is how ADE's own Claude chats look. Classifying on any single `sdk` row
  * instead would hide a real CLI session the moment one SDK-driven turn landed in
- * it; those sessions resume fine and must stay listed.
+ * it; those sessions resume fine and must stay listed. Null without entrypoints.
  */
-export function isClaudeSdkOriginTranscript(records: unknown[]): boolean {
-  const entrypoints: string[] = [];
-  for (const item of records) {
-    const entrypoint = asString(asRecord(item)?.entrypoint)?.toLowerCase();
-    if (entrypoint) entrypoints.push(entrypoint);
-    if (entrypoints.length >= CLAUDE_ENTRYPOINT_SAMPLE_SIZE) break;
-  }
-  if (!entrypoints.length) return false;
-  const sdkCount = entrypoints.filter((entrypoint) => entrypoint.startsWith("sdk")).length;
-  return sdkCount * 2 > entrypoints.length;
+function isSdkMajority(entrypoints: string[]): boolean | null {
+  const sample = entrypoints.slice(0, CLAUDE_ENTRYPOINT_SAMPLE_SIZE);
+  if (!sample.length) return null;
+  return sample.filter((entrypoint) => entrypoint.toLowerCase().startsWith("sdk")).length * 2 > sample.length;
+}
+
+/**
+ * The origin that the start of a transcript shows, and whether more of the file
+ * can change it. Reads raw text, not parsed records, so a huge record 1 (a
+ * pasted image) never hides an entrypoint.
+ */
+function claudeOriginFromHead(text: string): { isSdk: boolean; settled: boolean } {
+  const entrypoints = Array.from(text.matchAll(CLAUDE_ENTRYPOINT_PATTERN), (match) => match[1]!.trim());
+  const isSdk = isSdkMajority(entrypoints) === true;
+  return {
+    isSdk,
+    settled: entrypoints.length >= CLAUDE_ENTRYPOINT_SAMPLE_SIZE
+      || (entrypoints.length >= CLAUDE_ENTRYPOINT_AGREEING_SIZE
+        && entrypoints.every((entrypoint) => isSdkMajority([entrypoint]) === isSdk)),
+  };
+}
+
+export function isClaudeSdkOriginTranscript(records: Record<string, unknown>[]): boolean {
+  return isSdkMajority(records.flatMap((record) => asString(record.entrypoint) ?? [])) === true;
 }
 
 /**
@@ -349,11 +347,14 @@ function scanUuidField(text: string | null, field: "uuid" | "session_id"): strin
   return out;
 }
 
-function readFdText(fd: number, offset: number, length: number): string {
-  if (length <= 0) return "";
+function readFdBytes(fd: number, offset: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
   const buf = Buffer.allocUnsafe(length);
-  const bytesRead = fs.readSync(fd, buf, 0, length, Math.max(0, offset));
-  return bytesRead > 0 ? buf.subarray(0, bytesRead).toString("utf8") : "";
+  return buf.subarray(0, fs.readSync(fd, buf, 0, length, Math.max(0, offset)));
+}
+
+function readFdText(fd: number, offset: number, length: number): string {
+  return readFdBytes(fd, offset, length).toString("utf8");
 }
 
 /**
@@ -429,9 +430,9 @@ function claudeChainSignatureFromDisk(candidate: ClaudeSessionCandidate): Claude
 /**
  * Inspect one Claude transcript with one open fd and bounded reads:
  * 1) Check cache keyed by path + size + mtimeMs.
- * 2) Decide SDK origin from a 16 KiB raw head read (growing via bounded probes
- *    only when a pasted image pushed `"entrypoint"` past 16 KiB) BEFORE any
- *    tail read, JSON parsing, or chain-signature work.
+ * 2) Decide SDK origin from a 16 KiB raw head read, which grows (bounded)
+ *    until the entrypoints settle it, BEFORE any tail read, JSON parsing, or
+ *    chain-signature work.
  * 3) Only for files that pass the origin filter, parse bounded head + tail
  *    (reading whole when <= 128 KiB for an exact prompt count; else null).
  */
@@ -455,31 +456,23 @@ function inspectClaudeCandidate(
 
     let headText = "";
     let headBytesRead = 0;
-    let isSdk: boolean;
-
-    if (cached) {
-      isSdk = cached.isSdk;
-    } else {
-      const initLen = isSmallWhole ? candidate.size : Math.min(candidate.size, CLAUDE_SDK_PROBE_BYTES);
-      headText = readFdText(fd, 0, initLen);
-      headBytesRead = initLen;
-      let classified = classifyClaudeSdkOriginText(headText);
-      if (classified === null && candidate.size > initLen) {
-        let lastCheckedEnd = initLen;
-        for (const offset of CLAUDE_ENTRYPOINT_PROBE_OFFSETS) {
-          if (offset >= candidate.size) break;
-          const len = Math.min(CLAUDE_PROBE_CHUNK_BYTES, candidate.size - offset);
-          const chunk = readFdText(fd, offset, len);
-          lastCheckedEnd = offset + len;
-          classified = classifyClaudeSdkOriginText(chunk);
-          if (classified !== null) break;
-        }
-        if (classified === null && candidate.size > lastCheckedEnd) {
-          const tailStart = Math.max(0, candidate.size - CLAUDE_PROBE_CHUNK_BYTES);
-          classified = classifyClaudeSdkOriginText(readFdText(fd, tailStart, candidate.size - tailStart));
-        }
+    // The head arrives in pieces; the decoder keeps a character whole when two pieces split it.
+    const headDecoder = new StringDecoder("utf8");
+    const file = fd;
+    const growHead = (toBytes: number): void => {
+      const end = Math.min(candidate.size, toBytes);
+      if (end <= headBytesRead) return;
+      headText += headDecoder.write(readFdBytes(file, headBytesRead, end - headBytesRead));
+      headBytesRead = end;
+    };
+    let isSdk = cached?.isSdk ?? false;
+    if (!cached) {
+      for (const originBytes of isSmallWhole ? [candidate.size] : CLAUDE_ORIGIN_HEAD_BYTES) {
+        growHead(originBytes);
+        const origin = claudeOriginFromHead(headText);
+        isSdk = origin.isSdk;
+        if (origin.settled || headBytesRead >= candidate.size) break;
       }
-      isSdk = classified === true;
     }
 
     if (wantSdk !== null && isSdk !== wantSdk) {
@@ -489,98 +482,56 @@ function inspectClaudeCandidate(
     }
 
     // Read head + tail (or full file when small) on the same open fd.
-    let coveredWholeFile = isSmallWhole;
-    if (isSmallWhole) {
-      if (headBytesRead < candidate.size) {
-        headText = readFdText(fd, 0, candidate.size);
-        headBytesRead = candidate.size;
-      }
-    } else if (headBytesRead < CLAUDE_HEAD_INITIAL_BYTES) {
-      const extraLen = Math.min(CLAUDE_HEAD_INITIAL_BYTES, candidate.size) - headBytesRead;
-      if (extraLen > 0) {
-        headText += readFdText(fd, headBytesRead, extraLen);
-        headBytesRead += extraLen;
-      }
-    }
-
-    let tailBytesRead = isSmallWhole ? candidate.size : Math.min(CLAUDE_TAIL_INITIAL_BYTES, candidate.size);
-    let tailText = isSmallWhole
-      ? headText
-      : readFdText(fd, Math.max(0, candidate.size - tailBytesRead), tailBytesRead);
-
-    let prefix = parseJsonlTextRecords(headText);
-    let suffix = isSmallWhole ? prefix : parseJsonlTextRecords(tailText, true);
+    let coveredWholeFile = false;
+    let tailBytesRead = CLAUDE_TAIL_INITIAL_BYTES;
+    let tailText = "";
+    let prefix: Record<string, unknown>[] = [];
+    let suffix: Record<string, unknown>[] = [];
+    const takeWholeFile = (): void => {
+      growHead(candidate.size);
+      tailText = headText;
+      coveredWholeFile = true;
+      prefix = parseJsonlTextRecords(headText);
+      suffix = prefix;
+    };
+    const readTail = (bytes: number): void => {
+      tailBytesRead = bytes;
+      tailText = readFdText(file, candidate.size - bytes, bytes);
+      suffix = parseJsonlTextRecords(tailText, true);
+    };
 
     const projectDirName = path.basename(path.dirname(candidate.filePath));
-
-    // Grow head window (bounded) only when a needed head field is missing.
-    if (!coveredWholeFile) {
-      let preview = firstUserTextFromRecords(prefix);
-      let cwd = claudeSessionCwd([...prefix, ...suffix], projectDirName);
-      if (!preview || !cwd) {
-        for (const targetSize of CLAUDE_HEAD_GROW_SIZES) {
-          if (headBytesRead >= candidate.size) break;
-          const nextEnd = Math.min(candidate.size, targetSize);
-          if (nextEnd <= headBytesRead) continue;
-          headText += readFdText(fd, headBytesRead, nextEnd - headBytesRead);
-          headBytesRead = nextEnd;
-          if (headBytesRead + tailBytesRead >= candidate.size) {
-            // Head now reaches into the tail; read full file cleanly once.
-            if (headBytesRead < candidate.size) {
-              headText += readFdText(fd, headBytesRead, candidate.size - headBytesRead);
-              headBytesRead = candidate.size;
-            }
-            tailText = headText;
-            tailBytesRead = candidate.size;
-            coveredWholeFile = true;
-            prefix = parseJsonlTextRecords(headText);
-            suffix = prefix;
-            break;
-          }
-          prefix = parseJsonlTextRecords(headText);
-          preview = firstUserTextFromRecords(prefix);
-          cwd = claudeSessionCwd([...prefix, ...suffix], projectDirName);
-          if (preview && cwd) break;
+    if (isSmallWhole) {
+      takeWholeFile();
+    } else {
+      readTail(CLAUDE_TAIL_INITIAL_BYTES);
+      // Grow the head window (bounded) while a needed head field is missing.
+      for (const headBytes of [CLAUDE_HEAD_INITIAL_BYTES, ...EXTERNAL_SESSION_HEAD_GROW_BYTES]) {
+        if (Math.max(headBytesRead, headBytes) + tailBytesRead >= candidate.size) {
+          takeWholeFile();
+          break;
         }
+        growHead(headBytes);
+        prefix = parseJsonlTextRecords(headText);
+        if (firstUserTextFromRecords(prefix) && claudeSessionCwd([...prefix, ...suffix], projectDirName)) break;
       }
     }
 
-    // Grow tail window once (bounded) if recent messages or model are missing.
-    if (!coveredWholeFile && tailBytesRead < CLAUDE_TAIL_GROW_BYTES) {
-      const hasMessages = recentExternalSessionMessagesFromRecords(suffix).length > 0;
-      const hasModel = latestClaudeModel(suffix) != null;
-      const hasLastUuid = scanUuidField(tailText, "uuid").length > 0;
-      if (!hasMessages || !hasModel || !hasLastUuid) {
-        const nextTailLen = Math.min(candidate.size, CLAUDE_TAIL_GROW_BYTES);
-        if (headBytesRead + nextTailLen >= candidate.size) {
-          if (headBytesRead < candidate.size) {
-            headText += readFdText(fd, headBytesRead, candidate.size - headBytesRead);
-            headBytesRead = candidate.size;
-          }
-          tailText = headText;
-          tailBytesRead = candidate.size;
-          coveredWholeFile = true;
-          prefix = parseJsonlTextRecords(headText);
-          suffix = prefix;
-        } else {
-          tailBytesRead = nextTailLen;
-          tailText = readFdText(fd, candidate.size - tailBytesRead, tailBytesRead);
-          suffix = parseJsonlTextRecords(tailText, true);
-        }
-      }
+    // Grow the tail window once (bounded) when it misses recent messages, the model or a record uuid.
+    if (!coveredWholeFile && (
+      !recentExternalSessionMessagesFromRecords(suffix).length
+      || !latestClaudeModel(suffix)
+      || !scanUuidField(tailText, "uuid").length
+    )) {
+      if (headBytesRead + CLAUDE_TAIL_GROW_BYTES >= candidate.size) takeWholeFile();
+      else readTail(CLAUDE_TAIL_GROW_BYTES);
     }
 
     const combined = coveredWholeFile ? prefix : [...prefix, ...suffix];
     const cwd = claudeSessionCwd(combined, projectDirName)
       ?? fallbackCwdFromRawText(tailText)
       ?? fallbackCwdFromRawText(headText);
-    let createdAt: number | null = null;
-    for (const item of combined) {
-      const record = asRecord(item);
-      if (!record) continue;
-      createdAt = asEpochMs(record.timestamp);
-      if (createdAt != null) break;
-    }
+    const createdAt = combined.map((record) => asEpochMs(record.timestamp)).find((at) => at != null) ?? null;
 
     const details: ClaudeParsedDetails = {
       cwd,
@@ -590,12 +541,14 @@ function inspectClaudeCandidate(
       createdAt,
       messageCount: coveredWholeFile ? countExternalSessionUserMessages(prefix, "claude") : null,
       launch: claudeLaunchFromWindows(prefix, suffix),
+      launchIsLatest: coveredWholeFile || Boolean(latestClaudeModel(suffix) && latestClaudePermissionMode(suffix)),
       signature: extractClaudeChainSignature(candidate, fd, headText, headBytesRead, tailText),
     };
     const entry: ClaudeCachedFile = { isSdk, details };
     claudeFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, entry);
     return entry;
   } catch {
+    if (scanStats) scanStats.unreadable += 1;
     return null;
   } finally {
     if (fd !== null) {
@@ -752,11 +705,8 @@ export async function discoverClaudeSessions(
     // Continuation chains cross project directories — a session moved with `/cd`
     // lands in another slug — so chains are tracked globally, not per project dir.
     const chainIndex = new Map<string, ClaudeChain>();
-    const processedCandidates: Array<{
-      candidate: ClaudeSessionCandidate;
-      signature: ClaudeChainSignature;
-      recordIndex: number;
-    }> = [];
+    // The same objects as the chain members, so a leaf that replaces one updates both.
+    const processedCandidates: ClaudeChainMember[] = [];
     const updatedSince = lookupId ? null : args.updatedSinceMs ?? null;
     const orderedCandidates = [...newestById.values()];
     const wantSdk: boolean | null = args.recovery
@@ -793,9 +743,17 @@ export async function discoverClaudeSessions(
       }
 
       const inspected = inspectClaudeCandidate(candidate, wantSdk, args.scanStats);
-      if (!inspected?.details) continue;
+      // A cached file can carry details from a scan that wanted the other origin.
+      if (!inspected?.details || (wantSdk !== null && inspected.isSdk !== wantSdk)) continue;
       const details = inspected.details;
       if (!cwdIsInScope(details.cwd, args.scopeRoots)) continue;
+      if (lookupId && !details.launchIsLatest) {
+        const latest = await latestClaudeLaunchFromFile(candidate.filePath);
+        if (latest) {
+          details.launch = { ...details.launch, ...latest };
+          details.launchIsLatest = true;
+        }
+      }
 
       const record = recordWithFile({
         provider: "claude",
@@ -809,11 +767,11 @@ export async function discoverClaudeSessions(
         launch: details.launch,
         filePath: candidate.filePath,
         sourceMtimeMs: candidate.mtimeMs,
+        sizeBytes: candidate.size,
+        // The home the transcript was found in, so an import launches the resume
+        // under the same account instead of the provider's default one.
+        configHome: candidate.configHome,
       });
-      record.sizeBytes = candidate.size;
-      // The home the transcript was found in, so an import launches the resume
-      // under the same account instead of the provider's default one.
-      record.configHome = candidate.configHome;
       if (args.recovery) record.recoveryOrigin = { startedBy: "sdk", parentSessionId: null };
 
       // An exact lookup already names the session the caller wants; it must resolve
@@ -843,11 +801,6 @@ export async function discoverClaudeSessions(
           records[listedAncestor.recordIndex] = record;
           listedAncestor.candidate = candidate;
           listedAncestor.signature = signature;
-          const processed = processedCandidates.find((entry) => entry.recordIndex === listedAncestor.recordIndex);
-          if (processed) {
-            processed.candidate = candidate;
-            processed.signature = signature;
-          }
           continue;
         }
         // Diverging members are real forks. Both stay listed.
@@ -856,9 +809,9 @@ export async function discoverClaudeSessions(
       if (signature) addClaudeLineage(record, signature.ancestorIds);
       records.push(record);
       if (signature) {
-        const recordIndex = records.length - 1;
-        processedCandidates.push({ candidate, signature, recordIndex });
-        if (chain) chain.members.push({ candidate, signature, recordIndex });
+        const member: ClaudeChainMember = { candidate, signature, recordIndex: records.length - 1 };
+        processedCandidates.push(member);
+        chain?.members.push(member);
       }
       if (records.length >= limit) break;
     }

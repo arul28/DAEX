@@ -9,7 +9,14 @@ import { attachmentLabel, EnvelopeSink, isRecord, str, textOf, type JsonRecord, 
 import { cutPage, type EventsCursor, type PageCut } from "./paging";
 
 /** Cursor writes this where the transcript left out the model's hidden reasoning. */
-const REDACTED_TAIL = /\s*\[REDACTED\]\s*$/u;
+const REDACTED_MARK = "[REDACTED]";
+
+/** Not a pattern: one that starts with "any spaces" takes seconds on a long run of them. */
+function withoutRedactedTail(text: string): string {
+  const trimmed = text.trimEnd();
+  return trimmed.endsWith(REDACTED_MARK) ? trimmed.slice(0, -REDACTED_MARK.length).trimEnd() : text;
+}
+
 /** Context Cursor puts in front of a prompt; the person did not type it. */
 const INJECTED_PROMPT_BLOCK = /<(manually_attached_skills|plugin_info|dynamic_tools|mcp_meta_tools|available_subagent_types|open_subagent_context|subagent_delegation_context)\b[^>]*>[\s\S]*?<\/\1>/gu;
 
@@ -43,7 +50,7 @@ export const cursorRecordsToEvents: JsonlConverter = (records, ctx) => {
     }
     blocks.forEach((block, blockIndex) => {
       if (typeof block === "string") {
-        sink.text(block.replace(REDACTED_TAIL, ""), timestamp, `${key}:text:${blockIndex}`);
+        sink.text(withoutRedactedTail(block), timestamp, `${key}:text:${blockIndex}`);
         return;
       }
       if (!isRecord(block)) return;
@@ -53,7 +60,7 @@ export const cursorRecordsToEvents: JsonlConverter = (records, ctx) => {
         sink.toolCall(tool, block.input ?? {}, timestamp, itemId);
         sink.toolResult(tool, "", timestamp, itemId, false);
       } else if (str(block.type) === "text") {
-        sink.text((str(block.text) ?? "").replace(REDACTED_TAIL, ""), timestamp, `${key}:text:${blockIndex}`);
+        sink.text(withoutRedactedTail(str(block.text) ?? ""), timestamp, `${key}:text:${blockIndex}`);
       }
     });
   });

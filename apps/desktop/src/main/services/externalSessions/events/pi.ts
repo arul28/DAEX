@@ -1,5 +1,11 @@
-import { leftBranchEntries } from "../../chat/sessionEntryChain";
-import { EnvelopeSink, isRecord, str, textOf, toIso, type JsonRecord, type JsonlConverter } from "./common";
+import type { SessionRecordTree } from "../../chat/sessionEntryChain";
+import { EnvelopeSink, isRecord, str, textOf, toIso, type JsonlConverter } from "./common";
+
+/** Rows link by `parentId`; the turns of a branch the person left stay in the file. */
+export const piSessionTree: SessionRecordTree = {
+  idOf: (record) => (record.type === "session" ? null : str(record.id)),
+  parentOf: (record) => str(record.parentId),
+};
 
 /**
  * Pi session JSONL (`~/.pi/agent/sessions/--<cwd slug>--/<ts>_<id>.jsonl`).
@@ -9,19 +15,11 @@ import { EnvelopeSink, isRecord, str, textOf, toIso, type JsonRecord, type Jsonl
  * (`toolCallId`, `toolName`, `content`, `isError`), or `bashExecution` (a `!`
  * command the person ran). `compaction` and `branch_summary` rows carry the
  * summary Pi went on from, and `custom_message` rows what an extension said.
- *
- * Rows form a tree (`id`, `parentId`); the turns of a branch the person left
- * stay in the file and are not part of the conversation.
  */
 export const piRecordsToEvents: JsonlConverter = (records, ctx) => {
   const sink = new EnvelopeSink(ctx.options);
-  const left = leftBranchEntries(
-    records.filter((record): record is JsonRecord => isRecord(record) && str(record.id) !== null && record.type !== "session"),
-    (record) => record.id as string,
-    (record) => str(record.parentId),
-  );
   records.forEach((record, index) => {
-    if (!isRecord(record) || left.has(record)) return;
+    if (!isRecord(record)) return;
     if (record.type !== "message") {
       const id = str(record.id) ?? `pi:${ctx.lineKeys[index] ?? index}`;
       const at = toIso(record.timestamp, ctx.fallbackMs(index));

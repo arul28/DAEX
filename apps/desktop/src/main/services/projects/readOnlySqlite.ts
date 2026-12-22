@@ -50,15 +50,22 @@ function isWalDatabase(dbPath: string): boolean {
  * `-wal` and `-shm` files beside a WAL database, even for a read-only open.
  * With nothing in the log, the main file is complete, so it opens as
  * `immutable`. A log with content opens normally, to include its newest rows.
+ * So does a database with a `-shm` file: a program can have it open, and an
+ * immutable read would miss what that program writes next.
  */
 export function readOnlyDatabaseTarget(dbPath: string): string {
+  let realPath: string;
   try {
-    const wal = fs.statSync(`${dbPath}-wal`, { throwIfNoEntry: false });
-    if (wal?.size || !isWalDatabase(dbPath)) return dbPath;
+    // SQLite keeps the log beside the real file, not beside a link to it.
+    realPath = fs.realpathSync(dbPath);
+    const wal = fs.statSync(`${realPath}-wal`, { throwIfNoEntry: false });
+    if (wal?.size || fs.existsSync(`${realPath}-shm`) || !isWalDatabase(realPath)) return dbPath;
   } catch {
     return dbPath;
   }
-  const uri = pathToFileURL(path.resolve(dbPath));
+  const uri = pathToFileURL(realPath);
+  // SQLite refuses a file URL that names a host (a Windows network folder).
+  if (uri.host) return dbPath;
   uri.searchParams.set("immutable", "1");
   return uri.href;
 }

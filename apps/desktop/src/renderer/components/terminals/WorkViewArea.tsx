@@ -88,8 +88,8 @@ import {
 } from "./cliLaunch";
 import type {
   ExternalSessionImportResult,
-  ExternalSessionSource,
   ExternalSessionSummary,
+  ImportedSessionOwner,
 } from "./importSessions/contract";
 import { ShellAgentSessions, type ShellAgentSessionsProps } from "./importSessions/ShellAgentSessions";
 import { useWorkLaneContextMenu } from "./useWorkLaneContextMenu";
@@ -842,8 +842,9 @@ function ClosedCliSessionSurface({
         ) : null}
         {!isAgentCliSession(session) && stableBinding && onImportedSession ? (
           <ShellAgentSessions
+            key={session.id}
             shell={session}
-            runtimePin={stableBinding}
+            stablePin={stableBinding}
             onImported={onImportedSession}
             onOpenExisting={onOpenExistingImportedSession}
           />
@@ -1378,11 +1379,11 @@ type ParkedDraftLayerProps = {
   onImportedSession?: (
     summary: ExternalSessionSummary,
     result: ExternalSessionImportResult,
-    source?: ExternalSessionSource,
+    source?: ImportedSessionOwner,
   ) => void;
   onOpenExistingImportedSession?: (
     ref: { kind: "chat" | "cli"; sessionId: string },
-    source?: ExternalSessionSource,
+    source?: ImportedSessionOwner,
   ) => void;
   onDraftLaneChange?: (laneId: string) => void;
   onDraftMachineChange?: (machineId: string | null) => void;
@@ -1559,11 +1560,11 @@ function WorkViewAreaUnmemoized({
   onImportedSession?: (
     summary: ExternalSessionSummary,
     result: ExternalSessionImportResult,
-    source?: ExternalSessionSource,
+    source?: ImportedSessionOwner,
   ) => void;
   onOpenExistingImportedSession?: (
     ref: { kind: "chat" | "cli"; sessionId: string },
-    source?: ExternalSessionSource,
+    source?: ImportedSessionOwner,
   ) => void;
   onDraftLaneChange?: (laneId: string) => void;
   onDraftMachineChange?: (machineId: string | null) => void;

@@ -35,13 +35,12 @@ export function loadOpenCodeStoreEvents(args: {
   const store = args.adeOwned ? openAdeOpenCodeStore(args) : openUserOpenCodeStore(args);
   if (!store) return null;
   try {
-    const { messages, truncated } = readOpenCodeStoreMessages(store, {
+    const { schema, messages, truncated } = readOpenCodeStoreMessages(store, {
       sessionId: args.sessionId,
       maxBytes: OPENCODE_TRANSCRIPT_MAX_BYTES,
     });
     if (!messages.length) return null;
-    // Only a v1 row carries `parts`; one store can hold sessions of both formats.
-    const events = messages[0]?.parts === undefined
+    const events = schema === "v2"
       ? openCodeV2MessagesToEvents(messages, args.options, args.fallbackBaseMs)
       : openCodeV1MessagesToEvents(messages, args.options, args.fallbackBaseMs);
     return { events, truncated };

@@ -61,15 +61,19 @@ tracked DAEX PTY owns is not listed.
 
 A scan runs on the brain's thread, so it stays short:
 
-- A file is read once, 64 KB from each end, and more only when a needed field is missing. The result is cached by path, size and modified time.
+- A file is read once, 64 KB from each end, and more only when a needed field is missing. The result is cached by path, size and modified time (and those of the small files beside it). A file that cannot be read is not cached; the next scan tries it again.
 - Filters run before the row limit, so rejected rows never push out real ones.
 - Loops give the thread back every ~8 ms. Each provider logs `external_sessions.scan` with its time and longest block.
-- `promptCounts.ts` counts prompts in files larger than those windows, for up to 500 ms a scan; the next scan continues from the cache.
-- Another tool's SQLite store opens through `readOnlyDatabaseTarget` (`projects/readOnlySqlite.ts`), so a read leaves no `-wal` or `-shm` files beside it.
+- `promptCounts.ts` counts prompts in files larger than those windows, for up to 500 ms a scan; the next scan continues from the cache. A file that takes longer than 500 ms by itself keeps no count until it changes.
+- Another tool's SQLite store opens through `readOnlyDatabaseTarget` (`projects/readOnlySqlite.ts`), so a read leaves no `-wal` or `-shm` files beside it. A store that already has a `-shm` file opens normally: the tool can have it open, and an `immutable` read misses what the tool writes next.
 - One process listing gives every process tree. Do not start a command per process.
 
 Not offered: Codex threads whose rollout file is gone, OpenCode sessions a DAEX
-chat owns (`metadata.adeSurface = "chat"`), and sessions with no prompt. An
+chat owns (`metadata.adeSurface = "chat"`), sessions with no prompt, and the
+one-shot runs DAEX makes for itself (chat titles, status lines, probes). Those
+runs are known by their folder (`shared/helperRunFolders.ts`) or by the opening
+words of their prompt (`shared/helperPrompts.ts`); a new helper takes its folder
+name and opening from those lists. An
 OpenCode store can hold 1.x and 2.x sessions together; both are read, and the
 newer copy of a session wins.
 
@@ -187,7 +191,7 @@ the renderer, the host guard and the iOS port all use it.
 | Copilot | `root` | `any` | `home` | `none` |
 | Antigravity | `root` | `any` | `home` | `none` |
 
-- **Chat continue**: Claude binds the session, Codex the thread; the others seed the provider pointer. Qwen, Kimi, Grok and Antigravity seed `acpSessionId`, and the first turn opens the CLI's session with ACP `session/resume`. It is `none` for Cursor: the Cursor SDK keeps its agents in its own store, which holds no `cursor-agent` session. To enable a provider, prove with a live run that its chat path opens a CLI-created session, add it to `NATIVE_CHAT_CONTINUE_PROVIDERS` (`agentChatService.ts`), seed its pointer, and change both policy tables.
+- **Chat continue**: Claude binds the session, Codex the thread; the others seed the provider pointer. Qwen, Kimi, Grok and Antigravity seed `acpSessionId`, and the first turn opens the CLI's session with ACP `session/resume`. It is `none` for Cursor: the Cursor SDK keeps its agents in its own store, which holds no `cursor-agent` session. To enable a provider, prove with a live run that its chat path opens a CLI-created session, seed its pointer in `importNativeContinueExternalChatSession` (`agentChatService.ts`), and change both policy tables; the importer reads the shared table.
 - **Chat copy**: a native fork for Claude and Codex with a same-family model, else a full replay into the chosen model.
 - **CLI copy**: Claude `--fork-session` or a transplant, Codex `fork`, Droid/OpenCode/Pi `--fork`, Qwen and Grok `--fork-session`.
 
@@ -297,8 +301,9 @@ navigating so the first render does not race sync.
 A chat keeps the session's model, thinking level and permission mode
 (`importedLaunchSettings`). A continued ACP session can name a model that DAEX's
 list misses: `resolveContinuedSessionModel` reads the provider's list again, and
-with no list at all it uses the recorded name. An agent's import does not keep the permission mode:
-an agent may not open a chat with more access than its own.
+with no list at all it uses the recorded name. An agent's import keeps no more access than the agent has:
+the runtime sends `permissionCeiling` (a value from the caller is replaced), and
+the chat or CLI is lowered to it.
 
 History: Claude and Codex through `externalChatHistoryImport.ts` (last 32 MB,
 newest 2,000 events, provenance notices); others through
@@ -323,7 +328,7 @@ What the CLI itself wrote in the "user" role is not a prompt:
 - An interrupt marker ends the turn as interrupted.
 - Injected context (`<system-reminder>` and the provider's own tags) is removed.
 - An attachment is named ("[Image attachment: screen.png]").
-- Turns that the person rewound or left by a branch are dropped (`leftBranchEntries`).
+- Turns that the person rewound or left by a branch are dropped (`dropLeftBranches`). A preview page starts at the byte cursor, so the cursor also carries the branch's record id, and an older page drops the same turns.
 
 | Provider | Source |
 |---|---|
@@ -380,7 +385,8 @@ connected computer, the Import button is off and says so.
 
 - Every Claude path must respect `CLAUDE_CONFIG_DIR`. Resume is cwd-scoped.
 - Only `<projectSlug>/<uuid>.jsonl` is a session; `subagents/**` and `agent-*.jsonl` are not.
-- SDK-origin transcripts (DAEX chats) are excluded by the entrypoint the session starts with, never by any single `sdk` row.
+- The permission mode is the newest one on a `user` or `permission-mode` record. An import searches back through the file for it; the list reads only its windows.
+- SDK-origin transcripts (DAEX chats) are excluded by the entrypoints the session starts with, never by any single `sdk` row. The head read grows from the start of the file until the first entrypoints settle it: 20 of them, or 3 or more that all agree. A pasted image can push the first one megabytes down.
 - Discovery collapses pure continuation chains (one file a prefix of another) to the leaf. The chain key is the first record uuid, never message text (DAEX injects the same preamble everywhere). Diverging files are real forks and both stay.
 
 ### Codex
@@ -459,4 +465,4 @@ segments.
 - Keep the DTOs, `externalSessionPolicy.ts`, its Swift port, iOS models and sync payloads in lockstep; a one-sided change hides buttons or offers actions the guard refuses.
 - Without `work.getExternalSessionDetail` on the host, the phone preview falls back to sampled messages.
 - The Kimi PTY watcher is unverified against a real session.
-- A Claude session larger than 256 MB, a compressed Codex session and a long Kimi or Qwen session can list without a prompt count.
+- A session larger than 256 MB or slow to read, a compressed Codex session and a long Kimi or Qwen session can list without a prompt count.

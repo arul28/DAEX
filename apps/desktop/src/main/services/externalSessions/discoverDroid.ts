@@ -16,25 +16,22 @@ import {
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
   parseJsonlTextRecords,
+  readBoundedJsonlFile,
+  readFilePrefix,
   recordWithFile,
   resolveHomeDir,
-  safeParseJson,
   safeReadDir,
   sessionFileCandidate,
   slugMatchesScopeRoots,
-  sortDiscoveryRecords,
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
   type ExternalSessionFileCandidate,
 } from "./discoveryUtils";
 import { adeHarnessConfigHomes, uniqueByPath } from "./adeConfigHomes";
+import { collectNewestSessions } from "./discoverAcpShared";
 
 const DROID_HEADER_BYTES = 4 * 1024;
-const DROID_HEAD_BYTES = 64 * 1024;
-const DROID_TAIL_BYTES = 64 * 1024;
-const DROID_ASYNC_BATCH_SIZE = 256;
-const DROID_ASYNC_CONCURRENCY = 24;
 
 /**
  * Name of the per-project directory Droid creates under `~/.factory/sessions`.
@@ -65,20 +62,8 @@ type DroidCandidate = ExternalSessionFileCandidate<{
   configHome: ExternalSessionConfigHome | null;
 }>;
 
-type DroidParsedFile =
-  | { kind: "skip" }
-  | { kind: "empty" }
-  | {
-      kind: "session";
-      id: string;
-      cwd: string | null;
-      title: string | null;
-      preview: string | null;
-      createdAt: number | null;
-      messageCount: number | null;
-    };
-
-const droidFileCache = createFileRecordCache<DroidParsedFile>(8_000);
+/** `null` is a cached answer: this file holds no session the person started. */
+const droidFileCache = createFileRecordCache<ExternalSessionDiscoveryRecord | null>(8_000);
 
 function droidDirectoryNamesAPath(directoryName: string): boolean {
   return directoryName.startsWith("-");
@@ -108,119 +93,61 @@ function droidSessionStores(
   return uniqueByPath(stores, (store) => store.sessionsDir);
 }
 
-async function readDroidFileCached(
+/** One Droid session, or null when the file holds none. Throws when the file cannot be read. */
+function readDroidSession(
   candidate: DroidCandidate,
-  lookupId: string | null,
   scanStats: ExternalSessionDiscoveryArgs["scanStats"],
-  yielder: ReturnType<typeof createBatchYielder>,
-): Promise<DroidParsedFile> {
+): ExternalSessionDiscoveryRecord | null {
   const hit = droidFileCache.get(candidate.filePath, candidate.size, candidate.mtimeMs);
-  if (hit && !(lookupId && hit.kind === "empty")) return hit;
-
+  if (hit !== undefined) return hit;
   if (scanStats) scanStats.filesRead += 1;
-  let result: DroidParsedFile = { kind: "skip" };
-  let handle: fs.promises.FileHandle | null = null;
-  try {
-    if (candidate.size <= 0) {
-      droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
-      return result;
-    }
+  const record = candidate.size > 0 ? parseDroidSession(candidate) : null;
+  droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, record);
+  return record;
+}
 
-    let headText: string;
-    let coveredWholeFile = false;
+function parseDroidSession(candidate: DroidCandidate): ExternalSessionDiscoveryRecord | null {
+  // Most files stop here: a subagent, a mission worker, or a session that has
+  // no message yet. A line 1 longer than the header waits for the full read.
+  const header = readFilePrefix(candidate.filePath, DROID_HEADER_BYTES);
+  if (header === null) throw new Error("The session file could not be read.");
+  const [start] = parseJsonlTextRecords(header.split("\n", 1)[0] ?? "");
+  if (start && !isImportableDroidStart(start)) return null;
 
-    if (candidate.size <= DROID_HEADER_BYTES) {
-      const rawBuf = await fs.promises.readFile(candidate.filePath);
-      // Fast path for browse lists: a single-line file has only `session_start`
-      // and zero messages, so skip UTF-8 decode and JSON.parse completely.
-      if (!lookupId) {
-        const nl = rawBuf.indexOf(0x0a);
-        if (nl < 0 || nl >= rawBuf.length - 2) {
-          const empty: DroidParsedFile = { kind: "empty" };
-          droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, empty);
-          return empty;
-        }
-      }
-      headText = rawBuf.toString("utf8");
-      coveredWholeFile = true;
-    } else {
-      handle = await fs.promises.open(candidate.filePath, "r");
-      const headerBuf = Buffer.allocUnsafe(DROID_HEADER_BYTES);
-      const { bytesRead } = await handle.read(headerBuf, 0, DROID_HEADER_BYTES, 0);
-      headText = bytesRead > 0 ? headerBuf.subarray(0, bytesRead).toString("utf8") : "";
-    }
+  const window = readBoundedJsonlFile(candidate.filePath, candidate.size, (rows) => firstUserTextFromRecords(rows) != null);
+  if (!window) throw new Error("The session file could not be read.");
+  const first = window.head[0];
+  if (!first || !isImportableDroidStart(first)) return null;
+  const firstMessageAt = window.head
+    .filter((row) => asString(row.type) === "message")
+    .map((row) => asEpochMs(row.timestamp) ?? asEpochMs(asRecord(row.message)?.timestamp))
+    .find((at) => at != null);
+  return recordWithFile({
+    provider: "droid",
+    id: asString(first.id) ?? path.basename(candidate.filePath, ".jsonl"),
+    cwd: normalizeProviderCwd(asString(first.cwd)),
+    title: cleanSessionTitle(asString(first.sessionTitle))
+      ?? cleanSessionTitle(clipExternalSessionText(asString(first.title))),
+    preview: firstUserTextFromRecords(window.head),
+    createdAt: asEpochMs(first.timestamp) ?? firstMessageAt,
+    messageCount: window.all ? countExternalSessionUserMessages(window.all, "droid") : null,
+    filePath: candidate.filePath,
+    sourceMtimeMs: candidate.mtimeMs,
+    sizeBytes: candidate.size,
+    configHome: candidate.configHome,
+  });
+}
 
-    const y = yielder.maybeYield();
-    if (y) await y;
-
-    const firstNewline = headText.indexOf("\n");
-    const firstLine = (firstNewline >= 0 ? headText.slice(0, firstNewline) : headText).trim();
-    const first = asRecord(safeParseJson(firstLine));
-    if (!first || asString(first.type) !== "session_start") {
-      droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
-      return result;
-    }
-    // Reject subagents and mission workers before reading past line 1.
-    if (asString(first.callingSessionId) || asString(first.decompSessionType) === "worker") {
-      droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
-      return result;
-    }
-
-    const id = asString(first.id) ?? path.basename(candidate.filePath, ".jsonl");
-    if (!id) {
-      droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
-      return result;
-    }
-    const cwd = normalizeProviderCwd(asString(first.cwd));
-
-    // Read bounded head (whole file when <= 128 KiB, else 64 KiB head).
-    const wholeThreshold = DROID_HEAD_BYTES + DROID_TAIL_BYTES;
-    if (!coveredWholeFile && handle) {
-      const targetLen = candidate.size <= wholeThreshold
-        ? candidate.size
-        : Math.min(candidate.size, DROID_HEAD_BYTES);
-      const extraLen = targetLen - Buffer.byteLength(headText);
-      if (extraLen > 0) {
-        const extraBuf = Buffer.allocUnsafe(extraLen);
-        const { bytesRead } = await handle.read(extraBuf, 0, extraLen, Buffer.byteLength(headText));
-        if (bytesRead > 0) headText += extraBuf.subarray(0, bytesRead).toString("utf8");
-      }
-      coveredWholeFile = candidate.size <= wholeThreshold;
-    }
-
-    const jsonl = parseJsonlTextRecords(headText);
-    const firstUserText = firstUserTextFromRecords(jsonl);
-    const firstMessageTimestamp = jsonl
-      .map((row) => asRecord(row))
-      .find((row) => asString(row?.type) === "message" && (
-        asEpochMs(row?.timestamp) != null
-        || asEpochMs(asRecord(row?.message)?.timestamp) != null
-      ));
-    result = {
-      kind: "session",
-      id,
-      cwd,
-      title: cleanSessionTitle(asString(first.sessionTitle))
-        ?? cleanSessionTitle(clipExternalSessionText(asString(first.title))),
-      preview: firstUserText,
-      createdAt: asEpochMs(first.timestamp)
-        ?? asEpochMs(firstMessageTimestamp?.timestamp)
-        ?? asEpochMs(asRecord(firstMessageTimestamp?.message)?.timestamp),
-      messageCount: coveredWholeFile ? countExternalSessionUserMessages(jsonl, "droid") : null,
-    };
-    droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
-    return result;
-  } catch {
-    return result;
-  } finally {
-    await handle?.close().catch(() => {});
-  }
+/** Line 1 of a session the person started: not a subagent, and not a mission worker. */
+function isImportableDroidStart(first: Record<string, unknown>): boolean {
+  return asString(first.type) === "session_start"
+    && !asString(first.callingSessionId)
+    && asString(first.decompSessionType) !== "worker";
 }
 
 export async function discoverDroidSessions(
   args: ExternalSessionDiscoveryArgs = {},
 ): Promise<ExternalSessionDiscoveryRecord[]> {
-  const limit = normalizeExternalSessionLimit(args.limit);
   const lookupId = args.sessionId?.trim() || null;
   const yielder = createBatchYielder(args.scanStats);
   try {
@@ -258,59 +185,23 @@ export async function discoverDroidSessions(
       }
     }
 
-    // Sessions already placed in the project are read first; filter before capping
-    // so empty/subagent/out-of-scope files never crowd out real sessions.
-    const ordered = Array.from(candidatesById.values())
-      .sort((left, right) => {
+    return await collectNewestSessions({
+      candidates: Array.from(candidatesById.values()),
+      limit: normalizeExternalSessionLimit(args.limit),
+      lookupId,
+      scanStats: args.scanStats,
+      // Sessions already placed in the project are read first.
+      compare: (left, right) => {
         if (left.inRequestedScope !== right.inRequestedScope) return left.inRequestedScope ? -1 : 1;
-        if (right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
-        return left.filePath.localeCompare(right.filePath);
-      });
-
-    const recordsById = new Map<string, ExternalSessionDiscoveryRecord>();
-    for (let batchStart = 0; batchStart < ordered.length; batchStart += DROID_ASYNC_BATCH_SIZE) {
-      if (!lookupId && recordsById.size >= limit) break;
-      const batch = ordered.slice(batchStart, batchStart + DROID_ASYNC_BATCH_SIZE);
-      const parsedBatch: DroidParsedFile[] = new Array(batch.length);
-      let cursor = 0;
-      const workers = Array.from({ length: Math.min(DROID_ASYNC_CONCURRENCY, batch.length) }, async () => {
-        while (cursor < batch.length) {
-          const idx = cursor++;
-          parsedBatch[idx] = await readDroidFileCached(batch[idx]!, lookupId, args.scanStats, yielder);
-        }
-      });
-      await Promise.all(workers);
-
-      for (let idx = 0; idx < batch.length; idx += 1) {
-        const candidate = batch[idx]!;
-        const parsed = parsedBatch[idx]!;
-        if (parsed.kind !== "session") continue;
-        if (lookupId && parsed.id !== lookupId) continue;
-        if (recordsById.has(parsed.id)) continue;
-        if (!cwdIsInScope(parsed.cwd, args.scopeRoots)) continue;
-        // Empty sessions must not consume the `limit` cap on browse lists.
-        if (!lookupId && parsed.messageCount === 0) continue;
-        const record = recordWithFile({
-          provider: "droid",
-          id: parsed.id,
-          cwd: parsed.cwd,
-          title: parsed.title,
-          preview: parsed.preview,
-          createdAt: parsed.createdAt,
-          messageCount: parsed.messageCount,
-          filePath: candidate.filePath,
-          sourceMtimeMs: candidate.mtimeMs,
-        });
-        record.sizeBytes = candidate.size;
-        if (candidate.configHome) record.configHome = candidate.configHome;
-        recordsById.set(parsed.id, record);
-        if (!lookupId && recordsById.size >= limit) break;
-      }
-      const y = yielder.maybeYield();
-      if (y) await y;
-    }
-
-    return sortDiscoveryRecords(Array.from(recordsById.values()), limit);
+        return right.mtimeMs - left.mtimeMs || left.filePath.localeCompare(right.filePath);
+      },
+      read: (candidate) => {
+        const record = readDroidSession(candidate, args.scanStats);
+        if (!record || !cwdIsInScope(record.cwd, args.scopeRoots)) return null;
+        // An empty session takes no place in a list, but an exact lookup finds it.
+        return record.messageCount === 0 && !lookupId ? null : { ...record };
+      },
+    });
   } finally {
     yielder.finish();
   }

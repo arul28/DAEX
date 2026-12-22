@@ -13,6 +13,8 @@ struct WorkImportSessionSummaryRow: View {
   var selected: Bool = false
   /// Compact: the row opens the preview as a step.
   var showsChevron: Bool = false
+  /// A line of its own under the row's facts.
+  var note: String?
 
   private var metaParts: [String] {
     var parts: [String] = []
@@ -74,6 +76,13 @@ struct WorkImportSessionSummaryRow: View {
         .font(.caption)
         .foregroundStyle(ADEColor.textMuted)
         .lineLimit(1)
+
+        if let note {
+          Text(note)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
 
       if showsChevron {
@@ -245,7 +254,13 @@ struct WorkShellAgentSessions: View {
     VStack(alignment: .leading, spacing: 0) {
       ForEach(sessions, id: \.importIdentity) { session in
         HStack(spacing: 8) {
-          WorkImportSessionSummaryRow(session: session, lanes: [], showsLane: false)
+          WorkImportSessionSummaryRow(
+            session: session,
+            lanes: [],
+            showsLane: false,
+            // Matched by its times alone, so it may be from another window.
+            note: session.ranInTerminal == "time" ? "Started while this shell was open" : nil
+          )
           Button {
             Task { await open(session) }
           } label: {

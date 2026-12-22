@@ -10,7 +10,8 @@ import type {
 import { cleanExternalSessionUserText, isClaudeRequestLogRecord } from "../externalSessions/discoveryUtils";
 import { codexImageGenerationRefFields } from "../../../shared/codexImageGeneration";
 import { importProviderLabel } from "../../../shared/externalSessionPolicy";
-import { claudeAgentReports, isClaudeInterruptMarker, rewoundClaudeRecords } from "./claudeImportRecords";
+import { claudeAgentReports, claudeSessionTree, isClaudeInterruptMarker } from "./claudeImportRecords";
+import { dropLeftBranches } from "./sessionEntryChain";
 
 const DEFAULT_MAX_IMPORTED_EVENTS = 2000;
 export const MAX_IMPORT_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
@@ -560,7 +561,10 @@ export type ImportedCompaction = {
 };
 
 /** "Context compacted", with the summary the session went on from behind it. */
-export function importedCompactionEvent(provider: ExternalSessionProvider, details: ImportedCompaction): AgentChatEvent {
+export function importedCompactionEvent(
+  provider: ExternalSessionProvider,
+  details: ImportedCompaction,
+): Extract<AgentChatEvent, { type: "context_compact" }> {
   const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined);
   const compactionId = stringOrNull(details.id);
   const summary = contentToText(details.summary).trim();
@@ -635,6 +639,12 @@ function claudeRecordToEvents(
   }
 
   if (role === "user") {
+    // A tool's result is never the person's words, whatever the text beside it is.
+    blocks.forEach((block, blockIndex) => {
+      if (!isRecord(block) || stringOrNull(block.type) !== "tool_result") return;
+      const itemId = `${sourceId}:tool-result:${blockIndex}`;
+      out.push(externalImportEnvelope(claudeToolResultEvent(block, itemId, state), options, timestamp, itemId));
+    });
     const origin = queued ? queued.origin : record.origin;
     const reports = claudeAgentReports(origin, content);
     if (reports) {
@@ -662,16 +672,10 @@ function claudeRecordToEvents(
       if (notice) out.push(systemNoticeEnvelope(clipNotice(notice), options, timestamp));
       return out;
     }
-    const textParts: string[] = [];
-    blocks.forEach((block, blockIndex) => {
-      if (isRecord(block) && stringOrNull(block.type) === "tool_result") {
-        const itemId = `${sourceId}:tool-result:${blockIndex}`;
-        out.push(externalImportEnvelope(claudeToolResultEvent(block, itemId, state), options, timestamp, itemId));
-        return;
-      }
-      const text = contentBlockText(block);
-      if (text.trim().length) textParts.push(text);
-    });
+    const textParts = blocks
+      .filter((block) => !isRecord(block) || stringOrNull(block.type) !== "tool_result")
+      .map(contentBlockText)
+      .filter((text) => text.trim().length > 0);
     const text = cleanExternalSessionUserText(textParts.join("\n")) ?? "";
     if (isClaudeInterruptMarker(text)) {
       out.push(systemNoticeEnvelope("You stopped this turn", options, timestamp));
@@ -710,7 +714,8 @@ function claudeRecordToEvents(
 
 /**
  * Claude-shaped JSONL records (Claude Code, Factory Droid) as content events,
- * without the import notices. `records[i]` is line `i`; non-objects are skipped.
+ * without the import notices. `records[i]` is line `i`; non-objects are skipped,
+ * as the caller leaves the turns the person rewound (`dropLeftBranches`).
  * `fallbackMs(i)` dates a record that carries no timestamp of its own.
  */
 export function claudeRecordsToContentEvents(
@@ -719,10 +724,9 @@ export function claudeRecordsToContentEvents(
   fallbackMs?: (index: number) => number,
 ): AgentChatEventEnvelope[] {
   const envelopes: AgentChatEventEnvelope[] = [];
-  const rewound = rewoundClaudeRecords(records);
   const state: ClaudeImportState = { toolNames: new Map(), boundary: null };
   records.forEach((record, index) => {
-    if (!isRecord(record) || rewound.has(record)) return;
+    if (!isRecord(record)) return;
     envelopes.push(...claudeRecordToEvents(record, options, index, state, fallbackMs?.(index)));
   });
   return envelopes;
@@ -732,7 +736,8 @@ export function claudeJsonlToChatEvents(
   lines: readonly string[],
   options: ExternalChatHistoryImportOptions,
 ): AgentChatEventEnvelope[] {
-  return finalizeExternalImportEvents(claudeRecordsToContentEvents(lines.map(parseJsonObject), options), options);
+  const { records } = dropLeftBranches(lines.map(parseJsonObject), claudeSessionTree);
+  return finalizeExternalImportEvents(claudeRecordsToContentEvents(records, options), options);
 }
 
 function mapStatus(value: unknown): "running" | "completed" | "failed" {
@@ -922,7 +927,7 @@ function codexThreadItemToEvents(
     }
     case "contextCompaction":
     case "context_compaction":
-      return [base({ ...importedCompactionEvent("codex", { id: itemId }), turnId } as AgentChatEvent)];
+      return [base({ ...importedCompactionEvent("codex", { id: itemId }), turnId })];
     case "imageView":
     case "image_view": {
       return [base({

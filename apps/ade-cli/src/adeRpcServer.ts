@@ -6734,10 +6734,11 @@ async function scopeExternalSessionsImportArgs(
   const method = "run_ade_action:external-sessions.import";
   const { laneId, laneCwd } = resolveAuthorizedExternalSessionsLane(runtime, session, method, importArgs);
   const scopedArgs: Record<string, unknown> = { ...importArgs, laneId };
-  delete scopedArgs.enforceLaneScopeCwd;
   const provider = asOptionalTrimmedString(scopedArgs.provider);
   const sessionId = asOptionalTrimmedString(scopedArgs.sessionId);
+  // The runtime's own fields: they replace anything the caller sent.
   scopedArgs.enforceLaneScopeCwd = laneCwd;
+  scopedArgs.permissionCeiling = await agentCliPermissionCeiling(runtime, session, null);
   // Every import, not only one that runs in the source folder: a copy or a
   // Codex continue moves the transcript into this lane, so the session must
   // belong to this lane first. The service's folder check alone admits child
