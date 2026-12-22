@@ -21,7 +21,7 @@ func overlayActiveProjectRoster(
   // deliberately lack PTY ids/offsets, so opening one as a terminal would
   // produce an unusable screen until the real local row lands.
   let rosterChats = (roster?.chats ?? []).filter {
-    $0.archived != true && $0.isChatTool && !$0.isIdentityChat
+    $0.archived != true && $0.isChatTool && !$0.isIdentityChat && !identitySessionIds.contains($0.id)
   }
 
   var sessionIds = Set<String>()

@@ -10,7 +10,7 @@ import {
   sessionStatusShoutsLabel,
   type SessionStatusTone,
 } from "./sessionStatusPresentation";
-import type { TerminalSessionSummary } from "./types/sessions";
+import { isHiddenFromWork, type TerminalSessionSummary } from "./types/sessions";
 import { pluralCount } from "./formatting";
 import { parseForeignCallerSessionId } from "./runtimeClientNames";
 
@@ -61,6 +61,8 @@ export type SpawnNestingSession = Pick<
   | "chatActivityMode"
   | "nextWakeAt"
   | "archivedAt"
+  | "identityKey"
+  | "sideChatParentSessionId"
 >;
 
 export type SpawnNestingIndex<T extends SpawnNestingSession = SpawnNestingSession> = {
@@ -341,9 +343,13 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
   // A shell a chat on another machine runs here (`remote:<device>:<chat>`)
   // belongs to that chat, which lists it on its own machine. Its chat is never
   // a row of this machine's list, so it would otherwise stand alone in the
-  // primary lane, one row per command.
+  // primary lane, one row per command. The same goes for a terminal the CTO, a
+  // scout or a side chat opened: that chat's own page lists it, and here it is
+  // at most an open tab.
   for (const session of sessions) {
-    if (parseForeignCallerSessionId(session.chatSessionId)) excludedTopLevelIds.add(session.id);
+    if (parseForeignCallerSessionId(session.chatSessionId) || isHiddenFromWork(session)) {
+      excludedTopLevelIds.add(session.id);
+    }
   }
   return {
     subagentsByParentId: index.childrenByRootParentId,

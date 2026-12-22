@@ -326,6 +326,8 @@ import { useHomeAppEffects } from "../home/useHomeAppEffects";
 import { StartupProgress } from "./StartupProgress";
 import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplashReveal";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
+import { scoutsByChatId } from "../../state/botsStore";
+import { scoutRoute } from "../bots/useMainScout";
 import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -1958,6 +1960,14 @@ function AppNavigationBridge() {
         superseded()
         || currentSavedChatsAccountGeneration() !== accountGeneration
         || (initialProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== initialProjectKey));
+      // A scout's saved chat is no Work row: its own page shows it.
+      const scoutId = (await scoutsByChatId()).get(sessionId);
+      if (isAbandoned()) return true;
+      if (scoutId) {
+        dismissToast(`saved-chat-open-failed:${sessionId}`);
+        navigate(scoutRoute(scoutId));
+        return true;
+      }
       if (openOptions.savedRow) {
         hydrateSavedChatRowInUnion(openOptions.savedRow, { accountGeneration });
       } else {

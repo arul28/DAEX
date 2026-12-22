@@ -300,11 +300,7 @@ final class DeepLinkRouter {
       // on the Scouts tab (the Hub's Scouts list with no project open); an
       // unknown or deleted id opens the list, with no error.
       routedCount += 1
-      let botId = pathComponents.first
-      let hasOpenProject = SyncService.shared?.activeProjectId != nil
-        || SyncService.shared?.isAccountProjectScope == true
-      let target: BotsStore.OpenTarget = hasOpenProject ? .projectTab : .hub
-      BotsStore.shared.requestOpen(botId: botId, target: target)
+      BotsStore.shared.requestOpen(botId: pathComponents.first)
     case "lane-share-request":
       // `daex://lane-share-request/<id>`: a tap on a request's push (Approve
       // and Deny are its actions). Settings › Sharing lists the open requests.

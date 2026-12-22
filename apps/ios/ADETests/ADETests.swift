@@ -640,6 +640,22 @@ final class ADETests: XCTestCase {
     DeepLinkRouter.shared.handle(try XCTUnwrap(URL(string: "ade://session/session-123")))
 
     XCTAssertEqual(service.requestedWorkSessionNavigation?.sessionId, "session-123")
+
+    // The same link to a scout's own chat opens the scout, never Work.
+    BotsPreviewData.loadStore()
+    defer {
+      BotsStore.shared.loadFixtureRows([])
+      BotsStore.shared.requestOpen(botId: nil)
+      BotsStore.shared.openRequest = nil
+      UserDefaults.standard.removeObject(forKey: SyncService.knownIdentitySessionIdsDefaultsKey)
+    }
+    let scout = BotsPreviewData.bot(BotsPreviewData.ctoId)
+    let scoutChatId = try XCTUnwrap(scout.status?.sessionId)
+    XCTAssertTrue(service.knownIdentitySessionIds.contains(scoutChatId))
+    DeepLinkRouter.shared.handle(try XCTUnwrap(URL(string: "ade://session/\(scoutChatId)")))
+
+    XCTAssertNil(service.requestedWorkSessionNavigation)
+    XCTAssertEqual(BotsStore.shared.pendingScoutId, scout.id)
   }
 
   @MainActor

@@ -5609,6 +5609,13 @@ final class SyncService: ObservableObject {
   /// Every side chat id this phone has seen. A side chat is never a Work row,
   /// even after its main chat's pointer is gone from every cache.
   var knownSideChatSessionIds: Set<String> = []
+  /// Every CTO or scout chat this phone knows, from chat summaries and from the
+  /// account's list of scouts: each has its own page and is never a Work row, a
+  /// Hub row or a widget agent. A synced row does not say what it is, so the ids
+  /// are saved: a launch, a project switch or a sleeping computer must hide it too.
+  @Published private(set) var knownIdentitySessionIds =
+    Set(UserDefaults.standard.stringArray(forKey: SyncService.knownIdentitySessionIdsDefaultsKey) ?? [])
+  static let knownIdentitySessionIdsDefaultsKey = "ade.sync.knownIdentitySessionIds"
   /// What this phone heard live of each main chat's side chat while it runs
   /// (`session_meta_updated`): answering or not, and how far behind. Newer than
   /// summaries and roster rows, which catch up at the next refresh.
@@ -5725,7 +5732,10 @@ final class SyncService: ObservableObject {
   @Published private(set) var cursorCloudConnectionStatus: CursorCloudConnectionStatus?
   @Published var requestedWorkLaneNavigation: WorkLaneNavigationRequest?
   @Published var requestedWorkSessionNavigation: WorkSessionNavigationRequest? {
-    didSet { armWorkSessionNavigationWatchdog() }
+    didSet {
+      openScoutPageInsteadOfWork()
+      armWorkSessionNavigationWatchdog()
+    }
   }
   /// A short line the Hub shows once: why a tap landed on the Hub instead of
   /// where it pointed. The Hub consumes it and sets it back to nil.
@@ -7028,6 +7038,28 @@ final class SyncService: ObservableObject {
   /// A pane is up over the Hub. A Hub notice waits until it closes.
   var hubIsCoveredBySheet: Bool {
     linearPanePresented || cursorCloudPanePresented || githubIssuesPanePresented || cloudPanePresented
+  }
+
+  /// A request for a scout's own chat (a link, an Activity row) opens the
+  /// scout's page: Work never shows that chat.
+  private func openScoutPageInsteadOfWork() {
+    guard let request = requestedWorkSessionNavigation else { return }
+    guard let scout = BotsStore.shared.bots.first(where: { $0.status?.sessionId == request.sessionId }) else {
+      // A link at launch can come before this phone has read the scouts: look
+      // again then, unless Work opened the chat or another link came since.
+      guard request.origin == .external, !BotsStore.shared.loaded else { return }
+      Task { [weak self] in
+        await BotsStore.shared.loadOnce()
+        guard let self, BotsStore.shared.loaded, self.requestedWorkSessionNavigation?.id == request.id else { return }
+        self.openScoutPageInsteadOfWork()
+      }
+      return
+    }
+    requestedWorkSessionNavigation = nil
+    BotsStore.shared.requestOpen(botId: scout.id)
+    if request.attentionItemId != nil {
+      Task { await AccountService.shared.acknowledgeAttentionNavigation(request.attentionItemId) }
+    }
   }
 
   /// Starts (or stops) the timer for the current session request. Only an
@@ -13954,6 +13986,8 @@ final class SyncService: ObservableObject {
     UserDefaults.standard.removeObject(forKey: Self.cloudMachineFleetKeysDefaultsKey)
     // After the clear: its didSet records the keys it removed.
     UserDefaults.standard.removeObject(forKey: Self.seenCloudFleetKeysDefaultsKey)
+    knownIdentitySessionIds = []
+    UserDefaults.standard.removeObject(forKey: Self.knownIdentitySessionIdsDefaultsKey)
     // Per-project view state, archive marks, pinned lanes and the plan seen.
     for key in ["ade.work.viewStateByScope.v1", "ade.work.newSessionModeByProject.v1"] {
       shared.removeObject(forKey: key)
@@ -33078,6 +33112,7 @@ extension SyncService {
     // still evict the whole cache via `resetChatEventState(clearHistory: true)`.
     for (sessionId, summary) in summaries {
       chatSummaryCache[sessionId] = withCrossMachineHandoffClearApplied(summary)
+      noteIdentityChat(summary)
       // A side chat ended on another device clears this phone's override too.
       reconcileSideChatPointer(withHostSummary: summary)
     }
@@ -33114,8 +33149,24 @@ extension SyncService {
     return summary
   }
 
+  private func noteIdentityChat(_ summary: AgentChatSessionSummary) {
+    if Self.isIdentityChatSummaryValue(summary) { noteIdentityChats([summary.sessionId]) }
+  }
+
+  /// Remembers chats as the CTO's or a scout's. A list that already shows one
+  /// is built again without it.
+  func noteIdentityChats(_ sessionIds: [String]) {
+    let known = knownIdentitySessionIds.union(sessionIds)
+    guard known.count != knownIdentitySessionIds.count else { return }
+    knownIdentitySessionIds = known
+    UserDefaults.standard.set(known.sorted(), forKey: Self.knownIdentitySessionIdsDefaultsKey)
+    machineFleet?.schedulePublish()
+    scheduleActiveSessionsAndSnapshotRefresh()
+  }
+
   func cacheChatSummary(_ summary: AgentChatSessionSummary) {
     chatSummaryCache[summary.sessionId] = withCrossMachineHandoffClearApplied(summary)
+    noteIdentityChat(summary)
     reconcileSideChatPointer(withHostSummary: summary)
     scheduleActiveSessionsAndSnapshotRefresh()
   }
@@ -33276,6 +33327,7 @@ extension SyncService {
     let rosterTurnStatusById: [String: RemoteRosterChatStatus]
     let knownSideChatSessionIds: Set<String>
     let sideChatPointerSessionIds: Set<String>
+    var knownIdentitySessionIds: Set<String> = []
     let now: Date
   }
 
@@ -33464,6 +33516,7 @@ extension SyncService {
       rosterTurnStatusById: rosterTurnStatusById,
       knownSideChatSessionIds: knownSideChatSessionIds,
       sideChatPointerSessionIds: pointerSideIds,
+      knownIdentitySessionIds: knownIdentitySessionIds,
       now: now
     )
   }
@@ -33624,7 +33677,7 @@ extension SyncService {
     var machineBySession: [String: (id: String, name: String)] = [:]
     var projectBySession: [String: (id: String, name: String)] = [:]
     var chatIds = Set<String>()
-    var identitySessionIds = Set<String>()
+    var identitySessionIds = input.knownIdentitySessionIds
 
     for session in input.focusedSessions {
       guard !input.activityHiddenChatIds.contains(session.id) else { continue }
@@ -35710,17 +35763,8 @@ extension SyncService {
     return raw.hasSuffix("-chat")
   }
 
-  private func isIdentityChatSummary(_ summary: AgentChatSessionSummary?) -> Bool {
-    guard let identityKey = summary?.identityKey?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-      return false
-    }
-    return !identityKey.isEmpty
-  }
-
   private func identitySessionIdsForSessions(_ sessions: [TerminalSessionSummary]) -> Set<String> {
-    var identitySessionIds = Set<String>(sessions.compactMap { session in
-      isIdentityChatSummary(chatSummaryCache[session.id]) ? session.id : nil
-    })
+    var identitySessionIds = knownIdentitySessionIds
     var identityDescendantAdded = true
     while identityDescendantAdded {
       identityDescendantAdded = false

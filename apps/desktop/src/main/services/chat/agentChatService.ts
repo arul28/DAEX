@@ -1424,7 +1424,7 @@ import type {
   ChatMentionSuggestResult,
   ChatMentionSuggestion,
 } from "../../../shared/types/chatMentions";
-import type { RuntimeProcessSummary } from "../../../shared/types/sessions";
+import { hiddenChatMarker, type HiddenChatMarker, type RuntimeProcessSummary } from "../../../shared/types/sessions";
 import { formatWorkingDuration } from "../../../shared/sessionStatusPresentation";
 import { isStatusLineNonAnswer, normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
@@ -24078,6 +24078,10 @@ export function createAgentChatService(args: {
    * than at each caller: a title writer added later inherits the protection
    * instead of having to remember it. Cursor's own name arrives through
    * `adoptCursorCloudSessionTitle`, which writes past this guard.
+   *
+   * A CTO's or scout's chat is called by who it is, and any chat or terminal
+   * can send it a message, so nothing names it on its own: only a person's
+   * rename, or clearing one back to the placeholder, is written.
    */
   const persistSessionTitleMetadata = (
     managed: ManagedChatSession,
@@ -24087,6 +24091,11 @@ export function createAgentChatService(args: {
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) return null;
     const title = rawTitle.trim();
     if (!title) return null;
+    if (
+      managed.session.identityKey
+      && !manuallyNamed
+      && title !== defaultChatSessionTitle(managed.session.provider)
+    ) return null;
 
     sessionService.updateMeta({ sessionId: managed.session.id, title, manuallyNamed });
     managed.sessionMetadataTitleRevision += 1;
@@ -24250,6 +24259,7 @@ export function createAgentChatService(args: {
     rawTitle: unknown,
     source: string,
   ): string | null => {
+    if (managed.session.identityKey) return null;
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) {
       return adoptCursorCloudSessionTitle(managed, rawTitle, source);
     }
@@ -24292,7 +24302,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
   ): void => {
-    if (managed.runtimeTitleAdopted || sessionIsManuallyNamed(managed)) return;
+    if (managed.session.identityKey || managed.runtimeTitleAdopted || sessionIsManuallyNamed(managed)) return;
     const defaultTitle = defaultChatSessionTitle("claude");
     const currentTitle = sessionService.get(managed.session.id)?.title?.trim() ?? "";
     if (currentTitle !== defaultTitle) return;
@@ -24468,6 +24478,8 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const stage = args.mode === "initial" ? "initial" : "final";
     if (managed.deleted) return;
+    // `persistSessionTitleMetadata` refuses these titles; no model is asked for one.
+    if (managed.session.identityKey) return;
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) return;
     if (sessionIsManuallyNamed(managed)) return;
     if (managed.runtimeTitleAdopted) return;
@@ -24850,6 +24862,12 @@ export function createAgentChatService(args: {
     const requestedFields = args.fields ?? ["title", "laneName", "statusLine"];
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId) && requestedFields.includes("title")) {
       throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
+    }
+    if (managed.session.identityKey && requestedFields.includes("title")) {
+      throw new AdeExpectedError(
+        `A CTO's or ${BRAND.BOT_NOUN}'s chat is not named from its conversation. Rename it instead.`,
+        "user",
+      );
     }
     sessionMetadataRegenerator ??= createSessionMetadataRegenerator<ManagedChatSession>({
       ensureManagedSession,
@@ -28630,6 +28648,7 @@ export function createAgentChatService(args: {
     let claudePointersBatch: Map<string, NonNullable<ReturnType<typeof getClaudeSessionPointerForChat>>> | null | undefined;
     const claudePointers = new Map<string, ReturnType<typeof getClaudeSessionPointerForChat>>();
     const parentsPresent = new Map<string, boolean>();
+    const parentIdentities = new Map<string, Pick<AgentChatSessionSummary, "parentIdentityKey" | "parentBotId">>();
     let activePrWatches: ReadonlyMap<string, SessionActivePrWatch> | null = null;
     let movedSessionIds: ReadonlySet<string> | null | undefined;
     return {
@@ -28669,6 +28688,19 @@ export function createAgentChatService(args: {
           parentsPresent.set(parentSessionId, present);
         }
         return present;
+      },
+      // A child of the CTO or a scout says so: that parent is in no session
+      // list, so its own chat is the only place a reader could learn it.
+      parentIdentity: (parentSessionId: string): Pick<AgentChatSessionSummary, "parentIdentityKey" | "parentBotId"> => {
+        let identity = parentIdentities.get(parentSessionId);
+        if (!identity) {
+          const parent = managedSessions.get(parentSessionId)?.session ?? readPersistedStateReadOnly(parentSessionId);
+          identity = parent?.identityKey
+            ? { parentIdentityKey: parent.identityKey, ...(parent.botId ? { parentBotId: parent.botId } : {}) }
+            : {};
+          parentIdentities.set(parentSessionId, identity);
+        }
+        return identity;
       },
       // Which chats have a move record, from one read of the key range: most
       // chats have none, and asking each row for its record is a query per row.
@@ -74932,9 +74964,10 @@ export function createAgentChatService(args: {
     const cleanAutoTitleSeed = autoTitleSeed ? stripAttachmentTokens(autoTitleSeed).trim() : "";
     if (!managed.autoTitleSeed && (cleanAutoTitleSeed || titleImagePaths.length > 0)) {
       managed.autoTitleSeed = cleanAutoTitleSeed || ATTACHED_IMAGE_TITLE_SEED;
-      // A chat the person or its runtime already named gets no title call, so
-      // its opening turn still writes a status line.
-      managed.statusLineCoveredByTitle = !sessionIsManuallyNamed(managed)
+      // A chat the person or its runtime already named, or a CTO's or scout's,
+      // gets no title call, so its opening turn still writes a status line.
+      managed.statusLineCoveredByTitle = !managed.session.identityKey
+        && !sessionIsManuallyNamed(managed)
         && !managed.runtimeTitleAdopted
         && !cursorOwnsSessionName(managed.session.cursorCloudAgentId);
       void maybeAutoTitleSession(managed, {
@@ -91685,7 +91718,8 @@ export function createAgentChatService(args: {
       ...(() => {
         const parentId = (liveSession?.orchestrationParentSessionId ?? persisted?.orchestrationParentSessionId)?.trim();
         if (!parentId) return {};
-        return { orchestrationParentReachable: scope.parentChatExists(parentId) };
+        const reachable = scope.parentChatExists(parentId);
+        return { orchestrationParentReachable: reachable, ...(reachable ? scope.parentIdentity(parentId) : {}) };
       })(),
     } satisfies AgentChatSessionSummary;
   };
@@ -92820,45 +92854,20 @@ export function createAgentChatService(args: {
     ctoAccountCopyHooks = hooks;
   };
 
-  const getSessionIdentityKey = async (sessionId: string): Promise<AgentChatIdentityKey | null> => {
+  /**
+   * Whose chat this is when it is never a Work row (`isHiddenFromWork`): the
+   * CTO's, a scout's or a side chat; null for a Work chat. Read without
+   * summarizing it, for a chat outside the list's window or whose summary
+   * could not be read.
+   */
+  const getHiddenChatMarker = async (sessionId: string): Promise<HiddenChatMarker | null> => {
     await scheduledWorkReady;
     const trimmed = sessionId.trim();
     if (!trimmed.length) return null;
     const row = sessionService.get(trimmed);
     if (!row || !isChatToolType(row.toolType)) return null;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    return liveSession?.identityKey || readPersistedStateReadOnly(trimmed)?.identityKey || null;
-  };
-
-  /**
-   * The main chat a side chat belongs to, read like `getSessionIdentityKey`:
-   * the session list hides a side chat that falls outside its window by this,
-   * without summarizing it.
-   */
-  const getSessionSideChatParentId = async (sessionId: string): Promise<string | null> => {
-    await scheduledWorkReady;
-    const trimmed = sessionId.trim();
-    if (!trimmed.length) return null;
-    const row = sessionService.get(trimmed);
-    if (!row || !isChatToolType(row.toolType)) return null;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    return liveSession?.sideChatParentSessionId || readPersistedStateReadOnly(trimmed)?.sideChatParentSessionId || null;
-  };
-
-  /**
-   * Single-read visibility check for session projection (`chatSessionProjection.ts`):
-   * true when the chat is either an identity chat (e.g. CTO) or a side chat.
-   */
-  const isSessionHiddenFromList = async (sessionId: string): Promise<boolean> => {
-    await scheduledWorkReady;
-    const trimmed = sessionId.trim();
-    if (!trimmed.length) return false;
-    const row = sessionService.get(trimmed);
-    if (!row || !isChatToolType(row.toolType)) return false;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    if (liveSession?.identityKey || liveSession?.sideChatParentSessionId) return true;
-    const persisted = readPersistedStateReadOnly(trimmed);
-    return Boolean(persisted?.identityKey || persisted?.sideChatParentSessionId);
+    return hiddenChatMarker(managedSessions.get(trimmed)?.session ?? {})
+      ?? hiddenChatMarker(readPersistedStateReadOnly(trimmed) ?? {});
   };
 
   /**
@@ -96149,6 +96158,13 @@ export function createAgentChatService(args: {
       if (args.identityKey === "cto" && managed.session.laneId !== canonicalLaneId) {
         managed.session.laneId = canonicalLaneId;
         sessionService.updateMeta({ sessionId: managed.session.id, laneId: canonicalLaneId });
+      }
+      // Older builds named this chat after a message it was sent; that name goes.
+      if (
+        !sessionIsManuallyNamed(managed)
+        && hasCustomChatSessionTitle(sessionService.get(managed.session.id)?.title, managed.session.provider)
+      ) {
+        persistSessionTitleMetadata(managed, defaultChatSessionTitle(managed.session.provider), false);
       }
       managed.session.capabilityMode = inferCapabilityMode(managed.session.provider);
       if (args.reasoningEffort) {
@@ -109619,9 +109635,7 @@ ${schedule.prompt}`
       if (!args.note?.trim()) return;
       queueNoteForNextTurn(ensureManagedSession(args.sessionId), args.note);
     },
-    getSessionIdentityKey,
-    getSessionSideChatParentId,
-    isSessionHiddenFromList,
+    getHiddenChatMarker,
     getSessionOrchestrationParentId,
     /** The current turn's start, or the latest one's. Null when none ran in this process. */
     getTurnStartedAt: (sessionId: string): string | null => {
