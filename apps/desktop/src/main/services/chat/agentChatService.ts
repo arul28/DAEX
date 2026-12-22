@@ -1423,7 +1423,7 @@ import type {
   ChatMentionSuggestResult,
   ChatMentionSuggestion,
 } from "../../../shared/types/chatMentions";
-import type { RuntimeProcessSummary } from "../../../shared/types/sessions";
+import { hiddenChatMarker, type HiddenChatMarker, type RuntimeProcessSummary } from "../../../shared/types/sessions";
 import { formatWorkingDuration } from "../../../shared/sessionStatusPresentation";
 import { isStatusLineNonAnswer, normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
@@ -92785,45 +92785,20 @@ export function createAgentChatService(args: {
     ctoAccountCopyHooks = hooks;
   };
 
-  const getSessionIdentityKey = async (sessionId: string): Promise<AgentChatIdentityKey | null> => {
+  /**
+   * Whose chat this is when it is never a Work row (`isHiddenFromWork`): the
+   * CTO's, a scout's or a side chat; null for a Work chat. Read without
+   * summarizing it, for a chat outside the list's window or whose summary
+   * could not be read.
+   */
+  const getHiddenChatMarker = async (sessionId: string): Promise<HiddenChatMarker | null> => {
     await scheduledWorkReady;
     const trimmed = sessionId.trim();
     if (!trimmed.length) return null;
     const row = sessionService.get(trimmed);
     if (!row || !isChatToolType(row.toolType)) return null;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    return liveSession?.identityKey || readPersistedStateReadOnly(trimmed)?.identityKey || null;
-  };
-
-  /**
-   * The main chat a side chat belongs to, read like `getSessionIdentityKey`:
-   * the session list hides a side chat that falls outside its window by this,
-   * without summarizing it.
-   */
-  const getSessionSideChatParentId = async (sessionId: string): Promise<string | null> => {
-    await scheduledWorkReady;
-    const trimmed = sessionId.trim();
-    if (!trimmed.length) return null;
-    const row = sessionService.get(trimmed);
-    if (!row || !isChatToolType(row.toolType)) return null;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    return liveSession?.sideChatParentSessionId || readPersistedStateReadOnly(trimmed)?.sideChatParentSessionId || null;
-  };
-
-  /**
-   * Single-read visibility check for session projection (`chatSessionProjection.ts`):
-   * true when the chat is either an identity chat (e.g. CTO) or a side chat.
-   */
-  const isSessionHiddenFromList = async (sessionId: string): Promise<boolean> => {
-    await scheduledWorkReady;
-    const trimmed = sessionId.trim();
-    if (!trimmed.length) return false;
-    const row = sessionService.get(trimmed);
-    if (!row || !isChatToolType(row.toolType)) return false;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    if (liveSession?.identityKey || liveSession?.sideChatParentSessionId) return true;
-    const persisted = readPersistedStateReadOnly(trimmed);
-    return Boolean(persisted?.identityKey || persisted?.sideChatParentSessionId);
+    return hiddenChatMarker(managedSessions.get(trimmed)?.session ?? {})
+      ?? hiddenChatMarker(readPersistedStateReadOnly(trimmed) ?? {});
   };
 
   /**
@@ -109591,9 +109566,7 @@ ${schedule.prompt}`
       if (!args.note?.trim()) return;
       queueNoteForNextTurn(ensureManagedSession(args.sessionId), args.note);
     },
-    getSessionIdentityKey,
-    getSessionSideChatParentId,
-    isSessionHiddenFromList,
+    getHiddenChatMarker,
     getSessionOrchestrationParentId,
     /** The current turn's start, or the latest one's. Null when none ran in this process. */
     getTurnStartedAt: (sessionId: string): string | null => {

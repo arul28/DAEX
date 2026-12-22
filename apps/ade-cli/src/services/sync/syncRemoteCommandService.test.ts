@@ -1104,18 +1104,17 @@ describe("work.getSession", () => {
     { chat: "running", status: "running", summary: true },
     { chat: "closed", status: "completed", summary: true },
     { chat: "unreadable", status: "running", summary: false },
-  ])("says a $chat CTO chat is not a Work chat", async ({ status, summary }) => {
-    const chat = { sessionId: "cto-chat", laneId: "lane-1", provider: "codex", status: "idle", identityKey: "cto" };
+  ])("says whose chat a $chat scout chat is", async ({ status, summary }) => {
+    const marker = { identityKey: "cto", botId: "scout-1" };
+    const chat = { sessionId: "scout-chat", laneId: "lane-1", provider: "codex", status: "idle", ...marker };
     const { service } = createService({
-      sessionService: { get: vi.fn().mockReturnValue({ id: "cto-chat", laneId: "lane-1", toolType: "codex-chat", status }) },
+      sessionService: { get: vi.fn().mockReturnValue({ id: "scout-chat", laneId: "lane-1", toolType: "codex-chat", status }) },
       agentChatService: {
         getSessionSummary: vi.fn().mockResolvedValue(summary ? chat : null),
-        getSessionIdentityKey: vi.fn().mockResolvedValue("cto"),
-        getSessionSideChatParentId: vi.fn().mockResolvedValue(null),
+        getHiddenChatMarker: vi.fn().mockResolvedValue(marker),
       },
     });
-    expect(await service.execute(makePayload("work.getSession", { sessionId: "cto-chat" })))
-      .toMatchObject({ id: "cto-chat", identityKey: "cto" });
+    expect(await service.execute(makePayload("work.getSession", { sessionId: "scout-chat" }))).toMatchObject(marker);
   });
 });
 

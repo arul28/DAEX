@@ -11,7 +11,7 @@ import {
   oldestSettledSessionCursor,
   settledRoomFor,
 } from "../../../shared/sessionPagination";
-import { isHiddenFromWork } from "../../../shared/types/sessions";
+import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { focusWorkSession } from "../../lib/workSessionRequests";
@@ -851,9 +851,6 @@ type StoppedRuntimeSession = {
   endedAt: string;
   expiresAtMs: number;
 };
-
-/** What a row that is never listed says of itself (`isHiddenFromWork`). */
-type HiddenChat = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId">;
 
 type UseWorkSessionsOptions = {
   active?: boolean;
@@ -2484,7 +2481,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const stateKey = projectStateKeyRef.current;
     const askedWhileShown = shownRef.current;
     const before = stateKey ? appStore.getState().workViewByProject[stateKey] : undefined;
-    return (chat: HiddenChat, foreignPin: OpenProjectBinding | null): void => {
+    return (chat: HiddenChatMarker, foreignPin: OpenProjectBinding | null): void => {
       if (!stateKey) return;
       const inUrl = shownRef.current
         && new URLSearchParams(locationRef.current.search).get("sessionId")?.trim() === sessionId;

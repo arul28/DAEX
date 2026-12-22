@@ -986,9 +986,7 @@ describe("sessionService resume metadata", () => {
             .map((id) => chatById.get(id))
             .filter(Boolean),
           getSessionSummary: async (id) => chatById.get(id) ?? null,
-          getSessionIdentityKey: async () => null,
-          getSessionSideChatParentId: async () => null,
-          isSessionHiddenFromList: async () => false,
+          getHiddenChatMarker: async () => null,
         },
         logger: createLogger() as any,
       },
@@ -1078,9 +1076,8 @@ describe("sessionService resume metadata", () => {
       agentChatService: {
         listSessions: async () => [],
         getSessionSummary: async () => null,
-        getSessionIdentityKey: async (id: string) => id === "cto-hidden" ? "cto" as const : null,
-        getSessionSideChatParentId: async (id: string) => id === "side-chat-hidden" ? "parent-a" : null,
-        isSessionHiddenFromList: async (id: string) => id === "cto-hidden",
+        getHiddenChatMarker: async (id: string) => id === "cto-hidden" ? { identityKey: "cto" }
+          : id === "side-chat-hidden" ? { sideChatParentSessionId: "parent-a" } : null,
         readSpawnLineage: (ids: readonly string[]) => ids.map((id) => ({
           sessionId: id,
           orchestrationParentSessionId: lineageById.get(id)?.orchestrationParentSessionId ?? null,
@@ -1103,13 +1100,11 @@ describe("sessionService resume metadata", () => {
     expect(page1Ids).toContain("live-sub-a");
     expect(page1Ids).toContain("parent-a");
     expect(page1Ids).toContain("cross-lane-sub");
-    expect(page1Ids).not.toContain("side-chat-hidden");
-    expect(page1Ids).not.toContain("cto-hidden");
-    expect(page1Ids).not.toContain("cto-shell");
-    expect(withoutHiddenChats(chatServices, service.list({})).filter((row) => /hidden|cto-shell/.test(row.id))).toEqual([]);
+    const isHiddenId = (id: string) => /hidden|cto-shell/.test(id);
+    expect(page1Ids.filter(isHiddenId)).toEqual([]);
+    expect(withoutHiddenChats(chatServices, service.list({})).filter((row) => isHiddenId(row.id))).toEqual([]);
     // A read by id still answers for them, so the row says what it is. #3488 kept one in Work.
-    expect(await getSessionWithChatProjection(chatServices, "cto-hidden")).toMatchObject({ identityKey: "cto" });
-    expect(await getSessionWithChatProjection(chatServices, "cto-shell")).toMatchObject({ identityKey: "cto" });
+    for (const id of ["cto-hidden", "cto-shell"]) expect(await getSessionWithChatProjection(chatServices, id)).toMatchObject({ identityKey: "cto" });
     expect(await getSessionWithChatProjection(chatServices, "side-chat-hidden")).toMatchObject({ sideChatParentSessionId: "parent-a" });
     expect(page1Ids).not.toContain("sub-a1");
     expect(page1Ids).not.toContain("sub-a2");

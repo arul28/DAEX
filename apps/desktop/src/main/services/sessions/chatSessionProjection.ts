@@ -1,13 +1,12 @@
 import type {
   AgentChatCrossMachineHandoffRecord,
-  AgentChatIdentityKey,
   AgentChatSessionSummary,
   ListSessionsArgs,
   SessionActiveGoal,
   TerminalSessionDetail,
   TerminalSessionSummary,
 } from "../../../shared/types";
-import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
+import { hiddenChatMarker, isTrackedAgentCliToolType, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { chatGoalFromSnapshot } from "../../../shared/chatGoals";
 import { sanitizeResumeTargetId } from "../../utils/terminalSessionSignals";
@@ -44,9 +43,8 @@ type ChatProjectionServices = {
       options?: { includeIdentity?: boolean; includeAutomation?: boolean; includeSideChats?: boolean; sessionIds?: readonly string[]; openOnly?: boolean },
     ): Promise<AgentChatSessionSummary[]>;
     getSessionSummary(sessionId: string): Promise<AgentChatSessionSummary | null>;
-    getSessionIdentityKey(sessionId: string): Promise<AgentChatIdentityKey | null>;
-    getSessionSideChatParentId(sessionId: string): Promise<string | null>;
-    isSessionHiddenFromList?(sessionId: string): Promise<boolean>;
+    /** Whose chat this is when it is never a Work row; null for a Work chat. */
+    getHiddenChatMarker(sessionId: string): Promise<HiddenChatMarker | null>;
     listArchivedWorkingChats?(laneId: string): TerminalSessionSummary[];
     /** Each tracked agent CLI row's latest move to another machine (a chat's rides its summary). */
     getCliCrossMachineMoves?(sessionIds: readonly string[]): Map<string, AgentChatCrossMachineHandoffRecord>;
@@ -172,62 +170,35 @@ export function projectActiveGoal(chat: AgentChatSessionSummary): SessionActiveG
   return { provider: chat.provider, objective: goal.objective, status: goal.status };
 }
 
-/** What a by-id read says of a chat that is never a Work row (`isHiddenFromWork`). */
-type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId">;
-
-/** The marker a chat's own summary gives its row; empty for a Work chat. */
-export function hiddenChatMarker(chat: AgentChatSessionSummary): HiddenChatMarker {
-  return {
-    ...(chat.identityKey ? { identityKey: chat.identityKey } : {}),
-    ...(chat.identityKey && chat.botId ? { botId: chat.botId } : {}),
-    ...(chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : {}),
-  };
-}
-
 /**
- * The same marker for a chat whose summary could not be read, from the two
- * by-id checks the list falls back to. When these fail too the row carries no
- * marker, which is logged: the reader then takes it for a Work chat.
+ * The marker of a chat read by id alone, for when its summary could not be
+ * read. When this fails too the row carries no marker, which is logged: the
+ * reader then takes it for a Work chat.
  */
-export async function hiddenChatMarkerWithoutSummary(
-  agentChatService: Pick<
-    NonNullable<ChatProjectionServices["agentChatService"]>,
-    "getSessionIdentityKey" | "getSessionSideChatParentId"
-  > | null | undefined,
+export async function readHiddenChatMarker(
+  agentChatService: Pick<NonNullable<ChatProjectionServices["agentChatService"]>, "getHiddenChatMarker"> | null | undefined,
   sessionId: string,
   logger: ChatProjectionServices["logger"],
-): Promise<HiddenChatMarker> {
-  if (!agentChatService) return {};
+): Promise<HiddenChatMarker | null> {
   try {
-    const identityKey = await agentChatService.getSessionIdentityKey(sessionId);
-    if (identityKey) return { identityKey };
-    const sideChatParentSessionId = await agentChatService.getSessionSideChatParentId(sessionId);
-    return sideChatParentSessionId ? { sideChatParentSessionId } : {};
+    return await agentChatService?.getHiddenChatMarker(sessionId) ?? null;
   } catch (error) {
     logger.warn("sessions.chat_visibility_check_failed", { sessionId, uncheckedRows: 1, error: getErrorMessage(error) });
-    return {};
+    return null;
   }
 }
 
 /**
  * The marker of the hidden chat that opened this terminal, so a list built from
- * by-id reads leaves the terminal out with its chat. Empty for any other one.
+ * by-id reads leaves the terminal out with its chat. Null for any other one.
  */
 export async function hiddenOwnerMarker(
   agentChatService: ChatProjectionServices["agentChatService"],
-  terminal: Pick<TerminalSessionSummary, "id" | "chatSessionId">,
+  terminal: Pick<TerminalSessionSummary, "chatSessionId">,
   logger: ChatProjectionServices["logger"],
-): Promise<HiddenChatMarker> {
+): Promise<HiddenChatMarker | null> {
   const ownerId = terminal.chatSessionId?.trim();
-  if (!ownerId || !agentChatService) return {};
-  try {
-    if (!(await isChatSessionHidden(agentChatService, ownerId))) return {};
-    const owner = await agentChatService.getSessionSummary(ownerId);
-    return owner ? hiddenChatMarker(owner) : await hiddenChatMarkerWithoutSummary(agentChatService, ownerId, logger);
-  } catch (error) {
-    logger.warn("sessions.chat_visibility_check_failed", { sessionId: terminal.id, uncheckedRows: 1, error: getErrorMessage(error) });
-    return {};
-  }
+  return ownerId ? readHiddenChatMarker(agentChatService, ownerId, logger) : null;
 }
 
 /**
@@ -378,10 +349,7 @@ export function projectChatSummariesOntoSessions(
  * listed, as it did before, and the failures are logged once.
  */
 export async function chatRowsHiddenAfterFailedRead(
-  agentChatService: Pick<
-    NonNullable<ChatProjectionServices["agentChatService"]>,
-    "getSessionIdentityKey" | "getSessionSideChatParentId"
-  >,
+  agentChatService: Pick<NonNullable<ChatProjectionServices["agentChatService"]>, "getHiddenChatMarker">,
   sessions: readonly TerminalSessionSummary[],
   logger: ChatProjectionServices["logger"],
 ): Promise<Set<string>> {
@@ -391,10 +359,7 @@ export async function chatRowsHiddenAfterFailedRead(
   for (const session of sessions) {
     if (!isChatToolType(session.toolType)) continue;
     try {
-      if (
-        await agentChatService.getSessionIdentityKey(session.id)
-        || await agentChatService.getSessionSideChatParentId(session.id)
-      ) hidden.add(session.id);
+      if (await agentChatService.getHiddenChatMarker(session.id)) hidden.add(session.id);
     } catch (error) {
       unchecked += 1;
       firstError ??= getErrorMessage(error);
@@ -406,16 +371,6 @@ export async function chatRowsHiddenAfterFailedRead(
 
 const MAX_SUBAGENT_PARENT_RESCUE_DEPTH = 8;
 const MAX_SUBAGENT_PARENT_RESCUE_COUNT = 64;
-
-async function isChatSessionHidden(
-  agentChatService: NonNullable<ChatProjectionServices["agentChatService"]>,
-  sessionId: string,
-): Promise<boolean> {
-  return agentChatService.isSessionHiddenFromList
-    ? await agentChatService.isSessionHiddenFromList(sessionId)
-    : Boolean(await agentChatService.getSessionIdentityKey(sessionId))
-      || Boolean(await agentChatService.getSessionSideChatParentId(sessionId));
-}
 
 /**
  * Keep a paged roster self-consistent for same-lane subagent nesting.
@@ -515,7 +470,7 @@ export async function rescueTruncatedSubagentParents(
       if (persisted.archivedAt) continue;
       if (allowedToolTypes && (!persisted.toolType || !allowedToolTypes.has(persisted.toolType))) continue;
       if (persisted.settledAt && maxSettledRescues !== null && rescuedSettledCount >= maxSettledRescues) continue;
-      if (await isChatSessionHidden(agentChatService, parentId)) continue;
+      if (await agentChatService.getHiddenChatMarker(parentId)) continue;
       rawCandidates.push(persisted);
       if (persisted.settledAt) rescuedSettledCount += 1;
     }
@@ -766,7 +721,7 @@ export async function listSessionsWithChatProjection(
           if (parentId && !summarized.has(parentId)) readIds.add(parentId);
         }
         for (const id of readIds) {
-          if (!(await isChatSessionHidden(services.agentChatService, id))) continue;
+          if (!(await services.agentChatService.getHiddenChatMarker(id))) continue;
           const chat = await services.agentChatService.getSessionSummary(id);
           if (chat) allChats.push(chat);
         }
@@ -873,7 +828,7 @@ export async function getSessionWithChatProjection(
   }
   const unprojected = async (): Promise<TerminalSessionDetail> => one({
     ...fallbackUnprojectedChatSession(session),
-    ...await hiddenChatMarkerWithoutSummary(services.agentChatService, sessionId, services.logger),
+    ...await readHiddenChatMarker(services.agentChatService, sessionId, services.logger),
   });
   try {
     const chat = await services.agentChatService?.getSessionSummary(sessionId);

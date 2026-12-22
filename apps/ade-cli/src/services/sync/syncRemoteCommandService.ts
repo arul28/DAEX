@@ -10,7 +10,7 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenChatMarker, hiddenChatMarkerWithoutSummary, hiddenOwnerMarker, listSessionsWithChatProjection, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
 import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -39,6 +39,7 @@ import { pickKeptLaneRestoreArgs } from "../../../../desktop/src/shared/cloudKep
 import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
 import type { AgentChatSetFallbackChainArgs } from "../../../../desktop/src/shared/chatFallbackChain";
 import { isCtoNotesFile } from "../../../../desktop/src/shared/types/cto";
+import { hiddenChatMarker } from "../../../../desktop/src/shared/types/sessions";
 import { parseGitHubIssueListState } from "../../../../desktop/src/shared/githubIssueList";
 import { normalizeGitHubPrListFilters } from "../../../../desktop/src/shared/githubPrSearch";
 import type { JiraIssueListState, LaneJiraIssue } from "../../../../desktop/src/shared/types/jira";
@@ -2921,7 +2922,7 @@ async function getRemoteWorkSession(
       // hydration fails during runtime restart/recovery.
     }
     if (!chat) {
-      enriched = { ...enriched, ...await hiddenChatMarkerWithoutSummary(args.agentChatService, enriched.id, args.logger) };
+      enriched = { ...enriched, ...await readHiddenChatMarker(args.agentChatService, enriched.id, args.logger) };
     } else if (enriched.status === "running") {
       enriched = projectChatOntoSession(enriched, chat);
       projected = true;

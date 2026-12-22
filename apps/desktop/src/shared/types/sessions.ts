@@ -710,6 +710,15 @@ export function isTerminalSessionDone(
     || row.status === "completed" || row.status === "failed" || row.status === "disposed";
 }
 
+/** Whose a hidden row is; see the same fields on `TerminalSessionSummary`. */
+export type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId">;
+
+/** The marker a chat gives its row (and its terminals' rows): null for a Work chat. */
+export function hiddenChatMarker(chat: HiddenChatMarker): HiddenChatMarker | null {
+  if (chat.identityKey) return { identityKey: chat.identityKey, ...(chat.botId ? { botId: chat.botId } : {}) };
+  return chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : null;
+}
+
 /**
  * A chat with a place of its own, never a Work row: a CTO's or scout's chat
  * (its own page) or a side chat (inside its main chat). Also a terminal one of
