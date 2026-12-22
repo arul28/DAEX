@@ -50,6 +50,8 @@ export type DiagnosticRemoteTargetHint = {
   remoteTargetId?: string | null;
   remoteMachineKey?: string | null;
   remoteProjectId?: string | null;
+  /** True when the caller explicitly scoped this report to this local machine only. */
+  localOnly?: boolean;
 };
 
 /** Privacy-safe detail about a remote/cloud machine (no names, hostnames, IPs, or raw paths). */
@@ -196,40 +198,6 @@ export function truncateDiagnosticReportBytes(
   return { report: `${slice.trimEnd()}${REMOTE_TRUNCATED_SUFFIX}`, truncated: true };
 }
 
-/**
- * Trims `report` so its JSON-serialized UTF-8 size (counting `\"`, `\\`, `\n`,
- * `\u001b`, etc.) is at most `maxJsonBytes`. Prevents JSONL-heavy embedded
- * remote reports from pushing the upload envelope over `MAX_DIAGNOSTIC_UPLOAD_BYTES`.
- */
-export function truncateDiagnosticReportJsonBytes(
-  report: string,
-  maxJsonBytes: number,
-): { report: string; truncated: boolean } {
-  const limit = Math.max(512, Math.floor(maxJsonBytes));
-  if (jsonEncodedUtf8ByteLength(report) <= limit) return { report, truncated: false };
-
-  let low = 0;
-  let high = report.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    const candidate = `${report.slice(0, mid).trimEnd()}${REMOTE_TRUNCATED_SUFFIX}`;
-    if (jsonEncodedUtf8ByteLength(candidate) <= limit) {
-      low = mid;
-    } else {
-      high = mid - 1;
-    }
-  }
-  let slice = report.slice(0, low);
-  // Avoid leaving an unmatched UTF-16 high surrogate at the cut boundary.
-  if (slice.length > 0) {
-    const lastCode = slice.charCodeAt(slice.length - 1);
-    if (lastCode >= 0xd800 && lastCode <= 0xdbff) slice = slice.slice(0, -1);
-  }
-  const lastNewline = slice.lastIndexOf("\n");
-  if (lastNewline > Math.floor(slice.length * 0.5)) slice = slice.slice(0, lastNewline);
-  return { report: `${slice.trimEnd()}${REMOTE_TRUNCATED_SUFFIX}`, truncated: true };
-}
-
 export function remoteDiagnosticsContextBlock(diag: DiagnosticRemoteDiagnostics | null | undefined): string | null {
   if (!diag || (diag.machines.length === 0 && !diag.liveStatus)) return null;
   const rows: string[] = [];
@@ -293,9 +261,32 @@ export function remoteLiveReportSection(
   };
 
   if (maxJsonBytes == null) return buildSection(trimmedBody, false);
-  const overheadBytes = jsonEncodedUtf8ByteLength(buildSection("", true));
-  const bodyBudget = maxJsonBytes - overheadBytes;
-  if (bodyBudget < 512) return null;
-  const trimmed = truncateDiagnosticReportJsonBytes(trimmedBody, bodyBudget);
-  return buildSection(trimmed.report, trimmed.truncated);
+  const fullSection = buildSection(trimmedBody, false);
+  if (jsonEncodedUtf8ByteLength(fullSection) <= maxJsonBytes) return fullSection;
+
+  // Binary-search directly over the complete fenced section so dynamic fence
+  // lengths (when the body contains long runs of backticks) are always bounded.
+  if (jsonEncodedUtf8ByteLength(buildSection(REMOTE_TRUNCATED_SUFFIX.trimStart(), true)) > maxJsonBytes) {
+    return null;
+  }
+  let low = 0;
+  let high = trimmedBody.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidateBody = `${trimmedBody.slice(0, mid).trimEnd()}${REMOTE_TRUNCATED_SUFFIX}`;
+    if (jsonEncodedUtf8ByteLength(buildSection(candidateBody, true)) <= maxJsonBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  let slice = trimmedBody.slice(0, low);
+  if (slice.length > 0) {
+    const lastCode = slice.charCodeAt(slice.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) slice = slice.slice(0, -1);
+  }
+  const lastNewline = slice.lastIndexOf("\n");
+  if (lastNewline > Math.floor(slice.length * 0.5)) slice = slice.slice(0, lastNewline);
+  const finalSection = buildSection(`${slice.trimEnd()}${REMOTE_TRUNCATED_SUFFIX}`, true);
+  return jsonEncodedUtf8ByteLength(finalSection) <= maxJsonBytes ? finalSection : null;
 }

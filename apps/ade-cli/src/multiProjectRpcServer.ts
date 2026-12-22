@@ -4117,11 +4117,14 @@ export function createMultiProjectRpcRequestHandler(
       const projectId = typeof params.projectId === "string" && params.projectId.trim()
         ? params.projectId.trim()
         : null;
-      const projectRoot = projectId ? projectRegistry.getFollowingMoves(projectId)?.rootPath ?? null : null;
+      const projectRecord = projectId ? projectRegistry.getFollowingMoves(projectId) : null;
+      const openBlocked = projectRecord ? scopeRegistry.isOpenBlocked(projectRecord.projectId) : false;
+      const projectRoot = projectRecord && !openBlocked ? projectRecord.rootPath : null;
       const { buildRemoteDiagnosticReportResponse } = await import("./commands/reportIssue");
       return await buildRemoteDiagnosticReportResponse({
         serverVersion: options.serverVersion,
         projectRoot,
+        skipProjectFallback: openBlocked,
         surface: params.surface,
         maxBytes: params.maxBytes,
       });

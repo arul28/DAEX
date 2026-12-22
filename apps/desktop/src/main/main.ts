@@ -5508,6 +5508,8 @@ app.whenReady().then(async () => {
     getAccessToken: () => accountAuthServiceForOwnerId
       ? getSignedInAccountAccessToken(accountAuthServiceForOwnerId)
       : Promise.resolve(null),
+    getAccountOwnerId: () => readAccountOwnerId(),
+    resolveUploadBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
     buildReport: async (request) => {
       const projectRoot = request.projectRoot?.trim() || null;
       const { collectDiagnosticReport } = await import("./services/diagnostics/diagnosticReportService");
@@ -5541,6 +5543,7 @@ app.whenReady().then(async () => {
           remoteTargetId: request.remoteTargetId ?? null,
           remoteMachineKey: request.remoteMachineKey ?? null,
           remoteProjectId: request.remoteProjectId ?? null,
+          ...(request.localOnly ? { localOnly: true } : {}),
         },
       );
       return { report: result.report, filePath: result.filePath, installId: result.installId, machineId: result.machineId };

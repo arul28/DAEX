@@ -231,6 +231,7 @@ export async function collectDiagnosticReport(
             remoteTargetId: request.remoteTargetId ?? null,
             remoteMachineKey: request.remoteMachineKey ?? null,
             remoteProjectId: request.remoteProjectId ?? null,
+            ...(request.localOnly ? { localOnly: true } : {}),
           }) ?? null,
           // Keep headroom above the collector's 7.5 s inner RPC deadline so a
           // slow remote brain degrades to `liveStatus = "timed_out"` instead of

@@ -71,6 +71,8 @@ export type ReportIssueOptions = {
   now?: () => Date;
   /** Tighter per-log caps when embedding this report inside another machine's report. */
   compact?: boolean;
+  /** Do not fall back to the most recent project on disk (e.g. when the requested project is open-blocked). */
+  skipProjectFallback?: boolean;
 };
 
 export type ReportIssueResult = {
@@ -254,6 +256,7 @@ export function buildCliDiagnosticReport(options: ReportIssueOptions = {}): Repo
     env,
     projectRoot: inputs.projectRoot,
     compact: options.compact === true,
+    skipProjectFallback: options.skipProjectFallback === true,
   });
   return finishCliDiagnosticReport(options, inputs, sources, {
     machineId: readMachineTelemetryId(sources.layout.adeDir),
@@ -277,6 +280,7 @@ export async function buildCliDiagnosticReportAsync(
       env,
       projectRoot: inputs.projectRoot,
       compact: options.compact === true,
+      skipProjectFallback: options.skipProjectFallback === true,
     }),
     loadMachineTelemetryId(resolveMachineAdeLayout(env).adeDir).catch(() => null),
   ]);
@@ -293,6 +297,7 @@ export async function buildCliDiagnosticReportAsync(
 export async function buildRemoteDiagnosticReportResponse(options: {
   serverVersion: string;
   projectRoot: string | null;
+  skipProjectFallback?: boolean;
   surface?: unknown;
   maxBytes?: unknown;
   now?: () => Date;
@@ -315,6 +320,7 @@ export async function buildRemoteDiagnosticReportResponse(options: {
     surface,
     projectRoot: options.projectRoot,
     compact: true,
+    skipProjectFallback: options.skipProjectFallback === true,
     now: () => at,
   });
   const trimmed = truncateDiagnosticReportBytes(built.report, maxBytes);

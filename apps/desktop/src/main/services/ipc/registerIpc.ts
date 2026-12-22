@@ -5876,10 +5876,14 @@ export function registerIpc({
     const windowBinding = getWindowSession ? getWindowSession(windowId)?.binding ?? null : null;
     const windowRemote = windowBinding?.kind === "remote" ? windowBinding : null;
     const remoteMachineKey = boundedRemoteToken(arg?.remoteMachineKey);
-    const remoteTargetId = boundedRemoteToken(arg?.remoteTargetId)
-      ?? (remoteMachineKey ? null : windowRemote?.targetId ?? null);
-    const remoteProjectId = boundedRemoteToken(arg?.remoteProjectId)
-      ?? (!remoteMachineKey && remoteTargetId === windowRemote?.targetId ? windowRemote?.projectId ?? null : null);
+    const explicitLocalOnly = arg?.localOnly === true || (arg?.remoteTargetId === null && !remoteMachineKey);
+    const remoteTargetId = explicitLocalOnly
+      ? null
+      : (boundedRemoteToken(arg?.remoteTargetId) ?? (remoteMachineKey ? null : windowRemote?.targetId ?? null));
+    const remoteProjectId = explicitLocalOnly
+      ? null
+      : (boundedRemoteToken(arg?.remoteProjectId)
+        ?? (!remoteMachineKey && remoteTargetId === windowRemote?.targetId ? windowRemote?.projectId ?? null : null));
     return {
       surface,
       headline: typeof arg?.headline === "string" ? arg.headline.slice(0, 300) : null,
@@ -5889,6 +5893,7 @@ export function registerIpc({
       remoteTargetId,
       remoteMachineKey,
       remoteProjectId,
+      ...(explicitLocalOnly ? { localOnly: true } : {}),
       extraNotes: rootWasRejected
         ? ["requested project root was not recognised; machine-level state only"]
         : undefined,
@@ -5926,6 +5931,7 @@ export function registerIpc({
         projectRoot: getCtx().project?.rootPath ?? null,
         remoteTargetId: windowRemote?.targetId ?? null,
         remoteProjectId: windowRemote?.projectId ?? null,
+        ...(!windowRemote ? { localOnly: true } : {}),
       });
     },
   );

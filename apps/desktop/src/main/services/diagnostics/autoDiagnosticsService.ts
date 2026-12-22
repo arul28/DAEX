@@ -118,6 +118,7 @@ export type PreparedSendAnswer = {
 type PreparedManualReport = {
   built: AutoDiagnosticsReport;
   context: ManualDiagnosticsContext;
+  ownerId: string | null;
   expiresAtMs: number;
 };
 
@@ -150,6 +151,10 @@ export type AutoDiagnosticsServiceDeps = {
    * back to anonymous if absent, slow, throwing, or rejected with 401.
    */
   getAccessToken?: () => Promise<string | null> | string | null;
+  /** Signed-in account owner id, used to invalidate prepared reports across account switches. */
+  getAccountOwnerId?: () => string | null;
+  /** Resolves the account directory base URL matching the active auth service (optional). */
+  resolveUploadBaseUrl?: () => string | null;
   /**
    * Test seams. `upload` is typed by what this service needs of an answer
    * rather than as `typeof uploadDiagnosticReport`, so a test can pass a plain
@@ -238,8 +243,18 @@ export function createAutoDiagnosticsService(
     options: { auto: boolean; failureCode: string },
   ): Promise<AutoDiagnosticsUploadResult> => {
     const token = await readBestEffortToken();
+    const overrideUrl = (() => {
+      try {
+        return deps.resolveUploadBaseUrl?.() ?? env.ADE_ACCOUNT_DIRECTORY_URL;
+      } catch (error) {
+        deps.logger?.warn?.("diagnostics.upload_base_url_failed", {
+          errorKind: error instanceof Error ? error.name : "unknown",
+        });
+        return env.ADE_ACCOUNT_DIRECTORY_URL;
+      }
+    })();
     return upload({
-      baseUrl: resolveDiagnosticsUploadBaseUrl(env.ADE_ACCOUNT_DIRECTORY_URL, env),
+      baseUrl: resolveDiagnosticsUploadBaseUrl(overrideUrl, env),
       report: built.report,
       ...(token ? { token } : {}),
       installId: built.installId === "unknown" ? null : built.installId,
@@ -358,7 +373,8 @@ export function createAutoDiagnosticsService(
       }
       const id = randomUUID();
       const expiresAtMs = now() + PREPARED_REPORT_TTL_MS;
-      prepared.set(id, { built, context: manualContext, expiresAtMs });
+      const ownerId = deps.getAccountOwnerId?.() ?? null;
+      prepared.set(id, { built, context: manualContext, ownerId, expiresAtMs });
       return {
         ok: true,
         id,
@@ -412,8 +428,12 @@ export function createAutoDiagnosticsService(
     const release = await acquire("manual");
     if (!release) return { result: { ok: false, reason: "failed" }, context };
     try {
-      // Cancel or a newer report may have dropped this one during the wait.
+      // Cancel, a newer report, or an account change during the wait invalidates this draft.
       if (prepared.get(id) !== entry) return { result: { ok: false, reason: "expired" }, context: null };
+      if (deps.getAccountOwnerId && deps.getAccountOwnerId() !== entry.ownerId) {
+        prepared.delete(id);
+        return { result: { ok: false, reason: "expired" }, context: null };
+      }
       const claim = claimManualDiagnosticsSend({
         filePath: deps.stateFilePath,
         source: "desktop",

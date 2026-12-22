@@ -749,6 +749,8 @@ export type MachineDiagnosticSourceOptions = {
   projectRoot?: string | null;
   /** Tighter per-log caps when embedding this machine's report inside another machine's report. */
   compact?: boolean;
+  /** Skip falling back to the most recently opened project on disk when `projectRoot` is null. */
+  skipProjectFallback?: boolean;
   /** Test seams; production reads the real machine. */
   homeDir?: string;
   platform?: NodeJS.Platform;
@@ -806,7 +808,7 @@ export function collectMachineDiagnosticSources(
   // — because a project that failed to open leaves its story there. But it can
   // only ever be a fallback: it requires SOME project to have been opened at
   // some point, and to guess the right one.
-  const fallbackProjectRoot = openProjectRoot
+  const fallbackProjectRoot = openProjectRoot || options.skipProjectFallback
     ? null
     : resolveMostRecentProjectRoot(layout.projectsPath);
   const projectRoot = openProjectRoot ?? fallbackProjectRoot;

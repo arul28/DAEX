@@ -224,6 +224,7 @@ export async function collectRemoteDiagnostics(
   deps: RemoteDiagnosticsCollectorDeps,
   hint: RemoteDiagnosticsTargetHint,
 ): Promise<DiagnosticRemoteDiagnostics | null> {
+  if (hint.localOnly === true) return null;
   const snapshot = deps.getSnapshot();
   const connections = snapshot?.connections ?? [];
   const cachedInstances = (deps.getCachedCloudInstances?.() ?? []).filter((inst) => inst.status !== "deleted");
@@ -304,13 +305,13 @@ export async function collectRemoteDiagnostics(
   const seenCloudIds = new Set<string>();
   const details: DiagnosticRemoteMachineDetail[] = [];
 
-  for (const conn of connections.slice(0, MAX_REMOTE_MACHINE_DETAILS)) {
+  const toConnectionDetail = (conn: RemoteRuntimeConnectionStatus): DiagnosticRemoteMachineDetail => {
     const cloud = matchCloudInstance(conn, byMachineKey, byInstanceId);
     if (cloud) seenCloudIds.add(cloud.id);
     const error = classifyDiagnosticRemoteError(conn.lastErrorInfo, conn.lastError);
     const errorCode = conn.lastErrorInfo?.failure ?? conn.lastErrorInfo?.kind ?? null;
     const latency = conn.route?.latencyMs ?? deps.getLinkRoundTripMs?.(conn.target.id) ?? null;
-    details.push({
+    return {
       targetHash: targetHashOfConnection(conn, cloud),
       isPrimary: primary?.target.id === conn.target.id,
       kind: kindOf(conn, cloud, deps.isKnownCloudMachineKey),
@@ -324,11 +325,33 @@ export async function collectRemoteDiagnostics(
       error,
       errorCode,
       cloud: cloudFactsOf(cloud),
-    });
-  }
+    };
+  };
 
   const requestedKey = hint.remoteMachineKey?.trim() || null;
   const requestedCloud = !primary && requestedKey ? byMachineKey.get(requestedKey) ?? null : null;
+
+  // Always reserve the first slot for the primary connection or explicitly
+  // requested cloud box so it is never truncated behind 20+ other targets.
+  if (primary) {
+    details.push(toConnectionDetail(primary));
+  } else if (requestedCloud) {
+    seenCloudIds.add(requestedCloud.id);
+    details.push({
+      targetHash: hashMachineId(requestedKey ?? requestedCloud.id),
+      isPrimary: true,
+      kind: isCloudMacId(requestedCloud.id) ? "cloud_mac" : "cloud_linux",
+      connectionState: "not_configured",
+      route: "none",
+      cloud: cloudFactsOf(requestedCloud),
+    });
+  }
+
+  for (const conn of connections) {
+    if (details.length >= MAX_REMOTE_MACHINE_DETAILS) break;
+    if (primary && conn.target.id === primary.target.id) continue;
+    details.push(toConnectionDetail(conn));
+  }
 
   // Also include cached cloud computers that don't currently have a saved target
   // entry (for example a newly launching or sleeping cloud box not yet paired here).
@@ -336,10 +359,9 @@ export async function collectRemoteDiagnostics(
     if (details.length >= MAX_REMOTE_MACHINE_DETAILS) break;
     if (seenCloudIds.has(inst.id)) continue;
     const key = inst.metadata?.[CLOUD_MACHINE_KEY_METADATA]?.trim() || null;
-    const isRequestedCloud = requestedCloud?.id === inst.id;
     details.push({
       targetHash: hashMachineId(key ?? inst.id),
-      isPrimary: isRequestedCloud || (!explicitRequested && !primary && details.length === 0),
+      isPrimary: !explicitRequested && !primary && details.length === 0,
       kind: isCloudMacId(inst.id) ? "cloud_mac" : "cloud_linux",
       connectionState: "not_configured",
       route: "none",

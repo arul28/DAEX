@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type MutableRefObject, type ReactNode } fr
 import { CaretRight, PaperPlaneTilt } from "@phosphor-icons/react";
 import { forwardSignalToSentry } from "../../../../shared/sentry/logBridge";
 import type { DiagnosticRemoteTargetHint } from "../../../../shared/remoteDiagnostics";
-import { useAppStore } from "../../../state/appStore";
+import { useAppStoreApi } from "../../../state/appStore";
 import {
   REPORT_ERROR_LABEL,
   reportControlTitle,
@@ -117,12 +117,13 @@ export function useNoticeFailure(notice: {
   // Read once, when the notice is first shown, and kept: the same error in
   // two projects is two failures (each has its own note and sent state), and
   // a toast that stays up after a project switch is still about the first.
+  const appStore = useAppStoreApi();
   const [shownInScope] = useState<{
     projectRoot: string | null;
     remoteTargetId: string | null;
     remoteProjectId: string | null;
   }>(() => {
-    const storeState = useAppStore.getState();
+    const storeState = appStore.getState();
     const binding = storeState.projectBinding;
     return binding?.kind === "remote"
       ? { projectRoot: null, remoteTargetId: binding.targetId, remoteProjectId: binding.projectId }
