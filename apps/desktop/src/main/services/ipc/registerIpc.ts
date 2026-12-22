@@ -1,4 +1,4 @@
-import { createProjectCopyService } from "../../../../../ade-cli/src/services/projects/projectCopyService";
+import { createProjectCopyService } from "../projects/projectCopyService";
 import { COPY_ACTIONS } from "../../../shared/projectCopyPlan";
 import { MAX_DICTATION_PREVIEW_SAMPLES } from "../../../shared/voiceCapture";
 import { checkPerson } from "../passwords/personCheck";

@@ -173,8 +173,8 @@ import {
   resolveProductAnalyticsEndpoint,
 } from "./services/analytics/productAnalyticsService";
 import { detectInstallSource } from "./services/analytics/installSource";
-import { createProjectCopyService } from "../../../ade-cli/src/services/projects/projectCopyService";
-import { getDefaultFolder } from "../../../ade-cli/src/services/projects/defaultProjectsFolder";
+import { createProjectCopyService } from "./services/projects/projectCopyService";
+import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { createSurveyService, defaultSurveyStateFile } from "./services/analytics/surveyService";
 import { cloudAccessDepsFor, cloudServerFor, DESKTOP_CLOUD_TOKEN_WAIT_MS } from "./services/adeCloud/cloudAccess";
 import { registerSurveyIpc } from "./services/analytics/registerSurveyIpc";

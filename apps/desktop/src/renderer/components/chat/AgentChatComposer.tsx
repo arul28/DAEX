@@ -292,6 +292,7 @@ import {
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ApplePlanComposer } from "./ApplePlanCard";
+import { PublishProjectCard } from "./PublishProjectCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "./ConnectionApprovalCard";
 import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard";
 import { agentCardForRequest, type AgentCardV1 } from "../../../shared/agentCard";
@@ -11351,6 +11352,22 @@ function AgentChatComposerImpl({
               chatProvider={sessionProvider}
               onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
               onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
+            />
+          );
+        }
+
+        if (askQuestionRequest && nativeCard?.kind === "project-publish") {
+          return (
+            <PublishProjectCard
+              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              request={askQuestionRequest}
+              card={nativeCard.card}
+              responding={approvalResponding ?? false}
+              error={pendingInputError ?? null}
+              chatProvider={sessionProvider}
+              onAnswer={(decision, answers, note) =>
+                onApproval(decision, note ?? null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)
+              }
             />
           );
         }
