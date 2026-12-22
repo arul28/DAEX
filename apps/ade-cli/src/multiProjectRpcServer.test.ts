@@ -603,68 +603,23 @@ describe("multi-project RPC server", () => {
     }
   });
 
-  it("rejects cto-only account actions for a session-bound caller under a cto runtime", async () => {
+  it.each([
+    ["for a session-bound caller under a cto runtime", "cto", { identity: { callerId: "chat-1", role: "cto", chatSessionId: "chat-1" } }],
+    ["when the caller sends no identity", undefined, {}],
+  ] as const)("rejects cto-only account actions %s", async (_name, defaultRole, params) => {
     const { registry } = createRegistry();
     const accountAuthService = makeAccountAuthServiceMock();
     const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
-    process.env.ADE_DEFAULT_ROLE = "cto";
+    restoreEnvVar("ADE_DEFAULT_ROLE", defaultRole);
     try {
       const handler = createMultiProjectRpcRequestHandler({
         serverVersion: "test",
         projectRegistry: registry,
         accountAuthService,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {
-          identity: {
-            callerId: "chat-1",
-            role: "cto",
-            chatSessionId: "chat-1",
-          },
-        },
-      });
+      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params });
       await expect(
-        handler({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "account.call",
-          params: { action: "getToken" },
-        }),
-      ).rejects.toThrow(/requires the cto role/);
-      expect(accountAuthService.getAccessToken).not.toHaveBeenCalled();
-      handler.dispose();
-    } finally {
-      restoreEnvVar("ADE_DEFAULT_ROLE", previousDefaultRole);
-    }
-  });
-
-  it("rejects cto-only account actions when the caller sends no identity", async () => {
-    const { registry } = createRegistry();
-    const accountAuthService = makeAccountAuthServiceMock();
-    const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
-    delete process.env.ADE_DEFAULT_ROLE;
-    try {
-      const handler = createMultiProjectRpcRequestHandler({
-        serverVersion: "test",
-        projectRegistry: registry,
-        accountAuthService,
-      });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {},
-      });
-      await expect(
-        handler({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "account.call",
-          params: { action: "getToken" },
-        }),
+        handler({ jsonrpc: "2.0", id: 2, method: "account.call", params: { action: "getToken" } }),
       ).rejects.toThrow(/requires the cto role/);
       expect(accountAuthService.getAccessToken).not.toHaveBeenCalled();
       handler.dispose();
@@ -1735,36 +1690,19 @@ describe("calls from another machine's agents", () => {
   it("routes history writes only from this desktop, even if a paired client claims its name", async () => {
     for (const [peerDeviceId, chatSessionId] of [[null, null], ["device-a", null], [null, "agent-1"]] as const) {
       const target = makeTarget({
-        peerDeviceId,
-        initialize: { clientName: DESKTOP_CLIENT_NAMES.local, identity: { role: "cto", chatSessionId } },
+        peerDeviceId, initialize: { clientName: DESKTOP_CLIENT_NAMES.local, identity: { role: "cto", chatSessionId } },
       });
-      const save = vi.fn(async () => ({ copied: 0, existing: 0 }));
-      target.runtime.agentChatService.importT3History = save;
-      const fork = vi.fn(async () => ({ kind: "shortened", kept: 1, total: 2 }));
-      target.runtime.agentChatService.forkT3History = fork;
-      try {
-        await target.init;
-        const attempt = target.handler({
-          jsonrpc: "2.0", id: 1, method: "desktop.importT3History",
-          params: { projectId: target.project.projectId, histories: [] },
+      await target.init;
+      for (const name of ["importT3History", "forkT3History"] as const) {
+        const run = target.runtime.agentChatService[name] = vi.fn(async () => name);
+        const call = target.handler({
+          jsonrpc: "2.0", id: 1, method: `desktop.${name}`, params: { projectId: target.project.projectId, histories: [], fork: {} },
         });
-        if (peerDeviceId || chatSessionId) {
-          await expect(attempt).rejects.toThrow(/local desktop/);
-          expect(save).not.toHaveBeenCalled();
-        } else {
-          await expect(attempt).resolves.toEqual({ copied: 0, existing: 0 });
-        }
-        const continuing = target.handler({
-          jsonrpc: "2.0", id: 2, method: "desktop.forkT3History",
-          params: { projectId: target.project.projectId, fork: { sourceId: "test" } },
-        });
-        if (peerDeviceId || chatSessionId) {
-          await expect(continuing).rejects.toThrow(/local desktop/);
-          expect(fork).not.toHaveBeenCalled();
-        } else {
-          await expect(continuing).resolves.toEqual({ kind: "shortened", kept: 1, total: 2 });
-        }
-      } finally { target.handler.dispose(); }
+        if (peerDeviceId || chatSessionId) await expect(call).rejects.toThrow(/local desktop/);
+        else await expect(call).resolves.toBe(name);
+        expect(run).toHaveBeenCalledTimes(peerDeviceId || chatSessionId ? 0 : 1);
+      }
+      target.handler.dispose();
     }
   });
 
