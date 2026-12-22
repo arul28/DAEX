@@ -926,6 +926,15 @@ export async function recordBootReport(
   dbHealthy: boolean;
   rollbackOutcome: CloudRollbackOutcome;
 }> {
+  if (computer.update_state === DEFERRED && options?.health?.dbHealthy === false && options.provider) {
+    // A start that skips updates booted the deferred image and its database won't open: the update is on again, so it rolls back below.
+    const resumed = await env.DB.prepare("update cloud_computers set update_state = 'updating', update_started_at = ? where instance_id = ? and update_state = ?")
+      .bind(now, computer.instance_id, DEFERRED).run();
+    if (resumed.meta.changes === 1) {
+      computer.update_state = "updating";
+      computer.update_started_at = now;
+    }
+  }
   await recordBootHealthMeta(env, computer.instance_id, computer.update_started_at, options?.health, now);
   const updating = computer.update_state === "updating";
   const rollingBack = computer.update_state === "failed" && computer.update_reason === "rollback" && computer.update_started_at != null;

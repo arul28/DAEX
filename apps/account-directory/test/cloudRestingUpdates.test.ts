@@ -80,6 +80,17 @@ describe("a wake update whose computer went to rest", () => {
     expect(await computer()).toMatchObject({ template_version: "ade@70", update_state: null });
   });
 
+  it("rolls back at once when another start boots the put-off image and its database won't open", async () => {
+    await wake(NOW);
+    await setStatus("sleeping", NOW + MINUTE, "user");
+    await tick(NOW + 21 * MINUTE);
+    await setStatus("running", NOW + 30 * MINUTE, "exec");
+    const report = await recordBootReport(env, await computer(), "1.2.3", NOW + 31 * MINUTE, { health: { dbHealthy: false }, provider });
+    expect(report.rollbackOutcome).toBe("rolled_back");
+    expect(updates).toEqual(["ade@70", "ade@60"]);
+    expect(await computer()).toMatchObject({ template_version: "ade@60", update_state: "failed", update_failed_template: "ade@70" });
+  });
+
   it("still rolls back, with an alert, when the retry never reports", async () => {
     await wake(NOW);
     await setStatus("sleeping", NOW + MINUTE, "user");

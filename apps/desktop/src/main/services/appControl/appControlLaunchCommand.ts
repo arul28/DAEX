@@ -148,9 +148,11 @@ function takeLeadingEnv(input: string): { env: Record<string, string>; rest: str
   return { env, rest };
 }
 
+const CMD_VARIABLE = /%[^%\s]+%/;
+
 /** Typed text only its shell can read: a variable or an escape. A package script's own text is not typed. */
 function usesShellExpansion(typed: string): boolean {
-  return /[$`]|%[^%\s]+%/.test(typed);
+  return /[$`]/.test(typed) || CMD_VARIABLE.test(typed);
 }
 
 type ElectronArgv = { env: Record<string, string>; launcher: string[]; appArgs: string[] };
@@ -229,12 +231,19 @@ function packageDirectory(prefix: string, fallbackCwd: string): string | null {
 type PackageScript = {
   packageDir: string;
   script: string;
-  /** It has a `pre` or `post` script (often the build), which only the package manager runs. */
-  hasHooks: boolean;
+  /**
+   * Only the package manager runs it as written: it has a `pre` or `post`
+   * script (often the build), or a `%VAR%` that cmd, npm's shell on Windows, expands.
+   */
+  needsManager: boolean;
 };
 
 /** Null when there is no such script, or when it takes the debug flags from DAEX itself. */
-function readPackageScript(parsed: PackageScriptCommand, fallbackCwd: string): PackageScript | null {
+function readPackageScript(
+  parsed: PackageScriptCommand,
+  fallbackCwd: string,
+  platform: NodeJS.Platform,
+): PackageScript | null {
   const packageDir = packageDirectory(parsed.prefix, fallbackCwd);
   if (!packageDir) return null;
   try {
@@ -243,8 +252,9 @@ function readPackageScript(parsed: PackageScriptCommand, fallbackCwd: string): P
     };
     const script = packageJson.scripts?.[parsed.script];
     if (typeof script !== "string" || commandForwardsAppControlDebug(script)) return null;
-    const hasHooks = ["pre", "post"].some((hook) => packageJson.scripts?.[`${hook}${parsed.script}`] != null);
-    return { packageDir, script, hasHooks };
+    const needsManager = ["pre", "post"].some((hook) => packageJson.scripts?.[`${hook}${parsed.script}`] != null)
+      || (platform === "win32" && CMD_VARIABLE.test(takeLeadingEnv(script).rest));
+    return { packageDir, script, needsManager };
   } catch {
     return null;
   }
@@ -256,10 +266,10 @@ export function resolvePackageScriptElectronLaunch(
   fallbackCwd: string,
   options: LaunchOptions = {},
 ): AppControlPackageLaunch | null {
-  const parsed = parsePackageScriptCommand(command);
-  const found = parsed && readPackageScript(parsed, fallbackCwd);
-  if (!found || found.hasHooks || usesShellExpansion(parsed.scriptArgs ?? "")) return null;
   const platform = options.platform ?? process.platform;
+  const parsed = parsePackageScriptCommand(command);
+  const found = parsed && readPackageScript(parsed, fallbackCwd, platform);
+  if (!found || found.needsManager || usesShellExpansion(parsed.scriptArgs ?? "")) return null;
   const electron = parseElectronArgv([found.script, parsed.scriptArgs].filter(Boolean).join(" "), platform);
   if (!electron) return null;
 
@@ -348,19 +358,19 @@ function rewriteParsedPackageScript(
   fallbackCwd: string,
   options: LaunchOptions,
 ): string | null {
-  const found = readPackageScript(parsed, fallbackCwd);
+  const platform = options.platform ?? process.platform;
+  const found = readPackageScript(parsed, fallbackCwd, platform);
   if (!found) return null;
-  const { packageDir, script, hasHooks } = found;
+  const { packageDir, script, needsManager } = found;
   const { prefix, scriptArgs } = parsed;
   const envPrefix = parsed.env.trim();
   const flaggedScript = insertDebugFlagsIntoDirectElectronCommand(script, debugFlags);
-  if ((hasHooks || scriptArgs != null && flaggedScript === script) && readsAddedSwitches(script)) {
+  if ((needsManager || scriptArgs != null && flaggedScript === script) && readsAddedSwitches(script)) {
     return [parsed.head, ...debugFlags.map(shellQuote), scriptArgs].filter(Boolean).join(" ");
   }
   if (flaggedScript === script) return null;
   // Added last: the script's own `&&` is rewritten below, one inside an argument is not.
   const withArgs = (line: string) => (scriptArgs ? `${line} ${scriptArgs}` : line);
-  const platform = options.platform ?? process.platform;
   // The package's own tools first, then the workspace root's Electron when it is installed there.
   const binDirs = [...new Set([path.join(packageDir, "node_modules", ".bin"), path.dirname(localElectronPath(packageDir, platform))])];
   if (platform === "win32") {

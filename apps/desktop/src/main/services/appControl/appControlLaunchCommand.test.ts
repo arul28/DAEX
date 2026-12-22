@@ -209,6 +209,7 @@ describe("appControlLaunchCommand", () => {
           built: "electron .",
           separated: "electron . -- --user-option",
           preseparated: "tsc",
+          profile: "node node_modules/electron/cli.js \"%APPDATA%/MyApp\"",
           pinned: "../runtime/node_modules/.bin/electron.cmd .",
         },
       }), "utf8");
@@ -238,7 +239,10 @@ describe("appControlLaunchCommand", () => {
       expect(rewrite("pnpm built --flag")).toBe(`pnpm built ${F} --flag`);
       // The script's own `--` would hide flags added to its end, so they go before the app path.
       expect(rewrite("npm run separated")).toBe(`${binPath} electron ${F} . -- --user-option`);
-      expect(resolvePackageScriptElectronLaunch("npm run built", DEBUG_FLAGS, projectRoot, { platform: "win32" })).toBeNull();
+      for (const script of ["built", "profile"]) {
+        expect(resolvePackageScriptElectronLaunch(`npm run ${script}`, DEBUG_FLAGS, projectRoot, { platform: "win32" })).toBeNull();
+        expect(rewritePackageScriptElectronLaunch(`npm run ${script}`, DEBUG_FLAGS, projectRoot, { platform: "win32" })).toBe(`npm run ${script} -- ${F}`);
+      }
       // Never null here: the caller would add its own `-- <flags>` to the command.
       expect(rewrite("npm run own -- --flag")).toBe("npm run own -- --flag");
       expect(rewrite("npm test -- electron")).toBe("npm test -- electron");
