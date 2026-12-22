@@ -11752,11 +11752,16 @@ final class SyncService: ObservableObject {
   /// same device-bound paired secret used by QR/PIN/SSH. Later direct reconnects
   /// use only that secret + DPoP key; relay reconnects also attach a fresh,
   /// in-memory account token so the host can re-check same-account access.
+  /// Set when `pairWithAccountMachine` exited solely because a newer connect
+  /// attempt superseded it (so callers do not open a PIN fallback sheet over it).
+  private(set) var lastAccountPairingWasSuperseded = false
+
   @discardableResult
   func pairWithAccountMachine(
     _ machine: AccountMachine,
     authorization: AccountPairingAuthorization
   ) async -> Bool {
+    lastAccountPairingWasSuperseded = false
     // A pairing binds to the device id: never make one with a provisional id.
     guard recheckProvisionalDeviceId() else {
       lastError = syncProvisionalDeviceIdMessage
@@ -12042,6 +12047,7 @@ final class SyncService: ObservableObject {
     } catch {
       if error is AccountPairingConnectionSupersededError
           || pairingGeneration.map({ !isCurrentConnectAttempt($0) }) == true {
+        lastAccountPairingWasSuperseded = true
         return false
       }
       let wasWakingMachine = connectAttemptIsWakingMachine
@@ -13607,7 +13613,10 @@ final class SyncService: ObservableObject {
       connectionState = .error
       setDomainStatus(SyncDomain.allCases, phase: .failed, error: friendlyMessage)
       ProductAnalytics.shared.capturePairingOutcome(lastPairingFailure?.analyticsOutcome ?? .failed)
-      if !syncConnectFailureIsUnreachableMachine(error) {
+      if !syncConnectFailureIsUnreachableMachine(error)
+        && !syncConnectFailureIsExplainedRefusal(error)
+        && !(error is SyncRelayAuthorizationRequirement)
+      {
         CrashReporting.capture(error, context: ["area": "pairing", "step": "relay_connect"])
       }
       ProductAnalytics.shared.captureError(.pairing)
@@ -18933,13 +18942,24 @@ final class SyncService: ObservableObject {
     return try await sendDecodableCommand(action: "work.resumeCliSession", args: args, as: StartCliSessionResult.self)
   }
 
+  #if DEBUG
+  private var previewExternalSessions: [ExternalSessionSummary]?
+
+  /// Fixture screens: the sessions of a connected host, with no machine behind it.
+  func seedPreviewExternalSessions(_ sessions: [ExternalSessionSummary]) {
+    previewExternalSessions = sessions
+    connectionState = .connected
+  }
+  #endif
+
   func listExternalSessions(
     providers: [String]? = nil,
     laneId: String? = nil,
     cwd: String? = nil,
     scope: String = "project",
     limit: Int? = nil,
-    sessionId: String? = nil
+    sessionId: String? = nil,
+    ranInTerminal: Bool = false
   ) async throws -> [ExternalSessionSummary] {
     var args: [String: Any] = ["scope": scope]
     if let providers, !providers.isEmpty {
@@ -18957,9 +18977,18 @@ final class SyncService: ObservableObject {
     if let sessionId, !sessionId.isEmpty {
       args["sessionId"] = sessionId
     }
+    if ranInTerminal { args["ranInTerminal"] = true }
+    #if DEBUG
+    if let previewExternalSessions {
+      return previewExternalSessions.filter { row in
+        (providers?.contains(row.provider) ?? true) && (!ranInTerminal || row.ranInTerminal != nil)
+      }
+    }
+    #endif
     let result = try await sendDecodableCommand(
       action: "work.listExternalSessions",
       args: args,
+      queueWhenOffline: false,
       as: ExternalSessionListResult.self
     )
     return result.sessions
@@ -18990,6 +19019,7 @@ final class SyncService: ObservableObject {
     return try await sendDecodableCommand(
       action: "work.getExternalSessionDetail",
       args: args,
+      queueWhenOffline: false,
       as: ExternalSessionDetail.self
     )
   }

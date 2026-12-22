@@ -163,7 +163,14 @@ function subtitle(option: ApplePlanCardOption): string {
   return text;
 }
 
+/** What a message to the chat asks for. With several apps in the repository, "this request" could be either one. */
+function optionsOf(card: ApplePlanCardMetadata, unnamed = "") {
+  return "the Apple " + card.intent + " options" + (card.appName ? " for the " + card.appName + " app" : unnamed);
+}
+
 function questionFor(card: ApplePlanCardMetadata) {
+  // An app's own name can hold a filtered word ("slot-machine"): never hide it.
+  if (card.appName) return card.question;
   // An older brain's simulator question, in the person's words.
   return card.question === "Where should I run the iPhone Simulator?"
     ? "Where should I open your app so you can try it?"
@@ -193,7 +200,7 @@ function RefreshPlan({ card, onDecline, responding }: {
         setState("failed");
         return;
       }
-      const text = "Please refresh the Apple " + card.intent + " options for this request. Show me the choices before continuing.";
+      const text = "Please refresh " + optionsOf(card, " for this request") + ". Show me the choices before continuing.";
       // A steer joins a running turn and starts one in an idle chat. A send
       // into a running turn is refused, and that refusal read as a stop.
       const steered = await withChatPin(pin, (target) => api.steer({ sessionId, text, sentByUser: true }, target));
@@ -447,8 +454,8 @@ export function ApplePlanComposer({
     <div className="ade-apple-plan-card" data-testid="apple-plan-card" role="region" aria-label={question}>
       <div className="ade-apple-plan-head">
         {scoutName ? <div className="ade-apple-plan-asker">{scoutName} is asking</div> : null}
-        {/* One line at any width, never under 14px: a card too narrow for the full
-            question at 14px shows the brain's shorter one instead. */}
+        {/* One line, never under 14px: a card too narrow for the full question at
+            14px shows the brain's shorter one instead. Only a long app name wraps. */}
         <h3 className="ade-apple-plan-question">
           <span className="ade-apple-plan-question-full" style={{ "--q-len": question.length } as CSSProperties}>{question}</span>
           {narrowQuestion ? (
@@ -613,7 +620,7 @@ function RememberedChoice({ card, logo }: { card: ApplePlanCardMetadata; logo: R
     if (!sessionId) return;
     setState("asking");
     try {
-      const text = "Show me the Apple " + card.intent + " options again so I can change my pick.";
+      const text = "Show me " + optionsOf(card) + " again so I can change my pick.";
       const steered = await withChatPin(pin, (target) => api.steer({ sessionId, text, sentByUser: true }, target));
       if (steered?.reason === "queue_full") throw new Error("queue_full");
       setState("sent");

@@ -112,6 +112,10 @@ export function openChipTarget(chip: Chip, context: ChipActionContext): void {
     return;
   }
   if (chip.kind === "ade_link") {
+    if (source.origin === "deeplink" && source.target.kind === "call") {
+      openAdeDeeplink(source.url);
+      return;
+    }
     showToast({
       title: `Made by a newer ${BRAND.NAME}`,
       message: `Update ${BRAND.NAME} to open this link here.`,

@@ -3106,11 +3106,25 @@ struct WorkSessionDestinationContent: View {
     .onAppear { syncDuoShellSidebar() }
     .onDisappear { DuoShellChrome.shared.setSidebarPreferredHidden(false) }
     .onChange(of: duoPaneOpen) { _, _ in syncDuoShellSidebar() }
-    // When unfolding from the compact cover screen onto a wide display, update
-    // any active LiveStage session for this chat with the newly available pane
-    // docking callback so Placement can offer "Beside/Above the chat".
+    // When unfolding from the compact cover screen onto a wide display (or
+    // when a stream opens while this wide chat is active), keep the LiveStage
+    // session's docking callback fresh so Placement always offers Beside/Above.
     .onChange(of: duoPane != nil, initial: true) { _, hasPane in
       if hasPane {
+        LiveStage.shared.updateSourceContext(
+          forChatSessionId: sessionId,
+          context: makeLiveStageSourceContext()
+        )
+      }
+    }
+    .onReceive(LiveStage.shared.$session) { active in
+      guard duoPane != nil,
+            let active,
+            active.chatSessionId == sessionId,
+            active.sourceContext?.onRequestDock == nil else { return }
+      // `@Published` emits in `willSet`; defer one MainActor hop so
+      // `LiveStage.shared.session` has committed `active` before updating it.
+      Task { @MainActor in
         LiveStage.shared.updateSourceContext(
           forChatSessionId: sessionId,
           context: makeLiveStageSourceContext()

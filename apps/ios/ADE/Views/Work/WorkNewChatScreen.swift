@@ -2301,23 +2301,29 @@ struct WorkNewChatScreen: View {
   /// existing worktree.
   @ViewBuilder
   private var sessionActionChips: some View {
-    if selectedMachineKey == nil, let lane = selectedConcreteLane {
+    if !isCloudSelected, let lane = selectedConcreteLane {
       let chipsDisabled = busy || shellLaunchBusy
       let shellQueued = queuedShellLaneIds.contains(lane.id)
       let shellDisabled = chipsDisabled || shellQueued
       HStack(spacing: 8) {
-        Button {
-          Task { await launchShell(in: lane) }
-        } label: {
-          shellSessionAffordance(isBusy: shellLaunchBusy, isQueued: shellQueued, disabled: shellDisabled)
+        // Another machine's shells do not start from the phone; its sessions
+        // can still be imported.
+        if selectedMachineKey == nil {
+          Button {
+            Task { await launchShell(in: lane) }
+          } label: {
+            shellSessionAffordance(isBusy: shellLaunchBusy, isQueued: shellQueued, disabled: shellDisabled)
+          }
+          .buttonStyle(.plain)
+          .disabled(shellDisabled)
         }
-        .buttonStyle(.plain)
-        .disabled(shellDisabled)
 
         NavigationLink {
           WorkImportSessionScreen(
             lane: lane,
-            lanes: visibleLanes,
+            lanes: selectedMachineKey == nil ? visibleLanes : lanes,
+            machineKey: selectedMachineKey,
+            machineLanes: visibleLanes,
             onCliImported: onCliStarted,
             onChatImported: onChatImported
           )

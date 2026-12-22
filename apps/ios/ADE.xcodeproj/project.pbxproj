@@ -344,6 +344,8 @@
 		E1000000000000000000FE01 /* LiveStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE01 /* LiveStage.swift */; };
 		E1000000000000000000FE03 /* MacDesktopViewerSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE03 /* MacDesktopViewerSupport.swift */; };
 		E1000000000000000000FE02 /* LiveStageChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE02 /* LiveStageChrome.swift */; };
+		E1000000000000000000FE04 /* LiveStageOrbMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE04 /* LiveStageOrbMenu.swift */; };
+		E1000000000000000000FE05 /* LiveStageGlassOrientation.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE05 /* LiveStageGlassOrientation.swift */; };
 		E1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift */; };
 		E10000000000000000000052 /* LaneDeeplinkHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000052 /* LaneDeeplinkHelpers.swift */; };
 		E10000000000000000000053 /* LaneDetailGitActionsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000053 /* LaneDetailGitActionsPane.swift */; };
@@ -1020,6 +1022,8 @@
 		D1000000000000000000FE01 /* LiveStage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveStage.swift; path = ADE/Views/Work/LiveStage.swift; sourceTree = "<group>"; };
 		D1000000000000000000FE03 /* MacDesktopViewerSupport.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopViewerSupport.swift; path = ADE/Views/Work/MacDesktopViewerSupport.swift; sourceTree = "<group>"; };
 		D1000000000000000000FE02 /* LiveStageChrome.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveStageChrome.swift; path = ADE/Views/Work/LiveStageChrome.swift; sourceTree = "<group>"; };
+		D1000000000000000000FE04 /* LiveStageOrbMenu.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveStageOrbMenu.swift; path = ADE/Views/Work/LiveStageOrbMenu.swift; sourceTree = "<group>"; };
+		D1000000000000000000FE05 /* LiveStageGlassOrientation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveStageGlassOrientation.swift; path = ADE/Views/Work/LiveStageGlassOrientation.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkQueuedSteerDetailSheet.swift; path = ADE/Views/Work/WorkQueuedSteerDetailSheet.swift; sourceTree = "<group>"; };
 		D10000000000000000000052 /* LaneDeeplinkHelpers.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneDeeplinkHelpers.swift; path = ADE/Views/Lanes/LaneDeeplinkHelpers.swift; sourceTree = "<group>"; };
 		D10000000000000000000053 /* LaneDetailGitActionsPane.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneDetailGitActionsPane.swift; path = ADE/Views/Lanes/LaneDetailGitActionsPane.swift; sourceTree = "<group>"; };
@@ -2068,6 +2072,8 @@
 				D1000000000000000000D407 /* WorkToolsPickerGrid.swift */,
 				D1000000000000000000FE03 /* MacDesktopViewerSupport.swift */,
 				D1000000000000000000FE02 /* LiveStageChrome.swift */,
+				D1000000000000000000FE04 /* LiveStageOrbMenu.swift */,
+				D1000000000000000000FE05 /* LiveStageGlassOrientation.swift */,
 				D1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift */,
 				D1000000000000000000002E /* WorkChatComposerAndInputViews.swift */,
 				D10000000000000000000F03 /* WorkDrafts.swift */,
@@ -3359,6 +3365,8 @@
 				E1000000000000000000FE01 /* LiveStage.swift in Sources */,
 				E1000000000000000000FE03 /* MacDesktopViewerSupport.swift in Sources */,
 				E1000000000000000000FE02 /* LiveStageChrome.swift in Sources */,
+				E1000000000000000000FE04 /* LiveStageOrbMenu.swift in Sources */,
+				E1000000000000000000FE05 /* LiveStageGlassOrientation.swift in Sources */,
 				E1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift in Sources */,
 				E10000000000000000000047 /* ADEInspectable.swift in Sources */,
 				E1000000000000000000002E /* WorkChatComposerAndInputViews.swift in Sources */,

@@ -21,6 +21,8 @@ ade://artifact/<artifact-id>                     # local proof/history artifact
 ade://repo/<owner>/<repo>/branch/<branch>        # cross-machine — find or offer-to-create lane
 ade://pr/<owner>/<repo>/<number>                 # PR detail view
 ade://linear-issue/<ADE-123>[?branch=<branch>]   # Linear handoff — opens the Linear pane
+daex://call/bot/<scout-id>                       # open Scout and start a live DAEX Voice call
+daex://call/session/<id>[?lane=<lane-uuid>]      # open chat and start a live DAEX Voice call
 
 https://ade-app.dev/open?type=lane&id=<uuid>
 https://ade-app.dev/open?type=session&id=<id>[&lane=<lane-uuid>]
@@ -30,6 +32,8 @@ https://ade-app.dev/open?type=artifact&id=<artifact-id>
 https://ade-app.dev/open?type=branch&repo=<owner/repo>&branch=<branch>[&pr=<n>]
 https://ade-app.dev/open?type=pr&repo=<owner/repo>&number=<n>
 https://ade-app.dev/open?type=linear-issue&issue=<ADE-123>[&branch=<branch>]
+https://ade-app.dev/open?type=call&bot=<scout-id>
+https://ade-app.dev/open?type=call&session=<id>[&lane=<lane-uuid>]
 ```
 
 The HTTPS form is the share-friendly variant (it gets a Vercel-rendered

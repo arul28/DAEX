@@ -77,8 +77,21 @@ export type SimHelperClient = SimHelperTransport & {
    * finger down for seconds: iOS read a long press, and a slow drag a tap.
    */
   sendGesture<T>(gesture: (send: SimHelperTransport["send"]) => Promise<T>): Promise<T>;
+  /**
+   * Write one command and forget it: no request id, no reply, no timeout, and
+   * no wait for a gesture in flight. For live input, where the next message
+   * replaces a lost one. False when no helper is there to read it; it never
+   * starts one.
+   */
+  post(payload: Record<string, unknown>): boolean;
   /** True once the child has spawned and announced `ready`. */
   isReady(): boolean;
+  /**
+   * Start the helper when needed and wait for its `ready` line, which carries
+   * the capabilities. Before that line `hasCapability` answers false for
+   * everything. Resolves false when no helper can start, or after `timeoutMs`.
+   */
+  waitUntilReady(timeoutMs?: number): Promise<boolean>;
   /** The running helper's pid, or null. */
   pid(): number | null;
   /** The protocol version the running helper announced, or null. */
@@ -112,6 +125,8 @@ const MAX_RESTART_ATTEMPTS = 3;
 const DEFAULT_RESTART_DELAY_MS = 500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const GRACEFUL_SHUTDOWN_MS = 500;
+/** A helper that has not said `ready` by now is treated as one with no capabilities. */
+const DEFAULT_READY_TIMEOUT_MS = 8_000;
 /** How long a helper must stay up before its restart budget is forgiven. */
 const STABLE_AFTER_MS = 30_000;
 
@@ -305,6 +320,11 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
   let stableTimer: NodeJS.Timeout | null = null;
   let disposed = false;
   let nextRequestId = 1;
+  /** Callers of `waitUntilReady`, answered by the `ready` line or by a helper that cannot start. */
+  const readyWaiters = new Set<(isReady: boolean) => void>();
+  const settleReadyWaiters = (isReady: boolean): void => {
+    for (const settle of [...readyWaiters]) settle(isReady);
+  };
   /**
    * The protocol a refused helper announced, and the binary it came from. A
    * helper that speaks another protocol is stopped at its `ready` line and not
@@ -364,6 +384,8 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       );
       helperPid = typeof parsed.pid === "number" ? parsed.pid : child?.pid ?? null;
       options.logger.info("sim_helper.ready", { pid: helperPid, protocol: helperProtocol });
+      // After the capabilities are read: a waiter asks for them next.
+      settleReadyWaiters(true);
       emit({ type, ...parsed });
       return;
     }
@@ -410,6 +432,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       stableTimer = null;
     }
     failPending(new SimHelperError(APPLE_HELPER_UNAVAILABLE_CODE, message));
+    settleReadyWaiters(false);
     if (active) stopChild(active);
   };
 
@@ -634,6 +657,39 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     });
   };
 
+  const post = (payload: Record<string, unknown>): boolean => {
+    const stdin = child?.stdin;
+    if (disposed || !stdin?.writable) return false;
+    try {
+      stdin.write(`${JSON.stringify(payload)}\n`);
+      return true;
+    } catch (error) {
+      options.logger.debug("sim_helper.post_failed", { error: error instanceof Error ? error.message : String(error) });
+      return false;
+    }
+  };
+
+  const waitUntilReady = (timeoutMs = DEFAULT_READY_TIMEOUT_MS): Promise<boolean> => {
+    if (ready) return Promise.resolve(true);
+    if (disposed || platform !== "darwin") return Promise.resolve(false);
+    ensureStarted();
+    // No child: the binary is missing or refused, so no `ready` line can come.
+    if (!child) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const settle = (isReady: boolean): void => {
+        clearTimeout(timer);
+        readyWaiters.delete(settle);
+        resolve(isReady);
+      };
+      const timer = setTimeout(() => {
+        options.logger.warn?.("sim_helper.ready_timeout", { timeoutMs });
+        settle(false);
+      }, timeoutMs);
+      timer.unref?.();
+      readyWaiters.add(settle);
+    });
+  };
+
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
@@ -651,6 +707,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     child = null;
     ready = false;
     failPending(new SimHelperError(APPLE_HELPER_UNAVAILABLE_CODE, "The simulator helper client has been disposed."));
+    settleReadyWaiters(false);
     if (!active) return;
     stopChild(active);
   };
@@ -676,6 +733,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     },
     send,
     sendGesture,
+    post,
     onEvent(listener) {
       listeners.add(listener);
       return () => {
@@ -683,6 +741,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       };
     },
     isReady: () => ready,
+    waitUntilReady,
     pid: () => helperPid,
     protocolVersion: () => helperProtocol,
     hasCapability: (name: string) => helperCapabilities.has(name),

@@ -25,7 +25,7 @@ export function VoiceSessionCard({ session }: { session: AgentChatVoiceSession }
   if (!facts.length && !session.error) facts.push("no requests");
 
   const title = session.fallbackFrom
-    ? `Voice call (${session.engine === "codex" ? "Codex fallback" : "DAEX fallback"})`
+    ? `Voice call (${session.engine === "codex" ? "ChatGPT backend" : "Gemini backend"})`
     : "Voice call";
 
   return (

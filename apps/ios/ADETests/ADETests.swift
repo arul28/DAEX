@@ -5166,6 +5166,9 @@ final class ADETests: XCTestCase {
     let remoteCommandDescriptorsKey = "ade.sync.remoteCommandDescriptors"
     UserDefaults.standard.removeObject(forKey: remoteCommandDescriptorsKey)
     defer { UserDefaults.standard.removeObject(forKey: remoteCommandDescriptorsKey) }
+    // The queue stays in the simulator between runs.
+    let pendingOperationsKey = "ade.sync.pendingOperations"
+    UserDefaults.standard.removeObject(forKey: pendingOperationsKey)
 
     let service = SyncService(database: makeDatabase(baseURL: makeTemporaryDirectory()))
     try service.applyHelloPayloadForTesting([

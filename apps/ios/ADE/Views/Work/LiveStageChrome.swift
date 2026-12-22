@@ -231,7 +231,7 @@ struct LiveStageMenuButton<Panel: View>: View {
           .accessibilityHidden(true)
         panel()
           .frame(
-            maxWidth: max(0, min(300, container.width - insets.leading - insets.trailing - 16)),
+            maxWidth: max(0, min(308, container.width - insets.leading - insets.trailing - 16)),
             maxHeight: max(180, container.height - insets.top - insets.bottom - 20)
           )
           .onGeometryChange(for: CGSize.self) { $0.size } action: { panelSize = $0 }
@@ -532,8 +532,8 @@ struct LiveStageMenuPanel<Content: View>: View {
       }
       .scrollBounceBehavior(.basedOnSize)
     }
-    .frame(maxWidth: 280)
-    .background(Color(white: 0.09).opacity(0.88), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .frame(maxWidth: 296)
+    .background(Color(white: 0.09).opacity(0.90), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     .overlay {
       RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -997,7 +997,7 @@ struct LiveStageTouch {
     model.beginControl()
     if model.mode == .controlling {
       menuOpen = false
-      flashHint("You have control. The orange button returns it.", haptic: nil)
+      flashHint("You have control. Tap the orange orb to stop.", haptic: nil)
     }
   }
 

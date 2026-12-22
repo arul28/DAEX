@@ -116,7 +116,7 @@ function readSteps<T>(file: string, read: (db: DatabaseSyncType) => T): T | unde
   if (!stat.isFile()) return undefined;
   let db: DatabaseSyncType | null = null;
   try {
-    db = openReadOnlyDatabase(file);
+    db = openReadOnlyDatabase(file, { leaveNoFiles: true });
     // The CLI is the writer; a read never waits long on its lock.
     db.exec("PRAGMA busy_timeout = 50");
     return hasTable(db, "steps") ? read(db) : undefined;

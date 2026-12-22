@@ -2320,6 +2320,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
   case applePlanPreview = "apple-plan-preview"
   case applePlanTest = "apple-plan-test"
+  case applePlanNamed = "apple-plan-named"
+  case applePlanNamedLong = "apple-plan-named-long"
   case applePlanMyIphone = "apple-plan-my-iphone"
   case applePlanShare = "apple-plan-share"
   case applePlanShip = "apple-plan-ship"
@@ -2334,6 +2336,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   case applePlanLink = "apple-plan-link"
   /// Side-by-side connected/reconnecting top nav pill + merged turn-error blocks.
   case turnErrorReconnecting = "turn-error-reconnecting"
+  /// Import session on a lane, and an ended shell that ran two agent sessions.
+  case importSession = "import-session"
+  case endedShellSessions = "ended-shell-sessions"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2777,6 +2782,10 @@ struct ADEPreviewScreenHost: View {
       NavigationStack { PersonalChatNewScreen() }
     case .draftSchedule:
       WorkDraftSchedulePreviewHost()
+    case .importSession:
+      WorkImportSessionPreviewHost(endedShell: false)
+    case .endedShellSessions:
+      WorkImportSessionPreviewHost(endedShell: true)
     case .handoffSheet:
       WorkCrossMachineHandoffSheet(
         target: WorkCrossMachineHandoffPreviewData.target,
@@ -2965,6 +2974,8 @@ struct ADEPreviewScreenHost: View {
       CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ended","device":"iphone","endReason":"idle","idleSeconds":300}"#)
     case .applePlanPreview: WorkApplePlanCardPreview(variant: "preview")
     case .applePlanTest: WorkApplePlanCardPreview(variant: "test")
+    case .applePlanNamed: WorkApplePlanCardPreview(variant: "named")
+    case .applePlanNamedLong: WorkApplePlanCardPreview(variant: "named-long")
     case .applePlanMyIphone: WorkApplePlanCardPreview(variant: "my-iphone")
     case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
     case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
@@ -3513,6 +3524,112 @@ private enum WorkModelPickerPreviewData {
       bound: false
     ),
   ]
+}
+
+/// Import session, or an ended shell, on made-up sessions with no machine behind them.
+private struct WorkImportSessionPreviewHost: View {
+  let endedShell: Bool
+  @EnvironmentObject private var syncService: SyncService
+  @State private var seeded = false
+
+  private static let lane = WorkPreviewData.iosSimLane
+  private static let now = Date().timeIntervalSince1970 * 1000
+
+  private static func session(
+    _ provider: String,
+    _ title: String,
+    minutesAgo: Double,
+    prompts: Int,
+    ranInTerminal: String? = nil,
+    importedBefore: Bool = false
+  ) -> ExternalSessionSummary {
+    var row = ExternalSessionSummary(
+      provider: provider,
+      id: "preview-\(provider)-\(Int(minutesAgo))",
+      cwd: lane.worktreePath,
+      title: title,
+      preview: title,
+      messages: [
+        ExternalSessionMessage(role: "user", text: title),
+        ExternalSessionMessage(role: "assistant", text: "Done. The tests pass."),
+      ],
+      updatedAt: now - minutesAgo * 60_000,
+      messageCount: prompts,
+      importedBefore: importedBefore,
+      capabilities: ExternalSessionCapabilities(resumeInPlace: true, fork: true, importToChat: true),
+      home: ExternalSessionHome(
+        kind: "lane",
+        laneId: lane.id,
+        laneName: lane.name,
+        branchRef: lane.branchRef,
+        color: lane.color,
+        laneType: lane.laneType,
+        atLaneRoot: true
+      ),
+      sizeBytes: 820_000
+    )
+    row.ranInTerminal = ranInTerminal
+    return row
+  }
+
+  private static let sessions = [
+    session("claude", "Fix the flaky checkout test", minutesAgo: 25, prompts: 2, ranInTerminal: "output"),
+    session("codex", "Add an order history page", minutesAgo: 60, prompts: 14, ranInTerminal: "time", importedBefore: true),
+    session("grok", "Find unused API routes", minutesAgo: 1_500, prompts: 3),
+    session("kimi", "Tidy the product card styles", minutesAgo: 1_620, prompts: 5),
+    session("qwen", "Draft the release notes", minutesAgo: 4_300, prompts: 4),
+  ]
+
+  private static let shell = TerminalSessionSummary(
+    id: "preview-ended-shell",
+    laneId: lane.id,
+    laneName: lane.name,
+    ptyId: nil,
+    tracked: true,
+    pinned: false,
+    manuallyNamed: false,
+    goal: nil,
+    toolType: "shell",
+    title: "Terminal",
+    status: "exited",
+    startedAt: WorkPreviewData.threeHoursAgo,
+    endedAt: WorkPreviewData.timestamp,
+    exitCode: 0,
+    transcriptPath: "",
+    headShaStart: nil,
+    headShaEnd: nil,
+    lastOutputPreview: nil,
+    summary: nil,
+    runtimeState: "exited",
+    resumeCommand: nil,
+    resumeMetadata: nil,
+    chatIdleSinceAt: nil
+  )
+
+  var body: some View {
+    NavigationStack {
+      if !seeded {
+        Color.clear
+      } else if endedShell {
+        TerminalSessionScreen(session: Self.shell, laneName: Self.lane.name)
+      } else {
+        WorkImportSessionScreen(
+          lane: Self.lane,
+          lanes: WorkPreviewData.rootLanes,
+          onCliImported: { _ in },
+          onChatImported: { _ in }
+        )
+      }
+    }
+    .onAppear {
+      syncService.seedPreviewExternalSessions(Self.sessions)
+      // Without the detail command the phone takes the host for an old one, and hides the ACP agents.
+      syncService.seedRemoteCommandActionsForPreview([
+        "work.listExternalSessions", "work.getExternalSessionDetail", "work.importExternalSession",
+      ])
+      seeded = true
+    }
+  }
 }
 
 /// Backdrop that opens `WorkQueuedSteerDetailSheet` on appear, so the fixture
