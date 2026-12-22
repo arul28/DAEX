@@ -2524,7 +2524,13 @@ Stable one moves to Beta on its next wake or idle check (`accountOnBeta`,
 Each brain start posts `POST /cloud/instances/:id/booted` directly via
 `cloudServerFor` (bypassing `/cloud/access` failure backoff) and retries
 failures on a dedicated exponential backoff timer starting at 5 s (capped at
-30 min); no report in 15 minutes rolls back once to `previous_template`. Automatic updates ride a free
+30 min); no report in 15 minutes rolls back once to `previous_template`. A wake update whose
+computer is put to sleep before it could report has not failed: it is put off
+(`update_state = 'deferred'`, shown to no client), and the next wake tries it
+again or any healthy boot settles it. It fails, with an alert, once the computer
+was awake 10 minutes with no report, came up and stopped by itself, or was
+updated on three wakes in a row with no report.
+Automatic updates ride a free
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as
 real use and stay awake after boot (`sleepWhenIdle: false`). Clients show
@@ -2923,7 +2929,7 @@ Opening, browsing, focusing, reading chats, opening a project, tapping Hub/Activ
 | `apps/account-directory/src/cloud/signIns.ts` (`handleGetSignIn`, `handleStartSignIn`) | Polling `GET /sign-ins/:jobId` vs `POST /sign-ins` | **Fixed:** `GET` poll never wakes sleeping/stopped boxes; `POST` explicitly starts (kept: `user_command`). |
 | `apps/account-directory/src/cloudWake.ts` (`runCloudWakes`), `apps/account-directory/src/index.ts` | Cron due timed wakes (`cloud_wakes`) | **Fixed:** Linux timed wakes skip already-running boxes and enforce `linuxTimedWakeCheck` (block, credits, awake cap, delete claim); legitimate scheduled runs kept (`agent_work`). |
 | `apps/account-directory/src/cloud/cron.ts` (`stopAll`) | Cron idle/plan sweep calling `PREPARE_STOP_COMMAND` | **Fixed:** re-checks live `provider.getInstance()` before `exec` so resting boxes are never woken to stop. |
-| `apps/account-directory/src/cloud/updates.ts` (`failUpdate`, `strandedWake`) | Update failure/rollback & stranded wake recovery | **Fixed:** `failUpdate` skips `updateInstance` on resting boxes; `strandedWake` checks block, hours/credits, and awake cap. |
+| `apps/account-directory/src/cloud/updates.ts` (`failUpdate`, `strandedWake`) | Update failure/rollback & stranded wake recovery | **Fixed:** `failUpdate` never wakes a resting box to roll it back: it puts the update off to the next wake, or fails it when the box had its chance to report; `strandedWake` checks block, hours/credits, and awake cap. |
 | `apps/account-directory/src/cloud/copies.ts`, `apps/account-directory/src/cloud/moves.ts` | Cleanup hold/pause removal on copy/move source | **Fixed:** `tryExecIfRunning` checks live provider status before `exec` so sleeping sources never wake. |
 | `apps/account-directory/src/cloud/prWakes.ts` (`markUnreadable`, ETag poll) | GitHub PR watch polling | **Fixed:** `markUnreadable` backs off hourly without calling `wakeOnce`; real GitHub changes kept (`agent_work`). |
 | `apps/account-directory/src/cloud/chatMessages.ts` (`parseRemoteWake`, `POST /messages`) | Queued chat sends & `/messages/wake` subagent/scout replies | **Fixed:** `parseRemoteWake` rejects `spawnKind !== "subagent"`, `routeQuietly: true`, and `notice === "awaiting_user"`. Real user sends (`user_message`) and waking subagent replies (`agent_work`) kept. |
