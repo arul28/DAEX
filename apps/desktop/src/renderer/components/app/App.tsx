@@ -2157,6 +2157,7 @@ function AppNavigationBridge() {
       if (target.laneId) params.set("laneId", target.laneId);
       if (target.event != null) params.set("event", String(target.event));
       if (target.offset != null) params.set("offset", String(target.offset));
+      if (target.startVoiceCall) params.set("call", "1");
       navigate(`/work${params.toString() ? `?${params.toString()}` : ""}`);
       return true;
     }

@@ -1163,6 +1163,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     laneFilter: string | null;
     sessionListOrganization: WorkSessionListOrganization | null;
     expandSectionId: string | null;
+    workViewMode?: "list" | null;
+    workFocusGrid?: false | null;
   } | null>(null);
 
   const projectViewState = useMemo(() => {
@@ -1175,6 +1177,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       laneFilter: deeplinkViewOverride.laneFilter ?? persisted.laneFilter,
       sessionListOrganization:
         deeplinkViewOverride.sessionListOrganization ?? persisted.sessionListOrganization,
+      workViewMode: deeplinkViewOverride.workViewMode ?? persisted.workViewMode,
+      workFocusGrid:
+        deeplinkViewOverride.workFocusGrid === false ? false : persisted.workFocusGrid,
       workCollapsedSectionIds: deeplinkViewOverride.expandSectionId
         ? [
           ...(persisted.workCollapsedSectionIds ?? []).filter(
@@ -2949,6 +2954,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const wantsCall = searchParams.get("call") === "1";
     if (wantsCall) {
       requestPendingVoiceCall({ kind: "session", sessionId: session.id });
+      // Transiently leave board mode and focus grid so the session's chat
+      // composer mounts and consumes the pending voice call without overwriting
+      // the user's persisted view preferences.
+      setDeeplinkViewOverride((prev) => ({
+        laneFilter: prev?.laneFilter ?? null,
+        sessionListOrganization: prev?.sessionListOrganization ?? null,
+        expandSectionId: prev?.expandSectionId ?? null,
+        workViewMode: "list",
+        workFocusGrid: false,
+      }));
     }
     selectLaneForActiveTab(session.id);
     focusSession(session.id);
@@ -2956,12 +2971,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const nextOpen = prev.openItemIds.includes(session.id)
         ? prev.openItemIds
         : [...prev.openItemIds, session.id];
-      const nextWorkViewMode = wantsCall ? "list" : prev.workViewMode;
       if (
         arraysEqual(prev.openItemIds, nextOpen)
         && prev.activeItemId === session.id
         && prev.selectedItemId === session.id
-        && prev.workViewMode === nextWorkViewMode
       ) {
         return prev;
       }
@@ -2970,7 +2983,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         openItemIds: nextOpen,
         activeItemId: session.id,
         selectedItemId: session.id,
-        ...(wantsCall ? { workViewMode: "list" as const } : {}),
       };
     });
   }, [focusSession, isWorkRoute, searchParams, selectLaneForActiveTab, sessionsById, setProjectViewState, stripUrlFilterParams]);

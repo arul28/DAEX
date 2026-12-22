@@ -226,28 +226,33 @@ export function VoiceConversationSection() {
   const web = isWebClientMode();
   const saved = useAppStore((s) => s.codexVoice);
   const projectRoot = useAppStore(selectActiveProjectRoot);
+  const projectBinding = useAppStore((s) => s.projectBinding);
+  const projectBindingKey = projectBinding?.key ?? null;
+  const projectBindingRef = useRef(projectBinding);
+  projectBindingRef.current = projectBinding;
   const preferences = web ? { ...saved, engine: "daex" as const } : saved;
   const update = useAppStore((s) => s.setCodexVoicePreferences);
   const daexStatus = useDaexVoiceStatus(true);
   const [aiStatus, setAiStatus] = useState<AiSettingsStatus | null>(() => (
-    web ? null : peekAiStatusCached(projectRoot)
+    web ? null : peekAiStatusCached(projectRoot, projectBinding)
   ));
 
   useEffect(() => {
     if (web) return;
     let disposed = false;
     let reqSeq = 0;
-    setAiStatus(peekAiStatusCached(projectRoot));
+    const pin = projectBindingRef.current;
+    setAiStatus(peekAiStatusCached(projectRoot, pin));
     const refresh = (revalidate = false) => {
       const seq = ++reqSeq;
-      void getAiStatusCached({ projectRoot, ...(revalidate ? { revalidate: true } : {}) }).then((next) => {
-        if (!disposed && seq === reqSeq) setAiStatus(peekAiStatusCached(projectRoot) ?? next);
+      void getAiStatusCached({ projectRoot, pin, ...(revalidate ? { revalidate: true } : {}) }).then((next) => {
+        if (!disposed && seq === reqSeq) setAiStatus(peekAiStatusCached(projectRoot, pin) ?? next);
       }).catch(() => undefined);
     };
     refresh(false);
     const onUpdated = (event: Event) => {
       if (!aiStatusRootMatches(aiStatusUpdatedRoot(event), projectRoot)) return;
-      const latest = peekAiStatusCached(projectRoot);
+      const latest = peekAiStatusCached(projectRoot, pin);
       if (latest && !disposed) {
         reqSeq += 1;
         setAiStatus(latest);
@@ -268,7 +273,7 @@ export function VoiceConversationSection() {
       window.removeEventListener(AI_STATUS_CACHE_INVALIDATED_EVENT, onInvalidated);
       window.removeEventListener("focus", onFocus);
     };
-  }, [projectRoot, web]);
+  }, [projectBindingKey, projectRoot, web]);
 
   const codexAccount = aiStatus?.providerConnections?.codex;
   const codexReady = Boolean(
