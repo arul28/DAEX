@@ -880,8 +880,15 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     for (const record of split.records) {
       if (record.type === VIDEO_RECORD_TYPE_CONFIG) {
         const parsedCodec = configRecordCodec(record);
+        const prevConfigCodec = stream.configCodec;
         stream.configRecord = record;
         stream.configCodec = parsedCodec;
+        if (parsedCodec && prevConfigCodec && parsedCodec !== prevConfigCodec) {
+          stream.keyframeRecord = null;
+        }
+        if (parsedCodec === "h264") {
+          stream.activeCodec = "h264";
+        }
         if (stream.downgradingToH264 && parsedCodec !== "hevc") {
           stream.downgradingToH264 = false;
         }
@@ -945,6 +952,14 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
    */
   const downgradeToH264IfNeeded = async (stream: LaneStream): Promise<void> => {
     if (disposed || !stream.upstream || stream.activeCodec !== "hevc" || desiredCodec(stream) === "hevc") return;
+    // `apple.streamTicket` may have already switched the helper to H.264 before
+    // this viewer's WebSocket attached; keep that fresh H.264 config so the
+    // joining viewer does not block waiting for a config that will not resend.
+    if (stream.configCodec === "h264" && stream.configRecord) {
+      stream.activeCodec = "h264";
+      stream.downgradingToH264 = false;
+      return;
+    }
     stream.activeCodec = "h264";
     stream.downgradingToH264 = true;
     stream.configRecord = null;

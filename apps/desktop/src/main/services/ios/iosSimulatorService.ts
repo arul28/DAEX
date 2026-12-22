@@ -3200,6 +3200,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       pointHeight: number | null;
       helperPid: number | null;
     } | null;
+    remoteStreamStartGeneration: number;
+    remoteStreamStopGeneration: number;
+    remoteStreamPendingStarts: number;
+    remoteStreamTargetUdid: string | null;
     streamRequestContext: Pick<IosSimulatorStreamStatus, "requestedBackend" | "fallbackReason" | "degradationReason">;
     hub: IosDeviceHub | null;
     cachedStatus: { value: IosSimulatorStatus; computedAt: number; inflight: Promise<IosSimulatorStatus> | null };
@@ -3228,6 +3232,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     activeLaunchId: null,
     streamStatus: emptyStreamStatus(),
     remoteStream: null,
+    remoteStreamStartGeneration: 0,
+    remoteStreamStopGeneration: 0,
+    remoteStreamPendingStarts: 0,
+    remoteStreamTargetUdid: null,
     streamRequestContext: { requestedBackend: null, fallbackReason: null, degradationReason: null },
     hub: null,
     deviceLifecycleQueue: Promise.resolve(),
@@ -3615,6 +3623,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    */
   const markStreamGone = (runtime: LaneRuntime): void => {
     if (runtime.laneId) localViewerLanes.delete(runtime.laneId);
+    runtime.remoteStreamStopGeneration += 1;
     runtime.remoteStream = null;
     const status = setStreamStopped(runtime, null);
     emit({ type: "stream-stopped", status });
@@ -7538,6 +7547,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   /** Stop only the isolated remote encoder. The Mac's own view keeps running. */
   const stopRemoteProfile = async (runtime: LaneRuntime): Promise<void> => {
+    runtime.remoteStreamStopGeneration += 1;
     if (!runtime.remoteStream) return;
     // Forgotten as the stop goes out, not when it is answered: a start in
     // between would get the address of the encoder that is ending.
@@ -7566,7 +7576,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       await stopRemoteProfile(runtime);
       return runtime.streamStatus;
     }
-    if (streamArgs.profile === "local" && hasIsolatedProfiles && runtime.remoteStream) {
+    if (streamArgs.profile === "local" && hasIsolatedProfiles && (runtime.remoteStream || runtime.remoteStreamPendingStarts > 0)) {
       return stopLocalProfile(runtime);
     }
     /*
@@ -7579,7 +7589,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (streamArgs.localViewer && runtime.laneId && runtime.streamStatus.running
       && remoteViewers?.watching(runtime.laneId)) {
       localViewerLanes.delete(runtime.laneId);
-      if (hasIsolatedProfiles && runtime.remoteStream) {
+      if (hasIsolatedProfiles && (runtime.remoteStream || runtime.remoteStreamPendingStarts > 0)) {
         // With isolated profiles, drop only the local encoder while remote keeps running.
         return stopLocalProfile(runtime);
       }
@@ -7599,6 +7609,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // Marked stopped as the stop goes out, not when it is answered: a start in
     // between joined the capture that was ending and got its dead address. The
     // helper takes commands in order, so that start opens a new capture.
+    // Invalidate any pending remote start BEFORE clearing `remoteStream`.
+    runtime.remoteStreamStopGeneration += 1;
     // Start the stop before clearing `remoteStream` so remote-only lanes still
     // resolve the active device UDID for `capture-stop`.
     const stopping = stopCapture(runtime);
@@ -7829,6 +7841,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         markStreamGone(runtime);
       }
       if (runtime.remoteStream?.deviceUdid === device.udid) {
+        runtime.remoteStreamStopGeneration += 1;
         runtime.remoteStream = null;
       }
       // Watching never boots. The owner's 2026-09-23 report: reopening the
@@ -7862,16 +7875,49 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return remoteStreamStatus(runtime, existingRemote);
       }
       if (existingRemote && existingRemote.deviceUdid !== device.udid) await stopRemoteProfile(runtime);
-      const payload = await helper().send({
-        type: "capture-start",
-        udid: device.udid,
-        fps: requestedFps,
-        scale,
-        profile: "remote",
-        codec: effectiveCodec,
-        ...(maxLongEdge != null ? { maxLongEdge } : {}),
-        ...(bitrateKbps != null ? { bitrateKbps } : {}),
-      });
+      runtime.remoteStreamStartGeneration += 1;
+      const startGeneration = runtime.remoteStreamStartGeneration;
+      const stopGeneration = runtime.remoteStreamStopGeneration;
+      runtime.remoteStreamTargetUdid = device.udid;
+      runtime.remoteStreamPendingStarts += 1;
+      const helperForStart = helper();
+      let payload: Record<string, unknown>;
+      try {
+        payload = await helperForStart.send({
+          type: "capture-start",
+          udid: device.udid,
+          fps: requestedFps,
+          scale,
+          profile: "remote",
+          codec: effectiveCodec,
+          ...(maxLongEdge != null ? { maxLongEdge } : {}),
+          ...(bitrateKbps != null ? { bitrateKbps } : {}),
+        });
+      } finally {
+        runtime.remoteStreamPendingStarts = Math.max(0, runtime.remoteStreamPendingStarts - 1);
+      }
+      const stopOrphanedRemote = async (): Promise<void> => {
+        if (!helperClient) return;
+        await helperClient.send({
+          type: "capture-stop",
+          udid: device.udid,
+          ...(helperClient.hasCapability?.("streamProfiles") ? { profile: "remote" } : {}),
+        }).catch((error: unknown) => {
+          args.logger.debug("apple.capture_stop_failed", {
+            udid: device.udid,
+            profile: "remote",
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      };
+      if (runtime.remoteStreamStopGeneration !== stopGeneration) {
+        // A stop ran while `capture-start` was in flight: tear down the orphaned
+        // remote capture if no newer start has replaced it, and never store its address.
+        if (runtime.remoteStreamStartGeneration === startGeneration) {
+          await stopOrphanedRemote();
+        }
+        throw new Error("The remote simulator stream was stopped before it finished starting.");
+      }
       const url = typeof payload.url === "string" ? payload.url : null;
       const token = typeof payload.token === "string" ? payload.token : null;
       if (!url || !token) {
@@ -7896,6 +7942,15 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         pointHeight,
         helperPid: helperClient?.pid() ?? null,
       };
+      if (runtime.remoteStreamStartGeneration !== startGeneration) {
+        // A newer remote start superseded this one. If it targeted another device,
+        // stop this orphaned device's remote capture; if it targeted the same device,
+        // leave the newer start's state intact.
+        if (runtime.remoteStreamTargetUdid !== device.udid) {
+          await stopOrphanedRemote();
+        }
+        return remoteStreamStatus(runtime, runtime.remoteStream ?? startedRemote);
+      }
       runtime.remoteStream = startedRemote;
       return remoteStreamStatus(runtime, startedRemote);
     }
