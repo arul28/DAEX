@@ -150,15 +150,22 @@ private final class WorkGitHubLinkController: UIHostingController<AnyView> {
 
 /// Fires when something moves the app to another place ("Open lane" in the
 /// sheet, a notification tap): a sheet above it then goes, so that place shows.
+/// An outside link to the chat that is already on screen moves nothing. It can
+/// arrive seconds after that chat shows, while the person already taps a link.
 @MainActor
 func workNavigationRequests(_ sync: SyncService) -> AnyPublisher<Void, Never> {
-  func asked<Request>(_ request: Published<Request?>.Publisher) -> AnyPublisher<Void, Never> {
-    request.dropFirst().filter { $0 != nil }.map { _ in () }.eraseToAnyPublisher()
+  func asked<Request>(
+    _ request: Published<Request?>.Publisher,
+    unless isHere: @escaping (Request) -> Bool = { _ in false }
+  ) -> AnyPublisher<Void, Never> {
+    request.dropFirst().compactMap { $0 }.filter { !isHere($0) }.map { _ in () }.eraseToAnyPublisher()
   }
   return Publishers.MergeMany([
     asked(sync.$requestedLaneNavigation),
     asked(sync.$requestedWorkLaneNavigation),
-    asked(sync.$requestedWorkSessionNavigation),
+    asked(sync.$requestedWorkSessionNavigation, unless: { [weak sync] request in
+      request.origin == .external && sync?.chatDestinationIsVisible(sessionId: request.sessionId) == true
+    }),
     asked(sync.$requestedFilesNavigation),
     asked(sync.$requestedPrNavigation),
     asked(sync.$requestedLinearIssueNavigation),
