@@ -246,8 +246,11 @@ sign-ins, settings a phone also shows. When in doubt, it applies.
    actions), in native controls, with short copy. A screen that works but
    hides what desktop shows is a Medium finding.
 
-`/test` Pass 5 owns the proof: it does not pass until each changed phone or
-web screen has a screenshot in the proof drawer.
+`/test` Pass 5 owns both the Xcode Mac build/test check (GitHub PR CI does not
+compile or test `apps/ios/`, so every `apps/ios/` edit must build on a Mac —
+locally or via `--machine` — plus run touched `ADETests` for non-UI logic) and
+the visual proof: it does not pass until each changed phone or web screen has a
+screenshot in the proof drawer.
 
 ---
 

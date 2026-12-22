@@ -232,6 +232,17 @@ only what needs their hands (a keypress no DAEX surface can make, such as a
 global shortcut on a Mac; a permission or password prompt; a clean-host
 install), as a short concrete list in the blocked summary.
 
+**iOS local-Mac validation gate.** `.github/workflows/ci.yml` does **not**
+compile, build, or run `ADETests` for `apps/ios/` (only `ios-testflight.yml`
+archives asynchronously after desktop betas). Never treat green GitHub PR CI as
+iOS verification. Whenever the branch diff touches `apps/ios/`, require a
+passing Xcode build on a Mac (locally or via `--machine` on an online Mac) plus
+touched `ADETests` for non-UI logic (`Models/`, `Services/`, sync, auth,
+decoding) and simulator screenshots for changed screens — bound to the exact
+pushed head (re-run if `/ship` mutates `apps/ios/`). If no Mac is available to
+compile/test `apps/ios/` edits, stop with `blocked` rather than landing
+uncompiled Swift.
+
 **Demo proof gate.** Before the merge, ask: would this change make a good
 demo? A new feature or a visible improvement someone would want to see in
 action does. A small bug fix, a refactor or an internal change does not. If
