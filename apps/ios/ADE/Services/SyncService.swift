@@ -432,6 +432,13 @@ func syncDatabaseRevisionFlushDelay(
   max(0, min(debounce, firstPendingAt + maxWait - now))
 }
 
+/// The project a model list is read in when it is not the open one: the Hub's
+/// composer picks a project without opening it.
+struct SyncCatalogProject: Equatable {
+  let id: String
+  let rootPath: String?
+}
+
 func isSyncRequestTimeoutError(_ error: Error) -> Bool {
   let nsError = error as NSError
   return nsError.domain == "ADE" && nsError.code == 23
@@ -20743,13 +20750,13 @@ final class SyncService: ObservableObject {
   }
 
   @MainActor
-  func cachedChatModelCatalog() -> AgentChatModelCatalog? {
+  func cachedChatModelCatalog(project: SyncCatalogProject? = nil) -> AgentChatModelCatalog? {
     // Scope the fallback lookup to the current host/project. `chatModelsCacheKey`
     // mixes host + project root into every key it writes, so returning the newest
     // entry from *any* cache row could leak a different host's catalog into the
     // active session. Match the key prefix instead and only consider entries that
     // belong to the same host/project scope.
-    let scopePrefix = chatModelsCacheKey(provider: "")
+    let scopePrefix = chatModelsCacheKey(provider: "", project: project)
     let scopedEntries = chatModelCatalogCache
       .filter { key, _ in
         // Strip the provider component from the stored key and compare scopes.
@@ -20780,14 +20787,16 @@ final class SyncService: ObservableObject {
   func getChatModelCatalog(
     mode: String = "refresh-stale",
     refreshProvider: String? = nil,
-    cursorSource: String? = nil
+    cursorSource: String? = nil,
+    project: SyncCatalogProject? = nil
   ) async throws -> AgentChatModelCatalog {
     let normalizedCursorSource = cursorSource?
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
     let cursorSourceKeySuffix = normalizedCursorSource.map { ":\($0)" } ?? ""
     let cacheKey = chatModelsCacheKey(
-      provider: "catalog:\(mode):\(refreshProvider ?? "")\(cursorSourceKeySuffix)"
+      provider: "catalog:\(mode):\(refreshProvider ?? "")\(cursorSourceKeySuffix)",
+      project: project
     )
     let now = Date()
 
@@ -20802,7 +20811,7 @@ final class SyncService: ObservableObject {
          now.timeIntervalSince(cached.fetchedAt) < chatModelsCacheTTL {
         return cached.catalog
       }
-      if let cached = cachedChatModelCatalog() {
+      if let cached = cachedChatModelCatalog(project: project) {
         return cached
       }
     }
@@ -20825,7 +20834,9 @@ final class SyncService: ObservableObject {
         args: args,
         disconnectOnTimeout: false,
         timeoutMessage: "Model catalog is still loading from the machine.",
-        timeoutNanoseconds: SyncRequestTimeout.modelCatalogTimeoutNanoseconds
+        timeoutNanoseconds: SyncRequestTimeout.modelCatalogTimeoutNanoseconds,
+        targetProjectId: project?.id,
+        targetProjectRootPath: project?.rootPath
       )
       return try self.decode(response, as: AgentChatModelCatalog.self)
     }
@@ -20838,7 +20849,8 @@ final class SyncService: ObservableObject {
       WorkModelMentionDirectory.shared.record(catalog: catalog)
       if mode == "force", let refreshProvider {
         let refreshStaleKey = chatModelsCacheKey(
-          provider: "catalog:refresh-stale:\(refreshProvider)\(cursorSourceKeySuffix)"
+          provider: "catalog:refresh-stale:\(refreshProvider)\(cursorSourceKeySuffix)",
+          project: project
         )
         chatModelCatalogCache[refreshStaleKey] = ChatModelCatalogCacheEntry(catalog: catalog, fetchedAt: now)
       }
@@ -20861,14 +20873,14 @@ final class SyncService: ObservableObject {
       if let cached = chatModelCatalogCache[cacheKey] {
         return cached.catalog
       }
-      if let cached = cachedChatModelCatalog() {
+      if let cached = cachedChatModelCatalog(project: project) {
         return cached
       }
       throw error
     }
   }
 
-  private func chatModelsCacheKey(provider: String) -> String {
+  private func chatModelsCacheKey(provider: String, project: SyncCatalogProject? = nil) -> String {
     let profile = activeHostProfile
     let hostKey = profile?.hostIdentity
       ?? profile?.lastHostDeviceId
@@ -20879,7 +20891,7 @@ final class SyncService: ObservableObject {
     return [
       provider.isEmpty ? "default" : provider,
       hostKey,
-      activeProjectRootPath ?? activeProjectId ?? "no-project",
+      project.map { $0.rootPath ?? $0.id } ?? activeProjectRootPath ?? activeProjectId ?? "no-project",
     ].joined(separator: "\u{1f}")
   }
 

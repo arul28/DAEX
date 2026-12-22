@@ -653,6 +653,9 @@ struct WorkNewChatScreen: View {
 
   let lanes: [LaneSummary]
   let preferredLaneId: String?
+  /// The opened page this is (`WorkNewChatRoute.id`), so a fold or an unfold
+  /// that builds it again keeps its picks.
+  let pageId: UUID?
   /// Project scope for the per-project Chat/CLI interface preference. Captured at
   /// construction (the screen is pushed for the active project) so it is stable
   /// while shown.
@@ -675,6 +678,8 @@ struct WorkNewChatScreen: View {
   @ObservedObject var cloudStore = AccountCloudStore.shared
   /// The machine the chat starts on. Nil = the primary (focused) machine.
   @State var selectedMachineKey: String?
+  /// This copy of the page looked for its picks (`WorkNewChatPoseCarry`).
+  @State private var poseCarryChecked = false
   /// Mac picked for a new cloud lane (`CloudComputerSegment`); Linux each time the screen opens.
   @State private var cloudMac = false
   /// The Linux size a new cloud lane asks for (`CloudComputerSegment`), Small each time the screen opens.
@@ -798,6 +803,7 @@ struct WorkNewChatScreen: View {
   init(
     lanes: [LaneSummary],
     preferredLaneId: String?,
+    pageId: UUID? = nil,
     activeProjectId: String?,
     activeProjectRootPath: String?,
     onStarted: @escaping @MainActor (AgentChatSessionSummary, String, Bool, String?, [AgentChatFileRef]) async -> Void,
@@ -810,6 +816,7 @@ struct WorkNewChatScreen: View {
   ) {
     self.lanes = lanes
     self.preferredLaneId = preferredLaneId
+    self.pageId = pageId
     self.activeProjectId = activeProjectId
     self.activeProjectRootPath = activeProjectRootPath
     self.onStarted = onStarted
@@ -1277,6 +1284,19 @@ struct WorkNewChatScreen: View {
           }
         }
       }
+    }
+    // First: the page a fold or an unfold just built again keeps its picks.
+    .onChange(of: poseCarry, initial: true) { _, next in
+      let carry = WorkNewChatPoseCarry.shared
+      if !poseCarryChecked {
+        poseCarryChecked = true
+        if let pageId, carry.pageId == pageId, let kept = carry.picks {
+          restore(kept)
+          return
+        }
+      }
+      carry.pageId = pageId
+      carry.picks = next
     }
     .onAppear {
       // A sign-in or key may have changed since the last read: DAEX Cloud's next load reads them again.
@@ -1810,13 +1830,56 @@ struct WorkNewChatScreen: View {
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
+  private var poseCarry: WorkNewChatPoseCarry.Picks {
+    WorkNewChatPoseCarry.Picks(
+      machineKey: selectedMachineKey,
+      laneId: selectedLaneId,
+      cloudMac: cloudMac,
+      cloudSizeId: cloudSizeId,
+      cloudSizePicked: cloudSizePicked,
+      cloudComputerMenuOpen: cloudComputerMenuOpen,
+      text: firstMessage.text,
+      issues: launchIssues,
+      modelPickedByPerson: modelPickedByPerson,
+      hostLaunchDefaultsChecked: hostLaunchDefaultsChecked,
+      fastModeAllowed: fastModeAllowed
+    )
+  }
+
+  /// Puts back what the page showed before the pose changed.
+  private func restore(_ kept: WorkNewChatPoseCarry.Picks) {
+    if kept.machineKey == ADECloudMachine.id {
+      selectMachine(workNewChatCloudOption())
+    } else if let key = kept.machineKey {
+      selectedMachineKey = key
+      Task { await loadRemoteLanes(keepSelection: true) }
+    } else {
+      selectedMachineKey = nil
+    }
+    if !kept.laneId.isEmpty { selectedLaneId = kept.laneId }
+    cloudMac = kept.cloudMac
+    cloudSizeId = kept.cloudSizeId
+    cloudSizePicked = kept.cloudSizePicked
+    cloudComputerMenuOpen = kept.cloudComputerMenuOpen
+    if firstMessage.text.isEmpty { firstMessage.text = kept.text }
+    launchIssues = kept.issues
+    // The computer's launch defaults never replace a model picked before.
+    modelPickedByPerson = kept.modelPickedByPerson
+    hostLaunchDefaultsChecked = kept.hostLaunchDefaultsChecked
+    fastModeAllowed = kept.fastModeAllowed
+  }
+
   /// A new machine: its lanes and accounts. A machine that is not connected is
   /// reconnected; its lanes load once it is live.
   private func selectMachine(_ option: WorkNewChatMachineOption) {
     // A send in flight has already read its machine, account and issues.
     guard !busy else { return }
     errorMessage = nil
-    guard option.machineKey != selectedMachineKey else { return }
+    guard option.machineKey != selectedMachineKey else {
+      // DAEX Cloud picked again: a new lane there, as the first pick gives.
+      if option.isCloud { selectedLaneId = workAutoCreateLaneSentinelId }
+      return
+    }
     selectedMachineKey = option.machineKey
     // The account id and issue links name things on the previous machine;
     // neither may ride along to the next launch.
@@ -2699,7 +2762,34 @@ private struct WorkNewChatTopBackButton: ViewModifier {
 }
 
 struct WorkNewChatRoute: Hashable {
+  /// One opened page, the same through every fold and unfold.
+  let id = UUID()
   let preferredLaneId: String?
+}
+
+/// The open new-chat page's picks. Each pose lays out its own copy of the page
+/// (a fold builds more than one), and a copy starts from these when they are
+/// its page's. A page opened anew starts fresh.
+@MainActor
+final class WorkNewChatPoseCarry {
+  static let shared = WorkNewChatPoseCarry()
+
+  struct Picks: Equatable {
+    var machineKey: String?
+    var laneId: String
+    var cloudMac: Bool
+    var cloudSizeId: String
+    var cloudSizePicked: Bool
+    var cloudComputerMenuOpen: Bool
+    var text: String
+    var issues: [WorkLaunchIssue]
+    var modelPickedByPerson: Bool
+    var hostLaunchDefaultsChecked: Bool
+    var fastModeAllowed: Bool
+  }
+
+  var pageId: UUID?
+  var picks: Picks?
 }
 
 /// A machine's Primary lane, else its first lane.

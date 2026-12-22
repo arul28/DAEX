@@ -354,6 +354,10 @@ struct HubInlineComposer: View {
         currentCodexFastMode: codexFastMode,
         cursorAvailabilityMode: sessionMode == .cli ? .cli : .chat,
         lanes: lanesForPickedProject.map { $0.asLaneSummary() },
+        // The Hub can have no open project: the models come from the picked one.
+        catalogProject: pickedMachineKey == nil
+          ? pickedProject.map { SyncCatalogProject(id: $0.id, rootPath: $0.rootPath) }
+          : nil,
         isBusy: false,
         currentCopilotContextTier: copilotContextTier,
         currentCopilotAutoTier: copilotAutoTier,
@@ -956,8 +960,19 @@ struct HubInlineComposer: View {
     return pickedProject.flatMap { syncService.accountProject(forCheckout: $0, onMachine: pickedMachineKey) }
   }
 
-  private func pick(_ copy: HubComposerCopy) {
-    guard !isPicked(copy) else { return }
+  private func pick(_ picked: HubComposerCopy) {
+    var copy = picked
+    // DAEX Cloud as the computer means a new lane there. Its one chip can
+    // stand for a linked cloud computer, which only has its own lane.
+    if picked.isCloud, let accountCopy = composerEntries
+      .first(where: { $0.copies.contains(picked) })?
+      .copies.first(where: { $0.machineKey == ADECloudMachine.id }) {
+      copy = accountCopy
+    }
+    guard !isPicked(copy) else {
+      if pickedAccountCloud { selectedLaneId = workAutoCreateLaneSentinelId }
+      return
+    }
     pickedMachineKey = copy.machineKey
     pickedProjectId = copy.project.id
     // Switching projects resets only that project's lane selection.
@@ -1570,8 +1585,10 @@ struct HubInlineComposer: View {
   }
 
   /// Primary lane for a project (or its first lane); falls back to the
-  /// auto-create sentinel when the project has no synced lanes yet.
+  /// auto-create sentinel when the project has no synced lanes yet. DAEX
+  /// Cloud always starts a new lane: its lanes belong to other work.
   private func defaultLaneId(forProjectId id: String) -> String {
+    if pickedAccountCloud { return workAutoCreateLaneSentinelId }
     let lanes = lanes(forProjectId: id)
     if let primary = lanes.first(where: { ($0.laneType ?? "") == "primary" }) {
       return primary.id
@@ -1579,7 +1596,6 @@ struct HubInlineComposer: View {
     if let first = lanes.first {
       return first.id
     }
-    if pickedAccountCloud { return workAutoCreateLaneSentinelId }
     return pickedMachineIsCloud ? "" : workAutoCreateLaneSentinelId
   }
 

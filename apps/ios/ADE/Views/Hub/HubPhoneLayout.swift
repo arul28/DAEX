@@ -19,6 +19,12 @@ struct HubPhoneLayout<Title: View, FilterBar: View, Roster: View, Composer: View
   @State private var statusBand: CGSize?
   /// The software keyboard is up.
   @State private var keyboardUp = false
+  /// What the display leaves for the column (above the keyboard while it is
+  /// up), and the last laid out height of each fixed row in it.
+  @State private var columnHeight: CGFloat = 0
+  @State private var headerHeight: CGFloat = 0
+  @State private var filterHeight: CGFloat = 0
+  @State private var composerHeight: CGFloat = 0
   @Environment(\.verticalSizeClass) private var verticalSizeClass
 
   /// A short screen (held sideways, as the Duo's tent pose holds the outer
@@ -28,17 +34,33 @@ struct HubPhoneLayout<Title: View, FilterBar: View, Roster: View, Composer: View
     composerExpanded && keyboardUp && verticalSizeClass == .compact
   }
 
+  /// With the keyboard up the composer comes first: a row over the dimmed
+  /// list shows only while it fits. The Duo's outer display is too short for
+  /// the header, the filters and a composer with a DAEX Cloud computer; the
+  /// column then ran under the keyboard and hid Send.
+  private var roomOverComposer: CGFloat {
+    composerExpanded && keyboardUp && columnHeight > 0 ? columnHeight - composerHeight : .infinity
+  }
+
+  private var showsHeader: Bool { !composerOnly && roomOverComposer >= headerHeight }
+  private var showsFilterBar: Bool { !composerOnly && roomOverComposer >= headerHeight + filterHeight }
+
   var body: some View {
     VStack(spacing: 0) {
-      if !composerOnly {
-        header
-        filterBar()
+      if showsHeader {
+        header.hubReadsHeight($headerHeight)
+      }
+      if showsFilterBar {
+        filterBar().hubReadsHeight($filterHeight)
       }
       roster()
         .frame(maxHeight: .infinity)
         // The list ends at the composer's top, never behind it. It fades
         // there, inside its own padding: a clip cut the tiles in a line.
         .hubFadedListEdges(top: 8, bottom: fadesBottom ? 16 : 0)
+        // Too little room for the header leaves a strip of the list beside the
+        // clock: cut tiles nobody can read or tap.
+        .opacity(roomOverComposer >= headerHeight ? 1 : 0)
         // While the composer is expanded, a dim scrim covers the list: it
         // swallows taps and drags (no accidental row opens), and any touch on
         // it collapses the composer.
@@ -56,7 +78,15 @@ struct HubPhoneLayout<Title: View, FilterBar: View, Roster: View, Composer: View
           }
         }
       HubComposerClearsCorner(content: composer)
+        .padding(.bottom, composerExpanded && keyboardUp ? 6 : 0)
+        .hubReadsHeight($composerHeight)
     }
+    // Never taller than the display. Without the header, what does not fit (a
+    // long draft) leaves at the top, so the box and Send stay above the
+    // keyboard. The header holds the top while it shows: pushed off the top,
+    // its status bar clearance grows without end.
+    .frame(minHeight: 0, maxHeight: .infinity, alignment: showsHeader ? .top : .bottom)
+    .hubReadsHeight($columnHeight)
     .hubComposerAtScreenBottom()
     .hubReadsSoftwareKeyboard($keyboardUp)
     .onGeometryChange(for: HubStatusBandGeometry.self) { proxy in
@@ -115,6 +145,13 @@ private struct HubStatusBandGeometry: Equatable {
 }
 
 extension View {
+  /// Keeps `height` at the view's laid out height.
+  fileprivate func hubReadsHeight(_ height: Binding<CGFloat>) -> some View {
+    onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { next in
+      if abs(next - height.wrappedValue) > 0.5 { height.wrappedValue = next }
+    }
+  }
+
   /// Fades a list out at its edges. Give each edge no more than the list's
   /// own padding there, so a list at rest shows its end rows in full.
   func hubFadedListEdges(top: CGFloat, bottom: CGFloat) -> some View {

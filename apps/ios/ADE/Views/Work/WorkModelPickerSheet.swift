@@ -81,6 +81,8 @@ struct WorkModelPickerSheet: View {
   /// connection; another machine's host reads that machine's models (the
   /// CTO's home); `.unreachable` lists none rather than the primary's.
   let catalogMachine: WorkFreeModelsMachine
+  /// The primary's project the models are read in; nil = the open project.
+  let catalogProject: SyncCatalogProject?
   /// The chat reports to its parent (`workChatReportsToParent`), so it never
   /// runs an ADE Free Model: their rows stay listed, greyed with the lock and
   /// the reason, and a tap only says why.
@@ -103,6 +105,7 @@ struct WorkModelPickerSheet: View {
     commandScope: WorkModelPickerScope = .project,
     personalMachineKey: String? = nil,
     harnessPresets: [SyncMachineInventoryPreset] = [],
+    catalogProject: SyncCatalogProject? = nil,
     isBusy: Bool,
     modelFilter: ((WorkModelOption) -> Bool)? = nil,
     runtimeProviderLock: String? = nil,
@@ -122,6 +125,7 @@ struct WorkModelPickerSheet: View {
     self.cloudCatalog = cloudCatalog
     self.freeModelsMachine = freeModelsMachine
     self.catalogMachine = catalogMachine
+    self.catalogProject = catalogProject
     self.adeFreeModelsBlockedInChat = adeFreeModelsBlockedInChat
     self.currentModelId = currentModelId
     self.currentProvider = currentProvider
@@ -178,8 +182,8 @@ struct WorkModelPickerSheet: View {
   @State private var isLoadingCatalog = false
   /// Why ADE Cloud's model list didn't load (the account server failed).
   @State private var cloudCatalogError: String?
-  /// Why another machine's model list didn't load (`catalogMachine`): shown
-  /// with a retry instead of the "connect a provider" empty state.
+  /// Why the computer's model list didn't load: shown with a retry instead
+  /// of an empty page that reads as "no favorites" or "connect a provider".
   @State private var machineCatalogError: String?
   /// The `catalogMachineKey` whose models the page lists.
   @State private var loadedCatalogMachineKey: String?
@@ -245,6 +249,7 @@ struct WorkModelPickerSheet: View {
   @MainActor
   private func setHostGroups(_ groups: [WorkModelCatalogGroup]) {
     rawCatalogGroups = groups
+    machineCatalogError = nil
     rescopeCatalog()
   }
 
@@ -459,12 +464,12 @@ struct WorkModelPickerSheet: View {
     NavigationStack {
       VStack(spacing: 0) {
         topControlBar
-        if isLoadingCatalog && catalog.isEmpty && !customHarnessesAvailable {
+        if isCatalogPending && !worksWithoutCatalog {
           loadingState
         } else if let cloudCatalogError, catalog.isEmpty {
           cloudCatalogErrorState(cloudCatalogError)
-        } else if let machineCatalogError, catalog.isEmpty {
-          catalogErrorState(title: "Couldn't load that computer's models.", message: machineCatalogError)
+        } else if let machineCatalogError, catalog.isEmpty, !worksWithoutCatalog {
+          machineCatalogErrorState(machineCatalogError)
         } else if catalog.isEmpty && !customHarnessesAvailable && !showsFreeEntry {
           catalogEmptyState
         } else {
@@ -487,6 +492,10 @@ struct WorkModelPickerSheet: View {
             Divider().overlay(ADEKit.rule)
             if effectiveSelection == .custom {
               customHarnessPane
+            } else if isCatalogPending, listsMainCatalog {
+              loadingState
+            } else if let machineCatalogError, catalog.isEmpty, listsMainCatalog {
+              machineCatalogErrorState(machineCatalogError)
             } else {
               ModelPickerContentPane(
                 selection: effectiveSelection,
@@ -583,6 +592,11 @@ struct WorkModelPickerSheet: View {
     // The scoped catalog is cached, so a change to either scoping input must
     // re-scope it. Both are `let`s the parent can replace while this `@State`
     // survives, so neither can be assumed constant for the sheet's lifetime.
+    // The computer is back: read its models without a tap on Retry.
+    .onChange(of: syncService.connectionState == .connected) { _, connected in
+      guard connected, machineCatalogError != nil, catalog.isEmpty else { return }
+      Task { await retryCatalog() }
+    }
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
     // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
@@ -693,9 +707,27 @@ struct WorkModelPickerSheet: View {
     }
   }
 
+  /// No list to show yet, and nothing has said why.
+  private var isCatalogPending: Bool {
+    catalog.isEmpty && (isLoadingCatalog || (rawCatalogGroups == nil && machineCatalogError == nil && cloudCatalogError == nil))
+  }
+
+  /// The rail has a page of its own while the computer's list is missing.
+  private var worksWithoutCatalog: Bool {
+    customHarnessesAvailable || !scopedFreeGroups.isEmpty
+  }
+
+  /// The page draws from the computer's list, so it is empty without one.
+  private var listsMainCatalog: Bool {
+    if isSearching { return scoped.models.isEmpty }
+    return effectiveSelection != .free
+  }
+
   private func pickInitialSelectionIfNeeded() {
     guard hasCatalog, !didPickInitialSelection else { return }
     didPickInitialSelection = true
+    // A page picked while the list loaded stays.
+    guard !userPickedRail else { return }
     // Favorites and Recents are empty for a person with nothing signed in.
     if freeStatus?.nothingSignedIn == true, showsFreeEntry {
       selection = .free
@@ -859,6 +891,7 @@ struct WorkModelPickerSheet: View {
     let model = selectedModel
     ModelPickerCurrentModelBar(
       model: model,
+      fallbackName: workKnownModelDisplayName(selectedModelId) ?? workPrettyModelNameFromId(selectedModelId),
       provider: model.map(runtimeProvider(for:)) ?? selectedRuntimeProvider,
       reasoningEffort: selectedReasoningEffort,
       fastModeEnabled: selectedCodexFastMode,
@@ -879,11 +912,15 @@ struct WorkModelPickerSheet: View {
     catalogErrorState(title: "Couldn't load \(Brand.cloudName)'s models.", message: message)
   }
 
+  private func machineCatalogErrorState(_ message: String) -> some View {
+    catalogErrorState(title: "Couldn't load that computer's models.", message: message)
+  }
+
   private func catalogErrorState(title: String, message: String) -> some View {
     ScrollView {
       ADEEmptyStateView(symbol: "exclamationmark.icloud", title: title, message: message, tint: ADEColor.warning) {
         Button("Retry") {
-          Task { await loadLiveCatalog() }
+          Task { await retryCatalog() }
         }
         .buttonStyle(ADEKitButtonStyle())
       }
@@ -996,6 +1033,13 @@ struct WorkModelPickerSheet: View {
   // MARK: Behavior
 
   @MainActor
+  private func retryCatalog() async {
+    guard !isLoadingCatalog else { return }
+    await loadLiveCatalog()
+    pickInitialSelectionIfNeeded()
+  }
+
+  @MainActor
   private func loadLiveCatalog() async {
     if var cloudCatalog {
       if cloudCatalog.providers.isEmpty {
@@ -1018,18 +1062,25 @@ struct WorkModelPickerSheet: View {
     isLoadingCatalog = true
     defer { isLoadingCatalog = false }
 
-    if commandScope == .project, !catalogOffPrimary, rawCatalogGroups == nil, let cached = syncService.cachedChatModelCatalog() {
+    if commandScope == .project, !catalogOffPrimary, rawCatalogGroups == nil, let cached = syncService.cachedChatModelCatalog(project: catalogProject) {
       apply(hostCatalog: cached)
     }
 
     machineCatalogError = nil
     do {
-      let hostCatalog = try await modelCatalog(mode: "cached")
+      let hostCatalog: AgentChatModelCatalog
+      do {
+        hostCatalog = try await modelCatalog(mode: "cached")
+      } catch where isSyncRequestTimeoutError(error) && !Task.isCancelled {
+        // A computer still opening the project answers the second read.
+        hostCatalog = try await modelCatalog(mode: "cached")
+      }
       guard !Task.isCancelled else { return }
       apply(hostCatalog: hostCatalog)
     } catch {
       guard !Task.isCancelled else { return }
-      if catalogOffPrimary { machineCatalogError = error.localizedDescription }
+      CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": String(describing: error)])
+      machineCatalogError = error.localizedDescription
     }
   }
 
@@ -1139,6 +1190,7 @@ struct WorkModelPickerSheet: View {
       currentModelId: currentModelId,
       currentProvider: currentProvider
     ))
+    pickInitialSelectionIfNeeded()
   }
 
   private func modelCatalog(
@@ -1166,7 +1218,8 @@ struct WorkModelPickerSheet: View {
     return try await syncService.getChatModelCatalog(
       mode: mode,
       refreshProvider: refreshProvider,
-      cursorSource: cursorSource
+      cursorSource: cursorSource,
+      project: catalogProject
     )
   }
 
@@ -1934,7 +1987,7 @@ struct ModelPickerContentPane: View {
   private var emptyTitle: String {
     if isSearching { return "No models match this search." }
     switch selection {
-    case .favorites: return "No favorites yet."
+    case .favorites: return favorites.isEmpty ? "No favorites yet." : "No favorites on this computer."
     case .recents: return "No recent models."
     case .free: return "No free models."
     case .providerGroup(let key, _):
@@ -1948,6 +2001,8 @@ struct ModelPickerContentPane: View {
       return "Try a different name, family, or model ID."
     }
     switch selection {
+    case .favorites where !favorites.isEmpty:
+      return "The models you starred are not available here. Pick another model from the list on the left."
     case .favorites:
       return "Tap the star on any model to pin it here. Favorites sync across your \(Brand.name) account."
     case .recents:
@@ -2505,6 +2560,8 @@ struct ModelPickerListRow: View {
 
 struct ModelPickerCurrentModelBar: View {
   let model: WorkModelOption?
+  /// The picked model's name while the list that holds it is not here.
+  var fallbackName: String? = nil
   let provider: String
   let reasoningEffort: String
   let fastModeEnabled: Bool
@@ -2532,7 +2589,7 @@ struct ModelPickerCurrentModelBar: View {
     let name = VStack(alignment: .leading, spacing: 3) {
       ADEEyebrow("Current model")
       modelPickerName(badge: badge) {
-        Text(model?.displayName ?? "Pick a model")
+        Text(model?.displayName ?? fallbackName ?? "Pick a model")
           .font(.system(size: 14, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
@@ -2567,7 +2624,7 @@ struct ModelPickerCurrentModelBar: View {
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
       [
-        "Current model \(model?.displayName ?? "none")",
+        "Current model \(model?.displayName ?? fallbackName ?? "none")",
         caption,
         "reasoning \(reasoningLabel)",
         fastModeAccessibilityLabel,

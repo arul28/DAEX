@@ -831,6 +831,9 @@ struct WorkRootListScreen: View, Equatable {
   /// The new-chat page the wide detail column is showing, beside the list.
   /// Wins over the selected chat while it is up; Cancel returns to it.
   @State var duoComposeRoute: WorkNewChatRoute?
+  /// The new-chat page last pushed on the phone layout. `path` hides what it
+  /// holds, so an unfold compares its top with this (`pushedComposeRoute`).
+  @State private var lastPushedComposeRoute: WorkNewChatRoute?
   /// How many new-chat pages are on screen (pushed or in the column). A count,
   /// not a flag: a fold can show the new page before the old one goes.
   @State private var newChatPagesShown = 0
@@ -1189,7 +1192,9 @@ struct WorkRootListScreen: View, Equatable {
           if duoWorkFamily == .wide { duoShowsSessionList = true }
         }
       } else {
-        path.append(WorkNewChatRoute(preferredLaneId: preferredLaneId))
+        let route = WorkNewChatRoute(preferredLaneId: preferredLaneId)
+        lastPushedComposeRoute = route
+        path.append(route)
       }
       navigationMutationPending = false
     }
@@ -1964,6 +1969,7 @@ struct WorkRootListScreen: View, Equatable {
           }
         }
         if let compose = duoComposeRoute {
+          lastPushedComposeRoute = compose
           path.append(compose)
         }
       }
@@ -1983,7 +1989,19 @@ struct WorkRootListScreen: View, Equatable {
     }
     // A chat pushed on the phone is a chat in the column here; a pushed
     // new-chat page is the column's new-chat page.
+    if let compose = pushedComposeRoute {
+      duoComposeRoute = compose
+    }
     if !path.isEmpty { path = NavigationPath() }
+  }
+
+  /// The new-chat page on top of the phone layout's stack, if it is there.
+  private var pushedComposeRoute: WorkNewChatRoute? {
+    guard let route = lastPushedComposeRoute, !path.isEmpty else { return nil }
+    var expected = path
+    expected.removeLast()
+    expected.append(route)
+    return expected == path ? route : nil
   }
 
   /// Re-selects the fixture chat on a `duo-*` screenshot, and nothing at all in
@@ -2342,6 +2360,7 @@ struct WorkRootListScreen: View, Equatable {
     WorkNewChatScreen(
       lanes: workOrderedLanes.isEmpty ? lanes : workOrderedLanes,
       preferredLaneId: route.preferredLaneId,
+      pageId: route.id,
       activeProjectId: inputs.activeProjectId,
       activeProjectRootPath: inputs.activeProjectRootPath,
       onStarted: { summary, opener, openerDispatchHandled, openerDeliveryState, openerAttachments in
