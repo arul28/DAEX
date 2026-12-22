@@ -207,6 +207,8 @@ describe("appControlLaunchCommand", () => {
           test: "vitest run",
           prebuilt: "tsc",
           built: "electron .",
+          separated: "electron . -- --user-option",
+          preseparated: "tsc",
           pinned: "../runtime/node_modules/.bin/electron.cmd .",
         },
       }), "utf8");
@@ -234,6 +236,8 @@ describe("appControlLaunchCommand", () => {
       // A `pre` script is the package manager's to run, so the command stays its own.
       expect(rewrite("npm run built")).toBe(`npm run built -- ${F}`);
       expect(rewrite("pnpm built --flag")).toBe(`pnpm built ${F} --flag`);
+      // The script's own `--` would hide flags added to its end, so they go before the app path.
+      expect(rewrite("npm run separated")).toBe(`${binPath} electron ${F} . -- --user-option`);
       expect(resolvePackageScriptElectronLaunch("npm run built", DEBUG_FLAGS, projectRoot, { platform: "win32" })).toBeNull();
       // Never null here: the caller would add its own `-- <flags>` to the command.
       expect(rewrite("npm run own -- --flag")).toBe("npm run own -- --flag");

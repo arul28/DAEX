@@ -57,11 +57,16 @@ const ELECTRON_LAUNCHER = `(?:${[
 
 const DIRECT_ELECTRON = new RegExp(String.raw`(${SEGMENT_START}${ENV_PREFIX}${ELECTRON_LAUNCHER})(?=\s|$)`, "i");
 const LEADING_ELECTRON = new RegExp(String.raw`^${ELECTRON_LAUNCHER}(?=\s|$)`, "i");
-/** A script whose last command is Electron, also behind `cross-env`: arguments added to the script reach Electron. */
+/** A script whose last command is Electron, also behind `cross-env`. */
 const ENDS_IN_ELECTRON = new RegExp(
   String.raw`${SEGMENT_START}(?:cross-env(?:-shell)?\s+|${ENV_ASSIGNMENT})*${ELECTRON_LAUNCHER}(?:\s[^;&|]*)?$`,
   "i",
 );
+
+/** Whether Electron reads a switch added to the end of the script: it reads none after a `--` of the script's own. */
+function readsAddedSwitches(script: string): boolean {
+  return ENDS_IN_ELECTRON.test(script.trim()) && !/\s--(?:\s|$)/.test(script);
+}
 
 type PackageScriptCommand = {
   prefix: string;
@@ -349,7 +354,7 @@ function rewriteParsedPackageScript(
   const { prefix, scriptArgs } = parsed;
   const envPrefix = parsed.env.trim();
   const flaggedScript = insertDebugFlagsIntoDirectElectronCommand(script, debugFlags);
-  if ((hasHooks || scriptArgs != null && flaggedScript === script) && ENDS_IN_ELECTRON.test(script.trim())) {
+  if ((hasHooks || scriptArgs != null && flaggedScript === script) && readsAddedSwitches(script)) {
     return [parsed.head, ...debugFlags.map(shellQuote), scriptArgs].filter(Boolean).join(" ");
   }
   if (flaggedScript === script) return null;
