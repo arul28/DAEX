@@ -1093,6 +1093,8 @@ import {
   readBotRegistryChange,
 } from "../bots/botRegistryWrites";
 import { startBotEventStream, type BotEventStream } from "../bots/botEventStream";
+import { accountProjectStatePath, createAccountProjectMetadata } from "../projects/accountProjectMetadata";
+import { resolveMobileProjectIconDataUrl } from "../projects/projectIconThumbnail";
 import { createDesktopProjectRecords } from "../projects/desktopProjectRecords";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
 import { repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
@@ -1111,7 +1113,7 @@ import {
   FAST_MODE_SETTING_SCOPE,
 } from "../../../shared/fastModePolicy";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { coerceAccountProjectListResult, type AccountProjectChangeResult, type AccountProjectListResult } from "../../../shared/accountProject";
+import { coerceAccountProjectListResult, type AccountProjectMetadata, type AccountProjectChangeResult, type AccountProjectListResult } from "../../../shared/accountProject";
 import { PROVIDER_LOGINS_CLOUD_SETTING } from "../../../shared/providerLoginsCloudSetting";
 import type { createPrService } from "../prs/prService";
 import type { createPrPollingService } from "../prs/prPollingService";
@@ -4686,7 +4688,17 @@ export function registerIpc({
 
   // A repository's icon is shared by every machine of the account (the
   // project record); this machine's own files are the fallback.
+  const metadata = createAccountProjectMetadata({
+    adeDir: resolveMachineAdeLayout().adeDir,
+    userId: resolveCurrentAttentionAccountOwnerId,
+    token: () => accountBridge.getAccessToken(),
+    baseUrl: () => accountBridge.directoryBaseUrl(),
+    warn: (event) => getCtx().logger.warn(event),
+  });
+  const linked = (root: string) => metadata.linked(new ProjectRegistry().findAtRootPath(root));
   const desktopProjectRecords = createDesktopProjectRecords({
+    metadata, linked,
+    thumbnail: (root) => resolveMobileProjectIconDataUrl(root, { nativeImage }),
     accountSettings: {
       get: (scope, key) => accountSettingsSyncService.get(scope, key),
       set: (scope, key, value) => accountSettingsSyncService.set(scope, key, value),
@@ -4699,6 +4711,7 @@ export function registerIpc({
   // Display names: the account's for a repository (through the addresses this
   // computer proved), this computer's project list for a folder with none.
   const desktopProjectNames = createDesktopProjectNames({
+    metadata, linked,
     accountSettings: {
       get: (scope, key) => accountSettingsSyncService.get(scope, key),
       set: (scope, key, value) => accountSettingsSyncService.set(scope, key, value),
@@ -4784,9 +4797,7 @@ export function registerIpc({
         const message = error instanceof Error ? error.message : String(error);
         throw new Error(`Failed to set project icon: ${message}`);
       }
-      // The icon is set here either way; the shared copy is best effort.
-      await desktopProjectRecords.shareLocalIcon(validatedRoot);
-      return icon;
+      return await desktopProjectRecords.shareLocalIcon(validatedRoot) ?? icon;
     },
   );
 
@@ -5023,6 +5034,27 @@ export function registerIpc({
       (input) => getCtx().projectScaffoldService.cloneRepository(input), undefined, productAnalyticsService, "desktop").command(method, args);
   };
   handle(IPC.projectsCopyOperation, (_event, { method, args, targetId }) => copyOperation(method, args, targetId));
+  // Home can be open without a runtime event stream. Watch the parent
+  // directory because the brain replaces the snapshot atomically.
+  if (localRuntimeConnectionPool) {
+    const file = accountProjectStatePath(resolveMachineAdeLayout().adeDir);
+    try {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const watcher = fs.watch(path.dirname(file), { persistent: false }, (_event, name) => {
+        if (name !== path.basename(file) || timer) return;
+        timer = setTimeout(() => {
+          timer = undefined;
+          for (const win of BrowserWindow.getAllWindows()) {
+            if (!win.isDestroyed()) win.webContents.send(IPC.projectAccountListChanged);
+          }
+        }, 50);
+      });
+      watcher.on("error", () => watcher.close());
+      app.once("will-quit", () => { watcher.close(); clearTimeout(timer); });
+    } catch {
+      // Runtime and foreground notifications remain available.
+    }
+  }
   handle(IPC.projectAccountList, async (_event, arg?: { targetId?: unknown }): Promise<AccountProjectListResult> => {
     const targetId = typeof arg?.targetId === "string" ? arg.targetId.trim() : "";
     if (targetId) {
@@ -14606,6 +14638,8 @@ export function registerIpc({
 
   // The account's project list (S13): account calls with this computer's own
   // token. No machine pin: the list belongs to the account, not to a machine.
+  handle(IPC.projectAccountMetadata, (_event, arg: { id: string; patch: AccountProjectMetadata }) =>
+    metadata.update({ id: arg.id }, arg.patch));
   handle(IPC.projectAccountAdd, async (_event, arg: { origin?: unknown } = {}): Promise<AccountProjectChangeResult> =>
     accountBridge.addAccountProject(typeof arg?.origin === "string" ? arg.origin.trim().slice(0, 2048) : ""));
   handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown } = {}): Promise<AccountProjectChangeResult> =>

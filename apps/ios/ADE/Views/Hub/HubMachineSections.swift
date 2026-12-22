@@ -83,9 +83,8 @@ struct HubFleetMerge: Equatable {
   /// Extra project card id -> the machine that opens it.
   var projectOwners: [String: HubRemoteOwner] = [:]
   /// Card id (a focused-machine project's id, or an extra card's id) -> every
-  /// other machine that has this project, with its own id and root there. The
-  /// card's machine chip counts them, and a change to the project (its icon)
-  /// is sent to each.
+  /// other machine that has this project, with its own id and root there. A
+  /// change to the project (its icon) is sent to each.
   var projectLocations: [String: [HubRemoteOwner]] = [:]
   /// Card id -> the account project its folders are copies of, when the
   /// resolver knew one (`hubMergeFleetRosters(resolver:)`).

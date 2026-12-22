@@ -1,3 +1,4 @@
+import { notifyProjectChanges } from "./changes";
 import { artifactsGitHost } from "../artifacts/binding";
 import { HOSTED_ACTIONS, HOSTED_PATH, type HostedAction } from "../artifacts/contract";
 import { handleHosted } from "../artifacts/hostedRepos";
@@ -11,6 +12,8 @@ import { readBoundedBody } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 import {
   ACCOUNT_PROJECT_ID_PATTERN,
+  ACCOUNT_PROJECT_ICON_MAX_BYTES,
+  type AccountProjectMetadata,
   ACCOUNT_PROJECT_MAX_BODY_BYTES,
   ACCOUNT_PROJECT_MAX_BRANCH,
   ACCOUNT_PROJECT_MAX_COPIES_PER_MACHINE,
@@ -32,6 +35,7 @@ import {
   readProject,
   removeProject,
   replaceMachineCopies,
+  updateProjectMetadata,
   type CopyPlanInput,
   type IdentityInput,
 } from "./store";
@@ -51,6 +55,7 @@ import {
 
 export type AccountProjectEnv = CloudEnv & WebClientOriginEnv & {
   DB: D1Database;
+  PROJECT_CHANGES?: DurableObjectNamespace;
 };
 
 const PREFIX = ACCOUNT_PROJECT_PATHS.root;
@@ -61,17 +66,21 @@ export function isAccountProjectRequest(url: URL): boolean {
 
 type Route =
   | { kind: "hosted"; action: HostedAction | "hosted"; id: string }
+  | { kind: "changes" }
   | { kind: "collection" }
   | { kind: "copies" }
+  | { kind: "metadata"; id: string }
   | { kind: "remove"; id: string };
 
 function matchRoute(path: string): Route | null {
+  if (path === PREFIX + "/changes") return { kind: "changes" };
   if (path === PREFIX) return { kind: "collection" };
   if (path === ACCOUNT_PROJECT_PATHS.copies) return { kind: "copies" };
   if (path === HOSTED_PATH) return { kind: "hosted", action: "hosted", id: "" };
   const [id, action, ...rest] = path.slice(PREFIX.length + 1).split("/");
   const hosted = HOSTED_ACTIONS.find((value) => value === [action, ...rest].join("/"));
   if (id && ACCOUNT_PROJECT_ID_PATTERN.test(id) && hosted) return { kind: "hosted", action: hosted, id };
+  if (id && !rest.length && action === "metadata" && ACCOUNT_PROJECT_ID_PATTERN.test(id)) return { kind: "metadata", id };
   if (!id || rest.length || action !== "remove") return null;
   return { kind: "remove", id };
 }
@@ -80,10 +89,13 @@ function methodsFor(route: Route): string[] {
   switch (route.kind) {
     case "hosted":
       return ["hosted-status", "tree", "file", "commits", "refs"].includes(route.action) ? ["GET"] : ["POST"];
+    case "changes":
+      return ["GET"];
     case "collection":
       return ["GET", "POST"];
     case "copies":
       return ["PUT"];
+    case "metadata":
     case "remove":
       return ["POST"];
   }
@@ -154,11 +166,13 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
       : fail("unauthorized", "Sign in to DAEX to see your projects.", 401);
   }
   // A computer removed from the account (its key in `X-ADE-Machine-Key`) is signed out here too.
-  const signedOut = await refuseSignedOutMachine(request, caller.userId, env, route.kind === "hosted" ? { tokenIssuedAtMs: caller.tokenIssuedAtMs } : undefined);
+  const signedOut = await refuseSignedOutMachine(request, caller.userId, env, route.kind === "hosted" || route.kind === "metadata" ? { tokenIssuedAtMs: caller.tokenIssuedAtMs } : undefined);
   if (signedOut) return signedOut;
   const userId = caller.userId;
   const now = Date.now();
   try {
+    if (request.method === "GET" && (route.kind === "collection" || route.kind === "changes")
+      && await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()) return notFound();
     switch (route.kind) {
       case "hosted": {
         const body = request.method === "GET" ? {} : await readBody(request);
@@ -169,6 +183,27 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         return request.method === "GET" ? await handleList(env, userId, url) : await handleAdd(request, env, userId, now);
       case "copies":
         return await handleCopies(request, env, userId, now);
+      case "changes": {
+        const channel = env.PROJECT_CHANGES;
+        if (!channel) return notFound();
+        const cursor = await readAccountProjectsCursor(env.DB, userId);
+        if (parseSince(url) !== cursor) return json({ cursor });
+        return await channel.get(channel.idFromName(userId)).fetch("https://projects/changes?cursor=" + cursor);
+      }
+      case "metadata": {
+        const body = await readBody(request);
+        if (body === "too_large") return fail("too_large", "That request is too large.", 413);
+        const patch = body && parseMetadata(body);
+        if (!patch) return badRequest("Choose a valid project name or a PNG thumbnail up to 96 pixels and 24 KB.");
+        const cursor = await updateProjectMetadata(env.DB, userId, route.id, patch, now);
+        if (cursor == null) return notFound();
+        const project = await readProject(env.DB, userId, route.id);
+        if (!project || project.removedAt != null) return notFound();
+        const notify = notifyProjectChanges(env, userId, cursor).catch(() => null);
+        if (ctx) ctx.waitUntil(notify);
+        else await notify;
+        return json({ project, cursor });
+      }
       case "remove":
         return await handleRemove(env, userId, route.id, now);
     }
@@ -211,6 +246,40 @@ function boundedText(value: unknown, max: number): string | null {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > max || /[\p{Cc}\p{Cf}]/u.test(trimmed)) return null;
   return trimmed;
+}
+
+// Only accept the raster format our thumbnail encoders produce. Check the
+// decoded header, dimensions and chunk boundaries as well as the MIME label.
+function validThumbnail(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > ACCOUNT_PROJECT_ICON_MAX_BYTES) return false;
+  const match = /^data:image\/png;base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
+  if (!match || match[1].length % 4) return false;
+  const bytes = atob(match[1]);
+  if (btoa(bytes) !== match[1] || !bytes.startsWith("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")) return false;
+  const view = new DataView(Uint8Array.from(bytes, (char) => char.charCodeAt(0)).buffer);
+  if (bytes.length < 57 || [view.getUint32(16), view.getUint32(20)].some((n) => !n || n > 96)) return false;
+  let hasData = false;
+  for (let offset = 33; offset + 12 <= bytes.length;) {
+    const length = view.getUint32(offset);
+    const type = bytes.slice(offset + 4, offset + 8);
+    offset += length + 12;
+    if (type === "IDAT" && length) hasData = true;
+    if (type === "IEND") return hasData && length === 0 && offset === bytes.length;
+  }
+  return false;
+}
+
+function parseMetadata(body: Record<string, unknown>): AccountProjectMetadata | null {
+  if ("displayName" in body && Object.keys(body).length === 1) {
+    if (body.displayName === null) return { displayName: null };
+    const displayName = boundedText(body.displayName, 512);
+    return displayName && [...displayName].length <= 256 ? { displayName } : null;
+  }
+  if (Object.keys(body).some((key) => key !== "iconSource" && key !== "iconDataUrl")) return null;
+  const { iconSource, iconDataUrl } = body;
+  if (iconSource === "none" && iconDataUrl == null) return { iconSource };
+  return (iconSource === "custom" || iconSource === "detected") && validThumbnail(iconDataUrl)
+    ? { iconSource, iconDataUrl } : null;
 }
 
 const HOST = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$/;

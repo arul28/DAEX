@@ -256,6 +256,7 @@ import {
   type ChatAttachmentAnnotationHandlers,
 } from "./chatAttachmentAnnotationTypes";
 import { ComposerMachineChipPopover } from "./MachineChipCard";
+import { useChatLaunchCopyComputer } from "../../state/chatLaunchStore";
 import { ADE_CLOUD_NAME, CloudMark } from "../remoteTargets/cloudBrand";
 import { AdeCloudMachineChip, useComposerAdeCloudLane, type ComposerAdeCloudLane } from "./AdeCloudComposerParts";
 import { LaneMoveControl } from "../laneMove/LaneMoveControl";
@@ -7306,12 +7307,14 @@ function AgentChatComposerImpl({
      with no remote binding is running on this Mac. */
   // A chat on an ADE Cloud lane says "ADE Cloud", not its computer's name, also once its lane has no computer.
   const adeCloudLane = useComposerAdeCloudLane(composerMachineBinding, Boolean(sessionId) && cursorRuntime !== "cloud");
+  const copyComputerName = useChatLaunchCopyComputer(sessionId);
   const composerMachineName = sessionId
     ? cursorRuntime === "cloud"
       ? cloudTargetLabel
       : adeCloudLane
         ? ADE_CLOUD_NAME
-        : composerMachineLabel
+        : copyComputerName
+        ?? composerMachineLabel
         ?? chatPaneScope?.machineName
         ?? (composerMachineBinding?.kind === "remote"
           ? composerMachineBinding.runtimeName

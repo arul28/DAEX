@@ -261,7 +261,7 @@ export const CLOUD_PATHS = {
   mentions: "/cloud/mentions",
   /** Fork capsules saved at rest (`forkCapsules.ts`). */
   capsules: "/cloud/capsules",
-  /** Lane backups saved at rest: the work of each lane that is not on GitHub yet (`laneBackups.ts`). */
+  /** Lane backups saved at rest: each lane's unpushed work (`laneBackups.ts`). */
   backups: "/cloud/backups",
   /** Per-repo warm snapshots scoped strictly to the authenticated account (`repoSnapshots.ts`). */
   snapshots: "/cloud/snapshots",
@@ -453,7 +453,7 @@ export const CLOUD_LANE_METADATA = {
   laneId: "ade_lane_id",
   /** The lane's name when the computer was made. The lane may be renamed later; this is not kept in step. */
   laneName: "ade_lane_name",
-  /** The project's normalized git origin (`github.com/owner/repo`). */
+  /** The project's normalized GitHub or DAEX origin. */
   projectOrigin: "ade_project_origin",
   /** The lane's branch, once the computer's ADE named it. */
   branch: "ade_lane_branch",
@@ -1745,7 +1745,7 @@ export const CLOUD_IDLE_CLEANUP_DAYS: Readonly<Record<"free" | "paid", number>> 
 
 /** What happens before the delete, in ADE and the emails. ADE never commits or pushes for the person: it saves the lane's work in ADE Cloud. */
 export function idleCleanupSaveSentence(branch: string | null | undefined): string {
-  return `DAEX deletes it only once its work that isn't on GitHub is saved in DAEX Cloud; it never commits or pushes for you. The lane and its chats stay, and your next message makes a new computer from ${branch ? `the lane's branch, ${branch},` : "the lane's branch"} with that work back on it.`;
+  return `DAEX deletes the computer only after saving its unpushed work in DAEX Cloud. DAEX never commits or pushes for you. The lane and its chats stay, and your next message makes a new computer from ${branch ? `the lane's branch, ${branch},` : "the lane's branch"} with that work back on it.`;
 }
 
 /* ---- A computer the idle cleanup kept because its work isn't saved ---- */
@@ -1756,7 +1756,7 @@ export function idleCleanupSaveSentence(branch: string | null | undefined): stri
 export const CLOUD_BACKUP_STAGED_ONLY_SENTENCE = `This lane has staged changes that its files no longer hold. Commit or unstage them, then ${BRAND.NAME} saves it.`;
 export const CLOUD_BACKUP_SUBMODULE_SENTENCE = `This lane has changes inside a submodule. Commit and push them in the submodule, then ${BRAND.NAME} saves it.`;
 export const CLOUD_BACKUP_NO_COMMIT_SENTENCE = `This lane has no commit yet, so ${BRAND.NAME} can't save it. Commit once, then it saves.`;
-export const CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE = `${BRAND.NAME} couldn't reach GitHub to check this lane's work. It checks again at the next rest.`;
+export const CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE = `${BRAND.NAME} couldn't reach the repository to check this lane's work. It checks again at the next rest.`;
 export const CLOUD_BACKUP_MISSING_FOLDER_SENTENCE = `This lane's folder is missing on the computer, and ${BRAND.NAME} has no saved copy of its work.`;
 export const CLOUD_BACKUP_SAVE_STOPPED_SENTENCE = `The save stopped before this lane; ${BRAND.NAME} saves it at the next rest.`;
 /** Ends a refusal that names what to fix in the lane's files (a path git can't carry, for one). */
@@ -1803,6 +1803,9 @@ export function idleHeldReasonNow(reason: string): string {
  */
 let idleHeldMarks: ReadonlyArray<readonly [string, CloudIdleHeldKind]> | null = null;
 const idleHeldMarksNow = (): ReadonlyArray<readonly [string, CloudIdleHeldKind]> => (idleHeldMarks ??= ([
+  // Older computers report these holds using the previous GitHub-specific messages.
+  ["This lane's work that isn't on GitHub is over", "too_large"],
+  [`${BRAND.NAME} couldn't reach GitHub to check this lane's work.`, "none"],
   [CLOUD_BACKUP_TOO_LARGE_SENTENCE, "too_large"],
   [CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE, "account_full"],
   [CLOUD_BACKUP_STAGED_ONLY_SENTENCE, "staged_only"],
@@ -1834,7 +1837,7 @@ export function idleHeldKindOf(reason: string): CloudIdleHeldKind {
 /** The action line for each kind: what ends the hold, then the way out. Each is 20 words or fewer. */
 function idleHeldAction(kind: CloudIdleHeldKind, hasLane: boolean): string {
   switch (kind) {
-    case "too_large": return "Push its work to GitHub, or delete it anyway.";
+    case "too_large": return "Push its work to the repository, or delete it anyway.";
     case "account_full": return "Push or delete other lanes you don't need, or delete it anyway.";
     case "staged_only": return "Open the lane and commit or unstage its staged changes, or delete it anyway.";
     case "submodule": return "Open the lane and push the changes in its submodule, or delete it anyway.";
@@ -1897,9 +1900,9 @@ export function idleHeldWords(
   const branch = entry.branch?.trim() || null;
   const lost = !ignored || (!list && ignored.incomplete) ? "such as .env" : list;
   const body = laneName
-    ? `Its work that isn't on GitHub is lost for good: changes not pushed to ${branch ?? "the lane's branch"}${lost ? `, and files git ignores (${lost})` : ""}. `
+    ? `You permanently lose changes you haven't pushed to ${branch ?? "the lane's branch"}${lost ? `, and files git ignores (${lost})` : ""}. `
       + "The lane and its chats stay."
-    : `Its work that isn't on GitHub is lost for good${lost ? `, with files git ignores (${lost})` : ""}.`;
+    : `You permanently lose any unpushed work${lost ? `, with files git ignores (${lost})` : ""}.`;
   return {
     title: `${BRAND.NAME} didn't delete ${subject} because it couldn't save its work.`,
     action: idleHeldAction(kind, laneName != null),
@@ -2810,7 +2813,7 @@ export type CloudSaveForRestReport = {
 /* ---- Lane backups at rest (`laneBackups.ts`) ---- */
 
 /**
- * A lane backup is everything of one lane that is not on GitHub yet: the
+ * A lane backup is everything of one lane that has not been pushed yet: the
  * commits the lane has that no `origin` branch has, and a snapshot commit of
  * its uncommitted work (staged, unstaged and untracked files that git does
  * not ignore). It is one `git bundle` (the exact restore) and one
@@ -2829,7 +2832,7 @@ export type CloudSaveForRestReport = {
  *   POST   /cloud/backups/:m/:lane/uploads                CloudBackupUploadStarted   (from the computer: CloudBackupUploadStart)
  *   PUT    /cloud/backups/:m/:lane/uploads/:id/:kind/:part { ok, bytes }   (from the computer)
  *   POST   /cloud/backups/:m/:lane/uploads/:id/commit     CloudLaneBackup   (from the computer: CloudBackupUploadCommit)
- *   DELETE /cloud/backups/:m/:lane                        { deleted }   (from the computer: the lane's work is on GitHub)
+ *   DELETE /cloud/backups/:m/:lane                        { deleted }   (from the computer: the lane's work has been pushed)
  *   POST   /cloud/backups/:m/:lane/restored               { ok }   (from the computer that applied it)
  *   POST   /cloud/backups/report                          { state }   (from the computer: CloudBackupReport)
  *
@@ -2844,9 +2847,9 @@ export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
 /** Said when one lane's work is over `CLOUD_BACKUP_MAX_BYTES`. */
-export const CLOUD_BACKUP_TOO_LARGE_SENTENCE = `This lane's work that isn't on GitHub is over ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, so DAEX can't save it. Push it to GitHub, or remove large files that git doesn't ignore. The computer is kept until then.`;
+export const CLOUD_BACKUP_TOO_LARGE_SENTENCE = `This lane's unpushed work is over ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, so DAEX can't save it. Push it to the repository, or remove large files that git doesn't ignore. The computer is kept until then.`;
 /** Said when the account's backups are over `CLOUD_BACKUP_MAX_ACCOUNT_BYTES`. */
-export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane work is over ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB, so DAEX can't save more. Push lanes to GitHub or delete lanes you don't need. The computer is kept until then.`;
+export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane work is over ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB, so DAEX can't save more. Push your changes or delete lanes you don't need. The computer is kept until then.`;
 /**
  * What lane backups are, for people: Settings › DAEX Cloud on the desktop and
  * the web (`CloudSavedLaneWorkCard`) and the website's /security page say these
@@ -2854,11 +2857,11 @@ export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane wor
  * Every fact here is the code's: change both together.
  */
 export const CLOUD_BACKUP_ABOUT_SENTENCES: readonly string[] = [
-  "Before a DAEX Cloud computer rests, DAEX saves each lane's work that isn't on GitHub yet: commits you haven't pushed, plus uncommitted changes and new files that git doesn't ignore.",
+  "Before a DAEX Cloud computer rests, DAEX saves each lane's unpushed commits, uncommitted changes and new files that git doesn't ignore.",
   "Files git ignores, such as an ignored .env, are not saved.",
   "Saved work is kept in DAEX's storage, encrypted at rest. It is not end-to-end encrypted: DAEX's servers can open it so they can give it back to you.",
   `Each lane can save up to ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, and your account up to ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB. Work over that is not saved, and its computer is kept instead.`,
-  "Saved work stays until the lane's work is all on GitHub, or until you delete it or its lane. Push your work to GitHub and there is nothing to save.",
+  "DAEX keeps the backup until you push all your work to the repository, delete the backup or delete the lane.",
 ];
 /** The one sentence a cleanup gives when a lane has no current backup. */
 export const CLOUD_BACKUP_NOT_SAVED_SENTENCE = "DAEX couldn't save this lane's work.";
@@ -2876,7 +2879,7 @@ export type CloudLaneBackupFacts = {
   headSha: string;
   /** The snapshot commit of the uncommitted work (parent `headSha`); null when nothing is uncommitted. */
   snapshotSha: string | null;
-  /** The commit the patch starts from (on GitHub, or the empty tree). */
+  /** The commit the patch starts from (on the remote, or the empty tree). */
   baseSha: string;
   /** Commits on the lane that no `origin` branch has. */
   commits: number;
@@ -2895,7 +2898,7 @@ export type CloudLaneBackup = CloudLaneBackupFacts & {
   bundleParts: number;
   patchParts: number;
   savedAt: number;
-  /** A computer applied it to the lane (`restoredByMachineKey`); the backup stays until that lane's work is on GitHub or a newer backup replaces it. */
+  /** A computer applied it to the lane (`restoredByMachineKey`); the backup stays until that lane's work has been pushed or a newer backup replaces it. */
   restoredAt: number | null;
   restoredByMachineKey: string | null;
 };
@@ -2911,7 +2914,7 @@ export type CloudBackupUploadStarted = { uploadId: string; partBytes: number };
 export type CloudBackupUploadCommit = { instanceId: string; bundleParts: number; patchParts: number };
 
 /**
- * One lane in a save's report. `clean`: nothing of it is off GitHub.
+ * One lane in a save's report. `clean`: all work has been pushed.
  * `saved`: a backup was saved now. `unchanged`: the backup the server has is
  * of the same work. `failed` and `too_large` keep the computer.
  */

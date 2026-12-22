@@ -44,31 +44,84 @@ async function upstreamToken(repo: ArtifactsRepoHandle, key: string, scope: GitS
 
 const tokenKey = (env: CloudEnv, row: HostedRow, scope: GitScope) =>
   [env.ARTIFACTS_ACCOUNT_ID, row.namespace, row.slug, scope].join(":");
-const upstreamUrl = (env: CloudEnv, row: HostedRow) =>
-  `https://${env.ARTIFACTS_ACCOUNT_ID}.artifacts.cloudflare.net/git/${row.namespace}/${row.slug}.git/`;
+export async function upstreamUrl(
+  env: CloudEnv, row: Pick<HostedRow, "namespace" | "slug">, repo: ArtifactsRepoHandle, createdRemote?: string,
+): Promise<string> {
+  const path = `/git/${row.namespace}/${row.slug}.git`;
+  function checked(remote?: string): string | null {
+    if (!remote || typeof remote !== "string") return null;
+    let url: URL;
+    try { url = new URL(remote); } catch { return null; }
+    if (url.username || url.password || url.search || url.hash || url.pathname.replace(/\/+$/, "") !== path) return null;
+    const cloud = url.protocol === "https:" && !url.port && url.hostname.endsWith(".artifacts.cloudflare.net");
+    const local = env.CLOUD_ENVIRONMENT !== "production" && ["http:", "https:"].includes(url.protocol)
+      && ["127.0.0.1", "localhost"].includes(url.hostname);
+    return cloud || local ? url.origin + path + "/" : null;
+  }
+  const direct = checked(createdRemote) ?? checked(repo.remote);
+  if (direct) return direct;
+  try {
+    const remote = checked((await repo.info()).remote);
+    if (remote) return remote;
+  } catch { /* Older bindings may not expose repository information. */ }
+  if (!env.ARTIFACTS_ACCOUNT_ID) throw new Error("Repository upstream unavailable");
+  return `https://${env.ARTIFACTS_ACCOUNT_ID}.artifacts.cloudflare.net${path}/`;
+}
 
 // Older repository bindings can read objects but lack listRefs. Git v0
 // advertises the same refs in a single response, with no pack or client token.
 export async function advertisedRefs(env: CloudEnv, row: HostedRow, repo: ArtifactsRepoHandle): Promise<Refs> {
+  return parseAdvertisement(await readUpstream(env, row, repo, "info/refs?service=git-upload-pack"));
+}
+
+export async function readUpstream(env: CloudEnv, row: HostedRow, repo: ArtifactsRepoHandle,
+  path: "info/refs?service=git-upload-pack" | "git-upload-pack", body?: string) {
   const key = tokenKey(env, row, "read");
-  const response = await fetch(upstreamUrl(env, row) + "info/refs?service=git-upload-pack", {
-    headers: { authorization: "Bearer " + await upstreamToken(repo, key, "read") },
-    redirect: "error", signal: AbortSignal.timeout(10_000),
+  const response = await fetch(await upstreamUrl(env, row, repo) + path, {
+    method: body ? "POST" : "GET", body,
+    headers: { authorization: "Bearer " + await upstreamToken(repo, key, "read"),
+      ...(body ? { "content-type": "application/x-git-upload-pack-request" } : {}) },
+    redirect: "manual", signal: AbortSignal.timeout(body ? 60_000 : 10_000),
   });
   if (response.status === 401) cache.delete(key);
-  if (!response.ok) throw new Error("Repository refs unavailable");
+  return response;
+}
+
+// Lengths count bytes, including the four hexadecimal digits. A missing
+// terminal flush must not make a truncated advertisement look complete.
+export async function gitPackets(response: Response): Promise<string[]> {
+  if (!response.ok) throw new Error("Git request failed");
   const body = await readBoundedBytes(response, MAX_COMMANDS);
-  if (!body.ok) throw new Error("Repository refs exceed limit");
-  const result: Refs = { head: null, refs: [] };
-  const decoder = new TextDecoder();
+  if (!body.ok) throw new Error("Git response exceeds limit");
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const packets: string[] = [];
   for (let pos = 0; pos < body.bytes.length;) {
-    const size = parseInt(decoder.decode(body.bytes.subarray(pos, pos + 4)), 16);
-    if (size === 0) { pos += 4; continue; }
-    if (!(size > 4) || pos + size > body.bytes.length) throw new Error("Invalid refs");
-    const line = decoder.decode(body.bytes.subarray(pos + 4, pos + size));
-    pos += size;
-    const ref = /^([a-f0-9]{40}) (HEAD|refs\/[^\s\0^]+)(?=[\0\n]|$)/.exec(line);
-    if (!ref) continue;
+    const hex = decoder.decode(body.bytes.subarray(pos, pos + 4));
+    const size = parseInt(hex, 16);
+    if (!/^[0-9a-fA-F]{4}$/.test(hex) || (size && size < 5) || size > 65520 || pos + size > body.bytes.length) {
+      throw new Error("Invalid Git packet");
+    }
+    const line = size ? decoder.decode(body.bytes.subarray(pos + 4, pos + size)).replace(/\n$/, "") : "";
+    if (size && !line) throw new Error("Invalid empty Git packet");
+    packets.push(line);
+    pos += size || 4;
+  }
+  if (packets.at(-1) !== "") throw new Error("Incomplete Git response");
+  return packets;
+}
+
+export async function parseAdvertisement(response: Response): Promise<Refs> {
+  const lines = await gitPackets(response);
+  if (lines.shift() !== "# service=git-upload-pack" || lines.shift() !== "" || lines.pop() !== "") {
+    throw new Error("Invalid Git advertisement");
+  }
+  const result: Refs = { head: null, refs: [] };
+  for (const line of lines) {
+    const ref = /^([a-f0-9]{40}) (HEAD|refs\/[^\s\0^]+)(?:\0.*)?$/.exec(line);
+    if (!ref) {
+      if (/^[a-f0-9]{40} refs\/tags\/[^\s\0^]+\^\{\}$/.test(line) || line.startsWith(ZERO + " capabilities^{}\0")) continue;
+      throw new Error("Invalid Git ref");
+    }
     if (ref[2] === "HEAD") result.head = { hash: ref[1] };
     else result.refs.push({ name: ref[2], hash: ref[1] });
   }
@@ -205,7 +258,7 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
     );
   };
   const namespace = artifacts(env);
-  if (!namespace || !env.ARTIFACTS_ACCOUNT_ID || row.namespace !== env.ARTIFACTS_NAMESPACE) {
+  if (!namespace || row.namespace !== env.ARTIFACTS_NAMESPACE) {
     reportProxyUpstreamError(503, "storage_unavailable");
     return plain(503, "Storage unavailable.");
   }
@@ -259,7 +312,7 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
       if (!claim.meta.changes) throw plain(403, "The project is read-only.");
       lease = id;
     }
-    const upstream = upstreamUrl(env, row) + action + (get ? "?service=" + service : "");
+    const upstream = await upstreamUrl(env, row, repo) + action + (get ? "?service=" + service : "");
     const headers = new Headers();
     for (const name of ["content-type", "content-encoding", "accept", "git-protocol"]) {
       const value = request.headers.get(name);

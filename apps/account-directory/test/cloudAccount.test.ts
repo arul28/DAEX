@@ -59,6 +59,7 @@ import { replaceMachineCopies } from "../src/accountProjects/store";
 import { cloneOriginOf, projectKeysOf } from "../src/cloud/repositoryAddresses";
 import { gzipSync } from "node:zlib";
 import { ctoBotIdFor, ctoBotScopeFor } from "../../desktop/src/shared/botRegistry";
+import { memoryBucket } from "./memoryBucket";
 import { stubCloudMac } from "./cloudMacFixture";
 import { openMigratedMemoryDb } from "./sqliteD1";
 
@@ -6462,31 +6463,6 @@ describe("ADE Cloud Linear renewal", () => {
   });
 });
 
-/** R2 in memory: only what the saved-chat and capsule routes call. */
-function memoryBucket(): R2Bucket {
-  const objects = new Map<string, { bytes: Uint8Array; customMetadata?: Record<string, string> }>();
-  const objectOf = (key: string) => {
-    const stored = objects.get(key);
-    return stored ? { key, size: stored.bytes.byteLength, customMetadata: stored.customMetadata, arrayBuffer: async () => stored.bytes.slice().buffer } : null;
-  };
-  return {
-    put: async (key: string, value: ArrayBuffer | Uint8Array | string, options?: { customMetadata?: Record<string, string> }) => {
-      const bytes = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value instanceof Uint8Array ? value : new Uint8Array(value));
-      objects.set(key, { bytes: bytes.slice(), customMetadata: options?.customMetadata });
-      return objectOf(key);
-    },
-    get: async (key: string) => objectOf(key),
-    head: async (key: string) => objectOf(key),
-    delete: async (keys: string | string[]) => {
-      for (const key of Array.isArray(keys) ? keys : [keys]) objects.delete(key);
-    },
-    list: async ({ prefix = "" }: { prefix?: string } = {}) => ({
-      objects: [...objects.keys()].filter((key) => key.startsWith(prefix)).sort().map((key) => objectOf(key)!),
-      truncated: false,
-    }),
-  } as unknown as R2Bucket;
-}
-
 describe("ADE Cloud without a computer", () => {
   const LANE = "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21";
 
@@ -10690,7 +10666,7 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     }, "DAEX couldn't tell whether the agent is still working, so the computer stays. Try again in a moment."],
     ["a lane's work couldn't be pushed", () => {
       shell.push = JSON.stringify({ pushed: 0, failed: 1, skipped: 0, lanes: [lane("failed", { dirty: true, ahead: 0 })] });
-    }, "DAEX couldn't push the work in (Fix login) to GitHub, so the computer stays. Open it, push or discard that work, then try again."],
+    }, "DAEX couldn't push the work in (Fix login), so the computer stays. Open it, push or discard that work, then try again."],
     ["the main checkout couldn't be read in time (a cold git status on a big repository)", () => {
       shell.push = JSON.stringify({ pushed: 0, failed: 1, skipped: 0, lanes: [
         lane("clean", { dirty: false, ahead: 0 }),
@@ -10720,7 +10696,7 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     }, "Work changed on this computer while DAEX pushed it (Fix login), so it stays. Try again."],
     ["the check after the push can't say", () => {
       shell.check = JSON.stringify({ pushed: 0, failed: 0, skipped: 0 });
-    }, "DAEX couldn't confirm all work is on GitHub, so the computer stays. Try again."],
+    }, "DAEX couldn't confirm all work was pushed, so the computer stays. Try again."],
   ])("%s: nothing is deleted and no lane is kept", async (_label, arrange, why) => {
     arrange();
     expect((await start()).status).toBe(201);

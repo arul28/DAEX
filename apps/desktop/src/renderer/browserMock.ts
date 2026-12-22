@@ -221,6 +221,7 @@ import { MOCK_STREAM_URL, createMockAndroidEmulator } from "./browserMockAndroid
 import { createMockMacScreen } from "./browserMockMacScreen";
 import { MOCK_PROMO_MILLI, applyBrowserMockCloud } from "./browserMockCloud";
 import { applyBrowserMockGithubConnect } from "./browserMockGithubConnect";
+import { applyBrowserMockProjectFlows } from "./browserMockProjectFlows";
 import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
@@ -1454,13 +1455,16 @@ if (BROWSER_MOCK_DEMO && typeof window !== "undefined") {
     }
     // The demo has no clipboard hand-off to explain, and never shows unasked notices or "What's new" modals.
     prefs.launchPromptClipboardNoticeEnabled = false;
+    // `?mockWeb` shows DAEX Web's own first picture, as a new account sees it.
+    const webFirstPicture = browserMockFlag("mockWeb");
+    if (webFirstPicture && prefs.interfacePreferences) delete prefs.interfacePreferences.scene;
     window.localStorage.setItem(key, JSON.stringify(prefs));
     markPrivacyPolicyNoticeSeen();
     markUnaskedShown();
     // One fixed window picture, so every visit (and every captured frame)
     // looks the same, unless the visitor picked one. The preference stores
     // keep their own copy, so the picture is set through them once they exist.
-    if (prefs.interfacePreferences?.scene?.choiceMade !== true) {
+    if (!webFirstPicture && prefs.interfacePreferences?.scene?.choiceMade !== true) {
       const scene = {
         ...DEFAULT_SCENE_PREFERENCES,
         mode: "image" as const,
@@ -2843,9 +2847,10 @@ function browserMockOpenActivityItem(item: { id?: string; laneId?: string | null
 /**
  * `?mockFirstRun&mockGate`: a fresh computer. No project is open and nothing
  * is in recents yet, so setup lands on Home with only what it added.
+ * `?mockNoProjects` is the same computer after setup.
  */
 function browserMockFreshComputer(): boolean {
-  return browserMockFlag("mockFirstRun") && browserMockFlag("mockGate");
+  return browserMockFlag("mockNoProjects") || (browserMockFlag("mockFirstRun") && browserMockFlag("mockGate"));
 }
 
 function readBrowserMockWelcomeVideoState() {
@@ -9623,7 +9628,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       }),
       getWelcomeVideoState: async () => {
         const state = readBrowserMockWelcomeVideoState();
-        if (BROWSER_MOCK_DEMO) return { ...state, completedAt: state.completedAt ?? new Date().toISOString() };
+        if (BROWSER_MOCK_DEMO && !browserMockFirstRun()) return { ...state, completedAt: state.completedAt ?? new Date().toISOString() };
         // `?mockFirstRun` previews first-run setup on top of the gate.
         if (browserMockFirstRun()) return { ...state, completedAt: null, dismissedAt: null };
         // The gate's previews and the ADE Cloud dashboard preview (`?mockCloud=`) skip the welcome.
@@ -15351,9 +15356,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           defaultFolders.set(key, trimmed);
           return trimmed;
         },
-        browseFolders: async (input: { inputPath?: string } = {}, targetId?: string | null) => {
+        browseFolders: async (input: { partialPath?: string } = {}, targetId?: string | null) => {
           const fallback = readFolder(targetId);
-          const raw = (input?.inputPath ?? "").trim();
+          const raw = (input?.partialPath ?? "").trim();
           const dir = !raw || raw === "~" ? fallback : raw;
           const normalized = dir.replace(/\/+$/, "") || "/";
           const slash = normalized.lastIndexOf("/");
@@ -15366,9 +15371,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             exactDirectoryPath: normalized,
             openableProjectRoot: null,
             entries: [
-              { name: "app", path: `${normalized}/app`, kind: "directory", isGitRepo: true, isAdeProject: true },
-              { name: "sandbox", path: `${normalized}/sandbox`, kind: "directory", isGitRepo: false, isAdeProject: false },
-            ] as any,
+              { name: "app", fullPath: `${normalized}/app`, isGitRepo: true },
+              { name: "sandbox", fullPath: `${normalized}/sandbox`, isGitRepo: false },
+            ],
           };
         },
       };
@@ -15387,6 +15392,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockCloud((window as any).ade); // `?mockCloud=`: the ADE Cloud dashboard
   applyBrowserMockGithubConnect((window as any).ade); // `?mockGithubConnect=`: Connect GitHub and its repositories
   applyBrowserMockRestingScoutChat((window as any).ade);
+  // `?mockProjectCopy=`, `?mockAccountProjects`, `?mockPublishCard`: the project flows.
+  applyBrowserMockProjectFlows((window as any).ade, { recents: BROWSER_MOCK_RECENT_PROJECTS, openProject: MOCK_PROJECT, sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
   applyBrowserMockProjectMove((window as any).ade); // `?mockProjectMove=`: Rename folder… and Move project…
   // `?mockToolsPane=`: the Work tools catalogue across machines.
   applyBrowserMockToolsPane((window as any).ade, { sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });

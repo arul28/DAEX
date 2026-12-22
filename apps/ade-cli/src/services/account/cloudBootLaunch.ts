@@ -108,7 +108,7 @@ export type CloudBootLaunchDeps = {
   /** Opens the one-time link here; null when this computer has no headless browser. */
   approveHeadless: ((url: string, signal: AbortSignal) => Promise<HeadlessApprovalResult>) | null;
   /**
-   * Sets the GitHub repository up here with this computer's own Git sign-in
+   * Sets the GitHub or DAEX private repository up here with this computer's own Git sign-in
    * (a partial clone where it can). `freshClone`: this call cloned it now, so
    * its default branch was fetched seconds ago.
    */
@@ -116,7 +116,7 @@ export type CloudBootLaunchDeps = {
   /**
    * After the clone, before the lane: brings `origin/<branch>` here for a
    * lane on an existing branch (a partial clone has its default branch only).
-   * Best effort; a branch GitHub lacks comes from the lane's backup.
+   * Best effort; a branch the remote lacks comes from the lane's backup.
    */
   fetchLaneBranch?: (rootPath: string, branch: string) => Promise<boolean | void>;
   /**

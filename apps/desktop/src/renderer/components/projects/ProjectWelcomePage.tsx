@@ -12,10 +12,10 @@ import {
   ArrowUpRight,
   ChatCenteredText,
   ChatCircleDots,
+  Desktop,
   Eye,
   FolderOpen,
   GitMerge,
-  GithubLogo,
   Globe,
   Laptop,
   MusicNotes,
@@ -61,7 +61,7 @@ import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
 import { layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
 import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
-  buildHomeProjectPickerGroups,
+  buildHomeProjectPickerItems,
   DEFAULT_HOME_NEW_PROJECT_SELECTION,
   defaultHomePickerSelection,
   sameProjectRow,
@@ -105,6 +105,7 @@ import { useHasOwnComputer, useOwnWebComputers } from "../../state/ownComputers"
 import { homeRowRecordScope, withHomeDisplayNames, type HomeWebComputer } from "./homeProjectRows";
 import { useProjectRecords } from "../../lib/useProjectRecords";
 import { useHomeRowRemoval } from "./useHomeRowRemoval";
+import { requestCopiesMenu } from "./removeProjectRequest";
 import { plainErrorText } from "../../lib/plainError";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { BRAND } from "../../../shared/brand";
@@ -201,7 +202,7 @@ export function ProjectWelcomePage() {
   );
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
-  const [projectIntent, setProjectIntent] = useState<HomeProjectAction | "github" | "open" | "project-browse" | null>(null);
+  const [projectIntent, setProjectIntent] = useState<HomeProjectAction | null>(null);
   const webTwilight = useAppearanceStore((s) => webMode && !s.interfacePreferences.scene?.choiceMade);
   const [composerReady, setComposerReady] = useState(false);
   const openAddProject = useCallback(() => setProjectIntent("project-add"), []);
@@ -297,7 +298,7 @@ export function ProjectWelcomePage() {
       clearTypingQuiet();
     };
   }, [clearTypingQuiet, editingHome, homeMode]);
-  const { status: accountStatus } = useAccountStatus();
+  const { status: accountStatus, loading: accountStatusLoading } = useAccountStatus();
   const cloudAccount = useCloudAccount(true);
   const firstName = !useStreamerMode() && accountStatus.signedIn ? accountStatus.name?.trim().split(/\s+/)[0] || null : null;
   useEffect(() => {
@@ -430,8 +431,8 @@ export function ProjectWelcomePage() {
 
   // One source: the account's projects decide the rows and the count, on
   // every client; a project with no computer online opens as its repository
-  // tab with no machine (0M). This computer's other folders follow.
-  const { pendingForgetKeys, handleRemoveRow, handleShowAgain, handleHideGroup } = useHomeRowRemoval({ recentProjects, setRecentProjects, setRowError });
+  // tab with no machine (0M). Folders kept on one computer are in the same list.
+  const { pendingForgetKeys, handleRemoveRow, handleShowAgain } = useHomeRowRemoval({ recentProjects, setRecentProjects, setRowError });
   const { list: listedHomeRows, accountListState, openNoMachineTab } = useHomeAccountProjects({
     webMode,
     recentProjects,
@@ -445,7 +446,7 @@ export function ProjectWelcomePage() {
   // Each row named as its project tab is (the account's display name, else
   // this computer's own name for its folder here).
   const { recordScopes: homeRecordScopes, localRoots: homeLocalRoots } = useMemo(() => {
-    const rows = [...listedHomeRows.accountRows, ...listedHomeRows.hiddenRows, ...listedHomeRows.localGroups.flatMap((group) => group.rows)];
+    const rows = [...listedHomeRows.rows, ...listedHomeRows.hiddenRows];
     return {
       recordScopes: rows.flatMap((row) => homeRowRecordScope(row) ?? []),
       localRoots: rows.flatMap((row) => (row.rp.kind !== "remote" && row.rp.rootPath ? [row.rp.rootPath] : [])),
@@ -453,10 +454,7 @@ export function ProjectWelcomePage() {
   }, [listedHomeRows]);
   const homeRecordNames = useProjectRecords(homeRecordScopes, null, homeLocalRoots);
   const homeList = useMemo(() => withHomeDisplayNames(listedHomeRows, homeRecordNames), [homeRecordNames, listedHomeRows]);
-  const homeRows = useMemo(
-    () => [...homeList.accountRows, ...homeList.localGroups.flatMap((group) => group.rows)],
-    [homeList],
-  );
+  const homeRows = homeList.rows;
   const visibleProjectGroups = useMemo(() => homeRows.map((row) => row.group), [homeRows]);
 
   // Selecting anything on the hosted client connects its machine first — a
@@ -685,7 +683,7 @@ export function ProjectWelcomePage() {
     [switchProjectToPath],
   );
 
-  const [rowMenu, setRowMenu] = useState<(NonNullable<ContextMenuState> & { key: string }) | null>(null);
+  const [rowMenu, setRowMenu] = useState<(NonNullable<ContextMenuState> & { key: string; closeDialog?: () => void }) | null>(null);
   const closeRowMenu = useCallback(() => setRowMenu(null), []);
   const [iconDialogTarget, setIconDialogTarget] = useState<ProjectIconDialogTarget | null>(null);
   const closeIconDialog = useCallback(() => setIconDialogTarget(null), []);
@@ -755,6 +753,18 @@ export function ProjectWelcomePage() {
             onSelect: () => setMergeTarget(rp),
           }
         : null,
+      row.kind === "account" && row.copies.length > 0
+        ? {
+            kind: "item",
+            key: "computers-with-copy",
+            label: "Computers with a copy\u2026",
+            icon: Desktop,
+            onSelect: () => {
+              rowMenu.closeDialog?.();
+              requestCopiesMenu({ x: rowMenu.x, y: rowMenu.y, projectId: row.key });
+            },
+          }
+        : null,
       { kind: "separator", key: "sep-copy" },
       ...sections.copy,
       !webMode ? { kind: "separator", key: "sep-remove" } : null,
@@ -804,8 +814,8 @@ export function ProjectWelcomePage() {
   useDesktopFirstAccountTab({ enabled: !webMode && recentsLoaded, hasLocalProjects: recentProjects.length > 0 });
 
   // Home Composer's Project Picker state (shared HomeProjectList source of truth).
-  const pickerGroups = useMemo(
-    () => buildHomeProjectPickerGroups({
+  const pickerItems = useMemo(
+    () => buildHomeProjectPickerItems({
       list: homeList,
       webMode,
       webMachine: (targetId) => {
@@ -864,9 +874,9 @@ export function ProjectWelcomePage() {
 
   const destinationsHydrated = webMode
     ? accountListState !== "unknown"
-    : (recentsLoaded && (!accountStatus.signedIn || accountListState !== "unknown"));
+    : (recentsLoaded && !accountStatusLoading && (!accountStatus.signedIn || accountListState !== "unknown"));
 
-  const emptyHome = !homeList.accountCount && !homeRows.length && !homeList.hiddenRows.length && !recentListError;
+  const emptyHome = !homeRows.length && !homeList.hiddenRows.length && !recentListError;
   const firstPrompt = homeMode === "chat" && emptyHome && !editingHome;
 
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
@@ -879,19 +889,19 @@ export function ProjectWelcomePage() {
       }
       if (manualSelection.kind === "local-folder") {
         // Once the folder is a saved project, its real row takes over.
-        const saved = pickerGroups.allProjectItems.find(
+        const saved = pickerItems.find(
           (item) => item.isLocal && arePathsEqual(item.row.rp.rootPath, manualSelection.rootPath),
         );
         return saved ?? manualSelection;
       }
       // The same project under a new row (the account list took it in) stays picked.
-      const updated = pickerGroups.allProjectItems.find((item) => item.id === manualSelection.id)
-        ?? pickerGroups.allProjectItems.find((item) => sameProjectRow(item, manualSelection));
+      const updated = pickerItems.find((item) => item.id === manualSelection.id)
+        ?? pickerItems.find((item) => sameProjectRow(item, manualSelection));
       // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
       if (updated) return updated;
     }
     const existingDefault = defaultHomePickerSelection({
-      allProjectItems: pickerGroups.allProjectItems,
+      items: pickerItems,
       preferredRootPath: preferredFirstRunRoot,
     });
     if (existingDefault) return existingDefault;
@@ -905,7 +915,7 @@ export function ProjectWelcomePage() {
     destinationsHydrated,
     emptyHome,
     manualSelection,
-    pickerGroups.allProjectItems,
+    pickerItems,
     preferredFirstRunRoot,
     showChatWithoutProject,
   ]);
@@ -920,11 +930,8 @@ export function ProjectWelcomePage() {
     }
   }, [preferredFirstRunRoot, selectedComposerTarget]);
 
-  const homeHydrated = webMode ? (homeList.accountCount != null || recentsLoaded) : recentsLoaded;
-  const localOnlyCount = homeList.localGroups.reduce((acc, group) => acc + group.rows.length, 0);
-  const homeProjectCount = homeList.accountCount != null
-    ? homeList.accountCount + localOnlyCount
-    : homeRows.length + homeList.hiddenRows.length;
+  const homeHydrated = webMode ? accountListState === "ready" : recentsLoaded;
+  const homeProjectCount = homeRows.length + homeList.hiddenRows.length;
   const freeGithubGateRaw = (cloudAccount as { freeGithubGate?: "on" | "open" } | null)?.freeGithubGate;
   const freeGithubGateMode = freeGithubGateRaw === "open" || freeGithubGateRaw === "on" ? freeGithubGateRaw : "unknown";
   const landingSeenReportedRef = useRef<string | null>(null);
@@ -975,11 +982,8 @@ export function ProjectWelcomePage() {
   const projectsCard = useCallback((preview: boolean) => (
     <ProjectsCard
       preview={preview}
-      rows={homeList.accountRows}
+      rows={homeList.rows}
       hiddenRows={homeList.hiddenRows}
-      localGroups={homeList.localGroups}
-      // The account's count, hidden rows included; this computer's recents when there is no account list.
-      count={homeList.accountCount ?? homeRows.length}
       webMode={webMode}
       listRef={listRef}
       onListKeyDown={handleListKeyDown}
@@ -996,7 +1000,6 @@ export function ProjectWelcomePage() {
       onTogglePin={handleTogglePin}
       onRemove={handleRemoveRow}
       onShowAgain={handleShowAgain}
-      onHideGroup={handleHideGroup}
       onMerge={setMergeTarget}
       onRowMenu={setRowMenu}
     />
@@ -1005,7 +1008,6 @@ export function ProjectWelcomePage() {
     connectionByTarget,
     handleRemoveRow,
     handleShowAgain,
-    handleHideGroup,
     handleListKeyDown,
     handleOpen,
     handleTogglePin,
@@ -1014,7 +1016,6 @@ export function ProjectWelcomePage() {
     project?.rootPath,
     projectBinding,
     homeList,
-    homeRows.length,
     sharedRows,
     webMachineByAccountKey,
     webMachineByKey,
@@ -1269,7 +1270,7 @@ export function ProjectWelcomePage() {
                 <HomeComposer
                   firstPrompt={firstPrompt}
                   onReady={webTwilight ? setComposerReady : undefined}
-                  groups={pickerGroups}
+                  projectItems={pickerItems}
                   selected={selectedComposerTarget}
                   onSelectTarget={handleSelectComposerTarget}
                   onOpenTarget={handleOpenComposerTarget}
@@ -1291,47 +1292,31 @@ export function ProjectWelcomePage() {
                 />
               </Suspense>
 
-              {firstPrompt ? (
-                <div className="ade-home-quick-actions">
-                  <button type="button" onClick={() => setProjectIntent("project-create")}>
-                    <Plus size={16} aria-hidden />New project
-                  </button>
-                  <button type="button" onClick={() => setProjectIntent("github")}>
-                    <GithubLogo size={16} weight="fill" aria-hidden />From GitHub
-                  </button>
-                  <button type="button" onClick={() => setProjectIntent(webMode ? "open" : "project-browse")}>
-                    <FolderOpen size={16} weight="duotone" aria-hidden />Open a folder
-                  </button>
-                </div>
-              ) : (
-                <>
-                  <div
-                    className="ade-home-chat-widgets"
-                    data-multi={layoutCells(homeItems).length > 2 ? "true" : undefined}
-                  >
-                    <HomeWidgetGrid
-                      style={appearanceStyle}
-                      renderWidget={renderWidget}
-                      minColumnWidth={260}
-                      fillWidth
-                    />
-                  </div>
+              <div
+                className="ade-home-chat-widgets"
+                data-multi={layoutCells(homeItems).length > 2 ? "true" : undefined}
+              >
+                <HomeWidgetGrid
+                  style={appearanceStyle}
+                  renderWidget={renderWidget}
+                  minColumnWidth={260}
+                  fillWidth
+                />
+              </div>
 
-                  {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
-                  {webMode && !hasOwnComputer && homeRows.length === 0 ? (
-                    <button
-                      type="button"
-                      className="ade-home-install-link"
-                      data-testid="home-install-desktop-pill"
-                      onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
-                    >
-                      <Laptop size={13} aria-hidden />
-                      <span>Download {BRAND.NAME} Desktop</span>
-                      <ArrowUpRight size={12} aria-hidden />
-                    </button>
-                  ) : null}
-                </>
-              )}
+              {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
+              {webMode && !hasOwnComputer && homeRows.length === 0 ? (
+                <button
+                  type="button"
+                  className="ade-home-install-link"
+                  data-testid="home-install-desktop-pill"
+                  onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+                >
+                  <Laptop size={13} aria-hidden />
+                  <span>Download {BRAND.NAME} Desktop</span>
+                  <ArrowUpRight size={12} aria-hidden />
+                </button>
+              ) : null}
             </div>
           </div>
         ) : (
@@ -1439,7 +1424,7 @@ export function ProjectWelcomePage() {
               <div className="ade-home-hybrid-prompt" onBlurCapture={clearTypingQuiet}>
                 <Suspense fallback={<div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
                   <HomeComposer
-                    groups={pickerGroups}
+                    projectItems={pickerItems}
                     selected={selectedComposerTarget}
                     onSelectTarget={handleSelectComposerTarget}
                     onOpenTarget={handleOpenComposerTarget}
@@ -1513,8 +1498,7 @@ export function ProjectWelcomePage() {
           <CommandPalette
             open
             onOpenChange={(open) => { if (!open) setProjectIntent(null); }}
-            intent={projectIntent === "github" || projectIntent === "open" ? "project-add" : projectIntent}
-            projectEntry={projectIntent === "github" || projectIntent === "open" ? projectIntent : undefined}
+            intent={projectIntent}
           />
         </Suspense>
       ) : null}

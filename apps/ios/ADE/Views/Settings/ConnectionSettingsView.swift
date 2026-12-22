@@ -1113,7 +1113,7 @@ func settingsMachineRowErrorsRetiring<Failure>(
 
 // MARK: - Settings › Projects
 
-/// Synced account projects and where their checkouts live across computers.
+/// The account's projects, one list whatever computer holds them.
 /// Tapping a project opens `ProjectLocationScreen` to inspect folders, clone
 /// onto another machine, or change the main checkout used for new lanes.
 private struct SettingsProjectsPage: View {
@@ -1122,28 +1122,28 @@ private struct SettingsProjectsPage: View {
 
   private var projects: [AccountProject] {
     store.liveProjects.sorted { lhs, rhs in
-      lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+      lhs.shownName.localizedCaseInsensitiveCompare(rhs.shownName) == .orderedAscending
     }
   }
 
   var body: some View {
     ADESettingsPage(route: .projects) {
       if account.phase != .signedIn {
-        ADESettingsNotice(message: "Sign in to manage projects across your computers.", tone: .neutral)
+        ADESettingsNotice(message: "Sign in to see your projects.", tone: .neutral)
       } else if projects.isEmpty {
-        ADESettingsNotice(message: "No synced projects yet. Open a repository in \(Brand.name) on a computer to sync it.", tone: .neutral)
+        ADESettingsNotice(message: "No projects yet. Start one from Home.", tone: .neutral)
       } else {
-        ADESettingsSection("Synced repositories", symbol: "folder", tint: .teal) {
+        ADESettingsSection("Your projects", symbol: "folder", tint: .teal) {
           ADESettingsRows {
             ForEach(projects) { project in
               NavigationLink {
                 ProjectLocationScreen(projectId: project.id)
               } label: {
-                let machineCount = Set(project.copies.map(\.machineKey)).count
-                let subtitle = "\(project.owner)/\(project.name) · \(machineCount == 1 ? "1 computer" : "\(machineCount) computers")"
                 ADESettingsRow(
-                  title: project.name,
-                  hint: subtitle,
+                  title: project.shownName,
+                  hint: project.storageKind == "local"
+                    ? hubLocalPlaceLine(project, machines: account.machines)
+                    : project.addressLabel,
                   symbol: "folder",
                   tint: .teal
                 ) {

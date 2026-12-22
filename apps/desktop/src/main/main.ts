@@ -347,6 +347,7 @@ import {
   parseSavedRemoteProjectBinding as parseSavedRemoteProjectBindingWith,
   sanitizeRendererProjectBinding as sanitizeRendererProjectBindingWith,
 } from "../shared/projectBinding";
+import { createAccountProjectMetadata } from "./services/projects/accountProjectMetadata";
 import { resolveMobileProjectIconDataUrl } from "./services/projects/projectIconThumbnail";
 import { decodeProjectIconUpload, importProjectIconBytes } from "./services/projects/projectIconResolver";
 import { normalizeStartupProjectState, resolveStartupProject } from "./services/projects/startupProjectResolver";
@@ -3454,6 +3455,14 @@ app.whenReady().then(async () => {
     lastReadableAccountOwnerId = null;
     return null;
   };
+  const mobileMetadata = createAccountProjectMetadata({
+    adeDir: machineAdeLayout.adeDir,
+    userId: readAccountOwnerId,
+    baseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    token: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getAccessToken(),
+    warn: (event) => localRuntimeLogger.warn(event),
+  });
+  const mobileAccountRow = (root: string) => mobileMetadata.linked(new ProjectRegistry(machineAdeLayout).findAtRootPath(root));
   /** The last account notification settings any window loaded, for this computer's alerts. */
   let attentionPreferencesForAlerts: { ownerId: string; preferences: AttentionPreferences } | null = null;
   let notificationPushStore: ReturnType<typeof createPushRegistrationStore> | undefined;
@@ -8421,6 +8430,8 @@ app.whenReady().then(async () => {
       },
       projectCatalogProvider: {
         listProjects: listMobileSyncProjects,
+        copyCommand: createProjectCopyService(new ProjectRegistry(machineAdeLayout),
+          readAccountOwnerId, projectScaffoldService.cloneRepository).command,
         prepareProjectConnection: prepareMobileSyncProjectConnection,
         completeProjectConnection: completeMobileSyncProjectConnection,
         browseDirectories: async (input: ProjectBrowseInput) => {
@@ -10169,7 +10180,7 @@ app.whenReady().then(async () => {
       ...repositoryIdentity,
       defaultBaseRef: ctx.project.baseRef,
       lastOpenedAt: recent?.summary.lastOpenedAt ?? null,
-      iconDataUrl: mobileProjectIconDataUrl(ctx.project.rootPath),
+      ...mobileProjectMetadata(ctx.project.rootPath),
       laneCount,
       isAvailable: fs.existsSync(ctx.project.rootPath),
       isCached: false,
@@ -10189,12 +10200,20 @@ app.whenReady().then(async () => {
       ...mobileProjectRepositoryIdentityFromGitOrigin(gitOriginUrl),
       defaultBaseRef: recent.defaultBaseRef,
       lastOpenedAt: recent.summary.lastOpenedAt,
-      iconDataUrl: mobileProjectIconDataUrl(recent.summary.rootPath),
+      ...mobileProjectMetadata(recent.summary.rootPath),
       laneCount: recent.summary.laneCount ?? 0,
       isAvailable: recent.summary.exists,
       isCached: false,
       isOpen: false,
     };
+  }
+
+  function mobileProjectMetadata(root: string) {
+    const row = mobileAccountRow(root);
+    if (!row) return { iconDataUrl: mobileProjectIconDataUrl(root) };
+    const iconDataUrl = row.iconSource ? row.iconDataUrl ?? null : mobileProjectIconDataUrl(root);
+    mobileMetadata.detect(row, iconDataUrl);
+    return { accountProjectId: row.id, displayName: row.displayName ?? row.name, iconDataUrl };
   }
 
   function mobileProjectIconDataUrl(projectRoot: string): string | null {
@@ -10355,6 +10374,12 @@ app.whenReady().then(async () => {
     try {
       const upload = decodeProjectIconUpload(input, "project_set_icon_request");
       importProjectIconBytes(root, upload.fileName, upload.data);
+      const row = mobileAccountRow(root);
+      if (row) {
+        const iconDataUrl = mobileProjectIconDataUrl(root);
+        if (!iconDataUrl) throw new Error("Could not make a PNG thumbnail for this icon.");
+        await mobileMetadata.update(row, { iconSource: "custom", iconDataUrl });
+      }
     } catch (error) {
       return {
         ok: false,

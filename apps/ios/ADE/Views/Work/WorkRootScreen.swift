@@ -337,7 +337,14 @@ struct WorkRootSyncInputs: Equatable {
     pendingChatCreations = sync.pendingChatCreations
     laneGithubPrItems = sync.laneGithubPrItems
     pendingLaneDeletionIds = sync.pendingLaneDeletionIds
-    projectIconDataUrl = activeProject?.iconDataUrl
+    let store = AccountProjectStore.shared
+    let linkedId = accountScopeProjectId ?? activeProject?.accountProjectId
+    let linked = linkedId.flatMap { store.listState.rows[$0] }
+    if let account = linked ?? sync.accountProjectForActiveProject(), account.isLive {
+      projectIconDataUrl = account.shownIcon(activeProject?.iconDataUrl)
+    } else {
+      projectIconDataUrl = activeProject?.iconDataUrl
+    }
     showsLinear = sync.activeProjectId != nil || sync.linearReadsThroughAccount
     showsCursorCloud = sync.activeProjectId != nil
       && sync.cursorCloudConnected
@@ -447,6 +454,7 @@ struct WorkRootSyncInputs: Equatable {
 /// It also owns the navigation path, so "is the list on screen" (tab active and
 /// nothing pushed) is known here, where the inputs are narrowed.
 struct WorkRootScreen: View {
+  @ObservedObject private var accountProjects = AccountProjectStore.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
 

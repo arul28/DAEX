@@ -1,26 +1,8 @@
 /**
- * `ade git credential <get|store|erase>`: a git credential helper that answers
- * with ADE's GitHub token for https://github.com, read when git asks
- * (environment, then `gh`, then the token saved in ADE), never stored.
- *
- * Only a clone made on an ADE Cloud computer records it, in that clone's
- * local config (`projectScaffoldService.ts`), so a plain `git push` in a
- * terminal there signs in while no token sits in `.git/config`. On a
- * person's own computer no helper is recorded: ADE's own fetch and push pass
- * the token per command, and the person's own git setup works as in any
- * repository.
- *
- * The recorded entries are an empty `credential.https://github.com.helper`
- * first, which resets the list, then ADE's: git sends `store` to every helper
- * after a request succeeds, so a system or global helper (the image's, a
- * Keychain, Git Credential Manager) would otherwise save ADE's token for
- * every github.com repository. The helper names the launcher by an absolute,
- * sh-quoted path (git runs `!` helpers through `sh`), never a bare `ade`
- * that a terminal's PATH may not have.
- *
- * Git's protocol: key=value lines on stdin ending with a blank line; for
- * `get`, answer `username=` and `password=` lines, or nothing to let git try
- * its next helper. `store` and `erase` are ignored: ADE owns the token.
+ * Git reads GitHub or repository-scoped DAEX credentials on demand. Reset
+ * inherited helpers first so Git never sends the token to a credential store.
+ * Cloud computers configure both globally and repair moved checkouts locally.
+ * On personal computers only DAEX-hosted checkouts record a helper.
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -350,13 +332,65 @@ function entriesAreOnlyOurs(entries: readonly string[], recordedLauncher: string
   });
 }
 
-/**
- * Ensures a DAEX Cloud computer has `credential.https://github.com.helper`
- * pointing at its live `ade git credential` launcher in global git config,
- * without overwriting a helper a person set. Covers repos cloned outside
- * `projectScaffoldService` (a scout's workspace, manual clones, submodules,
- * and pre-update clones whose legacy header was cleaned up). Never throws.
- */
+const cloudCredentialHosts = [
+  { helperKey: ADE_GIT_CREDENTIAL_HELPER_KEY },
+  ...Array.from(DAEX_GIT_HOSTS, daexGitCredentialConfigKeys),
+];
+
+/** A local checkout without a helper inherits the global one. Only repair
+ * local overrides, so a drive move cannot shadow a person's global helper. */
+async function configureCloudCredentials(
+  cwd: string,
+  scope: "--global" | "--local",
+  launcher: string,
+  recordedLauncher: string | null,
+  isExecutable: (file: string) => boolean,
+) {
+  const target = adeGitCredentialHelperValue(launcher);
+  const read = await runGitConfig(["config", scope, "--null", "--get-regexp", "^credential\\.https://.*\\.(helper|usehttppath|interactive)$"], cwd);
+  if (read.exitCode !== 0 && read.exitCode !== 1) throw new Error(`git config ${scope} read failed (${read.exitCode})`);
+  const config = new Map<string, string[]>();
+  for (const item of read.stdout.split("\0")) {
+    const sep = item.indexOf("\n");
+    if (sep < 0) continue;
+    const key = item.slice(0, sep).toLowerCase();
+    config.set(key, [...(config.get(key) ?? []), item.slice(sep + 1)]);
+  }
+  let kept = false;
+  let changed = false;
+  const write = async (option: string, key: string, value: string) => {
+    const result = await runGitConfig(["config", scope, option, key, value], cwd);
+    if (result.exitCode !== 0) throw new Error(`git config ${scope} ${option} failed (${result.exitCode})`);
+    changed = true;
+  };
+  for (const host of cloudCredentialHosts) {
+    const entries = config.get(host.helperKey) ?? [];
+    if (!entriesAreOnlyOurs(entries, recordedLauncher)) {
+      kept = true;
+      continue;
+    }
+    if ("useHttpPathKey" in host) {
+      for (const [key, value] of [[host.useHttpPathKey, "true"], [host.interactiveKey, "false"]] as const) {
+        const current = config.get(key.toLowerCase());
+        if (scope === "--local" && !entries.length && !current) continue;
+        if (current?.length !== 1 || current[0] !== value) await write("--replace-all", key, value);
+      }
+    }
+    if (scope === "--local" && !entries.length) continue;
+    const live = scope === "--local" && entries[1] && parseAdeGitCredentialHelperLauncher(entries[1]);
+    if (entries.length === 2 && entries[0] === "" && (entries[1] === target || (live && isExecutable(live)))) continue;
+    await write("--replace-all", host.helperKey, "");
+    try {
+      await write("--add", host.helperKey, target);
+    } catch (error) {
+      // A lone reset would mask the global helper and look like a user override on the next boot.
+      await runGitConfig(["config", scope, "--unset-all", host.helperKey, "^$"], cwd);
+      throw error;
+    }
+  }
+  return { kept, changed };
+}
+
 export async function ensureCloudGitCredentialHelper(deps: {
   adeHome: string;
   launcher?: string | null;
@@ -367,35 +401,13 @@ export async function ensureCloudGitCredentialHelper(deps: {
     ? deps.launcher
     : cloudAdeLauncherPath(deps.adeHome, deps.isExecutable);
   if (!launcher) return { state: "skipped", reason: "no_launcher" };
-  const target = adeGitCredentialHelperValue(launcher);
   try {
-    const current = await runGitConfig(["config", "--global", "--get-all", ADE_GIT_CREDENTIAL_HELPER_KEY], os.homedir());
-    if (current.exitCode !== 0 && current.exitCode !== 1) {
-      throw new Error(`git config --global --get-all exited ${current.exitCode}`);
-    }
-    const entries = current.exitCode === 1 ? [] : current.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
     const recorded = readHelperState(deps.adeHome);
-    if (entries.length > 0 && !entriesAreOnlyOurs(entries, recorded?.launcher ?? null)) {
-      return { state: "kept" };
-    }
-    if (entries.length === 2 && entries[0] === "" && entries[1] === target) {
-      if (recorded?.launcher !== launcher) writeHelperState(deps.adeHome, { v: 1, launcher });
-      return { state: "current", launcher };
-    }
-    if (entries.length > 0) {
-      const unset = await runGitConfig(["config", "--global", "--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY], os.homedir());
-      if (unset.exitCode !== 0 && unset.exitCode !== 5) {
-        throw new Error(`git config --global --unset-all exited ${unset.exitCode}`);
-      }
-    }
-    for (const [index, value] of ["", target].entries()) {
-      const add = await runGitConfig(["config", "--global", "--add", ADE_GIT_CREDENTIAL_HELPER_KEY, value], os.homedir());
-      if (add.exitCode !== 0) {
-        if (index > 0) await runGitConfig(["config", "--global", "--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY], os.homedir());
-        throw new Error(`git config --global --add exited ${add.exitCode}`);
-      }
-    }
-    writeHelperState(deps.adeHome, { v: 1, launcher });
+    const { kept, changed } = await configureCloudCredentials(os.homedir(), "--global", launcher,
+      recorded?.launcher ?? null, deps.isExecutable ?? isExecutableFile);
+    if (kept) return { state: "kept" };
+    if (recorded?.launcher !== launcher) writeHelperState(deps.adeHome, { v: 1, launcher });
+    if (!changed) return { state: "current", launcher };
     deps.logger?.info("cloud.git_credential_helper_written", { launcher });
     return { state: "written", launcher };
   } catch (error) {
@@ -406,7 +418,7 @@ export async function ensureCloudGitCredentialHelper(deps: {
 }
 
 /**
- * Repairs a clone's local `credential.https://github.com.helper` on a cloud
+ * Repairs a clone's local GitHub and DAEX helpers on a cloud
  * computer when it still names a DAEX launcher that no longer exists (for
  * example after moving a cloud computer whose `~/.ade/bin/ade` stayed behind).
  * Leaves any helper a person configured untouched. Never throws.
@@ -421,28 +433,8 @@ export async function repairCloudLocalCredentialHelper(
 ): Promise<"repaired" | "unchanged" | "failed"> {
   const isExec = deps.isExecutable ?? isExecutableFile;
   try {
-    const current = await runGitConfig(["config", "--local", "--get-all", ADE_GIT_CREDENTIAL_HELPER_KEY], rootPath);
-    if (current.exitCode === 1) return "unchanged";
-    if (current.exitCode !== 0) return "failed";
-    const entries = current.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
-    if (!entriesAreOnlyOurs(entries, null)) return "unchanged";
-    const nonEmpty = entries.filter((entry) => entry.length > 0);
-    if (nonEmpty.length === 0) return "unchanged";
-    const anyMissing = nonEmpty.some((entry) => {
-      const recordedLauncher = parseAdeGitCredentialHelperLauncher(entry);
-      return recordedLauncher !== null && !isExec(recordedLauncher);
-    });
-    if (!anyMissing) return "unchanged";
-    const target = adeGitCredentialHelperValue(deps.launcher);
-    const unset = await runGitConfig(["config", "--local", "--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY], rootPath);
-    if (unset.exitCode !== 0 && unset.exitCode !== 5) return "failed";
-    for (const [index, value] of ["", target].entries()) {
-      const add = await runGitConfig(["config", "--local", "--add", ADE_GIT_CREDENTIAL_HELPER_KEY, value], rootPath);
-      if (add.exitCode !== 0) {
-        if (index > 0) await runGitConfig(["config", "--local", "--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY], rootPath);
-        return "failed";
-      }
-    }
+    const { changed } = await configureCloudCredentials(rootPath, "--local", deps.launcher, null, isExec);
+    if (!changed) return "unchanged";
     deps.logger?.info("cloud.git_local_credential_helper_repaired", { rootPath, launcher: deps.launcher });
     return "repaired";
   } catch (error) {

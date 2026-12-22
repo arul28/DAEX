@@ -9,7 +9,7 @@ async function githubMissing(env: CloudEnv, userId: string, repoId: number, now:
   if (!runtime) return false;
   const auth = await serveToken(runtime, userId, { rejectedSha256: null }, now);
   if (auth.kind !== "token") return false;
-  const result = await fetch(runtime.config.apiBase + "/repositories/" + repoId, { redirect: "error", signal: AbortSignal.timeout(5000),
+  const result = await fetch(runtime.config.apiBase + "/repositories/" + repoId, { redirect: "manual", signal: AbortSignal.timeout(5000),
     headers: { authorization: "Bearer " + auth.token.accessToken, "user-agent": "DAEX" } });
   void result.body?.cancel();
   if (result.status === 404) return true;

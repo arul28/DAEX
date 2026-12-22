@@ -7,6 +7,8 @@ import SwiftUI
 struct HubPhoneLayout<Title: View, FilterBar: View, Roster: View, Composer: View>: View {
   @Binding var composerExpanded: Bool
   let actions: HubToolbarActions
+  /// False while the list has a bar of its own at the bottom.
+  var fadesBottom = true
   @ViewBuilder var title: () -> Title
   @ViewBuilder var filterBar: () -> FilterBar
   @ViewBuilder var roster: () -> Roster
@@ -34,8 +36,9 @@ struct HubPhoneLayout<Title: View, FilterBar: View, Roster: View, Composer: View
       }
       roster()
         .frame(maxHeight: .infinity)
-        // The list ends at the composer's top, never behind it.
-        .clipped()
+        // The list ends at the composer's top, never behind it. It fades
+        // there, inside its own padding: a clip cut the tiles in a line.
+        .hubFadedListEdges(top: 8, bottom: fadesBottom ? 16 : 0)
         // While the composer is expanded, a dim scrim covers the list: it
         // swallows taps and drags (no accidental row opens), and any touch on
         // it collapses the composer.
@@ -109,4 +112,20 @@ struct HubPhoneLayout<Title: View, FilterBar: View, Roster: View, Composer: View
 private struct HubStatusBandGeometry: Equatable {
   var band: CGSize?
   var detail: String
+}
+
+extension View {
+  /// Fades a list out at its edges. Give each edge no more than the list's
+  /// own padding there, so a list at rest shows its end rows in full.
+  func hubFadedListEdges(top: CGFloat, bottom: CGFloat) -> some View {
+    mask {
+      VStack(spacing: 0) {
+        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+          .frame(height: top)
+        Color.black
+        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+          .frame(height: bottom)
+      }
+    }
+  }
 }

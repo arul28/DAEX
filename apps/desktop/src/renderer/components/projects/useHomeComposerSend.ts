@@ -6,6 +6,9 @@ import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { peekHomePromptHandoff, queueHomePromptHandoff, setPendingWorktreeHomeSend, type HomePromptHandoffAction } from "../../lib/homePromptHandoff";
 import type { QuickPromptProjectPick } from "../../../shared/quickPrompt";
 import type { HomePickerSelection } from "../home/homeProjectPickerModel";
+import type { CreateProjectInput, CreateProjectResult } from "../../../shared/types";
+import { fetchAccountStatus } from "../../lib/account";
+import { extractCodeFromMessage } from "../../lib/codedError";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { plainErrorText } from "../../lib/plainError";
 import {
@@ -21,6 +24,24 @@ import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
 import { openHomeWorkDraft } from "./openHomeWorkDraft";
 import { captureInstantProjectCreated } from "../home/homeAnalytics";
 import { classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
+
+/** How many numbered folders a name DAEX chose tries before it gives up. */
+const FOLDER_NAME_TRIES = 20;
+
+/**
+ * Creates the project's folder. A name DAEX chose from the prompt can meet a
+ * folder of an earlier project: it takes the next free number ("notes-2"). A
+ * name the person typed is theirs, so a taken one is an error to read.
+ */
+async function createLocalProject(input: CreateProjectInput, autoNamed: boolean): Promise<CreateProjectResult> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await window.ade.project.createLocal({ ...input, name: attempt === 1 ? input.name : `${input.name}-${attempt}` });
+    } catch (error) {
+      if (!autoNamed || attempt >= FOLDER_NAME_TRIES || extractCodeFromMessage(error) !== "target_exists") throw error;
+    }
+  }
+}
 
 type WebMachine = ReturnType<typeof useWebMachines>[number];
 
@@ -142,12 +163,7 @@ export function useHomeComposerSend(args: {
           const resolvedName = target.name.trim()
             || await resolveHomeProjectName({ prompt: text, modelId });
           const requestId = launch.operationId?.trim() || undefined;
-          const runLocally = !webMode && (
-            target.keepLocalOnly
-            || launch.executionDestination === "local"
-            || (!launch.cloudSizeId && pick?.kind === "local")
-          );
-          if (runLocally) {
+          if (!webMode && (target.keepLocalOnly || launch.executionDestination !== "cloud")) {
             const parentDir = (await getDefaultProjectsFolder())
               ?? (await window.ade.project.getDefaultParentDir().catch(() => ""));
             if (!parentDir) {
@@ -155,7 +171,9 @@ export function useHomeComposerSend(args: {
               return false;
             }
             let daexRemoteUrl: string | undefined;
-            if (!target.keepLocalOnly) {
+            // Signed out, the project has no account to sync with: it stays on this computer.
+            const { signedIn } = await fetchAccountStatus();
+            if (signedIn && !target.keepLocalOnly) {
               const hostedStartedAt = Date.now();
               try {
                 const created = await createHostedProject({
@@ -179,12 +197,12 @@ export function useHomeComposerSend(args: {
                 throw hostedError;
               }
             }
-            const createdLocal = await window.ade.project.createLocal({
+            const createdLocal = await createLocalProject({
               name: resolvedName,
               parentDir,
               initialCommit: true,
               ...(daexRemoteUrl ? { daexRemoteUrl } : {}),
-            });
+            }, !target.name.trim());
             await switchProjectToPath(createdLocal.rootPath);
             return finishLocalOpen(createdLocal.rootPath);
           }

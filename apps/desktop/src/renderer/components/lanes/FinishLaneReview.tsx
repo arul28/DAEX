@@ -292,7 +292,7 @@ export function FinishLaneReview({
           ) : null}
         </div>
 
-        <div className="flex shrink-0 items-center justify-end gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center justify-end gap-1.5">
           {state.kind !== "merged" && state.kind !== "undoing" && onSeeChanges ? (
             <button
               type="button"

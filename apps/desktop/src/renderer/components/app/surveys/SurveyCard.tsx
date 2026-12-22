@@ -435,6 +435,18 @@ export default function SurveyCard({
     return [primary, { label: "Not now", variant: "secondary", title: "Hide this question", onClick: dismiss }];
   }, [advance, dismiss, filled, last, question, retry, send]);
 
+  // One element until the question changes: this card also reads the banner
+  // store, so a new element on each render would update the store without end.
+  const title = useMemo(() => (question ? (
+    <span style={TITLE_ROW}>
+      <span>{question.question}</span>
+      {survey.questions.length > 1 ? (
+        <span className="kit-num" style={STEP_NUM}>
+          {step + 1} of {survey.questions.length}
+        </span>
+      ) : null}
+    </span>
+  ) : null), [question, step, survey.questions.length]);
   const icon = useMemo(() => <ChatCircleText size={20} weight="duotone" />, []);
   const hasOpenQuestion = useMemo(() => survey.questions.some((q) => q.type === "open"), [survey.questions]);
   const desktopRewardHint = !isWebClientMode() && hasOpenQuestion
@@ -452,16 +464,7 @@ export default function SurveyCard({
           icon,
           eyebrow: null,
           ariaLabel: question.question,
-          title: (
-            <span style={TITLE_ROW}>
-              <span>{question.question}</span>
-              {survey.questions.length > 1 ? (
-                <span className="kit-num" style={STEP_NUM}>
-                  {step + 1} of {survey.questions.length}
-                </span>
-              ) : null}
-            </span>
-          ),
+          title,
           detail: detailText,
           extra,
           actions,

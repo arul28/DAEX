@@ -7,55 +7,44 @@
   --project-amber: var(--sky-gold);
   --project-blue: var(--sky-dusk);
   --project-surface: var(--color-popup-bg);
-  --project-inset: var(--craft-recessed, color-mix(in srgb, var(--color-bg) 46%, transparent));
+  --project-inset: var(--craft-recessed);
+  --project-track: var(--craft-recessed);
   --project-edge: color-mix(in srgb, var(--color-fg) 13%, transparent);
   --project-glint: var(--craft-specular, color-mix(in srgb, var(--color-fg) 18%, transparent));
   --project-shadow: oklch(from var(--color-bg) 0 0 0 / .55);
-  --project-glass: 78%;
+  --project-raised: var(--craft-raised);
+  --project-lift: 0 0 0 .5px var(--project-edge), 0 1px 3px -1px var(--project-shadow);
+  --project-glass: 54%;
   --project-on-accent: oklch(from var(--color-accent) clamp(0, (0.57 - l) * 1000, 1) 0 0);
   font-variant-numeric: tabular-nums;
 }
 [data-theme="light"] :is(.ade-project-flow, .ade-project-panel, .ade-project-cloud) {
-  --project-glass: 88%;
+  --project-glass: 85%;
   --project-glint: var(--craft-specular, oklch(from var(--color-bg) 1 0 0));
-  --project-inset: var(--craft-recessed, color-mix(in srgb, var(--color-fg) 4%, var(--color-bg)));
+  /* By day a field is paper and only a track is recessed: a grey field reads as disabled. */
+  --project-inset: color-mix(in srgb, var(--color-card) 82%, transparent);
+  --project-track: color-mix(in srgb, var(--color-fg) 6%, transparent);
   --project-shadow: color-mix(in srgb, var(--color-fg) 22%, transparent);
 }
 .ade-project-panel {
   isolation: isolate;
   overflow: clip;
-  border: 1px solid var(--project-edge);
-  border-radius: 24px;
+  /* One edge, drawn inside: the top hairline sits on it, not under it. */
+  border: 0;
+  border-radius: 20px;
   background: color-mix(in srgb, var(--project-surface) 96%, transparent);
-  box-shadow: inset 0 1px var(--project-glint), 0 40px 90px -32px var(--project-shadow);
+  box-shadow: inset 0 1px 0 var(--project-glint), inset 0 0 0 1px var(--project-edge), 0 32px 80px -28px var(--project-shadow);
 }
 /* The shared Radix dialog sets its scrim material inline. */
 .ade-dialog-scrim:has(+ .ade-project-panel) {
-  background: color-mix(in srgb, var(--color-bg) 50%, transparent) !important;
+  background: color-mix(in srgb, var(--color-bg) 42%, transparent) !important;
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
 html[data-scene="image"] .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel) {
-  --hz: .55;
   background: color-mix(in srgb, var(--project-surface) var(--project-glass), transparent);
-  backdrop-filter: blur(28px) saturate(1.35);
+  backdrop-filter: blur(40px) saturate(1.5);
 }
-.ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto;
-  height: 168px;
-  z-index: -1;
-  pointer-events: none;
-  opacity: var(--hz, 1);
-  background:
-    radial-gradient(38% 60% at 50% 0%, color-mix(in oklab, var(--sky-gold) 22%, transparent), transparent),
-    radial-gradient(50% 100% at 50% 0%, color-mix(in oklab, var(--sky-rose) 26%, transparent), transparent);
-  transform: translateX(var(--door-x, 0%));
-}
-.ade-project-panel:has(.ade-project-ways[data-door="new"]) { --door-x: -22%; }
-.ade-project-panel:has(.ade-project-ways[data-door="open"]) { --door-x: 22%; }
-html .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)[data-asleep="true"] { --hz: .25; }
 @media (prefers-reduced-transparency: reduce) {
   html .ade-project-panel,
   html[data-scene="image"] .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel) {
@@ -67,14 +56,15 @@ html .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)[data-asleep="tr
 /* Percentages compensate for body zoom in the hosted client. On a short
    display keep the bottom reachable before giving up any more body space. */
 .ade-project-panel.ade-project-launcher {
-  width: 640px;
-  height: min(528px, calc(100% - 56px));
-  top: min(12%, 116px, max(28px, calc(100% - 556px)));
+  width: 540px;
+  height: auto;
+  max-height: calc(100% - 64px);
+  top: min(18%, 156px);
 }
 .ade-project-heading {
   flex: none;
   align-items: center;
-  padding: 16px 18px 14px 24px;
+  padding: 18px 18px 14px 24px;
 }
 .ade-project-title { flex: 1; min-width: 0; }
 .ade-project-title h2, .ade-dialog-panel.ade-project-panel h2 {
@@ -84,9 +74,75 @@ html .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)[data-asleep="tr
   font-weight: 600;
   letter-spacing: -.025em;
 }
+/* The shared dialog sets its title size inline. */
+.ade-dialog-panel.ade-project-panel h2 {
+  font-size: 16px !important;
+  letter-spacing: -.018em;
+}
+/* Where a copy goes: one recessed card, or a list when there are several folders. */
+.ade-project-destination-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ade-project-destination {
+  padding: 5px 6px 5px 12px;
+  border-radius: 10px;
+  background: var(--project-track);
+  box-shadow: inset 0 0 0 1px var(--project-edge), inset 0 1px 3px color-mix(in srgb, var(--project-shadow) 45%, transparent);
+}
+.ade-project-destination .ade-project-copy-row { flex-wrap: nowrap; min-height: 28px; }
+.ade-project-destination .ade-project-copy-row > svg { color: var(--kit-text-3); }
+.ade-project-destination .ade-project-copy-row .font-mono { color: var(--color-fg); }
+.ade-project-destination .ade-project-copy-row .kit-btn { height: 28px; margin-left: auto; padding: 0 9px; border-radius: 7px; }
+.ade-project-matches {
+  display: flex;
+  flex-direction: column;
+  max-height: 264px;
+  overflow: hidden auto;
+  border-radius: 10px;
+  background: var(--project-track);
+  box-shadow: inset 0 0 0 1px var(--project-edge);
+}
+.ade-project-match {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  font: 500 12.5px/1.3 var(--font-sans);
+  text-align: left;
+  color: var(--kit-text-2);
+  cursor: pointer;
+}
+.ade-project-match + .ade-project-match { border-top: 1px solid var(--project-edge); }
+.ade-project-match .font-mono { font-size: 12px; font-weight: 400; color: var(--color-fg); }
+.ade-project-match > svg { flex: none; color: var(--kit-text-3); }
+.ade-project-match:hover { background: var(--kit-hover); }
+.ade-project-match:has(:checked) { background: color-mix(in srgb, var(--project-focus) 12%, transparent); }
+.ade-project-match:has(:checked) > svg { color: var(--project-accent); }
+.ade-project-match:has(:focus-visible) { outline: 2px solid var(--project-focus); outline-offset: -2px; }
+.ade-project-match .ade-welcome-path { display: flex; white-space: nowrap; }
+.ade-project-match .ade-welcome-path > span { overflow: hidden; text-overflow: ellipsis; }
+.ade-project-match .ade-welcome-path > span:last-child { flex: none; max-width: 100%; }
+.ade-project-match-dot {
+  appearance: none;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  outline: none;
+}
+input.ade-project-match-dot {
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 30%, transparent);
+  cursor: inherit;
+}
+input.ade-project-match-dot:checked { box-shadow: inset 0 0 0 4.5px var(--project-accent); }
+
 .ade-project-launcher .ade-project-view {
   container: launcher / inline-size;
-  padding: 0 24px 16px;
+  padding: 0 24px 20px;
   overflow: clip;
 }
 .ade-project-form {
@@ -105,26 +161,25 @@ html .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)[data-asleep="tr
 .ade-project-actions .kit-btn {
   height: 36px;
   border-radius: 10px;
-  padding-inline: 15px;
+  padding-inline: 16px;
   font-family: var(--font-sans);
+  font-size: 13px;
 }
 .ade-project-actions .ade-project-primary {
-  min-width: 124px;
-  height: 40px;
-  border-radius: 999px;
+  min-width: 118px;
   border-color: transparent;
-  padding-inline: 18px;
-  background: var(--color-accent);
+  background: linear-gradient(oklch(from var(--color-accent) calc(l + .035) c h), oklch(from var(--color-accent) calc(l - .025) c h));
+  background-origin: border-box;
   color: var(--project-on-accent);
   font-weight: 600;
-  box-shadow: inset 0 1px var(--project-glint), 0 2px 6px -2px var(--project-shadow);
+  box-shadow: inset 0 1px 0 oklch(from var(--color-accent) calc(l + .14) c h / .7), 0 1px 2px var(--project-shadow);
 }
 .ade-project-actions .ade-project-primary:hover:enabled {
-  background: color-mix(in srgb, var(--color-accent) 92%, var(--project-on-accent));
+  background: linear-gradient(oklch(from var(--color-accent) calc(l + .06) c h), oklch(from var(--color-accent) l c h));
+  background-origin: border-box;
 }
 .ade-project-actions .ade-project-primary:active:enabled {
-  transform: translateY(1px);
-  box-shadow: inset 0 1px var(--project-glint);
+  box-shadow: none;
 }
 .ade-project-actions .ade-project-primary:disabled {
   opacity: 1;
@@ -152,8 +207,9 @@ html .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)[data-asleep="tr
 .ade-project-input:disabled { opacity: .65; }
 .ade-project-input.font-mono, .ade-project-folders .kit-input.font-mono { font: 12.5px var(--font-mono); }
 .ade-project-input-wrap .ade-project-input { padding-left: 39px; }
-.ade-project-form input::placeholder { color: var(--kit-text-2); opacity: 1; }
-.ade-project-form input { caret-color: var(--project-accent); }
+/* A placeholder is quieter than a value, so an empty field reads as empty. */
+:is(.ade-project-form, .ade-project-repo-form) input::placeholder { color: var(--kit-text-3); opacity: 1; }
+:is(.ade-project-form, .ade-project-repo-form) input { caret-color: var(--project-accent); }
 .ade-project-panel ::selection { background: var(--project-accent); color: var(--project-on-accent); }
 .ade-project-panel :is(button, select, .ade-project-tick):focus-visible {
   outline: 2px solid var(--project-focus, var(--color-accent));
@@ -250,12 +306,19 @@ html .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)[data-asleep="tr
   border-radius: 10px;
   color: var(--well);
   background: color-mix(in srgb, var(--well) 11%, transparent);
-  border: 1px solid color-mix(in srgb, var(--well) 20%, transparent);
-  box-shadow: inset 0 1px var(--project-glint);
+  border: 1px solid color-mix(in srgb, var(--well) 18%, transparent);
 }
 .ade-project-well[data-tone="folder"] { --well: var(--color-fg); }
 .ade-project-well[data-tone="local"] { --well: var(--project-blue); }
-.ade-project-browse .ade-project-well { width: 26px; height: 26px; border-radius: 7px; }
+/* GitHub's mark is monochrome: it takes the ink, not the accent. */
+.ade-project-browse .ade-project-well {
+  --well: var(--color-fg);
+  width: 24px;
+  height: 24px;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
 .ade-project-destinations { container-type: inline-size; }
 .ade-project-destinations .ade-project-machine {
   display: grid;
@@ -306,9 +369,10 @@ html .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)[data-asleep="tr
 .ade-project-source { position: relative; display: inline-flex; align-items: center; justify-self: start; min-width: 0; color: var(--color-fg); }
 .ade-project-source select {
   appearance: none;
+  field-sizing: content;
   max-width: 100%;
   height: 30px;
-  padding: 0 30px 0 31px;
+  padding: 0 28px 0 25px;
   border: 1px solid var(--project-edge);
   border-radius: 8px;
   background: color-mix(in srgb, var(--color-fg) 3%, transparent);
@@ -322,14 +386,15 @@ html .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)[data-asleep="tr
 .ade-project-source::before {
   content: "";
   position: absolute;
-  left: 12px;
-  width: 7px;
-  height: 7px;
+  top: calc(50% - 3px);
+  left: 11px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   pointer-events: none;
   background: var(--project-live);
 }
-.ade-project-source-caret { position: absolute; right: 11px; pointer-events: none; color: var(--kit-text-3); }
+.ade-project-source-caret { position: absolute; right: 10px; pointer-events: none; color: var(--kit-text-3); }
 .ade-project-route-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .ade-project-chip {
   display: inline-flex;
@@ -417,7 +482,7 @@ html .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)[data-asleep="tr
       animation: project-enter 270ms var(--project-ease) backwards;
     }
     .ade-project-tick:checked, .ade-project-ok, .ade-project-folders [aria-checked="true"] .ade-project-symbol,
-    .ade-gh-publish-choice[aria-checked="true"] .ade-project-well, .ade-project-cloud .ade-step[data-fresh="true"] .ade-step-mark {
+    .ade-project-cloud .ade-step[data-fresh="true"] .ade-step-mark {
       animation: project-check 300ms var(--project-ease) backwards;
     }
     .ade-project-success { animation: project-check 450ms var(--project-ease) backwards; }
@@ -452,23 +517,23 @@ html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project
 .ade-project-ways, .ade-project-open, .ade-project-form.ade-project-new {
   display: flex;
   flex-direction: column;
-  height: 100%;
   gap: 0;
 }
-/* Spring-sliding pill segmented control: 38px recessed track, 30px raised thumb. */
+/* Both segmented controls draw their edge as an inset ring, so the padding is
+   the only inset and the inner radius is exactly outer minus padding (10 - 3). */
 .ade-project-doors {
   position: relative;
   flex: none;
-  display: grid;
+  display: inline-grid;
   grid-template-columns: 1fr 1fr;
   align-items: center;
-  height: 38px;
+  align-self: flex-start;
+  height: 34px;
   padding: 3px;
-  margin: 2px 0 14px;
-  border-radius: 999px;
-  border: 1px solid var(--project-edge);
-  background: var(--project-inset);
-  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--color-bg) 35%, transparent);
+  margin: 0 0 18px;
+  border-radius: 10px;
+  background: var(--project-track);
+  box-shadow: inset 0 0 0 1px var(--project-edge);
 }
 .ade-project-doors-thumb {
   position: absolute;
@@ -476,10 +541,9 @@ html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project
   bottom: 3px;
   left: 3px;
   width: calc((100% - 6px) / 2);
-  border-radius: 999px;
-  background: var(--craft-raised, color-mix(in srgb, var(--color-fg) 9%, var(--project-surface)));
-  border: 1px solid color-mix(in srgb, var(--color-fg) 10%, transparent);
-  box-shadow: inset 0 1px var(--project-glint), 0 2px 8px -3px var(--project-shadow);
+  border-radius: 7px;
+  background: var(--project-raised);
+  box-shadow: var(--project-lift);
   pointer-events: none;
   transform: translateX(0%);
 }
@@ -492,33 +556,25 @@ html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  height: 30px;
-  padding: 0 14px;
+  height: 28px;
+  padding: 0 15px 0 12px;
   border: 0;
-  border-radius: 999px;
+  border-radius: 7px;
   background: transparent;
   color: var(--kit-text-2);
-  font: 500 13px/1 var(--font-sans);
+  font: 500 12.5px/1 var(--font-sans);
   letter-spacing: -.01em;
+  white-space: nowrap;
   cursor: pointer;
 }
-.ade-project-doors svg { flex: none; opacity: .78; }
+.ade-project-doors svg { flex: none; }
+.ade-project-doors button[aria-selected="true"] svg { color: var(--project-accent); }
 .ade-project-doors button:disabled { opacity: .5; cursor: default; }
 .ade-project-doors button:enabled:hover { color: var(--color-fg); }
 .ade-project-doors button[aria-selected="true"] {
   color: var(--color-fg);
-}
-.ade-project-doors button[aria-selected="true"] svg {
-  color: var(--project-accent);
-  opacity: 1;
-}
-.ade-project-card small, .ade-project-storage small {
-  display: block;
-  margin-top: 2px;
-  font: 400 11.5px/1.3 var(--font-sans);
-  color: var(--kit-text-2);
 }
 .ade-project-ways > [role="tabpanel"] {
   flex: 1;
@@ -531,70 +587,98 @@ html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project
 }
 .ade-project-ways[data-door="new"] { --door-shift: 6px; }
 .ade-project-ways[data-door="open"] { --door-shift: -6px; }
-.ade-project-cards {
-  flex: 1;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-  padding: 6px 0 16px;
-}
-.ade-project-card {
-  position: relative;
-  isolation: isolate;
+.ade-project-open-list {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 14px;
-  min-width: 0;
-  padding: 18px;
   border: 1px solid var(--project-edge);
-  border-radius: 16px;
-  background: color-mix(in srgb, var(--color-fg) 4%, transparent);
-  box-shadow: inset 0 1px var(--project-glint);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
+  overflow: hidden;
 }
-.ade-project-card::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
-  background:
-    radial-gradient(50% 22% at 50% 110%, var(--sky-gold), transparent),
-    radial-gradient(82% 36% at 50% 112%, var(--sky-rose), transparent);
-  opacity: 0;
+.ade-project-open-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  transition: background-color 140ms var(--project-ease);
 }
-.ade-project-card:has(> button:first-child:enabled):is(:hover, :focus-within) {
-  border-color: color-mix(in srgb, var(--color-accent) 40%, transparent);
+.ade-project-open-row + .ade-project-open-row {
+  border-top: 1px solid var(--project-edge);
 }
-.ade-project-card:has(> button:first-child:enabled):is(:hover, :focus-within)::before { opacity: .28; }
-.ade-project-card > button:first-child {
-  cursor: pointer;
-  margin-bottom: auto;
+.ade-project-open-row:not([data-disabled="true"]):hover {
+  background: var(--kit-hover);
+}
+.ade-project-open-row[data-disabled="true"] {
+  opacity: .55;
+}
+.ade-project-open-trigger {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
   text-align: left;
   color: var(--color-fg);
-  font: 600 15px/1.35 var(--font-sans);
+  cursor: pointer;
 }
-.ade-project-card > button:first-child:disabled { cursor: default; }
-.ade-project-card > button:first-child::after {
+.ade-project-open-trigger:disabled { cursor: default; }
+.ade-project-open-trigger::after {
   content: "";
   position: absolute;
   inset: 0;
-  border-radius: 16px;
 }
-.ade-project-card > button:first-child:focus-visible { outline: none; }
-.ade-project-card > button:first-child:focus-visible::after { outline: 2px solid var(--project-focus); }
+.ade-project-open-trigger:focus-visible { outline: none; }
+.ade-project-open-trigger:focus-visible::after {
+  outline: 2px solid var(--project-focus);
+  outline-offset: -2px;
+}
 .ade-project-card-icon {
-  display: grid;
+  --well: var(--project-accent);
+  display: inline-grid;
   place-items: center;
-  width: 88px;
-  height: 76px;
-  margin-bottom: 14px;
-  border-radius: 16px;
-  background:
-    radial-gradient(80% 70% at 50% 100%, color-mix(in oklab, var(--sky-dusk) 12%, transparent), transparent),
-    var(--project-inset);
-  border: 1px solid color-mix(in srgb, var(--color-fg) 8%, transparent);
-  box-shadow: inset 0 1px color-mix(in srgb, var(--color-bg) 30%, transparent);
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--well) 15%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--well) 22%, transparent);
+  color: var(--color-fg);
+}
+/* GitHub's mark keeps the ink. The folder takes the warm end of the sky. */
+.ade-project-card-icon[data-tone="folder"] {
+  --well: var(--sky-gold);
+  color: color-mix(in oklab, var(--well) 78%, var(--color-fg));
+}
+.ade-project-open-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ade-project-open-copy strong {
+  font: 600 13.5px/1.25 var(--font-sans);
+  color: var(--color-fg);
+}
+.ade-project-open-copy small {
+  font: 400 12px/1.3 var(--font-sans);
+  color: var(--kit-text-2);
+}
+.ade-project-open-trailing {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+.ade-project-open-chevron {
+  color: var(--kit-text-3);
+  pointer-events: none;
 }
 .ade-project-card-control, .ade-project-account {
   max-width: 100%;
@@ -603,12 +687,11 @@ html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project
 .ade-project-card-control { position: relative; z-index: 1; }
 .ade-project-account {
   display: flex;
-  gap: 8px;
+  gap: 7px;
   align-items: center;
   color: var(--kit-text-2);
-  font-size: 13px;
+  font-size: 12.5px;
 }
-.ade-project-repo-browser { padding: 4px; }
 .ade-project-repo-browser h3 { margin: 0 0 12px; }
 .ade-project-repo-browser h3 button {
   cursor: pointer;
@@ -624,14 +707,26 @@ html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
   overflow: hidden auto;
   margin-inline: -6px;
-  padding: 6px 6px 12px;
+  padding: 0 6px 2px;
   scrollbar-color: var(--project-glint) transparent;
   scrollbar-width: thin;
 }
 .ade-project-new-body > * { flex: none; }
+.ade-project-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ade-project-field-label {
+  display: flex;
+  justify-content: space-between;
+  font: 500 12px/1.2 var(--font-sans);
+  color: var(--kit-text-2);
+}
+.ade-project-field-label > span { font-weight: 400; color: var(--kit-text-3); }
 .ade-project-new .kit-input {
   min-width: 0;
   border-color: var(--project-edge);
@@ -639,519 +734,331 @@ html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project
 }
 .ade-project-new .ade-project-name {
   width: 100%;
-  height: 44px;
-  padding: 0 14px;
-  border-radius: 12px;
-  font-size: 16px;
+  height: 40px;
+  padding: 0 13px;
+  border-radius: 10px;
+  font-size: 14px;
   font-weight: 500;
-  letter-spacing: -.015em;
+  letter-spacing: -.012em;
 }
-.ade-project-result {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 0;
-  padding: 4px 3px 0;
-  font-size: 12px;
-  color: var(--kit-text-2);
-}
-.ade-project-result:empty { display: none; }
-@media (min-height: 641px) {
-  .ade-project-result[data-stage-echo="true"] { display: none; }
-}
-.ade-project-result > :not(.truncate, .ade-welcome-path, .ade-project-error) { flex: none; }
-.ade-project-result > .truncate { color: var(--color-fg); font-weight: 500; }
-.ade-project-tag {
-  border-radius: 6px;
-  background: var(--kit-active);
-  padding: 2px 7px;
-  font-size: 11px;
-}
-.ade-project-storage, .ade-project-visibility {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
-  gap: 8px;
-}
-.ade-project-storage label, .ade-project-visibility label {
+
+/* Grouped Publish to GitHub toggle panel. Only the tint's opacity moves. */
+.ade-project-publish-box {
   position: relative;
-  min-width: 0;
-  cursor: pointer;
-  color: var(--color-fg);
-  border-radius: 12px;
-  font: 600 13px/1.35 var(--font-sans);
-}
-.ade-project-storage label {
-  min-height: 56px;
-  padding: 9px 11px;
-  box-shadow: inset 0 0 0 1px var(--project-edge);
-  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
-}
-.ade-project-storage label > span {
+  isolation: isolate;
   display: flex;
-  align-items: center;
-  gap: 7px;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--project-edge);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
+  overflow: hidden;
 }
-.ade-project-storage label > span > svg:last-child:not(:only-child) {
-  margin-left: auto;
-  color: var(--project-accent);
-}
-.ade-project-storage small[data-connect="true"] { text-decoration: underline; text-underline-offset: 3px; }
-:is(.ade-project-storage, .ade-project-visibility) input {
+.ade-project-publish-box::before {
+  content: "";
   position: absolute;
   inset: 0;
-  margin: 0;
-  width: 100%;
-  height: 100%;
+  z-index: -1;
+  background: linear-gradient(color-mix(in srgb, var(--project-accent) 12%, transparent), color-mix(in srgb, var(--project-accent) 3%, transparent));
   opacity: 0;
-  cursor: inherit;
+  pointer-events: none;
 }
-:is(.ade-project-storage, .ade-project-visibility) label:has(:disabled) { color: var(--kit-text-2); cursor: default; }
-.ade-project-storage label:has(:disabled) > span > :first-child { opacity: .55; }
-:is(.ade-project-storage, .ade-project-visibility) label:hover:has(:enabled) { background: var(--kit-hover); }
-.ade-project-storage label:has(input:checked) {
-  box-shadow: inset 0 0 0 1.5px var(--color-accent);
-  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+.ade-project-publish-box[data-on]::before { opacity: 1; }
+.ade-project-publish-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
 }
-:is(.ade-project-storage, .ade-project-visibility) label:has(:focus-visible) {
-  outline: 2px solid var(--project-focus);
-  outline-offset: 2px;
+.ade-project-publish-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.ade-project-publish-title > svg {
+  flex: none;
+  color: var(--color-fg);
+}
+.ade-project-publish-title :is(label, strong) {
+  display: block;
+  font: 600 13px/1.25 var(--font-sans);
+  color: var(--color-fg);
+}
+.ade-project-publish-title label { cursor: pointer; }
+.ade-project-publish-title small {
+  display: block;
+  margin-top: 2px;
+  font: 400 11.5px/1.35 var(--font-sans);
+  text-wrap: balance;
+  color: var(--kit-text-2);
+}
+
+/* The switch is flat: an accent track and a plain thumb. */
+.ade-project-switch {
+  position: relative;
+  flex: none;
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 0;
+  background: color-mix(in srgb, var(--color-fg) 18%, transparent);
+  cursor: pointer;
+}
+.ade-project-switch[aria-checked="true"] {
+  background: var(--color-accent);
+}
+.ade-project-switch:disabled { opacity: .5; cursor: default; }
+.ade-project-switch-thumb {
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  /* White, except on an accent so pale that only a dark thumb shows. */
+  background: oklch(from var(--color-accent) clamp(.2, (.86 - l) * 1000, 1) 0 0);
+  box-shadow: 0 1px 2px var(--project-shadow);
+}
+.ade-project-switch[aria-checked="false"] .ade-project-switch-thumb { background: oklch(from var(--color-bg) 1 0 0); }
+.ade-project-switch[aria-checked="true"] .ade-project-switch-thumb { transform: translateX(16px); }
+
+.ade-project-publish-details {
+  padding: 14px;
+  border-top: 1px solid var(--project-edge);
+}
+/* The same box as a card in a chat. */
+.ade-project-publish-card { text-align: left; }
+.ade-project-publish-card .ade-project-publish-head { align-items: flex-start; padding-right: 10px; }
+.ade-project-publish-card .ade-project-publish-title { align-items: flex-start; }
+.ade-project-publish-card .ade-project-publish-details {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ade-project-publish-card .ade-project-footer { padding-top: 2px; }
+.ade-project-publish-card .ade-project-footer .kit-btn { height: 32px; }
+.ade-project-publish-card .ade-project-footer > [data-tone="warn"] { color: color-mix(in oklab, var(--kit-warn) 72%, var(--color-fg)); }
+.ade-project-repo-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.ade-project-owner-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.ade-project-owner-prefix {
+  position: absolute;
+  left: 10px;
+  display: inline-grid;
+  place-items: center;
+  pointer-events: none;
+  color: var(--kit-text-2);
+}
+.ade-project-repo-form .kit-input {
+  width: 100%;
+  min-width: 0;
+  border-color: var(--project-edge);
+  background: var(--project-inset);
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 13px;
+}
+.ade-project-owner-wrap .kit-input { padding-left: 36px; }
+.ade-project-repo-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) auto minmax(0, 6fr);
+  align-items: end;
+  gap: 8px;
+}
+.ade-project-repo-slash {
+  font: 400 15px/36px var(--font-mono);
+  color: var(--kit-text-3);
+}
+.ade-project-repo-strip {
+  --access: var(--project-live);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--project-track);
+  box-shadow: inset 0 0 0 1px var(--project-edge), inset 0 1px 3px color-mix(in srgb, var(--project-shadow) 45%, transparent);
+  font-size: 11.5px;
+  color: var(--kit-text-2);
+}
+.ade-project-repo-strip[data-visibility="public"] { --access: var(--kit-warn); }
+.ade-project-repo-strip b { font-weight: 500; color: var(--color-fg); }
+.ade-project-repo-strip [data-empty] b { font-weight: 400; color: var(--kit-text-3); }
+.ade-project-repo-access {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  font: 500 11.5px/1 var(--font-sans);
+  color: color-mix(in oklab, var(--access) 72%, var(--color-fg));
+}
+.ade-project-local-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 14px;
+  border-top: 1px solid var(--project-edge);
+}
+.ade-project-local-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  font: 500 12.5px/1.3 var(--font-sans);
+  color: var(--kit-text-2);
+  cursor: pointer;
+}
+/* Centred under the 20px GitHub mark, so both labels start on one line. */
+.ade-project-local-check .ade-project-tick {
+  display: grid;
+  place-items: center;
+  margin: 0 0 0 2px;
+  appearance: none;
+  border-radius: 5px;
+  background: var(--project-inset);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 28%, transparent);
+}
+.ade-project-local-check .ade-project-tick:checked {
+  background: var(--color-accent);
+  box-shadow: none;
+}
+.ade-project-local-check .ade-project-tick:checked::before {
+  content: "";
+  width: 8px;
+  height: 4px;
+  margin-top: -2px;
+  border: solid var(--project-on-accent);
+  border-width: 0 0 1.75px 1.75px;
+  transform: rotate(-45deg);
+}
+.ade-project-local-check:has(:disabled) { cursor: default; }
+.ade-project-local-check .ade-project-tick:disabled { opacity: .55; }
+.ade-project-local-check small {
+  font-weight: 400;
+  color: var(--kit-text-3);
 }
 .ade-project-github-options {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-}
-.ade-project-github-options > label, .ade-project-slug {
-  display: flex;
-  align-items: center;
-  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) 176px;
+  align-items: end;
   gap: 10px;
-  color: var(--kit-text-2);
-  font-size: 12.5px;
 }
-.ade-project-github-options .kit-input, .ade-project-slug .kit-input { flex: 1; height: 34px; border-radius: 9px; }
+.ade-project-help {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-fg) 9%, transparent);
+  color: var(--kit-text-2);
+  font: 600 10px/1 var(--font-sans);
+  cursor: help;
+}
+.ade-project-help:is(:hover, [aria-expanded="true"]) {
+  background: color-mix(in srgb, var(--project-accent) 24%, transparent);
+  color: var(--color-fg);
+}
+.ade-project-help-tip {
+  width: 272px;
+  padding: 6px 11px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 13%, transparent);
+  border-radius: 10px;
+  background: var(--color-popup-bg);
+  box-shadow: 0 12px 32px -10px oklch(from var(--color-bg) 0 0 0 / .5);
+  font: 400 11.5px/1.4 var(--font-sans);
+  text-wrap: pretty;
+  color: var(--kit-text-2);
+}
 .ade-project-visibility {
-  gap: 2px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  height: 36px;
   padding: 3px;
   border-radius: 10px;
-  background: var(--project-inset);
+  background: var(--project-track);
   box-shadow: inset 0 0 0 1px var(--project-edge);
 }
 .ade-project-visibility label {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 28px;
+  height: 30px;
   border-radius: 7px;
-  font-size: 12px;
-  font-weight: 500;
+  font: 500 12px/1 var(--font-sans);
   color: var(--kit-text-2);
+  cursor: pointer;
+}
+.ade-project-visibility input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
 }
 .ade-project-visibility label:has(:checked) {
-  background: var(--kit-active);
+  background: var(--project-raised);
   color: var(--color-fg);
-  box-shadow: inset 0 1px var(--project-glint);
+  box-shadow: var(--project-lift);
+}
+.ade-project-visibility label:has(:focus-visible) {
+  outline: 2px solid var(--project-focus);
+  outline-offset: 2px;
 }
 .ade-project-footer {
   flex: none;
   align-items: center;
-  min-height: 51px;
-  padding-top: 12px;
-  border-top: 1px solid var(--project-edge);
+  padding-top: 18px;
 }
 .ade-project-footer > p {
   flex: 1;
   margin: 0;
-  color: var(--kit-text-2);
+  color: var(--kit-text-3);
   font: 400 12px/1.4 var(--font-sans);
+  text-wrap: pretty;
   overflow-wrap: anywhere;
 }
 .ade-project-footer .ade-project-copy-row { flex: 1; flex-wrap: nowrap; gap: 6px; }
 .ade-project-footer .ade-project-copy-row .font-mono { flex: 0 1 auto; }
 .ade-project-footer .ade-project-copy-row .kit-btn { height: 28px; padding: 0 8px; }
-.ade-project-footer .ade-project-copy-row .font-mono + .kit-btn::before {
-  content: "";
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: currentColor;
-}
 .ade-project-copy-row .ade-welcome-path { display: flex; white-space: nowrap; }
 .ade-project-copy-row .ade-welcome-path > span { overflow: hidden; text-overflow: ellipsis; }
 /* Even a fractional shrink can put a second ellipsis on the project name. */
-:is(.ade-project-copy-row, .ade-project-result) .ade-welcome-path > span:last-child {
+.ade-project-copy-row .ade-welcome-path > span:last-child {
   flex: none;
   max-width: 100%;
 }
 
-@container launcher (width < 480px) {
-  .ade-project-doors > button { gap: 6px; padding: 0 8px; }
-  .ade-project-doors small { line-height: 1.15; }
-  .ade-project-cards, .ade-project-github-options { grid-template-columns: 1fr; }
-  .ade-project-cards { gap: 8px; padding-bottom: 10px; }
-  .ade-project-card { padding: 10px 12px 10px 72px; gap: 6px; }
-  .ade-project-card-icon {
-    position: absolute;
-    left: 12px;
-    top: 12px;
-    width: 48px;
-    height: 48px;
-    margin: 0;
-  }
-  .ade-project-card small { margin-top: 1px; }
-  .ade-project-footer > p { font-size: 11.5px; }
-  .ade-project-storage { grid-auto-flow: row; }
-  .ade-project-storage label { min-height: 54px; padding: 8px 10px; }
-  .ade-project-storage small { margin-top: 2px; }
+@container launcher (width < 460px) {
+  .ade-project-github-options { grid-template-columns: 1fr; }
+  .ade-project-open-row { flex-wrap: wrap; }
   .ade-project-footer .ade-project-copy-row { flex-basis: 100%; }
-}
-@container launcher (width < 340px) {
-  .ade-project-doors > button { flex-direction: column; justify-content: center; text-align: center; font-size: 13px; gap: 2px; }
-  .ade-project-doors small { margin-top: 1px; }
-  .ade-project-footer > .kit-btn { padding-inline: 8px; }
-}
-@container launcher (width < 295px) {
-  .ade-project-doors small { display: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
   html:not([data-motion="reduced"]) {
-    .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel)::before,
-    .ade-project-doors-thumb { transition: transform 260ms var(--project-ease); }
-    .ade-project-ways > [role="tabpanel"]:not([hidden]) { animation: project-door 160ms var(--project-ease); }
-    .ade-project-card { transition: transform 160ms var(--project-ease), border-color 160ms var(--project-ease); }
-    .ade-project-card::before { transition: opacity 160ms var(--project-ease); }
-    .ade-project-card:has(> button:first-child:enabled):hover { transform: translateY(-2px); }
-    .ade-project-card:has(> button:first-child:enabled:active) { transform: scale(.99); }
-    .ade-project-flow .ade-project-doors > button:enabled:active,
-    .ade-project-flow .ade-project-card > button:first-child:enabled:active { transform: none; }
-    .ade-craft-folder-sheets,
-    .ade-craft-gh-front,
-    .ade-craft-dest-face { transition: transform 220ms var(--project-ease), opacity 160ms var(--project-ease); }
-    .ade-project-card:has(> button:first-child:enabled):hover .ade-craft-folder-sheets { transform: translateY(-4px); }
-    .ade-project-card:has(> button:first-child:enabled):hover .ade-craft-gh-front { transform: translateY(-2px); }
-    .ade-craft-pulse-once { animation: ade-craft-pulse-once 600ms var(--project-ease) forwards; }
-    .ade-craft-pulse-loop { animation: ade-craft-pulse-loop 1.25s linear infinite; }
+    .ade-project-doors-thumb, .ade-project-switch-thumb { transition: transform 220ms var(--project-ease); }
+    .ade-project-publish-box::before { transition: opacity 220ms var(--project-ease); }
+    .ade-project-flow .ade-project-switch:enabled:active { transform: none; }
+    .ade-project-ways > [role="tabpanel"]:not([hidden]) { animation: project-door 140ms var(--project-ease); }
+    .ade-project-flow .ade-project-doors > button:enabled:active { transform: none; }
   }
 }
 @keyframes project-door {
   from { opacity: 0; transform: translateX(var(--door-shift)); }
-}
-@keyframes ade-craft-pulse-once {
-  from { stroke-dashoffset: 100; opacity: .95; }
-  75% { opacity: .9; }
-  to { stroke-dashoffset: -100; opacity: 0; }
-}
-@keyframes ade-craft-pulse-loop {
-  from { stroke-dashoffset: 100; opacity: .95; }
-  to { stroke-dashoffset: -100; opacity: .95; }
-}
-
-/* Tactile Craft: Destination Flow Stage and Sculpted Miniatures */
-.ade-craft-stage {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(96px, 1fr) minmax(112px, 148px) minmax(96px, 1fr);
-  align-items: center;
-  height: 104px;
-  padding: 10px 18px;
-  border-radius: 18px;
-  border: 1px solid var(--project-edge);
-  background:
-    linear-gradient(
-      135deg,
-      color-mix(in oklab, var(--sky-dusk) 7%, transparent) 0%,
-      color-mix(in oklab, var(--sky-rose) 6%, transparent) 100%
-    ),
-    var(--project-inset);
-  box-shadow: inset 0 1px color-mix(in srgb, var(--color-bg) 32%, transparent);
-  overflow: hidden;
-}
-.ade-craft-stage[data-mode="publish"] {
-  height: 96px;
-}
-@media (max-height: 640px) {
-  .ade-craft-stage[data-mode="create"] { display: none; }
-}
-@container launcher (width < 420px) {
-  .ade-craft-stage {
-    grid-template-columns: minmax(76px, 1fr) minmax(72px, 96px) minmax(76px, 1fr);
-    padding: 8px 10px;
-  }
-}
-.ade-craft-node {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-width: 0;
-}
-.ade-craft-caption {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font: 500 11.5px/1.2 var(--font-sans);
-  color: var(--kit-text-2);
-}
-.ade-craft-caption[data-mono="true"] {
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-.ade-craft-bridge {
-  position: relative;
-  display: grid;
-  place-items: center;
-  width: 100%;
-  height: 44px;
-  margin-bottom: 14px;
-}
-.ade-craft-bridge-svg {
-  width: 100%;
-  height: 44px;
-  overflow: visible;
-}
-.ade-craft-guide {
-  stroke: color-mix(in srgb, var(--color-fg) 14%, transparent);
-  stroke-width: 1;
-  fill: none;
-}
-.ade-craft-path {
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  fill: none;
-  opacity: .85;
-}
-.ade-craft-stage[data-mode="publish"][data-status="idle"] .ade-craft-path {
-  opacity: .42;
-}
-.ade-craft-path[data-dashed="true"] {
-  stroke-dasharray: 4 4;
-  opacity: .55;
-}
-.ade-craft-pulse {
-  stroke: var(--color-accent);
-  stroke-width: 2.2;
-  stroke-linecap: round;
-  stroke-dasharray: 24 100;
-  stroke-dashoffset: 100;
-  opacity: 0;
-  fill: none;
-}
-.ade-craft-orb {
-  position: absolute;
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  background: var(--craft-raised, var(--project-surface));
-  border: 1px solid var(--project-edge);
-  color: var(--color-fg);
-  box-shadow: inset 0 1px var(--project-glint), 0 3px 10px -4px var(--project-shadow);
-}
-.ade-craft-orb[data-status="success"] {
-  background: color-mix(in srgb, var(--kit-ok) 18%, var(--project-surface));
-  border-color: color-mix(in srgb, var(--kit-ok) 55%, transparent);
-  color: var(--kit-ok);
-}
-.ade-craft-orb[data-status="error"] {
-  background: color-mix(in srgb, var(--kit-crit) 16%, var(--project-surface));
-  border-color: color-mix(in srgb, var(--kit-crit) 55%, transparent);
-  color: var(--kit-crit);
-}
-.ade-craft-dest-stack {
-  position: relative;
-  width: 56px;
-  height: 46px;
-}
-.ade-craft-dest-face {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  opacity: 0;
-  transform: scale(.96);
-  pointer-events: none;
-}
-.ade-craft-dest-face[data-active="true"] {
-  opacity: 1;
-  transform: scale(1);
-}
-.ade-craft-mini {
-  position: relative;
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-}
-.ade-craft-folder-svg { display: block; overflow: visible; }
-.ade-craft-gh { width: 52px; height: 42px; }
-.ade-craft-gh[data-size="lg"] { width: 74px; height: 56px; }
-.ade-craft-stack-back {
-  position: absolute;
-  left: 50%;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--color-fg) 15%, transparent);
-  background: var(--craft-raised, var(--project-surface));
-  pointer-events: none;
-}
-.ade-craft-gh .ade-craft-stack-back-1 {
-  top: -4px;
-  width: 86%;
-  height: 82%;
-  transform: translateX(-50%);
-  opacity: .66;
-}
-.ade-craft-gh .ade-craft-stack-back-2 {
-  top: -8px;
-  width: 72%;
-  height: 76%;
-  transform: translateX(-50%);
-  opacity: .34;
-}
-.ade-craft-gh-front {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  width: 100%;
-  height: 100%;
-  padding: 6px;
-  border-radius: 11px;
-  border: 1px solid var(--project-edge);
-  background: var(--craft-raised, var(--project-surface));
-  box-shadow: inset 0 1px var(--project-glint), 0 4px 12px -6px var(--project-shadow);
-}
-.ade-craft-gh[data-size="lg"] .ade-craft-gh-front {
-  padding: 8px 9px;
-  border-radius: 12px;
-}
-.ade-craft-gh-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-}
-.ade-craft-gh-mark {
-  display: inline-grid;
-  place-items: center;
-  color: var(--color-fg);
-}
-.ade-craft-mini-avatar {
-  display: block;
-  border-radius: 999px;
-  object-fit: cover;
-  box-shadow: 0 0 0 1px var(--project-edge);
-}
-.ade-craft-gh-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 2px 5px;
-  border-radius: 999px;
-  font: 600 8.5px/1 var(--font-sans);
-  color: var(--color-accent);
-  background: color-mix(in srgb, var(--color-accent) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-accent) 26%, transparent);
-}
-.ade-craft-gh-pill[data-private="false"] {
-  color: var(--sky-gold);
-  background: color-mix(in oklab, var(--sky-gold) 16%, transparent);
-  border-color: color-mix(in oklab, var(--sky-gold) 32%, transparent);
-}
-.ade-craft-gh-lines {
-  display: flex;
-  flex-direction: column;
-  gap: 3.5px;
-}
-.ade-craft-gh-line {
-  display: block;
-  height: 3px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 22%, transparent);
-}
-.ade-craft-gh-line-a { width: 78%; }
-.ade-craft-gh-line-b { width: 48%; opacity: .6; }
-.ade-craft-sync { width: 52px; height: 42px; }
-.ade-craft-sync .ade-craft-stack-back-1 {
-  top: -4px;
-  width: 84%;
-  height: 80%;
-  transform: translateX(-50%);
-  opacity: .5;
-}
-.ade-craft-sync-front {
-  position: relative;
-  z-index: 1;
-  display: grid;
-  place-items: center;
-  width: 100%;
-  height: 100%;
-  border-radius: 11px;
-  border: 1px solid color-mix(in srgb, var(--color-accent) 30%, var(--project-edge));
-  background:
-    linear-gradient(155deg, color-mix(in oklab, var(--sky-dusk) 26%, transparent), color-mix(in oklab, var(--sky-rose) 14%, transparent)),
-    var(--craft-raised, var(--project-surface));
-  box-shadow: inset 0 1px var(--project-glint), 0 4px 12px -6px var(--project-shadow);
-  color: var(--color-fg);
-}
-.ade-craft-sync-dot {
-  position: absolute;
-  right: 5px;
-  top: 5px;
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--project-accent);
-}
-.ade-craft-local {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  width: 52px;
-  height: 42px;
-  justify-content: center;
-}
-.ade-craft-laptop-screen {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  width: 44px;
-  height: 30px;
-  padding: 6px;
-  border-radius: 8px 8px 3px 3px;
-  border: 1px solid var(--project-edge);
-  background: var(--craft-raised, var(--project-surface));
-  box-shadow: inset 0 1px var(--project-glint);
-}
-.ade-craft-laptop-bar {
-  width: 64%;
-  height: 3px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 26%, transparent);
-}
-.ade-craft-laptop-line {
-  width: 42%;
-  height: 3px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 14%, transparent);
-}
-.ade-craft-laptop-dot {
-  position: absolute;
-  right: 5px;
-  bottom: 5px;
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--kit-ok);
-}
-.ade-craft-laptop-base {
-  width: 52px;
-  height: 4px;
-  border-radius: 0 0 6px 6px;
-  background: color-mix(in srgb, var(--color-fg) 22%, var(--project-surface));
 }

@@ -23,6 +23,7 @@ import { useAppStore } from "../../state/appStore";
 import type { WebCreateGithubRepoInput, WebCreateGithubRepoResult } from "../../webclient/github/directAdapter";
 import { captureInstantProjectCreated } from "../home/homeAnalytics";
 import { classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
+import { githubRepoApprovalOf, type GithubRepoApproval } from "./GithubRepoApprovalBanner";
 import { addRepoToAccount } from "./useAddToAccount";
 
 type RetainedWebGithubRepo = WebCreateGithubRepoResult & {
@@ -71,8 +72,10 @@ export function useProjectCreation({
   const githubApp = useGithubAccountApp();
 
   const [name, setName] = useState("");
+  // Null follows the project name. An empty string is a field the user cleared:
+  // it stays empty to type in, and follows the name again (see `settleRepoSlug`).
   const [customRepoSlug, setCustomRepoSlug] = useState<string | null>(null);
-  const [editingSlug, setEditingSlug] = useState(false);
+  const [description, setDescription] = useState("");
 
   // Publish to GitHub defaults ON when GitHub is connected, OFF when disconnected,
   // resolved once per draft so late refreshes never flip a user-touched choice.
@@ -95,6 +98,8 @@ export function useProjectCreation({
   const [pending, setPending] = useState(false);
   const [pendingPhase, setPendingPhase] = useState<"idle" | "creating" | "publishing">("idle");
   const [error, setError] = useState<string | null>(null);
+  /** GitHub asks the person to approve repository creation: shown in place of `error`. */
+  const [githubApproval, setGithubApproval] = useState<GithubRepoApproval | null>(null);
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [pendingConnectPublish, setPendingConnectPublish] = useState(false);
   const createdWebRepoRef = useRef<RetainedWebGithubRepo | null>(null);
@@ -210,8 +215,10 @@ export function useProjectCreation({
   const trimmedName = name.trim();
   const folderCheck = useMemo(() => checkProjectFolderName(trimmedName), [trimmedName]);
   const derivedSlug = useMemo(() => repoSlugFromProjectName(trimmedName), [trimmedName]);
-  const repoSlug = (customRepoSlug ?? derivedSlug).trim();
-  const repoSlugDiffers = Boolean(trimmedName && repoSlug && repoSlug !== trimmedName);
+  const repoSlugInput = customRepoSlug ?? derivedSlug;
+  const repoSlug = customRepoSlug?.trim() || derivedSlug;
+  const setRepoSlug = useCallback((next: string) => setCustomRepoSlug(next.replace(/\s/g, "-")), []);
+  const settleRepoSlug = useCallback(() => setCustomRepoSlug((current) => current?.trim() || null), []);
 
   const nameError = useMemo(() => {
     if (!trimmedName) return "Enter a project name.";
@@ -269,6 +276,7 @@ export function useProjectCreation({
     setPending(true);
     setPendingPhase("creating");
     setError(null);
+    setGithubApproval(null);
     try {
       // Web (no local folder required): either create + register GitHub repo directly,
       // or create a private DAEX-hosted project on the account directory.
@@ -302,6 +310,7 @@ export function useProjectCreation({
             const createdRepo = await directApi.createProjectRepository({
               owner: requestedOwner || null,
               name: requestedName,
+              ...(description.trim() ? { description: description.trim() } : {}),
               isPrivate: wantPrivate,
               personalLogin: githubWriteLogin,
             });
@@ -452,6 +461,7 @@ export function useProjectCreation({
         const published = await window.ade.github.publishCurrentProject({
           name: repoSlug || trimmedName,
           ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+          ...(description.trim() ? { description: description.trim() } : {}),
           isPrivate: visibility === "private",
         }, createdEntry.binding);
         if (published && typeof published === "object" && "ok" in published && (published as { ok?: unknown }).ok === false) {
@@ -467,7 +477,9 @@ export function useProjectCreation({
         ...(createdEntry.projectId ? { projectId: createdEntry.projectId } : {}),
       });
     } catch (cause) {
-      setError(extractError(cause) || `${BRAND.NAME} couldn't create the project.`);
+      const approval = publishToGithub ? githubRepoApprovalOf(cause, repoSlug || trimmedName) : null;
+      setGithubApproval(approval);
+      if (!approval) setError(extractError(cause) || `${BRAND.NAME} couldn't create the project.`);
     } finally {
       setPending(false);
       setPendingPhase("idle");
@@ -475,6 +487,7 @@ export function useProjectCreation({
   }, [
     canSubmit,
     createProject,
+    description,
     desktopSignedOut,
     githubWriteLogin,
     keepLocalOnly,
@@ -495,10 +508,11 @@ export function useProjectCreation({
     name,
     setName,
     repoSlug,
-    setCustomRepoSlug,
-    editingSlug,
-    setEditingSlug,
-    repoSlugDiffers,
+    repoSlugInput,
+    setRepoSlug,
+    settleRepoSlug,
+    description,
+    setDescription,
     publishToGithub,
     setPublishToGithub,
     githubStatusChecked,
@@ -517,10 +531,12 @@ export function useProjectCreation({
     parentDirLoading,
     previewPath,
     storageHelperText,
-    nameError: submitAttempted ? nameError : null,
-    repoNameError: submitAttempted ? repoNameError : null,
-    ownerError: submitAttempted ? ownerError : null,
+    // An invalid value disables the button, so its reason shows as soon as there is text.
+    nameError: submitAttempted || trimmedName ? nameError : null,
+    repoNameError: submitAttempted || trimmedName || customRepoSlug ? repoNameError : null,
+    ownerError: submitAttempted || owner.trim() ? ownerError : null,
     error,
+    githubApproval,
     pending,
     canSubmit,
     submitLabel,

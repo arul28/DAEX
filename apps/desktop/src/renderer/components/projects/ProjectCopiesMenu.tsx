@@ -139,7 +139,7 @@ export function ProjectCopiesMenu({
   }, [open, position, ref]);
 
   if (selected && repoKey) return <CloneToMachineDialog open machine={selected} repoKey={repoKey}
-    url={`https://${repoKey}`} repoName={projectName} otherProjectPaths={[]} sendsMessage={false}
+    url={`https://${repoKey}`} repoName={projectName}
     confirmLabel="Add copy" onCancel={() => setSelected(null)} onReady={() => { setSelected(null); onClose(); }} />;
   if (!menu) return null;
   // A long list of machines not connected here collapses into one row. One

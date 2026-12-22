@@ -4,13 +4,12 @@ import {
   Check,
   CheckCircle,
   Copy,
-  GithubLogo,
   GlobeHemisphereWest,
   Key,
   LockSimple,
   SpinnerGap,
 } from "@phosphor-icons/react";
-import type { PublishProjectResult } from "../../../shared/types";
+import type { GitHubStatus, PublishProjectResult } from "../../../shared/types";
 import { extractCodeFromMessage, parseCodedErrorMessage } from "../../lib/codedError";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { extractError } from "../../lib/format";
@@ -22,10 +21,12 @@ import { GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY } from "../../../shared/types";
 import { GITHUB_OWNER_NOT_FOUND_CODE } from "../../../shared/githubApiPath";
 import { Dialog, type DialogAction } from "../ui/dialog";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
-import { ProjectCraftStage } from "./ProjectCraftStage";
+import { BrandMark } from "../terminals/workToolBrandMarks";
 import "./projectFlow.css";
 import "./PublishToGitHubDialog.css";
+import { useAppStore } from "../../state/appStore";
 import { useOnlineCopyPins } from "../../state/repositoryScope";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
 import type {
   PublishCredentialSource,
@@ -33,6 +34,9 @@ import type {
   PublishTrigger,
 } from "../../../shared/types/productAnalytics";
 import { githubStatusHasWriteCredential } from "../../lib/githubIntegrationStatus";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { GithubConnectBox, GithubRepoFields } from "./GithubRepoFields";
+import { GITHUB_REPO_APPROVAL_CODE, GithubRepoApprovalBanner, githubRepoApprovalOf, type GithubRepoApproval } from "./GithubRepoApprovalBanner";
 import {
   capturePublishToGithub,
   classifyPublishFailureKind,
@@ -56,8 +60,11 @@ export type PublishToGitHubDialogProps = {
   trigger?: PublishTrigger;
 };
 
-type PublishError = { code: string; message: string; manageUrl?: string | null };
+type PublishError = { code: string; message: string; approval?: GithubRepoApproval };
 type TokenError = { message: string; kind: NoticeKind };
+
+/** As wide as Add a project, so the same fields read the same. */
+const DIALOG_WIDTH = 540;
 
 type NameValidation = { ok: true } | { ok: false; reason: string };
 type OwnerValidation = { ok: true } | { ok: false; reason: string };
@@ -113,15 +120,11 @@ const PUBLISH_STATE_CODES = new Set([
  * compares the owner against, falling back to the read login for runtimes that
  * predate `writeUserLogin`.
  */
-function publishLogin(status: { connected: boolean; userLogin: string | null; writeUserLogin?: string | null }): string | null {
-  if (!status.connected) return null;
-  return status.writeUserLogin || status.userLogin || null;
+function publishLogin(status: GitHubStatus): string | null {
+  const appLogin = status.accountApp?.connected ? status.accountApp.githubLogin : null;
+  if (!status.connected) return appLogin;
+  return status.writeUserLogin || status.userLogin || appLogin;
 }
-
-const VISIBILITY = [
-  { value: true, label: "Private", detail: "Only you and people you add", icon: LockSimple },
-  { value: false, label: "Public", detail: "Anyone can see it", icon: GlobeHemisphereWest },
-] as const;
 
 /** GitHub's avatar for a login, or the GitHub mark while the owner is blank or not a login yet. */
 function OwnerAvatar({ login, size = 20 }: { login: string; size?: number }) {
@@ -130,7 +133,7 @@ function OwnerAvatar({ login, size = 20 }: { login: string; size?: number }) {
   if (!login || failed || !OWNER_PATTERN.test(login)) {
     return (
       <span className="ade-gh-publish-avatar" data-fallback="true" style={{ width: size, height: size }}>
-        <GithubLogo size={Math.round(size * 0.7)} weight="fill" />
+        <BrandMark brand="github" size={Math.round(size * 0.7)} />
       </span>
     );
   }
@@ -155,8 +158,13 @@ export function PublishToGitHubDialog({
   trigger = "dialog",
 }: PublishToGitHubDialogProps) {
   // Publish is offered for a project with no GitHub remote, which has one
-  // copy: the tab's. Every call goes to that copy's machine.
-  const pin = useOnlineCopyPins(open)[0] ?? null;
+  // copy: the tab's. Every call goes to that copy's machine. On the web the
+  // account itself publishes a project synced with DAEX, with the account's
+  // GitHub connection: no computer has to be on, and the open tab names the project.
+  const accountPublishes = isWebClientMode() && storageKind === "daex";
+  const onlinePin = useOnlineCopyPins(open)[0] ?? null;
+  const openBinding = useAppStore((state) => state.projectBinding);
+  const pin = onlinePin ?? (accountPublishes ? openBinding : null);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const [owner, setOwner] = useState("");
@@ -177,14 +185,31 @@ export function PublishToGitHubDialog({
   const [tokenError, setTokenError] = useState<TokenError | null>(null);
   const [storeUnreadable, setStoreUnreadable] = useState(false);
   const [credentialSource, setCredentialSource] = useState<PublishCredentialSource>("none");
+  /** "disconnected" only when the project's computer says so; until then the form shows. */
+  const [connection, setConnection] = useState<"unknown" | "connected" | "disconnected">("unknown");
+  const githubApp = useGithubAccountApp();
   const [copiedUrl, setCopiedUrl] = useState(false);
   const attemptedRef = useRef(false);
 
+  const connectButtonRef = useRef<HTMLButtonElement | null>(null);
   const nameRef = useRef<HTMLInputElement | null>(null);
   const ownerRef = useRef<HTMLInputElement | null>(null);
   const tokenRef = useRef<HTMLInputElement | null>(null);
   const doneButtonRef = useRef<HTMLButtonElement | null>(null);
   const copyResetTimerRef = useRef<number | null>(null);
+
+  const applyStatus = useCallback((status: GitHubStatus) => {
+    setCredentialSource(normalizePublishCredentialSource(status.writeAuthSource ?? status.authSource));
+    const login = publishLogin(status);
+    // The status read can answer after the user has typed an owner; keep theirs.
+    if (login) setOwner((current) => (current.trim() ? current : login));
+    // "Not connected" would be a guess for an unreadable store: it reports no
+    // credential whether or not one is saved.
+    const unreadable = status.credentialStoreUnreadable === true;
+    setStoreUnreadable(unreadable);
+    if (status.authFailure?.message === "GitHub status is still loading.") return;
+    setConnection(status.connected || status.accountApp?.connected || unreadable ? "connected" : "disconnected");
+  }, []);
 
   // Reset all local state whenever the dialog opens.
   useEffect(() => {
@@ -204,22 +229,16 @@ export function PublishToGitHubDialog({
     setTokenError(null);
     setStoreUnreadable(false);
     setCredentialSource("none");
+    setConnection("unknown");
     setCopiedUrl(false);
     if (copyResetTimerRef.current != null) {
       window.clearTimeout(copyResetTimerRef.current);
       copyResetTimerRef.current = null;
     }
     attemptedRef.current = false;
-    if (!pinRef.current) return undefined;
+    if (!pinRef.current || accountPublishes) return undefined;
     void window.ade.github.getStatus({ forceRefresh: false }, pinRef.current).then((status) => {
-      if (cancelled) return;
-      setCredentialSource(normalizePublishCredentialSource(status.writeAuthSource ?? status.authSource));
-      const login = publishLogin(status);
-      // The status read can land after the user has typed an owner; keep theirs.
-      if (login) setOwner((current) => (current.trim() ? current : login));
-      // "Not connected" would be a guess here: an unreadable store reports no
-      // credential whether or not one is saved.
-      setStoreUnreadable(status.credentialStoreUnreadable === true);
+      if (!cancelled) applyStatus(status);
     }).catch(() => {});
     return () => {
       cancelled = true;
@@ -228,7 +247,36 @@ export function PublishToGitHubDialog({
         copyResetTimerRef.current = null;
       }
     };
-  }, [open, defaultRepoName, pin?.key]);
+  }, [accountPublishes, applyStatus, open, defaultRepoName, pin?.key]);
+
+  // The account publishes: its own GitHub connection decides the form and the owner.
+  const accountLogin = githubApp.status?.githubLogin ?? null;
+  const accountConnectionKnown = accountPublishes && githubApp.supported && githubApp.loaded;
+  useEffect(() => {
+    if (!open || !accountConnectionKnown) return;
+    setCredentialSource(githubApp.connected ? "account_app" : "none");
+    setConnection(githubApp.connected ? "connected" : "disconnected");
+    if (accountLogin) setOwner((current) => (current.trim() ? current : accountLogin));
+  }, [accountConnectionKnown, accountLogin, githubApp.connected, open, pin?.key]);
+
+  // GitHub connected while the dialog is open (its button, or anywhere else): the form follows.
+  const waitsForConnect = open && connection === "disconnected";
+  useEffect(() => {
+    if (!waitsForConnect || accountPublishes || !pinRef.current) return undefined;
+    let cancelled = false;
+    const read = (forceRefresh: boolean) => {
+      void window.ade.github.getStatus({ forceRefresh }, pinRef.current).then((status) => {
+        if (!cancelled) applyStatus(status);
+      }).catch(() => {});
+    };
+    if (githubApp.connected) read(true);
+    // The change already refreshed the computer's answer; a forced read here would announce another one.
+    const unsubscribe = window.ade.github.onStatusChanged?.(() => read(false));
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [accountPublishes, applyStatus, githubApp.connected, waitsForConnect]);
 
   const ownerValidation = useMemo(() => validateOwner(owner), [owner]);
   const validation = useMemo(() => validateRepoName(name), [name]);
@@ -274,31 +322,21 @@ export function PublishToGitHubDialog({
         trigger,
         failureKind: classifyPublishFailureKind(code, parsedMessage),
       });
-      if (code === "github_not_connected") {
+      const approval = githubRepoApprovalOf(err, trimmedName);
+      if (approval) {
+        setError({ code: GITHUB_REPO_APPROVAL_CODE, message: parsedMessage, approval });
+      } else if (code === "github_not_connected" && accountPublishes) {
+        setConnection("disconnected");
+      } else if (code === "github_not_connected") {
         // Re-read before offering a fix. "Not connected" is also what an
         // unreadable store looks like, and the answer to that one is repair,
         // not a replacement token.
         const status = await window.ade.github
           .getStatus({ forceRefresh: true }, pin)
           .catch(() => null);
-        if (status) {
-          setStoreUnreadable(status.credentialStoreUnreadable === true);
-          setCredentialSource(normalizePublishCredentialSource(status.writeAuthSource ?? status.authSource));
-        }
-        setConnectMode(true);
-      } else if (code === "github_app_repo_create_needs_approval") {
-        const rawErr = err as { manageUrl?: unknown; detail?: { manageUrl?: unknown } } | null;
-        const rawManageUrl = typeof rawErr?.manageUrl === "string"
-          ? rawErr.manageUrl
-          : typeof rawErr?.detail?.manageUrl === "string"
-            ? rawErr.detail.manageUrl
-            : null;
-        const urlInMsg = /https:\/\/github\.com\/[^\s)]+/i.exec(parsedMessage)?.[0] ?? null;
-        setError({
-          code,
-          message: "Approve repository creation on GitHub",
-          manageUrl: rawManageUrl ?? urlInMsg ?? "https://github.com/settings/installations",
-        });
+        if (status) applyStatus(status);
+        // Connected, and still refused: only the CLI or a token can create it.
+        if (!status || status.connected || status.credentialStoreUnreadable) setConnectMode(true);
       } else if (code === "github_app_cannot_create_repo") {
         setError({
           code,
@@ -319,7 +357,7 @@ export function PublishToGitHubDialog({
     } finally {
       setPending(false);
     }
-  }, [credentialSource, description, isPrivate, onPublished, ownerValidation.ok, pending, storageKind, trigger, trimmedName, trimmedOwner, validation.ok]);
+  }, [accountPublishes, applyStatus, credentialSource, description, isPrivate, onPublished, ownerValidation.ok, pending, storageKind, trigger, trimmedName, trimmedOwner, validation.ok]);
 
   const handleSaveToken = useCallback(async () => {
     const token = tokenDraft.trim();
@@ -339,17 +377,15 @@ export function PublishToGitHubDialog({
       }
       setTokenDraft("");
       setConnectMode(false);
-      void window.ade.github.getStatus({ forceRefresh: true }, pin).then((status) => {
-        setCredentialSource(normalizePublishCredentialSource(status.writeAuthSource ?? status.authSource));
-        const login = publishLogin(status);
-        if (login) setOwner((current) => (current.trim() ? current : login));
-      }).catch(() => {});
+      // The token just worked, so the form shows while the status is read.
+      setConnection("connected");
+      void window.ade.github.getStatus({ forceRefresh: true }, pin).then(applyStatus).catch(() => {});
     } catch (err) {
       setTokenError({ message: extractError(err), kind: "failure" });
     } finally {
       setTokenSaving(false);
     }
-  }, [tokenDraft]);
+  }, [applyStatus, tokenDraft]);
 
   const handleCheckGh = useCallback(async () => {
     const pin = pinRef.current;
@@ -373,6 +409,7 @@ export function PublishToGitHubDialog({
       if (hasRepoCreateWrite) {
         const login = publishLogin(status);
         if (login) setOwner((current) => (current.trim() ? current : login));
+        setConnection("connected");
         setConnectMode(false);
         return;
       }
@@ -435,8 +472,7 @@ export function PublishToGitHubDialog({
     const repoPrivate = success.isPrivate ?? publishedPrivate;
     return (
       <Dialog
-        panelClassName="ade-project-panel ade-gh-publish-panel--success"
-        panelStyle={{ ["--hz" as string]: "1" }}
+        panelClassName="ade-project-panel ade-project-flow"
         material="none"
         open={open}
         onOpenChange={(next) => (next ? onOpenChange(true) : handleDone())}
@@ -444,11 +480,11 @@ export function PublishToGitHubDialog({
         description={pushed ? "The repository is live and this project pushes to it." : "The repository is ready. Nothing was pushed yet."}
         icon={<CheckCircle size={20} weight="fill" className="ade-project-ok" />}
         tone="success"
-        size="md"
+        width={DIALOG_WIDTH}
         focusKey="success"
         initialFocusRef={doneButtonRef}
         footer={
-          <div className="ade-project-actions ade-gh-publish-actions">
+          <div className="ade-project-actions">
             <button
               ref={doneButtonRef}
               type="button"
@@ -461,15 +497,6 @@ export function PublishToGitHubDialog({
         }
       >
         <div className="ade-gh-publish-body">
-          <ProjectCraftStage
-            mode="publish"
-            destination="github"
-            projectName={defaultRepoName || success.name || "Starter folder"}
-            ownerLogin={success.owner}
-            repoSlug={success.name || trimmedName}
-            isPrivate={repoPrivate}
-            status="success"
-          />
           <div className="ade-gh-publish-repo">
             <div className="ade-gh-publish-repo-top">
               <OwnerAvatar login={success.owner} size={32} />
@@ -547,7 +574,7 @@ export function PublishToGitHubDialog({
         model={{
           id: "publish-github-not-connected",
           tone: "warning",
-          icon: <GithubLogo size={16} weight="fill" />,
+          icon: <BrandMark brand="github" size={16} />,
           title: bannerCopy.title,
           detail: bannerCopy.detail,
         }}
@@ -580,7 +607,7 @@ export function PublishToGitHubDialog({
         {
           label: tokenDraft.trim().length > 0 ? "Save token" : "Connect GitHub",
           variant: "solid",
-          icon: tokenDraft.trim().length > 0 ? <Key size={12} weight="bold" /> : <GithubLogo size={13} weight="fill" />,
+          icon: tokenDraft.trim().length > 0 ? <Key size={12} weight="bold" /> : <BrandMark brand="github" size={13} />,
           onClick: () => {
             if (tokenDraft.trim().length > 0) {
               void handleSaveToken();
@@ -605,13 +632,13 @@ export function PublishToGitHubDialog({
     const detected = tokenDraft.trim() ? detectTokenType(tokenDraft.trim()) : null;
     return (
       <Dialog
-        panelClassName="ade-project-panel"
+        panelClassName="ade-project-panel ade-project-flow"
         material="none"
         open={open}
         onOpenChange={closeUnpublished}
         title="Connect GitHub"
         description="Connect GitHub, use the GitHub CLI, or paste a personal access token."
-        icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
+        icon={<BrandMark brand="github" size={20} color="var(--color-fg)" />}
         size="md"
         focusKey="connect"
         initialFocusRef={connectView === "cli_or_pat" ? tokenRef : undefined}
@@ -683,27 +710,66 @@ export function PublishToGitHubDialog({
     );
   }
 
-  const ownerInvalid = !ownerValidation.ok;
-  const nameInvalid = !validation.ok && name.length > 0;
-  const repoInvalid = ownerInvalid || nameInvalid;
+  if (connection === "disconnected") {
+    return (
+      <Dialog
+        panelClassName="ade-project-panel ade-project-flow"
+        material="none"
+        open={open}
+        onOpenChange={closeUnpublished}
+        title="Publish to GitHub"
+        description="This project is not on GitHub yet."
+        icon={<BrandMark brand="github" size={20} color="var(--color-fg)" />}
+        width={DIALOG_WIDTH}
+        focusKey="disconnected"
+        initialFocusRef={connectButtonRef}
+        footer={
+          <div className="ade-project-actions ade-gh-publish-footer">
+            {/* The CLI and a token work on a computer; the account has neither. */}
+            {accountPublishes ? null : (
+              <button type="button" className="kit-btn kit-btn-ghost" onClick={() => setConnectMode(true)}>
+                {githubCliOnly ? "Use GitHub CLI" : "Use GitHub CLI or a token"}
+              </button>
+            )}
+            <button type="button" className="kit-btn" onClick={() => closeUnpublished(false)}>Cancel</button>
+            <button
+              ref={connectButtonRef}
+              type="button"
+              className="kit-btn ade-project-primary"
+              aria-busy={githubApp.connecting}
+              onClick={() => connectGithubForCloud("tool_gate")}
+            >
+              {githubApp.connecting ? <SpinnerGap size={14} weight="bold" className="motion-safe:animate-spin" aria-hidden /> : null}
+              {githubApp.connecting ? "Finish on GitHub" : "Connect GitHub"}
+            </button>
+          </div>
+        }
+      >
+        <GithubConnectBox
+          detail={`${BRAND.NAME} creates the repository in your account. You choose its name and who can see it next.`}
+        />
+      </Dialog>
+    );
+  }
+
   return (
     <Dialog
-      panelClassName="ade-project-panel"
+      panelClassName="ade-project-panel ade-project-flow"
       material="none"
       open={open}
       onOpenChange={closeUnpublished}
       title="Publish to GitHub"
-      description="All committed branches and tags will be published. Your chats and lanes stay here."
-      icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
-      size="md"
+      description="Publishes all committed branches and tags. Chats and lanes stay here."
+      icon={<BrandMark brand="github" size={20} color="var(--color-fg)" />}
+      width={DIALOG_WIDTH}
       focusKey="form"
       initialFocusRef={nameRef}
       dismissible={!pending}
       footer={
-        <div className="ade-project-actions ade-gh-publish-actions">
+        <div className="ade-project-actions">
           <button
             type="button"
-            className="kit-btn kit-btn-ghost"
+            className="kit-btn"
             disabled={pending}
             onClick={() => closeUnpublished(false)}
           >
@@ -729,124 +795,30 @@ export function PublishToGitHubDialog({
           void handleSubmit();
         }}
       >
-        <ProjectCraftStage
-          mode="publish"
-          destination="github"
-          projectName={defaultRepoName || trimmedName || "Starter folder"}
-          ownerLogin={trimmedOwner}
-          repoSlug={trimmedName}
+        <GithubRepoFields
+          owner={{
+            value: owner,
+            onChange: setOwner,
+            placeholder: "Your account or an organization",
+            error: ownerValidation.ok ? null : ownerValidation.reason,
+            inputRef: ownerRef,
+          }}
+          name={{
+            value: name,
+            onChange: setName,
+            placeholder: "my-project",
+            error: !validation.ok && name.length > 0 ? validation.reason : null,
+            inputRef: nameRef,
+          }}
+          avatarLogin={ownerValidation.ok ? trimmedOwner : ""}
+          shownOwner={trimmedOwner}
+          shownName={trimmedName}
+          description={description}
+          onDescriptionChange={setDescription}
           isPrivate={isPrivate}
-          status={pending ? "publishing" : error ? "error" : "idle"}
+          onPrivateChange={setIsPrivate}
+          disabled={pending}
         />
-        <div className="ade-gh-publish-field">
-          <span className="ade-gh-publish-label" id="ade-gh-publish-repo-label">Repository</span>
-          <div
-            className="ade-gh-publish-joined"
-            data-invalid={repoInvalid ? "true" : undefined}
-            role="group"
-            aria-labelledby="ade-gh-publish-repo-label"
-          >
-            <OwnerAvatar login={trimmedOwner} size={24} />
-            <input
-              ref={ownerRef}
-              aria-label="Owner"
-              aria-invalid={ownerInvalid}
-              aria-describedby={ownerInvalid || !nameInvalid ? "ade-gh-publish-repo-hint" : undefined}
-              className="ade-gh-publish-joined-input ade-gh-publish-joined-owner"
-              type="text"
-              value={owner}
-              placeholder="owner"
-              onChange={(event) => setOwner(event.target.value)}
-              disabled={pending}
-              spellCheck={false}
-              autoComplete="off"
-            />
-            <span className="ade-gh-publish-slash" aria-hidden>/</span>
-            <input
-              ref={nameRef}
-              aria-label="Repository name"
-              aria-invalid={nameInvalid}
-              aria-describedby={nameInvalid && !ownerInvalid ? "ade-gh-publish-repo-hint" : undefined}
-              className="ade-gh-publish-joined-input ade-gh-publish-joined-name"
-              type="text"
-              value={name}
-              placeholder="my-project"
-              onChange={(event) => setName(event.target.value)}
-              disabled={pending}
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </div>
-          {repoInvalid ? (
-            <span className="ade-gh-publish-hint" id="ade-gh-publish-repo-hint" data-tone="crit" role="alert">
-              {!ownerValidation.ok ? ownerValidation.reason : !validation.ok ? validation.reason : null}
-            </span>
-          ) : (
-            <span className="ade-gh-publish-hint" id="ade-gh-publish-repo-hint">Use your account or organization.</span>
-          )}
-        </div>
-
-        <label className="ade-gh-publish-field">
-          <span className="ade-gh-publish-label">
-            Description
-            <span className="ade-gh-publish-optional">Optional</span>
-          </span>
-          <textarea
-            className="kit-input ade-gh-publish-textarea"
-            value={description}
-            placeholder="What is this project?"
-            onChange={(event) => setDescription(event.target.value)}
-            disabled={pending}
-            rows={2}
-          />
-        </label>
-
-        <div className="ade-gh-publish-field">
-          <span className="ade-gh-publish-label" id="ade-gh-publish-visibility">Visibility</span>
-          <div className="ade-gh-publish-choices" role="radiogroup" aria-labelledby="ade-gh-publish-visibility">
-            {VISIBILITY.map((option, index) => {
-              const Icon = option.icon;
-              const selected = isPrivate === option.value;
-              return (
-                <button
-                  key={option.label}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  // One Tab stop for the group; arrows move the choice, as a radio group does.
-                  tabIndex={selected ? 0 : -1}
-                  className="ade-gh-publish-choice"
-                  onClick={() => setIsPrivate(option.value)}
-                  onKeyDown={(event) => {
-                    const step = event.key === "ArrowRight" || event.key === "ArrowDown"
-                      ? 1
-                      : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
-                    const nextIndex = (index + step + VISIBILITY.length) % VISIBILITY.length;
-                    const next = VISIBILITY[nextIndex];
-                    if (!step || !next) return;
-                    event.preventDefault();
-                    setIsPrivate(next.value);
-                    event.currentTarget.parentElement
-                      ?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]
-                      ?.focus();
-                  }}
-                  disabled={pending}
-                >
-                  <span className="ade-project-well"><Icon size={17} weight={selected ? "fill" : "regular"} aria-hidden /></span>
-                  <span className="ade-gh-publish-copy">
-                    <b>{option.label}</b>
-                    <small>{option.detail}</small>
-                  </span>
-                  {selected ? (
-                    <span className="ade-gh-publish-check" aria-hidden>
-                      <Check size={11} weight="bold" />
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-        </div>
 
         {pin == null && open ? (
           <Banner
@@ -860,35 +832,17 @@ export function PublishToGitHubDialog({
             }}
           />
         ) : null}
-        {error?.code === "github_app_repo_create_needs_approval" ? (
-          <Banner
-            layout="inline"
-            model={{
-              id: "publish-github-app-needs-approval",
-              tone: "info",
-              report: false,
-              title: "Approve repository creation on GitHub",
-              detail: `Grant repository creation permission to ${BRAND.NAME} for GitHub, then click Check again, or use the gh CLI or a personal access token.`,
-              actions: [
-                {
-                  label: "Approve on GitHub",
-                  variant: "primary",
-                  href: error.manageUrl || "https://github.com/settings/installations",
-                },
-                {
-                  label: "Check again",
-                  variant: "secondary",
-                  onClick: () => void handleSubmit(),
-                },
-                {
-                  label: githubCliOnly ? "Use GitHub CLI" : "Use gh CLI or token",
-                  variant: "secondary",
-                  onClick: () => {
-                    setError(null);
-                    setConnectMode(true);
-                  },
-                },
-              ],
+        {error?.approval ? (
+          <GithubRepoApprovalBanner
+            approval={error.approval}
+            retryLabel={isPrivate ? "Publish to GitHub" : "Publish publicly"}
+            extraAction={accountPublishes ? undefined : {
+              label: githubCliOnly ? "Use GitHub CLI" : "Use CLI or token",
+              variant: "link",
+              onClick: () => {
+                setError(null);
+                setConnectMode(true);
+              },
             }}
           />
         ) : error?.code === "github_app_cannot_create_repo" ? (

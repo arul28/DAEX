@@ -2,6 +2,8 @@
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "ade-account-directory",
   "main": "src/index.ts",
+  "durable_objects": { "bindings": [{ "name": "PROJECT_CHANGES", "class_name": "ProjectChanges" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProjectChanges"] }],
   "compatibility_date": "2026-12-16",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
@@ -409,6 +411,7 @@
   "env": {
     "production": {
       "name": "ade-account-directory-production",
+      "durable_objects": { "bindings": [{ "name": "PROJECT_CHANGES", "class_name": "ProjectChanges" }] },
       // Billing pages (Checkout/portal return) live on a clean ADE address.
       // ade-app.dev is a Cloudflare zone, so the deploy makes the DNS record
       // and certificate. The workers.dev URL keeps working.

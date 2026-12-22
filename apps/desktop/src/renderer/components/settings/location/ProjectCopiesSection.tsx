@@ -153,7 +153,7 @@ function ProjectCopiesList() {
           );
         })}
         {selected && repoKey && <CloneToMachineDialog open machine={selected} repoKey={repoKey}
-          url={`https://${repoKey}`} repoName={tab.displayName} otherProjectPaths={[]} confirmLabel="Add copy" sendsMessage={false}
+          url={`https://${repoKey}`} repoName={tab.displayName} confirmLabel="Add copy"
           onCancel={() => setSelected(null)} onReady={() => setSelected(null)} />}
         {repoKey
           ? cloneable.map((choice) => {

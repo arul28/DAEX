@@ -212,7 +212,8 @@ extension HubInlineComposer {
           let cloudProject = accountCloudProject else {
       return .done(await submitOnCloud(opener: opener, rawText: rawText, attachments: files, issues: issues))
     }
-    let origin = "\(cloudProject.host)/\(cloudProject.owner)/\(cloudProject.name)".lowercased()
+    let origin = cloudProject.canonicalCloudOrigin
+      ?? "\(cloudProject.host)/\(cloudProject.owner)/\(cloudProject.name)".lowercased()
     switch syncService.routeNewChatToCloudLaneWithoutWake(fleetKey: nil, laneId: lane.id, laneName: lane.displayName, origin: origin) {
     case nil:
       let syncService = syncService
@@ -305,6 +306,34 @@ extension HubInlineComposer {
     }
   }
 
+  /// The project a DAEX Cloud start runs in. An account with no projects gets
+  /// a private one here, named from the message, after every refusal that
+  /// could stop the start. Nil (with the error set) when it was not made.
+  @MainActor
+  private func cloudStartProject(prompt: String) async -> AccountProject? {
+    guard startsNewProject else {
+      if accountCloudProject == nil { errorMessage = "Pick a project first." }
+      return accountCloudProject
+    }
+    let accountProjects = AccountProjectStore.shared
+    // The new project reaches the list before this returns: keep the pick.
+    holdsDestination = true
+    do {
+      let project = try await accountProjects.createHosted(name: hubProjectName(fromPrompt: prompt))
+      pickedProjectId = project.id
+      return project
+    } catch {
+      ADEHaptics.error()
+      let change = error as? AccountProjectsClient.ChangeError
+      errorMessage = change?.message ?? SyncUserFacingError.message(for: error)
+      // The answer was lost: the project may exist. The fresh list then moves
+      // the destination to it, so the next send does not make a second one.
+      holdsDestination = false
+      if change?.unconfirmed == true { await accountProjects.refresh(startingNow: true) }
+      return nil
+    }
+  }
+
   /// A chat on ADE Cloud through the account server (as the Work screen
   /// starts one): a new cloud lane, or an existing one. The project's Work
   /// tab opens on the launch's page as soon as the launch has its id.
@@ -324,7 +353,7 @@ extension HubInlineComposer {
       errorIsGitHubHold = isCloudGitHubHoldActive
       return false
     }
-    guard let project = accountCloudProject else {
+    guard accountCloudProject != nil || startsNewProject else {
       errorMessage = "Pick a project first."
       return false
     }
@@ -399,12 +428,16 @@ extension HubInlineComposer {
     busy = true
     errorMessage = nil
     errorIsGitHubHold = false
+    guard let project = await cloudStartProject(prompt: rawText) else {
+      busy = false
+      return false
+    }
     // The issues go with the message in the desktop's shape; one that can't
     // be built stays in the text (Work's rule).
     let issueAttachments = issues.compactMap(\.contextAttachment)
     let launchId = await cloudLaunches.start(
       accountProjectId: project.id,
-      origin: "\(project.host)/\(project.owner)/\(project.name)",
+      origin: project.canonicalCloudOrigin ?? "\(project.host)/\(project.owner)/\(project.name)",
       prompt: workLaunchChatOpener(opener, issues: issues.filter { $0.contextAttachment == nil }),
       provider: entry.provider,
       modelId: modelId,

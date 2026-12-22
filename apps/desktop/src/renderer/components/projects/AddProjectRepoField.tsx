@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, LockSimple, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
+import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, LockSimple, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
 import { githubDirectStateCopy } from "../../../shared/github/githubDirectStateCopy";
 import { extractError, relativeWhen } from "../../lib/format";
@@ -9,6 +9,7 @@ import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { chooseGithubRepositoriesOnGithub, useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { Banner } from "../ui/notice";
+import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
 
 /** A repository GitHub doesn't share with the App yet is added on GitHub. */
@@ -72,7 +73,7 @@ export function RepoField({
           aria-expanded={listOpen}
           onClick={() => setListOpen((open) => !open)}
         >
-          <span className="ade-project-well"><GithubLogo size={17} weight="fill" aria-hidden /></span>
+          <span className="ade-project-well"><BrandMark brand="github" size={17} /></span>
           <span className="hidden sm:inline">Browse GitHub</span>
           {listOpen ? <CaretUp size={12} weight="bold" /> : <CaretDown size={12} weight="bold" />}
         </button>
@@ -129,7 +130,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
     return (
       <div className="ade-project-repos">
         <div className="ade-project-list-note" role="status">
-          <GithubLogo size={17} weight="fill" aria-hidden />
+          <BrandMark brand="github" size={17} />
           <span style={{ flex: 1 }}>GitHub CLI only is enabled. Enter owner/repo above, or update it in GitHub settings.</span>
           <button type="button" className="kit-btn" onClick={openGithubSettings}>
             GitHub settings
@@ -155,7 +156,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
     ) : (
       <div className="ade-project-repos">
         <div className="ade-project-list-note" role="status">
-          <GithubLogo size={17} weight="fill" aria-hidden />
+          <BrandMark brand="github" size={17} />
           <span style={{ flex: 1 }}>Connect GitHub to see your repositories.</span>
           <button type="button" className="kit-btn" disabled={connecting} onClick={connect}>
             {connecting ? "Finish on GitHub…" : "Connect GitHub"}
@@ -250,7 +251,7 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, emptyAct
           />
         ) : children.length === 0 ? (
           <div className="ade-project-list-note" role="status">
-            <GithubLogo size={17} weight="fill" aria-hidden />
+            <BrandMark brand="github" size={17} />
             <span style={{ flex: 1 }}>{empty}</span>
             {emptyAction ? <button type="button" className="kit-btn" onClick={emptyAction.onClick}>{emptyAction.label}</button> : null}
           </div>

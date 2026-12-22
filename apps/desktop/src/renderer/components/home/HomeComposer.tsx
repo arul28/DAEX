@@ -93,7 +93,7 @@ import {
   homePickLabel,
   type HomeExecutionPick,
   type HomePickerSelection,
-  type HomeProjectPickerGroups,
+  type HomePickerProjectItem,
 } from "./homeProjectPickerModel";
 
 export type HomeComposerSubmitPayload = {
@@ -364,7 +364,7 @@ function providerControls(provider: string, controls: NativeControlState): Parti
  * chat opens in Work with the same model, permission, effort, files and lane.
  */
 export default function HomeComposer({
-  groups,
+  projectItems,
   selected,
   onSelectTarget,
   onOpenTarget,
@@ -387,7 +387,7 @@ export default function HomeComposer({
   onReady,
   className,
 }: {
-  groups: HomeProjectPickerGroups;
+  projectItems: readonly HomePickerProjectItem[];
   selected: HomePickerSelection | null;
   onSelectTarget: (selection: HomePickerSelection) => void;
   onOpenTarget?: (selection: HomePickerSelection) => void;
@@ -517,29 +517,23 @@ export default function HomeComposer({
     isCloudTarget,
     accountAddError,
     retryAccountAdd,
-  } = useHomeCloudTarget({ selected, picks, machine, setMachine });
+  } = useHomeCloudTarget({ webMode, selected, picks, machine, setMachine });
   const personal = selected?.kind === "personal";
-  const newProjectLocalChosen = isNewProject
-    && !webMode
-    && (selected.keepLocalOnly || (machine?.project === selected.id && machine.key === HOME_NEW_LOCAL_OPTION_ID));
-  const effectiveIsCloudTarget = isNewProject ? !newProjectLocalChosen : isCloudTarget;
-  const executionDestination: "local" | "cloud" = isNewProject
-    ? (newProjectLocalChosen ? "local" : "cloud")
-    : (effectiveIsCloudTarget ? "cloud" : "local");
+  const executionDestination: "local" | "cloud" = isCloudTarget ? "cloud" : "local";
   const pickKey = pick ? homePickKey(pick) : null;
   useEffect(() => {
     if (selected) setSendHint(null);
   }, [selected, pickKey]);
   const github = useGithubAccountApp();
   const githubCliOnly = useGithubConnectMode().mode === "cli_only";
-  const cloudCatalog = useCloudModelCatalog(effectiveIsCloudTarget).catalog;
-  const cloudModels = useMemo(() => (effectiveIsCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, effectiveIsCloudTarget]);
+  const cloudCatalog = useCloudModelCatalog(isCloudTarget).catalog;
+  const cloudModels = useMemo(() => (isCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, isCloudTarget]);
   const destinationBinding = pick?.binding ?? null;
   const destinationScopeKey = destinationBinding?.key ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
-  const computerVersion = useRemoteTargetVersion(!effectiveIsCloudTarget && destinationBinding?.kind === "remote" ? destinationBinding.targetId : null);
+  const computerVersion = useRemoteTargetVersion(!isCloudTarget && destinationBinding?.kind === "remote" ? destinationBinding.targetId : null);
   // Ignore status belonging to a previous destination while the new machine loads.
   const aiStatus = aiStatusEntry?.scopeKey === destinationScopeKey ? aiStatusEntry.status : null;
-  const cloudAccount = useCloudAccount(!webMode || effectiveIsCloudTarget);
+  const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
   const availableCloudTiers = useMemo(() => cloudTiers(cloudCatalogOf(cloudAccount)), [cloudAccount]);
   const cloudWords = useMemo(() => cloudUnitWords(cloudAccount), [cloudAccount]);
   const cloudHoursLeft = useMemo(() => (cloudAccount ? cloudHoursLeftMilli(cloudAccount) : null), [cloudAccount]);
@@ -550,8 +544,8 @@ export default function HomeComposer({
   // its one-click way out. The typed draft and files stay; Send unlocks once
   // the account reads again.
   const cloudNotice = useMemo(
-    () => (effectiveIsCloudTarget ? adeCloudAccountBlock(cloudAccount, { newLane: true, sizeId: cloudTierId, personMessage: true, os: cloudOs }) : null),
-    [cloudAccount, cloudOs, cloudTierId, effectiveIsCloudTarget],
+    () => (isCloudTarget ? adeCloudAccountBlock(cloudAccount, { newLane: true, sizeId: cloudTierId, personMessage: true, os: cloudOs }) : null),
+    [cloudAccount, cloudOs, cloudTierId, isCloudTarget],
   );
 
   // The project's lanes on the chosen computer, for the lane menu. DAEX Cloud
@@ -652,11 +646,12 @@ export default function HomeComposer({
     aiStatus,
     freeModels: cloudAccount?.freeModels ?? null,
     webMode,
-    isCloudTarget: effectiveIsCloudTarget,
-    preferFreeDefault: isNewProject,
+    isCloudTarget: isCloudTarget,
+    // On this computer the person's own signed-in model stands; a new cloud project starts on a free one.
+    preferFreeDefault: isNewProject && isCloudTarget,
     computerVersion,
-  }), [aiStatus, cloudAccount?.freeModels, computerVersion, effectiveIsCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
-  const effectiveModelId = modelChoice?.id ?? (effectiveIsCloudTarget && !cloudModels.includes(defaultModelId)
+  }), [aiStatus, cloudAccount?.freeModels, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
+  const effectiveModelId = modelChoice?.id ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);
   const descriptor = resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey);
@@ -686,7 +681,7 @@ export default function HomeComposer({
     modelDefault: reasoningDescriptor?.defaultReasoningEffort ?? null,
   });
   const fastMode = fastAllowed && Boolean(modelChoice?.options.fastMode);
-  const chosenLane = typeof laneChoice === "object" && !effectiveIsCloudTarget
+  const chosenLane = typeof laneChoice === "object" && !isCloudTarget
     ? destinationLanes.find((lane) => lane.id === laneChoice.laneId) ?? null
     : null;
   const allowPrimaryOnCloud = isNewProject;
@@ -694,7 +689,7 @@ export default function HomeComposer({
     ? null
     : chosenLane
       ? null
-      : laneChoice === "primary" && (!effectiveIsCloudTarget || allowPrimaryOnCloud)
+      : laneChoice === "primary" && (!isCloudTarget || allowPrimaryOnCloud)
         ? "primary"
         : "new-lane";
   const laneControlValue: HomeLaneChoice = chosenLane ? { laneId: chosenLane.id } : laneMode ?? (isNewProject ? "primary" : "new-lane");
@@ -747,7 +742,7 @@ export default function HomeComposer({
 
   const resolvePromptDestination = (): HomePromptDestination => {
     if (personal) return "personal";
-    if (isNewProject) return newProjectLocalChosen ? "new_local" : "new_hosted";
+    if (isNewProject) return isCloudTarget ? "new_hosted" : "new_local";
     if (projectOnGithub) return "existing_github";
     if (projectOnDaex) return "existing_daex";
     return "existing_local";
@@ -815,7 +810,7 @@ export default function HomeComposer({
         if (settled) return;
         settled = true;
         clearPendingHomeOperation(accountUserId, operationId);
-        captureHomePromptSent(personal ? "personal" : effectiveIsCloudTarget ? "cloud" : pick ? pick.kind : "local");
+        captureHomePromptSent(personal ? "personal" : isCloudTarget ? "cloud" : pick ? pick.kind : "local");
         captureHomePromptFunnel({
           stage: "sent",
           destination,
@@ -851,7 +846,7 @@ export default function HomeComposer({
           laneMode,
           operationId,
           executionDestination,
-          ...(effectiveIsCloudTarget ? { cloudSizeId: cloudTierId, cloudOs } : {}),
+          ...(isCloudTarget ? { cloudSizeId: cloudTierId, cloudOs } : {}),
           permissionMode: submittedModelId
             ? {
               provider,
@@ -971,7 +966,7 @@ export default function HomeComposer({
   const selectedMachineOptionId = personal
     ? HOME_PERSONAL_OPTION_ID
     : isNewProject
-      ? (newProjectLocalChosen ? HOME_NEW_LOCAL_OPTION_ID : HOME_CLOUD_OPTION_ID)
+      ? (isCloudTarget ? HOME_CLOUD_OPTION_ID : HOME_NEW_LOCAL_OPTION_ID)
       : syntheticCloudChosen
         ? HOME_CLOUD_OPTION_ID
         : pick
@@ -1033,7 +1028,7 @@ export default function HomeComposer({
     }
   }, [navigate, picks]);
   const cloudGate = homeCloudGate({
-    isCloudTarget: effectiveIsCloudTarget,
+    isCloudTarget: isCloudTarget,
     isNewProject,
     syntheticCloudChosen,
     projectOnGithub,
@@ -1080,7 +1075,7 @@ export default function HomeComposer({
   const promptDestination: HomePromptDestination = personal
     ? "personal"
     : isNewProject
-      ? (newProjectLocalChosen ? "new_local" : "new_hosted")
+      ? (isCloudTarget ? "new_hosted" : "new_local")
       : projectOnGithub
         ? "existing_github"
         : projectOnDaex
@@ -1231,7 +1226,7 @@ export default function HomeComposer({
           <HomeProjectPicker
             open={projectMenuOpen}
             onOpenChange={setProjectMenuOpen}
-            groups={groups}
+            items={projectItems}
             selected={selected}
             disabled={locked}
             onSelect={(target) => {
@@ -1251,7 +1246,7 @@ export default function HomeComposer({
           {selected && !personal && (pick || syntheticCloudChosen || isNewProject) ? (
             <LanePicker
               value={laneControlValue}
-              cloud={effectiveIsCloudTarget}
+              cloud={isCloudTarget}
               allowPrimaryOnCloud={allowPrimaryOnCloud}
               lanes={destinationLanes}
               lanesLoading={destinationLanesLoading}
@@ -1277,10 +1272,10 @@ export default function HomeComposer({
               disabled={locked}
               side="bottom"
               menuLabel="Run on"
-              showWhenSingle={isNewProject || effectiveIsCloudTarget}
+              showWhenSingle={isNewProject || isCloudTarget}
             />
           ) : null}
-          {selected && effectiveIsCloudTarget && availableCloudTiers.length > 0 ? (
+          {selected && isCloudTarget && availableCloudTiers.length > 0 ? (
             <CloudSizeButton
               tiers={availableCloudTiers}
               tierId={cloudTierId}

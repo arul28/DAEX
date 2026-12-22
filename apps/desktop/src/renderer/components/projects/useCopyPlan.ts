@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CopyPlan, CopyRequest, CopyStatus } from "../../../shared/projectCopyPlan";
 import { parseCodeHostRemote } from "../../../shared/codeHost";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
@@ -17,6 +17,10 @@ export type CopyPlanState = {
   setChosenMatch: (match: string | null) => void;
   refresh: () => void;
   setParentOverride: (dir: string | null) => void;
+  /** The parent folder the person picked, or null for the computer's own answer. */
+  parentOverride: string | null;
+  /** What the plan was asked with, so a send can ask again when the answer is late or too old. */
+  request: CopyRequest | null;
 };
 
 type Options = {
@@ -46,22 +50,24 @@ export function useDestination({ enabled, accountProjectId, machineKey, targetId
   const dir = choice?.scope === scope ? choice.dir : null;
   const key = JSON.stringify([scope, dir, version, enabled]);
   const current = enabled && answer?.key === key ? answer : null;
+  const request = useMemo<CopyRequest | null>(() => (id || url
+    ? { machineKey, targetId, projectName: name, parentOverride: dir,
+      source: id ? { accountProjectId: id } : { explicitCloneUrl: url! } }
+    : null), [id, url, machineKey, targetId, name, dir]);
   useEffect(() => {
-    if (!enabled || (!id && !url)) return;
+    if (!enabled || !request) return;
     const planCopy = window.ade?.projects?.planCopy;
     if (!planCopy) {
       setAnswer({ key, error: "Project copy is not available in this environment." });
       return;
     }
     let stale = false;
-    const request: CopyRequest = { machineKey, targetId, projectName: name, parentOverride: dir,
-      source: id ? { accountProjectId: id } : { explicitCloneUrl: url! } };
     void planCopy(request).then(
       (plan) => { if (!stale) setAnswer({ key, plan }); },
       (error) => { if (!stale) setAnswer({ key, error: ipcErrorMessage(error) }); },
     );
     return () => { stale = true; };
-  }, [enabled, key, id, url, machineKey, targetId, name, dir]);
+  }, [enabled, key, request]);
   const plan = current?.plan;
   const planId = plan?.planId ?? null;
   const chosenMatch = planId && selectedMatch?.planId === planId ? selectedMatch.path : null;
@@ -91,15 +97,24 @@ export function useDestination({ enabled, accountProjectId, machineKey, targetId
       setSelectedMatch(null);
       setChoice({ scope, dir: next });
     }, [scope]),
+    parentOverride: dir,
+    request,
   };
 }
 
-export async function ensurePlannedCopy(planId: string, targetId: string | null, chosenMatch?: string | null) {
+export async function ensurePlannedCopy(
+  planId: string,
+  targetId: string | null,
+  chosenMatch?: string | null,
+  /** The machine's own job id, as soon as it is known (a cancel needs it). */
+  onJob?: (jobId: string) => void,
+) {
   const projectsApi = window.ade?.projects;
   if (!projectsApi?.ensureCopy || !projectsApi?.copyStatus) {
     throw new Error("Project copy is not available in this environment.");
   }
   let status: CopyStatus = await projectsApi.ensureCopy({ planId, targetId, chosenMatch, requestId: crypto.randomUUID() });
+  onJob?.(status.jobId);
   while (["checking", "copying", "setting_up"].includes(status.stage)) {
     await new Promise((resolve) => setTimeout(resolve, 1000));
     status = await projectsApi.copyStatus(status.jobId);

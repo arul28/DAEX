@@ -995,7 +995,8 @@ extension CloudPhoneAccount {
   /// Not for a refused free plan: connecting GitHub doesn't lift a refusal,
   /// so its explanation shows instead.
   var needsGitHubForFreeCredits: Bool {
-    freeRulesApply && hours.leftMilli <= 0 && freePlan?.state != "refused" && freePlan?.github?.state == "no_github"
+    freeGithubGate != "open" && freeRulesApply && hours.leftMilli <= 0
+      && freePlan?.state != "refused" && freePlan?.github?.state == "no_github"
   }
 
   /// The period total stays constant as invite credits are spent.

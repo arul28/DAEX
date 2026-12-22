@@ -1,3 +1,4 @@
+import { watchAccountProjects } from "../../../../desktop/src/shared/accountProjectChanges";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -89,7 +90,7 @@ const PULL_BACKOFF_MAX_MS = 30 * 60 * 1000;
 /** Even with no visible change, look at the folders again this often (a deleted folder). */
 const FULL_RECHECK_MS = 30 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15_000;
-const MAX_LIST_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_LIST_BODY_BYTES = 24 * 1024 * 1024;
 /** Path segments that mark a scratch folder. */
 const SCRATCH_SEGMENT = /^(tmp|temp|scratch)$/i;
 /** Folders a tool owns, by name. */
@@ -153,6 +154,7 @@ export type AccountProjectSyncOptions = {
   readFolderStates: (records: readonly { rootPath: string }[]) => Promise<ProjectFolderState[]>;
   isDevTestMachine: () => boolean;
   fetchImpl?: typeof fetch;
+  watchChanges?: boolean;
   now?: () => number;
   logger?: Logger;
   /**
@@ -792,6 +794,37 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     }
   };
 
+  let stopWatching: (() => void) | undefined;
+  let latest: AccountProjectHeartbeat | null = null;
+  const watch = (event: AccountProjectHeartbeat, userId: string) => {
+    if (!options.watchChanges) return;
+    if (latest && (tokenSubject(latest.accessToken) !== userId || latest.baseUrl !== event.baseUrl)) {
+      stopWatching?.();
+      stopWatching = undefined;
+    }
+    latest = event;
+    stopWatching ??= watchAccountProjects({
+      fetchImpl,
+      async credentials() {
+        if (!latest || options.getAccountUserId() !== userId) return null;
+        const state = readAccountProjectState(options.adeDir);
+        if (state.userId !== userId || state.cursor == null) return null;
+        return { ...latest, cursor: state.cursor };
+      },
+      changed: (cursor) => exclusive(async () => {
+        const gen = purgeGeneration;
+        if (!latest || stopped || options.getAccountUserId() !== userId) return;
+        const state = readAccountProjectState(options.adeDir);
+        if (state.userId !== userId || state.cursor === cursor) return;
+        if (!await pull(latest, state)) throw new Error("Project refresh failed");
+        if (gen !== purgeGeneration || stopped || options.getAccountUserId() !== userId) return;
+        writeState(options.adeDir, state);
+        lastGate = null;
+        options.onListChanged?.();
+      }),
+    });
+  };
+
   const runOnce = async (event: AccountProjectHeartbeat): Promise<void> => {
     const gen = purgeGeneration;
     runs += 1;
@@ -803,6 +836,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     if (!userId || options.getAccountUserId() !== userId) return;
     if (event.accountOwnerId && event.accountOwnerId !== userId) return;
 
+    if (stopWatching) watch(event, userId);
     const at = now();
     // A new folder shows as a registry change (the stamp in the key), so only
     // lookups already held can fall due without one.
@@ -917,6 +951,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         logger.warn?.("account_projects.state_write_failed", { error: error instanceof Error ? error.message : String(error) });
       }
     }
+    if (persisted && state.cursor != null && !stopWatching) watch(event, userId);
     if (dirty && persisted && JSON.stringify(state.projects) !== listBefore) {
       try {
         options.onListChanged?.();
@@ -1046,6 +1081,9 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
    * touches `projects.json` or any repository on disk.
    */
   const purge = (): void => {
+    stopWatching?.();
+    stopWatching = undefined;
+    latest = null;
     purgeGeneration += 1;
     queued = null;
     lastGate = null;
@@ -1079,6 +1117,8 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
       while (running) await running;
     },
     stop() {
+      stopWatching?.();
+      latest = null;
       stopped = true;
       queued = null;
     },

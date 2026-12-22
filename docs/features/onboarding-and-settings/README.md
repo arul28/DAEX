@@ -109,13 +109,20 @@ Renderer components are under `renderer/components/`.
 - `projects/ProjectWelcomePage.tsx`, `ProjectWelcomeHome.tsx`,
   `ProjectWelcomeSidePanels.tsx`: the projectless home (hero, actions, machine
   list, widget grid). The Projects card lists the account's projects
-  (`homeProjectRows.ts`, `useHomeAccountProjects.ts`); folders on no account
-  project follow, one folded line per computer ("12 folders only on
-  windows") that opens on a press. Its "Hide all" hides every folder of the
-  group from this computer's list (`homeHiddenProjects.ts`, by location key,
-  with Undo). The hidden folders join the hidden account projects under the
-  header's "N hidden", where "Show again" lists each one again; opening one
-  lists it again too. A loose folder in a system temp location
+  and the folders on no account project in one flat list
+  (`homeProjectRows.ts`, `useHomeAccountProjects.ts`): pinned first, then the
+  last one opened on any computer, then by name. A row's second line is what
+  the project is: `owner/name`, "Synced privately", "Only on X" for a folder
+  on another computer, else its path. No row counts computers; the row menu's
+  "Computers with a copy..." and Settings > Location show them. The project
+  picker of the prompt box and Quick Prompt use the same order, with no
+  computer headings: **Run on** picks the computer. With no projects, Home
+  starts on "New project" (on this computer in the desktop app, on DAEX Cloud
+  on the web), so the first Enter creates it and opens Work. Hide one folder
+  from its row menu (`homeHiddenProjects.ts`, by location key, with Undo). A
+  hidden folder joins the hidden account projects under the header's "N
+  hidden", where "Show again" lists each one again; opening one lists it again
+  too. A loose folder in a system temp location
   (`isSystemTempPath` in `renderer/lib/pathUtils.ts`: macOS `/tmp`,
   `/var/folders`; Linux `/tmp`, `/var/tmp`; Windows `%TEMP%`) never shows; the
   iPhone Hub uses the same rule (`hubIsSystemTempPath`). The card's "N more"
@@ -197,8 +204,9 @@ Renderer components are under `renderer/components/`.
 
 - `onboarding/FirstRunFlow.tsx`, `FirstRunSteps.tsx`, `FirstRunAgents.tsx`,
   `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`:
-  2-step desktop first-run setup (Sign in -> `FirstRunProjects` to pick local
-  git projects and optional chat imports, landing directly on Focus Home with
+  2-step desktop first-run setup (Sign in -> `FirstRunProjects` to open an
+  account project (`FirstRunAccountProjects.tsx`) or pick local git projects
+  and optional chat imports; it never starts a new project, landing directly on Focus Home with
   the top imported project pre-selected while local agents auto-detect in the
   background). `onboarding/OnboardingBootstrap.tsx` re-shows it over the app
   ("Show me around again").
@@ -1241,7 +1249,7 @@ to the next chat or terminal started there.
 - **How GitHub connects** is an account setting: **GitHub CLI only** uses
   `gh auth login`; **App, token or CLI** restores every choice.
 - **GitHub is optional during setup.** Continue or open projects without it.
-  `FirstRunGithubStrip.tsx` offers access for browsing and PRs. **Open from
+  `FirstRunGithubStrip.tsx` is one optional line under the local folders. **Open from
   GitHub** opens Add project even when disconnected. A public URL can work
   without a login. **Connect GitHub** opens the account server's
   [Install & Authorize flow](../../../apps/account-directory/README.md#github-app-sign-in).

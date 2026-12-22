@@ -10,7 +10,6 @@
 .ade-fr-project-head > div { min-width: 0; }
 .ade-fr-project-head .ade-fr-title { margin: 0; letter-spacing: -.03em; }
 .ade-fr-project-head .ade-fr-sub { margin-top: 5px; }
-.ade-fr-project-head + .ade-fr-list .ade-fr-text-btn { color: var(--gate-accent-text); }
 .ade-fr-add svg { color: var(--gate-accent-text); }
 
 @media (max-width: 560px) {
@@ -23,6 +22,59 @@
   max-height: min(304px, 38vh);
   overflow-y: auto;
   padding: 4px;
+}
+
+/* "In your DAEX account": the account's projects over this computer's. A row
+   opens its project, so it has no box to tick; two and a half rows show that
+   the list scrolls. */
+.ade-fr-cloud .ade-fr-rows {
+  max-height: 138px;
+}
+
+.ade-fr-cloud + .ade-fr-list {
+  margin-top: 12px;
+}
+
+.ade-fr-cloud + .ade-fr-list .ade-fr-rows {
+  max-height: min(224px, 30vh);
+}
+
+.ade-fr-row-main:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ade-fr-open {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--gate-rule);
+  border-radius: 8px;
+  background: var(--gate-chip-fill);
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--gate-text-2);
+}
+
+.ade-fr-row-main:hover:enabled .ade-fr-open {
+  border-color: color-mix(in srgb, var(--gate-accent-text) 55%, transparent);
+  color: var(--color-fg);
+}
+
+/* Words, not an address. */
+.ade-fr-name-sub[data-plain="true"] {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+}
+
+.ade-fr-hint {
+  margin: 10px 4px 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--gate-text-3);
 }
 
 /* A row is two buttons: the project (tick to add) and, when it has recent
@@ -184,7 +236,7 @@
 .ade-fr-chat[data-on="true"] .ade-fr-chat-box {
   border-color: var(--gate-violet);
   background: var(--gate-violet);
-  color: #ffffff;
+  color: white;
 }
 
 /* Some chats left out in the picker: the box shows a dash, not a tick. */
@@ -498,7 +550,7 @@
 
 .ade-fr-row:not([data-checked="true"]) .ade-fr-meta,
 .ade-fr-row:not([data-checked="true"]) .ade-fr-import,
-.ade-fr-row:not([data-checked="true"]) .ade-fr-name-main {
+.ade-fr-list:not(.ade-fr-cloud) .ade-fr-row:not([data-checked="true"]) .ade-fr-name-main {
   opacity: 0.72;
 }
 

@@ -6804,7 +6804,7 @@ final class SyncService: ObservableObject {
        let project = AccountProjectStore.shared.liveProjects.first(where: { $0.id == id }) {
       var summary = MobileProjectSummary(
         id: "account:\(project.id)",
-        displayName: project.name,
+        displayName: project.shownName,
         rootPath: nil,
         repoOwner: project.isGitHub ? project.owner : nil,
         repoName: project.isGitHub ? project.name : nil,
@@ -7740,6 +7740,10 @@ final class SyncService: ObservableObject {
   /// from the next catalog. Callers send the same icon to each other machine
   /// the project is on through `MachineConnection.setProjectIcon`.
   func setProjectIcon(_ project: MobileProjectSummary, png: Data) async throws {
+    if let row = accountProject(forCheckout: project, onMachine: focusedMachineKey) {
+      try await AccountProjectStore.shared.setIcon(projectId: row.id, png: png)
+      return
+    }
     guard supportsProjectIcon, canSendLiveRequests() else {
       throw NSError(domain: "ADE", code: 15, userInfo: [
         NSLocalizedDescriptionKey: "This machine can’t change project icons. Update \(Brand.name) on it.",
@@ -7764,6 +7768,7 @@ final class SyncService: ObservableObject {
     // The host re-sends its catalog on success; ask the roster too, so the
     // project card picks the icon up without waiting.
     requestRosterSnapshot()
+    Task { await AccountProjectStore.shared.refresh(startingNow: true) }
   }
 
   /// Removes a folder's entry from the focused machine (`project_forget_request`,
@@ -8513,10 +8518,13 @@ final class SyncService: ObservableObject {
     )
   }
 
-  /// Publishes a folder on a computer to a new GitHub repository with that
-  /// computer's GitHub sign-in (`github.publishCurrentProject`, project
-  /// scope). The repository is private.
+  /// Hosted projects can publish their synced refs without waking a computer.
+  /// Local folders still use the computer's GitHub sign-in.
   func publishMachineProject(_ folder: MobileProjectSummary, name: String, onMachine machineKey: String? = nil) async throws -> MobilePublishProjectResult {
+    if let id = folder.accountProjectId,
+       AccountProjectStore.shared.liveProjects.contains(where: { $0.id == id && $0.storageKind == "daex" }) {
+      return try await AccountProjectStore.shared.publishDirect(projectId: id, name: name, isPrivate: true)
+    }
     let raw = try await sendMachineCommand(
       action: "github.publishCurrentProject",
       args: ["name": name, "isPrivate": true],
@@ -25526,6 +25534,8 @@ final class SyncService: ObservableObject {
 
   private func commandIsRuntimeScoped(_ action: String) -> Bool {
     if action == projectHostDiagnoseAction || action == projectHostRecoverAction { return true }
+    // A copy belongs to the computer, so the open project never limits it.
+    if ["projects.planCopy", "projects.ensureCopy", "projects.copyStatus"].contains(action) { return true }
     return commandDescriptor(for: action)?.scope?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "runtime"
   }
 
@@ -29663,6 +29673,8 @@ final class SyncService: ObservableObject {
       resolve(requestId: requestId, result: .success(payload))
     case "relay_reauthorize_result":
       resolve(requestId: requestId, result: .success(payload))
+    case "account_projects_changed":
+      Task { await AccountProjectStore.shared.refresh() }
     case "project_catalog":
       let catalog = try await decodeHydrationPayloadOffMain(
         payload,
@@ -29962,7 +29974,9 @@ final class SyncService: ObservableObject {
     case "command_ack":
       if let dict = payload as? [String: Any], let accepted = dict["accepted"] as? Bool, !accepted {
         let message = dict["message"] as? String ?? "Remote command rejected."
-        resolve(requestId: requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: [NSLocalizedDescriptionKey: message])))
+        var details = [NSLocalizedDescriptionKey: message]
+        details["ADEErrorCode"] = dict["code"] as? String ?? (dict["error"] as? [String: Any])?["code"] as? String
+        resolve(requestId: requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: details)))
       }
     case "command_result", "file_response", "terminal_snapshot", "terminal_history", "chat_history", "chat_history_page",
          "chat_tool_result":

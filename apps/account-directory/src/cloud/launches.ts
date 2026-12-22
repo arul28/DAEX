@@ -1,5 +1,4 @@
 import { GIT_ORIGIN } from "../artifacts/contract";
-import { artifactsGitHost } from "../artifacts/binding";
 import { mintDeviceApprovalLink } from "../deviceAppApproval";
 import { expectCloudComputerSignIn } from "../newDeviceEmail";
 import { unsettledPhoneMilli } from "./credits";
@@ -70,9 +69,9 @@ import {
   cloudLaneColorOf,
   cloudRemoteSignInOf,
 } from "./contract";
-import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, json, readJson, shortString } from "./http";
-export { githubOriginOf };
-import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
+import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString } from "./http";
+export { githubOriginOf, launchOriginOf };
+import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
 import { WAKE_PORT, cloudSizeFor, cloudSizeForTier, isMeteredStatus, type CloudSize } from "./plans";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
@@ -392,12 +391,6 @@ export function parseAttachments(value: unknown): CloudLaunchAttachment[] | stri
 
 /** A parsed start: a chat always names its first message (the launch id when the client left it out). */
 export type ParsedLaunchRequest = CloudServerLaunchRequest & { chat?: NonNullable<CloudServerLaunchRequest["chat"]> & { messageId: string } };
-
-/** The start's body as a launch request, or the sentence that says what's wrong. */
-function launchOriginOf(raw: unknown) {
-  const identity = typeof raw === "string" ? raw.trim().replace(/^https:\/\//, "").replace(/\.git$/, "") : "";
-  return GIT_ORIGIN.test(identity) ? identity : githubOriginOf(raw);
-}
 
 export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchRequest | string {
   const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
@@ -986,24 +979,25 @@ async function ownLaunch(env: CloudEnv, userId: string, launchId: string): Promi
 }
 
 /**
- * `github.com/owner/name` of one of the account's projects (a merged one
+ * The clone identity of one of the account's projects (a merged one
  * names the project it became), or null: not the account's, removed, or local-only.
  */
 async function accountProjectOrigin(env: CloudEnv, userId: string, raw: unknown): Promise<string | null> {
   if (typeof raw !== "string" || !raw.trim() || raw.length > 80) return null;
   let id = raw.trim();
   for (let hop = 0; hop < 3; hop += 1) {
-    const row = await env.DB.prepare("select host, owner, name, repo_key, removed_at, merged_into from account_projects where user_id = ? and id = ?")
-      .bind(userId, id).first<{ host: string; owner: string; name: string; repo_key: string; removed_at: number | null; merged_into: string | null }>();
+    const row = await env.DB.prepare("select host, repo_key, removed_at, merged_into from account_projects where user_id = ? and id = ?")
+      .bind(userId, id).first<{ host: string; repo_key: string; removed_at: number | null; merged_into: string | null }>();
     if (!row) return null;
     if (row.merged_into) {
       id = row.merged_into;
       continue;
     }
-    if (row.removed_at != null) return null;
-    if (row.host === "daex") return launchOriginOf(row.repo_key.slice(5));
-    if (row.host.toLowerCase() !== "github.com") return null;
-    return githubOriginOf(`github.com/${row.owner}/${row.name}`);
+    if (row.removed_at != null || !row.repo_key.startsWith("repo:")) return null;
+    // Direct publication can keep a display name different from the target repository.
+    const identity = row.repo_key.slice("repo:".length);
+    if (row.host === "daex") return GIT_ORIGIN.test(identity) ? identity : null;
+    return row.host.toLowerCase() === "github.com" ? githubOriginOf(identity) : null;
   }
   return null;
 }
@@ -1036,7 +1030,7 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   const parsed = parseLaunchRequest(body);
   if (typeof parsed === "string") return badRequest(parsed);
   // A renamed repository's old remote URL (e.g. another machine's tab binding) still clones, loads
-  // templates for, and hits warm snapshots under its current canonical GitHub address.
+  // templates for, and hits warm snapshots under its current canonical address.
   const canonicalOrigin = await cloneOriginOf(env.DB, userId, parsed.project.origin);
   if (canonicalOrigin && canonicalOrigin !== parsed.project.origin) {
     parsed.project = { origin: canonicalOrigin };
@@ -1217,12 +1211,9 @@ export async function startServerLaunch(
   }
 
   // A private repository with no git credential that follows the account: refused before anything is made.
+  const guard = hostedRepoGuard(env, userId, parsed.project.origin);
   if (GIT_ORIGIN.test(parsed.project.origin)) {
-    const slug = GIT_ORIGIN.exec(parsed.project.origin)![1];
-    if (!parsed.project.origin.startsWith(artifactsGitHost(env) + "/") || !await env.DB.prepare(`
-      select 1 from daex_hosted_repos r join account_projects p on p.id = r.project_id
-      where r.user_id = ? and r.slug = ? and r.state = 'active' and r.hard_locked_at is null and p.removed_at is null
-      and not exists(select 1 from account_erasures where user_id = r.user_id)`).bind(userId, slug).first()) return notFound();
+    if (!await env.DB.prepare(`select 1 where ${guard.sql}`).bind(...guard.binds).first()) return notFound();
   } else if (deps.gitCheck) {
     const git = await deps.gitCheck(parsed.project.origin);
     if (!git.ok) {
@@ -1253,6 +1244,17 @@ export async function startServerLaunch(
     }
   }
 
+  // The unique index protects an exact origin. A primary launch that started
+  // before publication or a rename still holds this project's checkout.
+  const primaryBusy = () => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
+  if (parsed.checkoutMode === "primary") {
+    const addresses = await projectKeysOf(env.DB, userId, parsed.project.origin);
+    if (addresses.length > 1 && await env.DB.prepare(`
+      select 1 from cloud_launches where user_id = ? and project_origin in (select value from json_each(?))
+        and launch_id <> ? and state not in ('failed','cancelled','done')
+        and json_valid(request_json) and json_extract(request_json, '$.checkoutMode') = 'primary' limit 1
+    `).bind(userId, JSON.stringify(addresses), launchId).first()) return primaryBusy();
+  }
   const requestJson = JSON.stringify(parsed);
   const expiresAt = now + CLOUD_LAUNCH_RECORD_TTL_MS;
   // A default-size Small of a repository whose setup needed Medium starts at Medium (the request keeps what was asked).
@@ -1272,7 +1274,7 @@ export async function startServerLaunch(
   const claim = async () => await env.DB.prepare(`
     insert into cloud_launches (launch_id, user_id, state, kind, size_id, auto_size, project_origin, lane_id, lane_name, request_json, join_salt, join_hash, created_at, updated_at, expires_at,
       continue_machine_key, continue_chat_id)
-    values (?, ?, 'making', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    select ?, ?, 'making', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${guard.sql}
     on conflict (launch_id) do update set state = 'making', kind = excluded.kind, size_id = excluded.size_id, auto_size = excluded.auto_size,
       project_origin = excluded.project_origin, lane_id = excluded.lane_id, lane_name = excluded.lane_name,
       request_json = excluded.request_json, join_salt = excluded.join_salt, join_hash = excluded.join_hash,
@@ -1281,14 +1283,14 @@ export async function startServerLaunch(
     where cloud_launches.user_id = excluded.user_id and cloud_launches.state = 'draft'
   `).bind(
     launchId, userId, parsed.kind, start.sizeId, autoSize, parsed.project.origin, parsed.lane.id, parsed.lane.name, requestJson, salt, await sha256Hex(joinCode), now, now, expiresAt,
-    parsed.continueChat?.machineKey ?? null, parsed.continueChat?.chatId ?? null,
+    parsed.continueChat?.machineKey ?? null, parsed.continueChat?.chatId ?? null, ...guard.binds,
   ).run();
   let claimed: D1Result;
   try {
     claimed = await claim();
   } catch (error) {
     if (parsed.checkoutMode === "primary" && error instanceof Error && /UNIQUE.*project_origin/i.test(error.message)) {
-      return fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
+      return primaryBusy();
     }
     // Two starts raced to continue the same chat: the unique index let one in, and this one answers it.
     if (parsed.continueChat && error instanceof Error && /UNIQUE/i.test(error.message)) {
@@ -1300,6 +1302,7 @@ export async function startServerLaunch(
   const claimedDraft = existing?.state === "draft" && (claimed.meta?.changes ?? 0) === 1;
   if ((claimed.meta?.changes ?? 0) !== 1) {
     const row = await readLaunch(env, launchId);
+    if (GIT_ORIGIN.test(parsed.project.origin) && (!row || row.state === "draft")) return notFound();
     if (!row || row.user_id !== userId) return badRequest("That launch id can't be used.");
     // Not ours to make: another start holds it (or it's a retry of one that never got a computer).
     if (!(row.state === "making" && !row.instance_id)) return json(recordOf(row, now), 200);

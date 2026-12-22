@@ -1,21 +1,5 @@
-/* Publish to GitHub: Twilight Glass dialog form using only semantic tokens.
-   Owner and name read as one joined 48px/16px field with the owner avatar;
-   visibility uses two tactile tiles; success raises the horizon glow once. */
-
-.ade-gh-publish-panel--success {
-  --hz: 1;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  html:not([data-motion="reduced"]) .ade-gh-publish-panel--success::before {
-    animation: ade-gh-horizon-rise 600ms var(--project-ease, cubic-bezier(.16, 1, .3, 1)) forwards;
-  }
-}
-
-@keyframes ade-gh-horizon-rise {
-  from { opacity: 0.55; }
-  to { opacity: 1; }
-}
+/* Publish to GitHub: the parts beside the shared repository fields
+   (`GithubRepoFields`), on the same tokens as Add a project. */
 
 .ade-gh-publish-body {
   display: flex;
@@ -41,95 +25,8 @@
   color: var(--color-fg);
 }
 
-.ade-gh-publish-optional {
-  font-weight: 400;
-  color: var(--kit-text-3);
-}
-
-.ade-gh-publish-hint {
-  font-size: 11.5px;
-  color: var(--kit-text-3);
-}
-
-.ade-gh-publish-hint[data-tone="crit"] {
-  color: var(--kit-crit);
-}
-
-/* Joined 48px / 16px repository field: avatar + owner / name. */
-.ade-gh-publish-joined {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 48px;
-  padding: 0 12px 0 10px;
-  border-radius: 12px;
-  border: 1px solid var(--project-edge, var(--kit-card-edge));
-  background: var(--project-inset, var(--kit-hover));
-  color: var(--color-fg);
-  font-family: var(--font-mono);
-  font-size: 16px;
-  line-height: 1.25;
-}
-
-.ade-gh-publish-joined:focus-within {
-  border-color: var(--project-focus, var(--color-accent));
-  outline: 1px solid var(--project-focus, var(--color-accent));
-  outline-offset: -1px;
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--project-focus, var(--color-accent)) 16%, transparent);
-}
-
-.ade-gh-publish-joined[data-invalid="true"] {
-  border-color: var(--kit-crit);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--kit-crit) 14%, transparent);
-}
-
-.ade-gh-publish-joined-input {
-  min-width: 0;
-  height: 46px;
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: var(--color-fg);
-  font: inherit;
-  font-size: 16px;
-}
-
-.ade-gh-publish-joined-input::placeholder {
-  color: var(--kit-text-3);
-}
-
-.ade-gh-publish-joined-input:disabled {
-  opacity: 0.65;
-}
-
-.ade-gh-publish-joined-owner {
-  flex: 0.72 1 100px;
-}
-
-.ade-gh-publish-joined-name {
-  flex: 1.28 1 140px;
-  font-weight: 500;
-}
-
-.ade-gh-publish-slash {
-  flex: none;
-  font-size: 18px;
-  font-weight: 400;
-  color: var(--kit-text-3);
-  user-select: none;
-}
-
 .ade-gh-publish-field .ade-gh-publish-input {
   font: 13px var(--font-mono);
-}
-
-.ade-gh-publish-field .ade-gh-publish-textarea {
-  height: auto;
-  min-height: 62px;
-  padding: 9px 12px;
-  border-radius: 12px;
-  line-height: 1.45;
-  resize: vertical;
 }
 
 .ade-gh-publish-avatar {
@@ -144,124 +41,6 @@
 
 .ade-gh-publish-avatar[data-fallback="true"] {
   color: var(--kit-text-2);
-}
-
-/* Tactile Private / Public visibility tiles. */
-.ade-gh-publish-choices {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.ade-gh-publish-choice {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 11px;
-  min-height: 76px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--project-edge, var(--kit-rule));
-  background: var(--project-inset, transparent);
-  color: var(--kit-text-2);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.ade-gh-publish-choice:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--color-fg) 24%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 4%, var(--project-inset, transparent));
-}
-
-.ade-gh-publish-choice:disabled {
-  cursor: not-allowed;
-  opacity: 0.6;
-}
-
-.ade-gh-publish-choice[aria-checked="true"] {
-  color: var(--color-fg);
-  border-color: var(--project-accent, var(--color-accent));
-  background: color-mix(in srgb, var(--project-accent, var(--color-accent)) 10%, transparent);
-  box-shadow: inset 0 0 0 0.5px var(--project-accent, var(--color-accent));
-}
-
-.ade-gh-publish-choice .ade-project-well {
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
-  --well: var(--project-accent, var(--color-accent));
-}
-
-.ade-gh-publish-choice[aria-checked="false"] .ade-project-well {
-  --well: var(--kit-text-2);
-}
-
-.ade-gh-publish-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  flex: 1;
-}
-
-.ade-gh-publish-choice b {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-fg);
-}
-
-.ade-gh-publish-choice small {
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: var(--kit-text-2);
-}
-
-.ade-gh-publish-check {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
-  background: var(--project-accent, var(--color-accent));
-  color: var(--project-on-accent, var(--color-bg));
-}
-
-/* Primary CTA in footer: uses .ade-project-primary with safe fallbacks. */
-.ade-gh-publish-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.ade-gh-publish-actions .kit-btn {
-  height: 40px;
-  padding-inline: 18px;
-  border-radius: 999px;
-  font-family: var(--font-sans);
-}
-
-.ade-gh-publish-actions .ade-project-primary {
-  min-width: 128px;
-  border-color: transparent;
-  background: var(--project-accent, var(--color-accent));
-  color: var(--project-on-accent, var(--color-bg));
-  font-weight: 600;
-  box-shadow: inset 0 1px var(--project-glint, color-mix(in srgb, var(--color-fg) 22%, transparent));
-}
-
-.ade-gh-publish-actions .ade-project-primary:hover:enabled {
-  background: color-mix(in srgb, var(--project-accent, var(--color-accent)) 88%, var(--color-fg));
-}
-
-.ade-gh-publish-actions .ade-project-primary:disabled {
-  background: color-mix(in srgb, var(--project-accent, var(--color-accent)) 28%, transparent);
-  color: var(--kit-text-2);
-  box-shadow: none;
-  opacity: 1;
 }
 
 .ade-gh-publish-link {
@@ -324,15 +103,11 @@
   border-top: 1px solid var(--project-edge, var(--kit-rule));
 }
 
-@media (max-width: 480px) {
-  .ade-gh-publish-choices {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .ade-gh-publish-joined {
-    flex-wrap: wrap;
-    padding-block: 6px;
-  }
-  .ade-gh-publish-joined-input {
-    height: 36px;
-  }
+/* The other ways to sign in sit on the left, away from the two buttons. */
+.ade-gh-publish-footer {
+  width: 100%;
+}
+.ade-gh-publish-footer > .kit-btn-ghost {
+  margin-right: auto;
+  padding-inline: 8px;
 }

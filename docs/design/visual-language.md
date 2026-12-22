@@ -175,11 +175,12 @@ indigo and clouds on both sides, above a rose and gold horizon.
   `50% 100%` so a crop keeps the horizon visible. Keep cards off that line.
 - **Glass.** Blur the dialog panel once over a picture. The overlay only
   tints. With no picture, the panel has no blur.
-- **Horizon.** Soft light falls from the top of a panel. Mix `--sky-dusk`,
+- **Horizon.** The sky belongs to the page, not to the panel. Mix `--sky-dusk`,
   `--sky-rose` and `--sky-gold` with `--color-accent` so the sky follows the
   theme. Light themes get dawn, with just rose and gold on brighter glass.
-- **Strength.** Use 55% over a picture, which already supplies colour, and
-  100% without one. A sleeping computer gets 25%.
+- **Project dialogs.** The glass takes its colour from the picture behind it.
+  Paint no glare or horizon on the panel. Its edge is one hairline and one
+  inset `1px` light line at the top.
 - **Where.** Use Twilight on first run, Home, sign-in and project dialogs.
   Keep Settings rows, Work panes, lists and toasts clear. Drawn stars, moons,
   clouds, cities and moving borders belong exclusively to DAEX Cloud.
@@ -192,36 +193,42 @@ alone. The headline and an editable composer lead the first paint.
 | First paint with no projects | Static `.ade-twilight` CSS sky | None |
 | Same page after idle | Fade in `scenes/1920/twilight-sky.webp` over 600ms | One picture only at 1024px or wider with data saving off |
 | Home with projects | Static CSS sky | None |
-| Project dialogs | Horizon light without blur | None |
+| Project dialogs | Plain panel, no painted light | None |
 | Other pages | Plain | None |
 
 ## Tactile craft
 
-Key entry surfaces (Add a project, Publish to GitHub, first-run Home) pair the
-twilight atmosphere with sculpted physical-digital objects instead of flat form
-wireframes. Every token derives from the active theme, with zero raw hex values.
+Key entry surfaces (Add a project, Publish to GitHub, first-run Home) are plain
+forms, made well: exact alignment, few lines, real marks. Every token derives
+from the active theme, with zero raw hex values.
 
-1. **One light, from above.** Raised objects carry a 1px top specular catch
-   (`--craft-specular`), a hairline border, and one soft shadow. In light themes
-   the specular catch mixes from `--color-card` rather than foreground ink.
-2. **Three depths only.** Recessed (`--craft-recessed` stages and inputs),
-   resting (cards), and raised (`--craft-raised` thumbs, miniatures, and primary
-   CTAs). Never stack a raised object inside another raised object.
-3. **Objects explain state.** A miniature represents a real noun (a folder, a
-   repository, a computer, a handoff flow). If removing it loses no information,
-   omit it.
-4. **Sky is the only atmosphere.** Ambient tint comes from `--sky-dusk`,
-   `--sky-rose`, and `--sky-gold`. The accent marks selection and the one filled
-   CTA per screen; `--kit-ok` marks confirmed success only.
-5. **Motion answers an action, then stops.** Animate only `transform` and
+1. **Three depths only.** Recessed (`--craft-recessed` tracks and dark fields),
+   resting (cards), and raised (`--craft-raised` thumbs). In light themes a
+   field is paper (`--color-card`), because a grey field reads as disabled.
+   Never stack a raised object inside another raised object.
+2. **No fake gloss.** No glare band, painted glow or doubled top edge. A panel,
+   a raised thumb and the filled button each have one light line at the top.
+3. **Real marks, no miniatures.** Use the official GitHub mark (`BrandMark`, or
+   `ProviderGitHub` on iPhone) in the text colour, and a plain folder icon. No
+   diagrams or preview boxes above a form.
+4. **The accent marks the choice.** It is for focus, an on switch and the one
+   filled button per screen. That button shades down from the accent with
+   `oklch(from ...)`, never with a fixed colour.
+5. **Soft theme tint.** A row icon sits in a well mixed from its own tone at
+   11%. The `Publish to GitHub` card has a faint accent wash when it is on and
+   none when it is off. The repository strip says the state in colour and in
+   words: the accent or `--kit-ok` for Private, `--kit-warn` for Public.
+6. **Size to the content.** A segmented control is as wide as its labels. A
+   dialog is as tall as its content, with its top edge pinned.
+7. **Motion answers an action, then stops.** Animate only `transform` and
    `opacity`. Run no loops at idle (active publishing is the one permitted
    progress pulse). Reduced motion shows the final state immediately.
 
-Shared constants: radii `24px` modal, `18px` stage, `12px` tile, `999px` pill
-(inner radius equals outer minus padding); spring transitions with no visible
-overshoot (`160ms` fades, `260ms` moves); and at most one `backdrop-filter` per
-screen (miniatures render depth with layered gradients and specular rims, never
-nested blur).
+Shared constants: radii `20px` modal, `12px` card/group, `10px` input, button
+and segmented track, `7px` segmented thumb (`inner = outer - padding`, with the
+track's edge drawn as an inset ring so it takes no space); `36px` for footer
+buttons and paired controls; transitions with no visible overshoot (`160ms`
+fades, `220ms` moves); and at most one `backdrop-filter` per screen.
 
 ## Layout
 

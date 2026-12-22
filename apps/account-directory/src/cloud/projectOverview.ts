@@ -8,10 +8,9 @@ import {
 import { listSavedChats } from "./chats";
 import { laneWorkOfRow, lastActiveAtOf } from "./diskUsage";
 import { countsOf, listGitSummaries } from "./gitSummaries";
-import { fail, jsonWithEtag } from "./http";
+import { launchOriginOf, fail, jsonWithEtag } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
 import { laneSizeIdOf } from "./lanesWithoutComputer";
-import { githubOriginOf } from "./launches";
 import { macReaches } from "./macSwitch";
 import { userKeys } from "./seal";
 import { listSessionRows } from "./sessionCopies";
@@ -62,10 +61,10 @@ export function computerTruthOf(computer: ComputerRow): CloudComputerTruth {
   };
 }
 
-/** The project identity every saved row uses (`github.com/owner/repo`, lower case). */
+/** The project identity every saved row uses (a normalized remote or a legacy local key). */
 function projectKeyOf(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  return githubOriginOf(raw) ?? (raw.trim().toLowerCase() || null);
+  return launchOriginOf(raw) ?? (raw.trim().toLowerCase() || null);
 }
 
 type LaneKeptRow = {

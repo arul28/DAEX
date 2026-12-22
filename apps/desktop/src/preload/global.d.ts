@@ -11,7 +11,7 @@ import type { RendererMemorySnapshot } from "../shared/types/rendererMemory";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
-import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
+import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
@@ -1719,6 +1719,7 @@ declare global {
         /** A brain this window hears read a changed account project list: read `accountList` again. */
         onAccountListChanged?: (cb: () => void) => () => void;
         /** Adds a GitHub repository (URL or origin) to the account's project list, with no copy anywhere (S13). Desktop only. */
+        accountMetadata?: (id: string, patch: AccountProjectMetadata) => Promise<AccountProjectView>;
         accountAdd?: (origin: string) => Promise<AccountProjectChangeResult>;
         /** Removes a project from the account's project list (S13). Folders on machines stay. Desktop only. */
         accountRemove?: (projectId: string) => Promise<AccountProjectChangeResult>;

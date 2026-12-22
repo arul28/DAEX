@@ -1,3 +1,4 @@
+import { watchAccountProjects } from "../../../shared/accountProjectChanges";
 import { encodeCodedErrorMessage, parseCodedErrorMessage } from "../../../shared/codedError";
 import { fetchDevTestSessionToken } from "./devTestSession";
 import {
@@ -12,7 +13,7 @@ import { parseLatestReleasesPayload } from "../../../shared/latestByTrack";
 import { captureError } from "../../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 // Loaded on the first read, so the signed-out page does not pay for it.
-import type { AccountProjectChangeResult, AccountProjectListResult } from "../../../shared/accountProject";
+import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata } from "../../../shared/accountProject";
 import type { CloudApiClientOptions } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
 import { ConditionalEtagCache, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
@@ -431,6 +432,18 @@ function devTestSnapshotOf(dev: DevTestSession, previous: BrowserAccountSnapshot
 const LATEST_RELEASES_REUSE_MS = 10 * 60_000;
 
 export class BrowserAccountClient {
+  watchProjects(notify: () => void): () => void {
+    return watchAccountProjects({
+      fetchImpl: this.options.fetchImpl,
+      credentials: async () => {
+        const cache = this.accountProjects;
+        if (!this.config || !cache || cache.userId !== this.snapshot.userId) return null;
+        return { baseUrl: this.config.directoryBaseUrl, accessToken: await this.getAccessToken(), cursor: cache.cursor };
+      },
+      changed: async () => { notify(); },
+    });
+  }
+
   private session: BrowserAccountSession | null = null;
   private sessionGeneration = 0;
   private machinesApplyEpoch = 0;
@@ -1515,6 +1528,20 @@ export class BrowserAccountClient {
     return response.body;
   }
 
+  async updateProjectMetadata(id: string, patch: AccountProjectMetadata) {
+    const { ACCOUNT_PROJECT_ID_PATTERN, coerceAccountProjectView } = await import("../../../shared/accountProject");
+    const owner = this.snapshot.userId;
+    if (!owner || !ACCOUNT_PROJECT_ID_PATTERN.test(id)) throw new Error("Project unavailable.");
+    const response = await this.allowedDirectoryRequest({
+      method: "POST", path: `/account/projects/${id}/metadata`, body: { ...patch },
+    });
+    const project = coerceAccountProjectView((response.body as { project?: unknown })?.project);
+    if (response.status !== 200 || !project || project.id !== id || this.snapshot.userId !== owner) {
+      throw new Error("Could not save this project. Try again.");
+    }
+    return project;
+  }
+
   async addAccountProject(origin: string): Promise<AccountProjectChangeResult> {
     const { ACCOUNT_PROJECT_PATHS, accountProjectAddRequestForOrigin, coerceAccountProjectView } = await import("../../../shared/accountProject");
     const request = accountProjectAddRequestForOrigin(origin);
@@ -1830,7 +1857,7 @@ export class BrowserAccountClient {
         await response.body?.cancel().catch(() => undefined);
         return response.status === 401 ? { state: "signed_out", projects: [] } : cached();
       }
-      body = await readBoundedAccountDirectoryJson(response);
+      body = await readBoundedAccountDirectoryJson(response, 24 * 1024 * 1024);
     } catch {
       return cached();
     }

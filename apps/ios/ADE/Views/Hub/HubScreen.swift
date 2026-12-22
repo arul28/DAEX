@@ -44,6 +44,8 @@ struct HubScreen: View {
   @State private var composerSwitchingMachine = false
   @State var projectOpenFailureToast: ADEToastMessage?
   @State private var locationTarget: HubAccountHomeTarget?
+  /// The project the "Publish to GitHub" sheet is open for.
+  @State private var publishTarget: AccountProject?
   /// The Hub notice waiting for a covering pane to close.
   @State private var heldHubNoticeId: UUID?
   /// The What's new pages that opened by themselves.
@@ -92,19 +94,19 @@ struct HubScreen: View {
   @State var accountJoin = HubAccountJoin()
   /// Account projects no reachable machine shows, by card id (the project id).
   @State var accountOnlyProjects: [String: AccountProject] = [:]
-  /// The live account projects by id, for each card's computer chip.
+  /// The live account projects by id, for each card's name and actions.
   @State var accountProjectById: [String: AccountProject] = [:]
   /// The saved order came from the per-machine layout and still names that
   /// machine's ids; the next rebuild maps them to account project ids.
   @State private var legacyOrderPending = false
   /// Projects and folders the user hid on this phone (phone only).
   @ObservedObject var hiddenList = HubPhoneHiddenList.shared
-  /// Folders on reachable computers that are not account projects, one
-  /// section per computer ("Only on <computer>").
-  @State var localSections: [HubLocalSectionModel] = []
+  /// Card id -> "Local folder" or "Only on <computer>", for a project that
+  /// lives in a folder only.
+  @State var placeLineByCard: [String: String] = [:]
   /// The search over the project list: names and `owner/name`, never paths.
   @State var projectSearch = ""
-  /// Card id -> the line under a local folder's name.
+  /// Card id -> its GitHub `owner/name`.
   @State var gitHubIdentityByCard: [String: String] = [:]
   /// Second folders of a project another card shows. Not listed; their
   /// agents still show on the agent page.
@@ -190,7 +192,7 @@ struct HubScreen: View {
       && !syncService.hubIsCoveredBySheet && !syncService.settingsPresented
       && !syncService.attentionDrawerPresented
       && !composerExpanded && !selecting && !addProjectSheetPresented && !machinesSheet && !personalChatsPresented
-      && locationTarget == nil && removalTarget == nil
+      && locationTarget == nil && publishTarget == nil && removalTarget == nil
   }
 
   /// Opens What's new after the Hub has been still for a moment. Anything the
@@ -229,7 +231,7 @@ struct HubScreen: View {
     }
     .sheet(item: $whatsNew) { WhatsNewSheet(pages: $0.pages) }
     .task(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
-    .hubAccountProjectSheets(location: $locationTarget)
+    .hubAccountProjectSheets(location: $locationTarget, publish: $publishTarget)
     .sheet(item: $removalTarget) { target in
       HubRemoveProjectsSheet(items: target.items, fleet: machineFleet, onFinished: handleRemovalFinish)
         .hubAccountPageDetents()
@@ -670,6 +672,7 @@ struct HubScreen: View {
     HubPhoneLayout(
       composerExpanded: $composerExpanded,
       actions: hubToolbarActions,
+      fadesBottom: !selecting,
       title: { HubLiveConnectionMenu(onOpenMachines: openMachines) },
       filterBar: { rosterFilterBar },
       roster: { rosterList },
@@ -679,9 +682,7 @@ struct HubScreen: View {
 
   @ViewBuilder
   private var rosterFilterBar: some View {
-    // The local folders follow the filter too, so it stays while only they
-    // are left.
-    if !hubProjectPresentations.isEmpty || !localSections.isEmpty {
+    if !hubProjectPresentations.isEmpty {
       HubRosterFilterBar(counts: hubRosterFilterCounts, selection: $rosterFilter)
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
@@ -721,7 +722,7 @@ struct HubScreen: View {
     // Center only a short, empty catalog. Long content still opens at the
     // top and remains scrollable with large type or the keyboard up.
     .defaultScrollAnchor(
-      hubProjectPresentations.isEmpty && localSections.isEmpty && hiddenEntries.isEmpty && !selecting
+      hubProjectPresentations.isEmpty && hiddenEntries.isEmpty && !selecting
         ? .center : .top,
       for: .alignment
     )
@@ -822,21 +823,21 @@ struct HubScreen: View {
     }
     // While selecting, the header stays so Done can end select mode, also
     // when the last row went away.
-    if selecting || !hubProjectPresentations.isEmpty || !localSections.isEmpty || !hiddenEntries.isEmpty {
+    if selecting || !hubProjectPresentations.isEmpty || !hiddenEntries.isEmpty {
       HubProjectsHeader(
         title: "Projects",
         count: hubListCount,
         hidden: hiddenEntries,
         selecting: selecting,
-        canSelect: !hubProjectPresentations.isEmpty || !localSections.isEmpty,
+        canSelect: !hubProjectPresentations.isEmpty,
         onToggleSelect: toggleSelecting,
         onShowHidden: { hiddenList.show($0) }
       )
     }
-    if !selecting, !hubProjectPresentations.isEmpty || !localSections.isEmpty {
+    if !selecting, !hubProjectPresentations.isEmpty {
       projectSearchField
     }
-    if hubProjectPresentations.isEmpty, hiddenEntries.contains(where: { $0.computerKey == nil }) {
+    if hubProjectPresentations.isEmpty, !hiddenEntries.isEmpty {
       // Every project is hidden on this phone: say so, not "no projects".
       Text("Every project is hidden on this iPhone. Use \u{201C}hidden\u{201D} above to show them again.")
         .font(.system(size: 13))
@@ -857,14 +858,12 @@ struct HubScreen: View {
       .frame(maxWidth: 460)
       .frame(maxWidth: .infinity)
     } else if filteredHubProjectPresentations.isEmpty, hubSearching {
-      if filteredLocalSections.isEmpty {
-        Text("Nothing matches \u{201C}\(projectSearch.trimmingCharacters(in: .whitespaces))\u{201D}. The search looks at project names and repositories.")
-          .font(.system(size: 13))
-          .foregroundStyle(ADEColor.textMuted)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 2)
-          .padding(.vertical, 8)
-      }
+      Text("Nothing matches \u{201C}\(projectSearch.trimmingCharacters(in: .whitespaces))\u{201D}. The search looks at project names and repositories.")
+        .font(.system(size: 13))
+        .foregroundStyle(ADEColor.textMuted)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 2)
+        .padding(.vertical, 8)
     } else if filteredHubProjectPresentations.isEmpty {
       HubRosterFilterEmptyState(filter: effectiveRosterFilter)
     } else {
@@ -874,20 +873,6 @@ struct HubScreen: View {
         }
       }
     }
-    ForEach(filteredLocalSections) { section in
-      HubLocalFolderSection(
-        computerName: section.computerName,
-        searching: hubSearching,
-        presentations: section.presentations,
-        gitHubIdentities: gitHubIdentityByCard,
-        selectedIds: selecting ? selectedIds : nil,
-        onOpen: { openLocalFolder($0.project) },
-        onToggle: { toggleSelection($0.project.id) },
-        onHide: { hideOnPhone([$0]) },
-        onRemove: { presentRemoval([$0]) }
-      )
-      .padding(.top, 14)
-    }
   }
 
   private func projectTile(_ presentation: HubProjectPresentation) -> some View {
@@ -895,16 +880,14 @@ struct HubScreen: View {
     let orderKey = hubOrderKey(project.id)
     let accountOnly = accountOnlyProjects[project.id]
     let accountId = accountJoin.accountIdByCardId[project.id] ?? accountOnly?.id
-    let chip = hubComputerChip(for: project, accountOnly: accountOnly)
+    let accountProject = accountId.flatMap { accountProjectById[$0] } ?? accountOnly
     return HubProjectTile(
       presentation: presentation,
-      machineLabel: chip.label,
-      machineCount: chip.total,
-      machineLive: chip.live,
       subtitle: hubTileSubtitle(project, accountId: accountId),
       selection: selecting ? selectedIds.contains(project.id) : nil,
-      canChangeIcon: accountOnly == nil && hubCanChangeIcon(for: project),
+      canChangeIcon: accountId != nil || hubCanChangeIcon(for: project),
       canMoveToTop: projectOrder.first != orderKey,
+      canPublish: accountProject?.storageKind == "daex",
       canShowLocation: accountProjects.governsHub && accountId != nil,
       accountProjectId: accountId,
       otherFolders: otherFolders(ofCard: project.id, accountProject: accountId),
@@ -915,6 +898,8 @@ struct HubScreen: View {
           // No computer shows this project: its tabs open with ADE Cloud
           // and GitHub, the same tabs as with a computer.
           syncService.openAccountProjectScope(accountOnly.id)
+        } else if accountId == nil, accountProjects.governsHub {
+          openLocalFolder(project)
         } else {
           openHubProject(project)
         }
@@ -938,7 +923,8 @@ struct HubScreen: View {
       onLocation: {
         guard let accountId else { return }
         locationTarget = HubAccountHomeTarget(id: accountId)
-      }
+      },
+      onPublish: { publishTarget = accountProject }
     )
     .equatable()
     .draggable(orderKey)
@@ -949,9 +935,11 @@ struct HubScreen: View {
     }
   }
 
-  /// The line under a tile's name: the account project's GitHub address, or
-  /// the folder's own `owner/name`. Never a folder path.
+  /// The line under a tile's name: where a project that lives in a folder
+  /// only is, else the account project's address or the folder's own
+  /// `owner/name`. Never a folder path.
   private func hubTileSubtitle(_ project: MobileProjectSummary, accountId: String?) -> String? {
+    if let place = placeLineByCard[project.id] { return place }
     if let accountId, let accountProject = accountProjectById[accountId] ?? accountOnlyProjects[accountId] {
       return accountProject.addressLabel
     }
@@ -1204,50 +1192,6 @@ struct HubScreen: View {
     fleetMerge.projectLocations[project.id] ?? []
   }
 
-  /// The card's machine chip: one machine's name, or "N machines". Nil while
-  /// the phone knows a single machine, where it would only repeat itself.
-  private func hubMachineLabel(for project: MobileProjectSummary) -> String? {
-    guard machineFleet.machines.contains(where: \.isWanted) else { return nil }
-    let others = hubProjectLocations(project)
-    let onFocused = fleetMerge.projectOwners[project.id] == nil
-    let count = others.count + (onFocused ? 1 : 0)
-    if count > 1 { return "\(count) computers" }
-    if onFocused { return syncService.focusedMachineDisplayName }
-    guard let key = others.first?.machineKey else { return nil }
-    return machineFleet.machine(for: key)?.name ?? "Another computer"
-  }
-
-  private func hubMachineCount(for project: MobileProjectSummary) -> Int {
-    hubProjectLocations(project).count + (fleetMerge.projectOwners[project.id] == nil ? 1 : 0)
-  }
-
-  /// A card's computer chip: an account project's counts every computer
-  /// with a copy and how many are connected (`hubAccountProjectChip`); any
-  /// other card keeps the machine count.
-  private func hubComputerChip(for project: MobileProjectSummary, accountOnly: AccountProject?) -> HubComputerChip {
-    if let accountOnly { return hubAccountOnlyChip(accountOnly, machines: account.machines) }
-    guard let accountId = accountJoin.accountIdByCardId[project.id],
-          let accountProject = accountProjectById[accountId] else {
-      return HubComputerChip(label: hubMachineLabel(for: project), total: hubMachineCount(for: project), live: nil)
-    }
-    func accountKey(_ fleetKey: String) -> String {
-      account.accountMachineKey(forFleetKey: fleetKey) ?? fleetKey
-    }
-    var holders: [HubChipHolder] = []
-    if fleetMerge.projectOwners[project.id] == nil, let focusedKey = syncService.focusedMachineKey {
-      holders.append(HubChipHolder(
-        accountKey: accountKey(focusedKey),
-        name: syncService.focusedMachineDisplayName,
-        isLive: syncService.connectionState == .connected
-      ))
-    }
-    for location in hubProjectLocations(project) {
-      let machine = machineFleet.machine(for: location.machineKey)
-      holders.append(HubChipHolder(accountKey: accountKey(location.machineKey), name: machine?.name, isLive: machine?.state == .live))
-    }
-    return hubAccountProjectChip(accountProject, holders: holders, machines: account.machines)
-  }
-
   /// Reads the account's projects and computers again (pull to refresh and
   /// Try again): a failed read lost both, so a retry needs both.
   private func reloadAccount() async {
@@ -1277,7 +1221,17 @@ struct HubScreen: View {
   private func changeHubProjectIcon(_ project: MobileProjectSummary, png: Data) {
     let onFocused = fleetMerge.projectOwners[project.id] == nil
     let locations = hubProjectLocations(project)
+    let accountId = accountJoin.accountIdByCardId[project.id] ?? accountOnlyProjects[project.id]?.id
     Task { @MainActor in
+      if let accountId {
+        do {
+          try await accountProjects.setIcon(projectId: accountId, png: png)
+          projectOpenFailureToast = ADEToastMessage(text: "Changed the icon for \(project.displayName).", kind: .info)
+        } catch {
+          projectOpenFailureToast = ADEToastMessage(text: "Could not save the project icon. Try again.", kind: .failure)
+        }
+        return
+      }
       let failures = await hubSendProjectIcon(
         project, png: png, onFocused: onFocused, locations: locations, sync: syncService, fleet: machineFleet
       )
@@ -1366,9 +1320,8 @@ struct HubScreen: View {
 
   private var hubRosterFilterCounts: [HubRosterFilter: Int] {
     Dictionary(uniqueKeysWithValues: HubRosterFilter.allCases.map { filter in
-      // The local folders are filtered too, so their chats count.
       // A project's second folders are folded into its tile; their chats count.
-      (filter, hubRosterFilterCount(hubProjectPresentations + shownDuplicateFolders + localSections.flatMap(\.presentations), filter: filter))
+      (filter, hubRosterFilterCount(hubProjectPresentations + shownDuplicateFolders, filter: filter))
     })
   }
 
@@ -1385,7 +1338,8 @@ struct HubScreen: View {
   /// A card matches the search by its name or its `owner/name`.
   func hubCardMatchesSearch(_ project: MobileProjectSummary) -> Bool {
     let accountId = accountJoin.accountIdByCardId[project.id] ?? accountOnlyProjects[project.id]?.id
-    return hubProjectMatchesSearch(projectSearch, name: project.displayName, address: hubTileSubtitle(project, accountId: accountId))
+    let address = [hubTileSubtitle(project, accountId: accountId), gitHubIdentityByCard[project.id]].compactMap { $0 }
+    return hubProjectMatchesSearch(projectSearch, name: project.displayName, address: address.joined(separator: "\n"))
   }
 
   var filteredHubProjectPresentations: [HubProjectPresentation] {
@@ -1399,18 +1353,6 @@ struct HubScreen: View {
         duplicatePresentations.filter { accountJoin.duplicateCardIds[$0.project.id] == accountId }
       } ?? []
       return folders.contains { hubProjectPresentation($0, matching: filter) != nil } ? tile : nil
-    }
-  }
-
-  /// The "Only on" sections under the status filter; a section with no
-  /// matching folder is left out.
-  var filteredLocalSections: [HubLocalSectionModel] {
-    localSections.compactMap { section in
-      let shown = section.presentations
-        .filter { !hubSearching || hubProjectMatchesSearch(projectSearch, name: $0.project.displayName, address: gitHubIdentityByCard[$0.project.id]) }
-        .compactMap { hubProjectPresentation($0, matching: effectiveRosterFilter) }
-      guard !shown.isEmpty else { return nil }
-      return HubLocalSectionModel(computerKey: section.computerKey, computerName: section.computerName, presentations: shown)
     }
   }
 
@@ -1439,7 +1381,7 @@ struct HubScreen: View {
       String(syncService.chatLaunchRevision),
       syncService.activeProjectId ?? "",
       String(syncService.isProjectSwitching),
-      // "Only on <computer>" shows only while that computer is reachable.
+      // A local folder's line says when its computer is offline.
       String(describing: syncService.connectionState),
     ].joined(separator: "#")
   }
@@ -1657,10 +1599,10 @@ struct HubScreen: View {
     let duplicates = result.pass?.duplicatePresentations ?? []
     let accountOnly = result.pass?.accountOnly ?? [:]
     var nextPresentations = result.presentations
-    let sections = result.sections
     let hiddenMatched = result.hidden
     if merge != fleetMerge { fleetMerge = merge }
     if result.identities != gitHubIdentityByCard { gitHubIdentityByCard = result.identities }
+    if result.placeLines != placeLineByCard { placeLineByCard = result.placeLines }
     if let pass = result.pass {
       if !pass.icons.isEmpty { accountProjects.recordDisplay(pass.icons) }
       accountProjects.noteUnknownRepositories(join.unknownIdentities)
@@ -1670,16 +1612,15 @@ struct HubScreen: View {
     // them through, wait until the window ends, unless a chat newly needs the
     // person (`HubResumeSettle`).
     let holdsRows = resumeSettle.holds(
-      shown: hubProjectPresentations + duplicatePresentations + localSections.flatMap(\.presentations),
-      next: nextPresentations + duplicates + sections.flatMap(\.presentations)
+      shown: hubProjectPresentations + duplicatePresentations,
+      next: nextPresentations + duplicates
     )
     if !holdsRows {
       if join != accountJoin { accountJoin = join }
       if accountOnly != accountOnlyProjects { accountOnlyProjects = accountOnly }
       if duplicates != duplicatePresentations { duplicatePresentations = duplicates }
-      if sections != localSections { localSections = sections }
       // A ticked card that left the list is no longer selected.
-      let selectable = Set(nextPresentations.map(\.project.id) + sections.flatMap { $0.presentations.map(\.project.id) })
+      let selectable = Set(nextPresentations.map(\.project.id))
       if !selectedIds.isSubset(of: selectable) { selectedIds.formIntersection(selectable) }
     }
     if hiddenMatched != hiddenEntries { hiddenEntries = hiddenMatched }
@@ -1735,12 +1676,11 @@ struct HubScreen: View {
         collect(row.childRows)
       }
     }
-    for presentation in hubProjectPresentations + shownDuplicateFolders + localSections.flatMap(\.presentations) {
+    let shownCards = hubProjectPresentations + shownDuplicateFolders
+    for presentation in shownCards {
       for lane in presentation.lanes { collect(lane.rows) }
     }
-    let shownCardIds = Set(
-      (hubProjectPresentations + shownDuplicateFolders + localSections.flatMap(\.presentations)).map(\.project.id)
-    )
+    let shownCardIds = Set(shownCards.map(\.project.id))
     var hiddenChats = Set<String>()
     var hiddenProjects = Set<String>()
     for card in cards {
@@ -1786,7 +1726,7 @@ struct HubScreen: View {
     guard !legacyOrderPending else { return }
     let newProjectIds = hubNewOrderIds(
       order: projectOrder,
-      cards: presentations.map { (key: hubOrderKey($0.project.id), name: $0.project.displayName) }
+      cards: presentations.map { hubOrderKey($0.project.id) }
     )
     guard !newProjectIds.isEmpty else { return }
     projectOrder.append(contentsOf: newProjectIds)

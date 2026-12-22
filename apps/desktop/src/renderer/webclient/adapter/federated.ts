@@ -1,7 +1,7 @@
 import { readHostedProject } from "../../../shared/adeCloud/accountReader";
 import { copyOperations } from "../../../shared/projectCopyPlan";
 import { webSurveys } from "./surveys";
-import { sameRepositoryNow } from "../../state/accountProjectListStore";
+import { readAccountProjectList, sameRepositoryNow } from "../../state/accountProjectListStore";
 import type {
   AdeAccountMachine,
   AdeAccountMachinePairResult,
@@ -38,7 +38,7 @@ import { resolveMachinePresence } from "../../../shared/types/power";
 import { wakeWebCloudMachine } from "../workspace/webCloudMachines";
 import { adeCloudLaneIndexKnown, isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { accountProjectOrigins } from "../../../shared/accountProject";
+import { accountProjectOrigins, type AccountProjectMetadata } from "../../../shared/accountProject";
 import { ADE_CLOUD_NAME, adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
 import { createAdeCloudAccountReader } from "../../../shared/adeCloud/accountReader";
 import { SAVED_CHATS_MACHINE_PREFIX, savedChatsMachineKey } from "../../../shared/cloudSavedChats";
@@ -714,13 +714,18 @@ export function createFederatedWebAdapter({
     if (!origin) return null;
     const open = workspace.openBindings.find((entry) => isAdeCloudBinding(entry) && sameRepositoryNow(normalizeGitRemoteIdentity(entry.gitOriginUrl ?? null), origin));
     if (open) return open;
-    let accountProjectId = `repo:${origin}`;
+    const accountProjectId = `repo:${origin}`;
     try {
       const list = await accountClient.readAccountProjects();
       const project = list.state === "ready"
         ? list.projects.find((entry) => accountProjectOrigins(entry).includes(origin))
         : undefined;
-      if (project) accountProjectId = project.id;
+      if (project) return adeCloudBinding({
+        accountProjectId: project.id,
+        displayName: project.displayName ?? project.name,
+        gitOriginUrl: copy?.gitOriginUrl ?? null,
+        iconDataUrl: project.iconSource ? project.iconDataUrl ?? null : copy?.iconDataUrl ?? null,
+      });
     } catch (error) {
       // The repository's address names the tab until the account answers.
       console.warn("[ade-web] account projects read failed; the ADE Cloud tab is named by the repository address", error);
@@ -750,11 +755,12 @@ export function createFederatedWebAdapter({
    */
   const openAdeCloudProject = (projectId: string, given: OpenProjectBinding | null | undefined): RemoteBinding => {
     const known = isAdeCloudBinding(given) ? given : workspace.openBindings.find((entry) => isAdeCloudBinding(entry) && entry.projectId === projectId);
+    const row = readAccountProjectList().projects.find((entry) => entry.id === projectId);
     const binding = adeCloudBinding({
       accountProjectId: projectId,
-      displayName: known?.displayName ?? projectId,
+      displayName: row?.displayName ?? row?.name ?? known?.displayName ?? projectId,
       gitOriginUrl: known?.gitOriginUrl ?? null,
-      iconDataUrl: known?.iconDataUrl ?? null,
+      iconDataUrl: row?.iconSource ? row.iconDataUrl ?? null : known?.iconDataUrl ?? null,
     });
     return commitRestingBinding(binding);
   };
@@ -969,12 +975,15 @@ export function createFederatedWebAdapter({
     // Add project on the web puts a GitHub repository on the account, with
     // this browser's own account token: no computer needed (S13).
     // The caller records the added row (`noteAccountProjectChange`).
+    accountMetadata: (id: string, patch: AccountProjectMetadata) => accountClient.updateProjectMetadata(id, patch),
     async accountAdd(origin: string) {
       return await accountClient.addAccountProject(origin);
     },
     // A connected machine read a changed list from the account: read it too.
     onAccountListChanged(cb: () => void) {
-      return manager.subscribeAccountProjectsChanged(cb);
+      const stopHost = manager.subscribeAccountProjectsChanged(cb);
+      const stopDirectory = accountClient.watchProjects?.(cb);
+      return () => { stopHost(); stopDirectory?.(); };
     },
     async setRecentPinned() {
       return await listRecent();
@@ -1680,7 +1689,7 @@ export function createFederatedWebAdapter({
     personalChats: personalChatsOverrides,
     analytics: { surveys: webSurveys(accountClient) },
     githubDirect: {
-      createProjectRepository: (input: { owner?: string | null; name: string; isPrivate: boolean; personalLogin?: string | null }) => {
+      createProjectRepository: (input: { owner?: string | null; name: string; description?: string; isPrivate: boolean; personalLogin?: string | null }) => {
         const direct = fallbackAdapter.ade.githubDirect as { createProjectRepository?: (arg: typeof input) => Promise<unknown> } | undefined;
         if (typeof direct?.createProjectRepository !== "function") {
           return Promise.reject(new Error("Creating a GitHub repository requires updating DAEX."));

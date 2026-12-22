@@ -25,10 +25,10 @@ export async function meter(
   const id = row.project_id;
   let repoSizeBytes: number | null = null;
   if (pushed) {
-    // Some capability versions omit storage usage. Keep an estimate until a measured size is available.
+    // A repeated pack is transfer, not new storage. Use the largest push as an estimate until measured.
     const [claim] = await env.DB.batch([
       env.DB.prepare("update daex_hosted_repos set last_push_at = ? where project_id = ? and (last_push_at is null or last_push_at <= ?)").bind(now, id, now - 60_000),
-      env.DB.prepare("update daex_hosted_repos set size_bytes = size_bytes + ?, updated_at = ? where project_id = ?").bind(received, now, id),
+      env.DB.prepare("update daex_hosted_repos set size_bytes = max(size_bytes, ?), updated_at = ? where project_id = ?").bind(received, now, id),
     ]);
     if (claim.meta.changes) {
       let repo;
@@ -52,10 +52,11 @@ export async function meter(
   const bytes = await usedBytes(env, row.user_id);
   const day = utcDay(now);
   const [, charge] = await env.DB.batch([
-    env.DB.prepare(`insert into daex_hosted_usage_days(day,user_id,ops_count,peak_bytes,updated_at)
-      select ?,?,1,?,? where not exists(select 1 from account_erasures where user_id = ?)
-      on conflict(day,user_id) do update set ops_count = ops_count + 1, peak_bytes = max(peak_bytes, excluded.peak_bytes), updated_at = excluded.updated_at`)
-      .bind(day, row.user_id, bytes, now, row.user_id),
+    env.DB.prepare(`insert into daex_hosted_usage_days(day,user_id,ops_count,push_bytes,peak_bytes,updated_at)
+      select ?,?,1,?,?,? where not exists(select 1 from account_erasures where user_id = ?)
+      on conflict(day,user_id) do update set ops_count = ops_count + 1, push_bytes = push_bytes + excluded.push_bytes,
+        peak_bytes = max(peak_bytes, excluded.peak_bytes), updated_at = excluded.updated_at`)
+      .bind(day, row.user_id, pushed ? received : 0, bytes, now, row.user_id),
     ...spendStatements(env, row.user_id, "artifacts", 150, now),
     ...spendStatements(env, row.user_id, "artifacts", Math.ceil(16_667 * bytes / GB), now, day),
   ]);

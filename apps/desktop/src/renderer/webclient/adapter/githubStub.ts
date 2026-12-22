@@ -1,3 +1,9 @@
+import { ACCOUNT_PROJECT_ID_PATTERN, coerceAccountProjectView, daexRepoIdentityFromOrigin } from "../../../shared/accountProject";
+import { adeCloudAccountProjectId } from "../../../shared/adeCloud/binding";
+import { encodeCodedErrorMessage } from "../../../shared/codedError";
+import type { BrowserAccountClient } from "../account/client";
+import type { AdapterProjectState } from "./infra/projectState";
+import { readAccountProjectList } from "../../state/accountProjectListStore";
 import type {
   GitHubAccountAppAccountStatus,
   GitHubAccountAppSignInReadResult,
@@ -133,6 +139,62 @@ export function createGithubNamespace(deps: {
     // mutation and ineligible for adapter read caching.
     publishCurrentProject: (opts?: unknown) => call("github.publishCurrentProject", opts, { ok: false, error: "unsupported" }, false),
     onStatusChanged: deps.onStatusChanged,
+  };
+}
+
+type Publisher = Window["ade"]["github"]["publishCurrentProject"];
+
+/** A hosted remote belongs to the account, even when its tab has no live computer. */
+export function createWebPublisher(account: BrowserAccountClient, state: AdapterProjectState, machine: Publisher): Publisher {
+  return async (input, pin) => {
+    const bound = pin?.kind === "remote" ? pin.projectId : state.getProjectId();
+    const catalog = state.getCatalogProjects().find((entry) => entry.id === bound);
+    const id = adeCloudAccountProjectId(catalog?.accountProjectId ?? bound ?? "");
+    const hosted = daexRepoIdentityFromOrigin(pin?.gitOriginUrl ?? catalog?.repoScopeKey);
+    if (!hosted && !ACCOUNT_PROJECT_ID_PATTERN.test(id)) return machine(input, pin);
+
+    const lease = account.captureSessionLease();
+    const base = account.getDirectoryBaseUrl()?.replace(/\/+$/, "");
+    if (!lease || !base) throw new Error(`Sign in to ${BRAND.NAME} to publish this project.`);
+    const checkSession = () => {
+      if (!account.isSessionLeaseCurrent(lease)) throw new Error("Your account changed while publishing.");
+    };
+    const matches = (project: { id: string; repoKey: string }) => hosted ? project.repoKey === hosted.repoKey : project.id === id;
+    const project = readAccountProjectList().projects.find(matches) ?? (await account.readAccountProjects()).projects.find(matches);
+    checkSession();
+    if (!hosted && project?.storageKind !== "daex") return machine(input, pin);
+    if (!project || project.storageKind !== "daex" || !ACCOUNT_PROJECT_ID_PATTERN.test(project.id)
+      || (ACCOUNT_PROJECT_ID_PATTERN.test(id) && id !== project.id)) throw new Error("Refresh this project before publishing.");
+
+    const send = async (forceRefresh: boolean) => {
+      const token = await account.getAccessToken({ forceRefresh });
+      checkSession();
+      const { owner, name, description, isPrivate } = input;
+      return fetch(`${base}/account/projects/${project.id}/publish-direct`, {
+        method: "POST", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify({ owner, name, description, isPrivate }), signal: AbortSignal.timeout(120_000),
+      });
+    };
+    let response = await send(false);
+    if (response.status === 401) response = await send(true);
+    const result = await response.json().catch(() => null);
+    checkSession();
+    if (!response.ok) {
+      const detail = result?.error;
+      const code = detail?.code ?? "publish_direct_failed";
+      throw Object.assign(new Error(encodeCodedErrorMessage(code, detail?.message ?? "Could not publish this project.")), {
+        code, manageUrl: detail?.manageUrl, githubNewUrl: detail?.githubNewUrl, fallback: detail?.fallback,
+      });
+    }
+    const added = coerceAccountProjectView(result?.project);
+    if (!added || added.id !== project.id || added.storageKind !== "github" || result.state !== "pushed") {
+      throw new Error("Refresh your projects to check whether publishing finished.");
+    }
+    const { noteAccountProjectChange } = await import("../../state/accountProjectListClient");
+    checkSession();
+    noteAccountProjectChange({ added });
+    return result;
   };
 }
 

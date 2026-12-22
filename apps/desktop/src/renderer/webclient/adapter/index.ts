@@ -68,7 +68,7 @@ import { createSessionsPtyNamespaces } from "./sessionsPty";
 import { createWebCloudAccessNamespace, createWebCloudNamespace, createWebCloudLaunchesNamespace } from "./cloud";
 import { createWebProviderLoginsNamespace } from "./providerLogins";
 import { createWebCloudPhoneNamespace } from "./cloudPhone";
-import { createGithubAccountAppWebMethods } from "./githubStub";
+import { createGithubAccountAppWebMethods, createWebPublisher } from "./githubStub";
 import { createWebGithubDirectNamespace } from "../github/directAdapter";
 import type { AdapterEvents, AdapterInfra } from "./types";
 import { guardPreloadPassPinnedMembers } from "./preloadPassPins";
@@ -280,6 +280,7 @@ export function createAdeWebAdapter(
     // browser's own account session; no machine and no GitHub token.
     github: {
       ...misc.github,
+      publishCurrentProject: createWebPublisher(accountClient, state, misc.github.publishCurrentProject!),
       ...createGithubAccountAppWebMethods(
         (request) => accountClient.githubAppRequest(request),
         githubDirect.onGrantChanged,

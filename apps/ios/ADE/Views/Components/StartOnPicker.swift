@@ -339,11 +339,37 @@ extension SyncService {
     guard project.storageKind != "local" else { throw PhoneCopyFailure("Publish from the original computer first.") }
     var args: [String: Any] = ["source": ["accountProjectId": project.id], "reason": "copy"]
     if let parent { args["parentOverride"] = parent }
-    let raw = try await sendMachineCommand(action: "projects.planCopy", args: args, onMachine: key)
-    return try decode(raw, as: PhoneCopyPlan.self)
+    do {
+      let raw = try await sendMachineCommand(action: "projects.planCopy", args: args, onMachine: key)
+      return try decode(raw, as: PhoneCopyPlan.self)
+    } catch where syncChatLaunchErrorIsUnsupportedCommand(error)
+        || error.localizedDescription.localizedCaseInsensitiveContains("unknown_action")
+        || error.localizedDescription.localizedCaseInsensitiveContains("unknown action")
+        || error.localizedDescription.localizedCaseInsensitiveContains("unknown command") {
+      // Older hosts reject in the ack, before the typed command result arrives.
+      guard project.isGitHub, project.host == "github.com",
+            [project.owner, project.name].allSatisfy({ part in
+              part != "." && part != ".." && part.range(of: "^[A-Za-z0-9_.-]+$", options: .regularExpression) != nil
+            }) else {
+        throw PhoneCopyFailure("Update \(Brand.name) on this computer before copying this project.")
+      }
+      let folder: String
+      if let parent { folder = parent }
+      else { folder = try await machineProjectDefaultParentDir(onMachine: key) }
+      let separator = folder.contains("\\") ? "\\" : "/"
+      let path = folder + (folder.hasSuffix(separator) ? "" : separator) + project.name
+      var plan = PhoneCopyPlan(planId: "", placement: "clone", displayPath: path,
+                               foundMatchPath: nil, matches: nil, expiresAt: nil, reason: nil)
+      plan.legacy = ("https://github.com/\(project.owner)/\(project.name).git", project.name, folder, key)
+      return plan
+    }
   }
 
   func ensureProjectCopy(_ plan: PhoneCopyPlan, key: String, chosenMatch: String? = nil) async throws -> MobileProjectSummary {
+    if let legacy = plan.legacy {
+      guard key == legacy.machine else { throw PhoneCopyFailure("Select the computer again.") }
+      return try await cloneMachineProject(url: legacy.url, name: legacy.name, parentDir: legacy.parent, onMachine: key)
+    }
     let validChoice = plan.placement == "choose" && !(chosenMatch?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     guard plan.allowed || validChoice else { throw PhoneCopyFailure(plan.reason ?? "Choose a folder.") }
     var args: [String: Any] = ["planId": plan.planId, "requestId": UUID().uuidString]
@@ -375,6 +401,11 @@ struct PhoneCopyFailure: LocalizedError {
 }
 
 struct PhoneCopyPlan: Decodable {
+  // Never accept a clone destination supplied in a host's plan response.
+  private enum CodingKeys: String, CodingKey {
+    case planId, placement, displayPath, foundMatchPath, matches, expiresAt, reason
+  }
+  var legacy: (url: String, name: String, parent: String, machine: String)? = nil
   let planId: String
   let placement: String
   let displayPath: String
@@ -477,11 +508,15 @@ struct PhoneCopySheet: View {
               if let problem {
                 Text(problem).foregroundStyle(.secondary)
                 Button("Check again") { Task { await preview() } }
+                  .buttonStyle(ADEKitButtonStyle(prominent: false))
               }
-            }.padding(20)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
           }
         }
       }
+      .adeScreenBackground()
       .navigationTitle(project.name)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {

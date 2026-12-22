@@ -1,29 +1,27 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { parseCodeHostRemote } from "../../../shared/codeHost";
-import { ensurePlannedCopy } from "../projects/useCopyPlan";
-import { useAccountProjectList } from "../../state/useRepositoryCopies";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CopyPlan } from "../../../shared/projectCopyPlan";
+import { BRAND } from "../../../shared/brand";
 import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import type { RemoteRuntimeConnectionStatus } from "../../../shared/types/remoteRuntime";
-import { repoKeyForUrl } from "../projects/projectCopies";
 import { ipcErrorMessage } from "../../lib/format";
-import type { LaneMachineOption } from "../lanes/laneMachines";
-import type { DraftMachineOption } from "./DraftMachinePicker";
-import { BRAND } from "../../../shared/brand";
 import { isWebClientMode } from "../../lib/webClientMode";
+import type { ChatLaunchCopyFirst } from "../../state/chatLaunchStore";
+import { useAccountProjectList } from "../../state/useRepositoryCopies";
+import type { LaneMachineOption } from "../lanes/laneMachines";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
+import { repoKeyForUrl } from "../projects/projectCopies";
+import { useDestination, type CopyPlanState } from "../projects/useCopyPlan";
+import type { DraftMachineOption } from "./DraftMachinePicker";
 
 const CLONE_ROW_PREFIX = "__ade_clone__:";
-/** A machine that has the repository shows up among the picker's machines within a moment; past this it isn't coming. */
-const SELECT_WAIT_MS = 20_000;
 
 /** The machine (remote target id) a clone row stands for, or null for any other row. */
 export function draftCloneRowTargetId(rowId: string): string | null {
   return rowId.startsWith(CLONE_ROW_PREFIX) ? rowId.slice(CLONE_ROW_PREFIX.length) : null;
 }
 
-type Busy = { targetId: string; name: string; phase: "cloning" | "selecting" };
-
-/** `https://github.com/owner/repo.git` for a GitHub origin, else null: only GitHub repositories are set up on another machine. */
+/** `https://github.com/owner/repo.git` for a GitHub origin, else null. */
 function githubCloneUrl(originUrl: string | null): { url: string; repoName: string; repoKey: string } | null {
   const repo = githubRepoOf(originUrl);
   if (!repo) return null;
@@ -32,11 +30,53 @@ function githubCloneUrl(originUrl: string | null): { url: string; repoName: stri
   return repoKey ? { url, repoName: repo.repo, repoKey } : null;
 }
 
+type CopyPick = { targetId: string; name: string };
+
+/** Each project's draft keeps its pick while its pane is away (another tab, a chat opened by a send). */
+const picksByScope = new Map<string, CopyPick>();
+
+/** The picked computer with no copy of the project, read before the rows so the caller knows its target. */
+export function useDraftCopyPick(scopeKey: string) {
+  const [saved, setSaved] = useState<{ scopeKey: string; pick: CopyPick | null }>(
+    () => ({ scopeKey, pick: picksByScope.get(scopeKey) ?? null }),
+  );
+  const pick = saved.scopeKey === scopeKey ? saved.pick : picksByScope.get(scopeKey) ?? null;
+  const setPick = useCallback((next: CopyPick | null) => {
+    if (next) picksByScope.set(scopeKey, next);
+    else picksByScope.delete(scopeKey);
+    setSaved({ scopeKey, pick: next });
+  }, [scopeKey]);
+  return { pick, setPick };
+}
+
+/** The picked computer has no copy of the project: where the copy goes when the draft is sent. */
+export type DraftCopyDestination = {
+  rowId: string;
+  machine: { targetId: string; name: string };
+  repoName: string;
+  plan: CopyPlanState;
+  /** The machine went away after the pick. The pick stays: a send never moves to another machine by itself. */
+  offline: boolean;
+};
+
+/** What a send needs to copy the project first (`ChatLaunchCopyFirst` without its last step). */
+export type DraftCopyStart = Omit<ChatLaunchCopyFirst, "finish"> & {
+  originUrl: string;
+  connection: RemoteRuntimeConnectionStatus;
+};
+
+export type DraftCopyAnswer =
+  | { kind: "ready"; copy: DraftCopyStart }
+  /** Several folders of the project are there and none is picked. */
+  | { kind: "choose" }
+  | { kind: "blocked"; reason: string };
+
 /**
- * Picker rows for machines that need one step before a chat can start there:
- * a connected machine of the person's own without this repository, "Clone the
- * project here". Picking it clones the repository there with that machine's
- * own Git sign-in (nothing travels from this computer), then selects it.
+ * Picker rows for connected machines of the person's own without this
+ * repository ("Copies the project first"). A pick only selects the machine.
+ * Send asks once where the copy goes, then the copy is the first step of the
+ * lane's setup card, with that machine's own Git sign-in (nothing travels from this
+ * computer).
  *
  * No ADE Cloud computer gets a row of its own: ADE Cloud is one Run on entry
  * (`useAdeCloudDraft`), and the caller leaves cloud computers out of the
@@ -46,25 +86,27 @@ function githubCloneUrl(originUrl: string | null): { url: string; repoName: stri
  */
 export function useDraftMachineSetup({
   enabled,
+  pick,
+  setPick,
   originUrl,
   cloneCandidates,
   selectableMachineIds,
   connections,
   onMachineReady,
-  onNotice,
 }: {
   enabled: boolean;
+  /** From `useDraftCopyPick`. */
+  pick: CopyPick | null;
+  setPick: (pick: CopyPick | null) => void;
   originUrl: string | null;
   /** Connected machines of the person's own without this repository (no ADE Cloud computer). */
   cloneCandidates: readonly LaneMachineOption[];
   /** The ids the picker can select right now. */
   selectableMachineIds: readonly string[];
-  /** The connected machines: the clone dialog lists the projects already on its machine. */
   connections: readonly RemoteRuntimeConnectionStatus[];
+  /** The picked machine has the project now: it is an ordinary pick from here. */
   onMachineReady: (machineId: string) => void;
-  onNotice: (notice: { message: string; kind: "hint" | "status" } | null) => void;
 }) {
-  // Stable for one origin, so the effects below don't restart on each render.
   const account = useAccountProjectList();
   const clone = useMemo(() => {
     const ref = parseCodeHostRemote(originUrl);
@@ -74,148 +116,117 @@ export function useDraftMachineSetup({
   }, [account, originUrl]);
   // No remote at all (desktop): Publish to GitHub makes one, and then the copy can clone.
   const canPublish = !clone && !originUrl?.trim() && !isWebClientMode();
-  const [busy, setBusy] = useState<Busy | null>(null);
-  /** Prepared (connected, repository there): selected as soon as the picker lists it. */
-  const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
-  const attemptRef = useRef(0);
-  /**
-   * The clone dialog for a machine with no copy yet: the person picks the
-   * folder, the clone runs as the first step (`startCopyJob`), then the
-   * machine is selected and, when asked, the draft is sent.
-   */
-  const [cloneDialog, setCloneDialog] = useState<{ targetId: string; name: string } | null>(null);
-  /** The folders of the projects already on the clone dialog's machine (it suggests one beside them). */
-  const cloneOtherPaths = useMemo(
-    () => (cloneDialog
-      ? connections.find((connection) => connection.target.id === cloneDialog.targetId)?.projects.flatMap((project) => (project.exists === false ? [] : [project.rootPath])) ?? []
-      : []),
-    [cloneDialog, connections],
-  );
-  const sendAfterRef = useRef<string | null>(null);
 
-  const cloneRepository = useCallback(async (targetId: string, name: string, stillWanted: () => boolean) => {
-    if (!clone) throw new Error("Publish this project from its original computer first.");
-    const planCopy = window.ade?.projects?.planCopy;
-    if (!planCopy) throw new Error("Project copy is not available in this environment.");
-    setBusy({ targetId, name, phase: "cloning" });
-    onNotice({ message: `Copying ${clone.repoName} to ${name}...`, kind: "status" });
-    const plan = await planCopy({ source: { explicitCloneUrl: clone.url }, targetId, reason: "run" });
-    if (!stillWanted()) return;
-    await ensurePlannedCopy(plan.planId, targetId);
-    if (stillWanted()) setBusy({ targetId, name, phase: "selecting" });
-  }, [clone, onNotice]);
+  const connection = pick
+    ? connections.find((entry) => entry.target.id === pick.targetId && entry.state === "connected") ?? null
+    : null;
+  // The folder can be asked for only while the machine is connected.
+  const active = enabled && clone && connection ? pick : null;
+  const plan = useDestination({
+    enabled: active != null,
+    accountProjectId: null,
+    origin: clone?.url ?? null,
+    projectName: clone?.repoName ?? null,
+    machineKey: active?.targetId ?? null,
+    targetId: active?.targetId ?? null,
+  });
 
-  const prepare = useCallback(async (targetId: string, name: string) => {
-    const attempt = ++attemptRef.current;
-    const stillWanted = () => attemptRef.current === attempt;
-    setPendingTargetId(null);
-    try {
-      if (selectableMachineIds.includes(targetId)) {
-        onNotice(null);
-        onMachineReady(targetId);
-        return;
-      }
-      await cloneRepository(targetId, name, stillWanted);
-      if (stillWanted()) setPendingTargetId(targetId);
-    } catch (error) {
-      if (!stillWanted()) return;
-      setBusy(null);
-      onNotice({ message: ipcErrorMessage(error) || `${BRAND.NAME} couldn't set up ${name}.`, kind: "status" });
-    }
-  }, [cloneRepository, onMachineReady, onNotice, selectableMachineIds]);
-
-  // A prepared machine: selected once the picker lists it.
+  // The project is there now (a send copied it, or the person did): an ordinary pick.
+  const readyMachineId = enabled && pick && selectableMachineIds.includes(pick.targetId) ? pick.targetId : null;
   useEffect(() => {
-    if (!pendingTargetId) return;
-    if (selectableMachineIds.includes(pendingTargetId)) {
-      setPendingTargetId(null);
-      setBusy(null);
-      onNotice(null);
-      onMachineReady(pendingTargetId);
-      return;
-    }
-    // A clone takes as long as it takes (a big repository, half a minute).
-    if (busy?.phase === "cloning") return;
-    const timer = window.setTimeout(() => {
-      sendAfterRef.current = null;
-      setPendingTargetId(null);
-      setBusy(null);
-      onNotice({ message: `${BRAND.NAME} set the machine up but couldn't offer it here. Open the picker again.`, kind: "status" });
-    }, SELECT_WAIT_MS);
-    return () => window.clearTimeout(timer);
-  }, [busy?.phase, onMachineReady, onNotice, pendingTargetId, selectableMachineIds]);
-
-  /** The person picked another machine, or the draft launched: stop following this one. */
-  const abandon = useCallback(() => {
-    attemptRef.current += 1;
-    sendAfterRef.current = null;
-    setPendingTargetId(null);
-    setBusy(null);
-  }, []);
-
-  useEffect(() => {
-    if (!enabled) abandon();
-  }, [abandon, enabled]);
-
-  /** The copy is there: select the machine once the picker lists it, then send. */
-  const cloneDialogReady = useCallback((targetId: string, name: string, options: { send: boolean }) => {
-    attemptRef.current += 1;
-    sendAfterRef.current = options.send ? targetId : null;
-    setCloneDialog(null);
-    setBusy({ targetId, name, phase: "selecting" });
-    setPendingTargetId(targetId);
-  }, []);
-  /** The machine the last clone dialog asked to send to, once (then cleared). */
-  const takeSendAfter = useCallback((machineId: string): boolean => {
-    if (sendAfterRef.current !== machineId) return false;
-    sendAfterRef.current = null;
-    return true;
-  }, []);
+    if (!readyMachineId) return;
+    setPick(null);
+    onMachineReady(readyMachineId);
+  }, [onMachineReady, readyMachineId, setPick]);
 
   const rows = useMemo<DraftMachineOption[]>(() => {
-    const busyDetail = (targetId: string) =>
-      busy?.targetId === targetId ? (busy.phase === "cloning" ? "Cloning the project…" : "Opening…") : null;
-    return cloneCandidates.map((option) => ({
+    const listed: DraftMachineOption[] = cloneCandidates.map((option) => ({
       id: `${CLONE_ROW_PREFIX}${option.targetId}`,
       name: option.name,
       // Not on GitHub (desktop): the row opens Publish to GitHub, then the copy can clone.
-      detail: busyDetail(option.targetId!) ?? (canPublish ? "Publish to GitHub first" : "No copy yet"),
+      detail: canPublish ? "Publish to GitHub first" : "Copies the project first",
       unavailableReason: clone || canPublish ? null : "Publish this project from its original computer first.",
     }));
-  }, [busy, canPublish, clone, cloneCandidates]);
+    const pickedRowId = pick ? `${CLONE_ROW_PREFIX}${pick.targetId}` : null;
+    if (pick && pickedRowId && !connection && !listed.some((row) => row.id === pickedRowId)) {
+      listed.push({ id: pickedRowId, name: pick.name, detail: "Offline", unavailableReason: `${pick.name} is offline.` });
+    }
+    return listed;
+  }, [canPublish, clone, cloneCandidates, connection, pick]);
 
-  /** Whether `rowId` is one of these rows; `choose` then starts its step. */
+  /** Whether `rowId` is one of these rows. */
   const owns = useCallback((rowId: string) => rowId.startsWith(CLONE_ROW_PREFIX), []);
-  const choose = useCallback((rowId: string) => {
+  /** Picks a row. False when the row did something else (it opened Publish to GitHub). */
+  const choose = useCallback((rowId: string): boolean => {
+    if (!clone) {
+      if (canPublish) askToPublishToGitHub();
+      return false;
+    }
     const targetId = rowId.slice(CLONE_ROW_PREFIX.length);
-    const name = rows.find((row) => row.id === rowId)?.name ?? targetId;
-    if (!clone && canPublish) {
-      askToPublishToGitHub();
-      return;
-    }
-    // A connected machine with no copy: the person picks the folder first.
-    if (clone) {
-      // A step still running for the last pick stops here.
-      attemptRef.current += 1;
-      setPendingTargetId(null);
-      setBusy(null);
-      setCloneDialog({ targetId, name });
-      return;
-    }
-    void prepare(targetId, name);
-  }, [canPublish, clone, prepare, rows]);
+    setPick({ targetId, name: rows.find((row) => row.id === rowId)?.name ?? targetId });
+    return true;
+  }, [canPublish, clone, rows, setPick]);
+  /** The person picked another machine. */
+  const clear = useCallback(() => setPick(null), [setPick]);
 
-  return {
-    rows,
-    owns,
-    choose,
-    /** The clone dialog to show (a machine with no copy yet), with what it clones. */
-    cloneDialog: cloneDialog && clone ? { ...cloneDialog, ...clone, otherProjectPaths: cloneOtherPaths } : null,
-    closeCloneDialog: () => setCloneDialog(null),
-    cloneDialogReady,
-    takeSendAfter,
-    abandon,
-    /** The row to show as the choice while a step runs. */
-    busyRowId: busy ? `${CLONE_ROW_PREFIX}${busy.targetId}` : null,
-  };
+  /** Where the copy goes, asked at Send: the plan on screen, or a new answer when that one is late or too old. */
+  const resolveForSend = useCallback(async (): Promise<DraftCopyAnswer> => {
+    if (!active || !clone || !connection) {
+      return { kind: "blocked", reason: `${pick?.name ?? "The selected computer"} is not connected. Choose another computer.` };
+    }
+    let answer: Pick<CopyPlan, "planId" | "placement" | "expiresAt" | "reason" | "matches">;
+    if (plan.planId && plan.placement && plan.expiresAt != null && plan.expiresAt > Date.now()) {
+      answer = { planId: plan.planId, placement: plan.placement, expiresAt: plan.expiresAt, reason: plan.reason, matches: plan.matches };
+    } else {
+      const planCopy = window.ade?.projects?.planCopy;
+      if (!planCopy || !plan.request) return { kind: "blocked", reason: `This ${BRAND.NAME} can't copy projects. Update ${BRAND.NAME}, then send again.` };
+      try {
+        answer = await planCopy(plan.request);
+      } catch (error) {
+        return { kind: "blocked", reason: ipcErrorMessage(error) || `${BRAND.NAME} couldn't check the folder on ${active.name}.` };
+      }
+    }
+    if (answer.placement === "blocked") {
+      return { kind: "blocked", reason: answer.reason ?? `${BRAND.NAME} can't copy the project to ${active.name}.` };
+    }
+    // The picked folder counts only while the computer still finds it.
+    const chosenMatch = answer.placement === "choose" && plan.chosenMatch && answer.matches.includes(plan.chosenMatch)
+      ? plan.chosenMatch
+      : null;
+    if (answer.placement === "choose" && !chosenMatch) {
+      if (plan.planId !== answer.planId) plan.refresh();
+      return { kind: "choose" };
+    }
+    return {
+      kind: "ready",
+      copy: {
+        job: {
+          repoKey: clone.repoKey,
+          url: clone.url,
+          name: clone.repoName,
+          displayName: clone.repoName,
+          parentDir: plan.parentOverride,
+          planId: answer.planId,
+          chosenMatch,
+          machine: { machineId: active.targetId, name: active.name, targetId: active.targetId },
+        },
+        planExpiresAt: answer.expiresAt,
+        found: answer.placement !== "clone",
+        originUrl: clone.url,
+        connection,
+      },
+    };
+  }, [active, clone, connection, pick?.name, plan]);
+
+  const destination = useMemo<DraftCopyDestination | null>(() => (enabled && pick
+    ? {
+      rowId: `${CLONE_ROW_PREFIX}${pick.targetId}`,
+      machine: pick,
+      repoName: clone?.repoName ?? "the project",
+      plan,
+      offline: connection == null,
+    }
+    : null), [clone?.repoName, connection, enabled, pick, plan]);
+
+  return { rows, owns, choose, clear, destination, resolveForSend };
 }

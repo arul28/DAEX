@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   CaretDown,
@@ -10,21 +10,19 @@ import {
   Plus,
 } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
+import { useAccountStatus } from "../../lib/account";
 import { isImeComposing } from "../../lib/imeComposition";
 import { localComputerNoun } from "../../lib/projectActions";
-import { CloudMark } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
-import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
+import { MENU_ITEM_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import {
   DEFAULT_HOME_NEW_PROJECT_SELECTION,
   HOME_PROJECTLESS_CHAT_LABEL,
   homePickerPlaceholder,
-  homePickLabel,
   type HomePickerProjectItem,
   type HomePickerSelection,
-  type HomeProjectPickerGroups,
 } from "./homeProjectPickerModel";
 import { ProjectGlyph } from "../projects/ProjectGlyph";
 
@@ -78,7 +76,7 @@ export type HomeProjectAction = "project-create" | "project-add";
 export function HomeProjectPicker({
   open,
   onOpenChange,
-  groups,
+  items,
   selected,
   onSelect,
   onOpenTarget,
@@ -91,7 +89,8 @@ export function HomeProjectPicker({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  groups: HomeProjectPickerGroups;
+  /** Every project, in the order to list them. */
+  items: readonly HomePickerProjectItem[];
   selected: HomePickerSelection | null;
   onSelect: (selection: HomePickerSelection) => void;
   onOpenTarget?: (selection: HomePickerSelection) => void;
@@ -109,27 +108,16 @@ export function HomeProjectPicker({
     if (!open) setFilter("");
   }, [open]);
 
-  const totalProjects = groups.allProjectItems.length;
+  const totalProjects = items.length;
   const showSearch = totalProjects > 0;
   const needle = filter.trim().toLowerCase();
 
-  const matchesFilter = useCallback(
-    (item: HomePickerProjectItem) =>
-      !needle
-      || item.displayName.toLowerCase().includes(needle)
-      || (item.repository?.toLowerCase().includes(needle) ?? false)
-      || item.row.rp.rootPath.toLowerCase().includes(needle)
-      || item.picks.some((pick) => homePickLabel(pick).toLowerCase().includes(needle)),
-    [needle],
-  );
-
-  const machineItems = useMemo(
-    () => groups.machineItems.filter(matchesFilter),
-    [groups.machineItems, matchesFilter],
-  );
-  const cloudItems = useMemo(
-    () => groups.cloudItems.filter(matchesFilter),
-    [groups.cloudItems, matchesFilter],
+  const shownItems = useMemo(
+    () => (needle
+      ? items.filter((item) => [item.displayName, item.repository ?? "", item.row.rp.rootPath]
+          .some((text) => text.toLowerCase().includes(needle)))
+      : items),
+    [items, needle],
   );
 
   // Leave focus in the new dialog when Radix restores focus on menu close.
@@ -139,18 +127,6 @@ export function HomeProjectPicker({
     onOpenChange(false);
     onProjectAction(intent);
   };
-
-  const hasRemoteMachines = groups.machineItems.some((item) => !item.isLocal);
-  const hasOfflineItems = groups.allProjectItems.some((item) => !item.online);
-  // One group needs no heading, and a row needs no "This computer" when every row says it.
-  const showGroupLabels = groups.cloudItems.length > 0 && groups.machineItems.length > 0;
-  const showPlaces = hasRemoteMachines || webMode;
-  const hasPlaceColumn = showPlaces || groups.cloudItems.length > 0 || hasOfflineItems;
-  const machineGroupLabel = webMode
-    ? "Your online computers"
-    : hasRemoteMachines
-      ? "Your computers"
-      : "This computer";
 
   const placeholder = homePickerPlaceholder({ webMode, hasOwnComputer });
   const triggerLabel = selected == null
@@ -176,26 +152,21 @@ export function HomeProjectPicker({
     />
   );
 
+  // Signed out, a new project on this computer has no account to sync with.
+  const { status: accountStatus } = useAccountStatus();
+  const staysLocal = !webMode && !accountStatus.signedIn;
   const newDestinationSummary = selected?.kind === "new"
     ? selected.publishToGithub
       ? `${selected.visibility === "public" ? "Public" : "Private"} on GitHub${selected.owner ? ` - @${selected.owner}` : ""}`
-      : selected.keepLocalOnly
+      : selected.keepLocalOnly || staysLocal
         ? `Only on this ${localComputerNoun()}`
         : `Synced privately across your ${BRAND.NAME} devices`
     : null;
 
   const projectRow = (item: HomePickerProjectItem) => {
     const isSelected = item.id === selected?.id;
-    const cloud = item.group === "cloud";
-    const detail = item.repository || item.row.rp.rootPath;
+    const detail = item.repository || (item.row.onlyOn ? `Only on ${item.row.onlyOn}` : item.row.rp.rootPath);
     const canOpen = item.online && onOpenTarget != null;
-    const placeLabel = !item.online
-      ? "Offline"
-      : cloud
-        ? BRAND.CLOUD_NAME
-        : showPlaces && item.place
-          ? item.place
-          : null;
     return (
       <div
         key={item.id}
@@ -218,12 +189,7 @@ export function HomeProjectPicker({
         >
           <ProjectGlyph iconDataUrl={item.row.iconDataUrl} rootPath={item.isLocal ? item.row.rp.rootPath : null} />
           <span className="min-w-0 flex-1 truncate text-left">{item.displayName}</span>
-          {hasPlaceColumn ? (
-            <span className="flex w-[94px] shrink-0 items-center justify-start gap-1 text-left text-[11px] text-muted-fg/70">
-              {cloud ? <CloudMark size={12} brand /> : null}
-              {placeLabel ? <span className="truncate">{placeLabel}</span> : null}
-            </span>
-          ) : null}
+          {item.online ? null : <span className="shrink-0 text-[11px] text-muted-fg/70">Offline</span>}
         </button>
         <div className="pointer-events-none absolute right-2 top-1/2 flex w-[34px] -translate-y-1/2 items-center justify-end">
           {isSelected ? (
@@ -356,11 +322,6 @@ export function HomeProjectPicker({
                     >
                       <Folder size={14} className="shrink-0 text-muted-fg" aria-hidden />
                       <span className="min-w-0 flex-1 truncate text-left">{selected.displayName}</span>
-                      {hasPlaceColumn ? (
-                        <span className="flex w-[94px] shrink-0 items-center justify-start text-left text-[11px] text-muted-fg/70">
-                          <span className="truncate">This computer</span>
-                        </span>
-                      ) : null}
                     </button>
                     <div className="pointer-events-none absolute right-2 top-1/2 flex w-[34px] -translate-y-1/2 items-center justify-end">
                       <Check
@@ -388,21 +349,9 @@ export function HomeProjectPicker({
                 </div>
               ) : null}
 
-              {machineItems.length > 0 ? (
-                <div className="py-0.5">
-                  {showGroupLabels ? <div className={MENU_LABEL_CLASS}>{machineGroupLabel}</div> : null}
-                  {machineItems.map(projectRow)}
-                </div>
-              ) : null}
+              {shownItems.length > 0 ? <div className="py-0.5">{shownItems.map(projectRow)}</div> : null}
 
-              {cloudItems.length > 0 ? (
-                <div className="py-0.5">
-                  {showGroupLabels ? <div className={MENU_LABEL_CLASS}>{BRAND.CLOUD_NAME}</div> : null}
-                  {cloudItems.map(projectRow)}
-                </div>
-              ) : null}
-
-              {machineItems.length === 0 && cloudItems.length === 0 && totalProjects > 0 ? (
+              {shownItems.length === 0 && totalProjects > 0 ? (
                 <div className="px-2.5 py-2 text-[11.5px] text-muted-fg">No projects match "{filter.trim()}".</div>
               ) : null}
 

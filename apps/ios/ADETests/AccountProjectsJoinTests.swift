@@ -241,7 +241,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(result.hidden.count, 1)
     XCTAssertEqual(result.hidden.first?.keys, [stable, legacy])
     XCTAssertEqual(result.hidden.first?.computerKey, "account-one")
-    XCTAssertTrue(result.sections.isEmpty)
+    XCTAssertTrue(result.presentations.isEmpty)
   }
 
   func testOldAndNewBrainRowsDecode() throws {

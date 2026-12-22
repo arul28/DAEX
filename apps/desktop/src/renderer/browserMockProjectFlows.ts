@@ -1,0 +1,218 @@
+/**
+ * Browser preview of the project flows: the account's projects, a copy to
+ * another computer and Publish to GitHub in a chat. Made-up data only.
+ *
+ *  - `?mockProjectCopy=<case>`: no other computer has the open project, so the
+ *    Run on picker offers to copy it. `<case>`:
+ *    - `clone`: a new folder; the copy finishes at once.
+ *    - `slow`: the copy takes a minute (the lane setup card's first step).
+ *    - `found`: one folder of the project is already there.
+ *    - `choose`: two folders are there, so a send asks which one.
+ *  - `?mockAccountProjects=1`: projects of the account that are not on this
+ *    computer, a folder kept only on another computer, and made-up folders for
+ *    first-run setup to find.
+ *  - `?mockNoProjects=1`: no project is open, nothing is in recents (read in
+ *    `browserMock.ts`), the account has none and there is no activity.
+ *  - `?mockPublishCard=1`: every chat asks to publish its project.
+ *  - `?mockPublishDialog=1`: Publish to GitHub opens for the open project.
+ *  - `?mockPublishApproval=1`: GitHub refuses every publish until the person
+ *    approves the permission there.
+ *  - `?mockWeb=1`: the app as DAEX Web lays it out.
+ */
+import {
+  PROJECT_PUBLISH_METADATA_KEY,
+  type PublishToGithubRequestCard,
+} from "../shared/publishToGithubRequest";
+
+const SLOW_COPY_MS = 60_000;
+
+// Read once at load: the first navigation drops the query.
+const params = new URLSearchParams(typeof window === "undefined" ? "" : window.location.search);
+const copyCase = params.get("mockProjectCopy");
+
+if (typeof window !== "undefined" && params.has("mockWeb")) window.__adeWebClient = true;
+
+function accountProject(id: string, over: Record<string, unknown>) {
+  const name = String(over.name);
+  const repoKey = over.storageKind === "daex"
+    ? `repo:git.ade-app.dev/p/${id.padEnd(24, "0")}`
+    : `repo:github.com/${String(over.owner)}/${name}`;
+  return {
+    id: `ap_${id.padEnd(32, "0")}`,
+    stableId: null,
+    host: "github.com",
+    repoId: null,
+    repoKey,
+    defaultBranch: "main",
+    addedAt: Date.now(),
+    removedAt: null,
+    mergedInto: null,
+    aliases: [repoKey],
+    copies: [],
+    ...over,
+  };
+}
+
+function mockAccountProjects(ade: any, recents: any[]): void {
+  const projects = [
+    accountProject("a1", { storageKind: "daex", owner: "p", name: "recipe-box", displayName: "Recipe Box", host: "git.ade-app.dev", addedAt: Date.now() - 2 * 3_600_000 }),
+    accountProject("a2", { storageKind: "github", owner: "octo", name: "icon-library", addedAt: Date.now() - 6 * 3_600_000 }),
+  ];
+  ade.project.accountList = async () => ({ state: "ready", projects });
+  const day = 24 * 3_600_000;
+  const elsewhere = recents.find((entry) => entry.kind === "remote");
+  if (elsewhere) {
+    const { gitOriginUrl: _origin, ...remote } = elsewhere.remote;
+    recents.push({
+      ...elsewhere,
+      rootPath: "/Users/admin/Projects/garden-planner",
+      displayName: "garden-planner",
+      lastOpenedAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+      gitOriginUrl: undefined,
+      remote: { ...remote, projectId: "garden-planner" },
+    });
+  }
+  const found = (name: string, over: Record<string, unknown>) => ({
+    rootPath: `/Users/sam/Projects/${name}`,
+    name,
+    repoLabel: `octo/${name}`,
+    chatCount: 0,
+    recentChatCount: 0,
+    lastActiveAt: Date.now() - day,
+    providers: [],
+    laneCount: 0,
+    suggested: true,
+    inAde: false,
+    ...over,
+  });
+  ade.app.discoverOnboardingProjects = async () => ({
+    machineName: "Sam's MacBook Pro",
+    projects: [
+      found("acme-web", { chatCount: 40, recentChatCount: 12, providers: ["claude", "codex"], laneCount: 3 }),
+      found("billing-api", { chatCount: 9, recentChatCount: 4, providers: ["codex"], lastActiveAt: Date.now() - 2 * day }),
+      found("notes", { repoLabel: null, suggested: false, lastActiveAt: Date.now() - 30 * day }),
+    ],
+  });
+}
+
+function mockProjectCopy(ade: any, recents: any[], openProject: { rootPath: string; displayName: string }): void {
+  for (let index = recents.length - 1; index >= 0; index -= 1) {
+    if (recents[index].kind === "remote" || recents[index].rootPath === openProject.rootPath) recents.splice(index, 1);
+  }
+  // Another computer can only copy a project that has a GitHub or a DAEX address.
+  recents.unshift({
+    rootPath: openProject.rootPath,
+    displayName: openProject.displayName,
+    lastOpenedAt: new Date().toISOString(),
+    exists: true,
+    kind: "local",
+    gitOriginUrl: `https://github.com/octo/${openProject.displayName}.git`,
+  });
+  const { planCopy, ensureCopy, copyStatus } = ade.projects;
+  const name = (value: unknown) => String(value ?? "").trim() || "project";
+  ade.projects.planCopy = async (request: any) => {
+    const plan = await planCopy(request);
+    if (request?.parentOverride) return plan;
+    if (copyCase === "found") {
+      const path = `/Users/sam/Code/${name(request?.projectName)}`;
+      return { ...plan, placement: "found", displayPath: path, foundMatchPath: path };
+    }
+    if (copyCase === "choose") {
+      const matches = [`/Users/sam/Code/${name(request?.projectName)}`, `/Users/sam/Work/${name(request?.projectName)}`];
+      return { ...plan, placement: "choose", matches };
+    }
+    return plan;
+  };
+  if (copyCase !== "slow") return;
+  const running = new Map<string, { readyAt: number; status: any }>();
+  ade.projects.ensureCopy = async (request: any) => {
+    const status = await ensureCopy(request);
+    running.set(status.jobId, { readyAt: Date.now() + SLOW_COPY_MS, status });
+    return { ...status, stage: "copying", result: undefined };
+  };
+  ade.projects.copyStatus = async (jobId: string) => {
+    const job = running.get(jobId);
+    if (!job) return copyStatus(jobId);
+    return Date.now() < job.readyAt ? { ...job.status, stage: "copying", result: undefined } : job.status;
+  };
+}
+
+function mockPublishCard(deps: { sessions: any[]; emitChatEvent: (sessionId: string, event: Record<string, unknown>) => void }): void {
+  const card: PublishToGithubRequestCard = {
+    reason: "Publish the project so your team can review the checkout changes on GitHub.",
+    suggestedName: "acme-web",
+    suggestedOwner: params.get("mockGithubConnect") === "connected" ? "octo" : null,
+    defaultPrivate: true,
+    githubConnected: params.get("mockGithubConnect") === "connected",
+    currentStorageKind: "daex",
+  };
+  window.setTimeout(() => {
+    for (const session of deps.sessions) {
+      const itemId = `publish-${session.id}`;
+      deps.emitChatEvent(session.id, {
+        type: "approval_request",
+        itemId,
+        kind: "tool_call",
+        description: card.reason,
+        detail: {
+          request: {
+            requestId: itemId,
+            itemId,
+            source: "ade",
+            kind: "structured_question",
+            title: "Publish to GitHub",
+            description: card.reason,
+            questions: [],
+            allowsFreeform: false,
+            blocking: true,
+            canProceedWithoutAnswer: false,
+            turnId: null,
+            providerMetadata: { [PROJECT_PUBLISH_METADATA_KEY]: card },
+          },
+        },
+      });
+    }
+  }, 3_000);
+}
+
+export function applyBrowserMockProjectFlows(
+  ade: any,
+  deps: {
+    recents: any[];
+    openProject: { rootPath: string; displayName: string };
+    sessions: any[];
+    emitChatEvent: (sessionId: string, event: Record<string, unknown>) => void;
+  },
+): void {
+  if (params.has("mockNoProjects")) {
+    ade.project.accountList = async () => ({ state: "ready", projects: [] });
+    // The first prompt creates a project, and Work opens on that one.
+    ade.project.switchToPath = async (rootPath: string) => ({
+      ...deps.openProject,
+      rootPath,
+      displayName: rootPath.split("/").pop() ?? rootPath,
+    });
+    const readStats = ade.usage.getAdeStats;
+    ade.usage.getAdeStats = async (args: any) => {
+      const stats = await readStats(args);
+      return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0 } };
+    };
+  }
+  if (params.has("mockAccountProjects")) mockAccountProjects(ade, deps.recents);
+  if (copyCase) mockProjectCopy(ade, deps.recents, deps.openProject);
+  if (params.has("mockPublishCard")) mockPublishCard(deps);
+  if (params.has("mockPublishApproval")) {
+    ade.github.publishCurrentProject = async () => {
+      throw Object.assign(new Error("DAEX for GitHub needs repository creation permission on your account."), {
+        code: "github_app_repo_create_needs_approval",
+        manageUrl: "https://github.com/settings/installations/1234",
+        githubNewUrl: "https://github.com/new?name=acme-web",
+      });
+    };
+  }
+  if (params.has("mockPublishDialog")) {
+    window.setTimeout(() => {
+      void import("./components/projects/accountProjectCopies").then(({ askToPublishToGitHub }) => askToPublishToGitHub());
+    }, 3_000);
+  }
+}

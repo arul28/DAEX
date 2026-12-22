@@ -1681,6 +1681,29 @@ describe("calls from another machine's agents", () => {
     return { handler, init, runtime, readTranscript, project };
   }
 
+  it("checks clone parents on the paired target and registers a matching checkout without replacing it", async () => {
+    const { root, registry, projectRoot } = createRegistry();
+    const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, peerDeviceId: "device-a" });
+    try {
+      await handler({ jsonrpc: "2.0", id: 0, method: "ade/initialize", params: AGENT_REMOTE_INIT });
+      const clone = (cloneDir: unknown) => handler({
+        jsonrpc: "2.0", id: 1, method: "machines.cloneForAgent", params: { originUrl: "https://github.com/example/project", cloneDir },
+      });
+      await expect(clone("relative")).rejects.toThrow(/full folder path/);
+      await expect(clone(42)).rejects.toThrow(/cloneDir/);
+      await expect(clone(root)).rejects.toThrow(/already exists/);
+      const git = path.join(projectRoot, ".git");
+      fs.mkdirSync(git);
+      fs.writeFileSync(path.join(git, "HEAD"), "ref: refs/heads/main\n");
+      fs.writeFileSync(path.join(git, "config"), '[remote "origin"]\n\turl = git@github.com:example/project.git\n');
+      await expect(clone(root)).resolves.toMatchObject({ rootPath: projectRoot });
+      expect(registry.list()).toHaveLength(1);
+    } finally {
+      handler.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("attributes each call to its own chat on the paired machine, and ignores the claim from anyone else", async () => {
     const remote = makeTarget({ peerDeviceId: "device-a" });
     await remote.init;

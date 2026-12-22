@@ -75,6 +75,7 @@ struct ProjectLocationScreen: View {
 
   @State private var copyJobs: [String: LocationCopyState] = [:]
   @State private var copySheetTarget: LocationCopySheetTarget?
+  @State private var publishTarget: AccountProject?
   /// "Use for new lanes" by checkout id.
   @State private var mainJobs: [String: LocationCopyState] = [:]
   /// The folder each computer now uses, by account machine key, until the
@@ -116,6 +117,7 @@ struct ProjectLocationScreen: View {
     // A choice the list now shows is the list's again: a later change from
     // another device must win over it.
     .onChange(of: project) { _, next in reconcileChosenMain(next) }
+    .sheet(item: $publishTarget) { ProjectPublishSheet(project: $0) }
     .sheet(item: $copySheetTarget) { target in
       PhoneCopySheet(
         project: target.project,
@@ -144,7 +146,7 @@ struct ProjectLocationScreen: View {
     let spare = spareComputers(project)
     VStack(alignment: .leading, spacing: 22) {
       VStack(alignment: .leading, spacing: 3) {
-        Text(project.name)
+        Text(project.shownName)
           .font(.system(size: 20, weight: .bold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
@@ -152,6 +154,34 @@ struct ProjectLocationScreen: View {
           .font(.system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(1)
+      }
+
+      // A private project has one more place it can be.
+      if project.storageKind == "daex" {
+        ADESettingsRows {
+          Button { publishTarget = project } label: {
+            HStack(spacing: 12) {
+              ADEProviderMark(assetName: "ProviderGitHub", size: 20)
+                .frame(width: 28)
+              VStack(alignment: .leading, spacing: 2) {
+                Text("Publish to GitHub\u{2026}")
+                  .font(.system(size: 15))
+                  .foregroundStyle(ADEColor.textPrimary)
+                Text("Creates a repository with every branch.")
+                  .font(.system(size: 12.5))
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+              Spacer(minLength: 8)
+              ADESettingsChevron()
+            }
+            .padding(.horizontal, ADEKit.inset)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+          .accessibilityIdentifier("Project.Location.Publish")
+        }
       }
 
       if computers.isEmpty {
@@ -178,7 +208,7 @@ struct ProjectLocationScreen: View {
               spareRow(machine, project: project)
             }
           }
-          Text("\(Brand.name) copies it from GitHub into the computer's projects folder.")
+          Text("\(Brand.name) copies it into the computer's projects folder.")
             .font(.system(size: 12.5))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)

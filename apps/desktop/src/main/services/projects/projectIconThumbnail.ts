@@ -6,7 +6,7 @@ import path from "node:path";
 import { PNG } from "pngjs";
 
 import { resizeRgbaToLongEdgeSync } from "../chat/providerInlineImageCodec";
-import { resolveProjectIcon, resolveProjectIconPath } from "./projectIconResolver";
+import { resolveProjectIconPath } from "./projectIconResolver";
 
 const MOBILE_PROJECT_ICON_EDGE = 64;
 const MOBILE_PROJECT_ICON_THUMBNAIL_CACHE_MAX = 64;
@@ -17,11 +17,12 @@ const SIPS_PATH = "/usr/bin/sips";
 const PNG_THUMBNAIL_MAX_SOURCE_BYTES = 4 * 1024 * 1024;
 const PNG_THUMBNAIL_MAX_SOURCE_PIXELS = 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-export const PROJECT_ICON_THUMBNAIL_MAX_DATA_URL_BYTES = 128 * 1024;
+export const PROJECT_ICON_THUMBNAIL_MAX_DATA_URL_BYTES = 24 * 1024;
 const IMAGE_DATA_URL_RE = /^data:image\/[a-z0-9.+-]+;base64,/i;
 
 type NativeImageInstanceLike = {
   isEmpty(): boolean;
+  getSize?(): { width: number; height: number };
   resize(options: { width: number; height: number; quality: "best" }): {
     toDataURL(): string;
   };
@@ -108,11 +109,17 @@ function nativeImagePngDataUrl(
   try {
     const image = nativeImage.createFromPath(sourcePath);
     if (image.isEmpty()) return null;
-    return image.resize({
-      width: MOBILE_PROJECT_ICON_EDGE,
-      height: MOBILE_PROJECT_ICON_EDGE,
-      quality: "best",
-    }).toDataURL();
+    const size = image.getSize?.() ?? { width: 64, height: 64 };
+    for (const edge of [MOBILE_PROJECT_ICON_EDGE, 48, 32]) {
+      const ratio = Math.min(1, edge / Math.max(size.width, size.height));
+      const url = image.resize({
+        width: Math.max(1, Math.round(size.width * ratio)),
+        height: Math.max(1, Math.round(size.height * ratio)),
+        quality: "best",
+      }).toDataURL();
+      if (boundedThumbnailDataUrl(url)) return url;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -130,9 +137,10 @@ function sipsPngDataUrl(
     const outputPath = path.join(dir, "icon.png");
     rasterizeWithSips(sourcePath, outputPath, edge);
     const data = fs.readFileSync(outputPath);
-    return data.length > 0
-      ? `data:image/png;base64,${data.toString("base64")}`
-      : null;
+    if (!data.length) return null;
+    const url = `data:image/png;base64,${data.toString("base64")}`;
+    // Strip profiles and other metadata that sips can carry over.
+    return boundedThumbnailDataUrl(url) ?? pngjsThumbnailDataUrl(outputPath, Math.min(edge, 64));
   } catch {
     return null;
   } finally {
@@ -226,8 +234,15 @@ export function resolveMobileProjectIconDataUrl(
     // The common native/sips paths therefore never retain a multi-megabyte
     // source image merely to return its tiny thumbnail.
     ?? (() => {
-      const icon = resolveProjectIcon(projectRoot);
-      return icon.mimeType === "image/png" ? icon.dataUrl : null;
+      if (signature.size <= 0 || signature.size > PROJECT_ICON_THUMBNAIL_MAX_DATA_URL_BYTES) return null;
+      try {
+        const png = fs.readFileSync(sourcePath);
+        if (png.length < 24 || !png.subarray(0, 8).equals(PNG_SIGNATURE)
+          || Math.max(png.readUInt32BE(16), png.readUInt32BE(20)) > MOBILE_PROJECT_ICON_EDGE) return null;
+        return `data:image/png;base64,${png.toString("base64")}`;
+      } catch {
+        return null;
+      }
     })(),
   );
 

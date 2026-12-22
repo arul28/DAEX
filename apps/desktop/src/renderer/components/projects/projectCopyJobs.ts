@@ -63,6 +63,8 @@ const jobs = new Map<string, CopyJob>();
 /** Which run of a job is current, so a stale run's answer is ignored. */
 const runIds = new Map<string, number>();
 const readyCallbacks = new Map<string, Set<ReadyCallback>>();
+/** The machine's own id of a running copy, for a cancel. */
+const machineJobIds = new Map<string, string>();
 const watchersByRepo = new Map<string, number>();
 const listeners = new Set<() => void>();
 const readyListeners = new Set<(job: CopyJob) => void>();
@@ -100,6 +102,7 @@ function dropJob(key: string): void {
   jobs.delete(key);
   runIds.delete(key);
   readyCallbacks.delete(key);
+  machineJobIds.delete(key);
 }
 
 async function cloneOnMachine(job: CopyJob): Promise<CopyOpenTarget> {
@@ -111,7 +114,12 @@ async function cloneOnMachine(job: CopyJob): Promise<CopyOpenTarget> {
   const plan = job.planId ? null : await planCopy!({
     targetId, source: { explicitCloneUrl: job.url }, reason: "copy", parentOverride: job.parentDir, projectName: job.name,
   });
-  const result = await ensurePlannedCopy(job.planId ?? plan!.planId, targetId, job.chosenMatch ?? null);
+  const result = await ensurePlannedCopy(
+    job.planId ?? plan!.planId,
+    targetId,
+    job.chosenMatch ?? null,
+    (jobId) => machineJobIds.set(job.key, jobId),
+  );
   const { rootPath, projectId } = result;
   return targetId ? { kind: "remote", targetId, projectId, rootPath, displayName: job.displayName }
     : { kind: "local", rootPath, displayName: job.displayName };
@@ -216,6 +224,44 @@ export function retryCopyJob(key: string, change: { parentDir?: string | null } 
   jobs.set(key, job);
   runJob(job);
   emit();
+}
+
+/**
+ * One copy as a promise, for a send that waits on it (the lane launch card's
+ * first step). It joins a copy that already runs for the same repository and
+ * machine. A failure rejects with the plain reason and shows no toast: the
+ * launch card says it.
+ */
+export async function runCopyJob(input: StartCopyJobInput): Promise<CopyOpenTarget> {
+  const key = copyJobKey(input.repoKey, input.machine.machineId);
+  const release = watchCopyJobs(input.repoKey);
+  try {
+    return await new Promise<CopyOpenTarget>((resolve, reject) => {
+      const settle = (): boolean => {
+        const job = jobs.get(key);
+        if (job?.status === "cloning") return false;
+        unsubscribe();
+        if (job?.status === "ready" && job.result) resolve(job.result);
+        else reject(new Error(job?.failure?.reason ?? "The copy was cancelled."));
+        return true;
+      };
+      const unsubscribe = subscribe(() => void settle());
+      startCopyJob(input);
+      settle();
+    });
+  } finally {
+    release();
+  }
+}
+
+/** Stops a running copy, unless something besides the caller still shows it. */
+export function cancelCopyJob(repoKey: string, machineId: string): void {
+  const key = copyJobKey(repoKey, machineId);
+  if (jobs.get(key)?.status !== "cloning" || (watchersByRepo.get(repoKey) ?? 0) > 1) return;
+  const machineJobId = machineJobIds.get(key);
+  dropJob(key);
+  emit();
+  if (machineJobId) void window.ade?.projects?.cancelCopy?.(machineJobId).catch(() => undefined);
 }
 
 function addReadyCallback(key: string, callback: ReadyCallback): void {

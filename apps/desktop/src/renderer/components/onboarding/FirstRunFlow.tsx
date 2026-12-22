@@ -8,7 +8,6 @@ import {
   CircleNotch,
   FolderSimple,
   Plus,
-  GithubLogo,
 } from "@phosphor-icons/react";
 import {
   EXTERNAL_SESSION_PROVIDER_LABELS,
@@ -16,6 +15,7 @@ import {
   type OnboardingProjectCandidate,
   type OnboardingProjectDiscovery,
 } from "../../../shared/types";
+import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ONBOARDING_CHAT_WINDOW_DAYS, ONBOARDING_CHAT_WINDOW_MS } from "../../../shared/onboardingChatWindow";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { extractError, relativeWhen } from "../../lib/format";
@@ -24,12 +24,14 @@ import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
 import { rememberFirstRunPreferredProject } from "../../lib/homePromptHandoff";
 import { chatImportKey, queueChatImports } from "../../onboarding/pendingChatImports";
 import { requestAddProject } from "../../state/addProjectRequest";
+import { adeCloudProjectForTabId } from "../../state/adeCloudTabs";
 import { useAppStore } from "../../state/appStore";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
 import { PortalContainerContext } from "../ui/portalContainer";
 import { FirstRunChatPicker, type ChatListState } from "./FirstRunChatPicker";
-import { FirstRunGithubStrip, useFirstRunGithub, type FirstRunGithubStripHandle } from "./FirstRunGithubStrip";
+import { FirstRunAccountProjects, useFirstRunAccountProjects } from "./FirstRunAccountProjects";
+import { FirstRunGithubStrip, useFirstRunGithub } from "./FirstRunGithubStrip";
 import { accountInitials, useAccountStatus } from "../../lib/account";
 import type { AdeAccountStatus } from "../../../shared/types";
 import { firstRunAgents } from "./firstRunAgentModel";
@@ -37,7 +39,6 @@ import "./firstRun.css";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import "./firstRunWelcome.css";
 import "./firstRunProjects.css";
-import "./firstRunDevices.css";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { BRAND } from "../../../shared/brand";
 
@@ -162,10 +163,17 @@ export function folderCandidate(rootPath: string): OnboardingProjectCandidate {
 
 /**
  * What setup added: every root, in the order shown. `fromGithub`: open Home's
- * Add project window next. `skipped`: the person left with nothing chosen
+ * Add project window next. `openAccountProject`: open that project next.
+ * `skipped`: the person left with nothing chosen
  * (Skip, or Continue with no project), which the funnel counts as a skip.
  */
-export type FirstRunResult = { rootPaths: string[]; fromGithub?: boolean; skipped?: boolean };
+export type FirstRunResult = {
+  rootPaths: string[];
+  fromGithub?: boolean;
+  /** A project of the account the person opened here. */
+  openAccountProject?: { id: string; name: string };
+  skipped?: boolean;
+};
 
 /**
  * Adds the chosen projects to this computer's recent projects and queues the
@@ -201,7 +209,7 @@ export async function addFirstRunProjects(
  * top imported project pre-selected in the Project Picker (no abrupt project
  * jump). A replay over an open project keeps it open and adds the new ones as
  * tabs beside it, unopened. "Open from GitHub" goes to Home and its
- * Add project window instead.
+ * Add project window instead, and an account project opens in its own tab.
  */
 export function showFirstRunProjects(result: FirstRunResult, options?: { landOnHome?: boolean }): void {
   const store = useAppStore.getState();
@@ -211,6 +219,13 @@ export function showFirstRunProjects(result: FirstRunResult, options?: { landOnH
     return;
   }
   const first = result.rootPaths[0] ?? null;
+  if (result.openAccountProject) {
+    const { id, name } = result.openAccountProject;
+    if (first) rememberFirstRunPreferredProject(first);
+    // The store reports a tab that cannot open; there is nothing to undo here.
+    void store.openAdeCloudProject(adeCloudProjectForTabId(id, name)).catch(() => undefined);
+    return;
+  }
   if (options?.landOnHome || !store.project || store.showWelcome) {
     if (first) rememberFirstRunPreferredProject(first);
     if (options?.landOnHome && store.project && !store.showWelcome) {
@@ -252,7 +267,6 @@ export function FirstRunProjects({
   const [discoveryRetry, setDiscoveryRetry] = useState(0);
   const { status: accountStatus } = useAccountStatus();
   const github = useFirstRunGithub({ signedUpWithGithub: accountStatus.provider === "github" });
-  const githubStripRef = useRef<FirstRunGithubStripHandle | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -284,7 +298,8 @@ export function FirstRunProjects({
     };
   }, [discoveryRetry]);
 
-  const projects = discovery.phase === "ready" ? discovery.projects : [];
+  const projects = useMemo(() => (discovery.phase === "ready" ? discovery.projects : []), [discovery]);
+  const accountProjects = useFirstRunAccountProjects(projects);
   const machineName = discovery.phase === "ready" ? discovery.machineName : null;
   /** Projects setup can add; the rest are already in ADE. */
   const addable = useMemo(() => projects.filter((project) => !project.inAde), [projects]);
@@ -402,10 +417,11 @@ export function FirstRunProjects({
     if (!target.inAde) setSelected((current) => new Set(current).add(target.rootPath));
   }, [discovery]);
 
-  const finish = useCallback(async (fromGithub = false) => {
-    const next = fromGithub ? { fromGithub } : {};
+  /** Adds what is chosen and closes setup. `next` is what opens after it. */
+  const finish = useCallback(async (next: Pick<FirstRunResult, "fromGithub" | "openAccountProject"> = {}) => {
     if (!chosen.length && !importingInAde.length) {
-      onDone({ rootPaths: [], ...next, ...(fromGithub ? {} : { skipped: true }) });
+      const opensSomething = Boolean(next.fromGithub || next.openAccountProject);
+      onDone({ rootPaths: [], ...next, ...(opensSomething ? {} : { skipped: true }) });
       return;
     }
     setBusy(true);
@@ -427,13 +443,6 @@ export function FirstRunProjects({
   const laneTotal = chosen.reduce((sum, project) => sum + project.laneCount, 0);
   const hasWork = chosen.length > 0 || importingInAde.length > 0;
   const anyRecentChats = projects.some((project) => project.recentChatCount > 0);
-  // Continue / Open projects always leads; GitHub connect stays optional.
-  const githubLeads = false;
-
-  // Open from GitHub always proceeds to the Add project flow (public URL or connect).
-  const openFromGithub = useCallback(() => {
-    void finish(true);
-  }, [finish]);
 
   return (
     <div ref={cardRef} className="ade-glass-card ade-fr-projects" data-testid="first-run-projects">
@@ -444,13 +453,20 @@ export function FirstRunProjects({
         <div>
           <h1 className="ade-fr-title">Choose your projects</h1>
           <p className="ade-fr-sub">
-            Add projects from {machineName || "this computer"}.{anyRecentChats ? " Recent chats are optional." : ""}
+            {accountProjects.length ? "Open one from your account, or add" : "Add"} projects from {machineName || "this computer"}.
+            {anyRecentChats && !accountProjects.length ? " Recent chats are optional." : ""}
           </p>
         </div>
         {accountStatus.signedIn ? <SignedInPill status={accountStatus} /> : null}
       </header>
 
-      <FirstRunGithubStrip ref={githubStripRef} github={github} primary={githubLeads} />
+      <FirstRunAccountProjects
+        projects={accountProjects}
+        disabled={busy}
+        onOpen={(project) => void finish({
+          openAccountProject: { id: project.id, name: project.displayName?.trim() || project.name },
+        })}
+      />
 
       <section className="ade-fr-list" aria-label="Projects found on this computer">
         <div className="ade-fr-list-head">
@@ -507,14 +523,17 @@ export function FirstRunProjects({
           <button
             type="button"
             className="ade-fr-add"
-            onClick={openFromGithub}
+            // A public URL works there without GitHub connected.
+            onClick={() => void finish({ fromGithub: true })}
             disabled={busy}
           >
-            <GithubLogo size={14} />
+            <BrandMark brand="github" size={14} />
             Open from GitHub
           </button>
         </div>
+        <FirstRunGithubStrip github={github} />
       </section>
+      <p className="ade-fr-hint">A folder with no GitHub remote stays on this computer until you publish it.</p>
 
       {error ? (
         <Banner
@@ -542,27 +561,16 @@ export function FirstRunProjects({
             chatTotal ? `${pluralize(chatTotal, "chat", "chats")} to import` : null,
           ].filter(Boolean).join(" · ") || null}
         </span>
-        {githubLeads ? (
-          <button
-            type="button"
-            className="ade-glass-secondary ade-fr-cta ade-fr-cta--quiet"
-            onClick={() => void finish()}
-            disabled={busy}
-          >
-            Continue to {BRAND.NAME}
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="ade-glass-primary ade-fr-cta"
-            onClick={() => void finish()}
-            disabled={busy || discovery.phase === "loading"}
-          >
-            {busy ? <CircleNotch size={15} weight="bold" className="animate-spin" /> : null}
-            {chosen.length ? `Open ${pluralize(chosen.length, "project", "projects")}` : `Continue to ${BRAND.NAME}`}
-            {busy ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
-          </button>
-        )}
+        <button
+          type="button"
+          className="ade-glass-primary ade-fr-cta"
+          onClick={() => void finish()}
+          disabled={busy || discovery.phase === "loading"}
+        >
+          {busy ? <CircleNotch size={15} weight="bold" className="animate-spin" /> : null}
+          {chosen.length ? `Open ${pluralize(chosen.length, "project", "projects")}` : `Continue to ${BRAND.NAME}`}
+          {busy ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
+        </button>
       </footer>
 
     </div>

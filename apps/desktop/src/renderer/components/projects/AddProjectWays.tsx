@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { CaretDown, CaretLeft, FolderOpen, Sparkle } from "@phosphor-icons/react";
+import { CaretDown, CaretLeft, CaretRight, FolderOpen, Plus } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { connectGithubForCloud } from "../../lib/githubConnect";
-import { ProjectGithubAvatar } from "./NewProjectFields";
-import { CraftFolderMiniature, CraftGitHubMiniature } from "./ProjectCraftStage";
+import { BrandMark } from "../terminals/workToolBrandMarks";
+import { ProjectGithubAvatar } from "./GithubRepoFields";
 import "./projectFlow.css";
 
 export type AddProjectPlace = {
@@ -15,8 +15,8 @@ export type AddProjectPlace = {
 };
 
 const doors = [
-  { key: "new", label: "New project", hint: "Start something new", Icon: Sparkle },
-  { key: "open", label: "Open project", hint: "From GitHub or disk", Icon: FolderOpen },
+  { key: "new", label: "New project", Icon: Plus },
+  { key: "open", label: "Open project", Icon: FolderOpen },
 ] as const;
 
 type AddProjectDoor = typeof doors[number]["key"];
@@ -30,8 +30,6 @@ export function AddProjectWays({
   onOpenFolder,
   newProjectForm,
   onCancel,
-  initialDoor = "new",
-  initialOpenSubdoor = "choose",
 }: {
   repoForm: (onBusyChange: (busy: boolean) => void) => ReactNode;
   places: readonly AddProjectPlace[];
@@ -39,12 +37,10 @@ export function AddProjectWays({
   onOpenFolder: () => void;
   newProjectForm: (onBusyChange: (busy: boolean) => void, onGithubLoginChange: (login: string | null) => void) => ReactNode;
   onCancel: () => void;
-  initialDoor?: AddProjectDoor;
-  initialOpenSubdoor?: OpenProjectSubdoor;
 }) {
   const id = useId();
-  const [door, setDoor] = useState<AddProjectDoor>(initialDoor);
-  const [openSubdoor, setOpenSubdoor] = useState<OpenProjectSubdoor>(initialOpenSubdoor);
+  const [door, setDoor] = useState<AddProjectDoor>("new");
+  const [openSubdoor, setOpenSubdoor] = useState<OpenProjectSubdoor>("choose");
   const [repoBusy, setRepoBusy] = useState(false);
   const [newBusy, setNewBusy] = useState(false);
   const [login, setLogin] = useState<string | null>(null);
@@ -105,7 +101,7 @@ export function AddProjectWays({
             disabled={busy && door !== key}
             onClick={() => setDoor(key)}
           >
-            <Icon size={15} weight="duotone" aria-hidden />
+            <Icon size={14} weight={door === key ? "bold" : "regular"} aria-hidden />
             <span>{label}</span>
           </button>
         ))}
@@ -118,61 +114,73 @@ export function AddProjectWays({
       <div role="tabpanel" id={`${id}-panel-open`} aria-labelledby={`${id}-tab-open`} hidden={door !== "open"}>
         {openSubdoor === "choose" ? (
           <div className="ade-project-open">
-            <div className="ade-project-cards">
-              <div className="ade-project-card">
-                <button type="button" ref={githubCard} onClick={() => showRepos(true)}>
+            <div className="ade-project-open-list">
+              <div className="ade-project-open-row">
+                <button type="button" ref={githubCard} className="ade-project-open-trigger" onClick={() => showRepos(true)}>
                   <span className="ade-project-card-icon">
-                    <CraftGitHubMiniature size="lg" ownerLogin={login} />
+                    <BrandMark brand="github" size={20} />
                   </span>
-                  From GitHub
-                  <small>Pick a repository or paste a URL</small>
+                  <span className="ade-project-open-copy">
+                    <strong>From GitHub</strong>
+                    <small>Pick a repository or paste a URL</small>
+                  </span>
                 </button>
-                {login ? (
-                  <span className="ade-project-account">
-                    <ProjectGithubAvatar login={login} />
-                    <span className="truncate">{login}</span>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    className="kit-btn ade-project-card-control"
-                    onClick={() => connectGithubForCloud("repo_picker")}
-                  >
-                    Connect GitHub
-                  </button>
-                )}
-              </div>
-              <div className="ade-project-card">
-                <button type="button" disabled={!source} onClick={onOpenFolder}>
-                  <span className="ade-project-card-icon">
-                    <CraftFolderMiniature size="lg" />
-                  </span>
-                  Open local folder
-                  <small>{source ? "Choose a folder on your computer" : `Open ${BRAND.NAME} on the computer with the folder`}</small>
-                </button>
-                {source ? (
-                  <span className="ade-project-source ade-project-card-control">
-                    <select
-                      aria-label="Computer"
-                      value={source.key}
-                      onChange={(event) => setSourceKey(event.target.value)}
+                <div className="ade-project-open-trailing">
+                  {login ? (
+                    <span className="ade-project-account">
+                      <ProjectGithubAvatar login={login} />
+                      <span className="truncate">{login}</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="kit-btn ade-project-card-control"
+                      data-size="sm"
+                      onClick={() => connectGithubForCloud("repo_picker")}
                     >
-                      {places.map((place) => (
-                        <option key={place.key} value={place.key} disabled={place.offline}>
-                          {place.offline ? `${place.name} (Offline)` : place.name}
-                        </option>
-                      ))}
-                    </select>
-                    <CaretDown size={12} weight="bold" className="ade-project-source-caret" aria-hidden />
+                      Connect GitHub
+                    </button>
+                  )}
+                  <CaretRight size={14} weight="bold" className="ade-project-open-chevron" aria-hidden />
+                </div>
+              </div>
+
+              <div className="ade-project-open-row" data-disabled={!source || undefined}>
+                <button type="button" className="ade-project-open-trigger" disabled={!source} onClick={onOpenFolder}>
+                  <span className="ade-project-card-icon" data-tone="folder">
+                    <FolderOpen size={20} weight="fill" aria-hidden />
                   </span>
-                ) : <span className="ade-project-account">No computer online</span>}
+                  <span className="ade-project-open-copy">
+                    <strong>Open local folder</strong>
+                    <small>{source ? "Choose a folder on your computer" : `Open ${BRAND.NAME} on the computer with the folder`}</small>
+                  </span>
+                </button>
+                <div className="ade-project-open-trailing">
+                  {source ? (
+                    <span className="ade-project-source ade-project-card-control">
+                      <select
+                        aria-label="Computer"
+                        value={source.key}
+                        onChange={(event) => setSourceKey(event.target.value)}
+                      >
+                        {places.map((place) => (
+                          <option key={place.key} value={place.key} disabled={place.offline}>
+                            {place.offline ? `${place.name} (Offline)` : place.name}
+                          </option>
+                        ))}
+                      </select>
+                      <CaretDown size={12} weight="bold" className="ade-project-source-caret" aria-hidden />
+                    </span>
+                  ) : <span className="ade-project-account">No computer online</span>}
+                  {source ? <CaretRight size={14} weight="bold" className="ade-project-open-chevron" aria-hidden /> : null}
+                </div>
               </div>
             </div>
             <div className="ade-project-actions ade-project-footer">
               {source ? (
-                <p>Folders without a GitHub remote stay on {source.isLocal ? "this computer" : source.name}. Publish to GitHub anytime.</p>
+                <p>Folders without a GitHub remote stay on {source.isLocal ? "this computer" : source.name}.</p>
               ) : null}
-              <button type="button" className="kit-btn kit-btn-ghost" onClick={onCancel}>Cancel</button>
+              <button type="button" className="kit-btn" onClick={onCancel}>Cancel</button>
             </div>
           </div>
         ) : null}

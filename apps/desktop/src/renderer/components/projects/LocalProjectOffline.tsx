@@ -26,7 +26,6 @@ export function LocalProjectOffline({
     return (
       <section
         className="ade-project-panel ade-project-flow relative flex flex-wrap items-center gap-3 px-4 py-3"
-        style={{ ["--hz" as string]: "0.25" }}
         aria-label={projectName}
       >
         <span
@@ -81,7 +80,6 @@ export function LocalProjectOffline({
   return (
     <section
       className="ade-project-panel ade-project-flow relative flex flex-col items-center gap-4 px-7 py-8 text-center"
-      style={{ ["--hz" as string]: "0.25" }}
       aria-label={projectName}
     >
       <span

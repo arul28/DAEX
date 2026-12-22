@@ -17,7 +17,9 @@
  * that does not exist.
  *
  *   GET    /account/projects?since=<cursor>&hosted=1   AccountProjectListResponse
+ *   GET    /account/projects/changes?since=<cursor>   { cursor: number }
  *   POST   /account/projects                  AccountProjectAddResponse   (body: AccountProjectAddRequest)
+ *   POST   /account/projects/:id/metadata     AccountProjectMetadataResponse
  *   POST   /account/projects/:id/remove       AccountProjectRemoveResponse
  *   PUT    /account/projects/copies           AccountProjectCopiesResponse (body: AccountProjectCopiesRequest)
  *
@@ -25,9 +27,8 @@
  * hosted web client's exact origin (`WEB_CLIENT_ORIGIN`). Native callers send
  * no Origin. Any other Origin is refused before the token is read.
  *
- * A machine learns that the list changed from its heartbeat: the answer of
- * `POST /account/machines/register` carries `accountProjectsCursor`, and the
- * machine reads the list only when that differs from the cursor it holds.
+ * Clients watch the cursor for metadata changes. Machine registration
+ * also returns it so a missed notification is recovered on heartbeat.
  */
 
 export const ACCOUNT_PROJECT_PATHS = {
@@ -76,7 +77,21 @@ export type AccountProjectCopyView = {
   lastSeenAt: number;
 };
 
+export const ACCOUNT_PROJECT_ICON_MAX_BYTES = 24 * 1024;
+export type AccountProjectMetadata =
+  | { displayName: string | null }
+  | { iconSource: "custom" | "detected"; iconDataUrl: string }
+  | { iconSource: "none"; iconDataUrl?: null };
+
+export type AccountProjectMetadataResponse = { project: AccountProjectView; cursor: number };
+
 export type AccountProjectView = {
+  // Optional for cached projects from before migration 0139. "name" is the repo slug.
+  displayName?: string | null;
+  displayNameUpdatedAt?: number | null;
+  iconDataUrl?: string | null;
+  iconSource?: "custom" | "detected" | "none" | null;
+  iconUpdatedAt?: number | null;
   id: string;
   stableId: string | null;
   storageKind: "local" | "daex" | "github";

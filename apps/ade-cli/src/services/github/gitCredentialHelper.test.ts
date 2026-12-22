@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_ADE_ACCOUNT_DIRECTORY_URL } from "../../../../desktop/src/shared/accountDirectory";
+import { createDaexGitTokenClient } from "../../../../desktop/src/main/services/codeHosts/daexGitTokenClient";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -20,6 +22,7 @@ async function invokeHelper(
   requestText: string,
   deps: {
     readToken: (ctx: { owner: string | null }) => Promise<string | null>;
+    readDaexToken?: Parameters<typeof runGitCredentialHelper>[1]["readDaexToken"];
     describeFailure?: (ctx: { owner: string | null; error: unknown }) => Promise<string | null> | string | null;
   },
 ) {
@@ -42,6 +45,42 @@ describe("runGitCredentialHelper", () => {
     expect(gitlab).toEqual({ exitCode: 0, stdout: "", stderr: "" });
     const http = await invokeHelper("get", "protocol=http\nhost=github.com\n\n", { readToken });
     expect(http).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+    expect(readToken).not.toHaveBeenCalled();
+  });
+
+  it("only answers DAEX HTTPS requests carrying a project path and never asks GitHub", async () => {
+    const slug = "abcdefghijklmnopqrstuvwx";
+    const readToken = vi.fn(async () => "not-for-daex");
+    const token = "daex_git_v1_" + "x".repeat(32);
+    const id = "ap_" + "a".repeat(32);
+    const requests: string[] = [];
+    const client = createDaexGitTokenClient({
+      getAccountAccessToken: async () => "account-fixture",
+      getAccountDirectoryBaseUrl: () => DEFAULT_ADE_ACCOUNT_DIRECTORY_URL,
+      getMachineKey: () => "machine-fixture",
+      resolveProjectIdBySlug: () => null, // Cloud computer before its first project sync.
+      fetchImpl: async (url, init) => {
+        const target = new URL(String(url));
+        requests.push(target.pathname + target.search);
+        if (init?.method === "POST") {
+          expect(JSON.parse(String(init.body))).toEqual({ scope: "write", machineKey: "machine-fixture" });
+          return Response.json({ token });
+        }
+        return Response.json({ projects: [{ id, host: "daex", stableId: slug }] });
+      },
+    });
+    const readDaexToken = vi.fn(async ({ slug }: { slug: string }) => (await client.getTokenForSlug(slug, "write"))?.token ?? null);
+    for (const host of ["git.ade-app.dev", "git-dev.ade-app.dev"]) {
+      const request = "protocol=https\nhost=" + host + "\npath=p/" + slug + ".git\n\n";
+      const answer = await invokeHelper("get", request, { readToken, readDaexToken });
+      expect(answer.stdout).toBe("username=x\npassword=" + token + "\n");
+      expect(readDaexToken).toHaveBeenCalledWith({ slug, host, isGuest: false });
+      for (const denied of [request.replace("https", "http"), request.replace(slug, "other"), request.replace(host, host + ".invalid")]) {
+        expect((await invokeHelper("get", denied, { readToken, readDaexToken })).stdout).toBe("");
+      }
+    }
+    expect(requests).toEqual(["/account/projects?hosted=1", "/account/projects/" + id + "/git-token"]);
+    expect(readDaexToken).toHaveBeenCalledTimes(2);
     expect(readToken).not.toHaveBeenCalled();
   });
 
@@ -110,6 +149,12 @@ describe("ensureCloudGitCredentialHelper & repairCloudLocalCredentialHelper", ()
       adeGitCredentialHelperValue("/opt/ade/bin/ade"),
     ]);
 
+    for (const host of ["git.ade-app.dev", "git-dev.ade-app.dev"]) {
+      const prefix = "credential.https://" + host;
+      expect(gitGlobal(["--get-all", prefix + ".helper"]).trimEnd().split(/\r?\n/)).toEqual(["", adeGitCredentialHelperValue("/opt/ade/bin/ade")]);
+      expect(gitGlobal([prefix + ".useHttpPath"]).trim()).toBe("true");
+      expect(gitGlobal([prefix + ".interactive"]).trim()).toBe("false");
+    }
     const again = await ensureCloudGitCredentialHelper({ adeHome, launcher: "/opt/ade/bin/ade" });
     expect(again).toEqual({ state: "current", launcher: "/opt/ade/bin/ade" });
 
@@ -134,6 +179,12 @@ describe("ensureCloudGitCredentialHelper & repairCloudLocalCredentialHelper", ()
     execFileSync("git", ["config", "--local", "--add", ADE_GIT_CREDENTIAL_HELPER_KEY, ""], { cwd: repo });
     execFileSync("git", ["config", "--local", "--add", ADE_GIT_CREDENTIAL_HELPER_KEY, adeGitCredentialHelperValue("/home/node/.ade/bin/ade")], { cwd: repo });
 
+    const local = (...args: string[]) => execFileSync("git", ["config", "--local", ...args], { cwd: repo, encoding: "utf8" }).trimEnd();
+    const prefix = "credential.https://git.ade-app.dev";
+    local(prefix + ".helper", adeGitCredentialHelperValue("/home/node/.ade/bin/ade"));
+    local(prefix + ".useHttpPath", "false");
+    local("credential.https://git-dev.ade-app.dev.helper", "custom");
+
     const repaired = await repairCloudLocalCredentialHelper(repo, {
       launcher: "/opt/ade/bin/ade",
       isExecutable: (file) => file === "/opt/ade/bin/ade",
@@ -143,6 +194,11 @@ describe("ensureCloudGitCredentialHelper & repairCloudLocalCredentialHelper", ()
       .trimEnd()
       .split(/\r?\n/);
     expect(entries).toEqual(["", adeGitCredentialHelperValue("/opt/ade/bin/ade")]);
+
+    expect(local("--get-all", prefix + ".helper").split(/\r?\n/)).toEqual(["", adeGitCredentialHelperValue("/opt/ade/bin/ade")]);
+    expect(local(prefix + ".useHttpPath")).toBe("true");
+    expect(local(prefix + ".interactive")).toBe("false");
+    expect(local("credential.https://git-dev.ade-app.dev.helper")).toBe("custom");
 
     // Already live: unchanged.
     const unchanged = await repairCloudLocalCredentialHelper(repo, {

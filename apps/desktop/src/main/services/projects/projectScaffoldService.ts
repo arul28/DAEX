@@ -158,7 +158,7 @@ function cloneTargetsMatch(a: { repo: GithubRepoSlug | null; repoKey: string }, 
 async function resolveCloneTarget(input: CloneProjectInput): Promise<CloneTarget> {
   const url = (input.url ?? "").trim();
   if (!url) {
-    throw codedError("Enter a GitHub repository URL.", "invalid_github_url");
+    throw codedError("Enter a repository URL.", "invalid_github_url");
   }
   const repo = await resolveGithubRemoteRepo(url);
   let codeHostRef: CodeHostRef | null = null;
@@ -180,7 +180,7 @@ async function resolveCloneTarget(input: CloneProjectInput): Promise<CloneTarget
     }
   }
   if (!codeHostRef) {
-    throw codedError("Only GitHub repository URLs are supported.", "invalid_github_url");
+    throw codedError("Only GitHub and DAEX repository URLs are supported.", "invalid_github_url");
   }
   const parentDir = (input.parentDir ?? "").trim();
   if (!parentDir.length) {

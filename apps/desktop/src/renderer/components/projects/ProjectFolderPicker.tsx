@@ -33,6 +33,7 @@ export function ProjectFolderPicker(props: ProjectFolderPickerProps): React.Reac
   );
 }
 
+/** The separator leads the highlighted part: a truncated path drops the one at its end. */
 function splitHighlightedTail(displayPath: string, childFolderName?: string | null): {
   prefix: string;
   highlighted: string;
@@ -41,12 +42,12 @@ function splitHighlightedTail(displayPath: string, childFolderName?: string | nu
   if (cleanChild) {
     const trimmed = displayPath.replace(/[\\/]+$/, "");
     const sep = trimmed.includes("\\") ? "\\" : "/";
-    return { prefix: trimmed ? `${trimmed}${sep}` : "", highlighted: cleanChild };
+    return { prefix: trimmed, highlighted: `${sep}${cleanChild}` };
   }
   const trimmed = displayPath.replace(/[\\/]+$/, "");
   const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   if (cut >= 0 && cut < trimmed.length - 1) {
-    return { prefix: trimmed.slice(0, cut + 1), highlighted: trimmed.slice(cut + 1) };
+    return { prefix: trimmed.slice(0, cut), highlighted: trimmed.slice(cut) };
   }
   return { prefix: "", highlighted: displayPath };
 }
@@ -61,6 +62,8 @@ function Browser({ targetId, initialPath, childFolderName, onSelect, onOpenChang
   const list = useRef<HTMLDivElement>(null);
   const inputRevisionRef = useRef(0);
   const current = page?.directoryPath ?? "";
+  // Read here, not in the click handler: the React Compiler reads a handler's `page!.x` during render, when page can be null.
+  const parentPath = page?.parentPath ?? null;
   const separator = current.includes("\\") ? "\\" : "/";
   const root = current.match(/^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\?|\/)/i)?.[0] ?? "";
   const parts = current.slice(root.length).split(/[\\/]/).filter(Boolean);
@@ -109,7 +112,7 @@ function Browser({ targetId, initialPath, childFolderName, onSelect, onOpenChang
   const canConfirm = Boolean(selected && !changed);
 
   return (
-    <div className="flex min-w-0 flex-col gap-3 text-xs">
+    <div className="flex min-w-0 flex-col gap-3 pb-3 text-xs">
       {/* Path controls + direct input */}
       <div className="flex items-center gap-1.5">
         <button
@@ -136,8 +139,8 @@ function Browser({ targetId, initialPath, childFolderName, onSelect, onOpenChang
           className="kit-icon-btn"
           aria-label="Parent folder"
           title="Parent folder"
-          disabled={!page?.parentPath}
-          onClick={() => go(page!.parentPath!)}
+          disabled={!parentPath}
+          onClick={() => { if (parentPath) go(parentPath); }}
         >
           <ArrowUp size={14} aria-hidden />
         </button>

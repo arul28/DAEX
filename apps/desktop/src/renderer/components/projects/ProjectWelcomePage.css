@@ -704,34 +704,9 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
 .ade-welcome-hidden-toggle:hover,
 .ade-welcome-hidden-toggle[aria-pressed="true"] { background: var(--kit-hover); color: var(--color-fg); }
 .ade-welcome-hidden-toggle:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
-/* "Only on <computer>": a computer name, so no forced capitals. */
+/* "Hidden from this list" and "Listed": sentences, so no forced capitals. */
 .ade-welcome-local-head { text-transform: none; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* "12 folders only on <computer>": one quiet line that opens its folders, and "Hide all". */
-.ade-welcome-fold-line { display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: 4px; }
-.ade-welcome-fold-hide { flex: none; margin-right: 4px; }
-.ade-welcome-fold {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--kit-text-3);
-  font: inherit;
-  font-size: 11.5px;
-  text-align: left;
-  cursor: pointer;
-}
-.ade-welcome-fold > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ade-welcome-fold:hover:not(:disabled) { background: var(--kit-hover); color: var(--color-fg); }
-.ade-welcome-fold:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
-.ade-welcome-fold:disabled { cursor: default; }
-.ade-welcome-fold-caret { flex: none; transition: transform 120ms ease; }
-.ade-welcome-fold[aria-expanded="true"] .ade-welcome-fold-caret { transform: rotate(90deg); }
 /* The card head's search: at the far end of the head. */
 .ade-welcome-search-open { margin-left: auto; }
 /* The Projects dialog's search box, above the list (it does not scroll away). */
@@ -826,59 +801,6 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
 }
 .ade-welcome-icon-button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -1px; }
 .ade-welcome-icon-button:disabled { opacity: 0.5; cursor: default; }
-
-/* ── machines chip ────────────────────────────────────────────────── */
-
-.ade-welcome-machines { position: relative; flex: none; }
-.ade-welcome-machines-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid var(--kit-card-edge);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 4%, transparent);
-  color: var(--kit-text-2);
-  font: inherit;
-  font-size: 11px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.ade-welcome-machines-chip:hover,
-.ade-welcome-machines-chip[aria-expanded="true"] { color: var(--color-fg); border-color: color-mix(in srgb, var(--color-fg) 20%, transparent); }
-.ade-welcome-machines-chip .kit-dot { width: 5px; height: 5px; }
-/* Placed by AnchoredMenu (position, offset and stacking). */
-.ade-welcome-machines-menu {
-  min-width: 220px;
-  padding: 4px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--kit-card-edge);
-  background: color-mix(in srgb, var(--color-bg) 92%, transparent);
-  backdrop-filter: blur(18px);
-  box-shadow: 0 16px 40px -18px rgb(0 0 0 / 60%);
-}
-.ade-welcome-machines-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  height: 30px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: calc(var(--radius-md) - 2px);
-  background: transparent;
-  color: var(--color-fg);
-  font: inherit;
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-.ade-welcome-machines-item:not(:disabled):not([aria-disabled="true"]):hover { background: var(--kit-hover); }
-.ade-welcome-machines-item:disabled,
-.ade-welcome-machines-item[aria-disabled="true"] { cursor: default; }
-.ade-welcome-machines-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ade-welcome-machines-state { font-size: 11px; color: var(--kit-text-3); }
 
 /* ── side cards ───────────────────────────────────────────────────── */
 
@@ -1289,7 +1211,10 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
   --home-glint: oklch(from var(--color-bg) 1 0 0);
   --home-shadow: color-mix(in srgb, var(--color-fg) 24%, transparent);
 }
-[data-first-prompt] .ade-home-chat-column { max-width: 680px; gap: 22px; }
+[data-first-prompt] .ade-home-chat-column { gap: 22px; }
+[data-first-prompt] .ade-home-composer { max-width: 680px; }
+/* As wide as the prompt box itself, inside the composer's 12px gutters. */
+[data-first-prompt] .ade-home-chat-widgets { width: 100%; max-width: 656px; }
 .ade-home-question {
   margin: 0;
   color: var(--color-fg);
@@ -1343,30 +1268,6 @@ html[data-scene="image"] [data-first-prompt] :is(.ade-home-first-draft, [data-ch
   opacity: 0;
 }
 [data-first-prompt] [data-chat-composer-mode]:focus-within::after { opacity: .75; }
-.ade-home-quick-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-}
-.ade-home-quick-actions button {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 32px;
-  padding: 0 13px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--color-fg) 14%, transparent);
-  color: var(--color-fg);
-  background: color-mix(in srgb, var(--color-bg) 52%, transparent);
-  cursor: pointer;
-  font: 500 12.5px/1.3 var(--font-sans);
-}
-.ade-home-quick-actions button:hover {
-  border-color: color-mix(in srgb, var(--color-fg) 26%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 10%, var(--color-bg));
-}
-.ade-home-quick-actions button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 @media (prefers-reduced-motion: no-preference) {
   html:not([data-motion="reduced"]) .ade-home-twilight-picture { transition: opacity 600ms ease-out; }
   html:not([data-motion="reduced"]) [data-first-prompt] [data-chat-composer-mode]::after { transition: opacity 160ms ease-out; }
@@ -1377,5 +1278,4 @@ html[data-scene="image"] [data-first-prompt] :is(.ade-home-first-draft, [data-ch
     background: var(--color-popup-bg);
     backdrop-filter: none;
   }
-  .ade-home-quick-actions button { background: var(--color-bg); }
 }

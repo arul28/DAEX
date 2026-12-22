@@ -455,7 +455,7 @@ async function awakeRoom(env: CloudEnv, computer: ComputerRow, now: number, wait
   }
 }
 
-const COMPUTER_DELETING_MESSAGE = "DAEX Cloud is deleting this computer because it went unused. Its work was saved to its branch on GitHub, and its lane stays: your next message to the lane makes a new computer.";
+const COMPUTER_DELETING_MESSAGE = "DAEX Cloud is deleting this computer because it went unused. DAEX saved its work and kept the lane. Your next message to the lane starts a new computer.";
 /** The delete of a lane's move from its saved copy (`claimSavedDelete`): no idle cleanup holds the computer. */
 const COMPUTER_MOVING_MESSAGE = "DAEX Cloud is moving this lane to another machine from its saved copy, and deletes this computer. Open the lane on its new machine.";
 
@@ -1426,7 +1426,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
         }
         logCloud("cloud.repo_snapshot_create_fallback", { userId, snapshotId: repoSnapshot.id, code: snapError.code });
         if (snapError.code === "not_found") {
-          await markSnapshotMissing(env, repoSnapshot.id, now).catch((err) => {
+          await markSnapshotMissing(env, userId, repoSnapshot.id, now).catch((err) => {
             logCloud("cloud.repo_snapshot_mark_missing_failed", {
               snapshotId: repoSnapshot.id,
               error: err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160),

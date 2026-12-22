@@ -973,7 +973,9 @@ struct WorkNewChatScreen: View {
   }
 
   private var cloudLaneOrigin: String? {
-    syncService.activeAccountProjectForCloud.map { "\($0.host)/\($0.owner)/\($0.name)".lowercased() }
+    syncService.activeAccountProjectForCloud.map {
+      $0.canonicalCloudOrigin ?? "\($0.host)/\($0.owner)/\($0.name)".lowercased()
+    }
   }
 
   /// Fast on ADE Cloud is the catalog model's own flag, never this

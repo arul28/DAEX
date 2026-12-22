@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -50,10 +51,20 @@ async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, h
     if (method === "ade/actions/call" && params.arguments?.action === "installApp") {
       return { structuredContent: { domain: "ios_simulator", action: "installApp", result: { ok: false } } };
     }
+    if (method === "ade/actions/call" && params.arguments?.action === "startCrossMachineHandoff") {
+      created.push(params.arguments.args);
+      return { structuredContent: { result: { queued: true } } };
+    }
     if (method !== "machines.call") return {};
+    if (params.request?.method === "projects.clone" && params.machine === "Box" && params.request.params.parentDir === "~/Code") {
+      return { machine: { name: "Box" }, result: { rootPath: "/remote/Code/repo" } };
+    }
     const request = params.request?.params ?? {};
     calls.push({ name: String(request.name), wake: params.wake });
     if (hold && request.name === "run_ade_action") await hold;
+    if (request.name === "list_lanes" && params.clone && params.cloneDir === "~/Code" && params.scope.selector === "Private project") {
+      return { machine: { name: "Box" }, project: { rootPath: "/remote/Code/repo" }, result: { structuredContent: { lanes: lanesThere } } };
+    }
     if (request.name === "list_lanes") return { machine: { name: "Box" }, result: { structuredContent: { lanes: lanesThere } } };
     if (request.name === "run_ade_action" && request.arguments?.action === "createSession") {
       created.push(request.arguments.args);
@@ -88,6 +99,25 @@ async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, h
 const createChat = (args: Record<string, unknown>) => ({
   name: "run_ade_action",
   arguments: { domain: "chat", action: "createSession", args: { provider: "codex", ...args } },
+});
+
+it("leaves the parent for the target to expand and reports its actual project folder", async () => {
+  const { options } = await startBrain([]);
+  const args = ["--socket", options.socketPath!, "lanes", "list", "--machine", "Box", "--project", "Private project", "--clone-dir", "~/Code", "--json"];
+  await expect(runCli(args)).rejects.toThrow(/requires --clone/);
+  const answer = await runCli([...args, "--clone"]);
+  expect(JSON.parse(answer.output).projectFolders).toEqual({ Box: "/remote/Code/repo" });
+});
+
+it("sets up a chosen folder once before queuing a chat handoff", async () => {
+  const { options, created } = await startBrain([]);
+  execFileSync("git", ["init", "-q", dir]);
+  execFileSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+  const answer = await runCli(["--socket", options.socketPath!, "--project-root", dir, "chat", "handoff", "session-a",
+    "--machine", "Box", "--clone", "--clone-dir", "~/Code", "--when-turn-ends", "--json"]);
+  expect(JSON.parse(answer.output).projectFolders).toEqual({ Box: "/remote/Code/repo" });
+  expect(created).toMatchObject([{ machine: "Box", whenTurnEnds: true, sourceSessionId: "session-a" }]);
+  expect(created[0]).not.toHaveProperty("clone");
 });
 
 it("preserves refused PR and raw action payloads and returns failure to scripts", async () => {

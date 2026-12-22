@@ -6,7 +6,8 @@ export type Entry = { hash: string; name: string; type: string; mode: string };
 export type Refs = { head: { hash: string } | null; refs: { name: string; hash: string }[]; cursor?: string };
 export interface ArtifactsRepoHandle {
   createToken(scope: GitScope, ttl: number): Promise<{ plaintext: string; expiresAt?: string }>;
-  info(): Promise<{ sizeBytes?: number; size_bytes?: number; storageBytes?: number }>;
+  readonly remote?: string;
+  info(): Promise<{ remote?: string; sizeBytes?: number; size_bytes?: number; storageBytes?: number }>;
   listRefs?(options?: { prefix?: string; cursor?: string }): Promise<Refs>;
   log(options: { ref: string; limit: number; offset?: number }): Promise<Commit[]>;
   readTree(hash: string): Promise<Entry[] | null>;
@@ -35,7 +36,7 @@ export function artifacts(env: ArtifactsEnv): ArtifactsNamespace | null {
   if (!env.CLOUDFLARE_ARTIFACTS_TOKEN || !env.ARTIFACTS_ACCOUNT_ID || !env.ARTIFACTS_NAMESPACE) return null;
   const base = `https://api.cloudflare.com/client/v4/accounts/${env.ARTIFACTS_ACCOUNT_ID}/artifacts/namespaces/${env.ARTIFACTS_NAMESPACE}`;
   async function call<T>(path: string, method = "GET", body?: object, binary = false): Promise<T> {
-    const response = await fetch(base + path, { redirect: "error", method, signal: AbortSignal.timeout(10_000),
+    const response = await fetch(base + path, { redirect: "manual", method, signal: AbortSignal.timeout(10_000),
       headers: { authorization: "Bearer " + env.CLOUDFLARE_ARTIFACTS_TOKEN, "content-type": "application/json" },
       body: body && JSON.stringify(body) });
     if (response.status === 404) throw Object.assign(new Error("Repository object not found"), { code: "NOT_FOUND" });

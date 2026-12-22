@@ -185,6 +185,19 @@ describe("account directory deployment preflight", () => {
     ]);
   });
 
+  it("keeps hosted Git in its own environment with either native storage or the REST fallback", () => {
+    const config = parseJsonc(readFileSync(wranglerConfigPath, "utf8")) as { vars: Record<string, string>; artifacts?: unknown };
+    delete config.vars.ARTIFACTS_GIT_HOST;
+    expect(() => verify({ config })).toThrow(/ARTIFACTS_GIT_HOST/);
+    config.vars.ARTIFACTS_GIT_HOST = "git-dev.ade-app.dev";
+    delete config.artifacts;
+    expect(() => verify({ config })).toThrow(/Artifacts binding/);
+    const secretsByEnvironment = { default: [...allSecrets, "CLOUDFLARE_ARTIFACTS_TOKEN"] };
+    expect(verify({ config, secretsByEnvironment }).warnings).toEqual([]);
+    config.vars.ARTIFACTS_NAMESPACE = "daex-projects";
+    expect(() => verify({ config, secretsByEnvironment })).toThrow(/ARTIFACTS_NAMESPACE/);
+  });
+
   it("accepts the committed wrangler.jsonc with no warnings, and names the sign-in page a production deploy must find live", () => {
     const config = parseJsonc(readFileSync(wranglerConfigPath, "utf8"));
     const result = verify({ config });

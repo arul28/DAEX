@@ -182,7 +182,8 @@ import {
   createTerminalInputDedupeLedger,
   isRuntimeHostPairingRecord,
   isConcurrentReadEnvelope,
-  isSyncHostRecoveryPairingRecord,
+  canManageSyncHost,
+  copyCommandDescriptors,
   MAX_CONCURRENT_PEER_READS,
   REQUIRED_SEND_MAX_BUFFERED_BYTES,
   type SyncForeignChatTranscriptResolver,
@@ -246,9 +247,7 @@ type BrainProjectActionsSyncHandlerArgs = {
    * shared listener's router). Absent: a guest is refused here, as before.
    */
   routeLaneShareGuest?: (handoff: LaneShareGuestHandoff) => Promise<boolean>;
-  projectCatalogProvider: SyncProjectCatalogProvider & {
-    copyCommand?: (action: string, args: Record<string, unknown>) => Promise<unknown>;
-  };
+  projectCatalogProvider: SyncProjectCatalogProvider;
   bootstrapCredentialStore: SyncCredentialStore;
   bootstrapTokenKey?: string;
   legacyBootstrapTokenPath?: string | null;
@@ -423,12 +422,6 @@ export function recoveryAnalyticsSurface(
     default:
       return "api";
   }
-}
-
-function canManageSyncHost(peer: BrainPeerState): boolean {
-  return peer.authKind === "paired"
-    && (isRuntimeHostPairingRecord(peer.pairingRecord)
-      || isSyncHostRecoveryPairingRecord(peer.pairingRecord));
 }
 
 /**
@@ -1453,7 +1446,7 @@ export function createBrainProjectActionsSyncHandler(
             rejectCommand("forbidden_command", "Connect as the owner of this computer.");
             break;
           }
-          const frozen = action === "projects.ensureCopy" ? cloudFreezeRefusal() : null;
+          const frozen = (action === "projects.ensureCopy" || action === "projects.executeCopy") ? cloudFreezeRefusal() : null;
           if (frozen) { rejectCommand(frozen.code ?? "computer_deleting", frozen.message); break; }
           await runAcceptedCommand(() => execute(action, commandArgs as Record<string, unknown>));
           break;
@@ -2654,9 +2647,7 @@ export function createBrainProjectActionsSyncHandler(
           if (!isPeerCurrent(lifecycleGeneration)) return;
           const brain = brainMetadata();
           const personalDescriptors = [
-            ...(args.projectCatalogProvider.copyCommand && canManageSyncHost(peer) ? COPY_ACTIONS.map((action) => ({
-              action, scope: "runtime" as const, policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
-            })) : []),
+            ...(args.projectCatalogProvider.copyCommand && canManageSyncHost(peer) ? copyCommandDescriptors() : []),
             ...personalChatCommandDescriptors(args.personalChatScope),
             ...(args.bots ? botsRemoteCommandDescriptors() : []),
           ];

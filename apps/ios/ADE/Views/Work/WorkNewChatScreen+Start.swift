@@ -71,7 +71,7 @@ extension WorkNewChatScreen {
     // they went meanwhile.
     let launchId = await cloudLaunches.start(
       accountProjectId: project.id,
-      origin: "\(project.host)/\(project.owner)/\(project.name)",
+      origin: project.canonicalCloudOrigin ?? "\(project.host)/\(project.owner)/\(project.name)",
       prompt: opener,
       provider: entry.provider,
       modelId: modelId,

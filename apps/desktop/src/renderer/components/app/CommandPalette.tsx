@@ -278,12 +278,10 @@ export function CommandPalette({
   open,
   onOpenChange,
   intent = "default",
-  projectEntry,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
-  projectEntry?: "github" | "open";
 }) {
   // The palette lists settings, so it has to agree with the settings page about
   // which ones exist. On web that depends on whether a project tab is bound —
@@ -314,7 +312,6 @@ export function CommandPalette({
       open={open}
       onOpenChange={onOpenChange}
       intent={intent}
-      projectEntry={projectEntry}
       onExitComplete={handleExitComplete}
     />
   );
@@ -324,13 +321,11 @@ function CommandPaletteBody({
   open,
   onOpenChange,
   intent = "default",
-  projectEntry,
   onExitComplete,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
-  projectEntry?: "github" | "open";
   onExitComplete: () => void;
 }) {
   const location = useLocation();
@@ -2595,8 +2590,6 @@ function CommandPaletteBody({
                       // 2-Door Add Project UX on both Desktop and Web:
                       // New project (default) and Open project (From GitHub | Open local folder).
                       <AddProjectWays
-                        initialDoor={projectEntry ? "open" : "new"}
-                        initialOpenSubdoor={projectEntry === "github" ? "github" : "choose"}
                         repoForm={addProjectRepoForm}
                         places={addProjectPlaces}
                         onPlaceChange={(key) => {

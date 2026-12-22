@@ -22,6 +22,8 @@ export {
 export type {
   AccountProjectAddRequest,
   AccountProjectAddResponse,
+  AccountProjectMetadata,
+  AccountProjectMetadataResponse,
   AccountProjectCopiesRequest,
   AccountProjectCopiesResponse,
   AccountProjectCopyAddMode,
@@ -271,6 +273,13 @@ export function coerceAccountProjectView(value: unknown): AccountProjectViewWith
     repoKey,
     owner,
     name,
+    displayName: text(row.displayName),
+    displayNameUpdatedAt: typeof row.displayNameUpdatedAt === "number" ? row.displayNameUpdatedAt : null,
+    iconSource: row.iconSource === "custom" || row.iconSource === "detected" || row.iconSource === "none" ? row.iconSource : null,
+    iconDataUrl: (row.iconSource === "custom" || row.iconSource === "detected")
+      && typeof row.iconDataUrl === "string" && row.iconDataUrl.length <= 24 * 1024
+      && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(row.iconDataUrl) ? row.iconDataUrl : null,
+    iconUpdatedAt: typeof row.iconUpdatedAt === "number" ? row.iconUpdatedAt : null,
     defaultBranch: text(row.defaultBranch),
     addedAt: typeof row.addedAt === "number" ? row.addedAt : 0,
     removedAt: null,

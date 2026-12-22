@@ -26,6 +26,8 @@
 import { useEffect } from "react";
 import { coerceAccountProjectView, type AccountProjectView } from "../../shared/accountProject";
 import { captureError } from "../../shared/sentry/capture";
+import { readThisMachineKey } from "./accountProjectListStore";
+import { publishProjectIcon } from "../lib/projectIconCache";
 import { isWebClientMode } from "../lib/webClientMode";
 import { publishAccountProjectList, type AccountProjectListState } from "./useRepositoryCopies";
 
@@ -105,6 +107,19 @@ function withPendingChanges(projects: readonly AccountProjectView[]): AccountPro
   for (const [id, change] of pendingChanges) {
     const old = next.find((project) => project.id === id);
     const listed = Boolean(old);
+    if (old && change.project && now - change.at <= PENDING_CHANGE_MS) {
+      const saved = change.project;
+      const staleIcon = (saved.iconUpdatedAt ?? 0) > (old.iconUpdatedAt ?? 0);
+      const staleName = (saved.displayNameUpdatedAt ?? 0) > (old.displayNameUpdatedAt ?? 0);
+      if (staleIcon || staleName) {
+        next = next.map((row) => row.id !== id ? row : {
+          ...row,
+          ...(staleIcon ? { iconSource: saved.iconSource, iconUpdatedAt: saved.iconUpdatedAt, iconDataUrl: saved.iconDataUrl } : {}),
+          ...(staleName ? { displayName: saved.displayName, displayNameUpdatedAt: saved.displayNameUpdatedAt } : {}),
+        });
+        continue;
+      }
+    }
     if (old && change.project && old.repoKey !== change.project.repoKey && !old.aliases.includes(change.project.repoKey)
       && now - change.at <= PENDING_CHANGE_MS) {
       next = next.map((project) => project.id === id ? change.project! : project);
@@ -132,8 +147,9 @@ export function noteAccountProjectChange(change: { added: AccountProjectView } |
   // Lay the change over the shown list directly. `withPendingChanges` would
   // read the edited list as the brain's agreement and drop the pending
   // change; only a fresh answer from the brain may clear it.
-  const others = current.projects.filter((project) => project.id !== id);
-  const projects = added ? [...others, added] : others;
+  const projects = added
+    ? current.projects.some((row) => row.id === id) ? current.projects.map((row) => row.id === id ? added : row) : [...current.projects, added]
+    : current.projects.filter((row) => row.id !== id);
   publish({ ...current, projects });
   writeCache({ v: 2, userId: currentUserId, projects, machineNames: { ...(current.machineNames ?? {}) } });
 }
@@ -145,6 +161,18 @@ function publish(next: AccountProjectListState): void {
   if (unchanged) return;
   current = next;
   publishAccountProjectList(next);
+  if (next.state !== "ready" || isWebClientMode()) return;
+  void readThisMachineKey().then((key) => {
+    if (!key || current !== next) return;
+    for (const row of next.projects) {
+      if (!row.iconSource) continue;
+      for (const copy of row.copies) {
+        if (copy.machineKey === key) publishProjectIcon(copy.rootPath, {
+          dataUrl: row.iconDataUrl ?? null, sourcePath: null, mimeType: row.iconDataUrl ? "image/png" : null,
+        });
+      }
+    }
+  });
 }
 
 async function readMachineNames(projects: readonly AccountProjectView[], known: Readonly<Record<string, string>>): Promise<void> {

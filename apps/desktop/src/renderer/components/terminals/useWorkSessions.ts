@@ -1024,7 +1024,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   useEffect(() => {
     for (const { snapshot, binding, bindingKey, pendingEndedAtMs } of chatLaunchRowSources) {
       if (pendingEndedAtMs == null || snapshot.phase === "cancelled") continue;
-      if (!binding || bindingKey === activeChatLaunchBindingKey || !crossMachineBindingKeys.has(bindingKey)) continue;
+      // A launch listed in this tab whose project was copied to another computer runs there.
+      const hostKey = snapshot.cloud ? bindingKey : binding ? chatLaunchBindingKey(binding) : null;
+      if (!binding || !hostKey || hostKey === activeChatLaunchBindingKey || !crossMachineBindingKeys.has(hostKey)) continue;
       if (foreignLaunchRefreshRequestedRef.current.has(snapshot.launchId)) continue;
       foreignLaunchRefreshRequestedRef.current.add(snapshot.launchId);
       requestCrossMachineLanesForMachine(unionSlotIdForBinding(binding));
@@ -3315,7 +3317,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const launchMachineIdBySessionId = new Map<string, string>();
     for (const source of chatLaunchRowSources) {
       const sessionId = source.snapshot.sessionId;
-      if (!sessionId || !source.binding || source.bindingKey === activeChatLaunchBindingKey) continue;
+      if (!sessionId || !source.binding) continue;
+      // A launch that copied the project first is listed in this tab, but its chat runs on the other computer.
+      const hostKey = source.snapshot.cloud ? source.bindingKey : chatLaunchBindingKey(source.binding);
+      if (hostKey === activeChatLaunchBindingKey) continue;
       launchMachineIdBySessionId.set(sessionId, filterMachineIdOf(source.binding));
     }
     const ctx = {

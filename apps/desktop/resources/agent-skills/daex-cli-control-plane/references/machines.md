@@ -21,8 +21,11 @@ daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat 
   runs in an empty folder there, removed when the shell ends. No commit,
   push or checkout needed. For one line with shell syntax, use
   `-c "df -h | tail -1"` in place of `--`: that machine's own shell runs it
-  (PowerShell on Windows). `--clone` instead sets this repository up there
-  first (for `shell`, `apple`, `android` and `files`).
+  (PowerShell on Windows). For a GitHub or DAEX private project, `--clone`
+  confirms setup on the target. DAEX reuses a checkout or clones under its
+  default Projects folder. Use `--clone-dir <path>` for another parent there.
+  Example: `daex lanes list --machine Studio --project web --clone --clone-dir /work --json`.
+  The `projectFolders` field gives the actual folder on each computer.
 - Put all the steps in one call: `--wait -- sh -c "npm ci && npm test"`, or
   write a script and run it once. Each call opens a new shell there and syncs
   your code there again, so one call per command is slow. Do not do that.

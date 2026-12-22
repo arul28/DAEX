@@ -83,6 +83,9 @@ vi.mock("./accountMachineDirectoryService", async (importActual) => ({
             platform: "darwin",
             lastSeenAt: Date.now(),
           },
+          ...["By name", "By id", "By URL"].map((name, index) => ({
+            name, machineKey: "copy-" + index, deviceId: "device-copy-" + index, online: true, platform: "linux", lastSeenAt: Date.now(),
+          })),
           // Sleeping cloud computers: online once started and up (`target.cloud`).
           ...([["machine-cloud", "Cloud box", "linux"], ["machine-cloud-mac", "Cloud Mac", "darwin"]] as const).map(([machineKey, name, platform]) => {
             const wokeAt = target.cloud.wokeAt[machineKey];
@@ -112,6 +115,7 @@ vi.mock("./pairedRemoteConnector", async () => {
     }) => {
       const toServer = new PassThrough();
       const toClient = new PassThrough();
+      let cloned: Record<string, unknown> | null = null;
       const studio = args.target.pairedMachine?.machineKey === "machine-studio";
       const closeListeners: Array<(info?: { detail?: string }) => void> = [];
       // "Old brain" predates the check of `expectedRepository`; the others run a call only in a checkout they prove.
@@ -125,6 +129,7 @@ vi.mock("./pairedRemoteConnector", async () => {
             capabilities: {
               projects: true,
               agentRemoteCallers: true,
+              agentCloneDestination: true,
               ...(target.externalWakeNotices ? { externalWakeNotices: true } : {}),
               ...(olderBrain ? {} : { expectedRepositoryCheck: true }),
             },
@@ -139,7 +144,12 @@ vi.mock("./pairedRemoteConnector", async () => {
           return await new Promise(() => {});
         }
         if (method === "machines.deliverWake") return "delivered";
+        if (method === "machines.cloneForAgent") {
+          cloned = { projectId: "project-private", displayName: "different folder", rootPath: "/work/private", gitOriginUrl: params.originUrl + ".git" };
+          return cloned;
+        }
         if (method === "projects.list") {
+          if (cloned) return [cloned];
           if (studio) {
             return [
               { projectId: "project-main", rootPath: "/srv/repo", displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git", lastOpenedAt: 2 },
@@ -216,6 +226,40 @@ describe("agent machine bridge", () => {
     if (wakeToken) expect(forwarded?.params.remoteCaller).toMatchObject({ wakeToken });
     else expect(forwarded?.params.remoteCaller).not.toHaveProperty("wakeToken");
     expect(answer.machine).toEqual({ machineKey: "machine-b", name: "Mac mini", platform: "darwin" });
+  });
+
+  it.each(["Private project", "ap_" + "a".repeat(32)])("sets up an absent account project by %s only on confirmation", async (selector) => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const origin = "git.ade-app.dev/p/abcdefghijklmnopqrstuvwx";
+    const project: AccountProjectView = {
+      id: "ap_" + "a".repeat(32), host: "daex", repoId: null, stableId: "abcdefghijklmnopqrstuvwx",
+      storageKind: "daex", repoKey: "repo:" + origin, owner: "p", name: "private-repo", displayName: "Private project",
+      defaultBranch: null, addedAt: 0, removedAt: null, mergedInto: null, aliases: [], copies: [],
+    };
+    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], accountProjects: () => [project] });
+    const call = (clone: boolean) => bridge.call({
+      machine: selector.startsWith("ap_") ? "By id" : "By name", scope: { kind: "project", selector }, clone, ...(clone ? { cloneDir: "/work" } : {}),
+      method: "ade/actions/call", params: { name: "list_lanes" }, caller: { chatSessionId: null },
+    });
+    target.received.length = 0;
+    await expect(call(false)).rejects.toThrow(/--clone-dir/);
+    expect(target.received.every((r) => r.method === "projects.list")).toBe(true);
+    expect((await call(true)).project?.rootPath).toBe("/work/private");
+    await call(true);
+    expect(target.received.filter((r) => r.method === "machines.cloneForAgent").map((r) => r.params))
+      .toEqual([{ originUrl: "https://" + origin, cloneDir: "/work" }]);
+    expect(target.received.at(-1)?.params.projectId).toBe("project-private");
+  });
+
+  it("limits a remote projects clone to the canonical origin and target folder", async () => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    target.received.length = 0;
+    await bridge.call({
+      machine: "By URL", scope: { kind: "machine" }, method: "projects.clone", caller: { chatSessionId: null },
+      params: { url: "https://user:fixture@github.com/example/app.git", parentDir: "~/Code", githubAuthHeader: "fixture", addToAccount: true },
+    });
+    expect(target.received).toEqual([{ method: "machines.cloneForAgent", params: { originUrl: "https://github.com/example/app", cloneDir: "~/Code" } }]);
   });
 
   // `daex chat send <session> --machine "Mac mini"` from a checkout whose origin reads the

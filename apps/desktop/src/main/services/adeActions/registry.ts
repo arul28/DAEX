@@ -333,6 +333,7 @@ import { ADE_ACTION_ALLOWLIST, isAutomationAllowedAdeAction } from "./actionPoli
 import type { AutomationAdeActionRegistry } from "../automations/automationService";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { createAccountProjectMetadata } from "../projects/accountProjectMetadata";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
 import { readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BOT_SETTING_SCOPE, ctoBotIdFor, ctoBotScopeFor, parseBotRows } from "../../../shared/botRegistry";
@@ -3077,7 +3078,15 @@ function projectNameSetting(
   const written = (saved: boolean) => saved
     ? { ok: true as const, value: null }
     : { ok: false as const, unavailable: true as const, message: "Your account couldn't take the name." };
+  const metadata = createAccountProjectMetadata({
+    adeDir: resolveMachineAdeLayout().adeDir,
+    userId: accountUserId,
+    baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [root] }),
+    token: async () => await runtime.accountAuthService?.getAccessToken() ?? null,
+    warn: (event) => runtime.logger.warn(event),
+  });
   const names = createDesktopProjectNames({
+    metadata,
     accountSettings: {
       get: async (scope, key) => ({ ok: true, value: store.get(scope, key) }),
       set: async (scope, key, value) => written(store.set(scope, key, value)),

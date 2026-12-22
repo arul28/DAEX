@@ -64,111 +64,6 @@ private struct ProjectAddOutcome: Equatable {
   var accountNotice: String?
 }
 
-/// Static 180pt twilight sky gradient behind the transparent navigation bar.
-/// Uses MeshGradient on iOS 18+, LinearGradient fallback before that, and a
-/// solid fill when Reduce Transparency is enabled.
-private struct TwilightSkyHeader: View {
-  @Environment(\.colorScheme) private var colorScheme
-  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-  var body: some View {
-    Group {
-      if reduceTransparency {
-        ADEColor.surfaceBackground
-      } else if colorScheme == .dark {
-        darkSky
-      } else {
-        lightDawn
-      }
-    }
-    .frame(height: 180)
-    .frame(maxWidth: .infinity)
-    .mask(
-      LinearGradient(
-        stops: [
-          .init(color: .white, location: 0.0),
-          .init(color: .white, location: 0.62),
-          .init(color: .clear, location: 1.0),
-        ],
-        startPoint: .top,
-        endPoint: .bottom
-      )
-    )
-    .ignoresSafeArea(edges: .top)
-    .allowsHitTesting(false)
-    .accessibilityHidden(true)
-  }
-
-  @ViewBuilder
-  private var darkSky: some View {
-    if #available(iOS 18, *) {
-      let base = ADEColor.pageBackground
-      let indigo = ADEColor.accent.mix(with: Color(red: 0.14, green: 0.12, blue: 0.34), by: 0.58)
-      let dusk = ADEColor.accent.mix(with: Color(red: 0.28, green: 0.20, blue: 0.48), by: 0.45)
-      let rose = ADEColor.accent.mix(with: Color(red: 0.86, green: 0.44, blue: 0.56), by: 0.68)
-      let gold = ADEColor.accent.mix(with: Color(red: 0.94, green: 0.72, blue: 0.42), by: 0.80)
-      MeshGradient(
-        width: 3,
-        height: 3,
-        points: [
-          SIMD2(0.0, 0.0), SIMD2(0.5, 0.0), SIMD2(1.0, 0.0),
-          SIMD2(0.0, 0.55), SIMD2(0.5, 0.5), SIMD2(1.0, 0.55),
-          SIMD2(0.0, 1.0), SIMD2(0.5, 1.0), SIMD2(1.0, 1.0),
-        ],
-        colors: [
-          indigo.opacity(0.85), dusk.opacity(0.65), indigo.opacity(0.85),
-          dusk.opacity(0.45), rose.opacity(0.36), dusk.opacity(0.45),
-          base, gold.opacity(0.32), base,
-        ]
-      )
-    } else {
-      LinearGradient(
-        stops: [
-          .init(color: ADEColor.accentDeep.opacity(0.42), location: 0.0),
-          .init(color: Color(red: 0.86, green: 0.44, blue: 0.56).opacity(0.24), location: 0.58),
-          .init(color: Color(red: 0.94, green: 0.72, blue: 0.42).opacity(0.20), location: 0.82),
-          .init(color: ADEColor.pageBackground, location: 1.0),
-        ],
-        startPoint: .top,
-        endPoint: .bottom
-      )
-    }
-  }
-
-  @ViewBuilder
-  private var lightDawn: some View {
-    if #available(iOS 18, *) {
-      let base = ADEColor.pageBackground
-      let rose = ADEColor.accent.mix(with: Color(red: 0.94, green: 0.56, blue: 0.64), by: 0.72)
-      let gold = ADEColor.accent.mix(with: Color(red: 0.97, green: 0.78, blue: 0.48), by: 0.82)
-      MeshGradient(
-        width: 3,
-        height: 3,
-        points: [
-          SIMD2(0.0, 0.0), SIMD2(0.5, 0.0), SIMD2(1.0, 0.0),
-          SIMD2(0.0, 0.52), SIMD2(0.5, 0.48), SIMD2(1.0, 0.52),
-          SIMD2(0.0, 1.0), SIMD2(0.5, 1.0), SIMD2(1.0, 1.0),
-        ],
-        colors: [
-          rose.opacity(0.22), gold.opacity(0.20), rose.opacity(0.22),
-          rose.opacity(0.14), gold.opacity(0.22), rose.opacity(0.14),
-          base, base, base,
-        ]
-      )
-    } else {
-      LinearGradient(
-        stops: [
-          .init(color: Color(red: 0.94, green: 0.56, blue: 0.64).opacity(0.22), location: 0.0),
-          .init(color: Color(red: 0.97, green: 0.78, blue: 0.48).opacity(0.20), location: 0.55),
-          .init(color: ADEColor.pageBackground, location: 1.0),
-        ],
-        startPoint: .top,
-        endPoint: .bottom
-      )
-    }
-  }
-}
-
 struct RemoteProjectAddSheet: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var account = AccountService.shared
@@ -194,9 +89,14 @@ struct RemoteProjectAddSheet: View {
   @State private var cloneTab: ProjectCloneTab = .url
   @State private var browsePath = ""
   @State private var actionError: String?
+  /// GitHub refused to let the create step make the repository.
+  @State private var gitHubApproval: ProjectGitHubApproval?
   @State private var isSubmitting = false
   @State private var outcome: ProjectAddOutcome?
   @State private var publishOwner = ""
+  /// nil follows the project name; a typed value stays until it is cleared.
+  @State private var customRepository: String?
+  @State private var publishDescription = ""
   @State private var repositoryPrivate = true
   @State private var createdRepository: GitHubDirectClient.CreatedProjectRepository?
   /// From GitHub reads the account's GitHub sign-in on this phone, with no
@@ -226,6 +126,10 @@ struct RemoteProjectAddSheet: View {
     }
   }
 
+  private var repositoryName: String {
+    ProjectRepositoryName.effective(custom: customRepository, projectName: createName)
+  }
+
   private var canCreateProject: Bool {
     let trimmed = createName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty,
@@ -234,7 +138,9 @@ struct RemoteProjectAddSheet: View {
           !trimmed.contains("\\") else { return false }
     if governsAccount {
       if publishOnCreate {
-        return accountGitHub.state.isConnected && !publishOwner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return accountGitHub.state.isConnected
+          && !publishOwner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          && ProjectRepositoryName.isValid(repositoryName)
       }
       return true
     }
@@ -264,10 +170,7 @@ struct RemoteProjectAddSheet: View {
 
   var body: some View {
     NavigationStack {
-      ZStack(alignment: .top) {
-        ADEColor.pageBackground.ignoresSafeArea()
-        TwilightSkyHeader()
-
+      Group {
         if usesOwnScrollContainer {
           VStack(spacing: 0) {
             if screen == .open {
@@ -329,6 +232,8 @@ struct RemoteProjectAddSheet: View {
                   publish: governsAccount ? Binding(get: { publishOnCreate }, set: { publishOnCreate = $0; publishEdited = true }) : nil,
                   connected: accountGitHub.state.isConnected,
                   owner: $publishOwner,
+                  customRepository: $customRepository,
+                  repositoryDescription: $publishDescription,
                   isPrivate: $repositoryPrivate,
                   createdRepositoryVisibility: matchingCreatedRepositoryVisibility,
                   onConnect: { Task { await accountGitHub.connect() } },
@@ -390,7 +295,13 @@ struct RemoteProjectAddSheet: View {
                 EmptyView()
               }
 
-              if let actionError {
+              if screen == .create, publishOnCreate, let gitHubApproval {
+                ProjectGitHubApprovalCard(
+                  approval: gitHubApproval,
+                  owner: publishOwner.trimmingCharacters(in: .whitespacesAndNewlines),
+                  retryTitle: "Create and publish"
+                )
+              } else if let actionError {
                 InlineProjectNotice(message: actionError, tone: .danger)
               }
             }
@@ -398,15 +309,18 @@ struct RemoteProjectAddSheet: View {
             .frame(maxWidth: 640)
             .frame(maxWidth: .infinity)
           }
+          .scrollEdgeEffectStyle(.soft, for: .top)
           .safeAreaInset(edge: .bottom) {
             pinnedBottomAction
           }
         }
       }
+      .adeAtmosphericBackground(.sheet)
       .navigationTitle(title)
       .navigationBarTitleDisplayMode(.inline)
-      .toolbarBackground(.clear, for: .navigationBar)
+      // No bar fill: on the iPhone Duo its edge stops short at the side rail.
       .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+      .modifier(KeepsSheetHeader())
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
           if canGoBack {
@@ -432,6 +346,8 @@ struct RemoteProjectAddSheet: View {
     }
     .task { await account.loadMachines() }
     .task { await accountGitHub.refreshStatus() }
+    // The approval names one owner.
+    .onChange(of: publishOwner) { _, _ in gitHubApproval = nil }
     .onChange(of: accountGitHub.state.login, initial: true) { _, login in
       if !publishEdited || login == nil { publishOnCreate = login != nil }
       publishOwner = login ?? ""
@@ -507,7 +423,7 @@ struct RemoteProjectAddSheet: View {
 
   private var newProjectDoorCard: some View {
     RemoteProjectDoorCard(
-      icon: .glassFolder,
+      icon: .system("plus"),
       title: "New project",
       subtitle: "Start with a name. Publish to GitHub anytime.",
       enabled: governsAccount || !targets.isEmpty
@@ -520,7 +436,7 @@ struct RemoteProjectAddSheet: View {
 
   private var openProjectDoorCard: some View {
     RemoteProjectDoorCard(
-      icon: .layeredGitHub,
+      icon: .system("folder"),
       title: "Open project",
       subtitle: "From GitHub, a computer, or a URL.",
       enabled: true
@@ -664,6 +580,7 @@ struct RemoteProjectAddSheet: View {
 
   private func goBack() {
     actionError = nil
+    gitHubApproval = nil
     switch screen {
     case .chooser, .success:
       break
@@ -695,9 +612,8 @@ struct RemoteProjectAddSheet: View {
   private var matchingCreatedRepositoryVisibility: Bool? {
     guard let created = createdRepository else { return nil }
     let owner = publishOwner.trimmingCharacters(in: .whitespacesAndNewlines)
-    let name = createName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard created.identity.owner.caseInsensitiveCompare(owner) == .orderedSame,
-          created.identity.name.caseInsensitiveCompare(name) == .orderedSame else {
+          created.identity.name.caseInsensitiveCompare(repositoryName) == .orderedSame else {
       return nil
     }
     return created.isPrivate
@@ -714,21 +630,28 @@ struct RemoteProjectAddSheet: View {
       return
     }
     isSubmitting = true
+    gitHubApproval = nil
     defer { isSubmitting = false }
     do {
       let project: AccountProject
       if publishOnCreate {
         let owner = publishOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+        let repository = repositoryName
         if let created = createdRepository,
            created.identity.owner.caseInsensitiveCompare(owner) == .orderedSame,
-           created.identity.name.caseInsensitiveCompare(name) == .orderedSame {
+           created.identity.name.caseInsensitiveCompare(repository) == .orderedSame {
           if created.isPrivate != repositoryPrivate {
             let actualLabel = created.isPrivate ? "private" : "public"
             actionError = "\(created.identity.owner)/\(created.identity.name) was already created on GitHub as \(actualLabel). Keep \(actualLabel) to finish adding it, change visibility on GitHub first, or choose a new name."
             return
           }
         } else {
-          createdRepository = try await GitHubDirectClient.shared.createProjectRepository(owner: owner, name: name, isPrivate: repositoryPrivate)
+          createdRepository = try await GitHubDirectClient.shared.createProjectRepository(
+            owner: owner,
+            name: repository,
+            description: publishDescription,
+            isPrivate: repositoryPrivate
+          )
         }
         guard let created = createdRepository else { return }
         project = try await accountProjects.add(created.identity).project
@@ -738,7 +661,11 @@ struct RemoteProjectAddSheet: View {
       }
       actionError = nil
       finish(ProjectAddOutcome(kind: .added, name: project.name, accountProject: project))
-    } catch { actionError = changeMessage(error) }
+    } catch {
+      // The approval has its own card; its message holds a bare address.
+      gitHubApproval = ProjectGitHubApproval(error)
+      actionError = gitHubApproval == nil ? changeMessage(error) : nil
+    }
   }
 
   private func cloneProject() async {
@@ -879,6 +806,7 @@ struct RemoteProjectSuccessView: View {
   let detail: String?
   let notice: String?
   let canOpen: Bool
+  var openTitle = "Open"
   let onStay: () -> Void
   let onOpen: () -> Void
 
@@ -907,7 +835,7 @@ struct RemoteProjectSuccessView: View {
         Button("Done", action: onStay)
           .buttonStyle(ProjectSecondaryButtonStyle())
         if canOpen {
-          Button("Open", action: onOpen)
+          Button(openTitle, action: onOpen)
             .buttonStyle(ProjectPrimaryButtonStyle())
         }
       }
@@ -919,5 +847,21 @@ struct RemoteProjectSuccessView: View {
       RoundedRectangle(cornerRadius: 16, style: .continuous)
         .stroke(ADEColor.success.opacity(0.38), lineWidth: 1)
     )
+  }
+}
+
+/// Keeps the title and Close in place. Without it, the iPhone Duo hides the bar
+/// for the keyboard and does not show it again when the keyboard closes.
+struct KeepsSheetHeader: ViewModifier {
+  func body(content: Content) -> some View {
+    #if compiler(>=6.4)
+    if #available(iOS 27.0, *) {
+      content.toolbarMinimizationBehavior(.never, for: .navigationBar)
+    } else {
+      content
+    }
+    #else
+    content
+    #endif
   }
 }

@@ -1,4 +1,4 @@
-import { tip } from "./gitProxy";
+import { tip, upstreamUrl } from "./gitProxy";
 import { changeHostedDeletion, createHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
 import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
@@ -10,6 +10,7 @@ import { accountRules, loadAccount, planIdOf, reportCloudFailure, type CloudEnv 
 import { unverifiedLimit } from "../cloud/unverifiedBackstop";
 import { artifacts, artifactsGitHost, deleteRepository, remoteUrl } from "./binding";
 import { GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
+import { publishDirect } from "./publishDirect";
 import { latestMove, publishMove } from "./publishMove";
 import { readHosted } from "./reader";
 import { denied, hostedRow, mintToken } from "./tokens";
@@ -22,7 +23,7 @@ const cap = (plan: string) => GB * (plan === "max" ? 25 : plan === "pro" ? 10 : 
 async function create(request: Request, env: CloudEnv, userId: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
   const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
   const storage = artifacts(env);
-  if (!storage || !env.ARTIFACTS_NAMESPACE || !env.ARTIFACTS_ACCOUNT_ID) return unavailable();
+  if (!storage || !env.ARTIFACTS_NAMESPACE || (!env.ARTIFACTS_ACCOUNT_ID && env.CLOUD_ENVIRONMENT === "production")) return unavailable();
   const requestId = body.requestId;
   if (requestId !== undefined && !validHostedRequestId(requestId)) return fail("bad_request", "Invalid request id.", 400);
   const name = typeof body.name === "string" ? body.name.trim() : "";
@@ -82,9 +83,9 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   const repoKey = "repo:" + artifactsGitHost(env) + "/p/" + slug;
   let created = false, id: string;
   try {
-    await storage.create(slug, { setDefaultBranch: branch });
+    const result = await storage.create(slug, { setDefaultBranch: branch }) as { remote?: string } | undefined;
     created = true;
-    if (body.initialSeed) await seedEmptyBranch(env, slug, branch, now);
+    if (body.initialSeed) await seedEmptyBranch(env, slug, branch, now, result?.remote);
     id = await createHostedProject(env.DB, userId, { host: "daex", stableId: slug, repoKey, name, owner: "p",
       defaultBranch: branch, canonicalRepoKey: null, repoId: null }, env.ARTIFACTS_NAMESPACE, now, requestId ?? null);
   } catch (error) {
@@ -142,6 +143,16 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
     return json({ project: await readProject(env.DB, userId, id), cursor: await readAccountProjectsCursor(env.DB, userId) });
   }
   if (!artifacts(env) || env.ARTIFACTS_NAMESPACE !== row.namespace) return unavailable();
+  if (action === "publish-direct") {
+    if (row.state !== "active" || !await env.DB.prepare(`select 1 from account_projects
+      where user_id = ? and id = ? and host = 'daex' and storage_kind = 'daex' and removed_at is null`).bind(userId, id).first()) {
+      return fail("publish_conflict", "Only active DAEX projects can be published.", 409);
+    }
+    const task = publishDirect(env, request, row, body, waitUntil);
+    // Keep cleanup alive if the browser leaves while the project is frozen.
+    ctx?.waitUntil(task.then(() => {}, () => {}));
+    return task;
+  }
   const response = await readHosted(env, row, action, new URL(request.url).searchParams);
   const usage = meter(env, row, now, false, 0, waitUntil).catch(() => reportCloudFailure(
     "artifacts.meter_failed",
@@ -155,7 +166,7 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
 
 // A new project without a computer can start with one empty commit. Git's
 // object and pack checksums use SHA-1. Only these two tiny objects are local.
-async function seedEmptyBranch(env: CloudEnv, slug: string, branch: string, now: number) {
+async function seedEmptyBranch(env: CloudEnv, slug: string, branch: string, now: number, remote?: string) {
   const repo = await artifacts(env)!.get(slug);
   try {
     const enc = new TextEncoder();
@@ -173,9 +184,9 @@ async function seedEmptyBranch(env: CloudEnv, slug: string, branch: string, now:
       0x90 | (commit.length & 15), commit.length >> 4, ...await deflate(commit), 0x20, ...await deflate(new Uint8Array())]);
     const cmd = "0".repeat(40) + " " + oid + " refs/heads/" + branch + "\0report-status\n";
     const prefix = (cmd.length + 4).toString(16).padStart(4, "0") + cmd + "0000";
-    const url = `https://${env.ARTIFACTS_ACCOUNT_ID}.artifacts.cloudflare.net/git/${env.ARTIFACTS_NAMESPACE}/${slug}.git/git-receive-pack`;
+    const url = await upstreamUrl(env, { namespace: env.ARTIFACTS_NAMESPACE!, slug }, repo, remote) + "git-receive-pack";
     const { plaintext } = await repo.createToken("write", 300);
-    const res = await fetch(url, { method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
+    const res = await fetch(url, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000),
       headers: { authorization: "Bearer " + plaintext, "content-type": "application/x-git-receive-pack-request" },
       body: new Blob([prefix, pack, await hash(pack)]) });
     void res.body?.cancel();

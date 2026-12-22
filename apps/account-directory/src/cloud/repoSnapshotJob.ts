@@ -693,7 +693,7 @@ async function stepPoll(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
     return failSnapshotStep(params.snapshotId, "poll", "snapshot_missing", "Snapshot template disappeared while saving.");
   }
   if (tpl.status === "ready") {
-    await env.DB.prepare(`
+    const saved = await env.DB.prepare(`
       update cloud_repo_snapshots
       set status = 'ready',
           revision = coalesce(?, revision),
@@ -702,8 +702,9 @@ async function stepPoll(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
           build_job_id = null,
           error = null,
           updated_at = ?
-      where id = ? and user_id = ?
-    `).bind(tpl.revision, tpl.snapshotId, tpl.sizeBytes, ctx.now, params.snapshotId, job.user_id).run();
+      where id = ? and user_id = ? and status = 'saving' and build_job_id = ?
+    `).bind(tpl.revision, tpl.snapshotId, tpl.sizeBytes, ctx.now, params.snapshotId, job.user_id, job.job_id).run();
+    if (!saved.meta.changes) return { kind: "end", patch: { state: "done", message: "Snapshot build superseded or deleted." } };
     logCloud("cloud.repo_snapshot_ready", {
       snapshotId: params.snapshotId,
       revision: tpl.revision,

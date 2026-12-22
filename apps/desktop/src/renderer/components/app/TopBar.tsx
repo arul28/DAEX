@@ -1380,7 +1380,7 @@ export function TopBar({
       // The account's name wins; a cleared one is final (the folder's name);
       // this computer's own shows only while the account holds no value.
       const scope = projectRecordScope(group.origin ?? null);
-      const shared = scope ? recordNames.byScope.get(scope) : undefined;
+      const shared = recordNames.byScope.get(group.id) ?? (scope ? recordNames.byScope.get(scope) : undefined);
       if (shared) return shared;
       if (scope && recordNames.cleared.has(scope)) {
         const machine = group.machines.find((entry) => entry.isLocal) ?? group.machines[0];
@@ -1397,10 +1397,15 @@ export function TopBar({
   const recordIconFor = useCallback(
     (group: ProjectTabGroup): string | null => {
       const scope = projectRecordScope(group.origin ?? null);
-      return scope ? recordNames.iconsByScope.get(scope) ?? null : null;
+      return recordNames.iconsByScope.get(group.id) ?? (scope ? recordNames.iconsByScope.get(scope) ?? null : null);
     },
     [recordNames],
   );
+  const iconCleared = useCallback((group: ProjectTabGroup) =>
+    recordNames.clearedIcons.has(group.id) || recordNames.clearedIcons.has(projectRecordScope(group.origin ?? null) ?? ""),
+  [recordNames.clearedIcons]);
+  const iconClearedRef = useRef(iconCleared);
+  iconClearedRef.current = iconCleared;
   const recordIconForRef = useRef(recordIconFor);
   recordIconForRef.current = recordIconFor;
 
@@ -1847,8 +1852,8 @@ export function TopBar({
       // A copy with no stamped origin still names its repository: the group has it.
       gitOriginUrl: stampedOrigin ?? `https://${group.origin}`,
       // The fallback tab keeps the logo the tab showed while its machine is offline.
-      iconDataUrl: tab.iconDataUrl
-        ?? recordIconForRef.current(group)
+      iconDataUrl: iconClearedRef.current(group) ? null : recordIconForRef.current(group)
+        ?? tab.iconDataUrl
         ?? getLastKnownRemoteIcon([projectRecordScope(group.origin ?? null), tab.key]),
     };
   }, []);
@@ -2289,10 +2294,10 @@ export function TopBar({
       hostConnected: liveRemoteBindingKeys.has(tab.key),
       tabIcon: tab.iconDataUrl,
       recordIcon: recordIconFor(group),
-      recordCleared: recordNames.clearedIcons.has(projectRecordScope(group.origin ?? null) ?? ""),
+      recordCleared: iconCleared(group),
       cacheKeys: [projectRecordScope(group.origin ?? null), tab.key],
     }),
-    [hostIconByKey, liveRemoteBindingKeys, recordIconFor, recordNames.clearedIcons],
+    [hostIconByKey, liveRemoteBindingKeys, recordIconFor, iconCleared],
   );
 
   // The strip's repository tabs for tab search and the command palette, in
@@ -3208,6 +3213,7 @@ export function TopBar({
                       isCurrent={isCurrent}
                       animate={isSwitchTarget || isClosingTarget}
                       disabled={isMissing}
+                      iconDataUrlOverride={iconCleared(group) ? null : recordIconFor(group) ?? undefined}
                       onAccentColorChange={handleProjectAccentColorChange}
                     />
                     {isSwitchTarget || isClosingTarget ? (

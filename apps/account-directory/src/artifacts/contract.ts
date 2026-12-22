@@ -1,7 +1,7 @@
 import type { AccountProjectView } from "../accountProjects/contract";
 
 export const HOSTED_PATH = "/account/projects/hosted";
-export const HOSTED_ACTIONS = ["git-token", "hosted-status", "publish/start", "publish/freeze", "publish/switch",
+export const HOSTED_ACTIONS = ["git-token", "hosted-status", "publish-direct", "publish/start", "publish/freeze", "publish/switch",
   "publish/abort", "publish/confirm-computer", "delete-hosted", "restore-hosted", "tree", "file", "commits", "refs"] as const;
 export type HostedAction = typeof HOSTED_ACTIONS[number];
 export type GitScope = "read" | "write";

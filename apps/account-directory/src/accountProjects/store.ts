@@ -3,6 +3,7 @@ import {
   ACCOUNT_PROJECT_MAX_COPIES,
   ACCOUNT_PROJECT_MAX_LIVE,
   ACCOUNT_PROJECT_MAX_ROWS,
+  type AccountProjectMetadata,
   type AccountProjectCopyAddMode,
   type AccountProjectCopyResult,
   type AccountProjectCopyView,
@@ -599,6 +600,30 @@ export async function addProject(
   });
 }
 
+// Both guards run in one D1 transaction. A late detector cannot win over
+// a user choice, even if it started before the user cleared the icon.
+export async function updateProjectMetadata(
+  db: D1Database, userId: string, id: string, patch: AccountProjectMetadata, now: number,
+): Promise<number | null> {
+  const owner = `user_id = ? and id = ? and removed_at is null and merged_into is null
+    and not exists (select 1 from account_erasures where user_id = ?)`;
+  const detected = "iconSource" in patch && patch.iconSource === "detected";
+  const eligible = owner + (detected ? " and icon_source is null" : "");
+  const fields = "displayName" in patch
+    ? "display_name = ?, display_name_updated_at = max(?, coalesce(display_name_updated_at, 0) + 1)"
+    : "icon_source = ?, icon_data_url = ?, icon_updated_at = max(?, coalesce(icon_updated_at, 0) + 1)";
+  const values = "displayName" in patch ? [patch.displayName] : [patch.iconSource, patch.iconDataUrl ?? null];
+  const [, , state] = await db.batch([
+    db.prepare(`update account_project_state set seq = seq + 1, updated_at = ?
+      where user_id = ? and exists (select 1 from account_projects where ${eligible})`)
+      .bind(now, userId, userId, id, userId),
+    db.prepare(`update account_projects set ${fields}, updated_at = ?, change_seq = ${ACCOUNT_SEQ} where ${eligible}`)
+      .bind(...values, now, now, userId, userId, id, userId),
+    db.prepare(`select ${ACCOUNT_SEQ} as cursor from account_projects where ${owner}`).bind(userId, userId, id, userId),
+  ]);
+  return (state.results[0] as { cursor: number } | undefined)?.cursor ?? null;
+}
+
 export async function removeProject(
   db: D1Database,
   userId: string,
@@ -720,7 +745,25 @@ function copyView(row: CopyRow): AccountProjectCopyView {
   };
 }
 
-function projectView(row: ProjectRow, aliases: string[], copies: AccountProjectCopyView[]): AccountProjectView {
+// Keep image bytes out of identity/copy planning snapshots and tombstones.
+const VIEW_COLUMNS = PROJECT_COLUMNS + `, display_name, display_name_updated_at, icon_source, icon_updated_at,
+  case when removed_at is null then icon_data_url end as icon_data_url,
+  case when host = 'github.com' and repo_key <> lower('repo:github.com/' || owner || '/' || name) then (
+    select target_name from daex_hosted_repo_publish_moves m where m.project_id = account_projects.id
+      and m.user_id = account_projects.user_id and m.state = 'switched' and m.move_id like 'direct:%'
+      and account_projects.repo_key = lower('repo:github.com/' || m.target_owner || '/' || m.target_name)
+    limit 1
+  ) end as published_name`;
+type ViewRow = ProjectRow & {
+  published_name: string | null;
+  display_name: string | null;
+  display_name_updated_at: number | null;
+  icon_source: AccountProjectView["iconSource"];
+  icon_data_url: string | null;
+  icon_updated_at: number | null;
+};
+
+function projectView(row: ViewRow, aliases: string[], copies: AccountProjectCopyView[]): AccountProjectView {
   return {
     id: row.id,
     host: row.host,
@@ -729,7 +772,14 @@ function projectView(row: ProjectRow, aliases: string[], copies: AccountProjectC
     storageKind: row.storage_kind,
     repoKey: row.repo_key,
     owner: row.owner,
-    name: row.name,
+    // A direct publish retains the original name in storage. Clients use
+    // the GitHub slug for API calls and displayName for the project label.
+    name: row.published_name ?? row.name,
+    displayName: row.display_name,
+    displayNameUpdatedAt: row.display_name_updated_at,
+    iconSource: row.icon_source,
+    iconDataUrl: row.icon_data_url,
+    iconUpdatedAt: row.icon_updated_at,
     defaultBranch: row.default_branch,
     addedAt: row.added_at,
     removedAt: row.removed_at,
@@ -758,7 +808,7 @@ export async function listProjects(
   const reset = since == null || since < floor || since > seq;
   const after = reset ? -1 : since;
   const [projects, aliases, copies, current] = await db.batch([
-    db.prepare(`select ${PROJECT_COLUMNS} from account_projects where user_id = ? and change_seq > ? and (visibility_min_client = 'legacy' or ?) order by change_seq, id`)
+    db.prepare(`select ${VIEW_COLUMNS} from account_projects where user_id = ? and change_seq > ? and (visibility_min_client = 'legacy' or ?) order by change_seq, id`)
       .bind(userId, after, Number(hosted)),
     db.prepare(`
       select a.repo_key, a.project_id, a.created_at from account_project_aliases a
@@ -789,14 +839,14 @@ export async function listProjects(
   return {
     cursor,
     reset,
-    projects: ((projects?.results ?? []) as ProjectRow[]).map((row) =>
+    projects: ((projects?.results ?? []) as ViewRow[]).map((row) =>
       projectView(row, aliasesByProject.get(row.id) ?? [], copiesByProject.get(row.id) ?? [])),
   };
 }
 
 export async function readProject(db: D1Database, userId: string, projectId: string): Promise<AccountProjectView | null> {
   const [project, aliases, copies] = await db.batch([
-    db.prepare(`select ${PROJECT_COLUMNS} from account_projects where user_id = ? and id = ?`).bind(userId, projectId),
+    db.prepare(`select ${VIEW_COLUMNS} from account_projects where user_id = ? and id = ?`).bind(userId, projectId),
     db.prepare("select repo_key, project_id, created_at, pinned from account_project_aliases where user_id = ? and project_id = ?")
       .bind(userId, projectId),
     db.prepare(`
@@ -805,7 +855,7 @@ export async function readProject(db: D1Database, userId: string, projectId: str
        where c.user_id = ? and c.project_id = ?
     `).bind(userId, projectId),
   ]);
-  const row = (project?.results?.[0] ?? null) as ProjectRow | null;
+  const row = (project?.results?.[0] ?? null) as ViewRow | null;
   if (!row) return null;
   return projectView(
     row,
@@ -928,7 +978,7 @@ export async function changeHostedDeletion(db: D1Database, userId: string, id: s
 }
 
 export async function switchHostedProjectToGithub(db: D1Database, userId: string, id: string, moveId: string,
-  target: { owner: string; name: string; repoId: number; refs: string }, now: number, deadline: number) {
+  target: { owner: string; name: string; repoId: number; refs: string; direct?: boolean }, now: number, deadline: number) {
   return withRetry(async () => {
     const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
     const project = plan.snapshot.projects.get(id);
@@ -938,6 +988,7 @@ export async function switchHostedProjectToGithub(db: D1Database, userId: string
         .bind(userId, id, moveId, target.repoId).first();
     }
     if (!project || !["local", "daex"].includes(project.host)) return false;
+    if (target.direct && (project.storage_kind !== "daex" || project.removed_at != null)) return false;
     const key = `repo:github.com/${target.owner}/${target.name}`.toLowerCase();
     const previous = plan.snapshot.aliases.get(project.repo_key);
     if (!previous) return false;
@@ -948,8 +999,9 @@ export async function switchHostedProjectToGithub(db: D1Database, userId: string
       db.prepare(`update daex_hosted_repo_publish_moves set state = 'switched', target_github_repo_id = ?,
         verified_refs_json = ?, switched_at = ?, updated_at = ?
         where user_id = ? and project_id = ? and move_id = ? and state = 'frozen' and frozen_at > ?
-        and not exists (select 1 from account_erasures where user_id = ?)`)
-        .bind(target.repoId, target.refs, now, now, userId, id, moveId, now - 900_000, userId),
+        and not exists (select 1 from account_erasures where user_id = ?)
+        and not exists (select 1 from cloud_blocks where user_id = ?)`)
+        .bind(target.repoId, target.refs, now, now, userId, id, moveId, now - 900_000, userId, userId),
       requireChange(plan),
     );
     if (project.host === "daex") plan.statements.push(
@@ -958,12 +1010,18 @@ export async function switchHostedProjectToGithub(db: D1Database, userId: string
         and state = 'frozen_for_publish' and hard_locked_at is null`)
         .bind(now, target.repoId, key, deadline, now, userId, id),
       requireChange(plan),
+      // Never boot a pre-publish checkout under either address. The snapshot sweep
+      // cancels builds and removes provider templates after this transaction commits.
+      db.prepare(`update cloud_repo_snapshots set status = 'deleting', updated_at = ?
+        where user_id = ? and repo_key in (?, ?)`)
+        .bind(now, userId, project.repo_key.slice("repo:".length), key.slice("repo:".length)),
     );
     plan.statements.push(
       db.prepare("update account_project_aliases set pinned = 1 where user_id = ? and repo_key = ?").bind(userId, project.repo_key),
-      db.prepare(`update account_projects set host = 'github.com', repo_id = ?, stable_id = ?, repo_key = ?, owner = ?, name = ?,
+      db.prepare(`update account_projects set display_name = case when display_name_updated_at is null then name else display_name end,
+        host = 'github.com', repo_id = ?, stable_id = ?, repo_key = ?, owner = ?, name = ?,
         storage_kind = 'github', visibility_min_client = 'legacy', updated_at = ? where user_id = ? and id = ?`)
-        .bind(target.repoId, String(target.repoId), key, target.owner, target.name, now, userId, id),
+        .bind(target.repoId, String(target.repoId), key, target.owner, target.direct ? project.name : target.name, now, userId, id),
     );
     project.repo_key = key;
     plan.setAlias(key, project);

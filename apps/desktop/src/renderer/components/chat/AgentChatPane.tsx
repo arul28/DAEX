@@ -615,7 +615,7 @@ import { useDraftLaneStart } from "./useDraftLaneStart";
 import { peekNewLaneDefaultsCached, useNewLaneDefaults } from "../../lib/newLaneDefaultsCache";
 import { describeAutoCreateStart } from "../lanes/laneStartOptions";
 import { autoLaneMachine, originUrlForBinding } from "../lanes/laneMachines";
-import { draftCloneRowTargetId, useDraftMachineSetup } from "./useDraftMachineSetup";
+import { draftCloneRowTargetId, useDraftCopyPick, useDraftMachineSetup, type DraftCopyAnswer, type DraftCopyStart } from "./useDraftMachineSetup";
 import { ADE_CLOUD_MACHINE_ID, useAdeCloudComposer, useAdeCloudDraft, type AdeCloudSend } from "./useAdeCloudDraft";
 import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { WebCloudSetupCards } from "./launch/WebCloudSetupCards";
@@ -757,6 +757,7 @@ import {
 } from "./remoteChatOpenBundle";
 import {
   buildOptimisticChatLaunchSnapshot,
+  type ChatLaunchCopyFirst,
   chatLaunchStore,
   getChatLaunchLocalRecord,
   getChatLaunchOriginClientId,
@@ -765,7 +766,7 @@ import {
   useChatLaunchSelector,
   type ChatLaunchCliParams,
 } from "../../state/chatLaunchStore";
-import { queueChatLaunchMessage, startChatLaunch } from "./launch/chatLaunchActions";
+import { firstCopyStage, queueChatLaunchMessage, remoteCopyBinding, startChatLaunch } from "./launch/chatLaunchActions";
 import { recordNudgeMessageSent, recordStarPillError, recordStarPillTurnCompleted } from "../../lib/nudgePillActivity";
 import { noteChatSendForSuggestions } from "../app/suggestions/chatSendSignals";
 import {
@@ -893,8 +894,8 @@ import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 // Card answer timing breadcrumbs (click → closed → host accepted → first provider event) go to the debug log.
 setCardAnswerTimingLog(logRendererDebugEvent);
 
-const CloneToMachineDialog = lazy(() =>
-  import("../projects/CloneToMachineDialog").then((m) => ({ default: m.CloneToMachineDialog })),
+const CopyDestinationDialog = lazy(() =>
+  import("../projects/CloneToMachineDialog").then((m) => ({ default: m.CopyDestinationDialog })),
 );
 
 /** The reason after a label such as "Delete failed:" when the error says nothing a person can use. */
@@ -6357,6 +6358,12 @@ function AgentChatPaneContent({
   const [adeCloudLaneId, setAdeCloudLaneId] = useState<string | null>(null);
   /** The effective mode (pick and access), written where `adeCloudMode` is derived. */
   const adeCloudModeRef = useRef(false);
+  /** The picked computer that needs a copy of the project first, with its answer to "where does it go". */
+  const draftCopyTargetRef = useRef<{ targetId: string; offline: boolean; resolve: () => Promise<DraftCopyAnswer> } | null>(null);
+  /** The question a send asks before it copies the project there: which folder, and yes. Its yes sends the same draft again. */
+  const [draftCopyConfirm, setDraftCopyConfirm] = useState<{ targetId: string; kind: DraftLaunchKind; mode: DraftLaunchMode } | null>(null);
+  /** The computer whose copy the person just confirmed, for the one send that follows. */
+  const draftCopyConfirmedRef = useRef<string | null>(null);
   const launchRunsOnAdeCloudRef = useRef(false);
   const adeCloudLaneIdRef = useRef(adeCloudLaneId);
   adeCloudLaneIdRef.current = adeCloudLaneId;
@@ -18035,24 +18042,41 @@ function AgentChatPaneContent({
     } | null = null,
     /** Send-time mark: a foreground CLI opens its tab only if it still holds. */
     newDraftMarkAtSend?: NewDraftRequestMark,
+    /**
+     * The picked computer has no copy of the project: this window copies it
+     * there first, as the card's first step, then starts the lane on it.
+     * `launchBinding` is the tab's project meanwhile.
+     */
+    copyFirst: {
+      start: DraftCopyStart;
+      /** Saves the draft's files on that computer once it has the project; throws when it can't. */
+      stageFiles: (snapshot: DraftLaunchSnapshot, binding: OpenProjectBinding, machineName: string) => Promise<DraftLaunchSnapshot>;
+    } | null = null,
   ): boolean => {
-    const prepared = prepareDraftLaunch(snapshot);
-    let cli: ChatLaunchCliParams | null = null;
-    let chat: ChatLaunchChatArgs | undefined;
-    let provider: string | null = null;
-    try {
+    const buildRun = (prepared: PreparedDraftLaunch): {
+      cli: ChatLaunchCliParams | null;
+      chat?: ChatLaunchChatArgs;
+      provider: string | null;
+    } => {
       if (kind === "cli") {
         if (!onLaunchCliSession) throw new Error("CLI sessions are not available from this surface.");
-        cli = buildDraftCliLaunchParams(prepared);
-        provider = cli.profile;
-      } else {
-        const built = buildDraftChatLaunch(prepared);
-        provider = built.provider;
-        chat = {
+        const cli = buildDraftCliLaunchParams(prepared);
+        return { cli, provider: cli.profile };
+      }
+      const built = buildDraftChatLaunch(prepared);
+      return {
+        cli: null,
+        provider: built.provider,
+        chat: {
           create: built.createArgs,
           message: buildDraftChatMessageArgs(prepared, built.provider, prepared.interactionMode),
-        };
-      }
+        },
+      };
+    };
+    const prepared = prepareDraftLaunch(snapshot);
+    let run: ReturnType<typeof buildRun>;
+    try {
+      run = buildRun(prepared);
     } catch (buildError) {
       setError(errorMessage(buildError));
       return false;
@@ -18070,19 +18094,21 @@ function AgentChatPaneContent({
     const laneConfig: ChatLaunchLaneConfig | null = existingLane
       ? { mode: "existing", branchRef: existingLane.branchRef }
       : configuredLane ? chatLaunchLaneConfigFromDraft(configuredLane) : null;
-    const args = buildNewLaneLaunchArgs({
+    const { cli } = run;
+    const buildArgs = (ready: PreparedDraftLaunch, built: ReturnType<typeof buildRun>) => buildNewLaneLaunchArgs({
       kind,
       mode,
       launchId,
       laneId: newLaneId,
       laneName,
-      prepared,
-      provider,
-      cliTitle: cli?.title ?? null,
-      chat,
+      prepared: ready,
+      provider: built.provider,
+      cliTitle: built.cli?.title ?? null,
+      chat: built.chat,
       ...(laneConfig ? { laneConfig } : {}),
       originClientId: getChatLaunchOriginClientId(),
     });
+    const args = buildArgs(prepared, run);
     // Predict the stages the host will report so the card has its shape from
     // the first frame. Only `fetch` depends on the start: a lane that starts
     // on the remote fetches first. Unread defaults assume the built-in default
@@ -18121,16 +18147,38 @@ function AgentChatPaneContent({
         }
       });
     } else {
+      let copyRecord: ChatLaunchCopyFirst | null = null;
+      if (copyFirst) {
+        const { start, stageFiles } = copyFirst;
+        const { connection, originUrl, ...copy } = start;
+        copyRecord = {
+          ...copy,
+          finish: async (target) => {
+            if (target.kind !== "remote") throw new Error("The copy is not on the selected computer.");
+            const binding = remoteCopyBinding(connection.target, target, originUrl);
+            const staged = await stageFiles(snapshot, binding, start.job.machine.name);
+            if (staged === snapshot) return { binding, args, cli };
+            const ready = prepareDraftLaunch(staged);
+            const rebuilt = buildRun(ready);
+            return { binding, args: buildArgs(ready, rebuilt), cli: rebuilt.cli };
+          },
+        };
+      }
       registerChatLaunchLocalRecord(launchId, {
         args,
         pin: launchBinding,
         draftSnapshot: snapshot,
         cli,
+        ...(copyRecord ? { copyFirst: copyRecord } : {}),
         ...(newDraftMarkAtSend ? { newDraftMarkAtSend } : {}),
       });
       insertOptimisticChatLaunch(
         launchBinding,
-        buildOptimisticChatLaunchSnapshot({ launch: { ...args, laneId: newLaneId, laneName }, includeFetch }),
+        buildOptimisticChatLaunchSnapshot({
+          launch: { ...args, laneId: newLaneId, laneName },
+          includeFetch,
+          ...(copyRecord ? { priorStages: [firstCopyStage(copyRecord)] } : {}),
+        }),
       );
     }
     clearPromptSuggestionForSession(selectedSessionId);
@@ -18156,10 +18204,19 @@ function AgentChatPaneContent({
         sessionId: launchId,
         draftKind: "chat",
         launchPending: true,
-        ...(cloud ? { pinFromCloudLaunch: true } : { pin: launchBinding }),
+        // A copy to another computer has no pin until the project is there either.
+        ...(cloud || copyFirst ? { pinFromCloudLaunch: true } : { pin: launchBinding }),
       });
     }
     if (cloud) return true;
+    if (copyFirst) {
+      void startChatLaunch(launchId).then((outcome) => {
+        if (outcome !== "started") return;
+        sentPromptHistory.record(snapshot.text);
+        clearSentAttachmentOriginals(snapshot.attachmentDraftIds ?? [], attachmentDraftIdsRef.current);
+      });
+      return true;
+    }
     // A runtime that predates brain-owned launches rejects the action; that one
     // launch then drops its card/row and runs the renderer-owned chain, which
     // consumes this recipe so it still builds the lane the user configured.
@@ -18253,7 +18310,9 @@ function AgentChatPaneContent({
     // A chat or a CLI session: a draft ADE Cloud can't run never falls through
     // to another machine (`cloudSend.notice` below keeps Send off).
     const cloudSend = adeCloudModeRef.current ? adeCloudSendRef.current : null;
-    if (!cloudSend && draftMachineUnavailableRef.current) {
+    // A picked computer with no copy of the project yet: the tab's machine and its lanes do not apply.
+    const copyTarget = cloudSend ? null : draftCopyTargetRef.current;
+    if (!cloudSend && !copyTarget && draftMachineUnavailableRef.current) {
       setError({
         message: draftCloudRecoveryAvailableRef.current
           ? `The selected machine is not currently available. Choose ${BRAND.CLOUD_NAME} to run it there.`
@@ -18262,14 +18321,14 @@ function AgentChatPaneContent({
       });
       return;
     }
-    const draftLaneCatalogLoadingMessage = cloudSend ? null : draftLaneCatalogLoadingMessageRef.current;
+    const draftLaneCatalogLoadingMessage = cloudSend || copyTarget ? null : draftLaneCatalogLoadingMessageRef.current;
     if (draftLaneCatalogLoadingMessage) {
       setError({ message: draftLaneCatalogLoadingMessage, kind: "status" });
       return;
     }
     if (kind === "chat" && (selectedSessionId || workDraftKind !== "chat")) return;
     if (kind === "cli" && (!isWorkCliLaunchDraft || !onLaunchCliSession)) return;
-    if (kind === "cli" && draftLaunchTargetIsAutoCreate) {
+    if (kind === "cli" && (draftLaunchTargetIsAutoCreate || copyTarget)) {
       const originClientId = getChatLaunchOriginClientId();
       const cliLaunchInFlight = Object.values(chatLaunchStore.getState().entries).some((entry) => {
         const snapshot = entry.snapshot;
@@ -18313,6 +18372,13 @@ function AgentChatPaneContent({
         : "Add a message before sending.", kind: "hint" });
       return;
     }
+    // A copy to another computer is asked first, so nobody misses where it goes.
+    const copyConfirmed = draftCopyConfirmedRef.current;
+    draftCopyConfirmedRef.current = null;
+    if (copyTarget && !copyTarget.offline && copyConfirmed !== copyTarget.targetId) {
+      setDraftCopyConfirm({ targetId: copyTarget.targetId, kind, mode });
+      return;
+    }
     // Taken at Send, before any await: a new draft asked for after this
     // keeps the screen (`launchMayOpenItsSession`), and attachment staging uses
     // the owner captured with `snapshot` even if the user switches drafts mid-wake.
@@ -18327,35 +18393,41 @@ function AgentChatPaneContent({
     // every file.
     // Stages device-held (`ade-held:`) and cross-machine attachments onto `pin`
     // before sending to a real target machine (local, paired, or existing cloud lane).
-    const stageDraftAttachmentsForPin = async (
+    const stageDraftAttachments = async (
       currentSnapshot: DraftLaunchSnapshot,
       pin: OpenProjectBinding | null,
       machineName: string | null | undefined,
       fallbackAttachmentOwner: OpenProjectBinding | null,
-    ): Promise<DraftLaunchSnapshot | null> => {
+    ): Promise<DraftLaunchSnapshot> => {
       if (!currentSnapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
         return currentSnapshot;
       }
+      const deviceHeld = await prepareDeviceHeldForSend({
+        api: agentChatApiRef.current,
+        sessionId: null,
+        pin,
+        attachments: currentSnapshot.attachments,
+        carriesComments: false,
+        machineRests: false,
+        machineName,
+        copySavedElsewhere: true,
+        fallbackAttachmentOwner,
+      });
+      const stagedHeldAttachmentPaths = deviceHeld.stagedHeldPaths.length > 0
+        ? [...(currentSnapshot.stagedHeldAttachmentPaths ?? []), ...deviceHeld.stagedHeldPaths]
+        : currentSnapshot.stagedHeldAttachmentPaths;
+      return {
+        ...currentSnapshot,
+        attachments: deviceHeld.attachments,
+        ...(stagedHeldAttachmentPaths ? { stagedHeldAttachmentPaths } : {}),
+      };
+    };
+    // The same, with a failure shown in the composer and null for the caller.
+    const stageDraftAttachmentsForPin = async (
+      ...stageArgs: Parameters<typeof stageDraftAttachments>
+    ): Promise<DraftLaunchSnapshot | null> => {
       try {
-        const deviceHeld = await prepareDeviceHeldForSend({
-          api: agentChatApiRef.current,
-          sessionId: null,
-          pin,
-          attachments: currentSnapshot.attachments,
-          carriesComments: false,
-          machineRests: false,
-          machineName,
-          copySavedElsewhere: true,
-          fallbackAttachmentOwner,
-        });
-        const stagedHeldAttachmentPaths = deviceHeld.stagedHeldPaths.length > 0
-          ? [...(currentSnapshot.stagedHeldAttachmentPaths ?? []), ...deviceHeld.stagedHeldPaths]
-          : currentSnapshot.stagedHeldAttachmentPaths;
-        return {
-          ...currentSnapshot,
-          attachments: deviceHeld.attachments,
-          ...(stagedHeldAttachmentPaths ? { stagedHeldAttachmentPaths } : {}),
-        };
+        return await stageDraftAttachments(...stageArgs);
       } catch (heldError) {
         setError({ message: heldError instanceof Error ? heldError.message : String(heldError), kind: "failure" });
         return null;
@@ -18379,6 +18451,54 @@ function AgentChatPaneContent({
       });
       if (!confirmed) return;
       snapshot = confirmed;
+    }
+    if (copyTarget) {
+      // The project is copied by the launch itself, so only where it goes is settled here.
+      const copyRequestKey = `copy:${copyTarget.targetId}:${draftLaunchRequestKey({ kind, mode, autoCreate: true, snapshot })}`;
+      if (draftLaunchInFlightKeysRef.current.has(copyRequestKey)) return;
+      draftLaunchInFlightKeysRef.current.add(copyRequestKey);
+      const releaseCopyRequest = () => draftLaunchInFlightKeysRef.current.delete(copyRequestKey);
+      try {
+        const tabBinding = useAppStore.getState().projectBinding;
+        if (!tabBinding) {
+          setError({ message: "Open the project again, then send.", kind: "status" });
+          return;
+        }
+        const answer = await copyTarget.resolve();
+        if (!paneMountedRef.current) return;
+        if (draftCopyTargetRef.current?.targetId !== copyTarget.targetId) {
+          setError({ message: "The computer changed. Send again.", kind: "hint" });
+          return;
+        }
+        if (answer.kind === "choose") {
+          setDraftCopyConfirm({ targetId: copyTarget.targetId, kind, mode });
+          return;
+        }
+        if (answer.kind === "blocked") {
+          setError({ message: answer.reason, kind: "status" });
+          return;
+        }
+        await ensureHarnessPresetOnBrain(draftLaunchBrainRef.current.presetId, { targetsAnotherMachine: true });
+        void copyPromptForLaunch(snapshot.text);
+        launchDraftIntoNewLane(
+          kind,
+          mode,
+          snapshot,
+          tabBinding,
+          draftNewLaneConfig,
+          () => undefined,
+          null,
+          newDraftMarkAtSend,
+          {
+            start: answer.copy,
+            stageFiles: (current, binding, machineName) => stageDraftAttachments(current, binding, machineName, attachmentOwnerAtSend),
+          },
+        );
+      } finally {
+        // The short hold absorbs a second press before the cleared composer renders.
+        window.setTimeout(releaseCopyRequest, 400);
+      }
+      return;
     }
     // A new DAEX Cloud lane launch uploads files straight from main (`cloudLaunchFileCopies`).
     if (!cloudSend) {
@@ -23131,7 +23251,7 @@ function AgentChatPaneContent({
     executionLanes: draftExecutionLanes,
     executionBinding: draftExecutionBinding,
     selectedMachine: selectedDraftMachine,
-    machineUnavailable: draftMachineUnavailable,
+    machineUnavailable: routedDraftMachineUnavailable,
     handleMachineChange: handleDraftMachineChange,
     handleLaneSelectionChange: handleDraftLaneSelectionChange,
   } = useDraftMachineRouting({
@@ -23152,6 +23272,10 @@ function AgentChatPaneContent({
     setError,
   });
   refreshDraftMachineProjectsRef.current = refreshDraftMachineProjects;
+  // A picked computer that gets its copy with the send stands in for the tab's machine.
+  const { pick: draftCopyPick, setPick: setDraftCopyPick } = useDraftCopyPick(workDraftProjectStateKey ?? "");
+  const draftCopyPicked = draftCopyPick != null && !parallelChatMode;
+  const draftMachineUnavailable = routedDraftMachineUnavailable && !draftCopyPicked;
   // The copy the draft starts on, for "Start on"'s last-used machine.
   const draftStartedOnCopy = draftStartOnChoices.find(
     (choice): choice is Extract<StartOnChoice, { kind: "copy" }> =>
@@ -23175,6 +23299,7 @@ function AgentChatPaneContent({
   // A tab on ADE Cloud has no machine of its own: a draft there runs on
   // ADE Cloud unless the person picked a computer or another cloud.
   const adeCloudTabDraft = isAdeCloudBinding(projectBinding)
+    && !draftCopyPicked
     && selectedDraftMachineId === ADE_CLOUD_MACHINE_ID
     && !cursorCloudMode
     && !devinCloudMode;
@@ -23186,6 +23311,7 @@ function AgentChatPaneContent({
   const adeCloudStartOnDraft = draftStartOnChoice?.kind !== "copy"
     && draftStartOnChoices.some((choice) => choice.kind === "cloud" && choice.available)
     && tabCopyPin == null
+    && !draftCopyPicked
     && !isAdeCloudBinding(projectBinding)
     && !draftTabMachineReconnecting
     && selectedDraftMachineId === boundLaneMachineId
@@ -23376,13 +23502,15 @@ function AgentChatPaneContent({
     // A recipe with only a start picked (the capsule's start menu) keeps the
     // row's name; its note says where this draft's lane starts instead.
     const configuredName = laneRecipeName(draftNewLaneConfig);
-    return scoped.map((lane) => {
+    // A computer that gets its copy with the send has no lanes yet: only a new one.
+    const offered = draftCopyPicked ? draftLaneSelectorLanes.filter((lane) => isAutoCreateLaneOptionId(lane.id)) : scoped;
+    return offered.map((lane) => {
       if (!isAutoCreateLaneOptionId(lane.id)) return lane;
       if (configuredName) return { ...lane, name: configuredName, detail: "New" };
       const named = draftShelfCloudFilter ? { ...lane, name: "New cloud lane" } : lane;
       return draftLaneStartOverrideDetail ? { ...named, detail: draftLaneStartOverrideDetail } : named;
     });
-  }, [draftLaneSelectorLanes, draftLaneStartOverrideDetail, draftNewLaneConfig, draftShelfCloudFilter, laneCloudById]);
+  }, [draftCopyPicked, draftLaneSelectorLanes, draftLaneStartOverrideDetail, draftNewLaneConfig, draftShelfCloudFilter, laneCloudById]);
   const draftShelfLaneValue = draftLaunchTargetIsAutoCreate
     ? AUTO_CREATE_LANE_OPTION.id
     : (laneId ?? "");
@@ -23471,29 +23599,28 @@ function AgentChatPaneContent({
     handleDraftMachineChange(machineId);
   }, [handleDraftMachineChange, keepLaneOnMachine]);
   // Machines one step away: a connected own machine without this repository
-  // (clone it there).
+  // (the send copies it there first).
   const draftMachineSetup = useDraftMachineSetup({
-    enabled: showDraftLaunchControls,
+    enabled: showDraftLaunchControls && !parallelChatMode,
+    pick: draftCopyPick,
+    setPick: setDraftCopyPick,
     originUrl: originUrlForBinding(projectBinding),
     cloneCandidates: draftCloneMachineOptions,
     selectableMachineIds: laneMachineOptionIds,
     connections: draftConnections,
     onMachineReady: selectReadyMachine,
-    onNotice: setError,
   });
   const {
     rows: draftSetupMachineRows,
     owns: draftSetupOwnsRow,
     choose: chooseDraftSetupRow,
-    abandon: abandonDraftMachineSetup,
-    busyRowId: draftSetupBusyRowId,
+    clear: clearDraftCopyPick,
+    destination: draftCopyDestination,
+    resolveForSend: resolveDraftCopy,
   } = draftMachineSetup;
-  // A machine with no copy yet: its clone dialog, and "Clone & send" sends
-  // the draft once the clone lands and the machine is the pick.
-  const draftCloneDialog = draftMachineSetup.cloneDialog;
-  const takeDraftSendAfter = draftMachineSetup.takeSendAfter;
-  // Read when the dialog opens (the open re-renders the pane); no subscription per keystroke.
-  const draftCloneSends = draftCloneDialog != null && draftStore.get().trim().length > 0;
+  draftCopyTargetRef.current = draftCopyDestination
+    ? { targetId: draftCopyDestination.machine.targetId, offline: draftCopyDestination.offline, resolve: resolveDraftCopy }
+    : null;
   /**
    * Why the ADE Cloud entry can't be picked now, or null. Parallel models
    * start several lanes on this computer. A chat and a CLI session both run there.
@@ -23674,8 +23801,8 @@ function AgentChatPaneContent({
     const machine = autoLaneMachine(placedDraftMachines);
     return machine ? { machineId: machine.id, summary: autoPickSummary(machine) } : null;
   }, [placedDraftMachines]);
-  const draftShelfMachineValue = draftSetupBusyRowId
-    ? draftSetupBusyRowId
+  const draftShelfMachineValue = draftCopyDestination
+    ? draftCopyDestination.rowId
     : adeCloudMode
       ? ADE_CLOUD_MACHINE_ID
       : cursorCloudMode
@@ -23731,10 +23858,21 @@ function AgentChatPaneContent({
   });
   const handleDraftShelfMachineChange = useCallback((nextMachineId: string) => {
     cancelWorkDraftLaneRequest(workDraftProjectStateKey);
+    if (draftSetupOwnsRow(nextMachineId)) {
+      // Only selects the machine: the send copies the project there first.
+      if (!chooseDraftSetupRow(nextMachineId)) return;
+      markDraftCloudChosen();
+      setError(null);
+      setAdeCloudPicked(false);
+      setAdeCloudLaneId(null);
+      setCursorCloudMode(false);
+      setDevinCloudMode(false);
+      // It has no lanes yet, so the draft goes to a new one.
+      handleDraftLaneSelectionChange(AUTO_CREATE_LANE_OPTION.id);
+      return;
+    }
     markDraftCloudChosen();
-    // A setup row starts its own attempt; any other pick ends the last one,
-    // so a clone or wake that finishes later can't replace this choice.
-    if (!draftSetupOwnsRow(nextMachineId)) abandonDraftMachineSetup();
+    clearDraftCopyPick();
     if (nextMachineId === ADE_CLOUD_MACHINE_ID) {
       // The machine routing keeps the tab's machine; ADE Cloud lanes are
       // picked in the lane list beside it.
@@ -23746,13 +23884,6 @@ function AgentChatPaneContent({
     }
     setAdeCloudPicked(false);
     setAdeCloudLaneId(null);
-    if (draftSetupOwnsRow(nextMachineId)) {
-      // Waking, cloning, then selecting; the chat keeps its machine until then.
-      setCursorCloudMode(false);
-      setDevinCloudMode(false);
-      chooseDraftSetupRow(nextMachineId);
-      return;
-    }
     if (nextMachineId === CURSOR_CLOUD_MACHINE_ID) {
       setError(null);
       setDevinCloudMode(false);
@@ -23771,16 +23902,17 @@ function AgentChatPaneContent({
     setDevinCloudMode(false);
     keepLaneOnMachine(null);
     handleDraftMachineChange(nextMachineId);
-  }, [abandonDraftMachineSetup, chooseDraftSetupRow, draftSetupOwnsRow, handleDraftMachineChange, keepLaneOnMachine, markDraftCloudChosen, setCursorCloudMode, workDraftProjectStateKey]);
+  }, [chooseDraftSetupRow, clearDraftCopyPick, draftSetupOwnsRow, handleDraftLaneSelectionChange, handleDraftMachineChange, keepLaneOnMachine, markDraftCloudChosen, setCursorCloudMode, workDraftProjectStateKey]);
   const useThisComputerForDraft = useCallback(() => {
     markDraftCloudChosen();
+    clearDraftCopyPick();
     setCursorCloudMode(false);
     setDevinCloudMode(false);
     setAdeCloudPicked(false);
     setAdeCloudLaneId(null);
     handleDraftMachineChange(THIS_MACHINE_ID);
     setError(null);
-  }, [handleDraftMachineChange, markDraftCloudChosen, setCursorCloudMode, setError]);
+  }, [clearDraftCopyPick, handleDraftMachineChange, markDraftCloudChosen, setCursorCloudMode, setError]);
   // The picked machine is gone: ADE Cloud takes the draft (a new lane there).
   const useAdeCloudForDraft = useCallback(() => {
     handleDraftShelfMachineChange(ADE_CLOUD_MACHINE_ID);
@@ -24192,7 +24324,7 @@ function AgentChatPaneContent({
   launchRunsOnAdeCloudRef.current = launchRunsOnAdeCloud;
   const holdCloudFilesOnDevice = (!selectedSessionId && adeCloudMode) || launchRunsOnAdeCloud;
   const draftSkipsLocalSignIn = launchRunsOnAdeCloud
-    || (!selectedSessionId && (adeCloudMode || cursorCloudMode || devinCloudMode || isWorkCliLaunchDraft));
+    || (!selectedSessionId && (adeCloudMode || cursorCloudMode || devinCloudMode || draftCopyPicked || isWorkCliLaunchDraft));
   // An open Cursor Cloud or Devin chat runs in its cloud too: this computer's
   // missing login does not hold it off (a failed turn still shows its card).
   const sessionRunsInACloud = Boolean(selectedSessionId) && composerCloudRuntime === "cloud";
@@ -24301,8 +24433,9 @@ function AgentChatPaneContent({
    * Send stays off while the picked model's provider has no login on the
    * chat's computer: the same "no-login" need that shows the strip or card.
    * A turn that failed on its sign-in keeps its own flow (card, resend after
-   * sign-in) and does not turn Send off. A cloud or CLI draft has no need at
-   * all (`draftSkipsLocalSignIn`).
+   * sign-in) and does not turn Send off. A cloud or CLI draft, and one that
+   * goes to a computer with no copy yet, has no need at all
+   * (`draftSkipsLocalSignIn`).
    */
   const signInSendBlockReason = providerSignInNeed?.reason === "no-login"
     && providerSignInNeed.key !== signedInNeedKey
@@ -24839,19 +24972,6 @@ function AgentChatPaneContent({
     clearVisualContext: clearDraftVisualContext,
     setError,
   });
-  useEffect(() => {
-    // After the machine's lanes are read (a send before them stops at "Loading lanes…"),
-    // and after the draft's attachments are copied there (before, they name the old machine's paths).
-    if (!selectedDraftMachineId || draftLaneCatalogLoading || draftAttachmentTransferPending || !takeDraftSendAfter(selectedDraftMachineId)) return;
-    const draft = draftStore.get();
-    if (draft.trim().length === 0) return;
-    // One frame later, so the send reads the machine just picked. Another pick
-    // first cancels it; an edited draft is the person's to send.
-    const frame = window.requestAnimationFrame(() => {
-      if (draftStore.get() === draft) void submitRef.current();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [draftAttachmentTransferPending, draftLaneCatalogLoading, selectedDraftMachineId, takeDraftSendAfter]);
   const draftAttachmentUnavailableReason = showDraftLaunchControls && !draftMachineSelectionReconciled
     ? "Restoring this project's selected machine."
     : showDraftLaunchControls && !adeCloudMode && !draftExecutionBinding
@@ -28706,7 +28826,7 @@ function AgentChatPaneContent({
                               />
                               <LaneCombobox
                                 lanes={adeCloudMode ? adeCloudShelfLanes : draftShelfLanes}
-                                value={adeCloudMode ? (adeCloudSelectedLane?.laneId ?? AUTO_CREATE_LANE_OPTION.id) : draftShelfLaneValue}
+                                value={adeCloudMode ? (adeCloudSelectedLane?.laneId ?? AUTO_CREATE_LANE_OPTION.id) : draftCopyDestination ? AUTO_CREATE_LANE_OPTION.id : draftShelfLaneValue}
                                 onChange={handleShelfLaneChange}
                                 onCreateLane={openNewLaneDialog}
                                 secondaryZone={renderDraftLaneStartZone(draftLaneTargetIsNew)}
@@ -28718,7 +28838,7 @@ function AgentChatPaneContent({
                                 // A machine whose lanes have not been read yet
                                 // has no lane to show — say so rather than
                                 // leaving the previous machine's lane on screen.
-                                placeholder={adeCloudMode ? "Select lane..." : draftLaneCatalogLoadingMessage ?? "Select lane..."}
+                                placeholder={adeCloudMode || draftCopyDestination ? "Select lane..." : draftLaneCatalogLoadingMessage ?? "Select lane..."}
                                 aria-label="Select lane"
                               />
                               {adeCloudNewLane && !parallelChatMode ? (
@@ -28760,7 +28880,7 @@ function AgentChatPaneContent({
                               {/* Shell and Import act on a lane folder on a computer: not on
                                   DAEX Cloud, Cursor Cloud or Devin Cloud, whose lanes run on a
                                   cloud VM. */}
-                              {!adeCloudMode && !cursorCloudMode && !devinCloudMode && (onOpenShellSession || onImportedSession) ? (
+                              {!adeCloudMode && !cursorCloudMode && !devinCloudMode && !draftCopyDestination && (onOpenShellSession || onImportedSession) ? (
                                 <div className="ml-auto flex shrink-0 items-center gap-1">
                                   {onOpenShellSession ? (
                                     <SmartTooltip
@@ -28891,19 +29011,22 @@ function AgentChatPaneContent({
           />
         </Suspense>
       ) : null}
-      {draftCloneDialog ? (
+      {draftCopyConfirm && draftCopyDestination?.machine.targetId === draftCopyConfirm.targetId ? (
         <Suspense fallback={null}>
-          <CloneToMachineDialog
+          <CopyDestinationDialog
             open
-            machine={{ machineId: draftCloneDialog.targetId, name: draftCloneDialog.name, targetId: draftCloneDialog.targetId }}
-            repoKey={draftCloneDialog.repoKey}
-            url={draftCloneDialog.url}
-            repoName={draftCloneDialog.repoName}
-            otherProjectPaths={draftCloneDialog.otherProjectPaths}
-            confirmLabel={draftCloneSends ? "Clone & send" : "Clone"}
-            sendsMessage={draftCloneSends}
-            onCancel={draftMachineSetup.closeCloneDialog}
-            onReady={() => draftMachineSetup.cloneDialogReady(draftCloneDialog.targetId, draftCloneDialog.name, { send: draftCloneSends })}
+            machine={draftCopyDestination.machine}
+            repoName={draftCopyDestination.repoName}
+            plan={draftCopyDestination.plan}
+            note={draftCopyDestination.offline ? `${draftCopyDestination.machine.name} went offline.` : null}
+            useLabel="Use folder and send"
+            copyLabel="Copy and send"
+            onCancel={() => setDraftCopyConfirm(null)}
+            onConfirm={() => {
+              setDraftCopyConfirm(null);
+              draftCopyConfirmedRef.current = draftCopyConfirm.targetId;
+              void launchDraftSession(draftCopyConfirm.kind, draftCopyConfirm.mode);
+            }}
           />
         </Suspense>
       ) : null}

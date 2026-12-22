@@ -69,7 +69,9 @@ export type ChatLaunchMode = "foreground" | "background";
  * - `agent` is "Start agent" for a chat and "Start CLI session" for a CLI launch.
  * - `computer`, `join` and `clone` are present only for an ADE Cloud launch
  *   (`ChatLaunchArgs.cloud`): make the computer, let it join the account, and
- *   clone the repository there. They come before every other stage.
+ *   clone the repository there. They come before every other stage. A launch
+ *   on a computer with no copy of the project shows `clone` alone: the window
+ *   copies the project there first, then that computer takes the launch.
  */
 export type ChatLaunchStageId = "computer" | "join" | "clone" | "fetch" | "checkout" | "environment" | "agent";
 
@@ -471,7 +473,8 @@ export type ChatLaunchArgs = {
   cloud?: ChatLaunchCloudTarget | null;
   /**
    * Stages that finished before this brain got the launch (an ADE Cloud
-   * launch's `computer`, `join` and `clone`). Only those ids, only finished
+   * launch's `computer`, `join` and `clone`, or the project copy that put this
+   * repository on the computer). Only those ids, only finished
    * statuses; the brain shows them first and keeps them on the card.
    */
   priorStages?: ChatLaunchStage[];

@@ -26,14 +26,11 @@ type WebMachineLookup = (targetId: string) => { online: boolean; liveTargetId?: 
 export type HomePickerProjectItem = {
   kind: "project";
   id: string;
-  group: "machines" | "cloud";
   row: HomeProjectRow;
   displayName: string;
   repository: string | null;
   picks: HomeExecutionPick[];
-  /** The preferred destination shown alongside this project. */
-  place: string | null;
-  /** True for this computer, an online remote machine, or DAEX Cloud. */
+  /** False only for a project kept on one computer that is offline now: it has nowhere to run. */
   online: boolean;
   /** True when the copy lives on this computer directly. */
   isLocal: boolean;
@@ -81,12 +78,6 @@ export type HomePickerSelection =
   | HomePickerLocalFolderItem
   | HomePickerPersonalItem
   | HomePickerNewItem;
-
-export type HomeProjectPickerGroups = {
-  machineItems: HomePickerProjectItem[];
-  cloudItems: HomePickerProjectItem[];
-  allProjectItems: HomePickerProjectItem[];
-};
 
 /** Prefer the row's primary checkout, but keep every addressable copy.
  * Web can dial an account machine by key before it has a live target id. */
@@ -146,88 +137,49 @@ export function homePickKey(pick: HomeExecutionPick): string {
   return pick.kind === "remote" ? JSON.stringify([pick.targetId, pick.projectId]) : pick.binding.key;
 }
 
-export function buildHomeProjectPickerGroups(args: {
+/** Every project as one list, in Home's own order. Where it runs is Run on's to say, not this list's. */
+export function buildHomeProjectPickerItems(args: {
   list: HomeProjectList;
   webMode: boolean;
   webMachine?: WebMachineLookup;
-}): HomeProjectPickerGroups {
-  const { list } = args;
-  const rows: HomeProjectRow[] = [
-    ...list.accountRows,
-    ...list.localGroups.flatMap((group) => group.rows),
-  ];
-  const machineItems: HomePickerProjectItem[] = [];
-  const cloudItems: HomePickerProjectItem[] = [];
-  const seen = new Set<string>();
-
-  for (const row of rows) {
-    const id = `${row.kind}:${row.key}`;
-    if (seen.has(id)) continue;
-    seen.add(id);
-
+}): HomePickerProjectItem[] {
+  return args.list.rows.flatMap((row): HomePickerProjectItem[] => {
     const picks = homeProjectPicksFor(row, args.webMode, args.webMachine);
     const first = picks[0];
     // Keep saved offline computers discoverable, never offer them as live targets.
-    if (!first && (!row.rp.remote || row.rp.remote.targetId === ACCOUNT_NO_COPY_TARGET_ID)) continue;
-    const item: HomePickerProjectItem = {
+    if (!first && (!row.rp.remote || row.rp.remote.targetId === ACCOUNT_NO_COPY_TARGET_ID)) return [];
+    return [{
       kind: "project",
-      id,
-      group: first?.kind === "cloud" ? "cloud" : "machines",
+      id: `${row.kind}:${row.key}`,
       row,
       displayName: row.group.displayName,
       repository: row.repository,
       picks,
-      place: first ? homePickLabel(first) : row.rp.remote?.runtimeName ?? null,
-      online: Boolean(first),
+      online: first != null,
       isLocal: first?.kind === "local",
-    };
-
-    if (item.group === "machines") machineItems.push(item);
-    else cloudItems.push(item);
-  }
-
-  return {
-    machineItems,
-    cloudItems,
-    allProjectItems: [...machineItems, ...cloudItems],
-  };
-}
-
-function itemRecencyMs(item: HomePickerProjectItem): number {
-  const raw = item.row.group.lastOpenedAt || item.row.rp.lastOpenedAt || "";
-  const parsed = raw ? Date.parse(raw) : Number.NaN;
-  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+    }];
+  });
 }
 
 /**
  * Default project selection on Home:
  * - Pre-selects `preferredRootPath` (e.g. top imported project from first-run) when present.
- * - Else pre-selects the most recently opened project across all groups (machines + Cloud).
+ * - Else pre-selects the most recently active project, pinned or not.
  * - Else returns `null` (NEVER defaults to `No project` / `/bots`).
  */
 export function defaultHomePickerSelection(args: {
-  allProjectItems: readonly HomePickerProjectItem[];
+  items: readonly HomePickerProjectItem[];
   preferredRootPath?: string | null;
 }): HomePickerProjectItem | null {
-  const { allProjectItems, preferredRootPath } = args;
-  if (allProjectItems.length === 0) return null;
+  const { items, preferredRootPath } = args;
+  if (items.length === 0) return null;
   if (preferredRootPath) {
-    const matched = allProjectItems.find(
+    const matched = items.find(
       (item) => item.row.rp.kind !== "remote" && arePathsEqual(item.row.rp.rootPath, preferredRootPath),
     );
     if (matched) return matched;
   }
-  let best = allProjectItems[0]!;
-  let bestTime = itemRecencyMs(best);
-  for (let i = 1; i < allProjectItems.length; i += 1) {
-    const candidate = allProjectItems[i]!;
-    const candidateTime = itemRecencyMs(candidate);
-    if (candidateTime > bestTime) {
-      best = candidate;
-      bestTime = candidateTime;
-    }
-  }
-  return best;
+  return items.reduce((best, candidate) => (candidate.row.activeAt > best.row.activeAt ? candidate : best));
 }
 
 /** Desktop's name for a chat with no project: it reads as a choice, not an empty slot. */

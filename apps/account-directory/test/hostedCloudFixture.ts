@@ -1,0 +1,23 @@
+import { createHostedProject } from "../src/accountProjects/store";
+import { artifactsGitHost } from "../src/artifacts/binding";
+import { publishMove } from "../src/artifacts/publishMove";
+import type { CloudEnv } from "../src/cloud/store";
+
+/** Exercise the real account aliases and direct publish transaction without a network upload. */
+export async function hostedCloudProject(env: CloudEnv, userId: string, now: number) {
+  const slug = "abc123".repeat(4);
+  const origin = `${artifactsGitHost(env)}/p/${slug}`;
+  const id = await createHostedProject(env.DB, userId, {
+    host: "daex", stableId: slug, repoKey: `repo:${origin}`, name: "My Project", owner: "p",
+    defaultBranch: "main", canonicalRepoKey: null, repoId: null,
+  }, env.ARTIFACTS_NAMESPACE ?? "test", now);
+  const publish = async () => {
+    const moveId = "direct:" + crypto.randomUUID();
+    for (const action of ["publish/start", "publish/freeze", "publish/switch"] as const) {
+      const response = await publishMove(env, new Request("https://directory.test"), userId, id, action,
+        { moveId, targetOwner: "Acme", targetName: "Published", targetRepoId: 123 }, now, false, undefined, moveId);
+      if (!response.ok) throw new Error(`${action} failed with ${response.status}`);
+    }
+  };
+  return { id, origin, remote: `https://${origin}.git`, published: "github.com/acme/published", publish };
+}

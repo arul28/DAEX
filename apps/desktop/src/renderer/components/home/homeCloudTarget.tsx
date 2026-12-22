@@ -33,12 +33,13 @@ export type HomeMachineChoice = { project: string; key: string };
  * runs there; one not on GitHub picks the row and is offered Publish.
  */
 export function useHomeCloudTarget(args: {
+  webMode: boolean;
   selected: HomePickerSelection | null;
   picks: HomeExecutionPick[];
   machine: HomeMachineChoice | null;
   setMachine: (next: HomeMachineChoice) => void;
 }) {
-  const { selected, picks, machine, setMachine } = args;
+  const { webMode, selected, picks, machine, setMachine } = args;
   const cloudPickOfProject = picks.find((candidate) => candidate.kind === "cloud") ?? null;
   const projectOrigin = selected?.kind === "project"
     ? selected.row.rp.gitOriginUrl ?? selected.row.rp.remote?.gitOriginUrl ?? null
@@ -46,10 +47,10 @@ export function useHomeCloudTarget(args: {
   const projectOnGithub = githubRepoOf(projectOrigin) != null;
   const projectOnDaex = isDaexHostedRemote(projectOrigin);
   const isNewProject = selected?.kind === "new";
-  const newProjectExecutionDestination: "local" | "cloud" | null = isNewProject
-    ? (selected.keepLocalOnly || (machine?.project === selected.id && machine.key === HOME_NEW_LOCAL_OPTION_ID) ? "local" : "cloud")
-    : null;
-  const newProjectRunsOnCloud = isNewProject && newProjectExecutionDestination === "cloud";
+  // A new project runs on this computer unless DAEX Cloud is picked. The
+  // browser has no computer to create it on, so there DAEX Cloud is the only place.
+  const newProjectRunsOnCloud = isNewProject
+    && (webMode || (!selected.keepLocalOnly && machine?.project === selected.id && machine.key === HOME_CLOUD_OPTION_ID));
   const syntheticCloudChosen = selected != null
     && selected.kind !== "personal"
     && !isNewProject
@@ -135,9 +136,6 @@ export function useHomeCloudTarget(args: {
     projectOnDaex,
     syntheticCloudChosen,
     pick,
-    executionDestination: isNewProject
-      ? newProjectExecutionDestination
-      : (pick?.kind === "cloud" || syntheticCloudChosen ? "cloud" : "local"),
     isCloudTarget: pick?.kind === "cloud" || syntheticCloudChosen || newProjectRunsOnCloud,
     accountAddError: accountCloudForSelection?.error ?? null,
     retryAccountAdd: () => setAddAttempt((count) => count + 1),

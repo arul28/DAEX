@@ -66,7 +66,7 @@ export type ProjectOperations = {
   setDefaultFolder(dir: string | null, targetId?: string | null): Promise<string>;
   browseFolders(input: ProjectBrowseInput, targetId?: string | null): Promise<ProjectBrowseResult>;
 };
-export const COPY_ACTIONS = ["projects.planCopy", "projects.ensureCopy", "projects.copyStatus", "projects.cancelCopy",
+export const COPY_ACTIONS = ["projects.planCopy", "projects.ensureCopy", "projects.executeCopy", "projects.copyStatus", "projects.cancelCopy",
   "projects.getDefaultFolder", "projects.setDefaultFolder", "projects.browseFolders"] as const;
 
 // Keep routing separate from the opaque IDs. Never retry a lost target on the active tab.

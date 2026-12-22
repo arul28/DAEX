@@ -1,11 +1,14 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { Check, Desktop, FolderSimple, GithubLogo, GlobeHemisphereWest, LockSimple } from "@phosphor-icons/react";
+import { useId, useState } from "react";
 import { createPortal } from "react-dom";
-import { AdeWordmark } from "../ui/AdeWordmark";
-import { MiddleTruncatedPath, welcomeDisplayPath } from "./projectPathText";
+import { BRAND } from "../../../shared/brand";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { BrandMark } from "../terminals/workToolBrandMarks";
+import { welcomeDisplayPath } from "./projectPathText";
+import { HelpHint } from "../ui/HelpHint";
 import { Banner } from "../ui/notice";
 import { CopyDestinationRow } from "./CopyDestinationRow";
-import { ProjectCraftStage } from "./ProjectCraftStage";
+import { GithubRepoApprovalBanner } from "./GithubRepoApprovalBanner";
+import { GithubRepoFields } from "./GithubRepoFields";
 import { ProjectFolderPicker } from "./ProjectFolderPicker";
 import type { useProjectCreation } from "./useProjectCreation";
 import "./projectFlow.css";
@@ -20,21 +23,6 @@ export type NewProjectFieldsProps = {
   onCancel: () => void;
 };
 
-export function ProjectGithubAvatar({ login }: { login: string }) {
-  const [failed, setFailed] = useState<string | null>(null);
-  if (!login || login === failed) return <GithubLogo size={18} weight="fill" aria-hidden />;
-  return (
-    <img
-      src={`https://avatars.githubusercontent.com/${encodeURIComponent(login)}?size=40`}
-      width={20}
-      height={20}
-      alt=""
-      className="shrink-0 rounded-full"
-      onError={() => setFailed(login)}
-    />
-  );
-}
-
 export function NewProjectFields({
   state,
   machineName = "This computer",
@@ -43,42 +31,16 @@ export function NewProjectFields({
   onCancel,
 }: NewProjectFieldsProps) {
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
-  const failure = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (state.error) failure.current?.scrollIntoView({ block: "nearest" });
-  }, [state.error]);
   const nameId = useId();
   const nameHintId = useId();
-  const destinationId = useId();
-  const ownerId = useId();
+  const publishSwitchId = useId();
+  const localCheckId = useId();
+
   const name = state.name.trim();
   const owner = state.owner.trim() || state.githubWriteLogin || "";
   const folder = state.previewPath || state.parentDir || "~/Projects";
   const showFolder = !state.webMode || Boolean(targetId);
-  const destination = state.publishToGithub ? "github" : state.keepLocalOnly ? "local" : "sync";
-  const options = [
-    {
-      key: "github",
-      label: "GitHub",
-      hint: !state.githubStatusChecked ? "Checking GitHub..." : state.githubConnected ? "Shareable repository" : "Connect GitHub",
-      icon: <GithubLogo size={17} weight="fill" aria-hidden />,
-      disabled: !state.githubStatusChecked,
-    },
-    {
-      key: "sync",
-      label: "Private sync",
-      hint: state.desktopSignedOut ? "Sign in to sync" : "On all your devices, publish anytime",
-      icon: <AdeWordmark width={18} alt="" />,
-      disabled: state.desktopSignedOut,
-    },
-    {
-      key: "local",
-      label: "This computer",
-      hint: "Stays in one folder",
-      icon: <Desktop size={17} weight="duotone" aria-hidden />,
-      disabled: false,
-    },
-  ];
+  const needsGithubConnect = state.githubStatusChecked && !state.githubConnected;
 
   return (
     <form
@@ -92,17 +54,9 @@ export function NewProjectFields({
         {unavailableReason ? (
           <Banner layout="inline" model={{ id: "new-project-unavailable", tone: "warning", title: unavailableReason }} />
         ) : null}
-        <ProjectCraftStage
-          mode="create"
-          destination={destination}
-          projectName={name}
-          ownerLogin={owner}
-          repoSlug={state.repoSlug}
-          isPrivate={state.visibility === "private"}
-          folderLabel={welcomeDisplayPath(folder)}
-        />
-        <div>
-          <label htmlFor={nameId} className="sr-only">Project name</label>
+
+        <div className="ade-project-field-group">
+          <label htmlFor={nameId} className="ade-project-field-label">Project name</label>
           <input
             id={nameId}
             type="text"
@@ -111,144 +65,124 @@ export function NewProjectFields({
             spellCheck={false}
             disabled={state.pending}
             aria-invalid={state.nameError ? "true" : undefined}
-            aria-describedby={nameHintId}
-            placeholder="Project name"
+            aria-describedby={state.nameError ? nameHintId : undefined}
+            placeholder="my-project"
             value={state.name}
             onChange={(event) => state.setName(event.target.value)}
             className="kit-input ade-project-name"
           />
-          <div
-            id={nameHintId}
-            className="ade-project-result"
-            data-stage-echo={!state.nameError && !(state.publishToGithub && state.repoSlugDiffers && !state.editingSlug) ? "true" : undefined}
-            aria-live="polite"
-          >
-            {state.nameError ? (
-              <span className="ade-project-error">{state.nameError}</span>
-            ) : state.publishToGithub ? (
-              <>
-                <ProjectGithubAvatar login={owner === state.githubWriteLogin ? owner : ""} />
-                <span className="truncate">
-                  {owner}{owner && name && state.repoSlug ? "/" : ""}{name && state.repoSlug}
-                </span>
-                <span className="ade-project-tag" title={state.storageHelperText}>
-                  {state.visibility === "private" ? "Private" : "Public"}
-                </span>
-                {state.repoSlugDiffers && !state.editingSlug ? (
-                  <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" disabled={state.pending}
-                    onClick={() => state.setEditingSlug(true)}>Edit slug</button>
-                ) : null}
-              </>
-            ) : state.keepLocalOnly ? (
-              <>
-                <FolderSimple size={16} aria-hidden />
-                {state.parentDirLoading ? "Checking folder..." : <MiddleTruncatedPath path={welcomeDisplayPath(folder)} title={folder} />}
-              </>
-            ) : (
-              <>
-                <AdeWordmark width={18} />
-                {name ? <span className="truncate">{name}</span> : null}
-                <span>Synced across your devices</span>
-              </>
-            )}
-          </div>
+          {state.nameError ? (
+            <p id={nameHintId} className="ade-project-error" role="alert">{state.nameError}</p>
+          ) : null}
         </div>
 
-        <div className="ade-project-storage" role="radiogroup" aria-label="Where the project lives">
-          {options.filter(({ key }) => !state.webMode || key !== "local").map((option) => (
-            <label key={option.key}>
-              <input
-                type="radio"
-                name={destinationId}
-                value={option.key}
-                checked={destination === option.key}
-                disabled={state.pending || option.disabled}
-                onChange={() => {
-                  const github = option.key === "github";
-                  state.setPublishToGithub(github);
-                  if (!github) state.setKeepLocalOnly(option.key === "local");
-                }}
-              />
-              <span>{option.icon}{option.label}
-                {destination === option.key ? <Check size={15} weight="bold" aria-hidden /> : null}
-              </span>
-              <small data-connect={option.key === "github" && state.githubStatusChecked && !state.githubConnected}>
-                {option.hint}
-              </small>
-            </label>
-          ))}
-        </div>
-
-        {state.publishToGithub ? (
-          <>
-            <div className="ade-project-github-options">
-              <label htmlFor={ownerId}>
-                Owner
-                <input
-                  id={ownerId}
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  disabled={state.pending}
-                  aria-invalid={state.ownerError ? "true" : undefined}
-                  placeholder={state.githubWriteLogin || "Username or org"}
-                  value={state.owner}
-                  onChange={(event) => state.setOwner(event.target.value)}
-                  className="kit-input"
-                />
-              </label>
-              <div className="ade-project-visibility" role="radiogroup" aria-label="Repository visibility">
-                {(["private", "public"] as const).map((visibility) => (
-                  <label key={visibility}>
-                    <input
-                      type="radio"
-                      name={ownerId}
-                      value={visibility}
-                      checked={state.visibility === visibility}
-                      disabled={state.pending}
-                      onChange={() => state.setVisibility(visibility)}
-                    />
-                    {visibility === "private"
-                      ? <><LockSimple size={14} aria-hidden />Private</>
-                      : <><GlobeHemisphereWest size={14} aria-hidden />Public</>}
-                  </label>
-                ))}
+        <div className="ade-project-publish-box" data-on={state.publishToGithub || undefined}>
+          <div className="ade-project-publish-head">
+            <div className="ade-project-publish-title">
+              <BrandMark brand="github" size={20} />
+              <div>
+                <label htmlFor={publishSwitchId}>Publish to GitHub</label>
+                <small>
+                  {state.publishToGithub
+                    ? "Creates a repository right away"
+                    : state.keepLocalOnly
+                      ? `Stays only on ${machineName === "This computer" ? "this computer" : machineName}`
+                      : `Syncs privately across your ${BRAND.NAME} devices. Publish to GitHub anytime.`}
+                </small>
               </div>
             </div>
-            {state.ownerError ? <p className="ade-project-error" role="alert">{state.ownerError}</p> : null}
-            {state.editingSlug ? (
-              <label className="ade-project-slug">
-                Repository slug
-                <input
-                  type="text"
-                  autoFocus
-                  autoComplete="off"
-                  spellCheck={false}
-                  disabled={state.pending}
-                  aria-invalid={state.repoNameError ? "true" : undefined}
-                  value={state.repoSlug}
-                  onChange={(event) => state.setCustomRepoSlug(event.target.value)}
-                  className="kit-input font-mono"
-                />
-              </label>
-            ) : null}
-            {state.repoNameError ? <p className="ade-project-error" role="alert">{state.repoNameError}</p> : null}
-          </>
-        ) : null}
 
-        {state.error ? (
-          <div ref={failure}>
-            <Banner
-              layout="inline"
-              model={{
-                id: "new-project-error",
-                tone: "error",
-                title: "Couldn't create the project",
-                detail: state.error,
-                report: { surface: "new_project", code: "create_failed", technicalDetail: state.error },
-              }}
-            />
+            {needsGithubConnect && !state.publishToGithub ? (
+              <button
+                type="button"
+                className="kit-btn"
+                data-size="sm"
+                disabled={state.pending}
+                onClick={() => connectGithubForCloud("repo_picker")}
+              >
+                Connect GitHub
+              </button>
+            ) : (
+              <button
+                id={publishSwitchId}
+                type="button"
+                role="switch"
+                aria-checked={state.publishToGithub}
+                disabled={state.pending || !state.githubStatusChecked}
+                className="ade-project-switch"
+                onClick={() => state.setPublishToGithub(!state.publishToGithub)}
+              >
+                <span className="ade-project-switch-thumb" aria-hidden="true" />
+              </button>
+            )}
           </div>
+
+          {state.publishToGithub ? (
+            <div className="ade-project-publish-details">
+              <GithubRepoFields
+                owner={{
+                  value: state.owner,
+                  onChange: state.setOwner,
+                  placeholder: state.githubWriteLogin || "Owner or org",
+                  error: state.ownerError,
+                }}
+                name={{
+                  value: state.repoSlugInput,
+                  onChange: state.setRepoSlug,
+                  onBlur: state.settleRepoSlug,
+                  placeholder: state.repoSlug || "my-project",
+                  error: state.repoNameError,
+                }}
+                avatarLogin={owner === state.githubWriteLogin ? owner : ""}
+                shownOwner={owner}
+                shownName={state.repoSlug}
+                description={state.description}
+                onDescriptionChange={state.setDescription}
+                isPrivate={state.visibility === "private"}
+                onPrivateChange={(isPrivate) => state.setVisibility(isPrivate ? "private" : "public")}
+                disabled={state.pending}
+              />
+            </div>
+          ) : !state.webMode ? (
+            <div className="ade-project-local-row">
+              <label htmlFor={localCheckId} className="ade-project-local-check">
+                <input
+                  id={localCheckId}
+                  type="checkbox"
+                  className="ade-project-tick"
+                  checked={state.keepLocalOnly}
+                  disabled={state.pending || state.desktopSignedOut}
+                  onChange={(event) => state.setKeepLocalOnly(event.target.checked)}
+                />
+                <span>Keep only on this computer</span>
+                {state.desktopSignedOut ? (
+                  <small>Sign in to sync across devices</small>
+                ) : null}
+              </label>
+              <HelpHint
+                side="right"
+                label="About keeping a project on this computer"
+                text={`If checked, ${BRAND.NAME} won't sync this project to your other computers and will keep it fully local.`}
+                triggerClassName="ade-project-help"
+                tooltipClassName="ade-project-help-tip"
+              />
+            </div>
+          ) : null}
+        </div>
+
+        {state.githubApproval ? (
+          <GithubRepoApprovalBanner approval={state.githubApproval} retryLabel={state.submitLabel} />
+        ) : state.error ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "new-project-error",
+              tone: "error",
+              title: "Couldn't create the project",
+              detail: state.error,
+              report: { surface: "new_project", code: "create_failed", technicalDetail: state.error },
+            }}
+          />
         ) : null}
       </div>
 
@@ -256,13 +190,13 @@ export function NewProjectFields({
         {showFolder ? (
           <CopyDestinationRow
             prefix="Folder"
-            path={folder}
+            path={welcomeDisplayPath(folder)}
             loading={state.parentDirLoading}
             disabled={state.pending}
             onChange={() => setFolderPickerOpen(true)}
           />
         ) : null}
-        <button type="button" className="kit-btn kit-btn-ghost" disabled={state.pending} onClick={onCancel}>
+        <button type="button" className="kit-btn" disabled={state.pending} onClick={onCancel}>
           Cancel
         </button>
         <button type="submit" className="kit-btn ade-project-primary" disabled={!state.canSubmit}>

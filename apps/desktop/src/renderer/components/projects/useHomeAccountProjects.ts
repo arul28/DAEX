@@ -70,8 +70,8 @@ const rememberedIcons = new Map<string, string>();
 /**
  * Home's project list (one source, see `homeProjectRows`): one row per
  * account project, the same projects and count on every client, with or
- * without a machine connection; this computer's other folders in groups
- * below. `openNoMachineTab` opens a row's repository as a tab with no machine
+ * without a machine connection, and the folders kept on one computer in the
+ * same list. `openNoMachineTab` opens a row's repository as a tab with no machine
  * (0M); it returns false when the row has no repository address.
  */
 export function useHomeAccountProjects(args: {
@@ -109,7 +109,6 @@ export function useHomeAccountProjects(args: {
     machineKey: thisMachineKey,
   });
   const hidden = useHomeHiddenProjects();
-  const thisMachineName = (thisMachineKey ? accountList.machineNames?.[thisMachineKey]?.trim() : null) || "this computer";
 
   const list = useMemo(() => {
     const built = buildHomeProjectList({
@@ -122,20 +121,14 @@ export function useHomeAccountProjects(args: {
       webComputersByKey,
       hidden,
       foreignPaths: webMode ? new Set() : foreignCopyPaths({ projects: accountProjects, thisMachineKey }),
-      thisMachineName,
       rememberedIcons,
     });
-    for (const row of built.accountRows) {
-      if (row.iconDataUrl) rememberedIcons.set(row.key, row.iconDataUrl);
+    for (const row of built.rows) {
+      if (row.kind === "account" && row.iconDataUrl) rememberedIcons.set(row.key, row.iconDataUrl);
     }
     if (pendingForgetKeys.size === 0) return built;
-    return {
-      ...built,
-      localGroups: built.localGroups
-        .map((group) => ({ ...group, rows: group.rows.filter((row) => !pendingForgetKeys.has(row.group.id)) }))
-        .filter((group) => group.rows.length > 0),
-    };
-  }, [accountProjects, desktopFolders, hidden, pendingForgetKeys, remoteSnapshot, sources, thisMachineKey, thisMachineName, webComputers, webComputersByKey, webMode, webRecents]);
+    return { ...built, rows: built.rows.filter((row) => row.kind === "account" || !pendingForgetKeys.has(row.group.id)) };
+  }, [accountProjects, desktopFolders, hidden, pendingForgetKeys, remoteSnapshot, sources, thisMachineKey, webComputers, webComputersByKey, webMode, webRecents]);
 
   // A project with no own computer online opens as its repository tab, bound
   // to ADE Cloud: the normal project tabs, with its cloud lanes.
@@ -152,9 +145,9 @@ export function useHomeAccountProjects(args: {
     if (!origin) return false;
     void openAdeCloudProject({
       accountProjectId: project?.id ?? `repo:${origin}`,
-      displayName: project?.name ?? rp.displayName,
+      displayName: project?.displayName ?? project?.name ?? rp.displayName,
       gitOriginUrl: canonicalOrigin,
-      iconDataUrl: rp.remote?.iconDataUrl ?? (project ? rememberedIcons.get(project.id) ?? null : null),
+      iconDataUrl: project?.iconSource ? project.iconDataUrl ?? null : rp.remote?.iconDataUrl ?? (project ? rememberedIcons.get(project.id) ?? null : null),
     }).catch(() => undefined);
     return true;
   }, [accountProjects, openAdeCloudProject]);

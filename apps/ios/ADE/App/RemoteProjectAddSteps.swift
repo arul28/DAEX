@@ -8,386 +8,6 @@ import SwiftUI
 enum RemoteProjectChoiceIcon {
   case system(String)
   case asset(String)
-  case glassFolder
-  case layeredGitHub
-}
-
-/// Custom front flap path for the sculpted glass folder miniature.
-private struct GlassFolderFlapShape: Shape {
-  func path(in rect: CGRect) -> Path {
-    let w = rect.width
-    let h = rect.height
-    var p = Path()
-    p.move(to: CGPoint(x: w * 0.11, y: h * 0.28))
-    p.addLine(to: CGPoint(x: w * 0.38, y: h * 0.28))
-    p.addCurve(
-      to: CGPoint(x: w * 0.54, y: h * 0.38),
-      control1: CGPoint(x: w * 0.44, y: h * 0.28),
-      control2: CGPoint(x: w * 0.47, y: h * 0.38)
-    )
-    p.addLine(to: CGPoint(x: w * 0.89, y: h * 0.38))
-    p.addQuadCurve(to: CGPoint(x: w * 0.96, y: h * 0.46), control: CGPoint(x: w * 0.96, y: h * 0.38))
-    p.addLine(to: CGPoint(x: w * 0.93, y: h * 0.89))
-    p.addQuadCurve(to: CGPoint(x: w * 0.85, y: h * 0.97), control: CGPoint(x: w * 0.92, y: h * 0.97))
-    p.addLine(to: CGPoint(x: w * 0.15, y: h * 0.97))
-    p.addQuadCurve(to: CGPoint(x: w * 0.07, y: h * 0.89), control: CGPoint(x: w * 0.08, y: h * 0.97))
-    p.addLine(to: CGPoint(x: w * 0.04, y: h * 0.36))
-    p.addQuadCurve(to: CGPoint(x: w * 0.11, y: h * 0.28), control: CGPoint(x: w * 0.04, y: h * 0.28))
-    p.closeSubpath()
-    return p
-  }
-}
-
-/// Sculpted frosted-glass folder miniature using native SwiftUI paths and gradients.
-private struct GlassFolderMiniature: View {
-  @Environment(\.colorScheme) private var colorScheme
-  var size: CGFloat = 46
-
-  var body: some View {
-    let w = size
-    let h = size * 0.86
-    let specular = colorScheme == .dark ? Color.white.opacity(0.26) : Color.white.opacity(0.92)
-    let rose = Color(red: 0.86, green: 0.48, blue: 0.58)
-    let gold = Color(red: 0.94, green: 0.74, blue: 0.44)
-
-    ZStack {
-      // Back wall
-      RoundedRectangle(cornerRadius: w * 0.15, style: .continuous)
-        .fill(
-          LinearGradient(
-            colors: [ADEColor.accent.opacity(0.55), ADEColor.accentDeep.opacity(0.32)],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-          )
-        )
-        .frame(width: w * 0.84, height: h * 0.78)
-        .offset(y: -h * 0.04)
-
-      // Peeking tinted paper sheets
-      RoundedRectangle(cornerRadius: w * 0.09, style: .continuous)
-        .fill(gold.opacity(colorScheme == .dark ? 0.52 : 0.44))
-        .overlay(
-          RoundedRectangle(cornerRadius: w * 0.09, style: .continuous)
-            .stroke(specular.opacity(0.65), lineWidth: 0.75)
-        )
-        .frame(width: w * 0.58, height: h * 0.52)
-        .rotationEffect(.degrees(-3.5))
-        .offset(y: -h * 0.16)
-
-      RoundedRectangle(cornerRadius: w * 0.09, style: .continuous)
-        .fill(rose.opacity(colorScheme == .dark ? 0.48 : 0.38))
-        .overlay(
-          RoundedRectangle(cornerRadius: w * 0.09, style: .continuous)
-            .stroke(specular.opacity(0.65), lineWidth: 0.75)
-        )
-        .frame(width: w * 0.64, height: h * 0.52)
-        .rotationEffect(.degrees(2.0))
-        .offset(y: -h * 0.09)
-
-      // Frosted front flap + specular rim
-      GlassFolderFlapShape()
-        .fill(
-          LinearGradient(
-            colors: [
-              ADEColor.cardBackground.opacity(0.72),
-              ADEColor.surfaceBackground.opacity(0.94),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-          )
-        )
-        .overlay(
-          GlassFolderFlapShape()
-            .stroke(
-              LinearGradient(
-                colors: [specular, ADEColor.border.opacity(0.45)],
-                startPoint: .top,
-                endPoint: .bottom
-              ),
-              lineWidth: 1.1
-            )
-        )
-
-      Capsule()
-        .fill(ADEColor.textPrimary.opacity(0.18))
-        .frame(width: w * 0.32, height: 2.2)
-        .offset(y: h * 0.24)
-    }
-    .frame(width: w, height: h)
-    .accessibilityHidden(true)
-  }
-}
-
-/// Stacked repository card miniature with two recessed back edges and a live visibility pill.
-private struct LayeredGitHubMiniature: View {
-  @Environment(\.colorScheme) private var colorScheme
-  var size: CGFloat = 48
-  var isPrivate: Bool = true
-
-  var body: some View {
-    let w = size
-    let h = size * 0.78
-    let specular = colorScheme == .dark ? Color.white.opacity(0.20) : Color.white.opacity(0.92)
-    let frontShape = RoundedRectangle(cornerRadius: w * 0.20, style: .continuous)
-
-    ZStack {
-      RoundedRectangle(cornerRadius: w * 0.18, style: .continuous)
-        .fill(ADEColor.cardBackground)
-        .overlay(RoundedRectangle(cornerRadius: w * 0.18, style: .continuous).stroke(ADEColor.border, lineWidth: 0.8))
-        .frame(width: w * 0.74, height: h * 0.74)
-        .offset(y: -7)
-        .opacity(0.32)
-
-      RoundedRectangle(cornerRadius: w * 0.18, style: .continuous)
-        .fill(ADEColor.cardBackground)
-        .overlay(RoundedRectangle(cornerRadius: w * 0.18, style: .continuous).stroke(ADEColor.border, lineWidth: 0.8))
-        .frame(width: w * 0.86, height: h * 0.82)
-        .offset(y: -3.5)
-        .opacity(0.62)
-
-      VStack(alignment: .leading, spacing: 0) {
-        HStack(spacing: 4) {
-          Image("ProviderGitHub")
-            .renderingMode(.template)
-            .resizable()
-            .scaledToFit()
-            .frame(width: w * 0.28, height: w * 0.28)
-            .foregroundStyle(ADEColor.textPrimary)
-          Spacer(minLength: 2)
-          Image(systemName: isPrivate ? "lock.fill" : "globe")
-            .font(.system(size: max(8, w * 0.16), weight: .bold))
-            .foregroundStyle(ADEColor.accent)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
-            .background(ADEColor.accent.opacity(0.14), in: Capsule())
-        }
-        Spacer(minLength: 3)
-        VStack(alignment: .leading, spacing: 3) {
-          Capsule()
-            .fill(ADEColor.textPrimary.opacity(0.24))
-            .frame(width: w * 0.56, height: 2.6)
-          Capsule()
-            .fill(ADEColor.textPrimary.opacity(0.14))
-            .frame(width: w * 0.34, height: 2.6)
-        }
-      }
-      .padding(6)
-      .frame(width: w, height: h)
-      .background(ADEColor.cardBackground, in: frontShape)
-      .overlay(
-        frontShape.stroke(
-          LinearGradient(colors: [specular, ADEColor.border], startPoint: .top, endPoint: .bottom),
-          lineWidth: 1
-        )
-      )
-    }
-    .frame(width: w, height: h + 8)
-    .accessibilityHidden(true)
-  }
-}
-
-private enum CreateBridgeDestination: Equatable {
-  case gitHub
-  case privateSync
-  case computer
-}
-
-/// Compact 96pt destination flow bridge showing how a new project connects to
-/// GitHub, Private sync, or this computer. Animates one Path.trim pulse on
-/// destination change and hides at accessibility Dynamic Type sizes.
-private struct DestinationFlowBridge: View {
-  @Environment(\.colorScheme) private var colorScheme
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-  let destination: CreateBridgeDestination
-  let projectName: String
-  let owner: String
-  let isPrivate: Bool
-  let folderPath: String
-
-  @State private var pulseProgress: CGFloat = 0
-  @State private var pulseOpacity: Double = 0
-
-  private var leftCaption: String {
-    let trimmed = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? "New project" : trimmed
-  }
-
-  private var rightCaption: String {
-    switch destination {
-    case .gitHub:
-      let slug = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-      let own = owner.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !own.isEmpty && !slug.isEmpty { return "\(own)/\(slug)" }
-      if !own.isEmpty { return own }
-      return "GitHub"
-    case .privateSync:
-      return "All your devices"
-    case .computer:
-      return folderPath.isEmpty ? "This computer" : folderPath
-    }
-  }
-
-  private var voiceOverSummary: String {
-    switch destination {
-    case .gitHub:
-      return "New project saves to GitHub as a \(isPrivate ? "private" : "public") repository"
-    case .privateSync:
-      return "New project saves to private sync across your devices"
-    case .computer:
-      return "New project stays on this computer"
-    }
-  }
-
-  var body: some View {
-    if !dynamicTypeSize.isAccessibilitySize {
-      let stageShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-      let rose = Color(red: 0.86, green: 0.44, blue: 0.56)
-
-      HStack(spacing: 10) {
-        VStack(spacing: 5) {
-          GlassFolderMiniature(size: 46)
-          Text(leftCaption)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-            .truncationMode(.tail)
-        }
-        .frame(maxWidth: .infinity)
-
-        ZStack {
-          GeometryReader { proxy in
-            let w = proxy.size.width
-            let midY = proxy.size.height / 2
-            let path = Path { p in
-              if destination == .computer {
-                p.move(to: CGPoint(x: w * 0.14, y: midY))
-                p.addLine(to: CGPoint(x: w * 0.86, y: midY))
-              } else {
-                p.move(to: CGPoint(x: 2, y: midY))
-                p.addLine(to: CGPoint(x: w - 2, y: midY))
-              }
-            }
-
-            if destination == .computer {
-              path.stroke(
-                ADEColor.accent.opacity(0.45),
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 4])
-              )
-            } else {
-              path.stroke(
-                LinearGradient(
-                  colors: [ADEColor.accentDeep.opacity(0.75), ADEColor.accent],
-                  startPoint: .leading,
-                  endPoint: .trailing
-                ),
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
-              )
-              path
-                .trim(from: max(0, pulseProgress - 0.25), to: min(1, pulseProgress))
-                .stroke(ADEColor.accent, style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-                .opacity(pulseOpacity)
-            }
-          }
-          .frame(height: 28)
-
-          Image(systemName: destination == .gitHub ? "arrow.right" : destination == .privateSync ? "arrow.left.arrow.right" : "checkmark")
-            .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .frame(width: 24, height: 24)
-            .background(ADEColor.cardBackground, in: Circle())
-            .overlay(Circle().stroke(ADEColor.border, lineWidth: 1))
-        }
-        .frame(width: 82)
-        .padding(.bottom, 14)
-
-        VStack(spacing: 5) {
-          destinationMiniature
-            .frame(height: 44)
-          Text(rightCaption)
-            .font(destination == .privateSync ? .caption2.weight(.medium) : .system(.caption2, design: .monospaced))
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-        }
-        .frame(maxWidth: .infinity)
-      }
-      .padding(.horizontal, 14)
-      .frame(height: 96)
-      .frame(maxWidth: .infinity)
-      .background {
-        ZStack {
-          ADEColor.recessedBackground
-          LinearGradient(
-            colors: [ADEColor.accent.opacity(0.07), rose.opacity(0.06)],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-          )
-        }
-        .clipShape(stageShape)
-      }
-      .overlay(stageShape.stroke(ADEColor.border.opacity(colorScheme == .dark ? 0.85 : 0.70), lineWidth: 1))
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel(voiceOverSummary)
-      .onChange(of: destination) { _, next in
-        guard !reduceMotion, next != .computer else { return }
-        pulseProgress = 0
-        pulseOpacity = 0.95
-        withAnimation(.easeOut(duration: 0.6)) {
-          pulseProgress = 1.25
-        }
-        withAnimation(.easeOut(duration: 0.2).delay(0.42)) {
-          pulseOpacity = 0
-        }
-      }
-    }
-  }
-
-  @ViewBuilder
-  private var destinationMiniature: some View {
-    switch destination {
-    case .gitHub:
-      LayeredGitHubMiniature(size: 46, isPrivate: isPrivate)
-    case .privateSync:
-      ZStack {
-        RoundedRectangle(cornerRadius: 9, style: .continuous)
-          .fill(ADEColor.cardBackground)
-          .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(ADEColor.border, lineWidth: 0.8))
-          .frame(width: 40, height: 30)
-          .offset(y: -4)
-          .opacity(0.50)
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-          .fill(ADEColor.cardBackground)
-          .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .stroke(ADEColor.accent.opacity(0.45), lineWidth: 1)
-          )
-          .frame(width: 46, height: 36)
-          .overlay {
-            Image(systemName: "icloud.fill")
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(ADEColor.accent)
-          }
-      }
-    case .computer:
-      VStack(spacing: 2) {
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-          .fill(ADEColor.cardBackground)
-          .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(ADEColor.border, lineWidth: 1))
-          .frame(width: 40, height: 26)
-          .overlay(alignment: .bottomTrailing) {
-            Circle()
-              .fill(ADEColor.success)
-              .frame(width: 5, height: 5)
-              .padding(4)
-          }
-        Capsule()
-          .fill(ADEColor.border)
-          .frame(width: 48, height: 3.5)
-      }
-    }
-  }
 }
 
 private struct EmptyGitHubRepositories: View {
@@ -837,9 +457,9 @@ struct RemoteProjectDoorCard: View {
     case .system(let symbol):
       Image(systemName: symbol)
         .font(.title3.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
+        .foregroundStyle(ADEColor.accent)
         .frame(width: 44, height: 44)
-        .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .modifier(ProjectIconWell(tint: ADEColor.accent, radius: 12))
     case .asset(let name):
       Image(name)
         .renderingMode(.template)
@@ -848,23 +468,7 @@ struct RemoteProjectDoorCard: View {
         .frame(width: 22, height: 22)
         .foregroundStyle(ADEColor.textPrimary)
         .frame(width: 44, height: 44)
-        .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    case .glassFolder:
-      GlassFolderMiniature(size: 52)
-        .frame(width: 60, height: 52)
-        .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-          RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .stroke(ADEColor.border.opacity(0.65), lineWidth: 1)
-        )
-    case .layeredGitHub:
-      LayeredGitHubMiniature(size: 48)
-        .frame(width: 60, height: 52)
-        .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-          RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .stroke(ADEColor.border.opacity(0.65), lineWidth: 1)
-        )
+        .modifier(ProjectIconWell(tint: ADEColor.textPrimary, radius: 12))
     }
   }
 }
@@ -893,6 +497,23 @@ private struct DoorCardSurfaceModifier: ViewModifier {
   }
 }
 
+/// The tinted square behind a card's icon: soft shading and one hairline edge.
+private struct ProjectIconWell: ViewModifier {
+  let tint: Color
+  let radius: CGFloat
+  @Environment(\.pixelLength) private var pixel
+
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+    content
+      .background(
+        LinearGradient(colors: [tint.opacity(0.18), tint.opacity(0.09)], startPoint: .top, endPoint: .bottom),
+        in: shape
+      )
+      .overlay(shape.strokeBorder(tint.opacity(0.22), lineWidth: pixel))
+  }
+}
+
 struct RemoteProjectChoiceCard: View {
   let icon: RemoteProjectChoiceIcon
   let title: String
@@ -905,7 +526,7 @@ struct RemoteProjectChoiceCard: View {
       HStack(spacing: 14) {
         iconView
           .frame(width: 40, height: 40)
-          .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+          .modifier(ProjectIconWell(tint: wellTint, radius: 10))
         VStack(alignment: .leading, spacing: 2) {
           Text(title)
             .font(.subheadline.weight(.semibold))
@@ -926,13 +547,19 @@ struct RemoteProjectChoiceCard: View {
     .accessibilityLabel("\(title), \(subtitle)")
   }
 
+  /// A brand mark keeps a neutral well; a symbol takes the accent.
+  private var wellTint: Color {
+    if case .asset = icon { return ADEColor.textPrimary }
+    return ADEColor.accent
+  }
+
   @ViewBuilder
   private var iconView: some View {
     switch icon {
     case .system(let symbol):
       Image(systemName: symbol)
         .font(.body.weight(.medium))
-        .foregroundStyle(ADEColor.textPrimary)
+        .foregroundStyle(ADEColor.accent)
     case .asset(let name):
       Image(name)
         .renderingMode(.template)
@@ -940,10 +567,6 @@ struct RemoteProjectChoiceCard: View {
         .scaledToFit()
         .frame(width: 20, height: 20)
         .foregroundStyle(ADEColor.textPrimary)
-    case .glassFolder:
-      GlassFolderMiniature(size: 32)
-    case .layeredGitHub:
-      LayeredGitHubMiniature(size: 32)
     }
   }
 }
@@ -1155,6 +778,34 @@ private struct DirectoryBrowserRow: View {
   }
 }
 
+/// The GitHub repository name of a new project. The rules match the desktop's
+/// `repoSlugFromProjectName`.
+enum ProjectRepositoryName {
+  static func slug(from projectName: String) -> String {
+    let slug = projectName
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+      .replacingOccurrences(of: "[^a-z0-9._-]+", with: "-", options: .regularExpression)
+      .replacingOccurrences(of: "^[.-]+|[.-]+$", with: "", options: .regularExpression)
+      .replacingOccurrences(of: "-{2,}", with: "-", options: .regularExpression)
+    return String(slug.prefix(100)).replacingOccurrences(of: "[.-]+$", with: "", options: .regularExpression)
+  }
+
+  /// A typed name wins; an empty one follows the project name.
+  static func effective(custom: String?, projectName: String) -> String {
+    let typed = custom?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return typed.isEmpty ? slug(from: projectName) : typed
+  }
+
+  static func isValid(_ name: String) -> Bool {
+    name.count <= 100
+      && !name.hasPrefix(".")
+      && !name.contains("..")
+      && !name.lowercased().hasSuffix(".git")
+      && name.range(of: "^[A-Za-z0-9_.-]+$", options: .regularExpression) != nil
+  }
+}
+
 struct RemoteProjectCreateForm: View {
   @Binding var name: String
   @Binding var parentDir: String
@@ -1163,6 +814,9 @@ struct RemoteProjectCreateForm: View {
   var publish: Binding<Bool>? = nil
   let connected: Bool
   @Binding var owner: String
+  /// nil follows the project name.
+  @Binding var customRepository: String?
+  @Binding var repositoryDescription: String
   @Binding var isPrivate: Bool
   /// Actual visibility if this owner/name was already created on GitHub before a retry.
   var createdRepositoryVisibility: Bool? = nil
@@ -1174,32 +828,23 @@ struct RemoteProjectCreateForm: View {
   let onCreate: () -> Void
 
   private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var trimmedOwner: String { owner.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var repositoryName: String {
+    ProjectRepositoryName.effective(custom: customRepository, projectName: name)
+  }
   private var canCreate: Bool {
     !trimmedName.isEmpty
       && !trimmedName.hasPrefix(".")
       && !trimmedName.contains("/")
       && !trimmedName.contains("\\")
       && (publish != nil || !parentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-      && (publish?.wrappedValue != true || connected && !owner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-  }
-
-  private var bridgeDestination: CreateBridgeDestination {
-    guard let publish else { return .computer }
-    return publish.wrappedValue ? .gitHub : .privateSync
+      && (publish?.wrappedValue != true || connected && !trimmedOwner.isEmpty && ProjectRepositoryName.isValid(repositoryName))
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      DestinationFlowBridge(
-        destination: bridgeDestination,
-        projectName: trimmedName,
-        owner: owner,
-        isPrivate: isPrivate,
-        folderPath: parentDir
-      )
-
       ProjectField(label: "Project name") {
-        TextField("my-new-project", text: $name)
+        TextField("my-project", text: $name)
           .font(.body)
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled()
@@ -1235,107 +880,205 @@ struct RemoteProjectCreateForm: View {
     }
   }
 
+  /// One card: the switch, then the repository's owner, visibility and address.
   private func destinationSection(_ publish: Binding<Bool>) -> some View {
-    VStack(alignment: .leading, spacing: 12) {
-      ADESettingsSection("Where it lives") {
-        ADESettingsRows {
-          Button {
-            publish.wrappedValue = false
-          } label: {
-            ADESettingsRow(
-              title: "Private sync",
-              hint: "Synced privately across your \(Brand.name) devices. Publish to GitHub anytime.",
-              symbol: "lock.shield",
-              tint: publish.wrappedValue ? .slate : .accent
-            ) {
-              if !publish.wrappedValue {
-                Image(systemName: "checkmark")
-                  .font(.subheadline.weight(.semibold))
-                  .foregroundStyle(ADEColor.accent)
-              }
-            }
+    let shape = RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous)
+    return ADESettingsRows {
+      Toggle(isOn: publish) {
+        HStack(spacing: 12) {
+          ADEProviderMark(assetName: "ProviderGitHub", size: 22)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Publish to GitHub")
+              .font(.body.weight(.medium))
+              .foregroundStyle(ADEColor.textPrimary)
+            Text(
+              publish.wrappedValue
+                ? "Creates a repository right away."
+                : "Syncs privately across your \(Brand.name) devices. Publish to GitHub anytime."
+            )
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
           }
-          .buttonStyle(ADEKitRowButtonStyle())
-          .disabled(isSubmitting)
-          .accessibilityAddTraits(!publish.wrappedValue ? .isSelected : [])
-
-          Button {
-            publish.wrappedValue = true
-          } label: {
-            HStack(spacing: 12) {
-              ADEProviderMark(assetName: "ProviderGitHub", size: 15)
-                .frame(width: 28, height: 28)
-                .background(
-                  (publish.wrappedValue ? ADEColor.accent.opacity(0.14) : ADEKit.track),
-                  in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
-              VStack(alignment: .leading, spacing: 2) {
-                Text("GitHub")
-                  .font(.subheadline.weight(.medium))
-                  .foregroundStyle(ADEColor.textPrimary)
-                Text("A repository you can share.")
-                  .font(.footnote)
-                  .foregroundStyle(ADEColor.textSecondary)
-              }
-              .layoutPriority(1)
-              Spacer(minLength: 8)
-              if publish.wrappedValue {
-                Image(systemName: "checkmark")
-                  .font(.subheadline.weight(.semibold))
-                  .foregroundStyle(ADEColor.accent)
-              }
-            }
-            .padding(.horizontal, ADEKit.inset)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-          }
-          .buttonStyle(ADEKitRowButtonStyle())
-          .disabled(isSubmitting)
-          .accessibilityAddTraits(publish.wrappedValue ? .isSelected : [])
         }
       }
+      .tint(ADEColor.accent)
+      .disabled(isSubmitting)
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 13)
 
       if publish.wrappedValue {
-        ADESettingsRows {
-          if !connected {
-            ADESettingsRow(
-              title: "Connect GitHub",
-              hint: "Sign in to choose an owner and create the repository."
-            ) {
-              Button("Connect", action: onConnect)
-                .buttonStyle(ADEKitButtonStyle(prominent: true))
-                .disabled(isSubmitting)
-            }
-          } else {
-            ADESettingsRow(title: "Owner") {
-              HStack(spacing: 8) {
-                PrAvatar(login: owner.trimmingCharacters(in: .whitespacesAndNewlines), size: 22)
-                TextField("GitHub owner", text: $owner)
-                  .textInputAutocapitalization(.never)
-                  .autocorrectionDisabled()
-                  .font(.system(.subheadline, design: .monospaced))
-              }
-              .adeKitField(padding: 8)
-            }
-            Picker("Visibility", selection: $isPrivate) {
-              Text("Private").tag(true)
-              Text("Public").tag(false)
-            }
-            .pickerStyle(.segmented)
-            .padding(12)
-            if let createdVisibility = createdRepositoryVisibility {
-              let actualLabel = createdVisibility ? "private" : "public"
-              let message = createdVisibility == isPrivate
-                ? "Already created on GitHub as \(actualLabel). Tap Create to finish adding it."
-                : "Already created on GitHub as \(actualLabel). Switch back to \(actualLabel) to finish adding it, or pick a new name."
-              InlineProjectNotice(message: message, tone: createdVisibility == isPrivate ? .muted : .danger)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
-            }
+        if connected {
+          ProjectRepositoryRows(
+            projectName: name,
+            owner: $owner,
+            customRepository: $customRepository,
+            repositoryDescription: $repositoryDescription,
+            isPrivate: $isPrivate,
+            createdRepositoryVisibility: createdRepositoryVisibility,
+            isSubmitting: isSubmitting
+          )
+        } else {
+          ADESettingsRow(
+            title: "Connect GitHub",
+            hint: "Sign in to choose an owner and create the repository."
+          ) {
+            Button("Connect", action: onConnect)
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .disabled(isSubmitting)
           }
         }
       }
     }
+    .overlay {
+      // A quiet accent wash while the switch is on.
+      shape
+        .fill(LinearGradient(
+          colors: [ADEColor.accent.opacity(0.10), ADEColor.accent.opacity(0.02)],
+          startPoint: .top,
+          endPoint: .bottom
+        ))
+        .opacity(publish.wrappedValue ? 1 : 0)
+        .animation(.easeOut(duration: 0.22), value: publish.wrappedValue)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+  }
+}
+
+/// The GitHub repository a project gets: owner, name, description, who can see
+/// it, and its address as the person types. New project and Publish to GitHub
+/// show the same rows, inside an `ADESettingsRows` card.
+struct ProjectRepositoryRows: View {
+  /// GitHub's own limit.
+  static let descriptionLimit = 350
+
+  let projectName: String
+  @Binding var owner: String
+  /// nil follows the project name.
+  @Binding var customRepository: String?
+  @Binding var repositoryDescription: String
+  @Binding var isPrivate: Bool
+  /// Actual visibility if this owner/name was already created on GitHub before a retry.
+  var createdRepositoryVisibility: Bool? = nil
+  let isSubmitting: Bool
+
+  @FocusState private var repositoryFocused: Bool
+
+  private var trimmedOwner: String { owner.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var hasProjectName: Bool { !projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+  private var repositoryName: String {
+    ProjectRepositoryName.effective(custom: customRepository, projectName: projectName)
+  }
+  private var repositoryAddress: String {
+    "github.com/\(trimmedOwner)/\(repositoryName.isEmpty ? "my-project" : repositoryName)"
+  }
+  /// Shows the followed name until the person types another one.
+  private var repositoryText: Binding<String> {
+    Binding(
+      get: { customRepository ?? ProjectRepositoryName.slug(from: projectName) },
+      set: { typed in
+        let next = typed.replacingOccurrences(of: "\\s+", with: "-", options: .regularExpression)
+        // SwiftUI writes the shown value back on focus; that is not an edit.
+        guard next != customRepository ?? ProjectRepositoryName.slug(from: projectName) else { return }
+        customRepository = next
+      }
+    )
+  }
+
+  var body: some View {
+    ADESettingsRow(title: "Owner", sizesControlFirst: false) {
+      HStack(spacing: 8) {
+        PrAvatar(login: trimmedOwner, size: 22)
+        // An empty prompt once filled: a prompt would hold the field at its own width.
+        TextField(owner.isEmpty ? "GitHub owner" : "", text: $owner)
+          .accessibilityLabel("GitHub owner")
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textPrimary)
+          // Sits beside its avatar at the row's end; a very long owner scrolls.
+          .fixedSize(horizontal: owner.count < 24, vertical: false)
+      }
+      .disabled(isSubmitting)
+    }
+    ADESettingsRow(title: "Repository", sizesControlFirst: false) {
+      TextField("my-project", text: repositoryText)
+        .accessibilityLabel("Repository name")
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textPrimary)
+        .multilineTextAlignment(.trailing)
+        .focused($repositoryFocused)
+        .onChange(of: repositoryFocused) { _, focused in
+          // A cleared name follows the project name again.
+          if !focused, customRepository?.isEmpty == true { customRepository = nil }
+        }
+        .disabled(isSubmitting)
+    }
+    ADESettingsRow(title: "Description", sizesControlFirst: false) {
+      TextField("Optional", text: Binding(
+        get: { repositoryDescription },
+        set: { repositoryDescription = String($0.prefix(Self.descriptionLimit)) }
+      ))
+        .accessibilityLabel("Description, optional")
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textPrimary)
+        .multilineTextAlignment(.trailing)
+        .disabled(isSubmitting)
+    }
+    ADESettingsRow(title: "Visibility") {
+      Picker("Visibility", selection: $isPrivate) {
+        Text("Private").tag(true)
+        Text("Public").tag(false)
+      }
+      .pickerStyle(.segmented)
+      .labelsHidden()
+      .frame(maxWidth: 176)
+      .disabled(isSubmitting)
+    }
+    if let createdVisibility = createdRepositoryVisibility {
+      let actualLabel = createdVisibility ? "private" : "public"
+      let message = createdVisibility == isPrivate
+        ? "Already created on GitHub as \(actualLabel). Tap Create to finish adding it."
+        : "Already created on GitHub as \(actualLabel). Switch back to \(actualLabel) to finish adding it, or pick a new name."
+      InlineProjectNotice(message: message, tone: createdVisibility == isPrivate ? .muted : .danger)
+        .padding(12)
+    } else if hasProjectName && !ProjectRepositoryName.isValid(repositoryName) {
+      InlineProjectNotice(
+        message: "Use letters, numbers, hyphens, underscores and dots in the repository name.",
+        tone: .danger
+      )
+      .padding(12)
+    } else if !trimmedOwner.isEmpty {
+      repositoryStrip
+    }
+  }
+
+  /// The address the repository gets, with who can see it.
+  private var repositoryStrip: some View {
+    let tone = isPrivate ? ADEColor.success : ADEColor.warning
+    return HStack(spacing: 10) {
+      Text(repositoryAddress)
+        .font(.system(.caption, design: .monospaced))
+        .foregroundStyle(hasProjectName ? ADEColor.textSecondary : ADEColor.textMuted)
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
+        .truncationMode(.middle)
+      Spacer(minLength: 0)
+      Label(isPrivate ? "Private" : "Public", systemImage: isPrivate ? "lock.fill" : "globe")
+        .labelStyle(.titleAndIcon)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(tone)
+        .fixedSize()
+    }
+    .padding(.horizontal, 12)
+    .frame(minHeight: 40)
+    .background(ADEColor.recessedBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .padding(12)
+    .animation(.easeOut(duration: 0.18), value: isPrivate)
+    .accessibilityElement(children: .combine)
   }
 }
 
@@ -1501,43 +1244,59 @@ struct RemoteProjectCloneForm: View {
 }
 
 /// Bottom-pinned CTA bar container used inside `.safeAreaInset(edge: .bottom)`.
+/// Scrolled content fades into the sheet's own page color. The fade bleeds past
+/// both side safe areas, so nothing stops short at the iPhone Duo's side rail.
 struct ProjectPinnedCTABar<Content: View>: View {
-  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @ViewBuilder var content: () -> Content
 
   var body: some View {
-    VStack(spacing: 0) {
-      Divider()
-      content()
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
-        .frame(maxWidth: 640)
-        .frame(maxWidth: .infinity)
-    }
-    .background {
-      if reduceTransparency {
-        ADEColor.surfaceBackground.ignoresSafeArea(edges: .bottom)
-      } else {
-        Rectangle()
-          .fill(.bar)
-          .ignoresSafeArea(edges: .bottom)
+    content()
+      .padding(.horizontal, 20)
+      .padding(.top, 20)
+      .padding(.bottom, 12)
+      .frame(maxWidth: 640)
+      .frame(maxWidth: .infinity)
+      .background {
+        VStack(spacing: 0) {
+          LinearGradient(
+            colors: [ADEColor.pageBackground.opacity(0), ADEColor.pageBackground],
+            startPoint: .top,
+            endPoint: .bottom
+          )
+          .frame(height: 20)
+          ADEColor.pageBackground
+        }
+        .ignoresSafeArea(edges: [.bottom, .horizontal])
+        .allowsHitTesting(false)
       }
-    }
   }
 }
 
 /// Full-width 50pt primary CTA button pinned at the bottom of sheet steps.
 struct ProjectPinnedPrimaryButtonStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
     configuration.label
       .font(.body.weight(.semibold))
       .foregroundStyle(Color.white)
       .frame(maxWidth: .infinity, minHeight: 50)
-      .background(
-        ADEColor.accent.opacity(configuration.isPressed ? 0.82 : 1),
-        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-      )
-      .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .background {
+        // Slight shading toward the bottom, and one light line on the top edge.
+        shape
+          .fill(ADEColor.accent)
+          .overlay(shape.fill(LinearGradient(
+            colors: [Color.black.opacity(0), Color.black.opacity(0.14)],
+            startPoint: .top,
+            endPoint: .bottom
+          )))
+          .overlay(shape.strokeBorder(LinearGradient(
+            colors: [Color.white.opacity(0.30), Color.white.opacity(0)],
+            startPoint: .top,
+            endPoint: UnitPoint(x: 0.5, y: 0.35)
+          ), lineWidth: 1))
+          .opacity(configuration.isPressed ? 0.82 : 1)
+      }
+      .contentShape(shape)
       .modifier(ADEKitDisabledDim())
   }
 }
@@ -1657,5 +1416,261 @@ private func projectNameFromGitHubUrl(_ value: String) -> String? {
 private extension String {
   var nilIfEmpty: String? {
     isEmpty ? nil : self
+  }
+}
+
+// MARK: - Publish to GitHub
+
+/// GitHub refused to let DAEX create a repository: where the person allows it.
+struct ProjectGitHubApproval: Equatable {
+  let manageURL: URL
+  /// GitHub's own new-repository page with the name filled in.
+  let newRepositoryURL: URL?
+
+  /// Nil for any other failure, and for an address that is not GitHub's.
+  init?(_ error: Error) {
+    guard let change = error as? AccountProjectsClient.ChangeError,
+          let manageURL = Self.gitHubURL(change.manageUrl) else { return nil }
+    self.manageURL = manageURL
+    newRepositoryURL = Self.gitHubURL(change.githubNewUrl)
+  }
+
+  static func gitHubURL(_ text: String?) -> URL? {
+    guard let text, let url = URL(string: text), url.scheme == "https", url.host?.lowercased() == "github.com" else { return nil }
+    return url
+  }
+}
+
+/// One tap to GitHub's approval page, then the same button again.
+struct ProjectGitHubApprovalCard: View {
+  let approval: ProjectGitHubApproval
+  let owner: String
+  /// The sheet's button, named in the sentence: "Publish".
+  let retryTitle: String
+  /// An empty repository the person makes on GitHub works too.
+  var offersNewRepository = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(alignment: .top, spacing: 10) {
+        Image(systemName: "lock.shield")
+          .font(.system(size: 17, weight: .medium))
+          .foregroundStyle(ADEColor.warning)
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 3) {
+          Text("GitHub needs your approval")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+          Text("Let \(Brand.name) create repositories for \(owner). Then come back and tap \(retryTitle) again.")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      Link(destination: approval.manageURL) {
+        Label("Approve on GitHub", systemImage: "arrow.up.right")
+          .frame(maxWidth: .infinity)
+      }
+      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
+      .accessibilityIdentifier("Project.ApproveOnGitHub")
+      if offersNewRepository, let url = approval.newRepositoryURL {
+        Link("Or create an empty repository yourself", destination: url)
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.accentText)
+          .frame(maxWidth: .infinity, minHeight: 32)
+      }
+    }
+    .padding(14)
+    .adeKitCard(padding: nil)
+  }
+}
+
+/// Puts a private DAEX project on GitHub: the New project card's owner,
+/// repository, description and visibility, for a project that already exists.
+/// The account server copies every branch, so no computer has to be on.
+struct ProjectPublishSheet: View {
+  let project: AccountProject
+
+  @ObservedObject private var store = AccountProjectStore.shared
+  @ObservedObject private var github = GitHubAccountConnection.shared
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.openURL) private var openURL
+
+  @State private var owner = ""
+  @State private var customRepository: String?
+  @State private var repositoryDescription = ""
+  @State private var isPrivate = true
+  @State private var publishing = false
+  @State private var errorText: String?
+  @State private var approval: ProjectGitHubApproval?
+  @State private var published: Published?
+
+  private struct Published: Equatable {
+    let fullName: String
+    let url: URL?
+  }
+
+  private var trimmedOwner: String { owner.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var repositoryName: String {
+    ProjectRepositoryName.effective(custom: customRepository, projectName: project.shownName)
+  }
+  private var canPublish: Bool {
+    github.state.isConnected && !trimmedOwner.isEmpty && ProjectRepositoryName.isValid(repositoryName)
+  }
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(spacing: 16) {
+          if let published {
+            RemoteProjectSuccessView(
+              title: "\(project.shownName) is on GitHub",
+              detail: published.fullName,
+              notice: nil,
+              canOpen: published.url != nil,
+              openTitle: "View on GitHub",
+              onStay: { dismiss() },
+              onOpen: {
+                if let url = published.url { openURL(url) }
+                dismiss()
+              }
+            )
+          } else {
+            repositoryCard
+            if let approval {
+              ProjectGitHubApprovalCard(
+                approval: approval, owner: trimmedOwner, retryTitle: "Publish", offersNewRepository: true
+              )
+            } else if let errorText {
+              InlineProjectNotice(message: errorText, tone: .danger)
+            }
+          }
+        }
+        .padding(20)
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
+      }
+      .scrollEdgeEffectStyle(.soft, for: .top)
+      .safeAreaInset(edge: .bottom) {
+        if published == nil, github.state.isConnected {
+          ProjectPinnedCTABar {
+            Button {
+              Task { await publish() }
+            } label: {
+              if publishing {
+                HStack(spacing: 8) {
+                  ProgressView().tint(.white)
+                  Text("Publishing\u{2026}")
+                }
+              } else {
+                Text("Publish")
+              }
+            }
+            .buttonStyle(ProjectPinnedPrimaryButtonStyle())
+            .disabled(!canPublish || publishing)
+            .accessibilityIdentifier("Project.Publish")
+          }
+        }
+      }
+      .adeAtmosphericBackground(.sheet)
+      .navigationTitle(published == nil ? "Publish to GitHub" : "")
+      .navigationBarTitleDisplayMode(.inline)
+      // No bar fill: on the iPhone Duo its edge stops short at the side rail.
+      .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+      .modifier(KeepsSheetHeader())
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Close") { dismiss() }
+            .disabled(publishing)
+        }
+      }
+    }
+    .presentationDetents([.large])
+    .presentationDragIndicator(.visible)
+    .interactiveDismissDisabled(publishing)
+    .task { await github.refreshStatus() }
+    .onChange(of: github.state.login, initial: true) { _, login in owner = login ?? "" }
+    // The approval names one owner.
+    .onChange(of: trimmedOwner) { _, _ in approval = nil }
+  }
+
+  private var repositoryCard: some View {
+    ADESettingsRows {
+      HStack(spacing: 12) {
+        ADEProviderMark(assetName: "ProviderGitHub", size: 22)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(project.shownName)
+            .font(.body.weight(.medium))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+          Text("Creates a repository with every branch and its history.")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 13)
+
+      if github.state.isConnected {
+        ProjectRepositoryRows(
+          projectName: project.shownName,
+          owner: $owner,
+          customRepository: $customRepository,
+          repositoryDescription: $repositoryDescription,
+          isPrivate: $isPrivate,
+          isSubmitting: publishing
+        )
+      } else {
+        VStack(alignment: .leading, spacing: 10) {
+          Text("Connect GitHub to choose an owner and create the repository.")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          GitHubAuthRecoveryControls(connectAccessibilityIdentifier: "Project.Publish.ConnectGitHub")
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+  }
+
+  private func publish() async {
+    guard canPublish, !publishing else { return }
+    publishing = true
+    errorText = nil
+    approval = nil
+    defer { publishing = false }
+    let description = repositoryDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+    do {
+      let result = try await store.publishDirect(
+        projectId: project.id,
+        owner: trimmedOwner,
+        name: repositoryName,
+        description: description.isEmpty ? nil : description,
+        isPrivate: isPrivate
+      )
+      ADEHaptics.success()
+      published = Published(fullName: result.fullName, url: ProjectGitHubApproval.gitHubURL(result.htmlUrl))
+    } catch {
+      let change = error as? AccountProjectsClient.ChangeError
+      if change?.unconfirmed == true {
+        // The answer was lost: the account's list says whether it finished.
+        await store.refresh(startingNow: true)
+        if let now = store.liveProjects.first(where: { $0.id == project.id }), now.isGitHub {
+          ADEHaptics.success()
+          published = Published(
+            fullName: now.addressLabel,
+            url: ProjectGitHubApproval.gitHubURL("https://\(now.host)/\(now.owner)/\(now.name)")
+          )
+          return
+        }
+      }
+      ADEHaptics.error()
+      approval = ProjectGitHubApproval(error)
+      errorText = change?.message ?? SyncUserFacingError.message(for: error)
+    }
   }
 }

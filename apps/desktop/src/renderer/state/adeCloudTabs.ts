@@ -64,13 +64,14 @@ export function canonicalAccountProjectOrigin(
 
 /** The ADE Cloud tab of an account project. */
 export function adeCloudProjectOf(
-  project: Pick<AccountProjectView, "id" | "host" | "owner" | "name">
+  project: Pick<AccountProjectView, "id" | "host" | "owner" | "name" | "displayName" | "iconDataUrl" | "iconSource">
     & Partial<Pick<AccountProjectView, "storageKind" | "repoKey" | "stableId">>,
   displayName?: string | null,
 ): AdeCloudBindingProject {
   return {
     accountProjectId: project.id,
-    displayName: displayName?.trim() || project.name,
+    displayName: project.displayName || displayName?.trim() || project.name,
+    iconDataUrl: project.iconSource ? project.iconDataUrl ?? null : project.iconDataUrl ?? undefined,
     gitOriginUrl: canonicalAccountProjectOrigin(project),
   };
 }
@@ -131,9 +132,10 @@ export function healedAdeCloudBinding(binding: RemoteOpenProjectBinding): Remote
   const healed = adeCloudBinding({
     ...fromTab,
     gitOriginUrl: nextOrigin,
-    iconDataUrl: binding.iconDataUrl ?? null,
+    iconDataUrl: fromTab.iconDataUrl === undefined ? binding.iconDataUrl ?? null : fromTab.iconDataUrl,
   });
-  return healed.key === binding.key && healed.gitOriginUrl === (binding.gitOriginUrl ?? null) ? binding : healed;
+  return healed.key === binding.key && healed.gitOriginUrl === (binding.gitOriginUrl ?? null)
+    && healed.displayName === binding.displayName && healed.iconDataUrl === (binding.iconDataUrl ?? null) ? binding : healed;
 }
 
 const lacksOrigin = (binding: OpenProjectBinding | null): boolean =>

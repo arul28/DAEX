@@ -1,4 +1,4 @@
-import fsSync from "node:fs";
+import { readProjectSnapshot } from "./accountProjectMetadata";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -50,24 +50,10 @@ const jobs = new Map<string, Job>();
 const requests = new Map<string, Job>();
 
 function readCachedAccountProjects(home: string, accountUserId: string | null): AccountProjectView[] {
-  if (!accountUserId) return [];
-  try {
-    const parsed = JSON.parse(fsSync.readFileSync(path.join(home, "account-projects.json"), "utf8")) as {
-      version?: unknown;
-      userId?: unknown;
-      cursor?: unknown;
-      projects?: Record<string, AccountProjectView>;
-    };
-    if (!parsed || typeof parsed !== "object") return [];
-    if (parsed.version !== 2 && parsed.version !== 1) return [];
-    if (parsed.userId !== accountUserId || parsed.cursor === null || parsed.cursor === undefined) return [];
-    if (!parsed.projects || typeof parsed.projects !== "object") return [];
-    return Object.values(parsed.projects).filter(
-      (project) => project && project.removedAt === null && project.mergedInto === null,
-    );
-  } catch {
-    return [];
-  }
+  const snapshot = readProjectSnapshot(home, accountUserId);
+  return Object.values(snapshot?.projects ?? {}).filter(
+    (project) => project && project.removedAt === null && project.mergedInto === null,
+  );
 }
 
 async function stat(file: string) {
@@ -314,6 +300,7 @@ export function createProjectCopyService(
         case "projects.setDefaultFolder": return setDefaultFolder(args.dir as string | null, home);
         case "projects.browseFolders": return browseProjectDirectories(args);
         case "projects.planCopy": return planCopy(args);
+        case "projects.executeCopy":
         case "projects.ensureCopy": return ensureCopy(args as EnsureCopyRequest).state;
         case "projects.copyStatus": return jobFor(String(args.jobId)).state;
         case "projects.cancelCopy": {

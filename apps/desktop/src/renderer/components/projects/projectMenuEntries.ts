@@ -1,5 +1,7 @@
 import { Copy, DownloadSimple, FolderSimpleDashed, ImageSquare, PencilSimple, PushPin, PushPinSlash, Textbox } from "@phosphor-icons/react";
 
+import { readAccountProjectList, thisMachineKeyNow } from "../../state/accountProjectListStore";
+import { projectRecordScope } from "../../../shared/projectRecord";
 import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { ContextMenuEntry } from "../ui/ContextMenu";
@@ -91,7 +93,11 @@ export function projectMenuSections(
     : [];
 
   const projectRows: ContextMenuEntry[] = [];
-  if (!webMode && project.available) {
+  const scope = projectRecordScope(project.gitOriginUrl ?? project.binding?.gitOriginUrl ?? null);
+  const account = readAccountProjectList().projects.find((row) =>
+      row.id === remote?.projectId || (scope && (row.repoKey === scope || row.aliases.includes(scope)))
+      || (!remote && row.copies.some((copy) => copy.rootPath === project.rootPath && copy.machineKey === thisMachineKeyNow())));
+  if (account || (!webMode && project.available)) {
     projectRows.push({
       kind: "item",
       key: "icon",
@@ -99,6 +105,7 @@ export function projectMenuSections(
       icon: ImageSquare,
       onSelect: () =>
         actions.onChangeIcon({
+          accountProjectId: account?.id,
           rootPath: project.rootPath,
           displayName: project.displayName,
           hostTargetId: remote?.targetId ?? null,
@@ -107,10 +114,10 @@ export function projectMenuSections(
         }),
     });
   }
-  if (!webMode) {
+  if (!webMode || account) {
     const shownName = project.shownName || project.displayName;
     const gitOriginUrl = project.gitOriginUrl ?? project.binding?.gitOriginUrl ?? null;
-    const unnamedRemote = remote && !gitOriginUrl;
+    const unnamedRemote = remote && !gitOriginUrl && !account;
     projectRows.push({
       kind: "item",
       key: "rename",
@@ -121,7 +128,8 @@ export function projectMenuSections(
       onSelect: () => {
         void import("./ProjectNameDialog").then((m) =>
           m.openProjectNameDialog({
-            currentName: shownName,
+            accountProjectId: account?.id,
+            currentName: account?.displayName ?? shownName,
             folderName: folderNameOf(project.rootPath),
             rootPath: remote ? null : project.rootPath,
             gitOriginUrl,
@@ -129,6 +137,9 @@ export function projectMenuSections(
         );
       },
     });
+  }
+  if (!webMode) {
+    const shownName = project.shownName || project.displayName;
     const folderBlock = projectFolderActionBlock(project);
     const folderHint = folderBlock ? (remote ? `On ${remote.runtimeName || "another computer"}` : !isMacPlatform() ? "macOS only" : undefined) : undefined;
     const folderTarget = { projectRoot: project.rootPath, projectName: shownName };

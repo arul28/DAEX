@@ -16,6 +16,8 @@ export const PROJECT_PUBLISH_REASON_MAX_CHARS = 500;
 export const PROJECT_PUBLISH_QUESTION_IDS = {
   owner: "publish_github_owner",
   name: "publish_github_name",
+  /** Only the native card sends it; there is no question for it in the fallback. */
+  description: "publish_github_description",
   visibility: "publish_github_visibility",
   confirm: "publish_github_confirm",
 } as const;
@@ -96,12 +98,15 @@ export function readPublishToGithubRequestCard(
 export function publishToGithubAnswers(args: {
   owner?: string | null;
   name: string;
+  description?: string | null;
   isPrivate: boolean;
 }): Record<string, string> {
+  const description = args.description?.trim();
   return {
     [PROJECT_PUBLISH_QUESTION_IDS.confirm]: "publish",
     [PROJECT_PUBLISH_QUESTION_IDS.owner]: args.owner?.trim() ?? "",
     [PROJECT_PUBLISH_QUESTION_IDS.name]: args.name.trim(),
+    ...(description ? { [PROJECT_PUBLISH_QUESTION_IDS.description]: description } : {}),
     [PROJECT_PUBLISH_QUESTION_IDS.visibility]: args.isPrivate ? "private" : "public",
   };
 }

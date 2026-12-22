@@ -50,7 +50,7 @@ import type {
   ComposioWhereScope,
 } from "../shared/composioConnections";
 import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowserLoginCapture";
-import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
+import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
 import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
@@ -7110,8 +7110,14 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.projectAccountList, pin?.kind === "remote" ? { targetId: pin.targetId } : {}),
     // The brain of the tab read a changed account project list. Machine-wide
     // news, so it follows the tab's runtime: no pin.
-    onAccountListChanged: (cb: () => void): (() => void) =>
-      remoteAccountProjectsChangedFanout.subscribe(() => cb()),
+    onAccountListChanged: (cb: () => void): (() => void) => {
+      const changed = () => { projectIconCache.clear(); cb(); };
+      const stop = remoteAccountProjectsChangedFanout.subscribe(changed);
+      ipcRenderer.on(IPC.projectAccountListChanged, changed);
+      return () => { stop(); ipcRenderer.removeListener(IPC.projectAccountListChanged, changed); };
+    },
+    accountMetadata: async (id: string, patch: AccountProjectMetadata): Promise<AccountProjectView> =>
+      ipcRenderer.invoke(IPC.projectAccountMetadata, { id, patch }),
     accountAdd: async (origin: string): Promise<AccountProjectChangeResult> =>
       ipcRenderer.invoke(IPC.projectAccountAdd, { origin }),
     accountRemove: async (projectId: string): Promise<AccountProjectChangeResult> =>

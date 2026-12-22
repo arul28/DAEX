@@ -1,3 +1,4 @@
+import { createProjectCopyService } from "../../../../desktop/src/main/services/projects/projectCopyService";
 import fs from "node:fs";
 import { DesktopPairedMachineStore } from "../../../../desktop/src/main/services/remoteRuntime/syncPairedMachineStore";
 import { openPairedSyncConnection } from "../../../../desktop/src/main/services/remoteRuntime/syncRuntimeTransport";
@@ -2468,6 +2469,12 @@ describe("sync host account authentication", () => {
     const host = createSyncHostService({
       ...baseArgs,
       ...accountDependencies(),
+      projectCatalogProvider: {
+        ...baseArgs.projectCatalogProvider,
+        copyCommand: createProjectCopyService({
+          path: path.join(secretsDir, "projects.json"), list: () => [], add: vi.fn(),
+        }, () => ownerUserId, vi.fn()).command,
+      },
       pinStore,
       pairingSecretsPath,
       sharedListener: listener,
@@ -2545,6 +2552,20 @@ describe("sync host account authentication", () => {
         "relay stored-key account hello_ok",
       );
       expect(pairingStore.getPairingRecord(peer.deviceId)?.dpopPublicKey).toBe(legitimateKey.publicKeyX963);
+      // An account phone may plan a copy unrelated to the open project.
+      const planOn = async (client: typeof relayAccountClient) => {
+        const action = "projects.planCopy";
+        client.ws.send(encodeSyncEnvelope({
+          type: "command", requestId: action,
+          payload: { commandId: action, action, args: {
+            source: { explicitCloneUrl: "https://github.com/example/copied.git" }, parentOverride: projectRoot,
+          } },
+        }));
+        await expect(waitForEnvelope(client.envelopes, "command_result", action)).resolves.toMatchObject({
+          payload: { ok: true, result: { placement: "clone", displayPath: path.join(fs.realpathSync(projectRoot), "copied") } },
+        });
+      };
+      await planOn(relayAccountClient);
       const replacement = (accountHello.payload as {
         accountPairing?: { deviceId: string; secret: string };
       }).accountPairing;
@@ -2583,6 +2604,8 @@ describe("sync host account authentication", () => {
         () => directPairedClient.envelopes.find((envelope) => envelope.type === "hello_ok"),
         "direct account-minted paired hello_ok after relay re-auth",
       );
+
+      await planOn(directPairedClient);
 
       const relayWithoutAccount = await openAccountClient(port, listener.getRelayBridgeProof());
       clients.push(relayWithoutAccount);

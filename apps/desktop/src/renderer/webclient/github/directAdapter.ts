@@ -1,3 +1,5 @@
+import { appGrantAllowsCapability, appInstallationGrantForOwner } from "../../../shared/github/githubAppGrant";
+import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import type {
   GithubDirectClientState,
   GithubDirectData,
@@ -12,6 +14,7 @@ import { createWebGithubAccountCredential, type WebGithubAccountSource } from ".
 export type WebCreateGithubRepoInput = {
   owner?: string | null;
   name: string;
+  description?: string;
   isPrivate: boolean;
   personalLogin?: string | null;
 };
@@ -62,6 +65,7 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
     const repoName = input.name.trim();
     const owner = input.owner?.trim() ?? "";
     const personalLogin = input.personalLogin?.trim() ?? "";
+    const description = input.description?.trim() ?? "";
     if (!GITHUB_REPO_PATTERN.test(repoName)) {
       throw new Error("Enter a valid GitHub repository name.");
     }
@@ -73,12 +77,54 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
     if (!tokenAnswer.ok) {
       throw new Error(tokenAnswer.error.message || "Connect GitHub before creating a GitHub repository.");
     }
-    const useUserEndpoint = !owner || (personalLogin !== "" && owner.toLowerCase() === personalLogin.toLowerCase());
+    const checkScope = () => {
+      if (credential.scopeKey() !== scopeBefore) throw new Error("Your account changed while creating the repository. Try again.");
+    };
+    let token = tokenAnswer.token;
+    const get = async (path: string) => {
+      const send = () => fetch("https://api.github.com" + path, {
+        headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json" },
+        credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
+      });
+      checkScope();
+      let response = await send();
+      if (response.status === 401) {
+        const replacement = await credential.onRejected(token);
+        checkScope();
+        if (replacement) {
+          token = replacement;
+          response = await send();
+        }
+      }
+      const data = await response.json().catch(() => null);
+      checkScope();
+      if (!response.ok && response.status !== 403) throw new Error(parseGithubErrorMessage(data, response.status));
+      return data;
+    };
+    const login = personalLogin || (await get("/user"))?.login;
+    const target = owner || login;
+    if (typeof target !== "string" || !GITHUB_OWNER_PATTERN.test(target)) throw new Error("Check your GitHub connection.");
+    let grant = appInstallationGrantForOwner(null, target);
+    for (let page = 1; page <= 10; page++) {
+      const data = await get("/user/installations?per_page=100&page=" + page);
+      grant = appInstallationGrantForOwner(data, target);
+      if (grant.installed || !Array.isArray(data?.installations) || data.installations.length < 100) break;
+    }
+    const approval = () => {
+      const code = "github_app_repo_create_needs_approval";
+      const manageUrl = grant.manageUrl ?? (grant.installed
+        ? "https://github.com/settings/installations" : "https://github.com/apps/daex-dev/installations/new");
+      const githubNewUrl = "https://github.com/new?name=" + encodeURIComponent(repoName);
+      return Object.assign(new Error(encodeCodedErrorMessage(code, "Approve repository creation on GitHub or create the repository there.")),
+        { code, manageUrl, githubNewUrl });
+    };
+    if (!appGrantAllowsCapability(grant, "repo-create")) throw approval();
+    const useUserEndpoint = !owner || owner.toLowerCase() === login?.toLowerCase();
     const url = useUserEndpoint
       ? "https://api.github.com/user/repos"
       : `https://api.github.com/orgs/${encodeURIComponent(owner)}/repos`;
     const postWith = async (token: string) => await fetch(url, {
-      method: "POST",
+      method: "POST", redirect: "error",
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: "application/vnd.github+json",
@@ -86,6 +132,7 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
       },
       body: JSON.stringify({
         name: repoName,
+        ...(description ? { description } : {}),
         private: input.isPrivate,
         auto_init: true,
       }),
@@ -93,15 +140,15 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
       referrerPolicy: "no-referrer",
       cache: "no-store",
     });
-    let response = await postWith(tokenAnswer.token);
+    let response = await postWith(token);
     if (response.status === 401) {
-      const refreshed = await credential.onRejected(tokenAnswer.token);
+      const refreshed = await credential.onRejected(token);
+      checkScope();
       if (refreshed) response = await postWith(refreshed);
     }
     const body = await response.json().catch(() => null);
-    if (credential.scopeKey() !== scopeBefore) {
-      throw new Error("Your account changed while creating the repository. Try again.");
-    }
+    checkScope();
+    if (response.status === 403) throw approval();
     if (response.status !== 201 || !body || typeof body !== "object") {
       throw new Error(parseGithubErrorMessage(body, response.status));
     }

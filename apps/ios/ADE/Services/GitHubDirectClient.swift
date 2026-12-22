@@ -505,22 +505,64 @@ final class GitHubDirectClient {
     let isPrivate: Bool
   }
 
-  func createProjectRepository(owner: String, name: String, isPrivate: Bool) async throws -> CreatedProjectRepository {
+  func checkRepoCreateAccess(owner: String) async throws -> (allowed: Bool, manageUrl: String) {
+    let answer: Result<GitHubAppInstallationGrant, GitHubDirectError> = await read(repo: nil, background: false) { token, scope in
+      let pages = try await self.list(path: "/user/installations", query: ["per_page": "100"],
+                                      maxPages: 10, token: token, scope: scope, repo: nil)
+      return .success(GitHubAppInstallationGrant.forOwner(["installations": pages.items], owner: owner))
+    }
+    let grant: GitHubAppInstallationGrant
+    switch answer {
+    case .success(let installation): grant = installation
+    case .failure(let error) where error.kind == .forbidden: grant = .notInstalled
+    case .failure(let error): throw error
+    }
+    let allowed = grant.installed && !grant.suspended
+      && (grant.permissions["repository_creation"] == "write" || grant.permissions["administration"] == "write")
+    let manage = grant.manageUrl ?? (grant.installed
+      ? "https://github.com/settings/installations" : "https://github.com/apps/daex-dev/installations/new")
+    return (allowed, manage)
+  }
+
+  func createProjectRepository(owner: String, name: String, description: String? = nil, isPrivate: Bool) async throws -> CreatedProjectRepository {
     let connection = GitHubAccountConnection.shared
     let denied = AccountProjectsClient.ChangeError(status: nil, message: "Check the GitHub owner, repository name and permission to create repositories.")
     guard let scope = connection.accountUserId, let login = connection.state.login,
           owner.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$"#, options: .regularExpression) != nil,
-          case .success(let token) = await connection.token(), connection.accountUserId == scope else { throw denied }
+          name.range(of: #"^[a-zA-Z0-9_.-]{1,100}$"#, options: .regularExpression) != nil else { throw denied }
+    let epoch = signInEpoch
+    let (allowed, manage) = try await checkRepoCreateAccess(owner: owner)
+    func approval(_ reason: String? = nil) -> AccountProjectsClient.ChangeError {
+      let prefix = reason.map { $0 + " " } ?? ""
+      return AccountProjectsClient.ChangeError(status: 403, message: prefix + "Approve repository creation on GitHub at " + manage,
+        code: "github_app_repo_create_needs_approval", manageUrl: manage, githubNewUrl: "https://github.com/new?name=" + name)
+    }
+    guard allowed else { throw approval() }
+    guard case .success(let token) = await connection.token(), connection.accountUserId == scope,
+          epoch == signInEpoch else { throw denied }
     let route = owner.lowercased() == login.lowercased() ? "/user/repos" : "/orgs/\(owner)/repos"
     guard let url = URL(string: "https://api.github.com" + route) else { throw denied }
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try JSONSerialization.data(withJSONObject: ["name": name, "private": isPrivate, "auto_init": true])
+    var fields: [String: Any] = ["name": name, "private": isPrivate, "auto_init": true]
+    if let description = description?.trimmingCharacters(in: .whitespacesAndNewlines), !description.isEmpty {
+      fields["description"] = description
+    }
+    request.httpBody = try JSONSerialization.data(withJSONObject: fields)
     let (data, response) = try await session.data(for: request)
-    guard connection.accountUserId == scope, (response as? HTTPURLResponse)?.statusCode == 201,
-          let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+    guard connection.accountUserId == scope, epoch == signInEpoch, let http = response as? HTTPURLResponse else { throw denied }
+    let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    guard http.statusCode == 201 else {
+      let detail = (payload?["errors"] as? [[String: Any]])?.first?["message"] as? String
+      let message = detail ?? (payload?["message"] as? String)
+      if http.statusCode == 403, http.value(forHTTPHeaderField: "X-RateLimit-Remaining") != "0",
+         http.value(forHTTPHeaderField: "Retry-After") == nil { throw approval(message) }
+      throw AccountProjectsClient.ChangeError(status: http.statusCode,
+        message: message ?? "GitHub could not create the repository (HTTP \(http.statusCode)).")
+    }
+    guard let body = payload,
           let actual = body["name"] as? String, let ownerInfo = body["owner"] as? [String: Any],
           let account = ownerInfo["login"] as? String else { throw denied }
     let actualPrivate = (body["private"] as? Bool) ?? isPrivate

@@ -23,6 +23,6 @@ export function CloneLocallyDialog({
   if (!target) return null;
   return <CloneToMachineDialog open repoKey={repoKeyForUrl(target.gitOriginUrl) ?? target.gitOriginUrl}
     machine={{ name: "this computer", targetId: null, machineId: THIS_MACHINE_ID }}
-    url={target.gitOriginUrl} repoName={target.displayName} otherProjectPaths={[]} sendsMessage={false}
+    url={target.gitOriginUrl} repoName={target.displayName}
     onCancel={onClose} confirmLabel="Add copy" onReady={(copy) => { onClose(); void onOpenProject(copy); }} />;
 }
