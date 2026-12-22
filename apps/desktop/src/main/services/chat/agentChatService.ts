@@ -87093,7 +87093,6 @@ export function createAgentChatService(args: {
           attachments,
           contextAttachments,
           metadata,
-          ...(metadata?.hostContinuation?.reason === "event_wait" ? { clientSendId } : {}),
           ...sentByUserField,
         },
         { awaitDispatch: false, pendingTurnStart, scoutWakeGated: true },

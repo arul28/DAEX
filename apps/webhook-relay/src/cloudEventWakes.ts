@@ -276,6 +276,7 @@ export function linearEventFacts(eventType: string, action: string, payload: Rec
   const waitFacts = linearWaitFacts(dispatches);
   const facts: RoutineEventFacts[] = dispatches.map((dispatch) => ({
     type: dispatch.triggerType,
+    linearAudience: waitFacts.some(fact => fact.event === dispatch.triggerType) ? undefined : "rule",
     linearIssueId: dispatch.linear?.issue.id,
     linearIdentifier: waitFacts[0]?.identifier,
     linearState: waitFacts[0]?.state,
@@ -290,7 +291,9 @@ export function linearEventFacts(eventType: string, action: string, payload: Rec
   }));
   for (const fact of waitFacts) {
     if (!facts.some(entry => entry.type === fact.event)) {
-      facts.push({ type: fact.event, linearIssueId: fact.issue, linearIdentifier: fact.identifier, linearState: fact.state });
+      // Preserve the issue context without making a synthetic wait event
+      // eligible for a saved rule the desktop would never dispatch.
+      facts.push({ ...facts[0], type: fact.event, linearAudience: "wait" });
     }
   }
   return facts;

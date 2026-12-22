@@ -290,6 +290,8 @@ struct CtoToolChip: Identifiable, Hashable {
   var full: String? = nil
   var fullDetail: String? = nil
   let failed: Bool
+  /// Display labels alone omit the time, conditions and target of a job.
+  var retryIdentity: Data? = nil
   /// `started` on another machine or ADE Cloud only: where the chat runs, so
   /// its row can open it there. Nil for every other chip.
   var remote: CtoRemoteSpawn? = nil
@@ -476,6 +478,10 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
   default:
     return nil
   }
+  // A corrected tracking description can still refer to the same title and target.
+  var objective = args
+  if name == "trackWork", ctoStr(args["title"]) != nil { objective.removeValue(forKey: "text") }
+  let identity = try? JSONSerialization.data(withJSONObject: [name: objective], options: .sortedKeys)
   return CtoToolChip(
     id: card.id,
     kind: kind,
@@ -484,7 +490,8 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
     detail: detail,
     full: text,
     fullDetail: fullDetail,
-    failed: failed
+    failed: failed,
+    retryIdentity: args.isEmpty ? nil : identity
   )
 }
 
@@ -835,11 +842,10 @@ func ctoThreadEntries(
   var folded = Set<Int>()
   for indices in turns.values {
     guard let last = indices.last else { continue }
-    var later = Set<String>()
+    var later = Set<Data>()
     let actions = indices.flatMap { drawn[$0].chips ?? [] }
     let kept = actions.reversed().filter { chip in
-      guard let label = chip.full ?? chip.text else { return true }
-      let key = chip.kind.rawValue + ":" + label.lowercased()
+      guard let key = chip.retryIdentity else { return true }
       let first = later.insert(key).inserted
       return !chip.failed || first
     }

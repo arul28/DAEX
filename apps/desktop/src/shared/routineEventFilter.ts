@@ -133,6 +133,8 @@ export type RoutineEventFacts = {
   type: string;
   eventName?: string | null;
   repo?: string | null;
+  /** A sparse Linear update can map to different types for saved rules and one-shot waits. */
+  linearAudience?: "rule" | "wait";
   linearIssueId?: string;
   linearIdentifier?: string;
   linearState?: string;
@@ -217,6 +219,7 @@ export function routineEventMatches(filter: RoutineEventFilter, facts: RoutineEv
   const type = routineEventType(filter.type);
   if (!type || type !== routineEventType(facts.type)) return false;
 
+  if (facts.linearAudience && facts.linearAudience !== (filter.waitUntil ? "wait" : "rule")) return false;
   if (filter.waitUntil && Date.parse(filter.waitUntil) <= Date.now()) return false;
   if (filter.linearIssue) {
     const issue = filter.linearIssue.toLowerCase();

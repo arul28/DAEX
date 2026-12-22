@@ -11,8 +11,10 @@ import {
 it("narrows sparse Linear updates and nested comments before waking a paid computer", () => {
   const data = { id: "uuid", identifier: "ENG-8", assigneeId: "person", state: { name: "Done" } };
   const facts = linearEventFacts("Issue", "update", { data, updatedFrom: { stateId: "old" } }, "changed");
-  const filter = { type: "linear.issue_status_changed" as const, linearIssue: "eng-8", linearState: "Done" };
+  const filter = { type: "linear.issue_status_changed" as const, waitUntil: "2099-01-01T00:00:00Z", linearIssue: "eng-8", linearState: "Done" };
   const matches = (condition: RoutineEventFilter) => facts.some(fact => routineEventFiltersMatch([condition], fact));
+  expect(matches({ type: filter.type, team: "Other" })).toBe(false);
+  expect(matches({ type: "linear.issue_assigned", waitUntil: filter.waitUntil })).toBe(false);
   expect(matches(filter)).toBe(true);
   expect(matches({ ...filter, linearIssue: "ENG-9" })).toBe(false);
   expect(matches({ ...filter, linearState: "Open" })).toBe(false);
