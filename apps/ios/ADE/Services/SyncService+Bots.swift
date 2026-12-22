@@ -1616,6 +1616,18 @@ final class BotsStore: ObservableObject {
     await task.value
   }
 
+  /// Reads the registry when this launch has not yet (events keep it current
+  /// after that). Waits a short time: a slow account must not hold up the caller.
+  func loadOnce() async {
+    guard !loaded else { return }
+    Task { await reload() }
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(3))
+    while !loaded, clock.now < deadline, !Task.isCancelled {
+      try? await Task.sleep(for: .milliseconds(100))
+    }
+  }
+
   // MARK: Live changes (`bots_event`)
 
   private var eventReadTask: Task<Void, Never>?

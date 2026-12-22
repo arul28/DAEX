@@ -7048,8 +7048,18 @@ final class SyncService: ObservableObject {
   /// A request for a scout's own chat (a link, an Activity row) opens the
   /// scout's page: Work never shows that chat.
   private func openScoutPageInsteadOfWork() {
-    guard let request = requestedWorkSessionNavigation,
-          let scout = BotsStore.shared.bots.first(where: { $0.status?.sessionId == request.sessionId }) else { return }
+    guard let request = requestedWorkSessionNavigation else { return }
+    guard let scout = BotsStore.shared.bots.first(where: { $0.status?.sessionId == request.sessionId }) else {
+      // A link at launch can come before this phone has read the scouts: look
+      // again then, unless Work opened the chat or another link came since.
+      guard request.origin == .external, !BotsStore.shared.loaded else { return }
+      Task { [weak self] in
+        await BotsStore.shared.loadOnce()
+        guard let self, BotsStore.shared.loaded, self.requestedWorkSessionNavigation?.id == request.id else { return }
+        self.openScoutPageInsteadOfWork()
+      }
+      return
+    }
     requestedWorkSessionNavigation = nil
     BotsStore.shared.requestOpen(botId: scout.id)
     if request.attentionItemId != nil {

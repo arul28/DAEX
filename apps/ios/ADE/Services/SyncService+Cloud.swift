@@ -1354,7 +1354,9 @@ extension SyncService {
         await CloudAtRestStore.shared.refreshOverview(origin: origin, client: client)
       }
     }()
-    let (instances, chats, _, _) = await (instancesTask, chatsTask, overviewTask, accountState)
+    // Which saved chats are a scout's (`knownIdentitySessionIds`).
+    async let scoutsTask: Void = BotsStore.shared.loadOnce()
+    let (instances, chats, _, _, _) = await (instancesTask, chatsTask, overviewTask, accountState, scoutsTask)
     if !Task.isCancelled,
        AccountService.shared.isPairingCommitAuthorized(owner),
        let currentOrigin = cloudProjectOrigin,
