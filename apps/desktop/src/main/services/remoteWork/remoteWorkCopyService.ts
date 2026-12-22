@@ -578,9 +578,9 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     throw new RemoteWorkError(
       "commit_not_on_origin",
       `Commit ${source.head.slice(0, 12)} is not on origin, so this machine cannot check it out. `
-      + "Every shell, device and build of this chat here, a new empty device too, belongs to a copy of your code at that commit. "
+      + "Shells, devices and builds of this chat here, a new empty device too, belong to a copy of your code at that commit. "
       + "In your own checkout, run git push -u origin HEAD, then run the same command again. "
-      + "To use a lane of the --machine computer instead, add --lane <lane>.",
+      + "With daex apple, add --lane <lane> to use a lane of the --machine computer instead.",
     );
   };
 

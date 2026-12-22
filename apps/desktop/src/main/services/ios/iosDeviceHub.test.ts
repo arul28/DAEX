@@ -1145,7 +1145,8 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
     const at = (y: number, height: number) => ({ x: 16, y, width: 358, height });
     const row = makeElement({ id: "accessibility:0.4", role: "Button", label: "Item 5", frame: { x: 0, y: 380, width: 390, height: 80 } });
     const pinned = makeElement({ id: "accessibility:0.9", role: "Button", label: "Continue", frame: at(396, 50) });
-    const run = async (target: IosScreenElement, over: IosScreenElement, scrolls: boolean) => {
+    const run = async (target: IosScreenElement, over: IosScreenElement, scrolls: boolean, { answers = Infinity, others = [] as IosScreenElement[], index = 0 } = {}) => {
+      let reads = 0;
       let offset = 0;
       let scrolled = 0;
       const tapped: number[] = [];
@@ -1156,13 +1157,13 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
         openSimulatorApp: () => {},
         resolveDevice: async () => ({ udid: UDID, name: "iPhone 17", state: "Booted", runtime: "iOS 26.0", isAvailable: true }),
         resolveControlDeviceUdid: async () => UDID,
-        getScreenSnapshot: async () => makeSnapshot([now(), over]),
+        getScreenSnapshot: async () => makeSnapshot([...others, now(), over]),
         screenshot: async () => SCREENSHOT,
         tap: async ({ y }) => { tapped.push(y); return { ok: true }; },
         longPress: async () => ({ ok: true }),
         scroll: async ({ direction }) => { scrolled += 1; if (scrolls) offset += direction === "down" ? 160 : -160; return { ok: true }; },
         typeText: async () => ({ ok: true }),
-        readElementAt: async (_udid, _x, y) => [y >= over.frame.y && y <= over.frame.y + over.frame.height ? over : now()],
+        readElementAt: async (_udid, _x, y) => (reads += 1) > answers ? null : [y >= over.frame.y && y <= over.frame.y + over.frame.height ? over : now()],
         resolveBuildRoot: async () => BUILD_ROOT,
         getAppSessionOwner: () => null,
         getAppSessionDeviceUdid: () => null,
@@ -1172,7 +1173,7 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
         logger: { info: () => {}, debug: () => {} },
         now: () => FIXED_NOW,
       });
-      const answer = hub.tapElement({ query: { label: target.label! } });
+      const answer = hub.tapElement({ query: { label: target.label!, index } });
       await vi.runAllTimersAsync();
       const { ok, message } = await answer;
       return { ok, message, tapped, scrolled };
@@ -1182,21 +1183,37 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
     try {
       const stuck = await run(row, pinned, false);
       expect(stuck).toMatchObject({ ok: false, tapped: [] });
-      expect(stuck.message).toMatch(/"Continue".* covers .*"Item 5".*Nothing was tapped/);
+      expect(stuck.message).toMatch(/"Continue".* covers .*"Item 5".*target was not tapped/);
       const cleared = await run(row, pinned, true);
       expect(cleared).toMatchObject({ ok: true, scrolled: 1 });
       expect(cleared.tapped).toHaveLength(1);
+      // Rows that share one identifier: the row that was asked for, not the first one.
+      const shared = { ...row, identifier: "item-row" };
+      const first = makeElement({ ...shared, id: "accessibility:0.1", label: "Item 1", frame: { ...row.frame, y: 100 } });
+      expect((await run(shared, pinned, true, { others: [first] })).tapped).toEqual(cleared.tapped);
+      // Two of the same: after a scroll nothing tells them apart, so none is tapped.
+      expect(await run(row, pinned, true, { index: 1, others: [{ ...row, id: "accessibility:0.2", frame: { ...row.frame, y: 200 } }] }))
+        .toMatchObject({ ok: false, tapped: [], scrolled: 0 });
+      // The second look gets no answer: the cover it just saw still counts.
+      expect(await run(row, pinned, false, { answers: 1 })).toMatchObject({ ok: false, tapped: [] });
+      // Another control with the same name, partly over the target.
+      expect(await run({ ...row, label: "Continue" }, { ...pinned, frame: at(410, 60) }, false)).toMatchObject({ ok: false, tapped: [] });
       // Text the pinned button only partly hides.
       expect(await run(makeElement({ id: "accessibility:0.4", role: "StaticText", label: "Total", frame: at(430, 40) }), { ...pinned, frame: at(410, 50) }, false))
         .toMatchObject({ ok: false, tapped: [] });
+      // Text wholly behind a bar that is not its parent, and behind a key.
+      const total = makeElement({ id: "accessibility:0.4", role: "StaticText", label: "Total", frame: at(410, 20) });
+      expect(await run(total, { ...pinned, role: "Toolbar" }, false)).toMatchObject({ ok: false, tapped: [] });
+      expect(await run(total, { ...pinned, role: "Key", label: "t" }, false)).toMatchObject({ ok: false, tapped: [] });
 
       for (const [target, over] of [
-        // A row's own button, a text inside its button, a child in the tree, a button named after its text.
+        // A row's own button, a text inside its button, a child in the tree, a button named after its text, a title in its own bar.
         [{ ...row, role: "Cell" }, pinned],
         [makeElement({ id: "accessibility:0.4", role: "StaticText", label: "Pay now", frame: at(410, 20) }), pinned],
         [row, { ...pinned, id: "accessibility:0.4.1", frame: at(440, 40) }],
         [row, { ...pinned, label: "Item 5, details" }],
         [row, { ...pinned, role: "Group" }],
+        [{ ...total, id: "accessibility:0.9.1" }, { ...pinned, role: "Toolbar" }],
       ] as Array<[IosScreenElement, IosScreenElement]>) {
         expect(await run(target, over, false), `${target.role} under ${over.label}`).toMatchObject({ ok: true, scrolled: 0 });
       }

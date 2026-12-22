@@ -321,6 +321,12 @@ describe("buildFittedTranscriptReplay", () => {
     expect(shortened.text).toContain("\n\n[user]\nFix the login bug\n");
     expect(shortened.text).toMatch(/\nstep 5999 字+$/u);
     expect(shortened.text).not.toContain("step 0 ");
+    // A message over the limit by itself keeps its start and its end.
+    const pasted = buildFittedTranscriptReplay([
+      envelope(1, { type: "user_message", text: `Read this log\n${"漢".repeat(80_000)}\nWhy does it fail?` }),
+    ], 1_000_000, limit, options);
+    expect(promptBytes(pasted.text)).toBeLessThan(ANTIGRAVITY_PROMPT_MAX_BYTES);
+    expect(pasted.text).toMatch(/\n\n\[user\]\nRead this log\n漢+\n[^漢]+\nWhy does it fail\?$/u);
     // Missed turns that do not fit must report it, so the chat starts a new thread instead.
     expect(buildFittedTranscriptReplay(oneLongTurn, 1_000_000, limit, { ...options, missedTurns: true }).keptTurnCount).toBe(0);
   });

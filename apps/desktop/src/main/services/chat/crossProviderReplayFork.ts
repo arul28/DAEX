@@ -650,9 +650,17 @@ function newestLinesWithin(text: string, maxChars: number, maxUtf8Bytes: number)
   return text.slice(start);
 }
 
+/** The start of `text` in at most `maxChars` characters and `maxUtf8Bytes` bytes, never half a character. */
+function startWithin(text: string, maxChars: number, maxUtf8Bytes: number): string {
+  if (text.length <= maxChars && Buffer.byteLength(text, "utf8") <= maxUtf8Bytes) return text;
+  return Buffer.from(text.slice(0, maxChars), "utf8").subarray(0, maxUtf8Bytes).toString("utf8").replace(/\uFFFD+$/, "");
+}
+
 /**
- * The newest turn cut to fit: its message whole, then its last lines. Null
- * when the turn opens with no message or the message alone does not fit.
+ * The newest turn cut to fit: its message, then its last lines. A message that
+ * does not fit keeps its start, in half the room, so the end of the turn (often
+ * the question under a pasted log) stays too. Null when the turn opens with no
+ * message or there is no room.
  */
 function shortenedNewestTurn(
   document: TranscriptReplayDocument,
@@ -662,13 +670,19 @@ function shortenedNewestTurn(
   const newest = document.turns[document.turns.length - 1];
   const message = document.newestUserEntry;
   if (!newest || !message || !newest.text.startsWith(message)) return null;
-  const lead = `${message}\n${REPLAY_OMITTED_TURN_MIDDLE_MARKER}\n`;
-  const used = `${document.header}\n\n${lead}`;
-  const charsLeft = maxChars - used.length;
-  const bytesLeft = maxUtf8Bytes - Buffer.byteLength(used, "utf8");
-  if (charsLeft < 0 || bytesLeft < 0) return null;
-  const rest = newestLinesWithin(newest.text.slice(message.length + 1), charsLeft, bytesLeft);
-  return { text: `${lead}${rest}`.trimEnd() };
+  const marker = `\n${REPLAY_OMITTED_TURN_MIDDLE_MARKER}\n`;
+  const frame = `${document.header}\n\n${marker}`;
+  const chars = maxChars - frame.length;
+  const bytes = maxUtf8Bytes - Buffer.byteLength(frame, "utf8");
+  if (chars <= 0 || bytes <= 0) return null;
+  const whole = message.length <= chars && Buffer.byteLength(message, "utf8") <= bytes;
+  const start = whole ? message : startWithin(message, Math.floor(chars / 2), Math.floor(bytes / 2));
+  const end = newestLinesWithin(
+    newest.text.slice(start.length),
+    chars - start.length,
+    bytes - Buffer.byteLength(start, "utf8"),
+  );
+  return { text: `${start}${marker}${end.trimStart()}`.trimEnd() };
 }
 
 export function fitTranscriptReplayToBudget(
