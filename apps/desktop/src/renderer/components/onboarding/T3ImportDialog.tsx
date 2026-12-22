@@ -82,13 +82,14 @@ export function T3ImportDialog({ fontSize, searchEngine, applyPreferences, onClo
   const [attempt, setAttempt] = useState(0);
   const registered = useRef(new Set<string>());
   const alive = useRef(false);
+  // A second click lands before React shows the button as busy.
+  const acting = useRef(false);
   const preview = useRef<ReturnType<typeof invoke> | null>(null);
   useEffect(() => {
     alive.current = true;
     const added = registered.current;
     return () => {
       alive.current = false;
-      // Also when the page goes away mid-import: main finishes on its own.
       if (added.size) window.dispatchEvent(new Event(RECENT_PROJECTS_CHANGED_EVENT));
     };
   }, []);
@@ -190,7 +191,8 @@ export function T3ImportDialog({ fontSize, searchEngine, applyPreferences, onClo
   }
 
   async function file(action: "savePreferences" | "pickPreferences") {
-    if (!review || choosing) return;
+    if (!review || acting.current) return;
+    acting.current = true;
     setChoosing(true);
     setFileStatus("");
     try {
@@ -206,11 +208,15 @@ export function T3ImportDialog({ fontSize, searchEngine, applyPreferences, onClo
       }
     } catch {
       setFileStatus(action === "pickPreferences" ? "Choose a preferences file saved from this review." : "Couldn’t save. Choose a new filename.");
-    } finally { setChoosing(false); }
+    } finally {
+      acting.current = false;
+      setChoosing(false);
+    }
   }
 
   async function start() {
-    if (!review || busy || choosing || !changed) return;
+    if (!review || acting.current || !changed) return;
+    acting.current = true;
     setBusy(true);
     setError("");
     const token = review.token;
@@ -218,7 +224,9 @@ export function T3ImportDialog({ fontSize, searchEngine, applyPreferences, onClo
       let response = await invoke({
         action: "start", token, projects: Array.from(selected, ([root, copyChats]) => ({ root, copyChats })),
       });
-      while (response.kind === "progress" && alive.current) {
+      // Goes on when the page is left: main copies either way, and the chosen
+      // preferences are saved at the end.
+      while (response.kind === "progress") {
         const next = response.progress;
         for (const root of next.roots) registered.current.add(root);
         setProgress(next);
@@ -242,7 +250,12 @@ export function T3ImportDialog({ fontSize, searchEngine, applyPreferences, onClo
       }
     } catch {
       setError("Couldn’t confirm the import. Review again to check what’s available. Existing copies are kept.");
-    } finally { setBusy(false); }
+    } finally {
+      acting.current = false;
+      setBusy(false);
+      // The page left first, so its own note about new projects came too early.
+      if (!alive.current && registered.current.size) window.dispatchEvent(new Event(RECENT_PROJECTS_CHANGED_EVENT));
+    }
   }
 
   function stop() {

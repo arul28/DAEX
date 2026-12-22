@@ -56,6 +56,7 @@ import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
 import { sessionStatusChangeModel, type SessionStatusOption } from "../../lib/sessionStatusChange";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
 import { cursorOwnsSessionName, isChatToolType, primarySessionLabel } from "../../lib/sessions";
+import { isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
 import { sessionCanonicalUiState, sessionIsMidFlight } from "../../lib/terminalAttention";
 import { useSessionMetadataGenerating } from "../../state/sessionMetadataGeneratingStore";
 import { useChatLaunchRowState } from "../../state/chatLaunchStore";
@@ -446,7 +447,7 @@ function SessionContextMenuPanel({
   const isRunning = session.status === "running";
   const isChat = isChatToolType(session.toolType);
   // A T3 Code copy archives and deletes like a chat, but no agent runs behind it.
-  const isLiveChat = isChat && session.toolType !== "t3-chat";
+  const isLiveChat = isLiveChatToolType(session.toolType);
   const parentName = parentSessionTitle?.trim() || "the chat that started it";
   // An agent CLI (Claude Code, Codex, …) hands off, archives and deletes like a chat.
   const isAgentCli = !isChat && Boolean(session.tracked) && isTrackedAgentCliToolType(session.toolType ?? null);

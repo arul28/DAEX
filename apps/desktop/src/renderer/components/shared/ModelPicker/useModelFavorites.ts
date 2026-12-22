@@ -329,7 +329,10 @@ const useFavoritesStore = create<FavoritesState>((set, get) => {
  * off. Throws when the account refuses them; offline, they wait their turn.
  */
 export async function addModelFavorites(ids: string[]): Promise<void> {
+  // First the signed-in account's own list: another account's may still show.
+  await useFavoritesStore.getState().sync({ force: true });
   const next = [...new Set(ids)].filter(id => !useFavoritesStore.getState().favorites.includes(id));
+  if (!next.length) return;
   if (next.length + useFavoritesStore.getState().favorites.length > ACCOUNT_MODEL_FAVORITES_MAX) {
     throw new Error("Too many favorite models.");
   }

@@ -68228,13 +68228,17 @@ export function createAgentChatService(args: {
   const forkT3History = createT3Fork({
     source: (id) => sessionService.get(id),
     exists: (id) => sessionService.get(id) != null,
-    readTranscript: readFullTranscriptEnvelopesForSessionId,
+    async readTranscript(id) {
+      await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${id}.jsonl`));
+      const file = resolveBestTranscriptPathForSessionId(id, managedSessions.get(id));
+      return file ? parseAgentChatTranscript(readHistoryFileSync(file).toString("utf8")).filter((row) => row.sessionId === id) : [];
+    },
     sessionIdFor: deterministicChatSessionId,
     create: createSessionInternal,
     async seed(id, rows, replay) {
       const managed = ensureManagedSession(id);
       managed.pendingTranscriptReplay = replay;
-      persistChatState(managed);
+      if (!persistChatState(managed, { sync: true })) throw new Error("Couldn't save the chat's context.");
       await appendImportedChatEvents(managed, rows);
       persistChatState(managed);
     },
@@ -73715,7 +73719,8 @@ export function createAgentChatService(args: {
       const loaded = await loadExternalImportEvents(args, options.importedAt, reopen);
       envelopes = loaded.events;
       sourceDates = {
-        ...loaded,
+        sourceCreatedAt: loaded.sourceCreatedAt,
+        sourceLastActivityAt: loaded.sourceLastActivityAt,
         readContentRange: () => extractExternalImportTimestampRangeFromEnvelopes(loaded.events, options.importedAt),
       };
     }
@@ -106969,7 +106974,7 @@ export function createAgentChatService(args: {
     const trimmedId = sessionId.trim();
     if (!trimmedId.length) return [];
     const row = sessionService.get(trimmedId);
-    if (!row || !isChatToolType(row.toolType)) return [];
+    if (!row || !isChatRowToolType(row.toolType)) return [];
     const hasSince = typeof since === "string" && since.trim().length > 0;
     const entryLimit = typeof limit === "number" && limit > 0 ? Math.floor(limit) : null;
     const entries = transcriptEntriesFromEnvelopes(

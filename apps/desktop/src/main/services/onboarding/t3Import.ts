@@ -5,13 +5,14 @@ import type { T3Request, T3Result, T3Progress, T3Preferences } from "../../../sh
 import { MODEL_REGISTRY } from "../../../shared/modelRegistry";
 import { matchT3Model, type T3Model } from "../../../shared/t3Model";
 import { captureProblem } from "../../../shared/sentry/capture";
+import type { T3Saved } from "./t3History";
 import { readT3Preferences, t3Directory, type T3History, type T3Read, type T3Page, type T3Plan } from "./t3Source";
 
 type Services = {
   knownRoots(): string[];
   read(request: T3Read): Promise<T3Plan | T3Page>;
   add(roots: string[]): Promise<void>;
-  save(root: string, histories: T3History[]): Promise<{ copied: number; existing: number; failed?: string }>;
+  save(root: string, histories: T3History[]): Promise<T3Saved>;
   warn(event: string, details: Record<string, unknown>): void;
 };
 
@@ -54,15 +55,15 @@ export function createT3Import(services: Services) {
           const page = await services.read({ mode: "page", source: plan.source, tickets, root: project.root });
           if (progress.stopped) return;
           if (!("processed" in page) || !(page.processed > 0 && page.processed <= tickets.length)) throw new Error();
+          progress.skipped += page.processed - page.histories.length;
           if (page.histories.length) {
             step = "save";
             const saved = await services.save(project.root, page.histories);
             progress.copied += saved.copied;
             progress.existing += saved.existing;
+            progress.skipped += saved.skipped;
             if (saved.failed) throw new Error(saved.failed);
-            progress.skipped += page.histories.length - saved.copied - saved.existing;
           }
-          progress.skipped += page.processed - page.histories.length;
           offset += page.processed;
         }
       }

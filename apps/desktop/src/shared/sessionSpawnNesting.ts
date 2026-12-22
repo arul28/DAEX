@@ -111,6 +111,11 @@ export function isChatToolType(toolType: string | null | undefined): boolean {
   return normalized === "cursor" || normalized.endsWith("-chat");
 }
 
+/** A chat with an agent behind it: every chat row but a read-only T3 Code copy. */
+export function isLiveChatToolType(toolType: string | null | undefined): boolean {
+  return isChatToolType(toolType) && toolType !== "t3-chat";
+}
+
 /** What a session is, in the words lane surfaces use: an agent chat, an agent CLI in a terminal, or a shell. */
 export type SessionActiveKind = "chat" | "cli" | "terminal";
 

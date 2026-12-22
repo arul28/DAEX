@@ -130,7 +130,8 @@ describe("createAgentChatService", () => {
       const sessions = createSessionService({ db });
       service = createService({ sessionService: sessions }).service;
       db.run("create trigger fail_import before insert on terminal_sessions begin select raise(abort, 'interrupted'); end");
-      await expect(service.importT3History(page.histories)).rejects.toThrow();
+      const interrupted = expect.stringContaining("interrupted");
+      expect(await service.importT3History(page.histories)).toEqual({ copied: 0, existing: 0, skipped: 0, failed: interrupted });
       expect(sessions.list()).toHaveLength(0);
       db.run("drop trigger fail_import");
       // The stopped copy is rewritten when T3 has added messages since, and a
@@ -141,9 +142,9 @@ describe("createAgentChatService", () => {
       expect(await service.importT3History([
         { ...first, messages: [...first.messages, { role: "assistant", text: "```scene\nrun()\n```", at: now }] },
         { ...first, id: blocked },
-      ])).toEqual({ copied: 1, existing: 0, failed: expect.stringContaining("interrupted") });
+      ])).toEqual({ copied: 1, existing: 0, skipped: 0, failed: interrupted });
       db.run("drop trigger fail_import");
-      expect(await service.importT3History(page.histories)).toEqual({ copied: 0, existing: 1 });
+      expect(await service.importT3History(page.histories)).toEqual({ copied: 0, existing: 1, skipped: 0 });
       const [row] = sessions.list();
       expect(row).toMatchObject({ startedAt: now, settledAt: now, toolType: "t3-chat", resumeCommand: null, status: "completed" });
       const history = await service.getChatEventHistoryPage(row.id, { beforeOffset: 0, afterOffset: 0 });
@@ -179,6 +180,11 @@ describe("createAgentChatService", () => {
       expect(sent).toContain("Answer");
       expect(sent).toContain("A follow up");
       expect(sent).not.toContain("excluded");
+      // Once a person wrote in it, a late retry only finds the chat again.
+      expect(await service.forkT3History(fork)).toMatchObject({ kind: "ready", session: { id } });
+      const kept = fs.readFileSync(written, "utf8");
+      expect(kept).toContain("A follow up");
+      expect(kept.match(/t3-history:/g)?.length).toBe(lines.join("").match(/t3-history:/g)?.length);
       expect(sessions.get(row.id)).toMatchObject({ startedAt: now, settledAt: now, toolType: "t3-chat", status: "completed" });
       const longId = "t3-" + "e".repeat(64);
       await service.importT3History([{ ...page.histories[0], id: longId, model: undefined, messages: [
@@ -202,7 +208,7 @@ describe("createAgentChatService", () => {
       expect(sessions.get(longId)?.archivedAt).toBeNull();
       await expect(service.deleteSession({ sessionId: row.id })).resolves.toEqual({ recoverable: false });
       expect(sessions.get(row.id)).toBeNull();
-      expect(await service.importT3History(page.histories)).toEqual({ copied: 1, existing: 0 });
+      expect(await service.importT3History(page.histories)).toEqual({ copied: 1, existing: 0, skipped: 0 });
       source.exec("update orchestration_v2_projection_threads set deleted_at='removed'");
       expect(readT3Source({ mode: "page", tickets, root, source: plan.source }, tmpRoot)).toEqual({ processed: 1, histories: [] });
     } finally {

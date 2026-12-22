@@ -13,13 +13,11 @@
 
 /* The frame, scrim and footer are the app's own `Dialog`. */
 .t3-dialog {
-  --t3-action: var(--gate-accent-text, #c5b4ff);
-  --t3-check: #7251e8;
+  --t3-action: var(--color-accent-text, var(--t3-accent));
   text-align: left;
   font-variant-numeric: tabular-nums;
 }
-[data-theme="light"] .t3-dialog { --t3-action: #5434bc; }
-.t3-body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 21px 28px 10px; color: var(--color-fg); font-size: 13px; }
+.t3-body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 21px 20px 10px; color: var(--color-fg); font-size: 13px; }
 .t3-body p, .t3-compose p { margin: 0; color: var(--t3-muted); }
 .t3-body strong, .t3-total strong { font-weight: 560; }
 .t3-body section + section { margin-top: 20px; }
@@ -42,9 +40,9 @@
   appearance: none; cursor: pointer; border: 1px solid color-mix(in srgb,var(--color-fg) 35%,transparent);
   width: 17px; height: 17px; margin: 0; border-radius: 5px; flex: none; transition: background .15s;
 }
-.t3-project-name input:checked { background: var(--t3-check); border-color: transparent; }
+.t3-project-name input:checked { background: var(--t3-accent); border-color: transparent; }
 .t3-project-name input:disabled { background: var(--t3-edge); cursor: default; }
-.t3-project-name input + svg { pointer-events: none; position: absolute; left: 2px; width: 13px; height: 13px; color: white; opacity: 0; }
+.t3-project-name input + svg { pointer-events: none; position: absolute; left: 2px; width: 13px; height: 13px; color: var(--color-accent-fg, white); opacity: 0; }
 .t3-project-name input:checked + svg { opacity: 1; }
 .t3-project-name input:disabled + svg { color: var(--t3-muted); }
 .t3-folder { color: var(--t3-action); flex: none; }
@@ -61,7 +59,7 @@
   background-color: var(--t3-hover); flex-shrink: 0; cursor: pointer; transition: background-color .14s;
 }
 .t3-copy:hover { background-color: var(--t3-tint); border-color: var(--t3-accent); }
-.t3-copy[aria-pressed=true] { background-color: var(--t3-check); color: white; border-color: transparent; }
+.t3-copy[aria-pressed=true] { background-color: var(--t3-accent); color: var(--color-accent-fg, white); border-color: transparent; }
 .t3-body .t3-guide { display: flex; align-items: flex-start; gap: 8px; color: var(--t3-muted); margin: 11px 2px 0; font-size: 12px; line-height: 1.55; }
 .t3-body .t3-guide strong { color: var(--color-fg); }
 .t3-guide svg, .t3-pref svg { flex: none; }
@@ -85,7 +83,9 @@
 .t3-summary li { gap: 11px; padding: 9px 0; }
 .t3-summary li svg { font-size: 19px; color: var(--t3-action); }
 .t3-summary li svg + svg { margin-left: auto; color: var(--color-success, #42b989); }
-.t3-dialog progress { display: block; width: 100%; height: 6px; margin: 12px 0 15px; border-radius: 6px; overflow: hidden; accent-color: var(--t3-check); }
+.t3-dialog progress { appearance: none; display: block; width: 100%; height: 6px; margin: 12px 0 15px; border-radius: 6px; overflow: hidden; }
+.t3-dialog progress::-webkit-progress-bar { background: var(--t3-edge); }
+.t3-dialog progress::-webkit-progress-value { background: var(--t3-accent); border-radius: 6px; }
 .t3-skeleton div { display: flex; gap: 14px; padding: 13px 0; align-items: center; }
 .t3-skeleton i { width: 32px; height: 32px; border-radius: 7px; background: linear-gradient(100deg, var(--t3-hover) 30%,var(--t3-edge),var(--t3-hover) 68%) 0 0/250% 100%; animation: t3-sweep 1.25s infinite linear; }
 .t3-skeleton i:nth-child(2) { width: 47%; height: 16px; }

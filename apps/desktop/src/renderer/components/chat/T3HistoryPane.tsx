@@ -67,6 +67,7 @@ export function T3HistoryPane({ sessionId, title, pin, onCreated }: {
 }
 
 const choices = MODEL_REGISTRY.filter(continuesT3Chat);
+const choiceIds = choices.map(choice => choice.id);
 
 function T3Composer({ sourceId, pin, original, fork, open }: {
   sourceId: string;
@@ -149,8 +150,10 @@ function T3Composer({ sourceId, pin, original, fork, open }: {
         }}
         readOnly={fixed} value={text} onChange={event => setText(event.target.value)} />
       <div className="t3-controls">
-        <ModelPicker compact emptyLabel="Choose a model" value={modelId} models={choices} runtimePin={pin} disabled={fixed}
+        <ModelPicker compact emptyLabel="Choose a model" value={modelId} models={choices} availableModelIds={choiceIds} constrainToAvailableModelIds
+          listsHarnessPresets={false} runtimePin={pin} disabled={fixed}
           onChange={next => {
+            if (next === modelId) return;
             setModelId(next);
             setEffort(next === match?.modelId ? match.t3Model.effort ?? null : null);
             setRequestId(crypto.randomUUID());
@@ -159,6 +162,7 @@ function T3Composer({ sourceId, pin, original, fork, open }: {
           }} />
         {model && <ReasoningEffortPicker compact modelId={modelId} reasoningTiers={t3EffortTiers(model)} useFamilyDefaults={false}
           showFamilyDefault={false} reasoningEffort={effort} disabled={fixed} onChange={next => {
+            if (next === effort) return;
             setEffort(next);
             setRequestId(crypto.randomUUID());
           }} />}

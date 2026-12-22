@@ -10,7 +10,7 @@ import {
   replayBudgetChars,
   replayMaxCharsForProvider,
 } from "../chat/crossProviderReplayFork";
-import { createFileExclusive } from "../state/durableFile";
+import { createFileExclusive, writeFileAtomic } from "../state/durableFile";
 import type { createSessionService } from "../sessions/sessionService";
 import type { T3History } from "./t3Source";
 
@@ -66,76 +66,82 @@ async function isOwnCopy(target: string, sessionId: string): Promise<boolean> {
 
 /**
  * Only a catalog-matched model and effort; no agent, provider state, draft, replay, executable event or tool arguments.
- * `failed` says why it stopped part way: the counts before it are still right.
  */
-export async function writeT3History(
-  dest: Destination,
-  histories: T3History[],
-): Promise<{ copied: number; existing: number; failed?: string }> {
-  if (!Array.isArray(histories) || histories.length > 64 || !histories.every(validate)) throw new Error("Invalid chat batch");
-  let copied = 0;
-  let existing = 0;
-  for (const history of histories) {
-    const sessionId = history.id;
-    const target = path.join(dest.chatTranscriptsDir, sessionId + ".jsonl");
-    if (dest.sessions.get(sessionId)) { existing++; continue; }
-    if (writing.has(target)) throw new Error("Already importing this chat");
-    writing.add(target);
-    try {
-      const t3Model = history.model && matchT3Model(history.model, MODEL_REGISTRY)?.t3Model;
-      const jsonl = history.messages.map(({ at, role, text }, index) => {
-        const key = String(index + 1);
-        const envelope: AgentChatEventEnvelope = {
-          sessionId, timestamp: at, sequence: index + 1,
-          event: role === "user"
-            ? { type: "user_message", text: inert(text), messageId: key }
-            : { type: "text", text: inert(text), itemId: key },
-          provenance: {
-            targetKind: "external_import", role: role === "assistant" ? "agent" : "user", laneId: dest.laneId, sourceSessionId: sessionId,
-            ...(index === 0 && t3Model ? { t3Model } : {}),
-          },
-        };
-        return JSON.stringify(envelope) + "\n";
-      }).join("");
-      // Publish complete content before the row. A stop in between leaves a
-      // file no chat lists, and T3 may have added messages since: write that
-      // one again. A file that is not ours is never touched, and costs only
-      // this one chat, not every later project.
-      try {
-        createFileExclusive(target, jsonl, { mode: 0o600 });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        if (!(await isOwnCopy(target, sessionId))) continue;
-        await fs.rm(target);
-        createFileExclusive(target, jsonl, { mode: 0o600 });
-      }
-      dest.sessions.create({
-        sessionId, laneId: dest.laneId, ptyId: null, tracked: true, title: history.title,
-        startedAt: history.startedAt, lastActivityAt: history.lastActivityAt,
-        transcriptPath: path.join(dest.transcriptsDir, sessionId + ".chat.jsonl"),
-        toolType: "t3-chat", chatSessionId: sessionId,
-        importedHistory: {
-          preview: history.messages.at(-1)!.text.slice(0, 240).replace(/\s+/g, " "),
-          pinned: history.pinned, settledAt: history.settledAt, snoozedUntil: history.snoozedUntil,
+async function writeCopy(dest: Destination, history: T3History): Promise<"copied" | "existing" | "skipped"> {
+  const sessionId = history.id;
+  if (dest.sessions.get(sessionId)) return "existing";
+  const target = path.join(dest.chatTranscriptsDir, sessionId + ".jsonl");
+  if (writing.has(target)) throw new Error("Already importing this chat");
+  writing.add(target);
+  try {
+    const t3Model = history.model && matchT3Model(history.model, MODEL_REGISTRY)?.t3Model;
+    const jsonl = history.messages.map(({ at, role, text }, index) => {
+      const key = String(index + 1);
+      const envelope: AgentChatEventEnvelope = {
+        sessionId, timestamp: at, sequence: index + 1,
+        event: role === "user"
+          ? { type: "user_message", text: inert(text), messageId: key }
+          : { type: "text", text: inert(text), itemId: key },
+        provenance: {
+          targetKind: "external_import", role: role === "assistant" ? "agent" : "user", laneId: dest.laneId, sourceSessionId: sessionId,
+          ...(index === 0 && t3Model ? { t3Model } : {}),
         },
-      });
-      copied++;
+      };
+      return JSON.stringify(envelope) + "\n";
+    }).join("");
+    // Publish complete content before the row. A stop in between leaves a
+    // file no chat lists, and T3 may have added messages since: write that
+    // one again. A file that is not ours is never touched, and costs only
+    // this one chat, not every later project.
+    try {
+      createFileExclusive(target, jsonl, { mode: 0o600 });
     } catch (error) {
-      if (!copied && !existing) throw error;
-      return { copied, existing, failed: error instanceof Error ? error.message : String(error) };
-    } finally {
-      writing.delete(target);
-      // One brain serves every chat: let it answer between copies.
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (!(await isOwnCopy(target, sessionId))) return "skipped";
+      writeFileAtomic(target, jsonl, { mode: 0o600, renameOnly: true });
+      // Sync may have brought the chat in while the file was read.
+      if (dest.sessions.get(sessionId)) return "existing";
     }
+    dest.sessions.create({
+      sessionId, laneId: dest.laneId, ptyId: null, tracked: true, title: history.title,
+      startedAt: history.startedAt, lastActivityAt: history.lastActivityAt,
+      transcriptPath: path.join(dest.transcriptsDir, sessionId + ".chat.jsonl"),
+      toolType: "t3-chat", chatSessionId: sessionId,
+      importedHistory: {
+        preview: history.messages.at(-1)!.text.slice(0, 240).replace(/\s+/g, " "),
+        pinned: history.pinned, settledAt: history.settledAt, snoozedUntil: history.snoozedUntil,
+      },
+    });
+    return "copied";
+  } finally {
+    writing.delete(target);
   }
-  return { copied, existing };
+}
+
+/** What a batch did. `failed` says why it stopped part way: the counts before it are still right. */
+export type T3Saved = { copied: number; existing: number; skipped: number; failed?: string };
+
+export async function writeT3History(dest: Destination, histories: T3History[]): Promise<T3Saved> {
+  if (!Array.isArray(histories) || histories.length > 64 || !histories.every(validate)) throw new Error("Invalid chat batch");
+  const saved: T3Saved = { copied: 0, existing: 0, skipped: 0 };
+  for (const history of histories) {
+    try {
+      saved[await writeCopy(dest, history)]++;
+    } catch (error) {
+      saved.failed = error instanceof Error ? error.message : String(error);
+      break;
+    }
+    // One brain serves every chat: let it answer between copies.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  return saved;
 }
 
 type ForkServices = {
   source(id: string): { id: string; laneId: string; title: string; toolType: string | null; archivedAt?: string | null } | null;
   exists(id: string): boolean;
-  readTranscript(id: string): AgentChatEventEnvelope[];
+  /** Every saved row. Throws when the file is there but can't be read. */
+  readTranscript(id: string): Promise<AgentChatEventEnvelope[]>;
   sessionIdFor(idempotencyKey: string): string;
   create(args: AgentChatCreateArgs & { idempotencyKey: string; deferProviderWarmup: true; rememberLaunchDefaults: false }): Promise<AgentChatSession>;
   /** Keeps `replay` for the new chat's first message, then writes the copied turns into it. */
@@ -171,7 +177,7 @@ export function createT3Fork(services: ForkServices) {
       // Reconstruct plain text even on reopened/synced copies. A source row
       // must never supply attachments, executable cards or provider metadata.
       let size = 0;
-      const rows = services.readTranscript(source.id).map(({ event, timestamp, sequence }, index): AgentChatEventEnvelope => {
+      const rows = (await services.readTranscript(source.id)).map(({ event, timestamp, sequence }, index): AgentChatEventEnvelope => {
         if ((event.type !== "user_message" && event.type !== "text") || typeof event.text !== "string" ||
             sequence !== index + 1 || index >= 10_000 || (size += Buffer.byteLength(event.text)) > 4 * 1024 * 1024) {
           throw new Error("Incomplete T3 Code transcript.");
@@ -184,20 +190,16 @@ export function createT3Fork(services: ForkServices) {
           provenance: { providerOrigin: "handoff_fork", sourceSessionId: source.id, targetKind: "external_import" },
         };
       });
-      const chat = {
-        deferProviderWarmup: true, rememberLaunchDefaults: false,
-        idempotencyKey, laneId: source.laneId, provider, model: model.providerModelId, modelId: model.id,
-        reasoningEffort: args.effort, permissionMode: "default", fastMode: false,
-        surface: "work", title: source.title || "T3 Code conversation",
-      } as const;
-      if (services.exists(id)) {
-        // The answer to an earlier try got lost. The turns are written last, so
-        // a chat that holds them all is complete, and one a person already
-        // wrote in is theirs. Anything else stopped part way: start it again.
-        const own = services.readTranscript(id).filter(({ event }) => event.type === "user_message" || event.type === "text");
-        const kept = own.filter(({ provenance }) => provenance?.sourceSessionId === source.id);
-        if (kept.length >= rows.length || kept.length < own.length) return { kind: "ready", session: await services.create(chat) };
-        await services.remove(id);
+      if (!rows.length) throw new Error("Incomplete T3 Code transcript.");
+      // The answer to an earlier try can get lost. The turns are written last,
+      // so a chat that holds them all is complete, and one a person already
+      // wrote in is theirs. Anything else stopped part way: finish it.
+      let kept = 0;
+      const started = services.exists(id);
+      if (started) {
+        const turns = (await services.readTranscript(id)).filter(({ event }) => event.type === "user_message" || event.type === "text");
+        kept = turns.filter(({ provenance }) => provenance?.sourceSessionId === source.id).length;
+        if (kept < turns.length) kept = rows.length;
       }
       const transcript = buildTranscriptReplayDocument(rows, { detail: "compact" });
       // Consent for a shorter replay covers only the newest complete turns.
@@ -206,13 +208,18 @@ export function createT3Fork(services: ForkServices) {
         { ...transcript, firstUserEntry: null },
         Math.min(replayBudgetChars(model.contextWindow), replayMaxCharsForProvider(provider) ?? Infinity),
       );
-      if (!fit.keptTurnCount || (fit.truncated && args.acceptedTurnCount !== fit.keptTurnCount)) {
+      if (kept < rows.length && (!fit.keptTurnCount || (fit.truncated && args.acceptedTurnCount !== fit.keptTurnCount))) {
         return { kind: "shortened", kept: fit.keptTurnCount, total: fit.turnCount };
       }
-      const created = await services.create(chat);
-      createdId = created.id;
+      const created = await services.create({
+        deferProviderWarmup: true, rememberLaunchDefaults: false,
+        idempotencyKey, laneId: source.laneId, provider, model: model.providerModelId, modelId: model.id,
+        reasoningEffort: args.effort, permissionMode: "default", fastMode: false,
+        surface: "work", title: source.title || "T3 Code conversation",
+      });
+      if (!started) createdId = created.id;
       if (created.id !== id || created.modelId !== model.id || created.provider !== provider) throw new Error("Model unavailable.");
-      await services.seed(id, rows, fit.text);
+      if (kept < rows.length) await services.seed(id, rows.slice(kept), fit.text);
       return { kind: "ready", session: created };
     } catch (error) {
       if (createdId) await services.remove(createdId).catch(() => undefined);

@@ -22,7 +22,7 @@ import {
   isSessionFiledAsSnoozed,
 } from "../../../shared/sessionCanonicalState";
 import { scheduledWakeState } from "../../../shared/sessionStatusPresentation";
-import { parentsWithBusySubagents } from "../../../shared/sessionSpawnNesting";
+import { isLiveChatToolType, parentsWithBusySubagents } from "../../../shared/sessionSpawnNesting";
 import {
   fallbackUnprojectedChatSession,
   isChatToolType,
@@ -852,7 +852,7 @@ export function createSessionBoardMoveActions(deps: {
       const agentCli = Boolean(rawRow.tracked && isTrackedAgentCliToolType(rawRow.toolType));
       const chatService = deps.agentChatService;
       // A T3 Code copy has no agent to tell; its status still moves.
-      const canTellAgent = (isChatToolType(rawRow.toolType) && rawRow.toolType !== "t3-chat")
+      const canTellAgent = isLiveChatToolType(rawRow.toolType)
         || (
           agentCli
           && typeof chatService?.typeIntoAgentCli === "function"

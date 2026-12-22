@@ -5131,7 +5131,7 @@ export function registerIpc({
   // when the foreground project changed while the person was composing.
   handle(IPC.appT3Fork, async (event, root: string, fork: T3Fork): Promise<T3ForkResult> => {
     // The same check that let this window read the copy.
-    const known = root && runtimeBridge.authorizedLocalRoot(BrowserWindow.fromWebContents(event.sender)?.id ?? null, root);
+    const known = typeof root === "string" && root.trim() && runtimeBridge.authorizedLocalRoot(BrowserWindow.fromWebContents(event.sender)?.id ?? null, root);
     if (!known) throw new Error("Reopen the local project to continue.");
     return onLocalT3Project(known, "desktop.forkT3History", { fork }, (chat) => chat.forkT3History(fork));
   });
