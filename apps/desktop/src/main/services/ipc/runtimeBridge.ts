@@ -695,6 +695,13 @@ export type RuntimeBridgeRegistration = {
     params?: Record<string, unknown>,
     options?: { timeoutMs?: number },
   ): Promise<T>;
+  /** Opportunistic machine RPC over an already-open link; never dials or wakes a sleeping cloud box. */
+  callConnectedMachineMethod<T>(
+    targetId: string,
+    method: string,
+    params?: Record<string, unknown>,
+    options?: { timeoutMs?: number },
+  ): Promise<{ connected: true; value: T } | { connected: false }>;
   openRemoteProjectForWindow(args: {
     targetId: string;
     projectId: string;
@@ -1114,6 +1121,12 @@ export function registerRuntimeBridge({
       params?: Record<string, unknown>,
       options?: { timeoutMs?: number },
     ) => remoteConnectionService.callMachineMethod<T>(targetId, method, params ?? {}, options ?? {}),
+    callConnectedMachineMethod: <T,>(
+      targetId: string,
+      method: string,
+      params?: Record<string, unknown>,
+      options?: { timeoutMs?: number },
+    ) => remoteConnectionService.callConnectedMachineMethod<T>(targetId, method, params ?? {}, options ?? {}),
     openRemoteProjectForWindow: async ({ targetId, projectId, rootPath, windowId }) => {
       const binding = await openRemoteProjectForRead(targetId, projectId, rootPath);
       bindRemoteProject?.(windowId, binding);

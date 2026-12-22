@@ -1470,6 +1470,32 @@ describe("machine.updateAndRestart", () => {
     }
   });
 
+  it("machine.diagnostics gates on cto role, blocks agents/remote brains, and returns a bounded report", async () => {
+    const prev = process.env.ADE_DEFAULT_ROLE;
+    process.env.ADE_DEFAULT_ROLE = "cto";
+    const mk = () => createMultiProjectRpcRequestHandler({ serverVersion: "1.2.151-beta.3", projectRegistry: createRegistry().registry });
+    const req = (id: number, params: Record<string, unknown> = {}) => ({ jsonrpc: "2.0" as const, id, method: "machine.diagnostics", params });
+    try {
+      for (const initParams of [
+        { identity: { role: "agent" } },
+        { identity: { role: "cto", runId: "run-1" } },
+        { clientInfo: { name: "ade-cto-remote", version: "test" }, identity: { role: "cto" } },
+      ]) {
+        const denied = mk();
+        await denied({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: initParams });
+        await expect(denied(req(10))).rejects.toThrow(/requires the cto role/);
+        denied.dispose();
+      }
+      const cto = mk();
+      await initialize(cto, "cto");
+      const res = await cto(req(12, { surface: "remote_test", maxBytes: 16 * 1024 })) as { report: string; appVersion: string };
+      expect(res.appVersion).toBe("1.2.151-beta.3");
+      expect(res.report).toContain("# DAEX diagnostic report");
+      expect(Buffer.byteLength(res.report, "utf8")).toBeLessThanOrEqual(16 * 1024);
+      cto.dispose();
+    } finally { restoreEnvVar("ADE_DEFAULT_ROLE", prev); }
+  });
+
   it("runs once when two callers overlap, and hands both the same result", async () => {
     const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
     process.env.ADE_DEFAULT_ROLE = "cto";

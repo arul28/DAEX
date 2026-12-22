@@ -1236,6 +1236,26 @@ export class RemoteConnectionPool {
     );
   }
 
+  /**
+   * Sends a machine-scoped RPC ONLY over an already-open connection. Returns
+   * `{ connected: false }` when no live connection is open — never dials,
+   * never reconnects, and never wakes a sleeping DAEX Cloud computer.
+   */
+  async callConnectedMachine(
+    targetId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    options: { timeoutMs?: number } = {},
+  ): Promise<{ connected: true; value: unknown } | { connected: false }> {
+    if (!this.entries.has(targetId)) return { connected: false };
+    const client = this.clientByTargetId.get(targetId);
+    if (!client) return { connected: false };
+    const value = options.timeoutMs
+      ? await client.call(method, params, { timeoutMs: options.timeoutMs })
+      : await client.call(method, params);
+    return { connected: true, value };
+  }
+
   async addProject(
     targetId: string,
     rootPath: string,

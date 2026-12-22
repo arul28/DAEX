@@ -664,6 +664,7 @@ import {
 } from "./services/shared/layers";
 import { createOpenProjectDataWatch } from "./services/runtime/openProjectDataWatch";
 import { createAutoDiagnosticsService } from "./services/diagnostics/autoDiagnosticsService";
+import type { DiagnosticsRemoteReaders } from "./services/diagnostics/diagnosticReportService";
 import { resolveAutoDiagnosticsStateFile } from "./services/diagnostics/autoDiagnosticsStore";
 // `./services/diagnostics/diagnosticReportService` and `./services/runtime/tempCleanupService` are loaded lazily on demand.
 import { createAgentToolsCacheService } from "./services/tools/agentToolsCacheService";
@@ -5487,6 +5488,9 @@ app.whenReady().then(async () => {
     scratchSweepTimer.unref?.();
   }
 
+  /** Late-bound remote/cloud readers wired once `registerIpc` creates `runtimeBridge` and `cloudMachines`. */
+  let diagnosticsRemoteReaders: DiagnosticsRemoteReaders | null = null;
+
   /**
    * Automatic diagnostics: the report nobody was going to press the button for.
    *
@@ -5501,6 +5505,11 @@ app.whenReady().then(async () => {
     logger: localRuntimeLogger,
     capture: (input) => productAnalyticsService.capture(input),
     devBuild: !reportsAsPackagedRelease(app.isPackaged),
+    getAccessToken: () => accountAuthServiceForOwnerId
+      ? getSignedInAccountAccessToken(accountAuthServiceForOwnerId)
+      : Promise.resolve(null),
+    getAccountOwnerId: () => readAccountOwnerId(),
+    resolveUploadBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
     buildReport: async (request) => {
       const projectRoot = request.projectRoot?.trim() || null;
       const { collectDiagnosticReport } = await import("./services/diagnostics/diagnosticReportService");
@@ -5516,6 +5525,9 @@ app.whenReady().then(async () => {
           installId: productAnalyticsService.getDistinctId(),
           accountUserId: readAccountOwnerId(),
           getLocalRuntimeStatus: () => localRuntimePool.getStatusAfterServiceProbe(),
+          getRemoteRuntimeSnapshot: () => diagnosticsRemoteReaders?.getSnapshot() ?? null,
+          collectRemoteMachineDiagnostics: (hint) =>
+            diagnosticsRemoteReaders ? diagnosticsRemoteReaders.collectRemote(hint) : null,
           // Deliberately no `diagnoseProject`. The recovery diagnosis is itself
           // one of the triggers, so asking for a fresh one while building the
           // report about it would re-enter the code path that asked for it.
@@ -5528,6 +5540,10 @@ app.whenReady().then(async () => {
           technicalDetail: request.technicalDetail ?? null,
           projectRoot,
           extraNotes: request.extraNotes,
+          remoteTargetId: request.remoteTargetId ?? null,
+          remoteMachineKey: request.remoteMachineKey ?? null,
+          remoteProjectId: request.remoteProjectId ?? null,
+          ...(request.localOnly ? { localOnly: true } : {}),
         },
       );
       return { report: result.report, filePath: result.filePath, installId: result.installId, machineId: result.machineId };
@@ -13982,6 +13998,9 @@ app.whenReady().then(async () => {
     },
     pushPeerLiveQuota: pushPeerLiveQuotaForDemand,
     autoDiagnosticsService,
+    onDiagnosticsRemoteReadersReady: (readers) => {
+      diagnosticsRemoteReaders = readers;
+    },
     createWindow: openAdeWindow,
     projectTabDrag,
     closeWindow: closeAdeWindow,

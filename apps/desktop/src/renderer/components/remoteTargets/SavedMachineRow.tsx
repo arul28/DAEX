@@ -475,6 +475,7 @@ export function SavedMachineRow({
         ? { label: "Pair again", onClick: pairAgain }
         : null}
       onDismiss={onDismiss}
+      remoteTargetId={target.id}
     />
   );
   const behind = row.connected && updateTargetVersion != null;
@@ -664,7 +665,7 @@ export function SavedMachineRow({
                 tone: "error",
                 title: `Couldn't update ${target.name}`,
                 detail: updateStatus.message,
-                report: { surface: "machine_update", code: "remote_update_failed", technicalDetail: updateStatus.message },
+                report: { surface: "machine_update", code: "remote_update_failed", technicalDetail: updateStatus.message, remoteTargetId: target.id },
               }}
             />
           )

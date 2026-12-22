@@ -237,8 +237,14 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
    * and on a miss (`knowsBox`), so it never waits for the Connections pane.
    */
   let knownMachineKeys = new Set<string>();
-  /** The last good read: every computer and when. Stamped by every good read. */
-  let lastRead: { instances: CloudInstance[]; atMs: number } | null = null;
+  let knownMachineKeysAccountId: string | null = null;
+  /** The last good read: every computer, when, and which account owned it. */
+  let lastRead: { instances: CloudInstance[]; atMs: number; accountId: string | null } | null = null;
+  const isOwnedByCurrentAccount = (accountId: string | null): boolean => {
+    if (!deps.accountId) return true;
+    const current = deps.accountId();
+    return Boolean(current) && accountId === current;
+  };
   /**
    * Keys a good read covered and did not list: not cloud computers, as of
    * `lastRead`. `readAtMs` is the read that first left the key out;
@@ -398,8 +404,9 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   function recordRead(instances: CloudInstance[], read: CloudRead): CloudInstance[] {
     const { shown, announce: announceChanges } = noteListed(instances, read);
     knownMachineKeys = liveMachineKeys(shown);
+    knownMachineKeysAccountId = read.accountId;
     for (const key of knownMachineKeys) notListedKeys.delete(key);
-    lastRead = { instances: shown, atMs: now() };
+    lastRead = { instances: shown, atMs: now(), accountId: read.accountId };
     try {
       deps.onInstancesRead?.(instances, new Set(held.keys()));
     } catch (error) {
@@ -717,9 +724,14 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     noteInstances: (instances: CloudInstance[], read: CloudRead): void => noteListed(instances, read).announce(),
     /** The account and time to hand `noteInstances` with a read made elsewhere: taken just before that read. */
     startRead: (): CloudRead => startRead(),
-    /** Every computer from the last good read, when it is at most `maxAgeMs` old; else null. */
+    /** Every computer from the last good read for the current account, when at most `maxAgeMs` old; else null. */
     recentInstances: (maxAgeMs: number): CloudInstance[] | null =>
-      lastRead && now() - lastRead.atMs <= maxAgeMs ? lastRead.instances : null,
+      lastRead && isOwnedByCurrentAccount(lastRead.accountId) && now() - lastRead.atMs <= maxAgeMs
+        ? lastRead.instances
+        : null,
+    /** Synchronous in-memory check for whether `machineKey` belongs to a known cloud computer of the current account. */
+    isKnownCloudMachineKey: (machineKey: string): boolean =>
+      isOwnedByCurrentAccount(knownMachineKeysAccountId) && knownMachineKeys.has(machineKey),
     /** One box's metadata, read fresh. */
     instanceMetadata: async (instanceId: string): Promise<Record<string, string> | null> => {
       const client = await deps.client();

@@ -205,6 +205,10 @@ function recordSend(): void {
  * The screen's own words go through the free-text scrub (paths, emails,
  * secrets) before they are cut; the rest only through the secret scrub, so a
  * route such as `/lanes/<id>` stays readable.
+ *
+ * `remoteTargetId` / `remoteMachineKey` / `remoteProjectId` are deliberately
+ * ignored here: browsers lack the desktop-only `rpcChannel` required for
+ * `machine.diagnostics`, and Sentry User Feedback is capped at 2,000 chars.
  */
 function buildWebReport(context?: DiagnosticReportRequestPayload): string {
   const detail = context?.technicalDetail?.trim();
