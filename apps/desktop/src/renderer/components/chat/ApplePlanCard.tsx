@@ -450,7 +450,7 @@ export function ApplePlanComposer({
         {/* One line at any width, never under 14px: a card too narrow for the full
             question at 14px shows the brain's shorter one instead. */}
         <h3 className="ade-apple-plan-question">
-          <span className="ade-apple-plan-question-full" style={{ "--q-len": question.length } as CSSProperties}>{question}</span>
+          <span className="ade-apple-plan-question-full" data-long={question.length > 47 || undefined} style={{ "--q-len": question.length } as CSSProperties}>{question}</span>
           {narrowQuestion ? (
             <span className="ade-apple-plan-question-narrow" style={{ "--q-len": narrowQuestion.length } as CSSProperties}>{narrowQuestion}</span>
           ) : null}

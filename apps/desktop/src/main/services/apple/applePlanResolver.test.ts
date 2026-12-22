@@ -584,6 +584,43 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(ship.options.find((option) => option.recommended)?.id).toBe("release-local-mac");
   });
 
+  it("gives a repository's several apps to the agent, never to the person, and the card names the app it chose", async () => {
+    const root = makeTempDir("apple-plan-two-apps-");
+    for (const name of ["admin-ios", "ios"]) {
+      fs.mkdirSync(path.join(root, "apps", name), { recursive: true });
+      fs.writeFileSync(path.join(root, "apps", name, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+    }
+    const db = await openFreshKvDb(path.join(root, "ade.db"), { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as Parameters<typeof openFreshKvDb>[1]);
+    try {
+      const prefs = createApplePlanPrefsStore({ db });
+      // Ticked on an older build's "Which app should I work on?" card: it must not hide the other app.
+      prefs.setPreference({ projectId: "two-apps", laneId: "lane", slot: "target_app", value: "apps/ios" }, { writer: "plan-ask-card" });
+      const asked: string[] = [];
+      const resolver = createApplePlanResolver({
+        projectId: "two-apps", projectRoot: root, resolveLaneRoot: async () => root, prefs,
+        probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "PC" }),
+        probeCloudIphone: async () => ({ available: true, kindA: "ok", kindB: "ok", ratePerMin: 5, rateLabel: "5 credits/min", creditsLeft: 100, planRulesId: "paid", slotHolder: null, humanHoldActive: false, reason: null }),
+        requestChatInput: async (req) => {
+          asked.push(req.questions?.[0]?.question ?? "");
+          return { decision: "decline", answers: {}, responseText: null };
+        },
+      });
+      const request = { laneId: "lane", chatSessionId: "chat", ask: true, cwd: root };
+      for (const intent of ["preview", "test", "my-iphone", "share", "ship"] as const) {
+        const plan = await resolver.plan({ ...request, intent });
+        expect(plan).toMatchObject({ mode: "block", chosen: null, block: { code: "several_apps" } });
+        expect(plan.options.map((option) => option.steps[0]?.argv)).toEqual(["apps/admin-ios", "apps/ios"].map((app) =>
+          ["daex", "apple", "plan", intent, "--lane", "lane", "--path", app, "--ask", "--text"]));
+      }
+      expect(asked).toEqual([]);
+      await resolver.plan({ ...request, intent: "preview", path: "apps/admin-ios" });
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toContain("admin-ios");
+    } finally {
+      db.close();
+    }
+  });
+
   it("a card replaced while its answer is being checked saves nothing", async () => {
     const app = makeTempDir("apple-plan-replaced-");
     fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
@@ -781,13 +818,12 @@ describe("applePlanResolver topologies & safety contracts", () => {
       expect(preset(name)).toMatchObject({ mode: "ask", chosen: null, fallbackOptionId: "stop" });
     }
 
-    const multi = resolveMobilePlan({ intent: "preview", targetPreference: "Mac Studio", facts: {
+    const multi = resolveMobilePlan({ intent: "preview", ask: true, targetPreference: "Mac Studio", facts: {
       ...facts, app: { ...facts.app, stack: "monorepo-multi-target", candidateTargets: ["A", "B"].map((name) => ({ name, path: name, stack: facts.app.stack })) },
     } });
     expect(multi.targetPreference).toBe("Mac Studio");
-    expect(multi.options.map((o) => o.steps[0]?.argv.slice(-3))).toEqual([
-      ["--target", "Mac Studio", "--ask"], ["--target", "Mac Studio", "--ask"],
-    ]);
+    expect(multi.options.map((o) => o.steps[0]?.argv.slice(-6))).toEqual(["A", "B"].map((name) =>
+      ["--path", name, "--target", "Mac Studio", "--ask", "--text"]));
     expect(ranked[0]?.machineKey).toBe("sim-holder");
     expect(ranked[1]?.machineKey).toBe("studio");
     expect(ranked[2]?.machineKey).toBe("macbook");
@@ -1547,11 +1583,6 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         "--text",
       ]);
 
-      // A saved app in the lane must not suppress selection in an explicit monorepo.
-      store.setPreference(
-        { projectId: "proj-lane-wt", laneId: "lane-wt", slot: "target_app", value: "nested" },
-        { writer: "device-picker" },
-      );
       for (const name of ["one", "two"]) {
         const app = path.join(laneWorktree, "suite", name);
         fs.mkdirSync(app, { recursive: true });

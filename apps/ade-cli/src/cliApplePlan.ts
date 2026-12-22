@@ -6,6 +6,7 @@ import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { asString, resolveCliPathArg } from "./lib/cliRequest";
 import { nearestFlag } from "./cliStrictFlags";
 import {
+  APPLE_PLAN_SEVERAL_APPS,
   APPLE_PLAN_WAITING_LINE,
   ASC_WEB_SESSION_NOTE,
   isMobilePlanIntent,
@@ -69,7 +70,7 @@ export function applePlanHelpText(): string {
     "  --target <machine|here>  Preview or test on a named Mac or here (alias --machine).",
     "                    Only a free, ready Mac skips the card. Other targets require a pick.",
     "  --here            Accepted: a plan always runs on this computer",
-    "  --path <dir>      Target a specific app subfolder in a monorepo",
+    "  --path <dir>      The app folder. With several apps in the repository, choose the one your task is about",
     "  --project-root <dir>  Plan this app folder: in the lane, or your own folder outside the project",
     "                    (an agent on this computer; never another lane's worktree or another DAEX project).",
     "                    Run from an app folder outside the lane, the plan uses that folder.",
@@ -309,6 +310,15 @@ export function formatApplePlanText(raw: unknown): string {
   if (!raw || typeof raw !== "object") return String(raw ?? "");
   const plan = raw as Partial<MobilePlan>;
   const lines: string[] = [];
+
+  // Several apps, none named: a choice for the agent, not a failure and not a question for the person.
+  if (plan.block?.code === APPLE_PLAN_SEVERAL_APPS) {
+    lines.push(`[CHOOSE APP] ${plan.intent ?? "preview"}`, plan.why ?? plan.block.message, ...plan.block.nextSteps, "");
+    for (const option of plan.options ?? []) {
+      lines.push(`  ${option.subtitle}`, ...option.steps.map((step) => `  $ ${formatArgv(step.argv)}`));
+    }
+    return lines.join("\n");
+  }
 
   if (plan.stale?.code === "plan_stale") {
     lines.push(`Plan stale (${plan.stale.requestedPlanId}): ${plan.stale.message}`);

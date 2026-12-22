@@ -26,6 +26,7 @@ export const APPLE_PLAN_PREF_SLOTS = [
   "phone_delivery",
   "share_channel",
   "release_host",
+  /** No longer read or written (the agent names the app). Kept so rows older builds saved stay valid. */
   "target_app",
   "physical_iphone_udid",
   "apple_team_id",
@@ -422,6 +423,13 @@ export type MobilePlanChosen = {
   recentPick?: boolean;
 };
 
+/**
+ * The repository holds several apps and the request named none. Never a
+ * question for the person: the agent knows its task, so it names the app with
+ * `--path`. The plan's options are the apps, each with the command to run.
+ */
+export const APPLE_PLAN_SEVERAL_APPS = "several_apps" as const;
+
 export type MobilePlanBlock = {
   code: string;
   message: string;
@@ -467,6 +475,8 @@ export type MobilePlan = {
   explainer?: string | null;
   /** The card's "Simulator: <model> · Change" line (see ApplePlanSimulatorModel). */
   simulatorModel?: ApplePlanSimulatorModel;
+  /** The app's folder name when the agent chose the app: the card says it, so the person sees which app they approve. */
+  appName?: string;
   /**
    * A ship plan's release readiness, line by line. While any line is not ok,
    * nothing uploads: the card's Send stays off and an upload pick is refused.
