@@ -20,8 +20,11 @@ export type PendingBrowserLinkOpen = {
   runtimePin: OpenProjectBinding | null;
 };
 
+/** `projectKey`: the project tab on screen at the click. Another project's pane leaves the link alone. */
+type HeldBrowserLinkOpen = PendingBrowserLinkOpen & { projectKey: string | null };
+
 type Held = {
-  link: PendingBrowserLinkOpen;
+  link: HeldBrowserLinkOpen;
   fallback: () => void;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -32,7 +35,7 @@ const HOLD_CAP = 8;
 
 let holds: Held[] = [];
 
-export function holdBrowserLinkOpen(link: PendingBrowserLinkOpen, fallback: () => void): void {
+export function holdBrowserLinkOpen(link: HeldBrowserLinkOpen, fallback: () => void): void {
   const held: Held = { link, fallback, timer: setTimeout(() => openWithoutPane(held), FALLBACK_MS) };
   holds.push(held);
   // Past the cap the oldest link stops waiting. It still opens.
@@ -45,13 +48,14 @@ function openWithoutPane(held: Held): void {
   held.fallback();
 }
 
-/** Take every held link that the pane says it can open. */
+/** Take every held link of the pane's project that the pane says it can open. */
 export function takeHeldBrowserLinkOpens(
+  projectKey: string | null,
   canOpen: (link: PendingBrowserLinkOpen) => boolean,
 ): PendingBrowserLinkOpen[] {
   const taken: PendingBrowserLinkOpen[] = [];
   holds = holds.filter((held) => {
-    if (!canOpen(held.link)) return true;
+    if (held.link.projectKey !== projectKey || !canOpen(held.link)) return true;
     clearTimeout(held.timer);
     taken.push(held.link);
     return false;

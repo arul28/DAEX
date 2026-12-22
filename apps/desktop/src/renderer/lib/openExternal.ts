@@ -241,7 +241,8 @@ export function openUrlInAdeBrowser(
   // The pane coming on screen opens the link in the tabs it shows. A tab opened
   // from here can go to another project's tabs, and the pane then shows no page.
   if (detail.workPaneOpening) {
-    holdBrowserLinkOpen({ url: normalized, runtimePin: runtimePin ?? remoteMachine }, openWithoutPane);
+    const projectKey = windowRuntimeBinding?.key ?? null;
+    holdBrowserLinkOpen({ url: normalized, runtimePin: runtimePin ?? remoteMachine, projectKey }, openWithoutPane);
     return;
   }
   openWithoutPane();

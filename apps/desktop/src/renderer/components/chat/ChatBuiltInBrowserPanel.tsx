@@ -1411,6 +1411,8 @@ export function ChatBuiltInBrowserPanel({
       // pane may be showing.
       watchRemoteTab(null);
       const api = requireBrowserApi();
+      // The machine of the tunnel, also when the pane follows another one meanwhile.
+      const pin = runtimePinRef.current;
       const prepared = await prepareRemoteNavigation(url, { human: true });
       if (!prepared.ok) {
         setMessage({ tone: "error", text: prepared.reason ?? "Navigation was not allowed." });
@@ -1420,7 +1422,7 @@ export function ChatBuiltInBrowserPanel({
         url,
         newTab: true,
         ...(activeGroupLaneId ? { groupLaneId: activeGroupLaneId } : {}),
-      }), runtimePinRef.current).catch((error: unknown) => {
+      }), pin).catch((error: unknown) => {
         // The click still opens the page, except another machine's `localhost`,
         // which only this browser can reach.
         if (!remoteMachineForLoopbackLink(url, link)) openExternalUrl(url);
@@ -1438,6 +1440,7 @@ export function ChatBuiltInBrowserPanel({
   // their pane only takes another machine's `localhost`.
   const isWorkPane = projectRootOverride === undefined;
   const paneMachineId = remotePin?.targetId ?? null;
+  const paneProjectKey = activeProjectBinding?.key ?? null;
   useEffect(() => {
     const panel = panelRef.current;
     if (!panel) return undefined;
@@ -1450,7 +1453,7 @@ export function ChatBuiltInBrowserPanel({
     };
     const takeHeld = () => {
       if (!isWorkPane || isInParkedSurface(panel)) return;
-      for (const link of takeHeldBrowserLinkOpens(canOpen)) openLinkInNewTab(link);
+      for (const link of takeHeldBrowserLinkOpens(paneProjectKey, canOpen)) openLinkInNewTab(link);
     };
     const handleOpen = (rawEvent: Event) => {
       const event = rawEvent as CustomEvent<OpenBuiltInBrowserDetail>;
@@ -1469,7 +1472,7 @@ export function ChatBuiltInBrowserPanel({
       window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, handleOpen);
       stopObserving();
     };
-  }, [isWorkPane, openLinkInNewTab, paneMachineId]);
+  }, [isWorkPane, openLinkInNewTab, paneMachineId, paneProjectKey]);
 
   /**
    * `+` opens an empty tab, not a page.

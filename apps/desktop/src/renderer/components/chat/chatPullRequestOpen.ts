@@ -59,15 +59,13 @@ export function openChatWebLink(
   },
 ): void {
   const runtimePin = context.scope.pin;
+  const isLatest = startLinkOpen();
   if (context.scout && !asksForWebPage(modifiers)
     && openScoutTranscriptLink(url, { onScoutsTab: context.onScoutsTab, runtimePin })) return;
   const openPage = () => openLinkFromUi(url, modifiers, { runtimePin });
   const pull = clickedPullRequest(url, modifiers);
-  if (pull) void openPullRequest(pull, context, openPage);
-  else {
-    startLinkOpen();
-    openPage();
-  }
+  if (pull) void openPullRequest(pull, context, openPage, isLatest);
+  else openPage();
 }
 
 /** A popped-out chat's window has no Work page: a project window opens what it asks for (`RouteForwarder`). */
