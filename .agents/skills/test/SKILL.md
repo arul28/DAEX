@@ -563,8 +563,8 @@ Step 5: Validate what you touched (REQUIRED — GitHub PR CI does NOT build or t
   `UsageQuotaAccountDecodingTests`) via `-only-testing:ADETests/<Suite>` with
   `-parallel-testing-enabled NO`, and confirm every required suite **passes**.
   If changed logic spans multiple areas or no narrower suite can be reliably
-  identified, run the full `ADETests` target (or, if no suite covers that area
-  at all, note that explicitly in the report).
+  identified, run the full `ADETests` target and note any uncovered area in the
+  report.
 - On Windows or Linux, follow **Another machine before "unverified"**: list
   machines (`daex machines list --projects --text`), ask once (`daex chat ask`,
   naming the Mac and why), and run the Xcode build and relevant `ADETests`

@@ -240,8 +240,8 @@ passing Xcode build on a Mac (locally or via `--machine` on an online Mac),
 passing `ADETests` suites covering any changed non-UI logic (`Models/`,
 `Services/`, sync, auth, decoding — falling back to full `ADETests` when no
 narrower suite can be identified), and simulator screenshots for changed
-screens — bound to the exact pushed head (re-run if `/ship` mutates
-`apps/ios/`). If no Mac is available to compile/test `apps/ios/` edits or any
+screens (unless the user explicitly accepts a `NOT PROVEN` screen by name) —
+bound to the exact pushed head (re-run if `/ship` mutates `apps/ios/`). If no Mac is available to compile/test `apps/ios/` edits or any
 required `ADETests` suite fails, stop with `blocked` rather than landing
 uncompiled or failing Swift.
 

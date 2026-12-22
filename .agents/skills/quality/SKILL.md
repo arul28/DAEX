@@ -251,7 +251,8 @@ compile or test `apps/ios/`, so every `apps/ios/` edit must pass an Xcode build
 on a Mac — locally or via `--machine` — plus pass the `ADETests` suites
 covering any changed non-UI logic, falling back to full `ADETests` when no
 narrower suite can be identified) and the visual proof: it does not pass until
-each changed phone or web screen has a screenshot in the proof drawer.
+each changed phone or web screen has a screenshot in the proof drawer (unless
+the user explicitly accepts a `NOT PROVEN` screen by name).
 
 ---
 
