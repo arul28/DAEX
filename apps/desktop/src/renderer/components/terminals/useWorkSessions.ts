@@ -2925,7 +2925,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // session at a different event/offset must set a fresh pending anchor.
     const eventRaw = (searchParams.get("event") ?? "").trim();
     const offsetRaw = (searchParams.get("offset") ?? "").trim();
-    const applyKey = `${sessionParam}|${eventRaw}|${offsetRaw}`;
+    const callRaw = (searchParams.get("call") ?? "").trim();
+    const applyKey = `${sessionParam}|${eventRaw}|${offsetRaw}|${callRaw}`;
     if (appliedQuerySessionIdRef.current === applyKey) return;
     if (pendingProjectSwitchRef.current != null) return;
 

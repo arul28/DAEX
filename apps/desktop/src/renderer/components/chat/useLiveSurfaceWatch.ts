@@ -9,24 +9,6 @@ const LIVE_WATCH_INTERVAL_MS = 1_000;
 const LIVE_WATCH_MAX_DURATION_MS = 5 * 60_000;
 const LIVE_WATCH_MAX_CONSECUTIVE_ERRORS = 3;
 
-/**
- * Fast strided sample across the entire base64 JPEG payload so frames of
- * identical byte length with matching headers/trailers never false-dedupe.
- */
-function frameFingerprint(dataBase64: string): string {
-  const len = dataBase64.length;
-  if (len <= 256) return `${len}:${dataBase64}`;
-  const samples = 16;
-  const chunk = 16;
-  const step = Math.max(chunk, Math.floor((len - chunk) / (samples - 1)));
-  let fp = `${len}`;
-  for (let i = 0; i < samples; i += 1) {
-    const start = Math.min(len - chunk, i * step);
-    fp += `:${dataBase64.slice(start, start + chunk)}`;
-  }
-  return fp;
-}
-
 function cleanWatchError(error: unknown): string {
   return plainErrorText(error, "surface watch unavailable.");
 }
@@ -55,14 +37,14 @@ export function useLiveSurfaceWatch({
     active: boolean;
     timer: number | null;
     startedAt: number;
-    lastFrameKey: string | null;
+    lastFrameData: string | null;
     consecutiveFailures: number;
     seq: number;
   }>({
     active: false,
     timer: null,
     startedAt: 0,
-    lastFrameKey: null,
+    lastFrameData: null,
     consecutiveFailures: 0,
     seq: 0,
   });
@@ -72,7 +54,7 @@ export function useLiveSurfaceWatch({
     const wasActive = watch.active;
     watch.active = false;
     watch.seq += 1;
-    watch.lastFrameKey = null;
+    watch.lastFrameData = null;
     watch.consecutiveFailures = 0;
     if (watch.timer != null) {
       window.clearTimeout(watch.timer);
@@ -118,7 +100,7 @@ export function useLiveSurfaceWatch({
     watch.seq = seq;
     watch.active = true;
     watch.startedAt = Date.now();
-    watch.lastFrameKey = null;
+    watch.lastFrameData = null;
     watch.consecutiveFailures = 0;
     setWatchingSurface(true);
     setLookingAtSurface(true);
@@ -164,9 +146,9 @@ export function useLiveSurfaceWatch({
         }
         if (res.videoFrame && activeConn.media?.kind === "daex") {
           watch.consecutiveFailures = 0;
-          const key = frameFingerprint(res.videoFrame.dataBase64);
-          if (firstTick || key !== watch.lastFrameKey) {
-            watch.lastFrameKey = key;
+          const frameData = res.videoFrame.dataBase64;
+          if (firstTick || frameData !== watch.lastFrameData) {
+            watch.lastFrameData = frameData;
             await activeConn.media.handle.sendVideoFrame({
               mimeType: res.videoFrame.mimeType,
               dataBase64: res.videoFrame.dataBase64,
