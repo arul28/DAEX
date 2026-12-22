@@ -592,7 +592,11 @@ final class AppleDeviceViewerModel: ObservableObject {
   /// back (`cancelled`) lifts without a tap or a flick.
   func endTouch(_ samples: [AppleLiveTouchSample], cancelled: Bool) {
     guard gestureIsLive else {
-      if let last = samples.last { command(.end, last) }
+      if let last = samples.last {
+        command(.end, last)
+      } else {
+        liveTouch.liftIfHeld()
+      }
       return
     }
     if cancelled { liveGesture.cancel() } else { liveGesture.end(samples) }
@@ -795,7 +799,7 @@ final class AppleWarmStreamCache {
     let laneId: String
     let stream: AppleStreamSession
     let status: AppleDeviceStatus?
-    let posture: AppleStreamPosture?
+    var posture: AppleStreamPosture?
   }
 
   private var entry: Entry?
@@ -817,6 +821,17 @@ final class AppleWarmStreamCache {
   func park(laneId: String, stream: AppleStreamSession, status: AppleDeviceStatus?, posture: AppleStreamPosture?) {
     evict()
     entry = Entry(laneId: laneId, stream: stream, status: status, posture: posture)
+    // Keep observing disconnects and posture notes while parked so reopening
+    // never inherits a dead socket or stale rotation.
+    stream.socket.onError = { [weak self, weak stream] _ in
+      guard let self, let stream, self.entry?.stream === stream else { return }
+      self.evict()
+    }
+    stream.socket.onPosture = { [weak self, weak stream] nextPosture in
+      guard let self, let stream, var current = self.entry, current.stream === stream else { return }
+      current.posture = nextPosture
+      self.entry = current
+    }
     expiryTask = Task { [weak self] in
       try? await Task.sleep(for: Self.keepalive)
       guard !Task.isCancelled else { return }
@@ -832,6 +847,8 @@ final class AppleWarmStreamCache {
     }
     expiryTask?.cancel()
     expiryTask = nil
+    existing.stream.socket.onError = nil
+    existing.stream.socket.onPosture = nil
     entry = nil
     return existing
   }
@@ -841,6 +858,8 @@ final class AppleWarmStreamCache {
     expiryTask = nil
     if let existing = entry {
       entry = nil
+      existing.stream.socket.onError = nil
+      existing.stream.socket.onPosture = nil
       existing.stream.stop()
     }
   }

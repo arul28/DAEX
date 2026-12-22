@@ -39,8 +39,26 @@ export const DEFAULT_APPLE_RECORDINGS_WARN_BYTES = 5 * GIB;
 
 export const APPLE_REMOTE_BITRATE_KBPS_MIN = 100;
 export const APPLE_REMOTE_BITRATE_KBPS_MAX = 20_000;
+export const APPLE_REMOTE_MAX_LONG_EDGE_MIN = 320;
+export const APPLE_REMOTE_MAX_LONG_EDGE_MAX = 4096;
 export const APPLE_RECORDINGS_WARN_GIB_MIN = 1;
 export const APPLE_RECORDINGS_WARN_GIB_MAX = 100;
+
+export type AppleStreamPreferredCodec = "h264" | "hevc";
+
+export function parseApplePreferredCodec(value: unknown): AppleStreamPreferredCodec | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "hevc") return "hevc";
+  if (normalized === "h264") return "h264";
+  return null;
+}
+
+export function clampAppleMaxLongEdge(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (value < APPLE_REMOTE_MAX_LONG_EDGE_MIN || value > APPLE_REMOTE_MAX_LONG_EDGE_MAX) return null;
+  return Math.round(value);
+}
 
 export type AppleDevicePreferences = {
   realisticBody: boolean;

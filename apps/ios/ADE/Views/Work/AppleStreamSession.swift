@@ -4,7 +4,7 @@ import OSLog
 
 /// Isolated publisher for live stream telemetry (FPS, bitrate, RTT, latency).
 /// Observed only by isolated telemetry leaves (`LiveStageSpeedOverlay` and
-/// `DeviceControlSpeedFooter`), so 4 Hz telemetry ticks never invalidate the
+/// `LiveStageOrbSpeedSubtitle`), so 4 Hz telemetry ticks never invalidate the
 /// full `AppleDeviceViewer` or `AndroidDeviceViewer` view body.
 @MainActor
 final class AppleStreamSpeedStore: ObservableObject {

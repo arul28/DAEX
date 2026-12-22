@@ -797,12 +797,14 @@ public enum SimHelperCommandParser {
         guard !rows.isEmpty || phase == .end || phase == .cancel else {
             throw Invalid.message("`s` needs at least one sample.")
         }
+        var prevMs = 0.0
         let samples = try rows.map { row -> LiveTouchSample in
             let values = row.compactMap { ($0 as? NSNumber)?.doubleValue }
             guard values.count == row.count, values.count == 3 || values.count == 5,
-                  values.allSatisfy(\.isFinite), (0...maxLiveGestureMs).contains(values[0]) else {
-                throw Invalid.message("Each sample must be [dtMs, x, y] or [dtMs, x, y, x2, y2].")
+                  values.allSatisfy(\.isFinite), (prevMs...maxLiveGestureMs).contains(values[0]) else {
+                throw Invalid.message("Each sample must be monotonic [dtMs, x, y] or [dtMs, x, y, x2, y2].")
             }
+            prevMs = values[0]
             // Clamped, not refused: a drag that runs off the edge is a real one.
             let fractions = values.dropFirst().map { min(1, max(0, $0)) }
             return LiveTouchSample(

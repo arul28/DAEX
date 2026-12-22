@@ -848,7 +848,6 @@ extension EnvironmentValues {
   @Entry var liveComparing = false
   @Entry var livePaneFocused = true
   @Entry var liveSecondary = false
-  @Entry var liveStageSessionId: UUID? = nil
 }
 
 /// A screen opened directly from Machines lives inside its own modal. It
@@ -997,7 +996,6 @@ private struct LiveStageCanvas: View {
         .environment(\.liveComparing, split)
         .environment(\.liveSecondary, second)
         .environment(\.livePaneFocused, focused)
-        .environment(\.liveStageSessionId, target.id)
         .environment(\.liveStageReportAspect, { aspect in
           guard !second, LiveStage.shared.session?.id == target.id else { return }
           LiveStagePicture.shared.report(aspect, session: target.id)

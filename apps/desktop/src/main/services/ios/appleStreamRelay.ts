@@ -217,6 +217,12 @@ export type AppleStreamRelay = {
   /** True while this relay holds the unexpired, unused ticket. */
   hasTicket(ticket: string): boolean;
   /**
+   * Effective remote codec for a lane when minting a ticket: `"hevc"` only when
+   * `requestedCodec === "hevc"` and no attached viewer or pending ticket on the
+   * lane requires H.264 (web client or legacy iOS).
+   */
+  resolveRemoteCodec(laneId: string, requestedCodec?: "h264" | "hevc" | null): "h264" | "hevc";
+  /**
    * Take over a freshly upgraded socket. Resolves false when the ticket is
    * unknown, expired, already used, or the token does not match — the caller
    * has already closed the socket in that case.
@@ -265,6 +271,8 @@ type Viewer = {
   viewerId: string;
   socket: AppleStreamViewerSocket;
   laneId: string;
+  preferredCodec: "h264" | "hevc" | null;
+  maxLongEdge: number | null;
   visible: boolean;
   closed: boolean;
   pacer: AppleStreamViewerPacer;
@@ -283,8 +291,8 @@ type LaneStream = {
   opening: Promise<void> | null;
   /** The loopback body the upstream reads, kept for keyframe probes. */
   source: AppleStreamSource | null;
-  preferredCodec: "h264" | "hevc" | null;
-  maxLongEdge: number | null;
+  /** Codec the currently open upstream encoder is producing. */
+  activeCodec: "h264" | "hevc" | null;
   /** Whole framed records, kept so a late joiner can decode immediately. */
   configRecord: AppleStreamRecord | null;
   keyframeRecord: AppleStreamRecord | null;
@@ -341,6 +349,51 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
   const hasVisibleViewer = (stream: LaneStream): boolean =>
     [...stream.viewers].some((viewer) => viewer.visible && !viewer.closed);
 
+  /** True when any attached viewer or pending ticket on `laneId` requires H.264. */
+  const hasNonHevcParticipant = (laneId: string): boolean => {
+    const stream = lanes.get(laneId);
+    if (stream) {
+      for (const viewer of stream.viewers) {
+        if (!viewer.closed && viewer.preferredCodec !== "hevc") return true;
+      }
+    }
+    for (const pending of tickets.values()) {
+      if (pending.laneId === laneId && pending.preferredCodec !== "hevc") return true;
+    }
+    return false;
+  };
+
+  /**
+   * Effective codec for a lane's shared remote encoder: `"hevc"` only when every
+   * attached viewer explicitly requested `"hevc"`, `"h264"` when any viewer
+   * requested `"h264"` or mixes with an HEVC viewer, and `null` when no viewer
+   * specified a codec (preserving omitted-field payloads for Android / legacy callers).
+   */
+  const desiredCodec = (stream: LaneStream): "h264" | "hevc" | null => {
+    let any = false;
+    let anyExplicit = false;
+    let allHevc = true;
+    for (const viewer of stream.viewers) {
+      if (viewer.closed) continue;
+      any = true;
+      if (viewer.preferredCodec != null) anyExplicit = true;
+      if (viewer.preferredCodec !== "hevc") allHevc = false;
+    }
+    if (!any || !anyExplicit) return null;
+    return allHevc ? "hevc" : "h264";
+  };
+
+  /** Max requested long-edge cap across attached viewers, or null when any wants unscaled. */
+  const desiredMaxLongEdge = (stream: LaneStream): number | null => {
+    let maxEdge: number | null = null;
+    for (const viewer of stream.viewers) {
+      if (viewer.closed) continue;
+      if (viewer.maxLongEdge == null) return null;
+      maxEdge = maxEdge == null ? viewer.maxLongEdge : Math.max(maxEdge, viewer.maxLongEdge);
+    }
+    return maxEdge;
+  };
+
   const liveInput = createAppleStreamLiveInput({
     now,
     warn,
@@ -383,8 +436,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       upstream: null,
       opening: null,
       source: null,
-      preferredCodec: null,
-      maxLongEdge: null,
+      activeCodec: null,
       configRecord: null,
       keyframeRecord: null,
       keyframeSeq: 0,
@@ -567,10 +619,12 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       // The answer is the keyframe itself, not the reply. Ask again when it
       // does not come, and less often each time.
       const attempts = stream.keyframeRecoveryAttempts;
+      const lastDelayIndex = KEYFRAME_RECOVERY_RETRY_DELAYS_MS.length - 1;
       const answerMs = attempts === 0
         ? KEYFRAME_ANSWER_TIMEOUT_MS
-        : KEYFRAME_RECOVERY_RETRY_DELAYS_MS[attempts - 1]!;
-      stream.keyframeRecoveryAttempts = Math.min(attempts + 1, KEYFRAME_RECOVERY_RETRY_DELAYS_MS.length - 1);
+        : KEYFRAME_RECOVERY_RETRY_DELAYS_MS[Math.min(attempts - 1, lastDelayIndex)]
+          ?? KEYFRAME_RECOVERY_RETRY_DELAYS_MS[lastDelayIndex];
+      stream.keyframeRecoveryAttempts = Math.min(attempts + 1, KEYFRAME_RECOVERY_RETRY_DELAYS_MS.length);
       stream.nextKeyframeAllowedAt = at + answerMs;
       scheduleKeyframeRetry(stream, upstreamAtRequest, keyframeSeqAtProbe, answerMs);
       const probeInstead = (): void => {
@@ -582,7 +636,8 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       void Promise.resolve()
         .then(() => deps.requestKeyframe?.({ laneId: stream.laneId }))
         .then((result) => {
-          const applied = result === true || (Boolean(result) && typeof result === "object" && (result as { applied?: unknown }).applied === true);
+          const applied = result === true
+            || (typeof result === "object" && result !== null && "applied" in result && result.applied === true);
           // Helper does not support `force-keyframe`: fall back to loopback probe.
           if (!applied) probeInstead();
         })
@@ -797,6 +852,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     const probe = stream.keyframeProbe;
     stream.upstream = null;
     stream.keyframeProbe = null;
+    stream.activeCodec = null;
     clearKeyframeRecovery(stream);
     stream.buffer = new Uint8Array(0);
     // The next upstream is a new capture, opened on its own keyframe: the old
@@ -831,6 +887,38 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
   };
 
   /**
+   * Downgrade an active HEVC remote upstream to H.264 in place when an H.264-only
+   * viewer (Web or legacy iOS) joins the lane. Drops any cached HEVC keyframe
+   * so the new viewer never decodes an HEVC access unit, and requests a fresh
+   * H.264 IDR if `openSource` reused an already-switched helper endpoint.
+   */
+  const downgradeToH264IfNeeded = async (stream: LaneStream): Promise<void> => {
+    if (disposed || !stream.upstream || stream.activeCodec !== "hevc" || desiredCodec(stream) === "hevc") return;
+    stream.activeCodec = "h264";
+    stream.keyframeRecord = null;
+    for (const candidate of stream.viewers) {
+      if (!candidate.closed) candidate.awaitingKeyframe = true;
+    }
+    const maxEdge = desiredMaxLongEdge(stream);
+    try {
+      await deps.openSource({
+        laneId: stream.laneId,
+        preferredCodec: "h264",
+        ...(maxEdge != null ? { maxLongEdge: maxEdge } : {}),
+      });
+      if (!disposed && stream.upstream && !stream.keyframeRecord) {
+        requestKeyframe(stream);
+      }
+    } catch (error: unknown) {
+      if (stream.upstream && stream.activeCodec === "h264") stream.activeCodec = "hevc";
+      warn("apple.stream_codec_downgrade_failed", {
+        laneId: stream.laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  /**
    * Bring the upstream up for the first viewer that wants frames.
    *
    * Deliberately keyed on "wants frames" rather than "is attached": a viewer
@@ -841,13 +929,16 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
   const ensureUpstream = async (stream: LaneStream): Promise<void> => {
     if (disposed || stream.upstream || stream.opening) {
       if (stream.opening) await stream.opening;
+      await downgradeToH264IfNeeded(stream);
       return;
     }
+    const codec = desiredCodec(stream);
+    const maxEdge = desiredMaxLongEdge(stream);
     const open = (async () => {
       const source = await deps.openSource({
         laneId: stream.laneId,
-        ...(stream.preferredCodec ? { preferredCodec: stream.preferredCodec } : {}),
-        ...(stream.maxLongEdge != null ? { maxLongEdge: stream.maxLongEdge } : {}),
+        ...(codec ? { preferredCodec: codec } : {}),
+        ...(maxEdge != null ? { maxLongEdge: maxEdge } : {}),
       });
       if (disposed) return;
       if (!hasVisibleViewer(stream)) {
@@ -859,12 +950,14 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       }
       readFirstPosture(stream.laneId);
       stream.source = source;
+      stream.activeCodec = codec;
       const upstream = connect(source);
       stream.upstream = upstream;
       upstream.onData((chunk) => onUpstreamChunk(stream, chunk));
       upstream.onEnd((error) => {
         if (stream.upstream !== upstream) return;
         stream.upstream = null;
+        stream.activeCodec = null;
         stream.buffer = new Uint8Array(0);
         stream.configRecord = null;
         stream.keyframeRecord = null;
@@ -884,6 +977,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     });
     stream.opening = open;
     await open;
+    await downgradeToH264IfNeeded(stream);
   };
 
   const closeSource = (laneId: string): void => {
@@ -1005,6 +1099,13 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       return tickets.has(ticket);
     },
 
+    resolveRemoteCodec(laneId, requestedCodec = null) {
+      pruneTickets();
+      const trimmed = laneId.trim();
+      if (!trimmed || requestedCodec !== "hevc") return "h264";
+      return hasNonHevcParticipant(trimmed) ? "h264" : "hevc";
+    },
+
     ticketFromUrl(url) {
       if (typeof url !== "string" || !url.startsWith(APPLE_STREAM_PATH_PREFIX)) return null;
       const withoutQuery = url.split("?")[0] ?? "";
@@ -1032,19 +1133,23 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       tickets.delete(ticket);
       clearTimeout(pending.timer);
       const stream = laneStream(pending.laneId);
-      if (pending.preferredCodec) stream.preferredCodec = pending.preferredCodec;
-      if (pending.maxLongEdge != null) stream.maxLongEdge = pending.maxLongEdge;
       const viewer: Viewer = {
         viewerId: pending.viewerId,
         socket,
         laneId: pending.laneId,
+        preferredCodec: pending.preferredCodec === "hevc"
+          ? "hevc"
+          : pending.preferredCodec === "h264"
+            ? "h264"
+            : null,
+        maxLongEdge: pending.maxLongEdge,
         visible: true,
         closed: false,
         pacer: createAppleStreamViewerPacer(now, () => {
           const bytes = socket.bufferedAmount;
           return typeof bytes === "number" && bytes > 0 ? bytes : 0;
         }),
-        awaitingKeyframe: false,
+        awaitingKeyframe: stream.upstream != null || stream.opening != null,
         keyframeWanted: false,
         lastKeyframeAskAt: null,
         backlogTimer: null,

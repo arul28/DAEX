@@ -112,6 +112,10 @@ actor LiveTouchPlayer {
     /// A gesture whose begin was slow to arrive would lag for its whole length.
     /// Once a later batch shows more slack than this, the gesture moves up.
     static let slackNs: UInt64 = 2_000_000
+    /// Hard ceiling on how far ahead of arrival any single live sample may be
+    /// scheduled, preventing out-of-range or uptime-exceeding `atMs` values from
+    /// stalling `beginScript()` / `stop()` / `shutdown()`.
+    static let maxAheadNs: UInt64 = 30_000_000
     /// A gesture that waited longer than this for a scripted one is dropped
     /// whole: replaying it later would touch something else.
     private static let maxHoldNs: UInt64 = 1_000_000_000
@@ -164,6 +168,7 @@ actor LiveTouchPlayer {
     /// Senders reuse and restart their ids; the player numbers its own.
     private var gestures: UInt64 = 0
     private var pump: Task<Void, Never>?
+    private var pumpSleep: Task<Void, Never>?
     private var scripts = 0
     private var silence: Task<Void, Never>?
     private var stopped = false
@@ -195,6 +200,7 @@ actor LiveTouchPlayer {
     func beginScript() async {
         scripts += 1
         if let down { cut(down.gesture) }
+        wakePump()
         await pump?.value
     }
 
@@ -225,6 +231,7 @@ actor LiveTouchPlayer {
         endIncoming()
         queue.removeAll()
         if let down { cut(down.gesture) }
+        wakePump()
     }
 
     func finished() async { await pump?.value }
@@ -235,25 +242,26 @@ actor LiveTouchPlayer {
         guard !stopped else { return }
         switch batch.phase {
         case .begin:
-            guard let newest = batch.samples.last else { return }
+            guard !batch.samples.isEmpty else { return }
             // The last gesture's lift never came.
             if let incoming { append(.end, [], incoming.gesture, nil, dueNs: arrivedNs) }
             gestures += 1
             // Begin lands immediately — there is no prior sample to space against,
             // and holding touch-down adds pure latency to every tap and scroll start.
-            let origin = arrivedNs - min(arrivedNs, Self.ns(newest.atMs))
+            let maxAtNs = batch.samples.map { Self.ns($0.atMs) }.max() ?? 0
+            let origin = arrivedNs - min(arrivedNs, maxAtNs)
             incoming = Incoming(gesture: gestures, senderID: batch.gesture, originNs: origin, lastDueNs: 0)
             for (index, sample) in batch.samples.enumerated() {
-                append(index == 0 ? .begin : .move, sample, screenID: batch.screenID)
+                append(index == 0 ? .begin : .move, sample, screenID: batch.screenID, arrivedNs: arrivedNs)
             }
         case .move:
             guard take(batch, arrivedNs: arrivedNs) else { return }
-            for sample in batch.samples { append(.move, sample, screenID: nil) }
+            for sample in batch.samples { append(.move, sample, screenID: nil, arrivedNs: arrivedNs) }
         case .end:
             guard take(batch, arrivedNs: arrivedNs), let gesture = incoming?.gesture else { return }
-            for sample in batch.samples.dropLast() { append(.move, sample, screenID: nil) }
+            for sample in batch.samples.dropLast() { append(.move, sample, screenID: nil, arrivedNs: arrivedNs) }
             if let lift = batch.samples.last {
-                append(.end, lift, screenID: nil)
+                append(.end, lift, screenID: nil, arrivedNs: arrivedNs)
             } else {
                 append(.end, [], gesture, nil, dueNs: max(arrivedNs, incoming?.lastDueNs ?? 0))
             }
@@ -270,17 +278,22 @@ actor LiveTouchPlayer {
     /// up when this batch arrived well ahead of its time.
     private func take(_ batch: LiveTouchBatch, arrivedNs: UInt64) -> Bool {
         guard let current = incoming, current.senderID == batch.gesture else { return false }
-        if let newest = batch.samples.last {
-            let due = current.originNs + Self.ns(newest.atMs)
+        if let maxAtMs = batch.samples.map(\.atMs).max() {
+            let due = current.originNs &+ Self.ns(maxAtMs)
             let wanted = arrivedNs + Self.cushionNs
-            if due > wanted + Self.slackNs { incoming?.originNs -= min(current.originNs, due - wanted) }
+            if due > wanted + Self.slackNs {
+                incoming?.originNs -= min(current.originNs, due - wanted)
+                wakePump()
+            }
         }
         return true
     }
 
-    private func append(_ phase: TouchPhase, _ sample: LiveTouchSample, screenID: UInt32?) {
+    private func append(_ phase: TouchPhase, _ sample: LiveTouchSample, screenID: UInt32?, arrivedNs: UInt64) {
         guard let current = incoming else { return }
-        let due = max(current.originNs + Self.ns(sample.atMs), current.lastDueNs)
+        let rawDue = current.originNs &+ Self.ns(sample.atMs)
+        let cappedDue = min(rawDue, arrivedNs + Self.maxAheadNs)
+        let due = max(cappedDue, current.lastDueNs)
         incoming?.lastDueNs = due
         append(phase, sample.points, current.gesture, screenID, dueNs: due)
     }
@@ -300,8 +313,16 @@ actor LiveTouchPlayer {
         if incoming?.gesture == gesture { endIncoming() }
         if down?.gesture == gesture {
             queue.insert(Event(gesture: gesture, phase: .end, points: [], screenID: nil, dueNs: 0), at: 0)
+            wakePump()
             play()
+        } else {
+            wakePump()
         }
+    }
+
+    private func wakePump() {
+        pumpSleep?.cancel()
+        pumpSleep = nil
     }
 
     private func endIncoming() {
@@ -332,7 +353,11 @@ actor LiveTouchPlayer {
                 if next.phase == .begin, scripts > 0 { break }
                 let now = clock.nowNs()
                 if next.dueNs > now {
-                    await clock.sleepNs(next.dueNs - now)
+                    let waitNs = next.dueNs - now
+                    let sleep = Task { [clock] in await clock.sleepNs(waitNs) }
+                    pumpSleep = sleep
+                    await sleep.value
+                    if pumpSleep == sleep { pumpSleep = nil }
                     // The queue may have changed: a cancel, or a gesture moved up.
                     continue
                 }
@@ -356,7 +381,26 @@ actor LiveTouchPlayer {
         }
         guard var finger = down, finger.gesture == event.gesture else { return }
         let points = event.points.isEmpty ? finger.points : event.points
-        let lifted = Array(finger.points.dropFirst(points.count))
+        let lifted: [CGPoint]
+        if event.points.isEmpty || finger.points.count <= points.count {
+            lifted = []
+        } else {
+            // Match each remaining contact to its nearest prior contact so a
+            // 2 -> 1 transition lifts the finger that actually left the glass.
+            var remaining = finger.points
+            for point in points {
+                if let nearestIdx = remaining.indices.min(by: { lhs, rhs in
+                    let dlx = remaining[lhs].x - point.x
+                    let dly = remaining[lhs].y - point.y
+                    let drx = remaining[rhs].x - point.x
+                    let dry = remaining[rhs].y - point.y
+                    return (dlx * dlx + dly * dly) < (drx * drx + dry * dry)
+                }) {
+                    remaining.remove(at: nearestIdx)
+                }
+            }
+            lifted = remaining
+        }
         // Never ahead of now or behind the last report.
         let stamp = max(min(event.dueNs, clock.nowNs()), finger.lastStampNs + 1)
         finger.points = points

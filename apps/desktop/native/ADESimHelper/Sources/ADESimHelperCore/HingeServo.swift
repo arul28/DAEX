@@ -5,7 +5,6 @@ protocol HingeDriver: Sendable {
     func supportsHinge() async -> Bool
     /// Where the hinge is now. Slow (up to a second), so the servo asks once.
     func readAngle() async -> Double?
-    func setAngle(_ angle: Double) async -> Bool
     func setAngle(_ angle: Double, barrier: Bool) async -> Bool
     func setPose(_ pose: String) async -> Bool
     func setOrientation(_ value: Int) async -> Bool
@@ -14,12 +13,6 @@ protocol HingeDriver: Sendable {
     func held() async -> (orientation: String?, tableMode: Bool?)
     func standUp() async
     func displays() async -> [DevicePosture.Display]
-}
-
-extension HingeDriver {
-    func setAngle(_ angle: Double, barrier: Bool) async -> Bool {
-        await setAngle(angle)
-    }
 }
 
 struct CoreDeviceHingeDriver: HingeDriver {
@@ -38,7 +31,6 @@ struct CoreDeviceHingeDriver: HingeDriver {
         return active == DuoScreen.cover ? 0 : 180
     }
 
-    func setAngle(_ angle: Double) async -> Bool { await bridge.setHingeAngle(udid: udid, angle: angle, barrier: true) }
     func setAngle(_ angle: Double, barrier: Bool) async -> Bool { await bridge.setHingeAngle(udid: udid, angle: angle, barrier: barrier) }
     func setPose(_ pose: String) async -> Bool { await bridge.setHingePose(udid: udid, pose: pose) }
 
@@ -285,6 +277,7 @@ actor HingeServo {
     private func run() async {
         defer { running = false }
         guard await driver.supportsHinge() else { return fail() }
+        guard !stopped else { return }
         startDisplayPoll()
         var askedAngle = false
         while let goal {
@@ -424,6 +417,7 @@ actor HingeServo {
     }
 
     private func wantsDisplays() -> Bool {
+        guard !stopped else { return false }
         if goal != nil { return true }
         guard let settledAt else { return false }
         let since = clock.now - settledAt

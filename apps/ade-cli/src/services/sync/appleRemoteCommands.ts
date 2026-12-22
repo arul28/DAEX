@@ -7,6 +7,10 @@ import {
   parseForeignCallerSessionId,
   remoteAgentHolderLabel,
 } from "../../../../desktop/src/shared/runtimeClientNames";
+import {
+  clampAppleMaxLongEdge,
+  parseApplePreferredCodec,
+} from "../../../../desktop/src/shared/appleDeviceSettings";
 import { getSharedExpoMetroTunnelHost } from "./expoMetroTunnelHost";
 
 /**
@@ -167,6 +171,8 @@ export type AppleStreamTicketIssuer = {
     viewerId?: string;
     expiresAt: string;
   };
+  /** Effective remote codec for this lane, avoiding HEVC stomp when H.264 viewers are attached. */
+  resolveRemoteCodec?(laneId: string, requestedCodec?: "h264" | "hevc" | null): "h264" | "hevc";
   /** Live input on the stream socket. Absent from relays that predate it. */
   liveInputAvailable?(): boolean;
   grantControl?(args: {
@@ -653,16 +659,10 @@ export function createAppleRemoteCommandHandlers(deps: {
         // watching never powers the Mac's simulator on. A device that is off
         // rejects with `APPLE_DEVICE_OFF`, which the viewer shows as
         // "{name} is off on your Mac."
-        const rawCodec = asString(payload.preferredCodec)?.toLowerCase() ?? null;
-        const preferredCodec: "h264" | "hevc" | null = rawCodec === "hevc"
-          ? "hevc"
-          : rawCodec === "h264"
-            ? "h264"
-            : null;
-        const rawLongEdge = asNumber(payload.maxLongEdge);
-        const maxLongEdge = rawLongEdge != null && rawLongEdge >= 320 && rawLongEdge <= 4096
-          ? Math.round(rawLongEdge)
-          : null;
+        const preferredCodec = parseApplePreferredCodec(payload.preferredCodec);
+        const effectiveCodec = streamRelay.resolveRemoteCodec?.(laneId, preferredCodec)
+          ?? (preferredCodec ?? "h264");
+        const maxLongEdge = clampAppleMaxLongEdge(payload.maxLongEdge);
         // Unknown reads as running: the relay then never stops a capture that
         // somebody else may have started.
         const wasRunning = service.getStreamStatus?.({ laneId }).running ?? true;
@@ -671,7 +671,7 @@ export function createAppleRemoteCommandHandlers(deps: {
           chatSessionId: asString(payload.chatSessionId),
           bitrateKbps: deps.remoteBitrateKbpsCap?.() ?? null,
           profile: "remote",
-          ...(preferredCodec ? { preferredCodec } : {}),
+          preferredCodec: effectiveCodec,
           ...(maxLongEdge != null ? { maxLongEdge } : {}),
         });
         const transport = isRecord(started) && isRecord(started.transport) ? started.transport : {};
@@ -681,7 +681,7 @@ export function createAppleRemoteCommandHandlers(deps: {
         const ticket = streamRelay.issue({
           laneId,
           codec: asString(transport.codec),
-          ...(preferredCodec ? { preferredCodec } : {}),
+          preferredCodec: preferredCodec ?? "h264",
           ...(maxLongEdge != null ? { maxLongEdge } : {}),
           width: asNumber(transport.width),
           height: asNumber(transport.height),

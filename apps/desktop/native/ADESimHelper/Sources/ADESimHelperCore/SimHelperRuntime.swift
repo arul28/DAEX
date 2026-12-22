@@ -446,7 +446,7 @@ public actor SimHelperRuntime {
                 let applied: Bool
                 // The session caches the answer, a "no" included.
                 if try await session(for: udid).isFoldable() {
-                    applied = await DevicePosture.setOrientation(through: servo(for: udid), value: value)
+                    applied = await servo(for: udid).turn(orientationValue: value)
                     if applied { await watchPostureIfStreaming(udid: udid) }
                 } else {
                     applied = try await session(for: udid).orientation(value)
@@ -459,8 +459,7 @@ public actor SimHelperRuntime {
             case let .posture(_, udid, pose, angle, orientationValue):
                 trees[udid] = nil
                 displayContexts[udid] = nil
-                let result = await DevicePosture.apply(
-                    through: servo(for: udid),
+                let result = await servo(for: udid).apply(
                     pose: pose,
                     angle: angle,
                     orientationValue: orientationValue

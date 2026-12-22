@@ -421,7 +421,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         device.createdAt,
       ],
     );
-    oneCache.set(device.laneId, { value: device, atMs: now().getTime() });
+    oneCache.set(device.laneId.trim(), { value: device, atMs: now().getTime() });
     notifyDevicesChanged();
   };
 
@@ -459,8 +459,8 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         previous.udid,
       ],
     );
-    oneCache.delete(previous.laneId);
-    oneCache.set(device.laneId, { value: device, atMs: now().getTime() });
+    oneCache.delete(previous.laneId.trim());
+    oneCache.set(device.laneId.trim(), { value: device, atMs: now().getTime() });
     notifyDevicesChanged();
   };
 
@@ -471,7 +471,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       return;
     }
     deps.store.run(`delete from ${LANE_APPLE_DEVICES_TABLE} where lane_id = ?`, [laneId]);
-    oneCache.set(laneId, { value: null, atMs: now().getTime() });
+    oneCache.set(laneId.trim(), { value: null, atMs: now().getTime() });
     notifyDevicesChanged();
   };
 
@@ -1115,6 +1115,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
             // Kept, so the next pass tries again.
             result.errors.push({ udid: row.udid, message: `The device of ended lane ${row.laneId} could not be deleted yet.` });
           } else if (ended) {
+            oneCache.delete(row.laneId.trim());
             result.released.push({ laneId: row.laneId, udid: row.udid });
             if (ended.deleted) {
               deletedUdids.add(row.udid);

@@ -132,30 +132,6 @@ enum DevicePosture {
     private static let poseAngles: [String: Double] = ["closed": 0, "open": 180, "laptop": 90, "book": 90, "tent": 80]
 
     static func angle(ofPose pose: String) -> Double? { poseAngles[pose] }
-
-    /// Apply a preset or a raw angle, with an optional turn, and wait for it.
-    /// `applied` is false when the device has no hinge or CoreDevice refused the
-    /// send; never throws for "this is not a Duo".
-    static func apply(
-        through servo: HingeServo,
-        pose: String?,
-        angle: Double?,
-        orientationValue: Int? = nil
-    ) async -> HingeServo.Outcome {
-        await servo.apply(pose: pose, angle: angle, orientationValue: orientationValue)
-    }
-
-    /// Turn a foldable the way Device Hub's orientation picker does.
-    ///
-    /// The legacy GSEvent rotation never reaches the Duo's inner panel: the
-    /// device stays put and so does the picture. CoreDevice's physical
-    /// orientation is what the guest reads on a Duo, for either panel. `value`
-    /// is the UIDeviceOrientation the `orientation` command carries. Tent's
-    /// Table Mode is released first, as a raw angle does.
-    /// The caller has checked the device folds.
-    static func setOrientation(through servo: HingeServo, value: Int) async -> Bool {
-        await servo.turn(orientationValue: value)
-    }
 }
 
 /// The iPhone Duo's panels by SimScreen id (the TS side's

@@ -1316,8 +1316,11 @@ final class AppleStreamSocket: NSObject, @unchecked Sendable {
       out += ",\"scr\":\(screenId)"
     }
     out += ",\"s\":["
-    for (rowIndex, row) in samples.enumerated() {
-      if rowIndex > 0 { out.append(",") }
+    var wroteRow = false
+    for row in samples {
+      guard row.allSatisfy(\.isFinite) else { continue }
+      if wroteRow { out.append(",") }
+      wroteRow = true
       out.append("[")
       for (colIndex, value) in row.enumerated() {
         if colIndex > 0 { out.append(",") }

@@ -54,7 +54,7 @@ private actor RecordingHinge: HingeDriver {
         return start
     }
 
-    func setAngle(_ angle: Double) async -> Bool {
+    func setAngle(_ angle: Double, barrier _: Bool) async -> Bool {
         angles.append(angle)
         log.append("angle")
         if let awaited, awaited.angle == angle {

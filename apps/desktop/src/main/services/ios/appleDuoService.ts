@@ -284,12 +284,13 @@ export function createAppleDuoService<Runtime extends { key: string | null }>(de
     const rawOrientation = typeof postureArgs.orientation === "string"
       ? postureArgs.orientation.trim().toLowerCase()
       : null;
-    if (rawOrientation && !isAppleDeviceOrientation(rawOrientation)) {
-      throw new Error("orientation must be portrait, portrait-upside-down, landscape-left, or landscape-right.");
+    let orientationValue: number | null = null;
+    if (rawOrientation) {
+      if (!isAppleDeviceOrientation(rawOrientation)) {
+        throw new Error("orientation must be portrait, portrait-upside-down, landscape-left, or landscape-right.");
+      }
+      orientationValue = APPLE_HELPER_ORIENTATION_VALUE[rawOrientation];
     }
-    const orientationValue = rawOrientation && isAppleDeviceOrientation(rawOrientation)
-      ? APPLE_HELPER_ORIENTATION_VALUE[rawOrientation]
-      : null;
     const runtime = deps.resolveRuntime(postureArgs);
     const deviceUdid = await deps.resolveControlDeviceUdid(postureArgs.deviceUdid, runtime);
     if (postureArgs.follow === true) {

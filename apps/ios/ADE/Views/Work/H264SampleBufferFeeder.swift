@@ -156,43 +156,11 @@ enum H264AnnexB {
 
   // MARK: - HEVC (H.265)
 
-  /// HEVC `nal_unit_type` is bits 1..6 of the first NAL header byte.
-  static func hevcNalUnitType(_ unit: [UInt8]) -> UInt8? {
-    unit.first.map { ($0 >> 1) & 0x3F }
-  }
-
   static let hevcNalTypeVps: UInt8 = 32
   static let hevcNalTypeSps: UInt8 = 33
   static let hevcNalTypePps: UInt8 = 34
   static let hevcNalTypeAud: UInt8 = 35
   static let hevcNalTypeFiller: UInt8 = 38
-
-  /// First VPS, SPS, and PPS carried inline on an HEVC keyframe.
-  static func hevcParameterSets(in units: [[UInt8]]) -> (vps: [UInt8], sps: [UInt8], pps: [UInt8])? {
-    guard
-      let vps = units.first(where: { hevcNalUnitType($0) == hevcNalTypeVps }),
-      let sps = units.first(where: { hevcNalUnitType($0) == hevcNalTypeSps }),
-      let pps = units.first(where: { hevcNalUnitType($0) == hevcNalTypePps })
-    else { return nil }
-    return (vps, sps, pps)
-  }
-
-  /// Rewrites an Annex-B HEVC access unit as length-prefixed HVCC, stripping
-  /// inline VPS/SPS/PPS/AUD/filler NALs that travel in the format description.
-  static func hvccAccessUnit(from units: [[UInt8]], excludingParameterSets: Bool = true) -> Data {
-    var output = Data()
-    for unit in units {
-      if excludingParameterSets, let type = hevcNalUnitType(unit),
-         type == hevcNalTypeVps || type == hevcNalTypeSps || type == hevcNalTypePps
-         || type == hevcNalTypeAud || type == hevcNalTypeFiller {
-        continue
-      }
-      var length = UInt32(unit.count).bigEndian
-      withUnsafeBytes(of: &length) { output.append(contentsOf: $0) }
-      output.append(contentsOf: unit)
-    }
-    return output
-  }
 
   /// Single-pass Annex-B -> AVCC/HVCC length-prefixed framing directly from
   /// scanned byte ranges, avoiding per-NAL `[UInt8]` heap copies on every frame.

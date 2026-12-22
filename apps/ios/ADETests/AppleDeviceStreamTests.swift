@@ -854,13 +854,13 @@ final class AppleDeviceStreamTests: XCTestCase {
     let idr: [UInt8] = [0x26, 0x01, 0x11, 0x22, 0x33]
     let start: [UInt8] = [0, 0, 0, 1]
     let annexB = Data(start + vps + start + sps + start + pps + start + idr)
-    let units = H264AnnexB.nalUnits(in: annexB)
-    let sets = try XCTUnwrap(H264AnnexB.hevcParameterSets(in: units))
+    let ranges = H264AnnexB.nalRanges(in: annexB)
+    let sets = try XCTUnwrap(H264AnnexB.hevcParameterSets(in: annexB, ranges: ranges))
     XCTAssertEqual(sets.vps, vps)
     XCTAssertEqual(sets.sps, sps)
     XCTAssertEqual(sets.pps, pps)
 
-    let hvcc = H264AnnexB.hvccAccessUnit(from: units)
+    let hvcc = H264AnnexB.lengthPrefixedAccessUnit(from: annexB, ranges: ranges, codec: .hevc)
     XCTAssertEqual([UInt8](hvcc), [0, 0, 0, UInt8(idr.count)] + idr)
   }
 

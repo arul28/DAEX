@@ -181,7 +181,12 @@ import {
   type IosWebDiagnostics,
 } from "../../../shared/types/iosSimulator";
 import { abbreviatePathTail } from "../../../shared/pathDisplay";
-import { APPLE_AUTO_RECORD_SETTING_KEY } from "../../../shared/appleDeviceSettings";
+import {
+  APPLE_AUTO_RECORD_SETTING_KEY,
+  clampAppleMaxLongEdge,
+  parseApplePreferredCodec,
+} from "../../../shared/appleDeviceSettings";
+import type { AppleLiveTouchSample } from "./appleStreamLiveInput";
 import { createAppleWindowControl } from "./appleWindowControl";
 import { commandExistsCached } from "../ai/utils";
 import type { Logger } from "../logging/logger";
@@ -311,13 +316,6 @@ const MACOS_ONLY_MESSAGE = "iOS Simulator control is only available on macOS.";
 // Relative to the build root's data folder (`resolveLaneAdeDir`).
 const SCREENSHOT_CACHE_SEGMENTS = ["cache", "ios-simulator", "screenshots"] as const;
 const SCREENSHOT_KEEP_COUNT = 20;
-
-/**
- * Helper `orientation` values. These match `HIDInjector`'s
- * UIInterfaceOrientation constants (landscape-right=3, landscape-left=4),
- * not UIDeviceOrientation, which swaps the two landscapes.
- */
-const HELPER_ORIENTATION_VALUE = APPLE_HELPER_ORIENTATION_VALUE;
 
 function isAppleHardwareButtonName(value: string): value is AppleHardwareButtonName {
   return (APPLE_HARDWARE_BUTTONS as readonly string[]).includes(value);
@@ -7452,8 +7450,55 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * returns into a durable agent transcript. The shape is useful there; the
    * secret is not. Only `startStream` — the call that mints it — hands it out.
    */
-  const getStreamStatus = (streamArgs: { laneId?: string | null; chatSessionId?: string | null } = {}): IosSimulatorStreamStatus => {
+  const remoteStreamStatus = (
+    runtime: LaneRuntime,
+    remote: NonNullable<LaneRuntime["remoteStream"]>,
+    redact = false,
+  ): IosSimulatorStreamStatus => ({
+    ...runtime.streamStatus,
+    deviceUdid: remote.deviceUdid,
+    running: true,
+    profile: "remote",
+    backend: IOS_SIMULATOR_STREAM_BACKEND,
+    requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
+    bitrateKbps: remote.bitrateKbps,
+    streamUrl: redact ? null : remote.url,
+    helperPid: remote.helperPid,
+    inputBackend: "helper",
+    pointWidth: remote.pointWidth,
+    pointHeight: remote.pointHeight,
+    transport: {
+      url: redact ? null : remote.url,
+      port: remote.port,
+      token: redact ? null : remote.token,
+      codec: null,
+      width: remote.width,
+      height: remote.height,
+      pointWidth: remote.pointWidth,
+      pointHeight: remote.pointHeight,
+    },
+  });
+
+  const getStreamStatus = (
+    streamArgs: { laneId?: string | null; chatSessionId?: string | null; profile?: "local" | "remote" } = {},
+  ): IosSimulatorStreamStatus => {
     const runtime = resolveRuntime(streamArgs);
+    if (streamArgs.profile === "remote") {
+      const remote = runtime.remoteStream;
+      if (remote && remote.helperPid === (helperClient?.pid() ?? null)) {
+        return remoteStreamStatus(runtime, remote, true);
+      }
+      return {
+        ...runtime.streamStatus,
+        running: false,
+        profile: "remote",
+        bitrateKbps: null,
+        streamUrl: null,
+        transport: null,
+        pointWidth: null,
+        pointHeight: null,
+      };
+    }
     const status = runtime.streamStatus;
     if (!status.transport) return { ...status, streamUrl: null, pointWidth: null, pointHeight: null };
     return {
@@ -7551,14 +7596,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // renderer's own, the relay's, and the internal one that swaps devices —
     // so the flag cannot outlive the capture it described.
     if (runtime.laneId) localViewerLanes.delete(runtime.laneId);
-    runtime.remoteStream = null;
     // Marked stopped as the stop goes out, not when it is answered: a start in
     // between joined the capture that was ending and got its dead address. The
     // helper takes commands in order, so that start opens a new capture.
+    // Start the stop before clearing `remoteStream` so remote-only lanes still
+    // resolve the active device UDID for `capture-stop`.
     const stopping = stopCapture(runtime);
+    const extraRemoteStop = runtime.remoteStream?.deviceUdid
+      && runtime.streamStatus.deviceUdid
+      && runtime.remoteStream.deviceUdid !== runtime.streamStatus.deviceUdid
+      ? stopCapture(runtime, "remote")
+      : null;
+    runtime.remoteStream = null;
     const next = setStreamStopped(runtime, null);
     emit({ type: "stream-stopped", status: next });
     await stopping;
+    if (extraRemoteStop) await extraRemoteStop;
     return next;
   };
 
@@ -7765,17 +7818,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const scale = clampStreamRatio(streamArgs.scaleFactor) ?? 1;
     const bitrateKbps = clampStreamBitrateKbps(streamArgs.bitrateKbps);
     const wantsRemoteProfile = streamArgs.profile === "remote";
-    const preferredCodec: "h264" | "hevc" | null = streamArgs.preferredCodec === "hevc"
-      ? "hevc"
-      : streamArgs.preferredCodec === "h264"
-        ? "h264"
-        : null;
-    const maxLongEdge = typeof streamArgs.maxLongEdge === "number"
-      && Number.isFinite(streamArgs.maxLongEdge)
-      && streamArgs.maxLongEdge >= 320
-      && streamArgs.maxLongEdge <= 4096
-      ? Math.round(streamArgs.maxLongEdge)
-      : null;
+    const preferredCodec = parseApplePreferredCodec(streamArgs.preferredCodec);
+    const maxLongEdge = clampAppleMaxLongEdge(streamArgs.maxLongEdge);
     const wantsBoot = streamArgs.boot === true;
     if (isDeviceOff(device)) {
       // A capture "running" on a device that is off is left over from before
@@ -7805,7 +7849,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (wantsRemoteProfile && helper().hasCapability?.("streamProfiles")) {
       if (wantsBoot) await ensureDeviceBooted(device, runtime.laneId);
       else if (device.state === "Booting") await waitForSimulatorBootStatus(device);
-      const effectiveCodec = preferredCodec === "hevc" && helper().hasCapability?.("hevc") ? "hevc" : "h264";
+      const effectiveCodec: "h264" | "hevc" = preferredCodec === "hevc" && helper().hasCapability?.("hevc") ? "hevc" : "h264";
       const existingRemote = runtime.remoteStream;
       if (
         existingRemote
@@ -7815,25 +7859,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         && (maxLongEdge == null || existingRemote.maxLongEdge === maxLongEdge)
         && (bitrateKbps == null || existingRemote.bitrateKbps === bitrateKbps)
       ) {
-        return {
-          ...runtime.streamStatus,
-          deviceUdid: device.udid,
-          running: true,
-          profile: "remote",
-          backend: IOS_SIMULATOR_STREAM_BACKEND,
-          bitrateKbps: existingRemote.bitrateKbps,
-          streamUrl: existingRemote.url,
-          transport: {
-            url: existingRemote.url,
-            port: existingRemote.port,
-            token: existingRemote.token,
-            codec: null,
-            width: existingRemote.width,
-            height: existingRemote.height,
-            pointWidth: existingRemote.pointWidth,
-            pointHeight: existingRemote.pointHeight,
-          },
-        };
+        return remoteStreamStatus(runtime, existingRemote);
       }
       if (existingRemote && existingRemote.deviceUdid !== device.udid) await stopRemoteProfile(runtime);
       const payload = await helper().send({
@@ -7856,7 +7882,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const pixelHeight = typeof payload.pixelHeight === "number" ? payload.pixelHeight : null;
       const pointWidth = typeof payload.pointWidth === "number" ? payload.pointWidth : null;
       const pointHeight = typeof payload.pointHeight === "number" ? payload.pointHeight : null;
-      runtime.remoteStream = {
+      const startedRemote = {
         deviceUdid: device.udid,
         url,
         port,
@@ -7870,28 +7896,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         pointHeight,
         helperPid: helperClient?.pid() ?? null,
       };
-      return {
-        ...runtime.streamStatus,
-        deviceUdid: device.udid,
-        running: true,
-        profile: "remote",
-        backend: IOS_SIMULATOR_STREAM_BACKEND,
-        requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
-        bitrateKbps,
-        streamUrl: url,
-        helperPid: helperClient?.pid() ?? null,
-        inputBackend: "helper",
-        transport: {
-          url,
-          port,
-          token,
-          codec: null,
-          width: pixelWidth,
-          height: pixelHeight,
-          pointWidth,
-          pointHeight,
-        },
-      };
+      runtime.remoteStream = startedRemote;
+      return remoteStreamStatus(runtime, startedRemote);
     }
     if (
       runtime.streamStatus.running
@@ -8076,11 +8082,23 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = lane ? runtimes.get(lane) : null;
     if (!runtime) return null;
     const bitrateKbps = clampStreamBitrateKbps(capArgs.bitrateKbps);
-    if (capArgs.profile === "remote" && runtime.remoteStream && helperClient?.hasCapability?.("streamProfiles")) {
+    if (capArgs.profile === "remote" && helperClient?.hasCapability?.("streamProfiles")) {
+      const stoppedRemote: IosSimulatorStreamStatus = {
+        ...runtime.streamStatus,
+        running: false,
+        profile: "remote",
+        bitrateKbps: null,
+        streamUrl: null,
+        transport: null,
+      };
       const remote = runtime.remoteStream;
-      if (remote.helperPid !== (helperClient.pid() ?? null)) return runtime.streamStatus;
+      if (!remote) return stoppedRemote;
+      if (remote.helperPid !== (helperClient.pid() ?? null)) {
+        runtime.remoteStream = null;
+        return stoppedRemote;
+      }
       if (bitrateKbps == null || remote.bitrateKbps === bitrateKbps) {
-        return { ...runtime.streamStatus, running: true, bitrateKbps: remote.bitrateKbps };
+        return remoteStreamStatus(runtime, remote, true);
       }
       await helper().send({
         type: "capture-start",
@@ -8088,12 +8106,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         fps: 60,
         scale: 1,
         profile: "remote",
+        codec: remote.preferredCodec,
+        ...(remote.maxLongEdge != null ? { maxLongEdge: remote.maxLongEdge } : {}),
         bitrateKbps,
       });
-      if (runtime.remoteStream === remote) {
-        remote.bitrateKbps = bitrateKbps;
+      if (runtime.remoteStream !== remote) {
+        if (!runtime.remoteStream) {
+          // Stopped concurrently while this cap request was in flight: ensure the
+          // helper does not keep a resurrected remote encoder running.
+          void helperClient?.send({ type: "capture-stop", udid: remote.deviceUdid, profile: "remote" }).catch(() => undefined);
+          return stoppedRemote;
+        }
+        return remoteStreamStatus(runtime, runtime.remoteStream, true);
       }
-      return { ...runtime.streamStatus, running: true, bitrateKbps };
+      remote.bitrateKbps = bitrateKbps;
+      return remoteStreamStatus(runtime, remote, true);
     }
     const status = runtime.streamStatus;
     if (!status.running || !status.deviceUdid) return status;
@@ -8704,7 +8731,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
     const runtime = resolveRuntime(rotateArgs);
     const deviceUdid = await resolveControlDeviceUdid(rotateArgs.deviceUdid, runtime);
-    const value = HELPER_ORIENTATION_VALUE[rawOrientation];
+    const value = APPLE_HELPER_ORIENTATION_VALUE[rawOrientation];
     const wantedAxis = appleOrientationFamily(rawOrientation);
     return enqueueControl("rotate", async () => {
       lastScreenshotByUdid.delete(deviceUdid);
@@ -9245,8 +9272,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   type SocketTouch = {
     g: number;
     scr: number | null;
-    start: number[];
-    last: number[];
+    start: AppleLiveTouchSample;
+    last: AppleLiveTouchSample;
     release: ReturnType<typeof setTimeout>;
   };
   const socketTouches = new Map<string, SocketTouch>();
@@ -9288,10 +9315,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   const postSocketTouch = (
     udid: string,
-    touchArgs: { g: number; p: "begin" | "move" | "end" | "cancel"; scr: number | null; s: number[][] },
+    touchArgs: { g: number; p: "begin" | "move" | "end" | "cancel"; scr: number | null; s: AppleLiveTouchSample[] },
+    client: SimHelperClient | null = helperClient,
   ): boolean => {
     const { g, p, scr, s } = touchArgs;
-    return helperClient?.post({ type: "touch-live", udid, g, p, ...(scr != null ? { scr } : {}), s }) === true;
+    return client?.post({ type: "touch-live", udid, g, p, ...(scr != null ? { scr } : {}), s }) === true;
   };
 
   /** Lift the finger a stream socket holds on this device. With `g`, only that gesture's. */
@@ -9320,10 +9348,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = laneId ? runtimes.get(laneId) : null;
     const size = runtime?.remoteStream?.deviceUdid === udid ? runtime.remoteStream : runtime?.streamStatus.transport;
     if (!runtime || !size?.pointWidth || !size.pointHeight) return;
-    const x = held.last[1]! * size.pointWidth;
-    const y = held.last[2]! * size.pointHeight;
+    const x = held.last[1] * size.pointWidth;
+    const y = held.last[2] * size.pointHeight;
     const moved = held.last.length > 3
-      || Math.hypot(x - held.start[1]! * size.pointWidth, y - held.start[2]! * size.pointHeight) > 10;
+      || Math.hypot(x - held.start[1] * size.pointWidth, y - held.start[2] * size.pointHeight) > 10;
     noteInput(runtime, { udid, kind: moved ? "drag" : "tap", x, y, source: "user" });
   };
 
@@ -9334,21 +9362,23 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    */
   const sendLiveTouch = (
     deviceUdid: string,
-    input: { g: number; p: "begin" | "move" | "end" | "cancel"; scr?: number | null; s: number[][] },
+    input: { g: number; p: "begin" | "move" | "end" | "cancel"; scr?: number | null; s: AppleLiveTouchSample[] },
   ): boolean => {
-    if (!liveInputHelper("liveTouch", "liveHinge")) return false;
+    const client = liveInputHelper("liveTouch");
+    if (!client) return false;
     const { g, p, s } = input;
+    const first = s[0];
     const last = s.at(-1);
     if (p === "begin") {
-      if (!last) return false;
+      if (!first || !last) return false;
       // One finger set per device: a second viewer's gesture ends the first.
       releaseLiveTouch(deviceUdid);
       const scr = input.scr ?? null;
-      if (!postSocketTouch(deviceUdid, { g, p, scr, s })) return false;
+      if (!postSocketTouch(deviceUdid, { g, p, scr, s }, client)) return false;
       socketTouches.set(deviceUdid, {
         g,
         scr,
-        start: s[0]!,
+        start: first,
         last,
         release: armSocketTouchRelease(deviceUdid, g),
       });
@@ -9360,11 +9390,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (last) held.last = last;
     if (p === "move") {
       held.release = armSocketTouchRelease(deviceUdid, g);
-      return postSocketTouch(deviceUdid, { g, p, scr: held.scr, s });
+      return postSocketTouch(deviceUdid, { g, p, scr: held.scr, s }, client);
     }
     socketTouches.delete(deviceUdid);
     if (p === "end") noteSocketTouch(deviceUdid, held);
-    return postSocketTouch(deviceUdid, { g, p, scr: held.scr, s });
+    return postSocketTouch(deviceUdid, { g, p, scr: held.scr, s }, client);
   };
 
   const selectPoint = async (point: IosSimulatorPoint & { agentCaller?: boolean }): Promise<IosSimulatorSelectResult> => {

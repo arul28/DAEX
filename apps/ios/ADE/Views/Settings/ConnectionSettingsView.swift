@@ -669,11 +669,24 @@ private struct SettingsPairingSheetHost: ViewModifier {
       .filter { !syncIsTrustedRelayRoute($0) }
       .compactMap { URLComponents(string: $0)?.host ?? $0 }
     let isKnownMachine = syncService.hasSavedProfileForPairingQr(hostIdentity: payload.hostIdentity.deviceId)
-    if !userConfirmed && (!untrustedRelayHosts.isEmpty || (isFromDeepLink && isKnownMachine)) {
+    let wantedDeviceId = payload.hostIdentity.deviceId
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    let findOnlineAccountMachine: () -> AccountMachine? = {
+      guard !wantedDeviceId.isEmpty else { return nil }
+      return AccountService.shared.machines.first { machine in
+        machine.online
+          && machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wantedDeviceId
+      }
+    }
+    let hasAccountAuth = AccountService.shared.currentPairingAuthorization != nil
+    let isAccountMachine = hasAccountAuth && findOnlineAccountMachine() != nil
+    if !userConfirmed && (!untrustedRelayHosts.isEmpty || (isFromDeepLink && (isKnownMachine || isAccountMachine))) {
       pendingPairingConfirmation = PendingPairingQrConfirmation(
         payload: payload,
         isFromDeepLink: isFromDeepLink,
         isKnownMachine: isKnownMachine,
+        isAccountMachine: isAccountMachine,
         untrustedRelayHosts: Array(Set(untrustedRelayHosts)).sorted()
       )
       return
@@ -692,25 +705,26 @@ private struct SettingsPairingSheetHost: ViewModifier {
       }
       // If the scanned computer is already online on the signed-in DAEX account,
       // adopt it directly (which supports Relay) instead of falling into the
-      // LAN/Tailscale-only PIN sheet.
-      if let authorization = AccountService.shared.currentPairingAuthorization {
-        let wantedDeviceId = payload.hostIdentity.deviceId
-          .trimmingCharacters(in: .whitespacesAndNewlines)
-          .lowercased()
-        if !wantedDeviceId.isEmpty {
-          var matchingMachine = AccountService.shared.machines.first { machine in
-            machine.online
-              && machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wantedDeviceId
+      // LAN/Tailscale-only PIN sheet. Unconfirmed external deep links must
+      // confirm before switching the connected Mac.
+      if let authorization = AccountService.shared.currentPairingAuthorization, !wantedDeviceId.isEmpty {
+        var matchingMachine = findOnlineAccountMachine()
+        if matchingMachine == nil && (directCandidates.isEmpty || AccountService.shared.machines.isEmpty) {
+          await AccountService.shared.loadMachines(debounced: true)
+          matchingMachine = findOnlineAccountMachine()
+        }
+        if let matchingMachine {
+          if isFromDeepLink && !userConfirmed {
+            pendingPairingConfirmation = PendingPairingQrConfirmation(
+              payload: payload,
+              isFromDeepLink: true,
+              isKnownMachine: isKnownMachine,
+              isAccountMachine: true,
+              untrustedRelayHosts: Array(Set(untrustedRelayHosts)).sorted()
+            )
+            return
           }
-          if matchingMachine == nil && (directCandidates.isEmpty || AccountService.shared.machines.isEmpty) {
-            await AccountService.shared.loadMachines(debounced: true)
-            matchingMachine = AccountService.shared.machines.first { machine in
-              machine.online
-                && machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wantedDeviceId
-            }
-          }
-          if let matchingMachine,
-             await syncService.pairWithAccountMachine(matchingMachine, authorization: authorization) {
+          if await syncService.pairWithAccountMachine(matchingMachine, authorization: authorization) {
             ADEHaptics.medium()
             return
           }
@@ -741,17 +755,22 @@ private struct PendingPairingQrConfirmation {
   let payload: PairingQrPayload
   let isFromDeepLink: Bool
   let isKnownMachine: Bool
+  let isAccountMachine: Bool
   let untrustedRelayHosts: [String]
 
   var title: String {
     if !untrustedRelayHosts.isEmpty {
       return "Unverified relay in pairing code"
     }
-    return "Reconnect to \(payload.hostIdentity.name)?"
+    if isKnownMachine {
+      return "Reconnect to \(payload.hostIdentity.name)?"
+    }
+    return "Connect to \(payload.hostIdentity.name)?"
   }
 
   var confirmLabel: String {
     if isKnownMachine { return "Update routes & reconnect" }
+    if isAccountMachine { return "Connect" }
     return "Continue to PIN entry"
   }
 
@@ -760,7 +779,10 @@ private struct PendingPairingQrConfirmation {
       let hosts = untrustedRelayHosts.joined(separator: ", ")
       return "This pairing code for \(payload.hostIdentity.name) includes a custom relay (\(hosts)) that is not an official \(Brand.name) relay. \(Brand.name) will not send your account token to it."
     }
-    return "An external link asked to update connection addresses for your paired computer \(payload.hostIdentity.name)."
+    if isKnownMachine {
+      return "An external link asked to update connection addresses for your paired computer \(payload.hostIdentity.name)."
+    }
+    return "An external link asked to switch this device to \(payload.hostIdentity.name)."
   }
 }
 

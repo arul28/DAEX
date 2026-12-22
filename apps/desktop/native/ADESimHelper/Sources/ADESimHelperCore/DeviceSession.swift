@@ -40,7 +40,6 @@ public actor DeviceSession {
         let server: FrameStreamServer
         var handle: CaptureEngine.VideoConsumerHandle
         var codec: H264Encoder.VideoCodec
-        var fps: Int
         var scale: Double
         var maxLongEdge: Int?
         var bitrateKbps: Int?
@@ -170,7 +169,6 @@ public actor DeviceSession {
                 let nextMaxEdge = maxLongEdge ?? existing.maxLongEdge
                 await existing.handle.stop()
                 existing.codec = nextCodec
-                existing.fps = fps
                 existing.scale = scale
                 existing.maxLongEdge = nextMaxEdge
                 existing.bitrateKbps = nextBitrate
@@ -210,6 +208,7 @@ public actor DeviceSession {
             try await newEngine.start()
             self.engine = newEngine
             activeScreenID = nil
+            syncFastTouch()
             activeEngine = newEngine
             // Pre-warm CoreDevice foldable HID capability and authoritative
             // active panel so the very first touch pays zero XPC/setup cost
@@ -243,7 +242,6 @@ public actor DeviceSession {
             server: server,
             handle: handle,
             codec: desiredCodec,
-            fps: fps,
             scale: scale,
             maxLongEdge: maxLongEdge,
             bitrateKbps: initialCap,
@@ -261,6 +259,7 @@ public actor DeviceSession {
                 height: size.height,
                 assumedScale: metrics.scale
             )
+            syncFastTouch()
         }
 
         return StartedCapture(url: server.url, token: server.token, metrics: metrics)
@@ -435,6 +434,7 @@ public actor DeviceSession {
         // The next engine starts on the largest surface; forget the panel so
         // the next posture read applies it to that engine.
         activeScreenID = nil
+        syncFastTouch()
     }
 
     public var isCapturing: Bool { engine != nil }
@@ -632,6 +632,9 @@ public actor DeviceSession {
     public func applyActiveScreen(_ screenID: UInt32?) async -> DeviceMetrics? {
         guard let screenID, screenID != activeScreenID else { return nil }
         activeScreenID = screenID
+        // Publish immediately before awaiting panel metrics so live touches
+        // arriving right after a fold never target the previous panel.
+        syncFastTouch()
         defer { syncFastTouch() }
         guard let engine else {
             if let known = panelMetrics[screenID] { metrics = known }
@@ -682,6 +685,7 @@ public actor DeviceSession {
             hintedOrientationAt = .now
             if let screenID { displayOrientationsByScreen[screenID] = orientation }
         }
+        syncFastTouch()
     }
 
     private var hintedOrientation: String?
@@ -719,6 +723,7 @@ public actor DeviceSession {
             }
         }
         if engine == nil, let measured = panelMetrics[active] { metrics = measured }
+        syncFastTouch()
         return displays
     }
 
@@ -1184,6 +1189,7 @@ public actor DeviceSession {
     ) async throws -> ScreenshotCapture {
         if let preferredScreenID {
             activeScreenID = preferredScreenID
+            syncFastTouch()
         } else if await isFoldable(), activeScreenID == nil {
             await followLivePanel()
         }

@@ -26,7 +26,10 @@ export type AppleRemoteViewerProbe = {
 
 /** The slice of the simulator service the relay drives. */
 export type AppleStreamOwningService = {
-  getStreamStatus(args: { laneId?: string | null }): { running: boolean; bitrateKbps?: number | null };
+  getStreamStatus(args: { laneId?: string | null; profile?: "local" | "remote" }): {
+    running: boolean;
+    bitrateKbps?: number | null;
+  };
   startStream(args: {
     laneId?: string | null;
     bitrateKbps?: number | null;
@@ -170,8 +173,9 @@ export function createAppleStreamRelayForService(deps: {
     // confirming the stale request value.
     applyBitrateCap: capLiveStream
       ? async (args) => {
-          const before = deps.service.getStreamStatus({ laneId: args.laneId });
-          const result = await capLiveStream({ ...args, profile: openedProfiles.get(args.laneId) ?? "remote" });
+          const profile = openedProfiles.get(args.laneId) ?? "remote";
+          const before = deps.service.getStreamStatus({ laneId: args.laneId, profile });
+          const result = await capLiveStream({ ...args, profile });
           return normalizeAppleStreamBitrateCapResult(result, args.bitrateKbps, before);
         }
       : undefined,

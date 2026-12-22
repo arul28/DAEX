@@ -1751,7 +1751,7 @@ describe("iosSimulatorService boot contract", () => {
     const { service, helper, dispose } = setup({ helperCapabilities: ["streamProfiles", "liveHinge", "liveTouch"] });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
-      const at = (x: number) => [[0, x, 0.5]];
+      const at = (x: number): [[number, number, number]] => [[0, x, 0.5]];
       const live = () => helper.sent.filter((command) => command.type === "touch-live").map(({ g, p, s }) => [g, p, s]);
       // Nothing goes to a helper that has not said it can take it.
       expect(service.sendLiveTouch("device-1", { g: 1, p: "begin", s: at(0.1) })).toBe(false);

@@ -51,6 +51,11 @@ const TOUCH_MOVE_MIN_INTERVAL_MS = 1;
 
 export type AppleLiveTouchPhase = "begin" | "move" | "end" | "cancel";
 
+/** One timed touch sample: `[ms, x, y]` or `[ms, x, y, x2, y2]` in 0..1 frame fractions. */
+export type AppleLiveTouchSample =
+  | [number, number, number]
+  | [number, number, number, number, number];
+
 export type AppleLiveHinge = {
   angle?: number | null;
   pose?: AppleDevicePose | null;
@@ -63,7 +68,7 @@ export type AppleLiveTouch = {
   p: AppleLiveTouchPhase;
   scr: number | null;
   /** Empty for a lift where the finger is. */
-  s: number[][];
+  s: AppleLiveTouchSample[];
 };
 
 export type AppleStreamLiveInputDeps = {
@@ -100,7 +105,7 @@ type HeldGesture = {
   id: number;
   deviceUdid: string;
   scr: number | null;
-  pending: number[][];
+  pending: AppleLiveTouchSample[];
   lastMoveAt: number;
   timer: ReturnType<typeof setTimeout> | null;
 };
@@ -119,15 +124,31 @@ function isFraction(value: unknown): value is number {
   return typeof value === "number" && value >= 0 && value <= 1;
 }
 
-/** The batch's samples, or null when it is empty or any row is not a time and points on the frame. */
-function readSamples(value: unknown): number[][] | null {
+function isAppleDevicePose(value: unknown): value is AppleDevicePose {
+  return typeof value === "string" && (APPLE_DEVICE_POSES as readonly string[]).includes(value);
+}
+
+/** The batch's samples, or null when empty, non-monotonic, or outside valid frame bounds. */
+function readSamples(value: unknown): AppleLiveTouchSample[] | null {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_TOUCH_SAMPLES) return null;
-  const samples: number[][] = [];
-  for (const row of value as unknown[]) {
+  const samples: AppleLiveTouchSample[] = [];
+  let prevMs = 0;
+  for (const row of value) {
     if (!Array.isArray(row) || (row.length !== 3 && row.length !== 5)) return null;
-    const [ms, ...points] = row as unknown[];
-    if (typeof ms !== "number" || !(ms >= 0 && ms <= MAX_GESTURE_MS) || !points.every(isFraction)) return null;
-    samples.push([ms, ...points]);
+    const ms = row[0];
+    const x1 = row[1];
+    const y1 = row[2];
+    if (typeof ms !== "number" || !(ms >= prevMs && ms <= MAX_GESTURE_MS)) return null;
+    if (!isFraction(x1) || !isFraction(y1)) return null;
+    if (row.length === 5) {
+      const x2 = row[3];
+      const y2 = row[4];
+      if (!isFraction(x2) || !isFraction(y2)) return null;
+      samples.push([ms, x1, y1, x2, y2]);
+    } else {
+      samples.push([ms, x1, y1]);
+    }
+    prevMs = ms;
   }
   return samples;
 }
@@ -135,16 +156,23 @@ function readSamples(value: unknown): number[][] | null {
 /** The fold and turn a message asks for, or null when it asks for nothing valid. */
 function readHinge(message: Record<string, unknown>): AppleLiveHinge | null {
   const { a, pose, o, panel } = message;
-  if (a != null && !(typeof a === "number" && a >= 0 && a <= 180)) return null;
-  if (pose != null && !(APPLE_DEVICE_POSES as readonly unknown[]).includes(pose)) return null;
-  if (o != null && !(typeof o === "string" && isAppleDeviceOrientation(o))) return null;
+  const validAngle = a == null ? null : typeof a === "number" && a >= 0 && a <= 180 ? a : undefined;
+  if (validAngle === undefined) return null;
+  const validPose = pose == null ? null : isAppleDevicePose(pose) ? pose : undefined;
+  if (validPose === undefined) return null;
+  const validOrientation = o == null
+    ? null
+    : typeof o === "string" && isAppleDeviceOrientation(o)
+      ? o
+      : undefined;
+  if (validOrientation === undefined) return null;
   if (panel != null && panel !== "cover" && panel !== "inner") return null;
   const hinge: AppleLiveHinge = {};
-  if (pose != null) hinge.pose = pose as AppleDevicePose;
-  else if (a != null) hinge.angle = a as number;
+  if (validPose !== null) hinge.pose = validPose;
+  else if (validAngle !== null) hinge.angle = validAngle;
   // A phone that cannot read its angle still knows which display is on.
-  else if (panel != null && o == null) hinge.angle = panel === "cover" ? 0 : 180;
-  if (o != null) hinge.orientation = o as AppleDeviceOrientation;
+  else if (panel != null) hinge.angle = panel === "cover" ? 0 : 180;
+  if (validOrientation !== null) hinge.orientation = validOrientation;
   return hinge.pose != null || hinge.angle != null || hinge.orientation != null ? hinge : null;
 }
 
@@ -172,8 +200,9 @@ export function createAppleStreamLiveInput(deps: AppleStreamLiveInputDeps & {
     }
   };
 
-  const sendTouch = (viewer: LiveViewer, gesture: HeldGesture, p: AppleLiveTouchPhase, s: number[][]): boolean =>
-    deps.onLiveTouch != null && call(viewer.laneId, () => deps.onLiveTouch!({
+  const sendTouch = (viewer: LiveViewer, gesture: HeldGesture, p: AppleLiveTouchPhase, s: AppleLiveTouchSample[]): boolean => {
+    const onLiveTouch = deps.onLiveTouch;
+    return onLiveTouch != null && call(viewer.laneId, () => onLiveTouch({
       laneId: viewer.laneId,
       deviceUdid: gesture.deviceUdid,
       g: gesture.id,
@@ -181,14 +210,16 @@ export function createAppleStreamLiveInput(deps: AppleStreamLiveInputDeps & {
       scr: gesture.scr,
       s,
     }));
+  };
 
   const lift = (viewer: LiveViewer): void => {
     const gesture = viewer.gesture;
     if (!gesture) return;
     viewer.gesture = null;
     if (gesture.timer) clearTimeout(gesture.timer);
-    if (deps.onLiveTouchDisconnect) {
-      call(viewer.laneId, () => deps.onLiveTouchDisconnect!({
+    const onDisconnect = deps.onLiveTouchDisconnect;
+    if (onDisconnect) {
+      call(viewer.laneId, () => onDisconnect({
         laneId: viewer.laneId,
         deviceUdid: gesture.deviceUdid,
         g: gesture.id,
@@ -250,16 +281,20 @@ export function createAppleStreamLiveInput(deps: AppleStreamLiveInputDeps & {
     if (!grant) return;
     const samples = readSamples(message.s);
     if (phase === "begin") {
-      const scr = message.scr ?? null;
+      const rawScr = message.scr ?? null;
       if (!samples) return;
-      if (scr !== null && !(Number.isInteger(scr) && (scr as number) >= 0 && (scr as number) <= MAX_SCREEN_ID)) return;
+      let scr: number | null = null;
+      if (rawScr !== null) {
+        if (typeof rawScr !== "number" || !Number.isInteger(rawScr) || rawScr < 0 || rawScr > MAX_SCREEN_ID) return;
+        scr = rawScr;
+      }
       lift(viewer);
       nextGestureId += 1;
       const gesture: HeldGesture = {
         wireId,
         id: nextGestureId,
         deviceUdid: grant.deviceUdid,
-        scr: scr as number | null,
+        scr,
         pending: [],
         lastMoveAt: deps.now(),
         timer: null,

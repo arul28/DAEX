@@ -136,13 +136,14 @@ struct AppleDeviceViewer: View {
   private var viewerBody: some View {
     GeometryReader { proxy in
       let insets = DeviceControlLayout.stageInsets(chromeInsets ?? proxy.safeAreaInsets, typing: showsKeyboardBar)
-      let stageRect = resolvedStageRect(container: proxy.size, insets: insets)
-      let keyboardRect = CGRect(
-        x: insets.leading,
-        y: max(0, proxy.size.height - max(insets.bottom, 6) - DeviceControlLayout.fieldHeight),
-        width: max(0, proxy.size.width - insets.leading - insets.trailing),
-        height: DeviceControlLayout.fieldHeight
+      let layout = LiveStageOrbStageLayout.resolve(
+        container: proxy.size,
+        insets: insets,
+        pictureGap: presentation.pictureGap,
+        showsKeyboardBar: showsKeyboardBar
       )
+      let stageRect = layout.stage
+      let keyboardRect = layout.keyboard
       ZStack(alignment: .topLeading) {
         (transparentBackdrop ? Color.clear : Color.black)
           .ignoresSafeArea(.keyboard)
@@ -203,20 +204,6 @@ struct AppleDeviceViewer: View {
         LiveInspectStage(model: inspect, onClose: exitInspect)
       }
     }
-  }
-
-  /// Edge-to-edge picture frame; only shrinks at the bottom while the typing bar is open.
-  private func resolvedStageRect(container: CGSize, insets: EdgeInsets) -> CGRect {
-    let gap = presentation.pictureGap
-    let base = CGRect(
-      x: gap,
-      y: gap,
-      width: max(0, container.width - gap * 2),
-      height: max(0, container.height - gap * 2)
-    )
-    guard showsKeyboardBar else { return base }
-    let fieldTop = max(0, container.height - max(insets.bottom, 6) - DeviceControlLayout.fieldHeight - 6)
-    return CGRect(x: base.minX, y: base.minY, width: base.width, height: max(0, fieldTop - base.minY))
   }
 
   /// The phone in the hand: its hinge at the sensor's own rate, how it is
@@ -740,100 +727,60 @@ struct AppleDeviceViewer: View {
   // MARK: - Unified Floating Orb Menu
 
   private var orbStatusTone: LiveStageOrbStatusTone {
-    if model.deviceOff || model.starting { return .neutral }
-    if isRecording || hold.isWaiting || model.status?.stream?.lastError?.isEmpty == false { return .attention }
-    if controlling { return .controlling }
-    return model.health.phase == .streaming ? .live : .neutral
+    LiveStageDeviceOrbBuilder.statusTone(
+      deviceOff: model.deviceOff,
+      starting: model.starting,
+      hasAttention: hasAttentionBadge,
+      controlling: controlling,
+      streaming: model.health.phase == .streaming
+    )
   }
 
   private var orbSubtitle: String {
-    if model.starting { return "Starting…" }
-    if model.deviceOff { return "Off" }
-    if actions.isRunning(.build) { return "Building…" }
-    var parts: [String] = []
-    if controlling {
-      parts.append("Controlling")
-    } else if hold.isWaiting {
-      parts.append("Agent waiting")
-    } else if let owner = appleDeviceOwnerLabel(appleDeviceForeignOwner(model.status?.owner, viewerChatSessionId: chatSessionId)) {
-      parts.append("Used by \(owner)")
-    } else {
-      parts.append("Watching")
-    }
-    if let host = model.machineName, !host.isEmpty { parts.append(host) }
-    if !controlling, let runtime = appleRuntimeLabel(model.status?.device?.runtime) { parts.append(runtime) }
-    return parts.joined(separator: " · ")
+    LiveStageDeviceOrbBuilder.subtitle(
+      starting: model.starting,
+      deviceOff: model.deviceOff,
+      building: actions.isRunning(.build),
+      controlling: controlling,
+      agentWaiting: hold.isWaiting,
+      foreignOwner: appleDeviceOwnerLabel(appleDeviceForeignOwner(model.status?.owner, viewerChatSessionId: chatSessionId)),
+      machineName: model.machineName,
+      extra: controlling ? nil : appleRuntimeLabel(model.status?.device?.runtime)
+    )
   }
 
   private var orbHero: LiveStageOrbHero {
-    if model.starting {
-      return .primary(title: "Starting…", symbol: "power", busy: true, identifier: "AppleViewer.Start", action: {})
-    }
-    if model.deviceOff {
-      let canStart = model.canStart && model.status?.unavailable == nil
-      let reason = model.status?.unavailable ?? "Start the simulator on your Mac."
-      if canStart {
-        return .primary(
-          title: "Start simulator",
-          symbol: "play.fill",
-          identifier: "AppleViewer.Start",
-          hint: "Boots the simulator and opens its screen.",
-          action: { Task { await model.startDevice() } }
-        )
-      }
-      return .notice(reason)
-    }
-    if model.health.offersReconnect {
-      return .primary(
-        title: "Reconnect",
-        symbol: "arrow.clockwise",
-        identifier: "AppleViewer.Reconnect",
-        hint: "Reconnects to the simulator stream.",
-        action: { Task { await model.reconnect() } }
-      )
-    }
-    if controlling {
-      let heldByAgent = hold.isHeld
-      return .controlling(
-        title: heldByAgent ? "Return to agent" : "Stop control",
-        symbol: heldByAgent ? "arrow.uturn.backward" : "hand.raised.slash",
-        identifier: "AppleViewer.StopControl",
-        hint: "Your touches stop going to the simulator.",
-        action: returnToAgent
-      )
-    }
-    let waiting = hold.isWaiting
-    if !waiting, let blocker = model.controlBlocker {
-      return .notice(blocker)
-    }
-    return .primary(
-      title: waiting ? "Take over · Agent waiting" : "Take over",
-      symbol: waiting ? "hand.wave.fill" : "hand.point.up.left.fill",
-      tint: waiting ? ADEColor.warning : ADEColor.accentBright,
-      identifier: "AppleViewer.TakeControl",
-      hint: (waiting ? hold.reason : nil) ?? "Your touches go to the simulator.",
-      action: takeOver
+    LiveStageDeviceOrbBuilder.hero(
+      deviceNoun: "simulator",
+      idPrefix: "AppleViewer",
+      starting: model.starting,
+      deviceOff: model.deviceOff,
+      canStart: model.canStart && model.status?.unavailable == nil,
+      startTitle: "Start simulator",
+      offReason: model.status?.unavailable ?? "Start the simulator on your Mac.",
+      offersReconnect: model.health.offersReconnect,
+      controlling: controlling,
+      heldByAgent: hold.isHeld,
+      agentWaiting: hold.isWaiting,
+      holdReason: hold.reason,
+      controlBlocker: model.controlBlocker,
+      onStart: { Task { await model.startDevice() } },
+      onReconnect: { Task { await model.reconnect() } },
+      onStopControl: returnToAgent,
+      onTakeOver: takeOver
     )
   }
 
   private var orbTiles: [LiveStageOrbTile] {
     let unavailable = model.deviceOff || model.starting
-    let rotateBlocked = model.actionBlocker ?? (unavailable ? "\(deviceName) is off." : nil)
-    let rotateTile = LiveStageOrbTile(
-      id: "rotate",
-      title: "Rotate",
-      systemImage: "rectangle.landscape.rotate",
+    let blocked = model.actionBlocker ?? (unavailable ? "\(deviceName) is off." : nil)
+    let rotateTile = LiveStageDeviceOrbBuilder.rotateTile(
+      deviceNoun: "simulator",
       busy: actions.isRunning(.rotate),
-      dimmed: rotateBlocked != nil,
-      dismissesMenu: false,
-      hint: rotateBlocked ?? "Rotates the simulator."
-    ) {
-      if let rotateBlocked {
-        stageTouch.flashHint(rotateBlocked, haptic: .warning)
-      } else {
-        rotateDevice()
-      }
-    }
+      blocked: blocked,
+      onBlocked: { stageTouch.flashHint($0, haptic: .warning) },
+      onRotate: rotateDevice
+    )
     if controlling, !unavailable {
       return [
         LiveStageOrbTile(id: "home", title: "Home", systemImage: "house") { model.press("home") },
@@ -845,38 +792,17 @@ struct AppleDeviceViewer: View {
         rotateTile,
       ]
     }
-    let inspectReason = inspectBlocker
-    let logBlocked = model.actionBlocker ?? (unavailable ? "\(deviceName) is off." : nil)
-    return [
-      LiveStageOrbTile(
-        id: "inspect",
-        title: "Inspect",
-        systemImage: "viewfinder",
-        dimmed: inspectReason != nil,
-        identifier: "AppleViewer.Inspect",
-        hint: inspectReason ?? "Freezes the picture so you can pick an element and add it to the chat."
-      ) {
-        if canInspect {
-          beginInspect()
-        } else {
-          stageTouch.flashHint(inspectReason ?? "Inspect needs the live picture.", haptic: .warning)
-        }
-      },
-      rotateTile,
-      LiveStageOrbTile(
-        id: "log",
-        title: "App log",
-        systemImage: "text.alignleft",
-        dimmed: logBlocked != nil,
-        hint: logBlocked ?? "View the simulator's app log."
-      ) {
-        if let logBlocked {
-          stageTouch.flashHint(logBlocked, haptic: .warning)
-        } else {
-          showsLog = true
-        }
-      },
-    ]
+    return LiveStageDeviceOrbBuilder.watchingTiles(
+      deviceNoun: "simulator",
+      idPrefix: "AppleViewer",
+      canInspect: canInspect,
+      inspectBlocker: inspectBlocker,
+      rotateTile: rotateTile,
+      logBlocked: blocked,
+      onBlocked: { stageTouch.flashHint($0, haptic: .warning) },
+      onInspect: beginInspect,
+      onShowLog: { showsLog = true }
+    )
   }
 
   private var foldPoseDetail: String {

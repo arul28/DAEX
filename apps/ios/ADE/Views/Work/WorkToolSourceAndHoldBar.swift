@@ -444,20 +444,13 @@ struct LiveStageSourceSwitcherRow: View {
             }
           }
         } label: {
+          let symbol = activeOption?.symbolName ?? "arrow.triangle.2.circlepath"
+          let detail = currentLabel ?? activeOption?.name ?? "Switch"
+          let tint: Color = activeOption?.isCloudIphone == true ? ADEColor.accent : .white
           if orbStyle {
-            LiveStageOrbRowLabel(
-              title: "Source",
-              systemImage: activeOption?.symbolName ?? "arrow.triangle.2.circlepath",
-              detail: currentLabel ?? activeOption?.name ?? "Switch",
-              tint: activeOption?.isCloudIphone == true ? ADEColor.accent : .white
-            )
+            LiveStageOrbRowLabel(title: "Source", systemImage: symbol, detail: detail, tint: tint)
           } else {
-            LiveStageMenuRowLabel(
-              title: "Source",
-              systemImage: activeOption?.symbolName ?? "arrow.triangle.2.circlepath",
-              detail: currentLabel ?? activeOption?.name ?? "Switch",
-              tint: activeOption?.isCloudIphone == true ? ADEColor.accent : .white
-            )
+            LiveStageMenuRowLabel(title: "Source", systemImage: symbol, detail: detail, tint: tint)
           }
         }
         .menuOrder(.fixed)
