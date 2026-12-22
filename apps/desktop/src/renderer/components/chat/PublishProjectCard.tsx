@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { GithubLogo, GlobeHemisphereWest, LockSimple, Warning } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import {
@@ -9,6 +9,11 @@ import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInp
 import type { AgentChatApprovalDecision, PendingInputRequest } from "../../../shared/types";
 import { connectGithubForCloud } from "../../lib/githubConnect";
 import { validateGithubOwner, validateGithubRepoName } from "../../lib/projectActions";
+import {
+  captureAutoSaveApproachingLimit,
+  capturePublishToGithub,
+  classifyPublishFailureKind,
+} from "../projects/publishAnalytics";
 import { Banner } from "../ui/notice";
 import { AgentCardFrame, CardError, cardEscapeHandler } from "./composerCardParts";
 
@@ -44,22 +49,43 @@ export function PublishProjectCard({
   const [isPrivate, setIsPrivate] = useState(card.defaultPrivate);
   const [submitting, setSubmitting] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
+  const sizeWarningReportedRef = useRef(false);
+
+  useEffect(() => {
+    if (!card.sizeWarning || sizeWarningReportedRef.current) return;
+    sizeWarningReportedRef.current = true;
+    captureAutoSaveApproachingLimit("agent_card");
+  }, [card.sizeWarning]);
 
   const busy = responding || submitting;
   const nameError = validateGithubRepoName(name);
   const ownerError = owner.trim() ? validateGithubOwner(owner) : null;
   const canPublish = !busy && !nameError && !ownerError;
+  const credentialSource = card.githubConnected ? "account_app" : "none";
 
   const handleDecline = useCallback(() => {
     if (busy) return;
     setSubmitting(true);
+    capturePublishToGithub({
+      stage: "failed",
+      storageKind: card.currentStorageKind,
+      credentialSource,
+      trigger: "agent_card",
+      failureKind: "cancelled",
+    });
     void Promise.resolve(onAnswer("decline")).finally(() => setSubmitting(false));
-  }, [busy, onAnswer]);
+  }, [busy, card.currentStorageKind, credentialSource, onAnswer]);
 
   const handlePublish = useCallback(() => {
     setSubmitAttempted(true);
     if (!canPublish) return;
     setSubmitting(true);
+    capturePublishToGithub({
+      stage: "started",
+      storageKind: card.currentStorageKind,
+      credentialSource,
+      trigger: "agent_card",
+    });
     const flat = publishToGithubAnswers({
       owner: owner.trim() || null,
       name: name.trim(),
@@ -69,8 +95,36 @@ export function PublishProjectCard({
     for (const [key, value] of Object.entries(flat)) {
       encoded[key] = [value];
     }
-    void Promise.resolve(onAnswer("accept", encoded)).finally(() => setSubmitting(false));
-  }, [canPublish, isPrivate, name, onAnswer, owner]);
+    void Promise.resolve(onAnswer("accept", encoded))
+      .then((accepted) => {
+        if (accepted === false) {
+          capturePublishToGithub({
+            stage: "failed",
+            storageKind: card.currentStorageKind,
+            credentialSource,
+            trigger: "agent_card",
+            failureKind: classifyPublishFailureKind(null, error),
+          });
+        } else {
+          capturePublishToGithub({
+            stage: "completed",
+            storageKind: card.currentStorageKind,
+            credentialSource,
+            trigger: "agent_card",
+          });
+        }
+      })
+      .catch((cause: unknown) => {
+        capturePublishToGithub({
+          stage: "failed",
+          storageKind: card.currentStorageKind,
+          credentialSource,
+          trigger: "agent_card",
+          failureKind: classifyPublishFailureKind(null, cause instanceof Error ? cause.message : null),
+        });
+      })
+      .finally(() => setSubmitting(false));
+  }, [canPublish, card.currentStorageKind, credentialSource, error, isPrivate, name, onAnswer, owner]);
 
   const askerFamily = cardAskerFamily(request.source, chatProvider);
   const askerName = providerDisplayName(askerFamily);

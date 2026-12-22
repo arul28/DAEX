@@ -7,6 +7,8 @@ import { containsSecretToken } from "../../../shared/secretTokenShapes";
 import { runGit } from "./git";
 import { runGitWithGithubAuthFallback } from "./gitTransportAuth";
 import type { Logger } from "../logging/logger";
+import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
+import type { ProductAnalyticsSurface } from "../../../shared/types/productAnalytics";
 
 /**
  * Hidden per-turn auto-save service for DAEX-hosted projects
@@ -153,8 +155,32 @@ async function headRangeHasOversizedBlob(
   return false;
 }
 
+function skippedCountBucket(count: number): "0" | "1" | "2_5" | "6_plus" {
+  if (count <= 0) return "0";
+  if (count === 1) return "1";
+  return count <= 5 ? "2_5" : "6_plus";
+}
+
+function classifyAutoSaveCapReason(errorText: string): "push_too_large" | "file_too_large" | "storage_quota" | null {
+  const lower = errorText.toLowerCase();
+  if (lower.includes("413") || lower.includes("64 mib") || lower.includes("push too large") || lower.includes("exceeds 64")) {
+    return "push_too_large";
+  }
+  if (lower.includes("32 mb") || lower.includes("32 mib") || lower.includes("file too large") || lower.includes("blob")) {
+    return "file_too_large";
+  }
+  if (lower.includes("quota") || lower.includes("storage limit") || lower.includes("hosted_storage_quota_exceeded")) {
+    return "storage_quota";
+  }
+  return null;
+}
+
+const AUTO_SAVE_ANALYTICS_INTERVAL_MS = 60 * 60_000;
+
 export function createDaexAutoSaveService(deps: {
   logger?: Pick<Logger, "info" | "warn" | "debug">;
+  analytics?: FeatureAnalytics | null;
+  analyticsSurface?: ProductAnalyticsSurface;
   onSkippedFilesNote?: (args: {
     laneId: string;
     skippedLargeFiles: string[];
@@ -162,6 +188,7 @@ export function createDaexAutoSaveService(deps: {
     note: string;
   }) => void;
 } = {}) {
+  const analyticsSurface: ProductAnalyticsSurface = deps.analyticsSurface ?? "api";
   const lastSavedByKey = new Map<string, LastSavedSnapshot>();
   const inFlightByKey = new Map<string, Promise<DaexAutoSaveResult>>();
   const periodicTimers = new Map<string, ReturnType<typeof setInterval>>();
@@ -310,6 +337,25 @@ export function createDaexAutoSaveService(deps: {
 
       const skipNote = formatSkipNote(skippedLargeFiles, skippedSecretFiles);
       if (skipNote) {
+        const skipOutcome = skippedLargeFiles.length > 0 && skippedSecretFiles.length > 0
+          ? "large_and_secret"
+          : skippedLargeFiles.length > 0
+            ? "large_file"
+            : "secret_file";
+        // Privacy invariant: NEVER emit skipped file names or paths to analytics.
+        deps.analytics?.captureInternal({
+          event: "ade_feature_used",
+          surface: analyticsSurface,
+          dedupeKey: `artifacts:auto_save_skipped_file:${args.laneId}:${skipOutcome}`,
+          minimumIntervalMs: AUTO_SAVE_ANALYTICS_INTERVAL_MS,
+          properties: {
+            feature: "artifacts",
+            action: "auto_save_skipped_file",
+            outcome: skipOutcome,
+            mode: "automatic",
+            count_bucket: skippedCountBucket(skippedLargeFiles.length + skippedSecretFiles.length),
+          },
+        });
         deps.onSkippedFilesNote?.({
           laneId: args.laneId,
           skippedLargeFiles,
@@ -370,6 +416,22 @@ export function createDaexAutoSaveService(deps: {
           timeoutMs: 10_000,
         }).catch(() => undefined);
         const error = pushRes.stderr.trim() || `exit ${pushRes.exitCode}`;
+        const capReason = classifyAutoSaveCapReason(`${pushRes.stderr}\n${pushRes.stdout}`);
+        if (capReason) {
+          deps.analytics?.captureInternal({
+            event: "ade_feature_used",
+            surface: analyticsSurface,
+            dedupeKey: `artifacts:auto_save_cap_hit:${args.laneId}:${capReason}`,
+            minimumIntervalMs: AUTO_SAVE_ANALYTICS_INTERVAL_MS,
+            properties: {
+              feature: "artifacts",
+              action: "auto_save_cap_hit",
+              outcome: "failed",
+              mode: "automatic",
+              reason: capReason,
+            },
+          });
+        }
         deps.logger?.warn("daex_auto_save.push_failed_saved_local", {
           laneId: args.laneId,
           reason: args.reason ?? "turn_end",

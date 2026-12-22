@@ -467,15 +467,22 @@ function TourRunner({ stepId, entry }: { stepId: string | null; entry?: "after-r
 
   // Filled when its own step comes, not while the first card is still being read.
   const firstChat = useFirstChatPrefill(!finishing && step.id === "first-chat");
+  const tourTrigger = entry === "after-reply" ? "post_first_reply" : "manual";
+  const tourStartReportedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (tourStartReportedRef.current === tourTrigger) return;
+    tourStartReportedRef.current = tourTrigger;
+    captureOnboarding("onboarding_tour_started", { trigger: tourTrigger });
+  }, [tourTrigger]);
 
   const skip = useCallback(() => {
     skipOnboarding();
-    captureOnboarding("onboarding_tour_skipped");
-  }, []);
+    captureOnboarding("onboarding_tour_skipped", { trigger: tourTrigger });
+  }, [tourTrigger]);
   const done = useCallback(() => {
     completeTour();
-    captureOnboarding("onboarding_tour_completed");
-  }, []);
+    captureOnboarding("onboarding_tour_completed", { trigger: tourTrigger });
+  }, [tourTrigger]);
   const backIndex = useMemo(() => {
     if (finishing) return null;
     // The nearest earlier step that would not skip itself right away.

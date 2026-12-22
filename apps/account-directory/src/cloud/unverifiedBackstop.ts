@@ -1,3 +1,4 @@
+import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { blockCommand, sendOwnerAlert } from "./blocks";
 import { workerKeyedHash } from "./freePlan";
 import { isUnverifiedFreeAccount } from "./freePlanGithub";
@@ -33,7 +34,14 @@ export async function clientPrefixHash(env: CloudEnv, request: Request) {
   return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
 }
 
-export async function unverifiedLimit(env: CloudEnv, request: Request, account: AccountRow, kind: Operation, now: number) {
+export async function unverifiedLimit(
+  env: CloudEnv,
+  request: Request,
+  account: AccountRow,
+  kind: Operation,
+  now: number,
+  waitUntil?: CloudWaitUntil,
+) {
   const none = { refusal: null, soft: false };
   if (!(await isUnverifiedFreeAccount(env, account))) return none;
   const hash = await clientPrefixHash(env, request);
@@ -54,6 +62,10 @@ export async function unverifiedLimit(env: CloudEnv, request: Request, account: 
   const { week, day } = counts.results[0] as { week: number; day: number };
   const cap = kind === "cloud_create" ? 10 : kind === "hosted_create" ? 15 : Infinity;
   const hard = day >= 20 || Number(window.results[0].count) > cap;
+  if (hard) {
+    logCloud("cloud.unverified_ip_rate_limited", { kind });
+    captureCloudSafety(env, waitUntil, account.user_id, "unverified_ip_rate_limited", kind, now, { operation: kind });
+  }
   return { soft: week > 3, refusal: hard ? fail("unverified_ip_rate_limited", "Connect GitHub or add a card to continue on this network.", 429) : null };
 }
 
@@ -65,10 +77,17 @@ export async function tightenedBar(env: CloudDb, userId: string, now: number): P
     .bind(userId, now - DAY, now - 7 * DAY).first();
 }
 
-export async function recordUnverifiedSpend(env: CloudEnv, userId: string, kind: Kind, micros: number, now: number) {
+export async function recordUnverifiedSpend(
+  env: CloudEnv,
+  userId: string,
+  kind: Kind,
+  micros: number,
+  now: number,
+  waitUntil?: CloudWaitUntil,
+) {
   if (micros <= 0) return;
   const [charge] = await env.DB.batch(spendStatements(env, userId, kind, micros, now));
-  if (charge.meta.changes) await evaluateUnverifiedSpendBackstop(env, now);
+  if (charge.meta.changes) await evaluateUnverifiedSpendBackstop(env, now, waitUntil);
 }
 
 export async function unverifiedSummary(env: CloudDb, now: number) {
@@ -80,7 +99,7 @@ export async function unverifiedSummary(env: CloudDb, now: number) {
   return { breakdown, totalMicros: Object.values(breakdown).reduce((a, b) => a + b, 0) };
 }
 
-export async function evaluateUnverifiedSpendBackstop(env: CloudEnv, now: number) {
+export async function evaluateUnverifiedSpendBackstop(env: CloudEnv, now: number, waitUntil?: CloudWaitUntil) {
   const { breakdown, totalMicros } = await unverifiedSummary(env, now);
   if (!totalMicros) return;
   const settings = await readCloudSettings(env);
@@ -91,18 +110,33 @@ export async function evaluateUnverifiedSpendBackstop(env: CloudEnv, now: number
   if (hit && settings.free_github_gate === "open") {
     await writeCloudSetting(env, "free_github_gate", "on", "auto_backstop_50usd_24h", now, true);
   }
-  const top = await env.DB.prepare(`select user_id, sum(micros) as total from cloud_unverified_account_spend
-    where bucket_hour >= ? group by user_id order by total desc limit 5`).bind(Math.floor((now - DAY) / HOUR)).all<{ user_id: string; total: number }>();
+  const cutoffHour = Math.floor((now - DAY) / HOUR);
+  const [top, activeRow] = await Promise.all([
+    env.DB.prepare(`select user_id, sum(micros) as total from cloud_unverified_account_spend
+      where bucket_hour >= ? group by user_id order by total desc limit 5`).bind(cutoffHour).all<{ user_id: string; total: number }>(),
+    env.DB.prepare(`select count(distinct user_id) as accounts from cloud_unverified_account_spend
+      where bucket_hour >= ?`).bind(cutoffHour).first<{ accounts: number | null }>(),
+  ]);
+  const activeAccountCount = Number(activeRow?.accounts ?? 0);
   const usd = (micros: number) => "$" + (micros / 1e6).toFixed(2);
   const kind = hit ? "unverified_24h_cap" : "unverified_24h_warn";
   await sendOwnerAlert(env, {
     key: [kind, utcDay(now), hit ? cap : warn].join(":"), kind, userId: null, abuse: hit,
+    step: hit ? "unverified_backstop_tripped" : "unverified_backstop_warn",
+    safetyExtra: { spendMicros: totalMicros, activeAccountCount },
+    sentryTags: { surface: "worker", component: "unverified-backstop" },
     subject: (hit ? "Urgent: " : "") + "DAEX unverified spending reached " + usd(totalMicros),
     reason: "Rolling 24-hour unverified spending: " + usd(totalMicros) + (hit
       ? ". Gate closed. Reopen with node apps/account-directory/scripts/cloud-owner.mjs settings free_github_gate open" : ""),
-    counts: { Compute: usd(breakdown.compute), "OpenRouter Free Models": usd(breakdown.free_models), Artifacts: usd(breakdown.artifacts), Revyl: usd(breakdown.revyl) },
+    counts: {
+      Compute: usd(breakdown.compute),
+      "OpenRouter Free Models": usd(breakdown.free_models),
+      Artifacts: usd(breakdown.artifacts),
+      Revyl: usd(breakdown.revyl),
+      "Active Accounts": activeAccountCount,
+    },
     more: top.results.map((row) => usd(row.total) + " " + blockCommand(env, row.user_id, kind)),
-  }, now);
+  }, now, waitUntil);
 }
 
 export async function pruneUnverifiedSpend(env: CloudDb, now: number) {

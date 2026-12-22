@@ -17402,7 +17402,7 @@ export function createAgentChatService(args: {
   let computerUseArtifactBrokerRef = computerUseArtifactBrokerService ?? null;
 
   const layout = resolveAdeLayout(projectRoot);
-  const daexAutoSave = createDaexAutoSaveService({ logger });
+  const daexAutoSave = createDaexAutoSaveService({ logger, analytics: args.analytics ?? null });
   const daexAutoSaveMachineKey = (process.env.ADE_MACHINE_KEY?.trim() || hostname().replace(/[^A-Za-z0-9_.-]/g, "-") || "local").slice(0, 64);
   const triggerDaexAutoSaveForLane = (laneId: string | null | undefined, reason: string): void => {
     const cleanLaneId = laneId?.trim();

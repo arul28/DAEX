@@ -19,6 +19,8 @@ import type { useOptionalWebWorkspace, useWebMachines } from "../../webclient/wo
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
 import { openHomeWorkDraft } from "./openHomeWorkDraft";
+import { captureInstantProjectCreated } from "../home/homeAnalytics";
+import { classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
 
 type WebMachine = ReturnType<typeof useWebMachines>[number];
 
@@ -146,9 +148,25 @@ export function useHomeComposerSend(args: {
             await switchProjectToPath(createdLocal.rootPath);
             return finishLocalOpen(createdLocal.rootPath);
           }
-          const created = await createHostedProject({
-            name: resolvedName,
-            initialSeed: true,
+          const hostedStartedAt = Date.now();
+          let created: Awaited<ReturnType<typeof createHostedProject>>;
+          try {
+            created = await createHostedProject({
+              name: resolvedName,
+              initialSeed: true,
+            });
+          } catch (hostedError) {
+            const { reason } = classifyCloudCreateFailure(hostedError);
+            captureInstantProjectCreated({
+              outcome: "failed",
+              durationMs: Date.now() - hostedStartedAt,
+              reason,
+            });
+            throw hostedError;
+          }
+          captureInstantProjectCreated({
+            outcome: "completed",
+            durationMs: Date.now() - hostedStartedAt,
           });
           noteAccountProjectChange({ added: created.project });
           const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, {

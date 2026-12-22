@@ -563,6 +563,7 @@ export type MultiProjectRpcHandlerOptions = {
   productAnalyticsService?: AccountAnalyticsIdentity & {
     /** Present on the real service; records the account sign-in funnel. */
     capture?(input: ProductAnalyticsCapture): unknown;
+    captureInternal?(input: ProductAnalyticsCapture): unknown;
   };
   getAccountDirectoryHealth?: () => SyncAccountDirectoryHealth;
   /** Truthful sync status for a brain hosting (or not hosting) sync with no project scope. */
@@ -2304,7 +2305,17 @@ export function createMultiProjectRpcRequestHandler(
   };
   registerAccountProjects();
   const cloneIntoFolder = machineCloneIntoFolder(options.holdCloudWork ?? null);
-  const copies = createProjectCopyService(projectRegistry, () => getMachineAccountStores(machineProjectLogger).accountUserId(), cloneIntoFolder);
+  const copyAnalytics = options.productAnalyticsService?.captureInternal
+    ? { captureInternal: (input: ProductAnalyticsCapture) => { void options.productAnalyticsService?.captureInternal?.(input); } }
+    : options.productAnalyticsService?.capture
+      ? { captureInternal: (input: ProductAnalyticsCapture) => { void options.productAnalyticsService?.capture?.(input); } }
+      : null;
+  const copies = createProjectCopyService(
+    projectRegistry,
+    () => getMachineAccountStores(machineProjectLogger).accountUserId(),
+    cloneIntoFolder,
+    copyAnalytics,
+  );
   const accountAuthService = options.accountAuthService ?? getSharedAccountAuthService({
     projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
   });

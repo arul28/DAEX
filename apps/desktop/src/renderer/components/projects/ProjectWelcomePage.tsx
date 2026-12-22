@@ -107,6 +107,8 @@ import { plainErrorText } from "../../lib/plainError";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { BRAND } from "../../../shared/brand";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
+import { useCloudAccount } from "../../state/cloudAccountStore";
+import { captureHomeLandingSeen } from "../home/homeAnalytics";
 
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
 // someone customizes the page, never on the boot path.
@@ -247,6 +249,7 @@ export function ProjectWelcomePage() {
     };
   }, [clearTypingQuiet, editingHome, homeMode]);
   const { status: accountStatus } = useAccountStatus();
+  const cloudAccount = useCloudAccount(true);
   const firstName = !useStreamerMode() && accountStatus.signedIn ? accountStatus.name?.trim().split(/\s+/)[0] || null : null;
   useEffect(() => {
     if (!editingHome) return undefined;
@@ -865,6 +868,26 @@ export function ProjectWelcomePage() {
       setManualSelection(selectedComposerTarget);
     }
   }, [preferredFirstRunRoot, selectedComposerTarget]);
+
+  const homeHydrated = webMode ? (homeList.accountCount != null || recentsLoaded) : recentsLoaded;
+  const localOnlyCount = homeList.localGroups.reduce((acc, group) => acc + group.rows.length, 0);
+  const homeProjectCount = homeList.accountCount != null
+    ? homeList.accountCount + localOnlyCount
+    : homeRows.length + homeList.hiddenRows.length;
+  const freeGithubGateRaw = (cloudAccount as { freeGithubGate?: "on" | "open" } | null)?.freeGithubGate;
+  const freeGithubGateMode = freeGithubGateRaw === "open" || freeGithubGateRaw === "on" ? freeGithubGateRaw : "unknown";
+  const landingSeenReportedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (homeMode !== "chat" || !homeHydrated) return;
+    const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}`;
+    if (landingSeenReportedRef.current === key) return;
+    landingSeenReportedRef.current = key;
+    captureHomeLandingSeen({
+      hasProjects: homeProjectCount > 0,
+      projectCount: homeProjectCount,
+      freeGithubGateMode,
+    });
+  }, [freeGithubGateMode, homeHydrated, homeMode, homeProjectCount]);
 
   const clearComposerAfterWorktreeSend = useCallback(() => {
     setComposerDraft("");

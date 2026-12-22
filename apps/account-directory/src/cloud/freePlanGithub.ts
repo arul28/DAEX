@@ -1,6 +1,6 @@
 import { readGithubUser, readPublicGithubUser, type GithubUser, type PublicGithubUserFailure } from "../githubApp/oauth";
 import { githubAppRuntime, serveToken, type GithubAppEnv } from "../githubApp/grants";
-import { captureCloudFreePlan, type CloudFreePlanStep, type CloudWaitUntil } from "./analytics";
+import { captureCloudFreePlan, captureCloudSafety, type CloudFreePlanStep, type CloudWaitUntil } from "./analytics";
 import {
   CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
   cloudFreeGithubSentence,
@@ -509,9 +509,12 @@ async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx): Prom
   if (account.free_refused_at == null && (await readCloudSettings(env)).free_github_gate === "open"
       && !await isCloudBlocked(env, account.user_id)) {
     if (account.unverified_admitted_at == null) {
-      await env.DB.prepare("update cloud_accounts set unverified_admitted_at = ? where user_id = ? and unverified_admitted_at is null")
+      const admitted = await env.DB.prepare("update cloud_accounts set unverified_admitted_at = ? where user_id = ? and unverified_admitted_at is null")
         .bind(ctx.now, account.user_id).run();
       account.unverified_admitted_at = ctx.now;
+      if ((admitted.meta.changes ?? 0) === 1) {
+        captureCloudSafety(env, ctx.waitUntil, account.user_id, "free_github_gate_admitted", account.user_id, ctx.now);
+      }
     }
     return applyHold(env, account, null, ctx);
   }

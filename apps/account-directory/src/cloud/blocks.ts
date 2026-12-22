@@ -3,7 +3,7 @@ import { clientPrefixHash } from "./unverifiedBackstop";
 import { accountEmail } from "./email";
 import { sha256Hex } from "../sinkUtils";
 import { trustedHttpsOrigin } from "../trustedOrigin";
-import { captureCloudSafety, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
+import { captureCloudSafety, type CloudSafetyExtra, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
 import { sendCloudEmail, type CloudEmailEnv } from "./email";
 import { fail } from "./http";
 import { compPlanOf, planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
@@ -295,6 +295,10 @@ export type OwnerAlert = {
   more?: string[];
   /** The analytics step, when the event has one. */
   step?: CloudSafetyStep;
+  /** Optional privacy-safe numeric/categorical dimensions for `ade_cloud_safety`. */
+  safetyExtra?: CloudSafetyExtra;
+  /** Optional closed Sentry tags (e.g. `surface`, `component`) for abuse or warning alerts. */
+  sentryTags?: Record<string, string>;
   /** Saves a `cloud_abuse_events` row and sends a Sentry error too (abuse, not a cap step). */
   abuse?: boolean;
 };
@@ -330,8 +334,17 @@ export async function sendOwnerAlert(env: OwnerAlertEnv, alert: OwnerAlert, now:
     if (alert.abuse) {
       const keyHash = (await sha256Hex(alert.key)).slice(0, 16);
       if (!(await abuseAlreadySaved(env, alert, keyHash))) {
-        await reportCloudAbuse(env, alert.kind, alert.userId, { reason: alert.reason, ...alert.counts, alert: keyHash }, now);
+        await reportCloudAbuse(
+          env,
+          alert.kind,
+          alert.userId,
+          { reason: alert.reason, ...alert.counts, alert: keyHash },
+          now,
+          alert.sentryTags,
+        );
       }
+    } else if (alert.sentryTags) {
+      reportCloudFailure(`cloud.alert.${alert.kind}`, { kind: alert.kind, ...alert.sentryTags }, "cloud-abuse", alert.counts);
     }
     const facts = alert.userId ? await accountAlertLines(env, alert.userId, now) : [];
     const counts = Object.entries(alert.counts ?? {}).map(([name, value]) => `${name}: ${value}`);
@@ -351,7 +364,7 @@ export async function sendOwnerAlert(env: OwnerAlertEnv, alert: OwnerAlert, now:
     await env.DB.prepare("update cloud_owner_alerts set sent_at = ? where alert_key = ?").bind(now, alert.key).run();
     claimed = false;
     // Once the key is kept, so a retried send never counts the step twice.
-    if (alert.step) captureCloudSafety(env, waitUntil, alert.userId, alert.step, alert.key, now);
+    if (alert.step) captureCloudSafety(env, waitUntil, alert.userId, alert.step, alert.key, now, alert.safetyExtra);
   } catch (error) {
     reportCloudFailure("cloud.owner_alert_failed", { alert: alert.kind, message: error instanceof Error ? error.message : "unknown" });
     if (claimed) {

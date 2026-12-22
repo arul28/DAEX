@@ -5020,7 +5020,7 @@ export function registerIpc({
     if (targetId) return runtimeBridge.callMachineMethod(targetId, method, args, { timeoutMs: 30_000 });
     if (localRuntimeConnectionPool) return localRuntimeConnectionPool.callSync(method, args, { timeoutMs: 30_000 });
     return createProjectCopyService(new ProjectRegistry(), () => accountBridge.status().userId ?? null,
-      (input) => getCtx().projectScaffoldService.cloneRepository(input)).command(method, args);
+      (input) => getCtx().projectScaffoldService.cloneRepository(input), undefined, productAnalyticsService, "desktop").command(method, args);
   };
   handle(IPC.projectsCopyOperation, (_event, { method, args, targetId }) => copyOperation(method, args, targetId));
   handle(IPC.projectAccountList, async (_event, arg?: { targetId?: unknown }): Promise<AccountProjectListResult> => {
@@ -5269,7 +5269,7 @@ export function registerIpc({
             { url, name, parentDir: arg.parentDir, catalogVisibility: "recent", registrationSource: "desktop" }, { timeoutMs: 600_000 });
         } else {
           result = await createProjectCopyService(new ProjectRegistry(), () => accountBridge.status().userId ?? null,
-            getCtx().projectScaffoldService.cloneRepository).legacy({ url, name, parentDir: arg.parentDir });
+            getCtx().projectScaffoldService.cloneRepository, undefined, productAnalyticsService, "desktop").legacy({ url, name, parentDir: arg.parentDir });
         }
       } catch (error) {
         captureProjectClone("failed", projectCloneFailureKind(error));

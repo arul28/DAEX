@@ -131,7 +131,7 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     await runComputerTick(env, now, options, waitUntil);
   } finally {
     await macTick;
-    await evaluateUnverifiedSpendBackstop(env, now);
+    await evaluateUnverifiedSpendBackstop(env, now, waitUntil);
   }
 }
 

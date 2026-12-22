@@ -841,6 +841,7 @@ export function TopBar({
     [],
   );
   const [publishOpen, setPublishOpen] = useState(false);
+  const [publishTrigger, setPublishTrigger] = useState<"dialog" | "topbar">("dialog");
   // An explicit user action asked for Publish to GitHub.
   const publishAsks = usePublishAsks();
   // Only a new ask opens it: a header that mounts again must not replay an old one.
@@ -848,6 +849,7 @@ export function TopBar({
   useEffect(() => {
     if (publishAsks === seenPublishAsks.current) return;
     seenPublishAsks.current = publishAsks;
+    setPublishTrigger("dialog");
     setPublishOpen(true);
   }, [publishAsks]);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
@@ -3525,7 +3527,10 @@ export function TopBar({
               "Publish all branches and tags to GitHub and enable pull requests.",
           }}
           disabled={isProjectBusy}
-          onClick={() => setPublishOpen(true)}
+          onClick={() => {
+            setPublishTrigger("topbar");
+            setPublishOpen(true);
+          }}
         />
       ) : null}
 
@@ -3675,7 +3680,12 @@ export function TopBar({
           if (!copiesMenuView?.repoKey) return;
           startCopyForRepo(copiesMenuView.repoKey, copiesMenuView.projectName, machine);
         }}
-        onPublish={copiesMenuModel?.canPublish && !isProjectBusy ? () => setPublishOpen(true) : null}
+        onPublish={copiesMenuModel?.canPublish && !isProjectBusy
+          ? () => {
+              setPublishTrigger("topbar");
+              setPublishOpen(true);
+            }
+          : null}
         onRemove={!webMode && copiesMenuModel && !isProjectBusy
           ? () => openRemoveDialog(copiesMenuModel.group.id)
           : null}
@@ -3689,6 +3699,8 @@ export function TopBar({
               setPublishOpen(next);
             }}
             defaultRepoName={publishDefaultName}
+            storageKind={isDaexHosted ? "daex" : "local"}
+            trigger={publishTrigger}
             onPublished={(result) => {
               refreshRemote();
               // DAEX Cloud and copies read the origin from memory: lift "Publish to GitHub first" now.

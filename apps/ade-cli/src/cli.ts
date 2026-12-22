@@ -36952,7 +36952,8 @@ async function runServe(
     };
   };
   const copies = createProjectCopyService(projectRegistry, brainAccountUserId,
-    async (input) => (await createHeadlessProjectScaffoldService()).cloneRepository(input));
+    async (input) => (await createHeadlessProjectScaffoldService()).cloneRepository(input),
+    brainProductAnalytics);
   const resolveHeadlessMobileProjectRoot = async (
     rootPath: string | null | undefined,
   ): Promise<string> => {

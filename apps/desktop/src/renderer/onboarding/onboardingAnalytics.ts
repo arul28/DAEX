@@ -22,6 +22,7 @@
 import { isWebClientMode } from "../lib/webClientMode";
 import { captureWebPreConnectFeature } from "../webclient/preConnectAnalytics";
 import type { GitHubAccountAppConnectMode, GitHubAccountAppSetupAction } from "../../shared/types";
+import type { TourTrigger } from "../../shared/types/productAnalytics";
 import { isGithubAppConnectMode } from "../../../../account-directory/src/githubApp/contract";
 import {
   isGithubConnectEntrySurface,
@@ -38,6 +39,7 @@ export type OnboardingAction =
   | "onboarding_projects_shown"
   | "onboarding_completed"
   | "onboarding_skipped"
+  | "onboarding_tour_started"
   | "onboarding_tour_completed"
   | "onboarding_tour_skipped";
 
@@ -60,7 +62,8 @@ const SAFE_ERROR_CODE = /^[a-z][a-z0-9_-]{0,47}$/;
 const FREE_PLAN_GITHUB_HOLD_STORAGE_KEY = "ade:free-plan-github-hold-flow";
 const FREE_PLAN_GITHUB_HOLD_TTL_MS = 30 * 60_000;
 
-function onboardingOutcome(action: OnboardingAction): "opened" | "completed" | "cancelled" {
+function onboardingOutcome(action: OnboardingAction): "opened" | "started" | "completed" | "cancelled" {
+  if (action === "onboarding_tour_started") return "started";
   if (action === "onboarding_completed" || action === "onboarding_tour_completed" || action === "onboarding_agents_done") return "completed";
   return action === "onboarding_skipped" || action === "onboarding_tour_skipped" ? "cancelled" : "opened";
 }
@@ -158,13 +161,25 @@ function emitActivationFeature(input: {
   }
 }
 
-export function captureOnboarding(action: OnboardingAction, extra?: { count_bucket: CountBucket }): void {
+export function captureOnboarding(
+  action: OnboardingAction,
+  extra?: { count_bucket?: CountBucket; trigger?: TourTrigger },
+): void {
   const reportFailed = () => console.warn("[onboarding] step could not be reported", action);
+  const properties: Record<string, string> = {
+    feature: "onboarding",
+    action,
+    outcome: onboardingOutcome(action),
+    source: "renderer_route",
+    ...(extra?.count_bucket ? { count_bucket: extra.count_bucket } : {}),
+    ...(extra?.trigger ? { trigger: extra.trigger } : {}),
+  };
+  const dedupeKey = extra?.trigger ? `onboarding:${action}:${extra.trigger}` : `onboarding:${action}`;
   try {
     void window.ade?.analytics?.capture({
       event: "ade_feature_used",
-      properties: { feature: "onboarding", action, outcome: onboardingOutcome(action), source: "renderer_route", ...extra },
-      dedupeKey: `onboarding:${action}`,
+      properties,
+      dedupeKey,
       minimumIntervalMs: 24 * 60 * 60_000,
     }).catch(reportFailed);
   } catch {

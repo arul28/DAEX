@@ -6,7 +6,7 @@ import { accountTokenStaleResponse, refuseSignedOutMachine } from "../machineGra
 import { accountWithUnsettledPhones, liveUsedWithPhones } from "./credits";
 import { handleCloudWakeRequest, isCloudWakeRequest, type MacTimedWake } from "../cloudWake";
 import { readBoundedJson } from "../sinkUtils";
-import { captureCloudAction, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
+import { captureCloudAction, captureCloudSafety, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
 import { CloudBillingError, accountReturnUrl, createCheckoutUrl, createFreeUnlockUrl, createPortalUrl, pickPlanCleanup, setExtraHours, webReturnUrl, type BillingReturnUrlFor } from "./billing";
 import { parseSustainedCpuReport, recordSustainedCpu } from "./abuseSignals";
 import { buildAccountState } from "./accountState";
@@ -1304,13 +1304,14 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = accountCtx;
   const isMove = body.moveFromInstanceId !== undefined;
-  const network = extras.clientRequest && !isMove ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now) : null;
+  const network = extras.clientRequest && !isMove ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now, waitUntil) : null;
   if (network?.refusal) return refused(network.refusal);
   if (!isMove && await isUnverifiedFreeAccount(env, account)) {
     if ((isProduction(env) || account.unverified_admitted_at != null) && (await readCloudSettings(env)).free_github_gate !== "open") {
       return refused(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
     }
     if (network?.soft && (size.tier !== "small" || computers.length >= 1)) {
+      captureCloudSafety(env, waitUntil, account.user_id, "unverified_ip_rate_limited", "cloud_create_soft", now, { operation: "cloud_create" });
       return refused(fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use more than one Small computer.", 429));
     }
   }

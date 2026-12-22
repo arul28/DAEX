@@ -134,7 +134,7 @@ export async function settleHold(env: GravityEnv, hold: AllowanceHold, alias: st
       { sql: "exists (select 1 from cloud_free_model_holds where id = ? and user_id = ?)", binds: [hold.id, hold.userId] }),
     env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id),
   ]);
-  if (mine?.meta.changes) await evaluateUnverifiedSpendBackstop(env, now);
+  if (mine?.meta.changes) await evaluateUnverifiedSpendBackstop(env, now, waitUntil);
   noteBarSteps(env, hold.userId, hold.day, mine?.results?.[0], micros, settings, now, waitUntil);
   return all?.results?.[0]?.micros ?? 0;
 }

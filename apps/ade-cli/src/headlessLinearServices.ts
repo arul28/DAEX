@@ -860,7 +860,7 @@ export function createHeadlessGitHubService(
      */
     getAccountDirectoryBaseUrl?: (() => string | null | undefined) | null;
     /** Resolves the account project ID (`ap_...`) for DAEX -> GitHub publish move endpoints. */
-    resolveAccountProjectId?: (() => Promise<string | null> | string | null) | null;
+    resolveAccountProjectId?: ((daexSlug?: string | null) => Promise<string | null> | string | null) | null;
     /** Optional machine key for publish confirm-computer calls. */
     getMachineKey?: (() => string | null | undefined) | null;
   } = {},
@@ -3142,23 +3142,13 @@ export function createHeadlessGitHubService(
           throw err;
         }
 
+        const daexSlug = parsedOrigin?.kind === "daex" ? parsedOrigin.stableId : null;
         const accountProjectId = isDaexOrigin
-          ? ((await Promise.resolve(options.resolveAccountProjectId?.()).catch(() => null))?.trim() || null)
+          ? ((await Promise.resolve(options.resolveAccountProjectId?.(daexSlug)).catch(() => null))?.trim() || null)
           : null;
 
         if (isDaexOrigin) {
           await runDaexPublishPreflight(args.isPrivate);
-          if (accountProjectId) {
-            await callAccountPublishEndpoint(accountProjectId, "start", {
-              targetOwner: targetOwner ?? "",
-              targetName: args.name,
-              targetPrivate: args.isPrivate,
-            }).catch((err: unknown) => {
-              logger.warn("github.publish.account_start_failed", {
-                error: err instanceof Error ? err.message : String(err),
-              });
-            });
-          }
         }
 
         let created: {
@@ -3233,7 +3223,7 @@ export function createHeadlessGitHubService(
         let resultState: "pushed" | "remote_added" = "remote_added";
         if (isDaexOrigin) {
           const tempRemote = "daex-publish-target";
-          let frozen = false;
+          let moveId: string | null = null;
           let switched = false;
           const removeTempRemote = async (): Promise<void> => {
             await runGitHeadlessAsync(projectRoot, ["remote", "remove", tempRemote], 8_000).catch(() => undefined);
@@ -3267,10 +3257,22 @@ export function createHeadlessGitHubService(
           };
 
           try {
-            await pushBranchesAndTags();
             if (accountProjectId) {
-              await callAccountPublishEndpoint(accountProjectId, "freeze", {});
-              frozen = true;
+              const startRes = await callAccountPublishEndpoint(accountProjectId, "start", {
+                targetOwner: created.owner,
+                targetName: created.name,
+                targetPrivate: created.isPrivate,
+              });
+              moveId = typeof startRes?.moveId === "string" && startRes.moveId.trim()
+                ? startRes.moveId.trim()
+                : null;
+              if (!moveId) {
+                throw new Error("Account publish/start did not return a move id.");
+              }
+            }
+            await pushBranchesAndTags();
+            if (accountProjectId && moveId) {
+              await callAccountPublishEndpoint(accountProjectId, "freeze", { moveId });
             }
             await runGitWithGithubAuthFallback(
               ["fetch", "--prune", "--tags", "origin"],
@@ -3310,8 +3312,9 @@ export function createHeadlessGitHubService(
               }
             }
 
-            if (accountProjectId) {
+            if (accountProjectId && moveId) {
               await callAccountPublishEndpoint(accountProjectId, "switch", {
+                moveId,
                 targetGithubRepoId: created.repoId,
                 owner: created.owner,
                 name: created.name,
@@ -3335,8 +3338,9 @@ export function createHeadlessGitHubService(
 
             await invalidateRepoTransportCache(projectRoot).catch(() => undefined);
 
-            if (accountProjectId) {
+            if (accountProjectId && moveId) {
               await callAccountPublishEndpoint(accountProjectId, "confirm-computer", {
+                moveId,
                 machineKey: options.getMachineKey?.()?.trim() || undefined,
               }).catch((err: unknown) => {
                 logger.warn("github.publish.confirm_computer_failed", {
@@ -3346,8 +3350,8 @@ export function createHeadlessGitHubService(
             }
           } catch (err) {
             await removeTempRemote();
-            if (frozen && !switched && accountProjectId) {
-              await callAccountPublishEndpoint(accountProjectId, "abort", {}).catch(() => undefined);
+            if (moveId && !switched && accountProjectId) {
+              await callAccountPublishEndpoint(accountProjectId, "abort", { moveId }).catch(() => undefined);
             }
             throw err;
           }

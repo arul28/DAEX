@@ -1,5 +1,6 @@
 import { tip } from "./gitProxy";
 import { changeHostedDeletion, createHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
+import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
 import { settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
 import { fail, json } from "../cloud/http";
@@ -19,6 +20,7 @@ const notFound = () => fail("not_found", "Project not found.", 404);
 const cap = (plan: string) => GB * (plan === "max" ? 25 : plan === "pro" ? 10 : plan === "plus" ? 3 : 1);
 
 async function create(request: Request, env: CloudEnv, userId: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
+  const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
   const storage = artifacts(env);
   if (!storage || !env.ARTIFACTS_NAMESPACE || !env.ARTIFACTS_ACCOUNT_ID) return unavailable();
   const name = typeof body.name === "string" ? body.name.trim() : "";
@@ -29,20 +31,38 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   }
   if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
   let account = await loadAccount(env, userId, now);
-  if (await settleFreePlanGithub(env, account, { now, waitUntil: undefined })) account = await loadAccount(env, userId, now);
+  if (await settleFreePlanGithub(env, account, { now, waitUntil })) account = await loadAccount(env, userId, now);
   if (accountRules(account) === "free" && (account.free_refused_at != null || account.free_github_hold != null ||
     (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open"))) {
     return fail("verification_required", "Connect GitHub or add a card before creating a project.", 403);
   }
-  const limit = await unverifiedLimit(env, request, account, "hosted_create", now);
+  const limit = await unverifiedLimit(env, request, account, "hosted_create", now, waitUntil);
   if (limit.refusal) return limit.refusal;
   if (await usedBytes(env, userId) >= cap(planIdOf(account))) {
+    captureArtifactsEvent(
+      env,
+      waitUntil,
+      userId,
+      { action: "repo_quota_exceeded", httpStatus: 409, reason: "quota_exceeded" },
+      userId,
+      now,
+    );
     return fail("hosted_storage_quota_exceeded", "Publish a project to GitHub to make room.", 409);
   }
   const reserved = await env.DB.prepare(`insert into daex_hosted_usage_days(day,user_id,repos_created,updated_at) values(?,?,1,?)
     on conflict(day,user_id) do update set repos_created = repos_created + 1, updated_at = excluded.updated_at where repos_created < 20`)
     .bind(utcDay(now), userId, now).run();
-  if (!reserved.meta.changes) return fail("hosted_daily_limit", "Try creating another project tomorrow.", 429);
+  if (!reserved.meta.changes) {
+    captureArtifactsEvent(
+      env,
+      waitUntil,
+      userId,
+      { action: "repo_daily_limit", httpStatus: 429, reason: "daily_limit" },
+      userId,
+      now,
+    );
+    return fail("hosted_daily_limit", "Try creating another project tomorrow.", 429);
+  }
   const slug = Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => (x & 31).toString(32)).join("");
   const repoKey = "repo:" + artifactsGitHost(env) + "/p/" + slug;
   let created = false, id: string;
@@ -60,8 +80,13 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     }
     throw error;
   }
-  const usage = meter(env, { project_id: id, user_id: userId, slug }, now, !!body.initialSeed)
-    .catch(() => reportCloudFailure("artifacts.meter_failed", { projectId: id }));
+  captureArtifactsEvent(env, waitUntil, userId, { action: "repo_created", storageKind: "daex" }, id, now);
+  const usage = meter(env, { project_id: id, user_id: userId, slug }, now, !!body.initialSeed, 0, waitUntil)
+    .catch(() => reportCloudFailure(
+      "artifacts.meter_failed",
+      { projectId: id, surface: "worker", component: "artifacts-proxy" },
+      "artifacts",
+    ));
   if (ctx) ctx.waitUntil(usage);
   else await usage;
   return json({ project: await readProject(env.DB, userId, id), remoteUrl: remoteUrl(env, slug), cursor: await readAccountProjectsCursor(env.DB, userId) }, 201);
@@ -69,6 +94,7 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
 
 export async function handleHosted(request: Request, env: CloudEnv, userId: string, action: HostedAction | "hosted",
   id: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
+  const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
   if (await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()) return accountBlocked();
   if (action === "hosted") return create(request, env, userId, body, now, ctx);
   const row = await hostedRow(env, userId, id);
@@ -77,13 +103,13 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
     const project = await readProject(env.DB, userId, id);
     if (!project || (project.host !== "local" && !project.aliases.some((key) => key.startsWith("local:")))) return notFound();
     if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
-    return publishMove(env, request, userId, id, action, body, now, true);
+    return publishMove(env, request, userId, id, action, body, now, true, waitUntil);
   }
   if (!row) return notFound();
   const refusal = await denied(env, request, row, action === "git-token" && body.scope === "write", now);
   if (refusal) return fail(refusal.code, refusal.message, refusal.status);
   if (request.method === "POST" && action !== "git-token" && row.blocked_at != null) return accountBlocked();
-  if (publishing) return publishMove(env, request, userId, id, action, body, now, false);
+  if (publishing) return publishMove(env, request, userId, id, action, body, now, false, waitUntil);
   if (action === "git-token") return mintToken(env, request, row, body, now);
   if (action === "hosted-status") {
     const accountCapBytes = cap(planIdOf(await loadAccount(env, userId, now)));
@@ -100,7 +126,11 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
   }
   if (!artifacts(env) || env.ARTIFACTS_NAMESPACE !== row.namespace) return unavailable();
   const response = await readHosted(env, row, action, new URL(request.url).searchParams);
-  const usage = meter(env, row, now).catch(() => reportCloudFailure("artifacts.meter_failed", { projectId: id }));
+  const usage = meter(env, row, now, false, 0, waitUntil).catch(() => reportCloudFailure(
+    "artifacts.meter_failed",
+    { projectId: id, surface: "worker", component: "artifacts-proxy" },
+    "artifacts",
+  ));
   if (ctx) ctx.waitUntil(usage);
   else await usage;
   return response;

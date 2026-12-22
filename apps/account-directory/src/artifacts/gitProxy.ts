@@ -1,4 +1,5 @@
 import { readBoundedBytes } from "../sinkUtils";
+import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { artifacts, artifactsGitHost, type ArtifactsRepoHandle, type Refs } from "./binding";
 import type { GitScope } from "./contract";
@@ -135,7 +136,11 @@ async function confirmPush(env: CloudEnv, row: HostedRow, change: MainUpdate) {
     if (change.old !== ZERO) {
       const log = await repo.log({ ref: change.next, limit: 64 });
       if (!log.some((c) => c.hash === change.old || c.parents.includes(change.old))) {
-        reportCloudFailure("artifacts.main_non_ff_detected", { projectId: row.project_id }, "artifacts");
+        reportCloudFailure(
+          "artifacts.main_non_ff_detected",
+          { projectId: row.project_id, surface: "worker", component: "artifacts-proxy" },
+          "artifacts",
+        );
       }
     }
     await env.DB.prepare(`update daex_hosted_repos set previous_main_oid = ?, last_known_main_oid = ?
@@ -161,8 +166,48 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
   if (row.slug !== slug || (write && row.scope !== "write")) return plain(403, "Credential scope mismatch.");
   const refusal = await denied(env, request, row, write, now);
   if (refusal) return plain(refusal.status, refusal.message);
+  const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
+  const reportProxyPushLimit = (reason: "push_too_large" | "commands_too_large" | "upstream_413"): void => {
+    captureArtifactsEvent(
+      env,
+      waitUntil,
+      row.user_id,
+      { action: "proxy_push_limit", httpStatus: 413, reason },
+      row.project_id,
+      now,
+    );
+    reportCloudFailure(
+      "artifacts.proxy_push_limit",
+      { surface: "worker", component: "artifacts-proxy", code: reason },
+      "artifacts",
+      { status: 413 },
+    );
+  };
+  const reportProxyUpstreamError = (
+    status: number,
+    reason: "storage_unavailable" | "upstream_5xx" | "upstream_error",
+    upstreamStatus?: number,
+  ): void => {
+    captureArtifactsEvent(
+      env,
+      waitUntil,
+      row.user_id,
+      { action: "proxy_upstream_error", httpStatus: status, reason },
+      row.project_id,
+      now,
+    );
+    reportCloudFailure(
+      "artifacts.proxy_upstream_error",
+      { surface: "worker", component: "artifacts-proxy", code: reason },
+      "artifacts",
+      { status, ...(upstreamStatus != null ? { upstreamStatus } : {}) },
+    );
+  };
   const namespace = artifacts(env);
-  if (!namespace || !env.ARTIFACTS_ACCOUNT_ID || row.namespace !== env.ARTIFACTS_NAMESPACE) return plain(503, "Storage unavailable.");
+  if (!namespace || !env.ARTIFACTS_ACCOUNT_ID || row.namespace !== env.ARTIFACTS_NAMESPACE) {
+    reportProxyUpstreamError(503, "storage_unavailable");
+    return plain(503, "Storage unavailable.");
+  }
   let body = request.body;
   let received = 0;
   let change: MainUpdate | null = null;
@@ -170,7 +215,10 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
   let lease: string | undefined;
   try {
     if (!get && write) {
-      if (Number(request.headers.get("content-length")) > MAX_PUSH) return plain(413, "Push exceeds 64 MiB.");
+      if (Number(request.headers.get("content-length")) > MAX_PUSH) {
+        reportProxyPushLimit("push_too_large");
+        return plain(413, "Push exceeds 64 MiB.");
+      }
       if (!body) return invalid();
       const encoding = request.headers.get("content-encoding")?.toLowerCase() ?? "identity";
       if (encoding !== "identity" && encoding !== "gzip") return plain(415, "Unsupported encoding.");
@@ -225,10 +273,19 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
       }
       if (!response.ok) {
         void response.body?.cancel();
-        return plain(response.status === 413 ? 413 : 502, "Git storage refused this request.");
+        if (response.status === 413) {
+          reportProxyPushLimit("upstream_413");
+          return plain(413, "Git storage refused this request.");
+        }
+        reportProxyUpstreamError(502, response.status >= 500 ? "upstream_5xx" : "upstream_error", response.status);
+        return plain(502, "Git storage refused this request.");
       }
-      const work = Promise.all([meter(env, row, now, write && !get, received), change && confirmPush(env, row, change)])
-        .catch(() => reportCloudFailure("artifacts.meter_or_tip_failed", { projectId: row.project_id }));
+      const work = Promise.all([meter(env, row, now, write && !get, received, waitUntil), change && confirmPush(env, row, change)])
+        .catch(() => reportCloudFailure(
+          "artifacts.meter_or_tip_failed",
+          { projectId: row.project_id, surface: "worker", component: "artifacts-proxy" },
+          "artifacts",
+        ));
       if (ctx) ctx.waitUntil(work);
       const safe = new Headers({ "cache-control": "private, no-store" });
       for (const name of ["content-type", "content-encoding"]) {
@@ -239,14 +296,27 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
     }
   } catch (error) {
     if (body && !body.locked) void body.cancel().catch(() => {});
-    if (received > MAX_PUSH) return plain(413, "Push exceeds 64 MiB.");
-    if (error instanceof Response) return error;
+    if (received > MAX_PUSH) {
+      reportProxyPushLimit("push_too_large");
+      return plain(413, "Push exceeds 64 MiB.");
+    }
+    if (error instanceof Response) {
+      if (error.status === 413) {
+        reportProxyPushLimit("commands_too_large");
+      }
+      return error;
+    }
     if (!repo && write && !get && error instanceof TypeError) return invalid();
+    reportProxyUpstreamError(502, "upstream_error");
   } finally {
     repo?.[Symbol.dispose]?.();
     if (lease) {
       const release = env.DB.prepare("delete from daex_hosted_pushes where lease_id = ?").bind(lease).run()
-        .catch(() => reportCloudFailure("artifacts.lease_release_failed"));
+        .catch(() => reportCloudFailure(
+          "artifacts.lease_release_failed",
+          { surface: "worker", component: "artifacts-proxy" },
+          "artifacts",
+        ));
       if (ctx) ctx.waitUntil(release);
       else await release;
     }

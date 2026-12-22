@@ -18,6 +18,8 @@ import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { noteAccountProjectChange } from "../../state/accountProjectListClient";
 import { useAppStore } from "../../state/appStore";
+import { captureInstantProjectCreated } from "../home/homeAnalytics";
+import { classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
 
 export type ProjectCreationVisibility = "private" | "public";
 
@@ -244,10 +246,30 @@ export function useProjectCreation({
     try {
       // Web (no local folder required): create hosted project on account directory.
       if (webMode && !targetId) {
-        const created = await createHostedProject({
-          name: trimmedName,
-          initialSeed: true,
-        });
+        const hostedStartedAt = Date.now();
+        let created: Awaited<ReturnType<typeof createHostedProject>>;
+        try {
+          created = await createHostedProject({
+            name: trimmedName,
+            initialSeed: true,
+          });
+        } catch (hostedError) {
+          if (!publishToGithub) {
+            const { reason } = classifyCloudCreateFailure(hostedError);
+            captureInstantProjectCreated({
+              outcome: "failed",
+              durationMs: Date.now() - hostedStartedAt,
+              reason,
+            });
+          }
+          throw hostedError;
+        }
+        if (!publishToGithub) {
+          captureInstantProjectCreated({
+            outcome: "completed",
+            durationMs: Date.now() - hostedStartedAt,
+          });
+        }
         noteAccountProjectChange({ added: created.project });
         const store = useAppStore.getState();
         const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, {
@@ -277,6 +299,7 @@ export function useProjectCreation({
       // Desktop (or remote machine target): optionally provision private synced remote first.
       let daexRemoteUrl: string | undefined;
       if (!publishToGithub && !keepLocalOnly && !desktopSignedOut) {
+        const hostedStartedAt = Date.now();
         try {
           const hosted = await createHostedProject({
             name: trimmedName,
@@ -284,7 +307,17 @@ export function useProjectCreation({
           });
           noteAccountProjectChange({ added: hosted.project });
           daexRemoteUrl = hosted.remoteUrl;
-        } catch {
+          captureInstantProjectCreated({
+            outcome: "completed",
+            durationMs: Date.now() - hostedStartedAt,
+          });
+        } catch (hostedError) {
+          const { reason } = classifyCloudCreateFailure(hostedError);
+          captureInstantProjectCreated({
+            outcome: "failed",
+            durationMs: Date.now() - hostedStartedAt,
+            reason,
+          });
           // Account registration retryable later; never discard the created local project.
         }
       }

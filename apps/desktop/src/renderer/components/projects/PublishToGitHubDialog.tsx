@@ -22,7 +22,17 @@ import "./projectFlow.css";
 import "./PublishToGitHubDialog.css";
 import { useOnlineCopyPins } from "../../state/repositoryScope";
 import { BRAND } from "../../../shared/brand";
+import type {
+  PublishCredentialSource,
+  PublishStorageKind,
+  PublishTrigger,
+} from "../../../shared/types/productAnalytics";
 import { githubStatusHasWriteCredential } from "../../lib/githubIntegrationStatus";
+import {
+  capturePublishToGithub,
+  classifyPublishFailureKind,
+  normalizePublishCredentialSource,
+} from "./publishAnalytics";
 
 const GITHUB_CLASSIC_TOKEN_NEW_URL =
   `https://github.com/settings/tokens/new?description=${BRAND.NAME}%20desktop%20PR%20workflows&scopes=repo,workflow`;
@@ -35,6 +45,10 @@ export type PublishToGitHubDialogProps = {
   onPublished: (result: PublishProjectResult) => void;
   /** The computers that clone the project once it is published: the description names them. */
   copyToNames?: readonly string[];
+  /** Current project storage backing before publish (`daex` vs `local`). */
+  storageKind?: PublishStorageKind;
+  /** Which UI entry point opened the dialog. */
+  trigger?: PublishTrigger;
 };
 
 type PublishError = { code: string; message: string; manageUrl?: string | null };
@@ -132,6 +146,8 @@ export function PublishToGitHubDialog({
   onOpenChange,
   defaultRepoName,
   onPublished,
+  storageKind = "local",
+  trigger = "dialog",
 }: PublishToGitHubDialogProps) {
   // Publish is offered for a project with no GitHub remote, which has one
   // copy: the tab's. Every call goes to that copy's machine.
@@ -155,6 +171,8 @@ export function PublishToGitHubDialog({
   const [checkingGh, setCheckingGh] = useState(false);
   const [tokenError, setTokenError] = useState<TokenError | null>(null);
   const [storeUnreadable, setStoreUnreadable] = useState(false);
+  const [credentialSource, setCredentialSource] = useState<PublishCredentialSource>("none");
+  const attemptedRef = useRef(false);
 
   const nameRef = useRef<HTMLInputElement | null>(null);
   const ownerRef = useRef<HTMLInputElement | null>(null);
@@ -177,9 +195,12 @@ export function PublishToGitHubDialog({
     setCheckingGh(false);
     setTokenError(null);
     setStoreUnreadable(false);
+    setCredentialSource("none");
+    attemptedRef.current = false;
     if (!pinRef.current) return undefined;
     void window.ade.github.getStatus({ forceRefresh: false }, pinRef.current).then((status) => {
       if (cancelled) return;
+      setCredentialSource(normalizePublishCredentialSource(status.writeAuthSource ?? status.authSource));
       const login = publishLogin(status);
       // The status read can land after the user has typed an owner; keep theirs.
       if (login) setOwner((current) => (current.trim() ? current : login));
@@ -203,6 +224,13 @@ export function PublishToGitHubDialog({
     if (!ownerValidation.ok || !validation.ok || pending || !pin) return;
     setPending(true);
     setError(null);
+    attemptedRef.current = true;
+    capturePublishToGithub({
+      stage: "started",
+      storageKind,
+      credentialSource,
+      trigger,
+    });
     try {
       const result = await window.ade.github.publishCurrentProject({
         ...(trimmedOwner ? { owner: trimmedOwner } : {}),
@@ -212,9 +240,23 @@ export function PublishToGitHubDialog({
       }, pin);
       setPublishedPrivate(isPrivate);
       setSuccess(result);
+      capturePublishToGithub({
+        stage: "completed",
+        storageKind,
+        credentialSource,
+        trigger,
+      });
       onPublished(result);
     } catch (err) {
       const code = extractCodeFromMessage(err);
+      const parsedMessage = parseCodedErrorMessage(err).message || extractError(err);
+      capturePublishToGithub({
+        stage: "failed",
+        storageKind,
+        credentialSource,
+        trigger,
+        failureKind: classifyPublishFailureKind(code, parsedMessage),
+      });
       if (code === "github_not_connected") {
         // Re-read before offering a fix. "Not connected" is also what an
         // unreadable store looks like, and the answer to that one is repair,
@@ -222,7 +264,10 @@ export function PublishToGitHubDialog({
         const status = await window.ade.github
           .getStatus({ forceRefresh: true }, pin)
           .catch(() => null);
-        if (status) setStoreUnreadable(status.credentialStoreUnreadable === true);
+        if (status) {
+          setStoreUnreadable(status.credentialStoreUnreadable === true);
+          setCredentialSource(normalizePublishCredentialSource(status.writeAuthSource ?? status.authSource));
+        }
         setConnectMode(true);
       } else if (code === "github_app_repo_create_needs_approval") {
         const rawErr = err as { manageUrl?: unknown; detail?: { manageUrl?: unknown } } | null;
@@ -231,8 +276,7 @@ export function PublishToGitHubDialog({
           : typeof rawErr?.detail?.manageUrl === "string"
             ? rawErr.detail.manageUrl
             : null;
-        const parsedMsg = parseCodedErrorMessage(err).message || "";
-        const urlInMsg = /https:\/\/github\.com\/[^\s)]+/i.exec(parsedMsg)?.[0] ?? null;
+        const urlInMsg = /https:\/\/github\.com\/[^\s)]+/i.exec(parsedMessage)?.[0] ?? null;
         setError({
           code,
           message: "Approve repository creation on GitHub",
@@ -252,13 +296,13 @@ export function PublishToGitHubDialog({
         setError({
           code: code ?? "unknown",
           // Without the transport wrapper and the `code:` prefix the action adds.
-          message: parseCodedErrorMessage(err).message || extractError(err),
+          message: parsedMessage,
         });
       }
     } finally {
       setPending(false);
     }
-  }, [description, isPrivate, onPublished, ownerValidation.ok, pending, trimmedName, trimmedOwner, validation.ok]);
+  }, [credentialSource, description, isPrivate, onPublished, ownerValidation.ok, pending, storageKind, trigger, trimmedName, trimmedOwner, validation.ok]);
 
   const handleSaveToken = useCallback(async () => {
     const token = tokenDraft.trim();
@@ -279,6 +323,7 @@ export function PublishToGitHubDialog({
       setTokenDraft("");
       setConnectMode(false);
       void window.ade.github.getStatus({ forceRefresh: true }, pin).then((status) => {
+        setCredentialSource(normalizePublishCredentialSource(status.writeAuthSource ?? status.authSource));
         const login = publishLogin(status);
         if (login) setOwner((current) => (current.trim() ? current : login));
       }).catch(() => {});
@@ -301,6 +346,7 @@ export function PublishToGitHubDialog({
         return;
       }
       const writeSource = status.writeAuthSource ?? status.authSource;
+      setCredentialSource(normalizePublishCredentialSource(writeSource));
       const hasRepoCreateWrite = Boolean(
         status.connected
         && writeSource !== "none"
@@ -336,8 +382,17 @@ export function PublishToGitHubDialog({
   }, [onOpenChange]);
 
   const closeUnpublished = useCallback((next: boolean) => {
+    if (!next && !success && (attemptedRef.current || connectMode)) {
+      capturePublishToGithub({
+        stage: "failed",
+        storageKind,
+        credentialSource,
+        trigger,
+        failureKind: "cancelled",
+      });
+    }
     onOpenChange(next);
-  }, [onOpenChange]);
+  }, [connectMode, credentialSource, onOpenChange, storageKind, success, trigger]);
 
   // The repair lives in the Connections panel, which is a header popover — this
   // modal has to get out of its way first.

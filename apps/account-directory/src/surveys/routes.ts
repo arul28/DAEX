@@ -1,6 +1,6 @@
 import { authenticate } from "../callerToken";
 import { fail, json, UUID_PATTERN, withNoStoreCorsHeaders } from "../cloud/http";
-import type { CloudEnv } from "../cloud/store";
+import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { readBoundedJson } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
@@ -50,6 +50,12 @@ export async function handleSurveyRequest(request: Request, env: CloudEnv & WebC
     return cors(offer ? json(await reserveOffer(env, userId, surface, body as SurveyOfferRequest, Date.now()))
       : await acceptEvent(env, userId, surface, body as SurveyEvent, Date.now()));
   } catch {
+    // Privacy invariant: never include survey text or answers in Sentry telemetry.
+    reportCloudFailure(
+      "surveys.request_failed",
+      { surface: "worker", component: "account-surveys", code: offer ? "offer_failed" : "event_failed" },
+      "surveys",
+    );
     return cors(offer ? json(null) : fail("survey_unavailable", "Try sending your feedback again.", 503));
   }
 }

@@ -1,13 +1,20 @@
 # First-run setup
 
-Opening or creating a project goes straight to Work. There is no blocking
-setup dashboard (`/onboarding` redirects to `/work`). The `.ade` layout and
-`ade.db` are created as soon as DAEX knows the folder. AI runtimes, GitHub and
-Linear live in Settings; a new local repo can stay unpublished, and the header
-Publish pill shows until `origin` exists.
+After sign-in, Focus Home selects the first imported project or, with an
+empty project list, **New project**. Type a prompt and send it without
+connecting GitHub. Leave the name blank to derive it from the prompt.
+The default target is the main checkout on Small Linux in DAEX Cloud,
+subject to [Free access rules](../ade-cloud/README.md#free-access-without-github).
+Desktop can also start locally.
 
-The first-run flow on a computer (welcome, sign-in, agents, project import,
-tour) is in the [README](./README.md#first-run-on-a-computer).
+Use [Add project](./README.md#add-project) to choose storage for a new
+project or open a GitHub repository or local folder. Work opens
+without a setup dashboard (`/onboarding` redirects to `/work`). DAEX creates
+the `.ade` layout and `ade.db` when it knows the folder. A synced starter
+already has a private `origin` and can still use **Publish to GitHub**.
+
+See [First run on a computer](./README.md#first-run-on-a-computer) for
+project import, agent detection and the tour.
 
 ## Source file map
 
@@ -22,7 +29,9 @@ tour) is in the [README](./README.md#first-run-on-a-computer).
   (`getStatus`, `complete`, `setDismissed`) and `detectDefaults`.
 - `onboardingSuggestedConfig.ts`: `buildSuggestedConfig`, pure.
 - `apps/desktop/src/renderer/components/projects/CreateProjectForm.tsx`: name
-  and location; Create opens Work.
+  and location, publishing and local-only controls.
+- `ProjectWelcomePage.tsx` and `useHomeComposerSend.ts` in the same folder
+  select the destination and hand the opening prompt to Work.
 
 ## Create and clone
 
@@ -57,4 +66,4 @@ not duplicate entries but can leave stale fields.
   device with an existing paired or local connection gets an explicit recovery
   path while signed out, not an account-less setup.
 - CTO first run is only the model picker
-  ([CTO › Welcome](../cto/README.md#welcome)).
+  ([CTO > Welcome](../cto/README.md#welcome)).

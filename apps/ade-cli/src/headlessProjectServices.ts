@@ -13,6 +13,8 @@ import {
   type HeadlessLinearDeps,
   type HeadlessLinearServices,
 } from "./headlessLinearServices";
+import { resolveAccountProjectIdByDaexSlug } from "./services/projects/accountProjectSync";
+import { resolveMachineAdeDir } from "./services/projects/machineLayout";
 
 export function createHeadlessLinearServices(
   args: HeadlessLinearDeps,
@@ -39,6 +41,12 @@ export function createHeadlessLinearServices(
       getAccountVault: args.getAccountVault,
       getAccountUserId: args.getAccountUserId,
       getAccountDirectoryBaseUrl: args.getAccountDirectoryBaseUrl,
+      resolveAccountProjectId: (daexSlug) => {
+        const uid = args.getAccountUserId?.();
+        return daexSlug && uid
+          ? resolveAccountProjectIdByDaexSlug(resolveMachineAdeDir(), uid, daexSlug)
+          : null;
+      },
       getAccountSetting: args.getAccountSetting,
       productAnalyticsService: args.productAnalyticsService,
     },

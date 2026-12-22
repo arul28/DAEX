@@ -485,7 +485,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       (account.free_refused_at != null || (isProduction(env) && settings.free_github_gate !== "open" && account.unverified_admitted_at == null)))) {
     return refuse("free_models_locked");
   }
-  const network = await unverifiedLimit(env, request, account, "free_model_turn", now);
+  const network = await unverifiedLimit(env, request, account, "free_model_turn", now, waitUntil);
   if (network.refusal) return network.refusal;
   const consent = await readFreeConsent(env, userId);
   if (!freeYesHolds(consent, MACHINE)) return refuse("free_models_consent");

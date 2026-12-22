@@ -137,6 +137,57 @@ export const APP_BANNER_ANALYTICS_TONES = [
 ] as const;
 export type AppBannerAnalyticsTone = (typeof APP_BANNER_ANALYTICS_TONES)[number];
 
+/** Closed Focus Home landing gate states (`home_landing_seen`). */
+export const HOME_LANDING_GATE_MODES = ["open", "on", "unknown"] as const;
+export type HomeLandingGateMode = (typeof HOME_LANDING_GATE_MODES)[number];
+
+/** Closed Focus Home prompt destination categories (`home_prompt_*`). */
+export const HOME_PROMPT_DESTINATIONS = [
+  "new_hosted",
+  "new_local",
+  "existing_github",
+  "existing_daex",
+  "existing_local",
+  "personal",
+] as const;
+export type HomePromptDestination = (typeof HOME_PROMPT_DESTINATIONS)[number];
+
+/** Closed Focus Home checkout mode values (`home_prompt_*`). */
+export const HOME_CHECKOUT_MODES = ["primary", "new_lane"] as const;
+export type HomeCheckoutMode = (typeof HOME_CHECKOUT_MODES)[number];
+
+/** Closed Onboarding Tour trigger values (`onboarding_tour_*`). */
+export const TOUR_TRIGGERS = ["post_first_reply", "manual"] as const;
+export type TourTrigger = (typeof TOUR_TRIGGERS)[number];
+
+/** Closed Publish to GitHub storage kinds (`publish_*`). */
+export const PUBLISH_STORAGE_KINDS = ["daex", "local"] as const;
+export type PublishStorageKind = (typeof PUBLISH_STORAGE_KINDS)[number];
+
+/** Closed Publish to GitHub credential sources (`publish_*`). */
+export const PUBLISH_CREDENTIAL_SOURCES = ["account_app", "gh", "pat", "none"] as const;
+export type PublishCredentialSource = (typeof PUBLISH_CREDENTIAL_SOURCES)[number];
+
+/** Closed Publish to GitHub entry triggers (`publish_*`). */
+export const PUBLISH_TRIGGERS = ["dialog", "agent_card", "topbar"] as const;
+export type PublishTrigger = (typeof PUBLISH_TRIGGERS)[number];
+
+/** Closed Publish to GitHub failure categories (`publish_failed`). */
+export const PUBLISH_FAILURE_KINDS = [
+  "needs_approval",
+  "conflict",
+  "limit",
+  "network",
+  "cancelled",
+  "auth",
+  "other",
+] as const;
+export type PublishFailureKind = (typeof PUBLISH_FAILURE_KINDS)[number];
+
+/** Closed on-demand project copy outcomes (`project_copy`). */
+export const PROJECT_COPY_OUTCOMES = ["registered", "found", "clone", "failed"] as const;
+export type ProjectCopyOutcome = (typeof PROJECT_COPY_OUTCOMES)[number];
+
 const REPLAY_SESSION_ID_VALUE = /^[A-Za-z0-9_-]{8,128}$/;
 
 /** Validates an active PostHog replay `$session_id`, returning null when absent or invalid. */

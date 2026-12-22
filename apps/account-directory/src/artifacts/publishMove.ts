@@ -1,6 +1,7 @@
 import { readAccountProjectsCursor, readProject, switchHostedProjectToGithub } from "../accountProjects/store";
+import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { fail, json } from "../cloud/http";
-import type { CloudEnv } from "../cloud/store";
+import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { GRACE_MS, type HostedAction, type PublishMove } from "./contract";
 import { ownedMachine } from "./tokens";
 
@@ -16,8 +17,27 @@ export async function latestMove(env: CloudEnv, userId: string, id: string) {
 }
 
 export async function publishMove(env: CloudEnv, request: Request, userId: string, id: string, action: HostedAction,
-  body: Record<string, unknown>, now: number, local: boolean) {
+  body: Record<string, unknown>, now: number, local: boolean, waitUntil?: CloudWaitUntil) {
   const db = env.DB;
+  const storageKind: "daex" | "local" = local ? "local" : "daex";
+  const reportConflict = (step: string) => {
+    captureArtifactsEvent(
+      env,
+      waitUntil,
+      userId,
+      { action: "publish_conflict", httpStatus: 409, storageKind, reason: step },
+      id,
+      now,
+    );
+    if (step === "switch") {
+      reportCloudFailure(
+        "artifacts.publish_switch_conflict",
+        { surface: "worker", component: "publish-move", code: "publish_conflict", step },
+        "artifacts",
+      );
+    }
+    return conflict();
+  };
   if (action === "publish/start") {
     const { targetOwner, targetName, targetPrivate = true } = body;
     if (typeof targetOwner !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(targetOwner)
@@ -29,15 +49,19 @@ export async function publishMove(env: CloudEnv, request: Request, userId: strin
       and (host = 'local' or (host = 'daex' and exists(select 1 from daex_hosted_repos r where r.project_id = p.id and r.state = 'active')))`)
       .bind(crypto.randomUUID(), targetOwner, targetName, Number(targetPrivate), now, now, id, userId).run();
     const move = await latestMove(env, userId, id);
-    return move && move.targetOwner === targetOwner && move.targetName === targetName && move.targetPrivate === targetPrivate
-      && ["checking", "frozen"].includes(move.state) ? json(move) : conflict();
+    if (move && move.targetOwner === targetOwner && move.targetName === targetName && move.targetPrivate === targetPrivate
+      && ["checking", "frozen"].includes(move.state)) {
+      captureArtifactsEvent(env, waitUntil, userId, { action: "publish_started", storageKind }, move.moveId, now);
+      return json(move);
+    }
+    return reportConflict("start");
   }
   const move = await latestMove(env, userId, id);
-  if (!move || move.moveId !== body.moveId) return conflict();
+  if (!move || move.moveId !== body.moveId) return reportConflict("missing_move");
   const { moveId } = move;
   if (action === "publish/confirm-computer") {
     const machine = await ownedMachine(env, userId, request, body.machineKey);
-    if (!machine || move.state !== "switched") return conflict();
+    if (!machine || move.state !== "switched") return reportConflict("confirm");
     await db.prepare(`update daex_hosted_repo_publish_moves
       set computers_confirmed_json = json_insert(computers_confirmed_json, '$[#]', ?), updated_at = ?
       where move_id = ? and user_id = ? and not exists(select 1 from json_each(computers_confirmed_json) where value = ?)`)
@@ -54,13 +78,16 @@ export async function publishMove(env: CloudEnv, request: Request, userId: strin
     }
     if (move.state === "switched" ? move.targetRepoId !== repoId :
       move.state !== "frozen" || !await switchHostedProjectToGithub(db, userId, id, moveId,
-        { owner: move.targetOwner, name: move.targetName, repoId, refs: JSON.stringify(refs) }, now, now + GRACE_MS)) return conflict();
+        { owner: move.targetOwner, name: move.targetName, repoId, refs: JSON.stringify(refs) }, now, now + GRACE_MS)) {
+      return reportConflict("switch");
+    }
+    captureArtifactsEvent(env, waitUntil, userId, { action: "publish_switched", storageKind }, moveId, now);
     return json({ moveId, state: "switched", project: await readProject(db, userId, id), cursor: await readAccountProjectsCursor(db, userId) });
   }
   const freeze = action === "publish/freeze";
   const state = freeze ? "frozen" : "aborted";
   if (move.state === state) return json(move);
-  if (move.state === "switched" || move.state === "aborted") return conflict();
+  if (move.state === "switched" || move.state === "aborted") return reportConflict(freeze ? "freeze" : "abort");
   // Both sides depend on the same conditional transition. No stale abort can thaw a later move.
   const [result] = await db.batch([
     db.prepare(`update daex_hosted_repo_publish_moves set state = ?, frozen_at = ?, updated_at = ?
@@ -72,5 +99,9 @@ export async function publishMove(env: CloudEnv, request: Request, userId: strin
       .bind(freeze ? "frozen_for_publish" : "active", freeze ? now : null, now, id),
     ...(freeze ? [db.prepare("update daex_git_tokens set revoked_at = ? where project_id = ? and scope = 'write' and revoked_at is null and changes() = 1").bind(now, id)] : []),
   ]);
-  return result.meta.changes ? json(await latestMove(env, userId, id)) : conflict();
+  if (result.meta.changes) {
+    captureArtifactsEvent(env, waitUntil, userId, { action: freeze ? "publish_frozen" : "publish_aborted", storageKind }, moveId, now);
+    return json(await latestMove(env, userId, id));
+  }
+  return reportConflict(freeze ? "freeze" : "abort");
 }

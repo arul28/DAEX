@@ -20,29 +20,56 @@ computer by its pin. Server routes, caps and errors are in
 To act as any plan or flip server switches, use the
 [account test tool](account-test-tool.md).
 
+## Private project storage
+
+A synced starter project can run without GitHub. The account-directory
+Worker creates a private Cloudflare Artifacts repository
+(`POST /account/projects/hosted`) and gives Git an HTTPS origin at
+`git.ade-app.dev/p/<slug>.git`. Web can seed an empty commit before any
+computer starts. The repository outlives individual lane computers.
+Local-only folders have no cloud clone source.
+
+- `src/artifacts/hostedRepos.ts` checks account access, limits creation to
+  20 per UTC day and checks total storage before creation. Limits are 1 GB
+  per project. Account limits are 1 GB on Free, 3 GB on Plus, 10 GB on Pro
+  and 25 GB on Max.
+  Retained copies count until deleted. Files are limited to 32 MiB and
+  `gitProxy.ts` caps each push at 64 MiB.
+- Automatic saves can include uncommitted work under
+  `refs/daex/save/<laneId>/<machineKey>`. The save service skips files
+  of 31 MiB or more and suspected secrets. A failed push can leave a
+  local save. Only committed branches and tags go to GitHub on publish.
+- `publishMove.ts` freezes writes for the move (15-minute lease). Switching
+  to GitHub keeps the account project and locks the old repository for
+  30 days. Hosted deletion (`delete-hosted`) removes the list entry and
+  stops writes at once, with 30 days to restore via `restore-hosted`.
+  `cleanup.ts` runs hourly for expired copies and defers a published copy
+  if the GitHub check returns 404. Account erasure revokes access and
+  deletes repositories without a grace period.
+
 ## Source file map
 
 Desktop main (`apps/desktop/src/main/services/adeCloud/`):
 
 - `cloudAccess.ts` (the one place that picks the provider),
   `cloudServerProvider.ts`, `cloudProvider.ts` (the `CloudProvider` contract),
-  `cloudVaultItems.ts` — reaching DAEX's server.
-- `registerCloudIpc.ts`, `adeCloudReadIpc.ts` — desktop IPC (no pin).
+  `cloudVaultItems.ts` - reaching DAEX's server.
+- `registerCloudIpc.ts`, `adeCloudReadIpc.ts` - desktop IPC (no pin).
 - `cloudMachines.ts`, `cloudMachineCreator.ts`, `cloudApprovalWindow.ts`,
   `cloudPendingCreates.ts`, `cloudMachineCopy.ts`, `cloudReconnect.ts`,
-  `cloudInstanceOps.ts` — the machine list, create/join, copy, reconnect.
-- `cloudSleep.ts`, `cloudSleepWatch.ts`, `cloudBrainAccess.ts` — sleep, wake for
+  `cloudInstanceOps.ts` - the machine list, create/join, copy, reconnect.
+- `cloudSleep.ts`, `cloudSleepWatch.ts`, `cloudBrainAccess.ts` - sleep, wake for
   use, agent limits.
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
-  `cloudLaunchFileCopies.ts`, `registerCloudLaneLaunchIpc.ts` — a new lane on its
+  `cloudLaunchFileCopies.ts`, `registerCloudLaneLaunchIpc.ts` - a new lane on its
   own computer.
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
-  `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` — delete, free, keep, size
+  `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
 - `cloudAgentActions.ts`, `cloudBrainMaker.ts`, `cloudDesktopActions.ts`,
   `cloudExternalApprovalBroker.ts`, `cloudTierRequestActions.ts`,
-  `cloudActionArgs.ts` — CLI and agent verbs, approval cards (in-chat cards, plus
+  `cloudActionArgs.ts` - CLI and agent verbs, approval cards (in-chat cards, plus
   native out-of-chat approval cards via `CloudExternalApprovalHost.tsx` and
   `ADE_CLOUD_APPROVAL` phone pushes for terminal CLI and DAEX MCP). A card goes
   to the project, scout, or personal chat that holds
@@ -51,10 +78,10 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   or machine-scoped `cloud.call` (which stamps verified caller approval) still
   asks in that chat.
 - `cloudSignInStore.ts`, `cloudSignInActions.ts`, `cloudClaudeSignIn.ts`,
-  `claudePassStore.ts`, `claudePassVerify.ts`, `cloudSignInEndWarning.ts` —
+  `claudePassStore.ts`, `claudePassVerify.ts`, `cloudSignInEndWarning.ts` -
   DAEX Cloud keys, Claude passes; `services/providerLogins/` carries sign-ins to
   every computer.
-- `cloudComputerRules.ts`, `cloudComputerLaneHold.ts` — rules on a cloud
+- `cloudComputerRules.ts`, `cloudComputerLaneHold.ts` - rules on a cloud
   computer.
 - `cloudDiskUsage.ts`, `cloudDiskGrowHost.ts`, `cloudLaneNameSync.ts`,
   `cloudLaneAnalytics.ts`, `cloudLaneBackupIpc.ts`.
@@ -65,9 +92,9 @@ Brain (`apps/ade-cli/src/services/`):
   `cloudComputerReports.ts`, `cloudPrepareStop.ts`, `cloudDiskGrow.ts`,
   `cloudSetupDisk.ts`, `cloudSetupUpsize.ts`, `cloudMemoryGuard.ts`,
   `cloudRemoteWorkHold.ts`, `cloudIgnoredFiles.ts`.
-- `cloudChats/` — `cloudRestSave.ts`, `cloudChatUploader.ts`, `cloudProofSave.ts`,
+- `cloudChats/` - `cloudRestSave.ts`, `cloudChatUploader.ts`, `cloudProofSave.ts`,
   `cloudLaneBackup.ts`, `cloudChatMessageQueue.ts`, `cloudChatRestore.ts`
-  (details in [remote runtime › On a DAEX Cloud computer](../remote-runtime/README.md#on-a-daex-cloud-computer)).
+  (details in [remote runtime > On a DAEX Cloud computer](../remote-runtime/README.md#on-a-daex-cloud-computer)).
 - `account/cloudBootLaunch.ts`, `cloudLaunchSignInWait.ts`,
   `cloudLaunchMessages.ts`, `cloudActivityReporter.ts`,
   `cloudHeadlessApproval.ts`.
@@ -285,7 +312,7 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   `infra/ade-cloud-mac/README.md`.
 - **Commands and `--machine` calls.** A Mac takes minutes to start, longer
   than a command waits, so `POST .../exec` never starts one (`macExecRefusal`):
-  a Mac that isn't running answers `409 try_again` ("…so nothing was run")
+  a Mac that isn't running answers `409 try_again` ("...so nothing was run")
   with nothing started or billed. A client that needs to run something
   (Push all, a lane's Keep for later) starts it and waits up to 6 minutes for
   `running` first (`waitForStartedMac`); a failed read or a state from before
@@ -293,7 +320,7 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   no read answers in all that time, it says the Mac's state couldn't be read,
   not that it is still starting. The
   app's wait for the whole run derives from the same parts
-  (`CLOUD_WOKEN_PUSH_WORK_MS`). A `daex … --machine` call waits the
+  (`CLOUD_WOKEN_PUSH_WORK_MS`). A `daex ... --machine` call waits the
   same 6 minutes for a Mac to come online (a Linux computer: 60 s), prints its
   progress, and on timeout says DAEX started it and nothing was run there; the
   CLI waits the start request and that wait on top of the command's own budget
@@ -327,14 +354,14 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
 - **Waiting for the drive's last save.** A start NoMac holds because the
   drive still saves (`drive_saving`, `label_busy`) is queued with
   `MAC_DRIVE_SAVING_MARK`; the Mac's state says
-  `CLOUD_MAC_DRIVE_SAVING_SENTENCE` ("Finishing saving your Mac's drive…",
+  `CLOUD_MAC_DRIVE_SAVING_SENTENCE` ("Finishing saving your Mac's drive...",
   with the minutes left when NoMac gave them) and carries `driveSaving:
   { secondsLeft }`.
 - **What each computer used.** `GET /cloud/instances` carries each
   computer's spend this period (`usedMilli` in the server's units, `usedCredits`
   as the reading app shows credits; `cloudMachineOfInstance` keeps both). The
   chat header's cloud menu (`cloudLaneStatus.ts`) lists it under Details as
-  "Used this period: …", and for a Mac whose drive holds more than 10 GB and
+  "Used this period: ...", and for a Mac whose drive holds more than 10 GB and
   isn't filling, the quiet slow-start hint (`cloudMacDriveSlowWakeHint`) sits
   under the drive line there too.
 - **Clients.** With no catalog `mac`, no client shows a Mac. Desktop and web
@@ -362,7 +389,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 
 ## Surfaces
 
-- **Settings › DAEX Cloud** (`CloudDashboard.tsx`): credits and computers against
+- **Settings > DAEX Cloud** (`CloudDashboard.tsx`): credits and computers against
   the plan, disk, 80/95% and out-of-credits banners, computers due for deletion,
   every lane (city or list) with What uses the disk / Change size / Grow disk /
   Keep the lane and free its computer / Delete, plans and billing (Stripe portal), sizes,
@@ -374,7 +401,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   (`webclient/adapter/cloud.ts`). Billing goes straight to the server.
 - **New lane on DAEX Cloud**: a chat launch with a `cloud` target makes one
   computer for one lane, then hands the launch to that computer's brain. See
-  [Chat › DAEX Cloud lanes](../chat/README.md#daex-cloud-lanes).
+  [Chat > DAEX Cloud lanes](../chat/README.md#daex-cloud-lanes).
 - **The composer**: one DAEX Cloud row in "Run on"; a size button (default
   `cloudDefaultTier`, Small). A size pick there, or in the new lane dialog,
   saves `cloudDefaultTier`, as the Linux | Mac pick saves `cloudDefaultOs`; a
@@ -387,7 +414,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   level, so it works from any machine. A CLI or shell header mounts it through
   `SessionCloudLaneButton`, scoped to the Work row's pin so Wake connects the
   session's machine. The phone's chat header and terminal screen show
-  `CloudLaneHeaderStateButton.swift` (a glass "Linux · Awake" pill on a wide
+  `CloudLaneHeaderStateButton.swift` (a glass "Linux - Awake" pill on a wide
   header, the round mark on a narrow one) and its status sheet
   (`CloudLaneStatusSheet.swift`, wording in `CloudLaneStatusModel.swift`,
   shared rows and state cards in `CloudLaneStatusRows.swift`). The sheet and
@@ -422,7 +449,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 | CLI and shell copies (shells keep 5,000 lines) | `sessionCopies.ts` |
 | Git summaries at rest | `gitSummaries.ts` |
 | The `@` menu at rest (rows and file names, migration `0071`) | `mentionSnapshots.ts` |
-| Lane backups (work not on GitHub) | `laneBackups.ts` |
+| Lane backups (work missing from the origin) | `laneBackups.ts` |
 | Project overview | `projectOverview.ts` |
 | Account lane index (mentions only) | `accountLanes/routes.ts` |
 | Model favorites | `accountModelFavorites/routes.ts` |
@@ -430,7 +457,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 | Automations homed on DAEX Cloud | `automations.ts` |
 | Linear and Jira with the account's sign-in | `integrations.ts` |
 | Limits, secret names, plan, credits | `limits.ts`, `accountSecrets.ts` |
-| Files and history | none: clients read GitHub at the lane's branch |
+| Files and history | the lane branch on GitHub or through the account's Artifacts reader |
 
 - Each copy is sealed with the account's key (`seal.ts`); only the account's
   computers write, every read checks the owner.
@@ -442,8 +469,8 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   the provider still resumes (opaque fields such as thinking signatures stay).
   Moves between the person's own computers are not redacted.
 - **Proof in a saved chat** (`cloudProofSave.ts`): cited pictures go as WebP
-  (≤2,000 px), videos as one still; at most 40 a save. Stored beside the chat
-  (`/cloud/chats/:machine/:chat/proof/:artifact`), pictures only, ≤3 MB, 60 per
+  (<=2,000 px), videos as one still; at most 40 a save. Stored beside the chat
+  (`/cloud/chats/:machine/:chat/proof/:artifact`), pictures only, <=3 MB, 60 per
   chat. A picture quoted from another chat is read from that chat's copy
   (same account and project). Clients show it instead of "asleep" without waking; a video offers
   **Wake to play**.
@@ -583,13 +610,13 @@ Medium-hour; the person sees credits.
 | Plan | Price | Credits a month | Computers | Extra credits | Outside agents (DAEX MCP) |
 |---|---|---|---|---|---|
 | Free | $0 | 50 | 2 | none: work stops | no |
-| Plus | $5 | 100 | 3 | 4¢ | yes |
-| Pro | $20 | 600 | 10 | 4¢ | yes |
-| Max | $50 | 2,000 | 20 | 4¢ | yes |
+| Plus | $5 | 100 | 3 | $0.04 | yes |
+| Pro | $20 | 600 | 10 | $0.04 | yes |
+| Max | $50 | 2,000 | 20 | $0.04 | yes |
 
-- **Sizes** (`catalog.sizes`): Small (2 vCPU / 4 GB, uses no credits, disk ≤12
-  GB), Medium (4/8, 1×, 20 GB), Large (4/8 full, 2.5×, 50 GB), X-Large (4/16
-  full, 4×, 100 GB). The DAEX Cloud iPhone draws one credit a minute,
+- **Sizes** (`catalog.sizes`): Small (2 vCPU / 4 GB, uses no credits, disk <=12
+  GB), Medium (4/8, 1x, 20 GB), Large (4/8 full, 2.5x, 50 GB), X-Large (4/16
+  full, 4x, 100 GB). The DAEX Cloud iPhone draws one credit a minute,
   charged by the second (`credits.ts`, `phones.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
   rates: [the ad price](#the-ad-price-pricing-v3-behind-a-switch).
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
@@ -652,7 +679,7 @@ A held computer's notice, lane band, cloud menu, Computer tab and email share
 one word builder, `idleHeldWords` (`contract.ts`): what happened, the one
 action that ends the hold, and "Why?". The server tags each entry with
 `held.kind` (`idleHeldKindOf`, read from the stored reason with the product
-name ignored, so a reason stored as "ADE …" still matches; no column). The
+name ignored, so a reason stored as "ADE ..." still matches; no column). The
 account read sends the reason with each sentence DAEX writes in today's words
 (`idleHeldReasonNow`); a lane name, a path or an unknown sentence stays as
 stored. **Delete
@@ -665,10 +692,10 @@ server refuses `keepLane` there with `no_lane`).
 ### Lane backups at rest
 
 Server `laneBackups.ts`, computer `cloudLaneBackup.ts`. Before every rest, each
-lane's work GitHub lacks (unpushed commits plus a snapshot of uncommitted work in
+lane's work missing from the origin (unpushed commits plus a snapshot of uncommitted work in
 a private index) is saved as a `git bundle` (exact restore) and a binary patch
-(download). Nothing is pushed. "What GitHub has" is read with `git ls-remote`
-(`readGithubBase`), not local `origin/*`.
+(download). Nothing is pushed. `readGithubBase` asks `git ls-remote --heads origin`
+for the current branch tips.
 
 - After each save, `POST /cloud/backups/report` names every lane; it is `current`
   only when every lane is clean or saved. The sleep request names the report,
@@ -681,7 +708,7 @@ a private index) is saved as a `git bundle` (exact restore) and a binary patch
 - **Get this lane's work** (`CloudLaneSavedWork.tsx`): download the patch, or on
   desktop open it as a new `ade-saved/...` branch.
 - **What people are told**: backups are always on, with no switch. The **Saved
-  lane work** card in Settings › DAEX Cloud (desktop and web) always shows,
+  lane work** card in Settings > DAEX Cloud (desktop and web) always shows,
   with or without saved work, and says what is saved, that ignored files are
   not, where it is kept and that DAEX's servers can open it, the caps, how long
   it stays, and to push to GitHub. The words are `CLOUD_BACKUP_ABOUT_SENTENCES`
@@ -706,8 +733,8 @@ the restart if headroom returns to normal. A 128 KB emergency reserve file
 (`$ADE_HOME/cloud/disk-grow-reserve.bin`) is freed on `ENOSPC` so `writeState()`
 never deadlocks on a 100%-full disk. At `exhausted` pressure (`<= 5%` free),
 `cloudKeepAwake.ts` grows even while auto-resumable chat turns (`chat`, `agent_cli`,
-`in_use`, `chat_messages`) are active—still holding back for un-resumable work
-(`terminal`, `setup`, `move`, `copy`, `waitingOnPerson`)—posts the live disk-grow
+`in_use`, `chat_messages`) are active-still holding back for un-resumable work
+(`terminal`, `setup`, `move`, `copy`, `waitingOnPerson`)-posts the live disk-grow
 card (`shared/cloudDiskGrowCard.ts`) into active chats before restarting so people
 see the restart is expected and their work/agents are safe, and auto-resumes chats
 after the restart (cause `disk_grow`). Inside the size's maximum it needs no card
@@ -752,13 +779,13 @@ is owed, sends Gravity that chat's last message and reply.
   for unread cloud chats noticed before opening) warms finished or unread cloud
   turns in D1 (and preloads Gravity's renderer on desktop/web) without painting
   anything on screen, writing any ad-price proof, resetting any Free Models
-  meter, delivering a notice, or marking `shown_by` — and binds each
+  meter, delivering a notice, or marking `shown_by` - and binds each
   pre-fetched row to the exact targets (`instanceId`, `phoneId`, Free Models
   flag) it was verified against. When the user opens the chat on screen, the
   visible reply-end ask hits the already-warmed D1 card (atomically promoting
   `prefetch:latest` onto the real `turnId`, even over an earlier send's
   `no_fill_send` row), wins the single-surface `markTurnShown` claim, and
-  writes the single billing proof — returning in one edge RTT with zero Gravity
+  writes the single billing proof - returning in one edge RTT with zero Gravity
   call, caching the confirmed ad locally so re-opens paint at 0 ms, and
   guaranteeing two devices never paint or double-count impressions for the same
   reply.
@@ -910,7 +937,7 @@ is owed, sends Gravity that chat's last message and reply.
     while the account read names a timed or routed rule. Row prefixes are the
     server's: a turn id starting with one it writes (`ref:`, `ask:`, `rel:`,
     `fmr:`, `msg:`, `new:`, `cov:`) in any letter case gets `no_fill` on every
-    ask path whatever the settings (before, `ask:…` at a reply's end was
+    ask path whatever the settings (before, `ask:...` at a reply's end was
     taken, a defect), and `/sent` stores every message under its own prefix.
     Keys `timed:<ms>` and `routed:<ms>` are refused the same way while either
     switch is on, and the server's queries match them case-exact.
@@ -939,7 +966,7 @@ is owed, sends Gravity that chat's last message and reply.
     notice is never stamped without being visibly rendered to the user.
 - Gravity's own renderer is used when the client names one (`web1`, `psp1`); DAEX
   keeps placement, hide and link rules.
-- **Index pick** (`daex cloud recommend --need "…"`): an agent on a DAEX Cloud
+- **Index pick** (`daex cloud recommend --need "..."`): an agent on a DAEX Cloud
   computer asks for a service; refused for people, DAEX MCP, automations and
   subagents, and while nobody has the computer's chat open.
 - Daily limits per account (120 ads, 400 in DAEX Free Models chats, 20
@@ -1351,7 +1378,7 @@ the only caller of `inference.trygravity.ai`.
   over once within 10 minutes; an automation's or agent's launch leaves
   none), the viewer's
   country (`GRAVITY_INFERENCE_COUNTRIES`, default `US,CA`; or any other
-  `GRAVITY_COUNTRIES` ad country — `GB,AU` — while DAEX's own-key fallback is
+  `GRAVITY_COUNTRIES` ad country - `GB,AU` - while DAEX's own-key fallback is
   on and consent is to terms version 2+, routing directly to OpenRouter and
   never calling Gravity Inference), the hashed email
   (an iPhone viewer without tracking allowed has none), then 50 a minute per
@@ -1365,8 +1392,8 @@ the only caller of `inference.trygravity.ai`.
   send), `email_hash`, `user_ip` (the viewer's address, never the chat
   machine's) and `stream_options.include_usage`. The stream passes through;
   its usage chunk is added to `cloud_free_model_chats`.
-- **Locked by the GitHub rule** (`freePlanGithub.ts` `freeModelsHoldOf`, the
-  same rule as the Free plan's credits): a Free account (a `past_due` paid one
+- **Verification holds**. See [Free access without GitHub](#free-access-without-github)
+  and `freeModelsHoldOf` in `freePlanGithub.ts`. A Free account (a `past_due` paid one
   too) with no card on file (`free_card_unlocked_at`, or a subscription
   before) is locked while its `free_github_hold` is set: `no_github`,
   `too_new`, `used` (the GitHub account gave its free plan to another DAEX
@@ -1846,6 +1873,28 @@ cloud chat.
 In `/quality`, name the partner request and the server-side daily bound
 behind each new proof or meter reset.
 
+## Free access without GitHub
+
+`free_github_gate` defaults to `on` (normal verification). With `open`,
+eligible Free accounts can start without GitHub. Clients suppress the
+`no_github` prompt. Blocks, computer claims and used GitHub accounts still
+apply. Closing the gate stops new unverified hosted projects and cloud
+computers without taking hours from already admitted accounts.
+
+`cloud/unverifiedBackstop.ts` covers Free accounts without a GitHub claim,
+card or exemption. Defaults are a $25 warning and a $50/day backstop across
+all such accounts, measured in hourly buckets over a rolling 24 hours.
+Costs include compute, Free Models, Artifacts and Revyl. Hitting the cap
+alerts the owner and switches `open` to `on`. Reopening is manual.
+
+The limiter groups requests by keyed hash of IPv4 address or IPv6 /64.
+If more than three unverified accounts use a network in seven days, each
+can create only one Small computer and has a $0.50 daily Free Models limit.
+A backstop trip also tightens that model limit for 24 hours. At 20 accounts
+in 24 hours, the server returns 429 for new hosted projects, new computers
+and model turns. A network also gets at most 10 computer creation requests
+and 15 hosted project creation requests per hour.
+
 ## Referrals and the free plan
 
 All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
@@ -1856,22 +1905,16 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   hash of the OS machine id; the server keeps only an HMAC). A create, move,
   copy or wake on free rules claims it; an account seen on another account's
   claimed computer gets 0 free credits (`free_refused_at`).
-- **One free plan per GitHub account**: free credits need a connected GitHub
-  account at least 30 days old (`free_github_hold` otherwise); a too-new account
+- **One free plan per GitHub account**: under normal verification, free
+  credits need a connected GitHub account at least 30 days old (`free_github_hold` otherwise); a too-new account
   can unlock with a saved card (`POST /cloud/billing/free-unlock`). A held
   account's `out_of_hours` refusal carries the hold (`freeGithub`,
   `CloudOutOfHoursDetail`), so clients show it, not "out of credits". The same
   rule locks DAEX Free Models; for them a saved card also unlocks `no_github`
   and `used` (`freeModelsLockOf`).
-- **Connect GitHub to get your free cloud machines** (`no_github`): every
-  surface says "Connect GitHub to get your free cloud machines"
-  (`CLOUD_CONNECT_GITHUB_TITLE` in the cloud contract, also the server's sentence; no number to promise), never "0 of 0
-  credits", a red ring or "waiting". The top-bar meter still shows the free
-  plan's credits (the catalog's, since the server sends 0 until GitHub is
-  connected) with the note under them. It shows on the meter (`HeaderCloudMeter.tsx`), Settings' hero and
-  plan card, the Work and Home cloud trays, a sleeping computer's tool, the
-  Free Models sheet, the onboarding tour and the iPhone's cloud card. One
-  click, `connectGithubForCloud(entry)`, opens GitHub's one-screen Install &
+- **When the account reports a GitHub hold**, show the reason and the
+  available action. For a missing connection with the gate on, offer
+  **Connect GitHub**. `connectGithubForCloud(entry)` opens Install &
   Authorize on Desktop (system browser) and the web (same tab), with no
   Settings detour, so a typed draft stays. The return
   (`finishGithubConnect`) reads the account and the repositories again at
@@ -1905,13 +1948,12 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   - A computer pays for one account only (`cloud_promo_computers`, the
     HMAC of `x-ade-computer`), also after that account is deleted: each one the
     paid account was seen on by then, and each it is first seen on later. The web app
-    and the iPhone send no computer id: there only the free plan's GitHub
-    rules limit repeat accounts.
+    and the iPhone send no computer id. Account and network checks still apply.
   - Switching a code off or reaching its cap stops new uses; an accepted
     code still pays.
   - Typing a code (`AccountCode`, `CloudAccountCode` on iPhone) starts as one
     quiet line, "Have a promo code?", under the DAEX Cloud plan card and in
-    Settings › Account; it opens a small field in place. It shows only while
+    Settings > Account; it opens a small field in place. It shows only while
     `canEnterCode` is true: no code of either kind yet, under 30 days old by a
     sign-up date that could be read, and on no computer that already gave
     another account credits. A refusal no other code can get past takes the
@@ -1939,7 +1981,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   (`pendingInvite.ts`, iOS `PendingInvite`, 30 days) and entered right after
   sign-in (`PendingInviteRedeemer`, `redeemPendingInviteAfterSignIn`). No
   answer or `rate_limited` keeps it for later. Opened signed in, a link only
-  fills Settings › Account's box, which asks first.
+  fills Settings > Account's box, which asks first.
 - Abuse lines in the owner's daily report (`abuseSignals.ts`).
 
 ## Safety
@@ -1982,7 +2024,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   choice ends once it is there, so a later sign-out stays. Deploy migration 0016, then the push
   relay, then the apps.
 - **The gate** (`providerLoginGate.ts`): on a cloud computer a turn or CLI start
-  first waits (≤30 s) for the account's sign-ins to be applied; on a person's own
+  first waits (<=30 s) for the account's sign-ins to be applied; on a person's own
   computer it waits when a copied login is about to end and this one can renew it,
   or when a turn or CLI launch targets an opted-in Claude pass account.
 - Sign-ins also come down to the person's own computers that have none for that
@@ -1992,7 +2034,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   one-way codes) is never captured from any computer, and a copy of it the
   sync down wrote is taken away (`removedOwnLogins.ts`). Copilot has no copy
   of its own: on DAEX Cloud it uses the account's GitHub login
-  (`integration/github-cli`), which Settings › Integrations manages.
+  (`integration/github-cli`), which Settings > Integrations manages.
 - **OpenCode** (`providerLoginCarry.ts`, `openCodeCarryWriter.ts`): only the
   opencode.ai credential travels, written through OpenCode's own API as an
   access-only copy; the computer that signed in renews ahead of expiry (it
@@ -2011,11 +2053,15 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
 
 ### Git on a cloud computer
 
-- `cloudGitPreflight` (`cloudGitCredential.ts`) requires a usable GitHub sign-in
+- For a DAEX origin, `launches.ts` verifies the host, account ownership and
+  active repository before launch. The computer uses a full clone with a
+  [repository-scoped DAEX credential](../../ARCHITECTURE.md#91-strategy).
+- For GitHub, `cloudGitPreflight` (`cloudGitCredential.ts`) requires a usable GitHub sign-in
   (`integration/github`, `integration/github-cli`, or the account GitHub App)
   for a private repository before the computer is made; the composer reads the
   same check.
-- **A lane's first clone checks out once.** A server launch's clone
+- **A GitHub lane's first partial clone checks out once.** With a credential
+  helper, a server launch's partial clone
   (`cloneArgsFor`, `projects/cloudPartialClone.ts`) is `--filter=blob:none
   --single-branch --no-tags --no-checkout`: the default branch's commits and
   trees, no file contents and no checkout. The computer has one lane, so the
@@ -2055,7 +2101,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (never over a person's own helper, and stale local helper paths from a moved
   computer are repaired at boot), so plain `git push` / `git fetch` work in
   cloned lanes, scout workspaces, manual clones, and provider environments that
-  strip session env vars. `daex git credential` resolves the account's GitHub
+  strip session env vars. For GitHub, `daex git credential` resolves the account's GitHub
   App token (gated on `contents: write` for the repo owner), `gh` login copy,
   and saved PAT, and explains the exact missing setup on stderr when none can
   push. Cloud computers also hydrate account GitHub credentials from the vault
@@ -2065,7 +2111,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
 - **Sign-ins on DAEX Cloud** (`CloudSignIns.tsx`, `WebAccountCloudCards.tsx`,
   `CloudSignInsCard.swift`) includes a **GitHub** row showing the account's real
   GitHub sign-in state (DAEX for GitHub App, shared `gh` CLI login, or saved PAT)
-  and links to **Settings › Integrations › GitHub**
+  and links to **Settings > Integrations > GitHub**
   (`ade://settings/integrations.github`), which opens directly on desktop, web,
   and iPhone. The AI-provider sharing switch does not turn off GitHub.
 - **Per-computer GitHub sharing opt-out** (`githubGhAccountSync.ts`,
@@ -2074,7 +2120,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   without replacing a computer's own local `gh` login or locally pasted token
   (the account-wide DAEX GitHub App never counts as a local connection). Any
   non-cloud computer can opt out of adopting the account's `gh` login or PAT in
-  **Settings › Integrations › GitHub** (desktop, web, and iPhone); that choice
+  **Settings > Integrations > GitHub** (desktop, web, and iPhone); that choice
   persists across restarts, updates, and new sign-ins on other computers, while
   DAEX Cloud computers always use the account's GitHub sign-in. Removing a `gh`
   login or PAT from the account still stops every computer that adopted it,
@@ -2086,7 +2132,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
 - **GitHub App repository-permission diagnostics** (`directClient.ts`,
   `GitHubDirectClient.swift`, `GitHubAppRepoDiagnostics.tsx`,
   `SettingsIntegrationsPage.swift`): when the DAEX GitHub App is connected,
-  opening **Settings › Integrations › GitHub** checks the person's DAEX project
+  opening **Settings > Integrations > GitHub** checks the person's DAEX project
   repositories across all computers and DAEX Cloud (reusing ETag and 5-minute
   caches, with no background poll) for all five GitHub-detectable blockers
   (App not installed on owner/org, repo excluded from a selected-repositories
@@ -2187,7 +2233,7 @@ into the report, and exits 1 when the brain doesn't answer in time. Without
 ### A new lane
 
 - `daex chat create --machine cloud [--size small|medium|large|xlarge] --prompt
-  "…"` makes one computer for one new lane and starts the chat there; no `--size`
+  "..."` makes one computer for one new lane and starts the chat there; no `--size`
   uses `CLOUD_DEFAULT_TIER_SETTING_KEY`, else Small.
 - `daex chat launch --machine cloud` (from the pushed branch; `--on
   uncommitted|local`, `--lane`, `--project`, `--clone` refused; a Linear issue
@@ -2203,7 +2249,7 @@ into the report, and exits 1 when the brain doesn't answer in time. Without
 - **Scouts and the CTO** (`createLane`, `spawnChat` with `machine: "cloud"`,
   `runMachineAction`, or `daex cloud` / `daex apple` in their shell) go through
   the same cloud approval gate as any other agent (saved always-allow rules,
-  limits, or a single approval card in their chat — never skipping approval and
+  limits, or a single approval card in their chat - never skipping approval and
   never asking twice via `confirmDestructive`).
 - **Automations** with `execution.cloud` run each run as a launch under the agent
   limits.
@@ -2230,7 +2276,7 @@ into the report, and exits 1 when the brain doesn't answer in time. Without
   on a card instead of silently failing). The DAEX Cloud iPhone asks once when
   starting a new session and never per tap, screenshot, or follow-up action
   while that session is running. Every cloud approval card links directly to
-  Settings › DAEX Cloud › What agents may do (`#cloud-agent-limits` on
+  Settings > DAEX Cloud > What agents may do (`#cloud-agent-limits` on
   desktop/web, `CloudLimitsScreen` on iPhone), where every saved rule can be
   viewed and removed. Older apps that don't know `adeCloudLaneApproval` still
   render the one-time start and Decline via standard question options.
@@ -2269,7 +2315,7 @@ Every new cloud lane starts through the server (`launches.ts`); the web, phone
 and cloud automations send it with no computer. Routes:
 [`apps/account-directory/README.md`](../../../apps/account-directory/README.md#launches-from-the-web-and-the-phone).
 
-- **Files** first: `PUT /cloud/launches/:id/files/:fileId` (≤10, 25 MB each; 300
+- **Files** first: `PUT /cloud/launches/:id/files/:fileId` (<=10, 25 MB each; 300
   drafts / 2 GB per account, else 429 `uploads_full`).
 - **Start**: `POST /cloud/launches`; the launch id is the create's request id, so
   it never makes two computers. It answers once the computer is made, and the
@@ -2293,8 +2339,9 @@ and cloud automations send it with no computer. Routes:
   `[Cut to fit the size limit.]`), then the attachments. Settings that are over
   on their own refuse the start before a computer is made
   (`CLOUD_LAUNCH_TOO_BIG_MESSAGE`).
-- **Git credential** is checked from the vault or the GitHub App before the
-  computer is made (`git_credential_missing`, `github_app_not_installed`).
+- **Git access** is checked before creation. DAEX origins require an active
+  repository on the account. Private GitHub origins require vault or App
+  access (`git_credential_missing`, `github_app_not_installed`).
 - **Join**: the computer's env carries `ADE_LAUNCH_ID` and a one-time
   `ADE_LAUNCH_JOIN` code (HMAC under `CLOUD_LAUNCH_JOIN_KEY`, valid 30 minutes);
   `cloudBootLaunch.ts` calls `POST /cloud/launches/:id/join` and completes the
@@ -2314,7 +2361,7 @@ and cloud automations send it with no computer. Routes:
   app sent it for Claude's full access, and the chat started asking). A provider that needs a sign-in there
   reports `waiting_for_sign_in` (30 minutes on the computer, 45 on the server).
 - **The sign-in step's free way out**: on each read the server adds
-  `signIn.freeModel`, the model **Start with … instead** moves the chat to, and
+  `signIn.freeModel`, the model **Start with ... instead** moves the chat to, and
   the clients show its `label` as sent. It is the first DAEX Free Model while
   they reach the account, else OpenCode Zen's free model; none for a launch
   that continues a saved chat, a chat already on a free model, or when the
@@ -2352,7 +2399,7 @@ and cloud automations send it with no computer. Routes:
   its end stay, nothing is charged); only the sign-in stage done, or
   "running", "done" or "failed", ends it. A failed launch with a kept computer reads its
   error with "Your computer is still there with your work." added (the sign-in
-  timeout: "…Start the chat again to get a new sign-in page."), worded on the
+  timeout: "...Start the chat again to get a new sign-in page."), worded on the
   server's record, so every screen says the same. The stored error stays as
   it was for the sweeps. A launch the server says is cancelled, from any
   screen, ends as a cancel on the desktop too, never a failure with a Retry.
@@ -2436,14 +2483,14 @@ never a pin.
   `ade-cloud-deleted`, which nothing routes to); right-clicking its Work lane
   header opens a menu with **Open in Lanes** and **Delete lane**, and the next
   message makes a new computer (optional size chip) and continues the chat.
-  Lane links to a kept lane open its kept page (desktop: Settings › DAEX Cloud
+  Lane links to a kept lane open its kept page (desktop: Settings > DAEX Cloud
   with the row selected).
 - **Move this lane to** one of the person's computers (`components/laneMove/`,
-  iOS `LaneMoveSheet`): awake → a batch move, then the computer is deleted after
+  iOS `LaneMoveSheet`): awake -> a batch move, then the computer is deleted after
   the source proves nothing changed (`chat.crossMachineBatchSourceChanged`);
-  asleep with every lane saved → no wake: the destination deletes the computer
+  asleep with every lane saved -> no wake: the destination deletes the computer
   with `keepLane: { onlyIfSaved: true }` and restores from the backup and saved
-  copies (`keptLaneRestore.ts`); not saved → **Wake and move**; deleted → the
+  copies (`keptLaneRestore.ts`); not saved -> **Wake and move**; deleted -> the
   kept-lane restore. Actions `cloud.kept_lane_move_preview` / `kept_lane_move` /
   `kept_lane_move_status` go to the destination's pin. DAEX Cloud is never a
   destination.
@@ -2477,7 +2524,7 @@ never a pin.
   sends through the account queue (files and comments wait in the box), shows one
   slim job bar above the prompt (`CloudLaneChatStatus`), and Cancel works until
   the copy starts.
-- **An agent asks**: `daex cloud resize --request --size large --reason "…"`
+- **An agent asks**: `daex cloud resize --request --size large --reason "..."`
   (`cloud.tier_request`) posts a card; the person answers above the prompt box;
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,
   user-only), and the outcome is told to the agent (`tellRequestingChat`,
@@ -2507,7 +2554,7 @@ cloud computer). Each release builds, tests on a real computer and promotes the
 channel's image only on a pass (`.github/workflows/cloud-template.yml`,
 `infra/ade-cloud/promote-template.mjs`). `/home/node` is the billed disk; pinned
 agents are baked into `/opt/ade-tools`; others download into
-`/var/cache/ade/tools` (≈7 GB budget). See
+`/var/cache/ade/tools` (~7 GB budget). See
 [agent tools cache](../onboarding-and-settings/agent-tools-cache.md#cache-layout-on-disk).
 
 ## Updates
@@ -2528,13 +2575,13 @@ failures on a dedicated exponential backoff timer starting at 5 s (capped at
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as
 real use and stay awake after boot (`sleepWhenIdle: false`). Clients show
-"Updates itself when idle", "Updating…" (or "Updating and waking the computer…"),
+"Updates itself when idle", "Updating..." (or "Updating and waking the computer..."),
 or "Update failed" with Retry.
 
 ### The status menu
 
 The header menu (`CloudLaneComputerPanel.tsx`) reads one account call when it
-opens (`window.ade.cloud.computerStatus` → `GET /cloud/instances/:id/status`,
+opens (`window.ade.cloud.computerStatus` -> `GET /cloud/instances/:id/status`,
 `computerStatus.ts`), never on a timer, never waking. It combines the provider's
 signed status webhook (`POST /cloud/agent37/webhook`, `AGENT37_WEBHOOK_SECRET`,
 registered with `scripts/register-agent37-webhook.mjs`), the brain's activity
@@ -2575,7 +2622,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   clone, a move or copy, holds in `$ADE_HOME/cloud/holds/*.json`, active user
   interaction inside a live interactive stream (`workTools.noteWatching` with
   `tool` in `desktop`, `mac-desktop`, `windows-desktop`, `android`,
-  `app-control`, `browser` on localhost, or `ios` on a Mac — never `files`,
+  `app-control`, `browser` on localhost, or `ios` on a Mac - never `files`,
   `git`, `terminal`, or `side-chat`, and never passive hover/open panes; clients
   stop pinging after 150 s of no real interaction), remote work still running
   after 10 s (`cloudRemoteWorkHold.ts`), and a live terminal a chat watches
@@ -2673,7 +2720,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   (`cloud.idle_sleep_did_not_happen` when it lifts). Each end opens the relay
   link and counts as a wake (queued messages drain). Clients: a refused chat
   send goes to the account queue with the same `clientSendId`; a refused
-  launch shows "Waking …" on its card, waits up to 5 minutes for the wake (a
+  launch shows "Waking ..." on its card, waits up to 5 minutes for the wake (a
   Linux wake takes seconds; a Mac's stop and new start longer) and sends the
   same launch id again; its Cancel stops the wait; out of time it fails with
   a sentence and keeps Retry;
@@ -2695,7 +2742,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   asked (`knowsBox`).
 - **Saved rows give way to live rows** once the computer answers
   (`reconcileAgentChatSavedCopies` in `shared/chatHistoryMerge.ts`).
-- **Waking**: a send wakes it (15–30 s); the pane shows "Waking the computer…";
+- **Waking**: a send wakes it (15-30 s); the pane shows "Waking the computer...";
   `user_message.sentAt` keeps when Enter was pressed. Work tool panels
   (`CloudToolGate`) **never** auto-wake on tab click: they show the saved Git
   summary/changed files, saved terminal/CLI output, and saved backups with one
@@ -2712,14 +2759,14 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
 - **The @ menu reads the same asleep as awake.** The rest save asks each project
   for its mention rows but machines (`listMentionSnapshotRows`) and each lane's
   file and folder names (`listQuickOpenPaths`, ignored files left out), builds
-  one copy (`shared/cloudMentionSnapshot.ts`: ≤900 KB, ≤500 rows a kind) and
+  one copy (`shared/cloudMentionSnapshot.ts`: <=900 KB, <=500 rows a kind) and
   uploads it (`PUT /cloud/mentions/:machine`) when it changed and every read
   worked. Clients rank it with the computer's own rankers
   (`rankChatMentionMenu`, `rankQuickOpenPaths`); machines come live from the
   account. Desktop and DAEX Web read it through the account call
   `mentionSnapshot` (`cloudMentionSnapshotCache.ts`), the phone through
   `CloudAtRestStore.mentionSnapshot` with Swift rankers. A client downloads it
-  once per sleep (re-asks at most every 30 s; the first read waits ≤800 ms).
+  once per sleep (re-asks at most every 30 s; the first read waits <=800 ms).
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A
   deleted computer's chat lists no files.
@@ -2740,7 +2787,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   warning at 15%. At 80% used (or warning/urgent pressure) `cloudDiskGrow.ts`
   first prunes safe package/build caches (blocked during active setups/terminals)
   and, if still near full, grows the disk in 4 GB steps (one grow at a time;
-  at `exhausted` pressure ≤5% free, grows even while auto-resumable chats are
+  at `exhausted` pressure <=5% free, grows even while auto-resumable chats are
   active, freeing a 128 KB reserve on `ENOSPC` so state persistence never
   deadlocks).
 - **Linux cloud memory protection** (`infra/ade-cloud/template/ade-entrypoint.sh`):
@@ -2819,8 +2866,8 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   The steps live in memory: a restart may repeat the deepest one, once.
 - **Setup or early session work that fills the disk**: `ENOSPC` during setup grows
   the disk (at most four times per launch) and resumes setup after the restart; the
-  disk a repository needed during setup—or from an automatic `system` grow within 2
-  hours of computer creation (capped at 16 GB)—is remembered 90 days
+  disk a repository needed during setup-or from an automatic `system` grow within 2
+  hours of computer creation (capped at 16 GB)-is remembered 90 days
   (`cloud_repo_disks`).
 - **Memory** (no swap; out of memory restarts the computer): setup runs beside a
   guard that stops it below a tenth of memory (`laneSetupMemoryGuard.ts`); a
@@ -2828,7 +2875,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   twentieth, never the brain, and tells the chat named by that process's
   `ADE_CHAT_SESSION_ID` (`reportCloudMemoryKill`; agent CLIs in terminals get no
   notice).
-- **A launch that needs more memory** on the default size moves Small → Medium
+- **A launch that needs more memory** on the default size moves Small -> Medium
   once (`cloudSetupUpsize.ts`, `launchAutoSizeCheck`); remembered 90 days
   (`cloud_repo_sizes`). A picked size is never moved.
 - The image adds build tools, a `bwrap` wrapper for Codex's sandbox under gVisor,
@@ -2936,7 +2983,7 @@ Opening, browsing, focusing, reading chats, opening a project, tapping Hub/Activ
 | `apps/ade-cli/src/multiProjectRpcServer.ts` (`scheduledWakeTimesOf`) | Reading next scheduled wake time | **Fixed:** ignores disabled (`enabled === false`) and foreign-homed (`runsHere === false`) cron rules. Enabled local schedules kept (`agent_work`). |
 | `apps/ade-cli/src/services/power/cloudRestWake.ts` (`prWatchRestWakeAfterMs`, `outboxRestWakeAfterMs`) | Resting self-wake timers for PR watches & offline-laptop outbox | **Fixed:** both return `null` (rely on server-side ETag PR watches; no blind polling wakes). |
 | `apps/ade-cli/src/services/cloudChats/cloudRestSave.ts` (`eventWakeSubscriptions`) | Rest-save event-wake topic registration | **Fixed:** subscribes only for enabled local (`runsHere !== false`) Linear/webhook rules with `RoutineEventFilter[]` (linked Linear lanes alone no longer subscribe; `linear-account:` only when enabled local `linear.agent_*` exists). |
-| `apps/ade-cli/src/services/power/cloudKeepAwake.ts` | Idle sleep & keep-awake holds | **Fixed:** typing cap 20 min → 5 min; unsent schedule window 10 min; `noteWatching` restricted to `LIVE_INTERACTIVE_WATCH_TOOLS` (and `ios` only on `darwin`); `bots.call` excludes non-waking methods; `readBusy` failures capped at 3; `cloudRemoteUseKind` unified on `actionWakesCloudComputer`. |
+| `apps/ade-cli/src/services/power/cloudKeepAwake.ts` | Idle sleep & keep-awake holds | **Fixed:** typing cap 20 min -> 5 min; unsent schedule window 10 min; `noteWatching` restricted to `LIVE_INTERACTIVE_WATCH_TOOLS` (and `ios` only on `darwin`); `bots.call` excludes non-waking methods; `readBusy` failures capped at 3; `cloudRemoteUseKind` unified on `actionWakesCloudComputer`. |
 | `apps/ade-cli/src/cli.ts`, `cloudChatMessageQueue.ts`, `cloudComputerRest.ts` | `holdCloudWork` around empty drains, check-only push, cleanup saves | **Fixed:** supports `noteUse: false` / predicate so empty drains and read-only checks do not reset the idle clock. |
 | `apps/ade-cli/src/services/account/agentMachineBridge.ts`, `cliMachineTargeting.ts` | Cross-machine `deliverWake` & CLI `--machine` wake check | **Fixed:** `deliverWake` excludes `notice === "awaiting_user"`; `commandStartsComputer` fails closed on catch. Waking CLI sends/commands kept (`user_command`/`agent_work`). |
 | `apps/ade-cli/src/services/runtime/brainLoopWatchdogWorker.ts`, `brainLoopWatchdog.ts` | Post-sleep thaw watchdog false SIGKILL | **Fixed:** preserves full 90 s post-wake grace across early heartbeats, normalizes tick CPU by `cpuCount`, and lowers `sleepGapFloorMs` to detect shorter VM freezes. |
@@ -2961,7 +3008,7 @@ Opening, browsing, focusing, reading chats, opening a project, tapping Hub/Activ
 
 | Path (`file:line`) | Trigger | Status & rationale |
 |---|---|---|
-| `apps/desktop/src/renderer/components/terminals/cloudToolGate.tsx`, `apps/desktop/src/shared/adeCloud/accountCalls.ts` | Opening Files / Git / Terminal / Browser / Desktop / Emulators on sleeping cloud lane & `useStillWatching` | **Fixed:** removed auto-wake on tab click; renders saved Git summary + changed files (`accountCall: "gitSummary"` + `laneWork` + account-answered recent commits), filterable saved lane files (`mentionSnapshot`), saved terminal/CLI scrollback (`savedSessions`/`savedSession`), and lane backups + explicit Wake button; `useStillWatching` runs only for live interactive streams on real interaction events (`pointerdown`/`keydown`/`wheel`/`touchstart`/`input` — no hover) with a 150 s idle cutoff. |
+| `apps/desktop/src/renderer/components/terminals/cloudToolGate.tsx`, `apps/desktop/src/shared/adeCloud/accountCalls.ts` | Opening Files / Git / Terminal / Browser / Desktop / Emulators on sleeping cloud lane & `useStillWatching` | **Fixed:** removed auto-wake on tab click; renders saved Git summary + changed files (`accountCall: "gitSummary"` + `laneWork` + account-answered recent commits), filterable saved lane files (`mentionSnapshot`), saved terminal/CLI scrollback (`savedSessions`/`savedSession`), and lane backups + explicit Wake button; `useStillWatching` runs only for live interactive streams on real interaction events (`pointerdown`/`keydown`/`wheel`/`touchstart`/`input` - no hover) with a 150 s idle cutoff. |
 | `apps/desktop/src/renderer/lib/remoteWorkPins.ts` (`useRemoteWorkReach`) | Mounting a remote work view | **Fixed:** connects with `{ background: true }` so mounting never wakes. |
 | `apps/desktop/src/renderer/components/prs/LaneMentionChip.tsx` | Clicking a resting cloud lane mention chip | **Fixed:** navigates to `/lanes` without waking. |
 | `apps/desktop/src/renderer/state/cloudSavedChats.ts` | Pre-send `updateSession` / chat option toggles on resting cloud chats | **Fixed:** queues supported send settings (`modelId`, `presetId`, `reasoningEffort`, `fastMode`, `fastTier`, agent controls) with the next send and refuses unsupported options while resting instead of waking. |
@@ -2977,7 +3024,7 @@ Opening, browsing, focusing, reading chats, opening a project, tapping Hub/Activ
 
 | Path (`file:line`) | Trigger | Status & rationale |
 |---|---|---|
-| `apps/ios/ADE/Services/SyncService+Cloud.swift` (`CloudWakeReason`, `wakeCloudComputer`, `isCloudMachineResting`), `SyncService.swift` | Single wake chokepoint & resting-cloud scope | **Added guard:** every wake requires `CloudWakeReason`; `openRestingCloudProjectScope` serves sleeping projects even without `accountIdByCardId`; resting focused cloud machine skips 30–40 s reconnect heartbeats. |
+| `apps/ios/ADE/Services/SyncService+Cloud.swift` (`CloudWakeReason`, `wakeCloudComputer`, `isCloudMachineResting`), `SyncService.swift` | Single wake chokepoint & resting-cloud scope | **Added guard:** every wake requires `CloudWakeReason`; `openRestingCloudProjectScope` serves sleeping projects even without `accountIdByCardId`; resting focused cloud machine skips 30-40 s reconnect heartbeats. |
 | `apps/ios/ADE/Services/MachineFleet.swift` (`connect`, `wantedKeys`, `cloudServerChanged`) | Fleet connect & foreground reconcile/presence polling | **Fixed:** `connect(..., wake: false)` opt-in default; `wantedKeys` parks resting cloud boxes (stops dead relay dials, 30 s `/machines` polling, and fleet slot burn). |
 | `apps/ios/ADE/Services/SyncService.swift` (`switchFocusKeepingPrevious`, `openProject`, `openProjectAndWait`, `ensureAccountMachineForNavigation`) | Focus switch, project open, and link navigation | **Fixed:** `switchFocusKeepingPrevious` defaults `wakeReason = nil` (never wakes on focus/open); `ensureAccountMachineForNavigation` defaults `allowCloudWake = false` (no wake/prompt for sleeping cloud links; `ADEApp.swift` lock-screen Approve/Deny passes `allowCloudWake: true`). |
 | `apps/ios/ADE/Views/Hub/HubScreen.swift` (`openHubProject`, `onOpenFolder`, `openHubChat`) | Tapping Hub card, folder chip, or chat on sleeping cloud computer | **Fixed:** never falls through to `openFleetCopy` when `accountIdByCardId` is missing or focused machine left account; opens account or resting-cloud project scope instead. |
@@ -2985,7 +3032,7 @@ Opening, browsing, focusing, reading chats, opening a project, tapping Hub/Activ
 | `apps/ios/ADE/Services/SyncService+Bots.swift`, `Views/Bots/BotScreen.swift`, `BotSettingsScreen.swift`, `BotMemoryPage.swift` | Scout polling, archive/skill/prompt reads, Wake button | **Fixed:** `nonWakingBotCallMethods` never wake sleeping cloud scouts; `BotWakeLine` and `wakeForHeldMessage` call `wakeCloudComputer` explicitly; `BotMemoryPage.writable` gates on `home.live`. |
 | `apps/ios/ADE/Views/Activity/ActivityDrawerSheet.swift`, `App/DeepLinkRouter.swift`, `App/ContentView.swift`, `Views/Work/WorkSessionDestinationView.swift` | Tapping push notification, Activity row, or deep link for sleeping cloud chat/lane/PR | **Fixed:** opens saved copy / account resting scope / GitHub Direct PRs straight away with zero `MachineWakeCard` and zero wake. |
 | `apps/ios/ADE/Views/Components/StartOnPicker.swift`, `Views/Hub/ProjectLocationScreen.swift`, `Views/Settings/SettingsMachines.swift`, `WorkNewChatScreen.swift`, `WorkImportSessionScreen.swift` | Machine pickers & Settings saved hosts | **Fixed:** filters cloud computers out of `projectAddTargets`, `spareComputers`, and `savedReconnectHosts`; passes `wake: false` on lane-list reads. |
-| `apps/ios/ADE/Views/Work/LiveStageChrome.swift`, `SyncService+RemoteLanes.swift`, `AppControlLiveView.swift`, `AppleDeviceViewer.swift`, `AndroidDeviceViewer.swift`, `MacDesktopViewer.swift` | Live stream keep-awake (`workTools.noteWatching`) | **Fixed:** passes explicit `tool` name (`app-control`, `ios`, `android`, `mac-desktop`) and tightens touch idle cutoff from 180 s → 150 s. |
+| `apps/ios/ADE/Views/Work/LiveStageChrome.swift`, `SyncService+RemoteLanes.swift`, `AppControlLiveView.swift`, `AppleDeviceViewer.swift`, `AndroidDeviceViewer.swift`, `MacDesktopViewer.swift` | Live stream keep-awake (`workTools.noteWatching`) | **Fixed:** passes explicit `tool` name (`app-control`, `ios`, `android`, `mac-desktop`) and tightens touch idle cutoff from 180 s -> 150 s. |
 | `WorkCloudMachine.swift`, `WorkCloudAtRest.swift`, `CloudLaneAtRest.swift`, `LaneMoveBackend.swift`, `SyncService+CtoHome.swift`, `HubComposerDrawer.swift`, `SyncService+ChatLaunch.swift`, `SyncService+CloudLaneRoute.swift`, `AccountCloudLaunches.swift`, `CloudPaneSheet.swift` | Explicit Wake / Start / Send / Move / Resize / Clear caches / Free buttons | **Kept (`user_button` / `user_message`):** routed through `wakeCloudComputer` / typed `CloudWakeReason` with consistent `cloudNotePersonStart`. |
 
 ## Per-repo warm snapshots
@@ -3020,9 +3067,9 @@ migration `0106_cloud_repo_snapshots.sql`):
   compatible `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`,
   `base_template_version`, and `disk_gb <= maxDiskGb` (bumping disk transparently to
   `max(requestedDiskGb, snapshot.disk_gb)`). A snapshot's base `ade@N` must be at
-  least `max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)` — operators raise
+  least `max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)` - operators raise
   the `cloud_settings` key `snapshot_min_template_build` on a breaking VM/entrypoint
-  change to retire older snapshots without a Worker deploy — and within the
+  change to retire older snapshots without a Worker deploy - and within the
   channel's freshness ceiling of the active template (30 builds on Stable, 50 on
   Beta, which ships many builds a day). Snapshot-born computers store
   `base_template_version` (`ade@N`) in `cloud_computers.template_version` so idle
@@ -3034,7 +3081,7 @@ migration `0106_cloud_repo_snapshots.sql`):
   `node_modules/` intact, seed `node_modules` into the lane worktree, skip redundant
   JS installs when the lockfile SHA-256 matches, fall back to a clean clone on any
   inconsistency, and request a background refresh (`POST /cloud/snapshots/refresh`)
-  when lockfiles change or the snapshot is ≥20 commits behind.
+  when lockfiles change or the snapshot is >=20 commits behind.
 - **First-launch notice & CLI:** Cold eligible first launches surface
   `CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE` across desktop, web, and iOS (never shown on
   warm snapshot-born launches). Users can list or delete their own snapshots with

@@ -72,7 +72,12 @@ import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_C
 import { Z_LAYERS } from "../ui/zLayers";
 import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
 import { HOME_CLOUD_OPTION_ID, HomeCloudSlot, homeCloudGate, useHomeCloudRepoAccess, useHomeCloudTarget, type HomeMachineChoice } from "./homeCloudTarget";
-import { captureHomePromptSent } from "./homeAnalytics";
+import {
+  captureHomePromptFunnel,
+  captureHomePromptSent,
+  coarseHomeModelFamily,
+} from "./homeAnalytics";
+import type { HomePromptDestination } from "../../../shared/types/productAnalytics";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import { showToast } from "../app/toast/toastStore";
 import {
@@ -711,12 +716,36 @@ export default function HomeComposer({
       && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath)));
   const attachmentUnavailable = webMode && !selected ? "Pick a project to add files." : null;
 
+  const resolvePromptDestination = (): HomePromptDestination => {
+    if (personal) return "personal";
+    if (isNewProject) return newProjectLocalChosen ? "new_local" : "new_hosted";
+    if (projectOnGithub) return "existing_github";
+    if (projectOnDaex) return "existing_daex";
+    return "existing_local";
+  };
+
   const triggerSend = async () => {
     if (sendInFlightRef.current || locked) return;
     const text = draft;
     if (!text.trim() && attachments.length === 0) return;
+    const destination = resolvePromptDestination();
+    const checkoutMode = laneMode === "primary" ? "primary" : "new_lane";
+    const modelFamily = coarseHomeModelFamily(effectiveModelId, descriptor?.family ?? null);
+    captureHomePromptFunnel({
+      stage: "attempted",
+      destination,
+      checkoutMode,
+      modelFamily,
+    });
     // No destination yet: say what to pick, and keep the draft.
     if (!selected || (!personal && !isNewProject && !pick)) {
+      captureHomePromptFunnel({
+        stage: "blocked",
+        destination,
+        checkoutMode,
+        modelFamily,
+        reason: "no_destination",
+      });
       if (!selected) setSendHint(showChatWithoutProject ? `Pick a project or ${HOME_PROJECTLESS_CHAT_LABEL} first.` : "Pick a project first.");
       // DAEX Cloud says why above the box while it adds the project; a Run-on
       // choice that went away (its computer left) says nothing on its own.
@@ -762,11 +791,25 @@ export default function HomeComposer({
       });
       if (ok) {
         captureHomePromptSent(personal ? "personal" : effectiveIsCloudTarget ? "cloud" : pick ? pick.kind : "local");
+        captureHomePromptFunnel({
+          stage: "sent",
+          destination,
+          checkoutMode,
+          modelFamily,
+        });
         // Only a model that can run becomes a recent: an unauthenticated
         // default must never follow the account to the next device.
         if (submittedModelId && !modelChoice && modelRunnable(submittedModelId)) recordRecent(submittedModelId);
         setDraft("");
         setAttachments([]);
+      } else {
+        captureHomePromptFunnel({
+          stage: "blocked",
+          destination,
+          checkoutMode,
+          modelFamily,
+          reason: isNewProject ? "project_create_failed" : "other",
+        });
       }
     } finally {
       sendInFlightRef.current = false;
@@ -943,6 +986,41 @@ export default function HomeComposer({
     else if (action === "github" && githubCliOnly) navigate(settingsRouteFor("integrations.github"));
     else runAdeCloudTrayAction(action, navigate, "home_composer");
   };
+
+  const blockedReasonKind = cloudGate?.blocked
+    ? "cloud_gate"
+    : effectiveCloudNotice?.tone === "blocked"
+      ? "account_notice"
+      : null;
+  const promptDestination: HomePromptDestination = personal
+    ? "personal"
+    : isNewProject
+      ? (newProjectLocalChosen ? "new_local" : "new_hosted")
+      : projectOnGithub
+        ? "existing_github"
+        : projectOnDaex
+          ? "existing_daex"
+          : "existing_local";
+  const promptCheckoutMode = laneMode === "primary" ? "primary" : "new_lane";
+  const promptModelFamily = coarseHomeModelFamily(effectiveModelId, descriptor?.family ?? null);
+  const blockedReportedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const hasDraft = draft.trim().length > 0 || attachments.length > 0;
+    if (!hasDraft || !blockedReasonKind) {
+      blockedReportedRef.current = null;
+      return;
+    }
+    const key = `${promptDestination}:${promptCheckoutMode}:${blockedReasonKind}`;
+    if (blockedReportedRef.current === key) return;
+    blockedReportedRef.current = key;
+    captureHomePromptFunnel({
+      stage: "blocked",
+      destination: promptDestination,
+      checkoutMode: promptCheckoutMode,
+      modelFamily: promptModelFamily,
+      reason: blockedReasonKind,
+    });
+  }, [attachments.length, blockedReasonKind, draft, promptCheckoutMode, promptDestination, promptModelFamily]);
 
   return (
     <ChatChromeTintContext.Provider value={chatChromeTint}>

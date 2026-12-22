@@ -11,6 +11,8 @@ import { accountProjectOriginUrl, type AccountProjectView } from "../../../share
 import { parseCodeHostRemote, canonicalCloneUrl } from "../../../shared/codeHost";
 import type { CloneProjectInput, CloneProjectResult } from "../../../shared/types";
 import type { CopyPlan, CopyRequest, CopyStatus, EnsureCopyRequest } from "../../../shared/projectCopyPlan";
+import type { ProductAnalyticsSurface, ProjectCopyOutcome } from "../../../shared/types/productAnalytics";
+import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
 
 export interface ProjectCopyRegistry {
   readonly path: string;
@@ -126,8 +128,26 @@ export function createProjectCopyService(
   user: () => string | null,
   clone: Clone,
   readAccountProjects: ReadAccountProjectsFn = readCachedAccountProjects,
+  analytics?: FeatureAnalytics | null,
+  analyticsSurface: ProductAnalyticsSurface = "api",
 ) {
-  const home = path.dirname(registry.path);
+  const captureCopyOutcome = (outcome: ProjectCopyOutcome, durationMs: number): void => {
+    analytics?.captureInternal({
+      event: "ade_feature_used",
+      surface: analyticsSurface,
+      dedupeKey: `project_copy:${outcome}:${Math.floor(Date.now() / 60_000)}`,
+      minimumIntervalMs: 5_000,
+      properties: {
+        feature: "projects",
+        action: "project_copy",
+        outcome,
+        duration_ms: Math.max(0, Math.round(durationMs)),
+      },
+    });
+  };
+  const home = typeof registry.path === "string" && registry.path.length > 0
+    ? path.dirname(registry.path)
+    : path.join(os.homedir(), ".ade");
   function source(request: CopyRequest) {
     const owner = user();
     const id = request.source && "accountProjectId" in request.source ? request.source.accountProjectId : request.accountProjectId;
@@ -227,6 +247,7 @@ export function createProjectCopyService(
     running.set(plan.key, job);
     requests.set(token, job);
     jobs.set(job.state.jobId, job);
+    const startedAt = Date.now();
     job.done = (async () => {
       let result: CloneProjectResult = { rootPath: root };
       if (plan.placement === "clone") {
@@ -252,9 +273,18 @@ export function createProjectCopyService(
       check();
       const record = registry.add(root, { catalogVisibility: "recent", registrationSource: "desktop" });
       update("ready", { result: { ...result, projectId: record.projectId, displayName: record.displayName } });
+      const outcome: ProjectCopyOutcome = plan.placement === "registered"
+        ? "registered"
+        : plan.placement === "clone"
+          ? "clone"
+          : "found";
+      captureCopyOutcome(outcome, Date.now() - startedAt);
     })().catch((error) => {
       job.error = error;
-      if (job.state.stage !== "cancelled") update("failed", { reason: "Couldn't copy the project. Check access, disk space and the destination." });
+      if (job.state.stage !== "cancelled") {
+        update("failed", { reason: "Couldn't copy the project. Check access, disk space and the destination." });
+        captureCopyOutcome("failed", Date.now() - startedAt);
+      }
     }).finally(() => {
       running.delete(plan.key);
       setTimeout(() => {

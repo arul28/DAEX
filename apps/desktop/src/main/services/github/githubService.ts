@@ -708,7 +708,7 @@ export function createGithubService({
   getAccountUserId?: () => string | null;
   getAccountDirectoryBaseUrl?: (() => string | null | undefined) | null;
   getMachineKey?: (() => string | null | undefined) | null;
-  resolveAccountProjectId?: (() => Promise<string | null> | string | null) | null;
+  resolveAccountProjectId?: ((daexSlug?: string | null) => Promise<string | null> | string | null) | null;
   onPublishedToGithub?: ((result: PublishProjectResult) => void) | null;
   productAnalyticsService?: GithubAuthTelemetryCapture | null;
 }) {
@@ -3080,24 +3080,14 @@ export function createGithubService({
         throw err;
       }
 
+      const daexSlug = parsedOrigin?.kind === "daex" ? parsedOrigin.stableId : null;
       const accountProjectId = isDaexOrigin
-        ? ((await Promise.resolve(resolveAccountProjectId?.()).catch(() => null))?.trim() || null)
+        ? ((await Promise.resolve(resolveAccountProjectId?.(daexSlug)).catch(() => null))?.trim() || null)
         : null;
 
       if (isDaexOrigin) {
-        // Step 0: Preflight checks + register move on account directory.
+        // Step 0: Preflight checks before creating the GitHub repository.
         await runDaexPublishPreflight(args.isPrivate);
-        if (accountProjectId) {
-          await callAccountPublishEndpoint(accountProjectId, "start", {
-            targetOwner: targetOwner ?? "",
-            targetName: args.name,
-            targetPrivate: args.isPrivate,
-          }).catch((err: unknown) => {
-            logger.warn("github.publish.account_start_failed", {
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
-        }
       }
 
       // Step 1: Create empty target GitHub repository (reusing empty matching-visibility repo on 422).
@@ -3166,7 +3156,7 @@ export function createGithubService({
       if (isDaexOrigin) {
         // 6-step alias-preserving DAEX -> GitHub graduation.
         const tempRemote = "daex-publish-target";
-        let frozen = false;
+        let moveId: string | null = null;
         let switched = false;
         const removeTempRemote = async (): Promise<void> => {
           await runGit(["remote", "remove", tempRemote], { cwd: projectRoot, timeoutMs: 8_000 }).catch(() => undefined);
@@ -3200,13 +3190,27 @@ export function createGithubService({
         };
 
         try {
+          // Step 1b: Start the publish move on account-directory with the verified GitHub owner/name.
+          if (accountProjectId) {
+            const startRes = await callAccountPublishEndpoint(accountProjectId, "start", {
+              targetOwner: created.owner,
+              targetName: created.name,
+              targetPrivate: created.isPrivate,
+            });
+            moveId = typeof startRes?.moveId === "string" && startRes.moveId.trim()
+              ? startRes.moveId.trim()
+              : null;
+            if (!moveId) {
+              throw new Error("Account publish/start did not return a move id.");
+            }
+          }
+
           // Step 2: Bulk copy all local branches & tags.
           await pushBranchesAndTags();
 
           // Step 3: Freeze DAEX repo so no other computer writes concurrently.
-          if (accountProjectId) {
-            await callAccountPublishEndpoint(accountProjectId, "freeze", {});
-            frozen = true;
+          if (accountProjectId && moveId) {
+            await callAccountPublishEndpoint(accountProjectId, "freeze", { moveId });
           }
 
           // Step 4: Fetch latest from DAEX origin, push delta refs, and verify every SHA matches GitHub.
@@ -3248,8 +3252,9 @@ export function createGithubService({
           }
 
           // Step 5: Atomic switch on the same `ap_...` account project row (preserves pinned DAEX alias).
-          if (accountProjectId) {
+          if (accountProjectId && moveId) {
             await callAccountPublishEndpoint(accountProjectId, "switch", {
+              moveId,
               targetGithubRepoId: created.repoId,
               owner: created.owner,
               name: created.name,
@@ -3274,8 +3279,9 @@ export function createGithubService({
 
           await invalidateRepoTransportCache(projectRoot).catch(() => undefined);
 
-          if (accountProjectId) {
+          if (accountProjectId && moveId) {
             await callAccountPublishEndpoint(accountProjectId, "confirm-computer", {
+              moveId,
               machineKey: getMachineKey?.()?.trim() || undefined,
             }).catch((err: unknown) => {
               logger.warn("github.publish.confirm_computer_failed", {
@@ -3285,8 +3291,8 @@ export function createGithubService({
           }
         } catch (err) {
           await removeTempRemote();
-          if (frozen && !switched && accountProjectId) {
-            await callAccountPublishEndpoint(accountProjectId, "abort", {}).catch(() => undefined);
+          if (moveId && !switched && accountProjectId) {
+            await callAccountPublishEndpoint(accountProjectId, "abort", { moveId }).catch(() => undefined);
           }
           throw err;
         }

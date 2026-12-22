@@ -6666,6 +6666,13 @@ app.whenReady().then(async () => {
       getAccountUserId: () => accountAuthService.getStatus().userId,
       // The account's GitHub App sign-in (`account_app`), served by the account directory.
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      resolveAccountProjectId: (daexSlug) => {
+        const uid = accountAuthService.getStatus().userId;
+        return daexSlug && uid
+          ? resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, uid, daexSlug)
+          : null;
+      },
+      getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? null,
       // A repaired or removed App credential ends the relay's auth-pending
       // cooldown at once. Wired here rather than inside either service: the
       // ingress loop must stay free of GitHub internals, and only this owner
@@ -9312,6 +9319,13 @@ app.whenReady().then(async () => {
         getSignedInAccountAccessToken(dormantAccountAuthService, options),
       getAccountUserId: () => dormantAccountAuthService.getStatus().userId,
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      resolveAccountProjectId: (daexSlug) => {
+        const uid = dormantAccountAuthService.getStatus().userId;
+        return daexSlug && uid
+          ? resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, uid, daexSlug)
+          : null;
+      },
+      getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? null,
       productAnalyticsService,
     });
     const dormantProjectScaffoldService = createProjectScaffoldService({
