@@ -61,6 +61,7 @@ export function useLiveSurfaceWatch({
       watch.timer = null;
     }
     setWatchingSurface(false);
+    setLookingAtSurface(false);
     if (wasActive && notifyModel) {
       const conn = connectionRef.current;
       if (conn && !conn.closed && conn.media?.kind === "daex") {
@@ -239,7 +240,9 @@ export function useLiveSurfaceWatch({
         scheduleNext();
       }
     } finally {
-      setLookingAtSurface(false);
+      if (watch.seq === seq) {
+        setLookingAtSurface(false);
+      }
     }
   }, [connectionRef, lookingAtSurface, mutedRef, onActivity, stopLiveWatch]);
 
