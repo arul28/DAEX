@@ -408,6 +408,12 @@ struct PrDetailView: View {
     let files = snapshot?.files ?? []
     let additions = filesPopulated ? files.reduce(0) { $0 + $1.additions } : (githubItem?.additions ?? 0)
     let deletions = filesPopulated ? files.reduce(0) { $0 + $1.deletions } : (githubItem?.deletions ?? 0)
+    // The address is known before the PR loads, so "Open in GitHub" works for
+    // one that does not load.
+    let route = prGitHubCoordinates(fromRouteId: prId)
+    let routeUrl = route.flatMap {
+      prGitHubUrl(repoOwner: $0.repoOwner, repoName: $0.repoName, githubPrNumber: $0.githubPrNumber)
+    }
     return PullRequestListItem(
       id: prId,
       laneId: "",
@@ -416,7 +422,7 @@ struct PrDetailView: View {
       repoOwner: githubItem?.repoOwner ?? requestedRepoOwner ?? "",
       repoName: githubItem?.repoName ?? requestedRepoName ?? "",
       githubPrNumber: githubItem?.githubPrNumber ?? routedPrNumber ?? 0,
-      githubUrl: githubItem?.githubUrl ?? "",
+      githubUrl: githubItem?.githubUrl ?? routeUrl?.absoluteString ?? "",
       title: githubItem?.title ?? detail?.title ?? routedPrNumber.map { "Pull request #\($0)" } ?? "Pull request",
       state:
         detail?.isDraft == true || githubItem?.isDraft == true
@@ -1984,7 +1990,7 @@ struct PrDetailView: View {
     if isAwaitingInitialPrDetail { return .loading }
     if isPrDetailUnavailable {
       return .unavailable(isLive
-        ? "\(Brand.name) could not find \(unavailablePrLabel). Refresh the PR list and try again."
+        ? "\(Brand.name) could not load \(unavailablePrLabel)."
         : "Reconnect to your computer to load \(unavailablePrLabel).")
     }
     return .ready
@@ -2807,6 +2813,13 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
           case .unavailable(let message):
             ADEFlatInlineNotice(message: message, retry: actions.retry)
               .adeFlatRow(separator: .hidden)
+            if model.canOpenGitHub {
+              Button(action: actions.openGitHub) {
+                Label("Open on GitHub", systemImage: "arrow.up.right.square")
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .adeFlatRow(separator: .hidden)
+            }
           case .ready:
             ForEach(model.notices) { notice in
               Group {

@@ -11088,6 +11088,7 @@ function createBuiltInBrowserWindowService(args: {
     return observation;
   };
 
+  /** Puts the saved tabs back. Resolves when they exist; their pages load after that. */
   const restorePersistedTabs = async (): Promise<void> => {
     if (disposed) return;
     const restored = args.restoredState;
@@ -11155,22 +11156,25 @@ function createBuiltInBrowserWindowService(args: {
       sleepingTabCount,
       droppedAgentTabCount: restored.tabs.length - saved.length,
     });
-    const results = await Promise.allSettled(eagerTabs.map(({ tab, url }) => {
+    // Not awaited: the saved tabs are in place, so a new tab, a link and the
+    // pane's bounds do not wait for a slow page to load.
+    void Promise.allSettled(eagerTabs.map(({ tab, url }) => {
       if (!visible && !needsParkedSurface(tab.id)) {
         setTabBackgroundThrottling(tab, detachedTabMayThrottle(tab));
       }
       return loadUrlSafely(tab.webContents, url);
-    }));
-    restoringTabs = false;
-    if (disposed) return;
-    logger()?.info("built_in_browser.tabs_restore_completed", {
-      collectionKey: args.collection.key,
-      tabCount: restoredTabs.length,
-      eagerTabCount: eagerTabs.length,
-      sleepingTabCount,
-      failedCount: results.filter((result) => result.status === "rejected").length,
+    })).then((results) => {
+      restoringTabs = false;
+      if (disposed) return;
+      logger()?.info("built_in_browser.tabs_restore_completed", {
+        collectionKey: args.collection.key,
+        tabCount: restoredTabs.length,
+        eagerTabCount: eagerTabs.length,
+        sleepingTabCount,
+        failedCount: results.filter((result) => result.status === "rejected").length,
+      });
+      emitStatus();
     });
-    emitStatus();
   };
 
   /**

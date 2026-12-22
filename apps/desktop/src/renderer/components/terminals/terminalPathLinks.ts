@@ -161,7 +161,7 @@ type LogicalLine = {
 };
 
 /** The row under the pointer plus the rows it wraps onto, as one string. */
-function readLogicalLine(term: Terminal, lineIndex: number): LogicalLine | null {
+export function readLogicalLine(term: Terminal, lineIndex: number): LogicalLine | null {
   const buffer = term.buffer.active;
   let first = lineIndex;
   while (first > 0 && lineIndex - first < MAX_WRAPPED_ROWS && buffer.getLine(first)?.isWrapped) first -= 1;
@@ -184,7 +184,7 @@ function readLogicalLine(term: Terminal, lineIndex: number): LogicalLine | null 
  * `translateToString` produced the string from. `lastColumn` is the cell's
  * right edge, for the end of a link on a double-width character.
  */
-function cellForOffset(term: Terminal, line: LogicalLine, offset: number): { x: number; y: number; lastColumn: number } {
+export function cellForOffset(term: Terminal, line: LogicalLine, offset: number): { x: number; y: number; lastColumn: number } {
   let row = line.rows[0]!;
   for (const candidate of line.rows) {
     if (candidate.offset > offset) break;
@@ -207,6 +207,8 @@ function cellForOffset(term: Terminal, line: LogicalLine, offset: number): { x: 
   return { x: fallback, y: row.y + 1, lastColumn: fallback };
 }
 
+export type TerminalWebLinkOpener = (url: string, event: MouseEvent) => void;
+
 export type TerminalPathLinkContext = {
   runtimePin: OpenProjectBinding | null;
   /** Set from the session on the first hover. */
@@ -215,6 +217,8 @@ export type TerminalPathLinkContext = {
   cwd: string | null;
   openWorkspacePath: ChatWorkspacePathOpener | null;
   ensureLaneId: (() => Promise<string | null>) | null;
+  /** Opens a web link; null outside the router, where a link takes the plain route. */
+  openWebLink: TerminalWebLinkOpener | null;
 };
 
 type ProbeResult = { openable: boolean; path: string };

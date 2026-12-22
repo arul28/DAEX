@@ -1,0 +1,244 @@
+import Combine
+import SwiftUI
+import UIKit
+
+// A GitHub pull request or issue link, opened in the app.
+//
+// The page shows in a sheet above whatever is on screen, so the reader keeps
+// their place in the thread. It loads by its GitHub address: it does not need a
+// row in this phone's lists. When nothing here can read it (no computer, no
+// GitHub sign-in), the tap opens GitHub.
+
+struct WorkGitHubLink: Equatable {
+  enum Kind { case pullRequest, issue }
+
+  let kind: Kind
+  let owner: String
+  let name: String
+  let number: Int
+  let url: URL
+
+  init?(_ url: URL) {
+    let address = url.absoluteString
+    if let pull = prGitHubCoordinates(fromUrl: address) {
+      (kind, owner, name, number) = (.pullRequest, pull.repoOwner, pull.repoName, pull.githubPrNumber)
+    } else if let issue = gitHubIssueCoordinates(fromUrl: address) {
+      (kind, owner, name, number) = (.issue, issue.repoOwner, issue.repoName, issue.number)
+    } else {
+      return nil
+    }
+    self.url = url
+  }
+
+  var label: String { "\(owner)/\(name) #\(number)" }
+
+  /// `/pull/12/files` and `/pull/12/checks` name a tab.
+  var pullRequestTab: PrDetailTab {
+    switch url.pathComponents.dropFirst(5).first {
+    case "files", "changes": return .files
+    case "checks": return .checks
+    default: return .overview
+    }
+  }
+}
+
+/// What reads a link's page on this phone.
+private enum WorkGitHubLinkReader {
+  /// The connected computer: the full pull request page, or the issue page.
+  case computer
+  /// This phone's own GitHub sign-in: the pull request page, to read.
+  case account(GitHubDirectRepoRef)
+}
+
+@MainActor
+private func workGitHubLinkReader(_ link: WorkGitHubLink, sync: SyncService) async -> WorkGitHubLinkReader? {
+  let action = link.kind == .pullRequest ? "prs.getMobileGithubDetail" : "github.getIssue"
+  if sync.connectionState == .connected, sync.projectHostIsLive, sync.activeProjectId != nil,
+     sync.supportsRemoteAction(action) {
+    return .computer
+  }
+  guard link.kind == .pullRequest, AccountService.shared.isSignedIn,
+        let repo = GitHubDirectRepoRef(owner: link.owner, name: link.name) else { return nil }
+  let github = GitHubAccountConnection.shared
+  if github.state == .unknown { await github.refreshStatus() }
+  return github.state.isConnected ? .account(repo) : nil
+}
+
+/// Opens a GitHub pull request or issue in the app. False for every other
+/// address: the caller opens it its usual way.
+@MainActor
+func workOpenGitHubLink(_ url: URL) -> Bool {
+  guard let link = WorkGitHubLink(url), let sync = SyncService.shared else { return false }
+  Task { @MainActor in
+    if let reader = await workGitHubLinkReader(link, sync: sync),
+       await WorkGitHubLinkController.present(link, reader: reader, sync: sync) { return }
+    _ = await UIApplication.shared.open(url)
+  }
+  return true
+}
+
+/// The sheet's own controller, presented above the front-most one: a link can
+/// be in a chat, in a sheet over a chat, or in a UIKit terminal.
+private final class WorkGitHubLinkController: UIHostingController<AnyView> {
+  private var departures: AnyCancellable?
+
+  /// False when no controller could take the sheet.
+  static func present(_ link: WorkGitHubLink, reader: WorkGitHubLinkReader, sync: SyncService) async -> Bool {
+    // A long-press menu still closes when its action runs, and would take a
+    // sheet on it along. Wait for it, for one second at most.
+    for _ in 0..<20 {
+      if let front = frontMost() {
+        let sheet = WorkGitHubLinkController(rootView: AnyView(
+          WorkGitHubLinkSheet(link: link, reader: reader)
+            .environmentObject(sync)
+            .tint(ADEColor.accent)
+        ))
+        // The app's own light or dark choice is on the presenter, not the window.
+        sheet.overrideUserInterfaceStyle = front.traitCollection.userInterfaceStyle
+        sheet.departures = workNavigationRequests(sync).sink { [weak sheet] in
+          sheet?.presentingViewController?.dismiss(animated: true)
+        }
+        front.present(sheet, animated: true)
+        return true
+      }
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    return false
+  }
+
+  /// Nil while a controller appears, goes away, or is a menu.
+  private static func frontMost() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    guard var front = scene?.keyWindow?.rootViewController else { return nil }
+    while let next = front.presentedViewController { front = next }
+    let isMenu = String(describing: type(of: front)).contains("ContextMenu")
+    return isMenu || front.isBeingPresented || front.isBeingDismissed ? nil : front
+  }
+}
+
+/// Fires when something moves the app to another place ("Open lane" in the
+/// sheet, a notification tap): the sheet then goes, so that place shows.
+@MainActor
+private func workNavigationRequests(_ sync: SyncService) -> AnyPublisher<Void, Never> {
+  func asked<Request>(_ request: Published<Request?>.Publisher) -> AnyPublisher<Void, Never> {
+    request.dropFirst().filter { $0 != nil }.map { _ in () }.eraseToAnyPublisher()
+  }
+  return Publishers.MergeMany([
+    asked(sync.$requestedLaneNavigation),
+    asked(sync.$requestedWorkLaneNavigation),
+    asked(sync.$requestedWorkSessionNavigation),
+    asked(sync.$requestedFilesNavigation),
+    asked(sync.$requestedPrNavigation),
+    asked(sync.$requestedLinearIssueNavigation),
+  ]).eraseToAnyPublisher()
+}
+
+private struct WorkGitHubLinkSheet: View {
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @Environment(\.dismiss) private var dismiss
+  let link: WorkGitHubLink
+  let reader: WorkGitHubLinkReader
+  /// GitHub gives a pull request's address under `/issues/` too.
+  @State private var issueIsPullRequest = false
+  @State private var lanes: [LaneSummary] = []
+
+  var body: some View {
+    NavigationStack {
+      page
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button("Done") { dismiss() }
+          }
+        }
+    }
+  }
+
+  @ViewBuilder
+  private var page: some View {
+    switch reader {
+    case .account(let repo):
+      PrDirectDetailScreen(repo: repo, number: link.number, initialPull: nil, computerName: nil)
+        .toolbar { WorkOpenOnGitHubItem(url: link.url) }
+    case .computer where link.kind == .pullRequest || issueIsPullRequest:
+      PrDetailView(
+        prId: prSyntheticGitHubId(repoOwner: link.owner, repoName: link.name, githubPrNumber: link.number),
+        transitionNamespace: nil,
+        requestedRepoOwner: link.owner,
+        requestedRepoName: link.name,
+        availableLanes: lanes,
+        initialTab: link.pullRequestTab
+      )
+      .task { lanes = (try? await syncPublishes.service.fetchLanes()) ?? [] }
+    case .computer:
+      WorkGitHubIssueLinkScreen(link: link, sync: syncPublishes.service) { issueIsPullRequest = true }
+    }
+  }
+}
+
+/// One issue, read by its address and then shown as the Issues pane shows it.
+private struct WorkGitHubIssueLinkScreen: View {
+  let link: WorkGitHubLink
+  let sync: SyncService
+  let onPullRequest: () -> Void
+  @StateObject private var store: GitHubIssuesPaneStore
+  @State private var issue: GitHubIssueRow?
+  @State private var failed = false
+
+  init(link: WorkGitHubLink, sync: SyncService, onPullRequest: @escaping () -> Void) {
+    self.link = link
+    self.sync = sync
+    self.onPullRequest = onPullRequest
+    _store = StateObject(wrappedValue: GitHubIssuesPaneStore(sync: sync, repo: GitHubRepoRefDTO(owner: link.owner, name: link.name)))
+  }
+
+  var body: some View {
+    if let issue, let repo = store.repo {
+      GitHubIssueDetailScreen(repo: repo, initial: issue, store: store, initialIsFresh: true)
+        .task { await store.refreshWriteAccess() }
+    } else {
+      Group {
+        if failed {
+          ADEEmptyStateView(
+            symbol: "exclamationmark.triangle",
+            title: "Couldn’t load this issue",
+            message: "\(Brand.name) could not read \(link.label) from GitHub.",
+            centered: true
+          ) {
+            Button("Try again") { failed = false }
+              .buttonStyle(ADEKitButtonStyle(tone: .accent))
+            Link("Open on GitHub", destination: link.url)
+              .buttonStyle(ADEKitButtonStyle())
+          }
+        } else {
+          ProgressView()
+            .task { await load() }
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .adeAtmosphericBackground(.sheet)
+      .navigationTitle("#\(link.number)")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar { WorkOpenOnGitHubItem(url: link.url) }
+    }
+  }
+
+  private func load() async {
+    do {
+      let row = try await sync.fetchGitHubIssue(GitHubRepoRefDTO(owner: link.owner, name: link.name), number: link.number)
+      if row.isPullRequest { onPullRequest() } else { issue = row }
+    } catch {
+      if !Task.isCancelled { failed = true }
+    }
+  }
+}
+
+private struct WorkOpenOnGitHubItem: ToolbarContent {
+  let url: URL
+
+  var body: some ToolbarContent {
+    ToolbarItem(placement: .topBarTrailing) {
+      Link(destination: url) { Label("Open on GitHub", systemImage: "arrow.up.right.square") }
+    }
+  }
+}

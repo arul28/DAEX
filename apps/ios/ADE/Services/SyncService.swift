@@ -4642,6 +4642,9 @@ struct PrNavigationRequest: Equatable, Identifiable {
   /// Set when an owned link already opened the PR's project, so a miss can
   /// name it: "That pull request isn't in <project> any more."
   var projectName: String? = nil
+  /// The PR's GitHub address, when the sender knows it. A `prId` can be a row
+  /// on another computer, which this phone never lists.
+  var githubUrl: String? = nil
 
   init(
     prId: String,
@@ -4650,9 +4653,11 @@ struct PrNavigationRequest: Equatable, Identifiable {
     detailTab: PrDetailTab? = nil,
     accountMachineKey: String? = nil,
     attentionItemId: String? = nil,
-    eventId: String? = nil
+    eventId: String? = nil,
+    githubUrl: String? = nil
   ) {
     self.id = UUID().uuidString
+    self.githubUrl = githubUrl
     self.target = .detail(prId: prId, prNumber: prNumber, laneId: laneId)
     self.detailTab = detailTab
     self.accountMachineKey = accountMachineKey
@@ -4667,9 +4672,11 @@ struct PrNavigationRequest: Equatable, Identifiable {
     detailTab: PrDetailTab? = nil,
     accountMachineKey: String? = nil,
     attentionItemId: String? = nil,
-    eventId: String? = nil
+    eventId: String? = nil,
+    githubUrl: String? = nil
   ) {
     self.id = UUID().uuidString
+    self.githubUrl = githubUrl
     self.target = .githubNumber(prNumber, repoOwner: repoOwner, repoName: repoName)
     self.detailTab = detailTab
     self.accountMachineKey = accountMachineKey

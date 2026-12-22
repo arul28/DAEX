@@ -4,8 +4,12 @@ import type { OpenProjectBinding, ProjectInfo } from "../../shared/types";
 import type { QuickPromptOpenInMain } from "../../shared/quickPrompt";
 import {
   ADE_NAVIGATE_TARGET_EVENT,
+  ADE_OPEN_BUILT_IN_BROWSER_EVENT,
   ADE_OPEN_DEEPLINK_EVENT,
+  canOpenUrlOnThisMachine,
+  openExternalUrl,
   type NavigateTargetDetail,
+  type OpenBuiltInBrowserDetail,
   type OpenDeeplinkDetail,
 } from "../lib/openExternal";
 import { displayZoomToLevel, getStoredZoomLevel, zoomFactorForDisplay } from "../lib/zoom";
@@ -85,11 +89,20 @@ export function RouteForwarder({ ownPath, projectKey, open }: {
       const url = (event as CustomEvent<OpenDeeplinkDetail>).detail?.url;
       if (url) void open({ kind: "deeplink", url, projectKey });
     };
+    // This window has no browser pane, so a tab made here is never on screen.
+    const onOpenBrowser = (rawEvent: Event) => {
+      const event = rawEvent as CustomEvent<OpenBuiltInBrowserDetail>;
+      if (event.defaultPrevented || !canOpenUrlOnThisMachine(event.detail?.url, event.detail)) return;
+      event.preventDefault();
+      openExternalUrl(event.detail.url);
+    };
     window.addEventListener(ADE_NAVIGATE_TARGET_EVENT, onNavigateTarget);
     window.addEventListener(ADE_OPEN_DEEPLINK_EVENT, onOpenDeeplink);
+    window.addEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, onOpenBrowser);
     return () => {
       window.removeEventListener(ADE_NAVIGATE_TARGET_EVENT, onNavigateTarget);
       window.removeEventListener(ADE_OPEN_DEEPLINK_EVENT, onOpenDeeplink);
+      window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, onOpenBrowser);
     };
   }, [open, projectKey]);
   return null;

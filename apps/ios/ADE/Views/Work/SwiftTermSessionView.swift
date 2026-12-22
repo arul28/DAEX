@@ -825,7 +825,7 @@ extension TerminalSessionController: TerminalViewDelegate {
   nonisolated func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
     guard let url = URL(string: link), url.scheme?.lowercased().hasPrefix("http") == true else { return }
     MainActor.assumeIsolated {
-      UIApplication.shared.open(url)
+      if !workOpenGitHubLink(url) { UIApplication.shared.open(url) }
     }
   }
 

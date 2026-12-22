@@ -459,6 +459,12 @@ chained and the thread jumped. Preserve all of these:
   virtualized window for that commit is computed from the anchor's model
   position (`windowScrollTop`) so the row is mounted. Keep `overflow-anchor:
   none`; the list owns anchoring.
+- **A new column width is a list change too.** The tools pane narrows the column,
+  and every unmeasured row above the reader gets a new estimate at the same
+  `scrollTop`. The list anchor runs for that commit with the old estimates
+  (`replacedEstimates`), and `holdReaderThroughReflowRef` keeps the reader
+  anchor in place on each width change from the content ResizeObserver. A press
+  makes the pressed link the anchor.
 - **Restore holds, then releases paging.** Scroll memory saves the DOM row,
   offset, and distance from the bottom; the restore re-applies each frame until
   two stable frames, is cancelled by wheel/touch/pointerdown/scroll keys, and

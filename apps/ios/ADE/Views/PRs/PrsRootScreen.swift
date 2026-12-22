@@ -1051,10 +1051,22 @@ struct PRsTabView: View, Equatable {
 
     // Keep the pasted coordinates even when a lane already tracks this PR.
     // Detail checks the local row and GitHub's response against this route.
+    openGitHubRoute(owner: owner, name: name, number: number, initialTab: .overview)
+  }
+
+  private func openGitHubRoute(owner: String, name: String, number: Int, initialTab: PrDetailTab) {
     let route = prSyntheticGitHubId(repoOwner: owner, repoName: name, githubPrNumber: number)
     prDetailRouteScopes[route] = PrDetailRouteScope(repoOwner: owner, repoName: name)
-    prDetailInitialTabs[route] = .overview
+    prDetailInitialTabs[route] = initialTab
     openPrDetail(route)
+  }
+
+  /// The repository a request with only a number means.
+  private var projectRepo: PrDetailRouteScope? {
+    let project = syncService.activeProject
+    return PrDetailRouteScope(repoOwner: project?.repoOwner, repoName: project?.repoName)
+      ?? PrDetailRouteScope(repoOwner: githubSnapshot?.repo?.owner, repoName: githubSnapshot?.repo?.name)
+      ?? PrDetailRouteScope(repoOwner: directRepo?.owner, repoName: directRepo?.name)
   }
 
   private func openRow(_ item: GitHubPrListItem) {
@@ -1403,6 +1415,25 @@ struct PRsTabView: View, Equatable {
     return true
   }
 
+  /// A pull request this phone has no row for. With the computer away, GitHub's
+  /// own answer shows here for the project's repository, and in the link sheet
+  /// (or on GitHub) for another one.
+  @MainActor
+  private func openUnlistedPr(
+    _ route: (repoOwner: String, repoName: String, githubPrNumber: Int),
+    initialTab: PrDetailTab
+  ) {
+    guard let directRepo else {
+      openGitHubRoute(owner: route.repoOwner, name: route.repoName, number: route.githubPrNumber, initialTab: initialTab)
+      return
+    }
+    if GitHubDirectRepoRef(owner: route.repoOwner, name: route.repoName)?.key == directRepo.key {
+      openDirectPr(directRepo, number: route.githubPrNumber)
+    } else if let url = prGitHubUrl(repoOwner: route.repoOwner, repoName: route.repoName, githubPrNumber: route.githubPrNumber) {
+      _ = workOpenGitHubLink(url)
+    }
+  }
+
   @MainActor
   private func handleRequestedPrNavigation() async {
     guard let request = syncService.requestedPrNavigation, !request.isSearchPaste else { return }
@@ -1423,22 +1454,23 @@ struct PRsTabView: View, Equatable {
       return
     }
 
+    // The tab can open before its rows load: read them from this phone.
+    if prs.isEmpty, let rows = try? await syncService.fetchPullRequestListItems() {
+      guard !Task.isCancelled, syncService.requestedPrNavigation?.id == request.id else { return }
+      prs = rows
+      recomputeGitHubDerived()
+    }
     var target = prNavigationTarget(
       for: request,
       pullRequests: prs,
       githubItems: unfilteredGitHubPrItems
     )
-    if case .unresolved = target {
-      await reload(refreshRemote: false)
-      guard !Task.isCancelled, syncService.requestedPrNavigation?.id == request.id else { return }
-      recomputeGitHubDerived()
-      target = prNavigationTarget(
-        for: request,
-        pullRequests: prs,
-        githubItems: unfilteredGitHubPrItems
-      )
-    }
-    if case .unresolved = target, syncService.connectionState == .connected {
+    // Not on this phone: open it by its GitHub address at once, rather than
+    // after a full list refresh that may never bring it.
+    let route = prNavigationRowIsLoaded(target, pullRequests: prs)
+      ? nil
+      : prNavigationGitHubRoute(for: request, projectRepo: projectRepo)
+    if route == nil, case .unresolved = target, syncService.connectionState == .connected {
       await reload(refreshRemote: true)
       guard !Task.isCancelled, syncService.requestedPrNavigation?.id == request.id else { return }
       recomputeGitHubDerived()
@@ -1453,8 +1485,16 @@ struct PRsTabView: View, Equatable {
     duoSelectedPrId = nil
     laneContextLaneId = nil
 
-    if case .detail(_, let laneId, _) = target { laneContextLaneId = laneId }
-    if openResolvedPr(target, initialTab: request.detailTab ?? .overview) {
+    let initialTab = request.detailTab ?? .overview
+    let opened: Bool
+    if let route {
+      openUnlistedPr(route, initialTab: initialTab)
+      opened = true
+    } else {
+      if case .detail(_, let laneId, _) = target { laneContextLaneId = laneId }
+      opened = openResolvedPr(target, initialTab: initialTab)
+    }
+    if opened {
       await AccountService.shared.acknowledgeAttentionNavigation(
         request.attentionItemId
       )

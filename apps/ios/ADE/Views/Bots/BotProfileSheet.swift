@@ -219,7 +219,7 @@ struct BotProfileSheet: View {
       ADESettingsRows {
         ForEach(openPrs) { pr in
           Button {
-            if let link = pr.githubUrl, let url = URL(string: link) { openURL(url) }
+            if let link = pr.githubUrl, let url = URL(string: link), !workOpenGitHubLink(url) { openURL(url) }
           } label: {
             outputRow(
               symbol: "arrow.triangle.pull",

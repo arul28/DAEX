@@ -1,9 +1,10 @@
 import type { LaneSummary, OpenProjectBinding, PrState, PrSummary, TerminalSessionSummary } from "../../../shared/types";
-import { listPrsCoalesced } from "../../lib/prReadCache";
+import { freshPrList, invalidatePrListCache, listPrsCached } from "../../lib/prReadCache";
 import { projectStateKeyForBinding, rootAppStoreApi } from "../../state/appStore";
 import { buildAllMachineLanes, machineBlockedReason, routableMachines, type AllMachineLanes, type LaneMachine } from "../../state/laneMachineRouting";
 import { buildPrMachineIndex } from "../prs/state/prMachines";
 import { loadGitHubIssue, resolveProjectGitHubNumber } from "../issues/githubIssueStore";
+import { sameRepo } from "./chatPrProjectOpen";
 
 /**
  * Where a pull request named in a chat can be read, beyond the chat's own
@@ -29,11 +30,26 @@ export type PrOnMachine = {
   blockedReason: string | null;
 };
 
-function matches(pr: PrSummary, target: PrLookupTarget): boolean {
+/** Is `pr` the pull request the target names? A target with no repository matches by number alone. */
+export function prMatchesTarget(pr: PrSummary, target: PrLookupTarget): boolean {
   if (pr.githubPrNumber !== target.number) return false;
-  if (target.owner && pr.repoOwner.toLowerCase() !== target.owner.toLowerCase()) return false;
-  if (target.repo && pr.repoName.toLowerCase() !== target.repo.toLowerCase()) return false;
-  return true;
+  if (!target.owner || !target.repo) return true;
+  return sameRepo({ owner: pr.repoOwner, repo: pr.repoName }, { owner: target.owner, repo: target.repo });
+}
+
+/**
+ * The target's rows on one machine. The list in memory answers a click at once;
+ * a pull request it does not have can be newer, so that one asks the machine.
+ */
+export async function findListedPrs(
+  target: PrLookupTarget,
+  machine: { pin: OpenProjectBinding | null; projectRoot: string | null },
+): Promise<PrSummary[]> {
+  const matching = (rows: readonly PrSummary[]) => rows.filter((row) => prMatchesTarget(row, target));
+  const known = matching(freshPrList(machine) ?? []);
+  if (known.length > 0) return known;
+  invalidatePrListCache(machine);
+  return matching(await listPrsCached(machine));
 }
 
 function newestFirst(a: TerminalSessionSummary, b: TerminalSessionSummary): number {
@@ -74,14 +90,14 @@ export async function findPrOnOtherMachines(
   // The tab's machine keeps its rows in its own list, not in the index.
   const bound = index.boundMachine;
   if (bound?.pin && bound.pin.key !== chatBinding?.key) {
-    const rows = await listPrsCoalesced({ pin: bound.pin, projectRoot: bound.pin.rootPath })
+    const rows = await findListedPrs(target, { pin: bound.pin, projectRoot: bound.pin.rootPath })
       .catch((error: unknown) => {
         console.warn("[chips] PR lookup on the tab's machine failed", error);
         return [] as PrSummary[];
       });
     const sessions = state.sessionsCacheByProject[projectStateKeyForBinding(bound.pin)] ?? [];
     for (const pr of rows) {
-      if (!pr.laneId || pr.unmapped || !matches(pr, target)) continue;
+      if (!pr.laneId || pr.unmapped) continue;
       candidates.push({
         pr,
         machine: bound,
@@ -92,7 +108,7 @@ export async function findPrOnOtherMachines(
     }
   }
   for (const link of index.foreignByCoord.values()) {
-    if (link.machine.pin?.key === chatBinding?.key || !matches(link.pr, target)) continue;
+    if (link.machine.pin?.key === chatBinding?.key || !prMatchesTarget(link.pr, target)) continue;
     candidates.push({
       pr: link.pr,
       machine: link.machine,

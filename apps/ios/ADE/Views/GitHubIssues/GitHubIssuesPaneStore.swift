@@ -310,8 +310,10 @@ final class GitHubIssuesPaneStore: ObservableObject {
 
   private let sync: SyncService
 
-  init(sync: SyncService) {
+  /// `repo`: a repository already known (an issue link's), so none is detected.
+  init(sync: SyncService, repo: GitHubRepoRefDTO? = nil) {
     self.sync = sync
+    self.repo = repo
   }
 
   var visibleIssues: [GitHubIssueRow] {

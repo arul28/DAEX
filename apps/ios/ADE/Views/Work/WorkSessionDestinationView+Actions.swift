@@ -2464,10 +2464,11 @@ extension WorkSessionDestinationContent {
       syncService.requestedPrNavigation = PrNavigationRequest(
         prId: prId,
         prNumber: tag.githubPrNumber,
-        laneId: laneId.isEmpty ? nil : laneId
+        laneId: laneId.isEmpty ? nil : laneId,
+        githubUrl: tag.githubUrl
       )
     } else {
-      syncService.requestedPrNavigation = PrNavigationRequest(prNumber: tag.githubPrNumber)
+      syncService.requestedPrNavigation = PrNavigationRequest(prNumber: tag.githubPrNumber, githubUrl: tag.githubUrl)
     }
   }
 

@@ -270,6 +270,8 @@ struct GitHubIssueDetailScreen: View {
   let repo: GitHubRepoRefDTO
   /// Read live: the write-access check can finish after this screen opens.
   @ObservedObject var store: GitHubIssuesPaneStore
+  /// The caller read the issue for this screen, so only its comments load.
+  private let initialIsFresh: Bool
 
   @State private var issue: GitHubIssueRow
   @State private var comments: [GitHubIssueCommentDTO] = []
@@ -279,9 +281,10 @@ struct GitHubIssueDetailScreen: View {
   @State private var busy = false
   @State private var errorMessage: String?
 
-  init(repo: GitHubRepoRefDTO, initial: GitHubIssueRow, store: GitHubIssuesPaneStore) {
+  init(repo: GitHubRepoRefDTO, initial: GitHubIssueRow, store: GitHubIssuesPaneStore, initialIsFresh: Bool = false) {
     self.repo = repo
     self.store = store
+    self.initialIsFresh = initialIsFresh
     _issue = State(initialValue: initial)
   }
 
@@ -347,7 +350,7 @@ struct GitHubIssueDetailScreen: View {
         Text(errorMessage ?? "")
       }
     }
-    .task(id: issue.number) { await load() }
+    .task(id: issue.number) { await load(readsIssue: !initialIsFresh) }
   }
 
   @ToolbarContentBuilder
@@ -504,8 +507,8 @@ struct GitHubIssueDetailScreen: View {
 
   // MARK: Actions
 
-  private func load() async {
-    if let fresh = try? await syncService.fetchGitHubIssue(repo, number: issue.number) {
+  private func load(readsIssue: Bool = true) async {
+    if readsIssue, let fresh = try? await syncService.fetchGitHubIssue(repo, number: issue.number) {
       issue = fresh
       onChange(fresh)
     }

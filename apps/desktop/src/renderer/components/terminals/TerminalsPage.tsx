@@ -1836,14 +1836,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // matters: this page stays mounted behind Lanes and PRs, and a click there
   // must open the issue sheet instead of a tab nobody can see. As with files,
   // this only reveals the tool; the Issues panel drains the request itself.
-  // Another lane's PR clicked in the chat this pane serves opens as a tab in
-  // its PR tool, beside the chat (`chatVisitingPrs`). Only while this page is
-  // active, as with issues: a chat on another page keeps the old route.
-  const toolsPaneChatId = contextTarget?.kind === "chat" ? contextTarget.sessionId : null;
+  // Another lane's PR clicked in the chat or CLI session this pane serves opens
+  // as a tab in its PR tool, beside it (`chatVisitingPrs`). Only while this page
+  // is active, as with issues: a chat on another page keeps the old route.
+  const toolsPaneHostId = activeWorkSession && activeWorkSession.laneId === activeLaneId ? activeWorkSession.id : null;
   useEffect(() => {
-    if (!workContentActive || !toolsPaneChatId) return undefined;
-    return registerVisitingPrHost(toolsPaneChatId);
-  }, [workContentActive, toolsPaneChatId]);
+    if (!workContentActive || !toolsPaneHostId) return undefined;
+    return registerVisitingPrHost(toolsPaneHostId);
+  }, [workContentActive, toolsPaneHostId]);
 
   useEffect(() => {
     if (!workContentActive) return undefined;

@@ -1403,7 +1403,18 @@ panes flush. A flush never overwrites a newer stored snapshot.
   Encryption). Safari needs Full Disk Access (checked via `EPERM`).
 - **Link rules:** `browser.linkOpenMode` (`in-app` | `external`, in
   `.ade/local.yaml`); Mod+Click always external, Shift+Click always in DAEX
-  (`resolveLinkOpenTarget`, `openLinkFromUi`).
+  (`resolveLinkOpenTarget`, `openLinkFromUi`). In a chat, `useChatLinkOpener`
+  sends a plain click on a pull request to the PR view and on an issue to the
+  issue viewer; use it for every web link in a transcript. A terminal's links
+  take the same route (`useTerminalLinkOpener`), read over wrapped rows.
+- **A clicked link opens in the pane's own tabs.** `openUrlInAdeBrowser` brings
+  the Work Browser pane on screen and holds the link
+  (`lib/pendingBrowserLinkOpens.ts`); the pane takes it when it shows, because
+  only the pane knows which project's tabs it draws. After 3 s with no pane, the
+  opener makes the tab in the tabs of the chat's project. A window with no pane
+  (a popped-out chat, the quick prompt) uses the system browser.
+- **Restored tabs never block a new one.** `restorePersistedTabs` resolves when
+  the saved tabs exist, not when their pages load.
 - **Per-tab capabilities** (renderer and `daex browser`, per-chat scoped):
   emulation presets (`shared/builtInBrowserEmulation.ts`), zoom (0.25–5), find,
   DevTools (excludes network logging), a 500-entry network log with auth headers

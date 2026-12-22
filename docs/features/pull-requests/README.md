@@ -342,8 +342,9 @@ chat toolbar and PR pane. iOS mirrors both (`apps/ios/ADE/Views/Lanes/LaneHelper
 
 ### A PR chip never takes you out of the chat
 
-A PR chip or link in a transcript (`chipActions.openPullRequest`) looks the PR
-up on the chat's pin. If the PR is from the chat's own lane, it opens in the
+A PR chip or a plain link in a transcript or a terminal (`chatPullRequestOpen.ts`,
+links through `useChatLinkOpener`) looks the PR up on the chat's pin, by either name of
+a renamed repository. If the PR is from the chat's own lane, it opens in the
 chat's PR tool. If it is from another lane, it opens as a **visiting PR**: a
 second tab in this chat's PR tool (`ChatPrToolPane`, held in `chatVisitingPrs.ts`)
 with full merge controls, a "From chat … · lane" line and **Go to chat** (or
@@ -367,7 +368,7 @@ with full merge controls, a "From chat … · lane" line and **Go to chat** (or
   once and follows the PR into Merged or Closed when history finds it. The pane
   says "Looking for pull request #123…" while nothing can be placed, never a
   bare "Select a pull request".
-- Only the chat whose PR tool the active Work page serves can host a visiting
+- Only the chat or CLI session whose PR tool the active Work page serves can host a visiting
   PR (`registerVisitingPrHost` in `TerminalsPage`). A chat on another page
   (Browser, personal chats, a side chat) keeps the old route: the lane's most
   recent chat with the PR.

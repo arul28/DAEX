@@ -35,7 +35,13 @@ import { showToast } from "../app/toast/toastStore";
 import { useInRouterContext } from "react-router-dom";
 import { openLinkFromUi } from "../../lib/openExternal";
 import { TerminalPathLinkBridge, type TerminalPathLinkHandle } from "./terminalPathLinkBridge";
-import { createTerminalPathLinkProvider, readOsc7Cwd, type TerminalPathLinkContext } from "./terminalPathLinks";
+import {
+  cellForOffset,
+  createTerminalPathLinkProvider,
+  readLogicalLine,
+  readOsc7Cwd,
+  type TerminalPathLinkContext,
+} from "./terminalPathLinks";
 import { attachCursorBlinkClock } from "../../lib/xtermCursorBlink";
 import { isWebClientMode } from "../../lib/webClientMode";
 import type { TerminalToolType } from "../../../shared/types";
@@ -401,35 +407,38 @@ function cleanTerminalLinkText(raw: string): string {
   return raw.replace(/[),.;:!?]+$/g, "");
 }
 
-/** `runtimePin`: the terminal's machine, whose `localhost` its links mean. */
-function createTerminalLinkProvider(term: Terminal, runtimePin: OpenProjectBinding | null): ILinkProvider {
+/**
+ * Web links, read over the rows a long one wraps onto: a link cut at the edge
+ * would open another page (`/pull/1` for `/pull/12`).
+ * `context.runtimePin`: the terminal's machine, whose `localhost` its links mean.
+ */
+function createTerminalLinkProvider(term: Terminal, context: TerminalPathLinkContext): ILinkProvider {
   return {
     provideLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
-      const lineIndex = Math.max(0, bufferLineNumber - 1);
-      const line = term.buffer.active.getLine(lineIndex);
+      const line = readLogicalLine(term, Math.max(0, bufferLineNumber - 1));
       if (!line) {
         callback(undefined);
         return;
       }
-      const lineText = line.translateToString(false);
       TERMINAL_LINK_PATTERN.lastIndex = 0;
       const links: ILink[] = [];
       let match: RegExpExecArray | null;
-      while ((match = TERMINAL_LINK_PATTERN.exec(lineText))) {
+      while ((match = TERMINAL_LINK_PATTERN.exec(line.text))) {
         const text = cleanTerminalLinkText(match[0]);
         if (!text.length) continue;
-        const startX = match.index + 1;
-        const endX = startX + text.length;
+        const start = cellForOffset(term, line, match.index);
+        const last = cellForOffset(term, line, match.index + text.length - 1);
         links.push({
           text,
           range: {
-            start: { x: startX, y: lineIndex + 1 },
-            end: { x: endX, y: lineIndex + 1 },
+            start: { x: start.x, y: start.y },
+            end: { x: last.lastColumn, y: last.y },
           },
           decorations: { underline: true, pointerCursor: true },
           activate(event: MouseEvent) {
             event.preventDefault();
-            openLinkFromUi(text, event, { runtimePin });
+            if (context.openWebLink) context.openWebLink(text, event);
+            else openLinkFromUi(text, event, { runtimePin: context.runtimePin });
           },
         });
       }
@@ -3453,16 +3462,17 @@ function createRuntime(args: {
 
   const fit = new FitAddon();
   term.loadAddon(fit);
-  const linkProviderSub = typeof term.registerLinkProvider === "function"
-    ? term.registerLinkProvider(createTerminalLinkProvider(term, args.runtimePin))
-    : null;
   const pathLinks: TerminalPathLinkContext = {
     runtimePin: args.runtimePin,
     laneId: null,
     cwd: null,
     openWorkspacePath: null,
     ensureLaneId: null,
+    openWebLink: null,
   };
+  const linkProviderSub = typeof term.registerLinkProvider === "function"
+    ? term.registerLinkProvider(createTerminalLinkProvider(term, pathLinks))
+    : null;
   const pathLinkProviderSub = typeof term.registerLinkProvider === "function"
     ? term.registerLinkProvider(createTerminalPathLinkProvider(term, pathLinks))
     : null;
@@ -3969,6 +3979,7 @@ export function TerminalView({
     if (pathLinkHandleRef.current) {
       runtime.pathLinks.openWorkspacePath = pathLinkHandleRef.current.openWorkspacePath;
       runtime.pathLinks.ensureLaneId = pathLinkHandleRef.current.ensureLaneId;
+      runtime.pathLinks.openWebLink = pathLinkHandleRef.current.openWebLink;
     }
     const wasReceivingBeforeRef = shouldRuntimeReceivePtyData(runtime);
     runtime.refs += 1;
