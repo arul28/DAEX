@@ -681,13 +681,17 @@ export function useLanePrDetail(
     let cancelled = false;
     const account = accountReadStamp();
     // `key` already carries the pin, so the ref is current for this key.
-    void readPrDetail(current, cached, pinRef.current, readerPinRef.current).then((detail) => {
-      // Read through another machine's copy before an account change: not this
-      // account's; the drop re-runs this read (`readEpoch`).
-      if (!isReadStillOwned(readPinKey, account)) return;
-      rememberPrDetail(key, { ...detail, token, at: Date.now() });
-      if (!cancelled) setState({ key, detail, loaded: true });
-    });
+    void readPrDetail(current, cached, pinRef.current, readerPinRef.current)
+      .then((detail) => {
+        // Read through another machine's copy before an account change: not this
+        // account's; the drop re-runs this read (`readEpoch`).
+        if (!isReadStillOwned(readPinKey, account)) return;
+        rememberPrDetail(key, { ...detail, token, at: Date.now() });
+        if (!cancelled) setState({ key, detail, loaded: true });
+      })
+      .catch(() => {
+        // Keep the last known PR detail if a transport/host call throws before settling.
+      });
     return () => {
       cancelled = true;
     };

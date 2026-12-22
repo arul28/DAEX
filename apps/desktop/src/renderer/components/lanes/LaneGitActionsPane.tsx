@@ -1076,16 +1076,23 @@ function LaneGitActionsPaneOnMachine({
     if (!laneId) return;
     invalidateLaneGitCaches(projectStateKey, laneId);
     try {
-      if (isStaged) {
-        await window.ade.git.unstageFile({ laneId, path }, pin);
-      } else {
-        await window.ade.git.stageFile({ laneId, path }, pin);
+      try {
+        if (isStaged) {
+          await window.ade.git.unstageFile({ laneId, path }, pin);
+        } else {
+          await window.ade.git.stageFile({ laneId, path }, pin);
+        }
+      } finally {
+        // A read that started while the mutation ran may have seen the pre-mutation index.
+        invalidateLaneGitCaches(projectStateKey, laneId);
       }
-    } finally {
-      // A read that started while the mutation ran may have seen the pre-mutation index.
-      invalidateLaneGitCaches(projectStateKey, laneId);
+      await refreshChanges();
+    } catch (err) {
+      patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
+        notice: null,
+        error: formatLaneGitError(err, pin),
+      });
     }
-    await refreshChanges();
   };
 
   const discardFile = async (path: string) => {

@@ -58,6 +58,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /is not sharing this project/,
   // The link to a paired machine dropping or lagging; the pool reconnects on its own.
   new RegExp(String.raw`${REMOTE_SERVICE_PATTERN} connection closed\b`),
+  new RegExp(String.raw`isn't connected to ${PRODUCT_NAME_PATTERN}'s relay\.`),
   /Runtime RPC channel fell behind the sync connection/,
   /^Sync WebSocket is not open\.$/,
   // streamEvents is a poll with its own 120 s answer; the 150 s IPC timer wins
@@ -122,6 +123,8 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // A project whose folder or database moved or vanished; ADE tells the user where.
   /The project database is no longer available at its original location/,
   /\bproject_data_missing: /,
+  new RegExp(String.raw`${PRODUCT_NAME_PATTERN}'s data for this project is missing\b`),
+  /^The project folder .+ isn't there\. Plug its drive in or move it back;/,
   /\bProject folder not found: /,
   /\bProject root is not a directory: /,
   // Older hosts and Electron IPC can lose the typed stale-turn refusal.

@@ -1,7 +1,7 @@
 import type { DevToolStatus, DevToolsCheckResult } from "../../../shared/types/devTools";
 import type { Logger } from "../logging/logger";
 import { firstLine, spawnAsync, whichCommand } from "../shared/utils";
-import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
+import { resolveExecutableFromKnownLocationsAsync } from "../ai/cliExecutableResolver";
 
 type ToolSpec = {
   id: "git";
@@ -27,7 +27,7 @@ async function readVersion(commandPath: string, versionArgs: string[]): Promise<
 }
 
 async function detectOneTool(spec: ToolSpec): Promise<DevToolStatus> {
-  const detectedPath = resolveExecutableFromKnownLocations(spec.command)?.path
+  const detectedPath = (await resolveExecutableFromKnownLocationsAsync(spec.command))?.path
     ?? await whichCommand(spec.command);
   const installed = Boolean(detectedPath);
   const detectedVersion = detectedPath ? await readVersion(detectedPath, spec.versionArgs) : null;

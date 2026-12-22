@@ -329,7 +329,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       // A token that fails after the limit has nobody waiting for it.
       tokenWait.catch(() => undefined);
       const token = await Promise.race([tokenWait, late]).finally(() => clearTimeout(timer));
-      if (!token) throw new CloudApiError(`Sign in to ${BRAND.NAME} to use ${BRAND.CLOUD_NAME}.`, "unauthorized", 401);
+      if (!token) throw markExpected(new CloudApiError(`Sign in to ${BRAND.NAME} to use ${BRAND.CLOUD_NAME}.`, "unauthorized", 401), "user");
       headers.authorization = `Bearer ${token}`;
       if (conditionalRead) {
         conditionalSubject = jwtSubjectScope(token);

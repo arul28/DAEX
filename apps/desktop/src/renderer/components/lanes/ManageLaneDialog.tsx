@@ -860,7 +860,9 @@ export function ManageLaneDialog({
                       data-tour="lanes.manageDialog.archive"
                       disabled={laneActionBusy || reclaimBusy}
                       onClick={() => {
-                        void onArchive().then((archived) => (archived ? cancelLinkedIssueIfAsked() : undefined));
+                        void onArchive()
+                          .then((archived) => (archived ? cancelLinkedIssueIfAsked() : undefined))
+                          .catch(() => undefined);
                       }}
                     >
                       {isBatch ? `Archive ${lanes.length} lanes` : "Archive and keep files"}

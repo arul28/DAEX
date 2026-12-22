@@ -115,9 +115,13 @@ export function LaneCatchUpMenu({
     setSyncPushed(null);
     setChats(null);
     setConflict({ state: "checking" });
-    void readLaneCatchUpConflict(laneId, pin).then((next) => {
-      if (!cancelled) setConflict(next);
-    });
+    void readLaneCatchUpConflict(laneId, pin)
+      .then((next) => {
+        if (!cancelled) setConflict(next);
+      })
+      .catch(() => {
+        if (!cancelled) setConflict({ state: "failed" });
+      });
     void window.ade.git.getSyncStatus({ laneId }, pin)
       .then((status) => { if (!cancelled) setSyncPushed(status ? status.hasUpstream : null); })
       .catch((error) => console.warn("lane_catch_up.sync_status_failed", error));

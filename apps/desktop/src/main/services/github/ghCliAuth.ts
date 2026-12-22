@@ -3,7 +3,7 @@ import { readGhHostsGithubCom } from "../providerLogins/providerLoginGhCli";
 import {
   getPathEnvValue,
   mergePathEntries,
-  resolveExecutableFromKnownLocations,
+  resolveExecutableFromKnownLocationsAsync,
   setPathEnvValue,
 } from "../ai/cliExecutableResolver";
 import { runReapedCommand, type ReapedCommandResult } from "../shared/runReapedCommand";
@@ -117,7 +117,7 @@ export async function runGhAuthTokenCommand(options: {
 } = {}): Promise<GhAuthTokenCommandOutcome> {
   const resolvedPath = options.resolvedPath !== undefined
     ? options.resolvedPath
-    : resolveExecutableFromKnownLocations("gh")?.path ?? null;
+    : (await resolveExecutableFromKnownLocationsAsync("gh"))?.path ?? null;
   const executable = resolvedPath ?? "gh";
   const env = { ...githubCliLoginEnv() };
   if (resolvedPath) {

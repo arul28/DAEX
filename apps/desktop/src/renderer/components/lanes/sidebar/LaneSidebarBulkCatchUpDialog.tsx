@@ -113,10 +113,12 @@ export function LaneSidebarBulkCatchUpDialog({
     }
     const groups = [...byMachine.values()];
     void Promise.all(groups.flatMap(({ pin, lanes }) => lanes.map(async ({ laneId, key }) => (
-      [key, await readLaneCatchUpConflict(laneId, pin)] as const
-    )))).then((entries) => {
-      if (!cancelled) setConflicts(new Map(entries));
-    });
+      [key, await readLaneCatchUpConflict(laneId, pin).catch(() => ({ state: "failed" as const }))] as const
+    ))))
+      .then((entries) => {
+        if (!cancelled) setConflicts(new Map(entries));
+      })
+      .catch(() => undefined);
     void Promise.all(groups.map(async ({ pin, lanes }) => {
       const statuses = await window.ade.git
         .getSyncStatuses({ laneIds: lanes.map((lane) => lane.laneId), skipRecommendation: true }, pin)
@@ -129,9 +131,11 @@ export function LaneSidebarBulkCatchUpDialog({
         const status = statuses[laneId];
         return status ? [[key, status.hasUpstream] as const] : [];
       });
-    })).then((entries) => {
-      if (!cancelled) setSyncPushed(new Map(entries.flat()));
-    });
+    }))
+      .then((entries) => {
+        if (!cancelled) setSyncPushed(new Map(entries.flat()));
+      })
+      .catch(() => undefined);
     return () => { cancelled = true; };
   }, [open, targetsKey]);
 

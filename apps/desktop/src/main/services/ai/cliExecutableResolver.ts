@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
 import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
+import { pathKey } from "../shared/pathCompare";
+import { writeFileAtomic } from "../state/durableFile";
 import { captureError } from "../../../shared/sentry/capture";
 
 type ResolutionSource = "path" | "known-dir";
@@ -175,30 +177,17 @@ function memoizeProbe<T>(cache: Map<string, { at: number; value: T }>, key: stri
   return value;
 }
 
-function readNpmPrefixBinDirs(env: NodeJS.ProcessEnv): string[] {
-  const homeDir = getHomeDir(env);
-  return memoizeProbe(npmPrefixBinDirsCache, homeDir, () => readNpmPrefixBinDirsUncached(homeDir));
-}
+const npmPrefixBinDirsRefreshes = new Map<string, Promise<string[]>>();
 
-function readNpmPrefixBinDirsUncached(homeDir: string): string[] {
-  const rcPaths = [
-    path.join(homeDir, ".npmrc"),
-    path.join(homeDir, ".config", "npm", "npmrc"),
-  ];
+function parseNpmPrefixDirsFromContents(contents: ReadonlyArray<string | null>, homeDir: string): string[] {
   const prefixes = new Set<string>();
-
-  for (const rcPath of rcPaths) {
-    try {
-      const raw = fs.readFileSync(rcPath, "utf8");
-      for (const line of raw.split(/\r?\n/)) {
-        const prefix = parseNpmPrefix(line, homeDir);
-        if (prefix) prefixes.add(prefix);
-      }
-    } catch {
-      // Ignore unreadable npmrc files.
+  for (const raw of contents) {
+    if (!raw) continue;
+    for (const line of raw.split(/\r?\n/)) {
+      const prefix = parseNpmPrefix(line, homeDir);
+      if (prefix) prefixes.add(prefix);
     }
   }
-
   return uniqueNonEmpty(
     [...prefixes].flatMap((prefix) =>
       process.platform === "win32"
@@ -206,6 +195,65 @@ function readNpmPrefixBinDirsUncached(homeDir: string): string[] {
         : [path.join(prefix, "bin")],
     ),
   );
+}
+
+function readNpmPrefixBinDirsAsync(env: NodeJS.ProcessEnv): Promise<string[]> {
+  const homeDir = getHomeDir(env);
+  const cached = npmPrefixBinDirsCache.get(homeDir);
+  if (cached && Date.now() - cached.at < ENVIRONMENT_PROBE_TTL_MS) {
+    return Promise.resolve(cached.value);
+  }
+  const existing = npmPrefixBinDirsRefreshes.get(homeDir);
+  if (existing) return existing;
+  const rcPaths = [
+    path.join(homeDir, ".npmrc"),
+    path.join(homeDir, ".config", "npm", "npmrc"),
+  ];
+  const promise = Promise.all(
+    rcPaths.map((rcPath) => fs.promises.readFile(rcPath, "utf8").catch(() => null)),
+  )
+    .then((contents) => {
+      const value = parseNpmPrefixDirsFromContents(contents, homeDir);
+      rememberProbe(npmPrefixBinDirsCache, homeDir, value);
+      return value;
+    })
+    .finally(() => {
+      if (npmPrefixBinDirsRefreshes.get(homeDir) === promise) {
+        npmPrefixBinDirsRefreshes.delete(homeDir);
+      }
+    });
+  npmPrefixBinDirsRefreshes.set(homeDir, promise);
+  return promise;
+}
+
+function readNpmPrefixBinDirs(env: NodeJS.ProcessEnv): string[] {
+  const homeDir = getHomeDir(env);
+  const cached = npmPrefixBinDirsCache.get(homeDir);
+  if (cached) {
+    if (Date.now() - cached.at >= ENVIRONMENT_PROBE_TTL_MS) {
+      // Stale-while-revalidate: never block the Brain event loop re-reading `.npmrc`.
+      void readNpmPrefixBinDirsAsync(env);
+    }
+    return cached.value;
+  }
+  const value = readNpmPrefixBinDirsUncached(homeDir);
+  rememberProbe(npmPrefixBinDirsCache, homeDir, value);
+  return value;
+}
+
+function readNpmPrefixBinDirsUncached(homeDir: string): string[] {
+  const rcPaths = [
+    path.join(homeDir, ".npmrc"),
+    path.join(homeDir, ".config", "npm", "npmrc"),
+  ];
+  const contents = rcPaths.map((rcPath) => {
+    try {
+      return fs.readFileSync(rcPath, "utf8");
+    } catch {
+      return null;
+    }
+  });
+  return parseNpmPrefixDirsFromContents(contents, homeDir);
 }
 
 function getWindowsKnownBinDirs(env: NodeJS.ProcessEnv, command: string): string[] {
@@ -496,6 +544,18 @@ export function isExecutableFile(candidatePath: string, platform: NodeJS.Platfor
   }
 }
 
+async function isExecutableFileAsync(
+  candidatePath: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  try {
+    const stat = await fs.promises.stat(candidatePath);
+    return stat.isFile() && (platform === "win32" || (stat.mode & 0o111) !== 0);
+  } catch {
+    return false;
+  }
+}
+
 /** Windows launcher extensions, in the order Windows itself would try them. */
 export function windowsExecutableExtensions(env: NodeJS.ProcessEnv = process.env): string[] {
   // PATHEXT is conventionally uppercase while the files on disk are lowercase
@@ -511,7 +571,7 @@ export function windowsExecutableExtensions(env: NodeJS.ProcessEnv = process.env
 }
 
 /**
- * Windows directory listings, reused for a few seconds.
+ * Windows directory listings, reused and refreshed off the event loop.
  *
  * Matching against a listing also reports the name as it is spelled on disk:
  * NTFS lookups ignore case, so `codex.cmd` resolves against `codex.CMD`, and the
@@ -523,32 +583,124 @@ export function windowsExecutableExtensions(env: NodeJS.ProcessEnv = process.env
  * the 14 CLIs ADE looks for took 29,536 `stat` calls and ~450 ms, on the
  * brain's event loop, on every provider detection pass. One `readdir` per
  * directory answers every candidate name for every command, in the casing on
- * disk. Ten seconds covers a detection pass; a CLI installed since is found on
- * the next pass, or at once after {@link invalidateExecutableLookupCache}.
+ * disk. After the TTL, stale entries are returned immediately while a single
+ * deduplicated `fs.promises.readdir` refreshes in the background, or cleared at
+ * once via {@link invalidateExecutableLookupCache}.
  */
-const WINDOWS_DIR_LISTING_TTL_MS = 10_000;
-const windowsDirListings = new Map<string, { expiresAt: number; names: Map<string, string> }>();
+const WINDOWS_DIR_LISTING_TTL_MS = 30_000;
+const WINDOWS_DIR_LISTING_MAX = 512;
+const EXECUTABLE_LOOKUP_TTL_MS = 10_000;
+const EXECUTABLE_LOOKUP_CACHE_MAX = 256;
 
-function windowsDirEntries(dir: string): Map<string, string> {
-  const now = Date.now();
-  const cached = windowsDirListings.get(dir);
-  if (cached && cached.expiresAt > now) return cached.names;
-  const names = new Map<string, string>();
-  try {
-    for (const entry of fs.readdirSync(dir)) {
-      const key = entry.toLowerCase();
-      if (!names.has(key)) names.set(key, entry);
-    }
-  } catch {
-    // Missing or unreadable: nothing resolves here.
+type WindowsDirEntry = { actual: string; isFile: boolean | null };
+type WindowsDirListing = Map<string, WindowsDirEntry>;
+
+const windowsDirListings = new Map<string, { expiresAt: number; names: WindowsDirListing }>();
+const windowsDirInFlight = new Map<string, Promise<WindowsDirListing>>();
+const executableLookupCache = new Map<string, { expiresAt: number; value: ResolvedExecutable[] }>();
+const executableLookupInFlight = new Map<string, Promise<ResolvedExecutable[]>>();
+let lookupCacheGeneration = 0;
+
+function windowsDirCacheKey(dir: string): string {
+  return pathKey(path.resolve(dir));
+}
+
+function rememberWindowsDirListing(key: string, names: WindowsDirListing, generation: number): void {
+  if (generation !== lookupCacheGeneration) return;
+  if (windowsDirListings.size >= WINDOWS_DIR_LISTING_MAX && !windowsDirListings.has(key)) {
+    const oldest = windowsDirListings.keys().next().value;
+    if (oldest !== undefined) windowsDirListings.delete(oldest);
   }
-  windowsDirListings.set(dir, { expiresAt: now + WINDOWS_DIR_LISTING_TTL_MS, names });
+  windowsDirListings.set(key, { expiresAt: Date.now() + WINDOWS_DIR_LISTING_TTL_MS, names });
+}
+
+function buildWindowsDirListing(entries: ReadonlyArray<string | fs.Dirent>): WindowsDirListing {
+  const names: WindowsDirListing = new Map();
+  for (const entry of entries) {
+    const actual = typeof entry === "string" ? entry : entry.name;
+    const isFile = typeof entry === "string"
+      ? null
+      : entry.isFile()
+        ? true
+        : entry.isDirectory()
+          ? false
+          : null;
+    const key = actual.toLowerCase();
+    if (!names.has(key)) names.set(key, { actual, isFile });
+  }
   return names;
 }
 
-/** Forget cached directory listings, e.g. before a forced provider re-detection. */
+function refreshWindowsDirEntriesAsync(dir: string, key: string): Promise<WindowsDirListing> {
+  const existing = windowsDirInFlight.get(key);
+  if (existing) return existing;
+  const generation = lookupCacheGeneration;
+  const promise = fs.promises
+    .readdir(dir, { withFileTypes: true })
+    .then(
+      (entries) => buildWindowsDirListing(entries),
+      () => new Map<string, WindowsDirEntry>(),
+    )
+    .then((names) => {
+      rememberWindowsDirListing(key, names, generation);
+      return names;
+    })
+    .finally(() => {
+      if (windowsDirInFlight.get(key) === promise) {
+        windowsDirInFlight.delete(key);
+      }
+    });
+  windowsDirInFlight.set(key, promise);
+  return promise;
+}
+
+function windowsDirEntries(dir: string): WindowsDirListing {
+  const key = windowsDirCacheKey(dir);
+  const now = Date.now();
+  const cached = windowsDirListings.get(key);
+  if (cached) {
+    windowsDirListings.delete(key);
+    windowsDirListings.set(key, cached);
+    if (cached.expiresAt <= now) {
+      // Stale-while-revalidate: avoid periodic sync `readdirSync` stalls on the Brain event loop.
+      void refreshWindowsDirEntriesAsync(dir, key);
+    }
+    return cached.names;
+  }
+  const generation = lookupCacheGeneration;
+  let names: WindowsDirListing;
+  try {
+    names = buildWindowsDirListing(fs.readdirSync(dir));
+  } catch {
+    // Missing or unreadable: nothing resolves here.
+    names = new Map();
+  }
+  rememberWindowsDirListing(key, names, generation);
+  return names;
+}
+
+async function windowsDirEntriesAsync(dir: string): Promise<WindowsDirListing> {
+  const key = windowsDirCacheKey(dir);
+  const now = Date.now();
+  const cached = windowsDirListings.get(key);
+  if (cached) {
+    windowsDirListings.delete(key);
+    windowsDirListings.set(key, cached);
+    if (cached.expiresAt <= now) {
+      void refreshWindowsDirEntriesAsync(dir, key);
+    }
+    return cached.names;
+  }
+  return await refreshWindowsDirEntriesAsync(dir, key);
+}
+
+/** Forget cached directory listings and lookup results, e.g. before a forced provider re-detection. */
 export function invalidateExecutableLookupCache(): void {
+  lookupCacheGeneration += 1;
   windowsDirListings.clear();
+  windowsDirInFlight.clear();
+  executableLookupCache.clear();
+  executableLookupInFlight.clear();
 }
 
 function resolveFromWindowsDir(command: string, dir: string, extensions: readonly string[]): string | null {
@@ -556,10 +708,30 @@ function resolveFromWindowsDir(command: string, dir: string, extensions: readonl
   if (entries.size === 0) return null;
   const candidateNames = extensions.length > 0 ? extensions.map((ext) => `${command}${ext}`) : [command];
   for (const name of candidateNames) {
-    const actual = entries.get(name.toLowerCase());
-    if (!actual) continue;
-    const candidatePath = path.join(dir, actual);
-    if (isExecutableFile(candidatePath)) return candidatePath;
+    const entry = entries.get(name.toLowerCase());
+    if (!entry) continue;
+    const candidatePath = path.join(dir, entry.actual);
+    if (entry.isFile === true || (entry.isFile !== false && isExecutableFile(candidatePath))) {
+      return candidatePath;
+    }
+  }
+  return null;
+}
+
+async function resolveFromWindowsDirAsync(
+  command: string,
+  dir: string,
+  extensions: readonly string[],
+): Promise<string | null> {
+  const entries = await windowsDirEntriesAsync(dir);
+  if (entries.size === 0) return null;
+  const candidateNames = extensions.length > 0 ? extensions.map((ext) => `${command}${ext}`) : [command];
+  for (const name of candidateNames) {
+    const entry = entries.get(name.toLowerCase());
+    if (!entry) continue;
+    const candidatePath = path.join(dir, entry.actual);
+    if (entry.isFile === true) return candidatePath;
+    if (entry.isFile !== false && await isExecutableFileAsync(candidatePath)) return candidatePath;
   }
   return null;
 }
@@ -595,6 +767,19 @@ function resolveFromDirs(
     if (isExecutableFile(candidatePath)) return candidatePath;
   }
   return null;
+}
+
+async function resolveFromDirAsync(
+  command: string,
+  dir: string,
+  env: NodeJS.ProcessEnv,
+  windowsExtensions: readonly string[],
+): Promise<string | null> {
+  if (process.platform === "win32") {
+    return await resolveFromWindowsDirAsync(command, dir, windowsExtensions);
+  }
+  const candidatePath = path.join(dir, command);
+  return (await isExecutableFileAsync(candidatePath)) ? candidatePath : null;
 }
 
 export function splitPathEntries(pathValue: string | undefined): string[] {
@@ -776,9 +961,7 @@ export function saveShellPaths(cacheFile: string): void {
     } catch {
       // Nothing saved yet.
     }
-    const tempPath = `${cacheFile}.${process.pid}.tmp`;
-    fs.writeFileSync(tempPath, serialized, "utf8");
-    fs.renameSync(tempPath, cacheFile);
+    writeFileAtomic(cacheFile, serialized);
   } catch (error) {
     // The next launch probes the shells itself.
     captureError(error, { fingerprint: ["shell-path-cache", "write"] });
@@ -1095,4 +1278,148 @@ export function resolveExecutableFromKnownLocations(
   env: NodeJS.ProcessEnv = process.env,
 ): ResolvedExecutable | null {
   return executableCandidatesFromKnownLocations(command, env).next().value ?? null;
+}
+
+function executableLookupKey(
+  mode: "first" | "all",
+  command: string,
+  env: NodeJS.ProcessEnv,
+  persistedDirs: readonly string[],
+): string {
+  const pathEnv = getPathEnvValue(env) ?? "";
+  const homeDir = getHomeDir(env);
+  const pathext = process.platform === "win32" ? (env.PATHEXT ?? "") : "";
+  return [
+    mode,
+    process.platform,
+    String(lookupCacheGeneration),
+    command,
+    homeDir,
+    pathext,
+    pathEnv,
+    persistedDirs.join("\0"),
+  ].join("\u001f");
+}
+
+function rememberExecutableLookup(key: string, value: ResolvedExecutable[], generation: number): void {
+  if (generation !== lookupCacheGeneration) return;
+  if (executableLookupCache.size >= EXECUTABLE_LOOKUP_CACHE_MAX && !executableLookupCache.has(key)) {
+    const oldest = executableLookupCache.keys().next().value;
+    if (oldest !== undefined) executableLookupCache.delete(oldest);
+  }
+  executableLookupCache.set(key, { expiresAt: Date.now() + EXECUTABLE_LOOKUP_TTL_MS, value });
+}
+
+async function resolveExecutableCandidatesAsyncInternal(
+  command: string,
+  env: NodeJS.ProcessEnv,
+  stopAfterFirst: boolean,
+): Promise<ResolvedExecutable[]> {
+  // Pre-warm `.npmrc` off-thread before `getKnownBinDirs` reads it.
+  await readNpmPrefixBinDirsAsync(env);
+  const persistedDirs = cachedWindowsPersistedPathDirs();
+  const mode = stopAfterFirst ? "first" : "all";
+  const key = executableLookupKey(mode, command, env, persistedDirs);
+  const now = Date.now();
+  const cached = executableLookupCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    executableLookupCache.delete(key);
+    executableLookupCache.set(key, cached);
+    return [...cached.value];
+  }
+  // If an "all" lookup is already cached and fresh, a "first" lookup can reuse it directly.
+  if (stopAfterFirst) {
+    const allKey = executableLookupKey("all", command, env, persistedDirs);
+    const cachedAll = executableLookupCache.get(allKey);
+    if (cachedAll && cachedAll.expiresAt > now) {
+      return cachedAll.value.length > 0 ? [cachedAll.value[0]!] : [];
+    }
+  }
+  const inFlight = executableLookupInFlight.get(key);
+  if (inFlight) return [...(await inFlight)];
+
+  const generation = lookupCacheGeneration;
+  const promise = (async (): Promise<ResolvedExecutable[]> => {
+    const seen = new Set<string>();
+    const results: ResolvedExecutable[] = [];
+    const windowsExtensions = process.platform === "win32" && path.extname(command).length === 0
+      ? windowsExecutableExtensions(env)
+      : [];
+    const pushIfNew = (candidatePath: string | null, source: ResolutionSource): boolean => {
+      if (!candidatePath || seen.has(candidatePath)) return false;
+      seen.add(candidatePath);
+      results.push({ path: candidatePath, source });
+      return true;
+    };
+
+    const groups: Array<{ dirs: readonly string[]; source: ResolutionSource }> = [
+      { dirs: splitPathEntries(getPathEnvValue(env)), source: "path" },
+      { dirs: getKnownBinDirs(command, env), source: "known-dir" },
+      { dirs: persistedDirs, source: "path" },
+    ];
+
+    for (const group of groups) {
+      for (const dir of group.dirs) {
+        const candidate = await resolveFromDirAsync(command, dir, env, windowsExtensions);
+        if (pushIfNew(candidate, group.source) && stopAfterFirst) {
+          rememberExecutableLookup(key, results, generation);
+          return results;
+        }
+      }
+    }
+    rememberExecutableLookup(key, results, generation);
+    return results;
+  })().finally(() => {
+    if (executableLookupInFlight.get(key) === promise) {
+      executableLookupInFlight.delete(key);
+    }
+  });
+
+  executableLookupInFlight.set(key, promise);
+  return [...(await promise)];
+}
+
+/**
+ * Async counterpart to {@link resolveExecutableCandidatesFromKnownLocations}:
+ * probes PATH and known directories off the event loop with in-flight
+ * deduplication and short-TTL caching (full Windows parity).
+ */
+export async function resolveExecutableCandidatesFromKnownLocationsAsync(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ResolvedExecutable[]> {
+  return await resolveExecutableCandidatesAsyncInternal(command, env, false);
+}
+
+/**
+ * Async counterpart to {@link resolveExecutableFromKnownLocations}: stops at
+ * the first matching executable, deduplicates concurrent lookups, and caches
+ * results for a short TTL.
+ */
+export async function resolveExecutableFromKnownLocationsAsync(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ResolvedExecutable | null> {
+  const found = await resolveExecutableCandidatesAsyncInternal(command, env, true);
+  return found[0] ?? null;
+}
+
+/**
+ * Pre-warms Windows directory listings off the event loop so subsequent
+ * synchronous executable probes (e.g. provider detection passes) hit memory
+ * instead of calling `fs.readdirSync` on the Brain main thread.
+ */
+export async function warmExecutableDirCacheAsync(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  if (process.platform !== "win32") return;
+  await readNpmPrefixBinDirsAsync(env);
+  const dirs = uniqueNonEmpty([
+    ...splitPathEntries(getPathEnvValue(env)),
+    ...["claude", "codex", "cursor-agent", "droid", "opencode", "git", "gh"].flatMap((command) =>
+      getWindowsKnownBinDirs(env, command)),
+    ...cachedWindowsPersistedPathDirs(),
+  ]);
+  const CONCURRENCY = 8;
+  for (let index = 0; index < dirs.length; index += CONCURRENCY) {
+    await Promise.all(dirs.slice(index, index + CONCURRENCY).map((dir) => windowsDirEntriesAsync(dir)));
+  }
 }

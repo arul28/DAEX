@@ -23,7 +23,7 @@ import { terminateProcessTree } from "../shared/processExecution";
 import { offThreadSpawnEnabled, OffThreadChild, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
 import { isPathInside, pathKey } from "../shared/pathCompare";
 import {
-  resolveExecutableCandidatesFromKnownLocations,
+  resolveExecutableCandidatesFromKnownLocationsAsync,
   type ResolvedExecutable,
 } from "../ai/cliExecutableResolver";
 import {
@@ -125,7 +125,7 @@ async function resolveGitExecutableUncached(): Promise<string> {
     cachedGitExecutable = envGitExecutable;
     return cachedGitExecutable;
   }
-  const candidates = resolveExecutableCandidatesFromKnownLocations(
+  const candidates = await resolveExecutableCandidatesFromKnownLocationsAsync(
     process.platform === "win32" ? "git.exe" : "git",
   );
   const resolvedCandidate = selectGitExecutable(candidates);
