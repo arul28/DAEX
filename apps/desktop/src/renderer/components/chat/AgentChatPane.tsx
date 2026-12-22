@@ -5322,13 +5322,17 @@ function AgentChatPaneUnmemoized(props: React.ComponentProps<typeof AgentChatPan
   const project = useAppStore(state => isT3History(id) ? state.projectBinding : null);
   const pin = props.runtimePin ?? project;
   if (isT3History(id)) {
-    return pin ? <T3HistoryPane
-      key={pin.key + id}
-      onCreated={props.onSessionCreated ? session => props.onSessionCreated?.(session, { runtimePin: pin, source: "handoff" }) : undefined}
-      sessionId={id}
-      title={props.sessionTitleById?.get(id)}
-      pin={pin}
-    /> : null;
+    return pin ? (
+      <ChatPaneRenderBoundary sessionId={id}>
+        <T3HistoryPane
+          key={pin.key + id}
+          onCreated={props.onSessionCreated ? (session) => props.onSessionCreated?.(session, { runtimePin: pin, source: "handoff" }) : undefined}
+          sessionId={id}
+          title={props.sessionTitleById?.get(id)}
+          pin={pin}
+        />
+      </ChatPaneRenderBoundary>
+    ) : null;
   }
   return (
     <ChatPaneRenderBoundary sessionId={props.lockSessionId ?? props.initialSessionId ?? null}>
