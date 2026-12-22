@@ -50,6 +50,12 @@ private enum LocationCopyState: Equatable {
   case failed(String)
 }
 
+private struct LocationCopySheetTarget: Identifiable {
+  let project: AccountProject
+  let machine: AccountMachine
+  var id: String { "\(project.id):\(machine.machineKey)" }
+}
+
 /// The folder new lanes use on one computer, as far as the phone knows: a
 /// change it just made wins over the list until the list shows it. Pure.
 func projectLocationMainFolder(_ computer: ProjectLocationComputer, justChosen: String?) -> String? {
@@ -68,6 +74,7 @@ struct ProjectLocationScreen: View {
   @Environment(\.dismiss) private var dismiss
 
   @State private var copyJobs: [String: LocationCopyState] = [:]
+  @State private var copySheetTarget: LocationCopySheetTarget?
   /// "Use for new lanes" by checkout id.
   @State private var mainJobs: [String: LocationCopyState] = [:]
   /// The folder each computer now uses, by account machine key, until the
@@ -109,6 +116,17 @@ struct ProjectLocationScreen: View {
     // A choice the list now shows is the list's again: a later change from
     // another device must win over it.
     .onChange(of: project) { _, next in reconcileChosenMain(next) }
+    .sheet(item: $copySheetTarget) { target in
+      PhoneCopySheet(
+        project: target.project,
+        machineKey: target.machine.machineKey,
+        name: target.machine.presentedName,
+        onReady: { _, _ in
+          copyJobs[target.machine.machineKey] = .done
+          Task { await store.refresh() }
+        }
+      )
+    }
   }
 
   /// Drops each choice the list already shows as the main folder.
@@ -332,22 +350,11 @@ struct ProjectLocationScreen: View {
     }
   }
 
-  /// Connects the computer when it is not live, then sends the clone job to
-  /// it over its own link. One copy at a time.
+  /// Presents the copy planner sheet so the user can review or choose the
+  /// destination folder before copying onto the target computer.
   private func putCopy(_ project: AccountProject, on machine: AccountMachine) {
     guard !copyJobs.values.contains(.copying) else { return }
-    copyJobs[machine.machineKey] = .copying
-    Task { @MainActor in
-      switch await syncService.putAccountProjectCopy(project, onAccountMachine: machine.machineKey) {
-      case .failure(let failure):
-        copyJobs[machine.machineKey] = .failed(failure.message)
-      case .success:
-        copyJobs[machine.machineKey] = .done
-        // The new folder reaches the account on that computer's next
-        // publish; read the list once so its card shows sooner.
-        Task { await store.refresh() }
-      }
-    }
+    copySheetTarget = LocationCopySheetTarget(project: project, machine: machine)
   }
 
   // MARK: Helpers

@@ -120,7 +120,10 @@ export function homeProjectPicksFor(
     if (location !== row.group.primary) addCopy(location.summary, location.reachable);
   }
   const gitOriginUrl = row.rp.gitOriginUrl ?? row.rp.remote?.gitOriginUrl;
-  const isLocalOnlyAccountRow = !gitOriginUrl || gitOriginUrl.startsWith("local:");
+  const isLocalOnlyAccountRow = row.storageKind === "local"
+    || !gitOriginUrl
+    || gitOriginUrl.startsWith("local:")
+    || gitOriginUrl.startsWith("https://local:");
   if (row.kind === "account" && !isLocalOnlyAccountRow) {
     const binding = adeCloudBinding({
       accountProjectId: row.key,

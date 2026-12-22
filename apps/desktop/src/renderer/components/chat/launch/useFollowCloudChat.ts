@@ -5,7 +5,7 @@ import { BRAND } from "../../../../shared/brand";
 import { extractError } from "../../../lib/format";
 import { navigateToAppTarget } from "../../../lib/openExternal";
 import { workChatPath } from "../../../lib/workChatPath";
-import type { AccountCloudLaunchEntry } from "../../../state/accountCloudLaunches";
+import { markCloudLaunchFollowed, type AccountCloudLaunchEntry } from "../../../state/accountCloudLaunches";
 import { useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { useRetainedCrossMachineSlices } from "../../../state/crossMachineLanes";
 import { useOptionalWebWorkspace, useWebMachines } from "../../../webclient/workspace/WebWorkspaceContext";
@@ -78,6 +78,7 @@ export function useFollowCloudChat(args: {
           captureCloudChatAutoOpened({ outcome: "opened", waitMs: Date.now() - startedAt });
         }
         navigate(pending.path);
+        markCloudLaunchFollowed(pending.launchId);
       }
     };
     document.addEventListener("visibilitychange", flushDeferred);
@@ -110,6 +111,7 @@ export function useFollowCloudChat(args: {
         captureCloudChatAutoOpened({ outcome: "opened", waitMs: 0 });
       }
       navigateToAppTarget({ kind: "chat", sessionId: record.sessionId, laneId: record.laneId ?? null });
+      markCloudLaunchFollowed(record.launchId);
       return;
     }
     currentOpenRef.current = record.launchId;
@@ -202,6 +204,7 @@ export function useFollowCloudChat(args: {
       }
       currentOpenRef.current = null;
       navigate(targetPath);
+      markCloudLaunchFollowed(connectedChat.launchId);
     };
     if (connectedChatListed) {
       go();

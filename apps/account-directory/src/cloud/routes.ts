@@ -1,4 +1,4 @@
-import { unverifiedLimit } from "./unverifiedBackstop";
+import { tightenedBar, unverifiedLimit } from "./unverifiedBackstop";
 import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
 import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
@@ -1502,6 +1502,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
 
 /** A copy's size, disk and room on the account, worked out once its rules said yes (`planFork`). */
 type ForkPlan = {
+  soft: boolean;
   account: AccountRow;
   size: CloudSize;
   diskGb: number;
@@ -1521,6 +1522,7 @@ async function planFork(
   body: Record<string, unknown>,
   metadataIn: Record<string, string>,
   { now, waitUntil }: CloudRequestContext,
+  clientRequest?: Request,
 ): Promise<{ ok: true; plan: ForkPlan } | { ok: false; response: Response }> {
   const no = (response: Response) => ({ ok: false as const, response });
   const { account, computers, outOfHoursFor } = await getAccountContext(env, computer.user_id, now);
@@ -1536,6 +1538,19 @@ async function planFork(
     ? cloudSizeFor(computer.type, resources.cpu, resources.memory)
     : cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
   if (!size) return no(badRequest("That size isn't one DAEX Cloud offers."));
+  const network = clientRequest ? await unverifiedLimit(env, clientRequest, account, "cloud_create", now, waitUntil) : null;
+  if (network?.refusal) return no(network.refusal);
+  // A queued copy runs without its original HTTP request. Recheck the
+  // account's recorded network limits before reserving the computer.
+  const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
+  if (await isUnverifiedFreeAccount(env, account)) {
+    if ((isProduction(env) || account.unverified_admitted_at != null) && (await readCloudSettings(env)).free_github_gate !== "open") {
+      return no(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
+    }
+    if (soft && (size.tier !== "small" || computers.length >= 1)) {
+      return no(fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use more than one Small computer.", 429));
+    }
+  }
   // Only the copy's own size: a Small copy never uses hours.
   const empty = outOfHoursFor(size.multiplierMilli);
   if (empty) return no(refuse(empty));
@@ -1552,14 +1567,14 @@ async function planFork(
   if (requestedDisk !== computer.disk_gb && requestedDisk % DISK_STEP_GB !== 0) return no(badDiskStep());
   const tooBig = tierRefusal(size, requestedDisk, requestedDisk === computer.disk_gb);
   if (tooBig) return no(refuse(tooBig));
-  return { ok: true, plan: { account, size, diskGb: requestedDisk, track, refuse } };
+  return { ok: true, plan: { account, size, soft, diskGb: requestedDisk, track, refuse } };
 }
 
 /** Why a copy of `computer` with this fork body would be refused now, or null when it may go ahead (the server copy's start). */
-export async function forkRefusal(env: CloudEnv, computer: ComputerRow, body: Record<string, unknown>, ctx: CloudRequestContext): Promise<Response | null> {
+export async function forkRefusal(env: CloudEnv, computer: ComputerRow, body: Record<string, unknown>, ctx: CloudRequestContext, clientRequest?: Request): Promise<Response | null> {
   const metadataIn = clientMetadataOf(body.metadata);
   if (!metadataIn) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  const planned = await planFork(env, computer, body, metadataIn, ctx);
+  const planned = await planFork(env, computer, body, metadataIn, ctx, clientRequest);
   return planned.ok ? null : planned.response;
 }
 
@@ -1568,7 +1583,7 @@ export async function forkRefusal(env: CloudEnv, computer: ComputerRow, body: Re
  * server copy): the same replay, rules, reservation, billing and metadata as
  * a create. `extras.onMade`'s statements land in the fork's adoption batch.
  */
-export async function forkComputer(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
+export async function forkComputer(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade" | "clientRequest">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
   const refused = (response: Response): CreateComputerOutcome => ({ kind: "refused", response });
   const { body } = extras;
   const { now } = ctx;
@@ -1580,7 +1595,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
     const replay = await replayAndFinish(env, provider, computer.user_id, metadataIn.ade_request_id, now);
     if (replay) return replay;
   }
-  const planned = await planFork(env, computer, body, metadataIn, ctx);
+  const planned = await planFork(env, computer, body, metadataIn, ctx, extras.clientRequest);
   if (!planned.ok) return refused(planned.response);
   const { account, size, diskGb, track, refuse } = planned.plan;
 
@@ -1588,6 +1603,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
   const name = computerName(body.name);
   const reservation = await reserveComputer(env, account, {
     size,
+    soft: planned.plan.soft,
     diskGb,
     moveFromInstanceId: null,
     name: name ?? computer.name,
@@ -1623,7 +1639,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
 }
 
 /** `forkComputer` for a step nobody's request runs (the minute cron's server copy): the free plan's GitHub rules are settled first, as `createComputerSettled` does. */
-export async function forkComputerSettled(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
+export async function forkComputerSettled(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade" | "clientRequest">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
   await settleFreePlanGithub(env, await loadAccount(env, computer.user_id, ctx.now), ctx);
   return forkComputer(env, computer, provider, extras, ctx);
 }
@@ -1631,7 +1647,7 @@ export async function forkComputerSettled(env: CloudEnv, computer: ComputerRow, 
 async function handleFork(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  return createAnswerOf(await forkComputer(env, computer, provider, { body }, ctx));
+  return createAnswerOf(await forkComputer(env, computer, provider, { body, clientRequest: request }, ctx));
 }
 
 /**
@@ -1703,6 +1719,11 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
 
   const size = cloudSizeFor(computer.type, body.cpu ?? computer.cpu, body.memory ?? computer.memory_gb);
   if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
+  if (size.tier !== "small") {
+    const network = await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil);
+    if (network.refusal) return network.refusal;
+    if (network.soft) return fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use a larger computer.", 429);
+  }
   // The size it runs at after: at 0 hours a resize to Small (or a Small's disk grow) goes ahead, one to a bigger size doesn't.
   const empty = outOfHoursFor(size.multiplierMilli);
   if (empty) return refuse(empty);
@@ -2515,8 +2536,8 @@ function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRe
 }
 
 /** A server copy's deps: a move's, with the copy's own rules (a fork's). */
-function copyDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext): CopyRouteDeps {
-  return { ...moveDepsFor(env, provider, ctx), refusal: (source, forkBody) => forkRefusal(env, source, forkBody, ctx) };
+function copyDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext, request: Request): CopyRouteDeps {
+  return { ...moveDepsFor(env, provider, ctx), refusal: (source, forkBody) => forkRefusal(env, source, forkBody, ctx, request) };
 }
 
 const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext) => Promise<Response>> = {
@@ -2644,7 +2665,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
   "POST resize": handleResize,
   "POST fork": handleFork,
   // A copy run here a step at a time, signed in with no app open (`copies.ts`).
-  "POST copy": (request, env, computer, provider, ctx) => handleCopyStart(request, env, computer, copyDepsFor(env, provider, ctx)),
+  "POST copy": (request, env, computer, provider, ctx) => handleCopyStart(request, env, computer, copyDepsFor(env, provider, ctx, request)),
   // To the other kind (Standard ↔ Full), run here a step at a time (`moves.ts`).
   "POST move": (request, env, computer, provider, ctx) => handleMoveStart(request, env, computer, moveDepsFor(env, provider, ctx)),
   "POST free": (request, env, computer, provider, ctx) => handleFreeStart(request, env, computer, {
@@ -3536,7 +3557,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     return providerCall(() => routeAutomations(request, url, path, env, caller.userId, {
       provider,
       now,
-      createComputer: (userId, launchProvider, extras) => createComputer(env, userId, launchProvider, extras, ctx),
+      createComputer: (userId, launchProvider, extras) => createComputer(env, userId, launchProvider, { ...extras, clientRequest: request }, ctx),
     }));
   }
   // A server move's record reads with no provider; a cancel undoes what the move made when one is there.

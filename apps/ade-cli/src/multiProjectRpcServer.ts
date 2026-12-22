@@ -19,7 +19,7 @@ import { readDeletedChatOnDisk } from "../../desktop/src/main/services/chat/dele
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { createProjectCopyService } from "./services/projects/projectCopyService";
-import { COPY_ACTIONS } from "../../desktop/src/shared/projectCopyPlan";
+import { COPY_ACTIONS, projectSyncOptions } from "../../desktop/src/shared/projectCopyPlan";
 import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
@@ -87,7 +87,8 @@ import {
 import { createConnectionFrameDemand } from "./connectionFrameDemand";
 import { readAppControlFrameDemand } from "../../desktop/src/shared/appControlFrameDemand";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
-import { readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
+import { createDaexGitTokenClient } from "../../desktop/src/main/services/codeHosts/daexGitTokenClient";
+import { resolveAccountProjectIdByDaexSlug, readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
 import { setAccountProjectMainCheckout } from "./services/projects/accountProjectMain";
 import { peekSharedUsageTrackingService } from "../../desktop/src/main/services/usage/sharedUsageTracking";
 import { readProjectFolderPresence, readProjectFolderStates } from "./services/projects/projectFolderPresence";
@@ -1257,7 +1258,11 @@ function readCreateProjectInput(
       "projects.create requires parentDir.",
     );
   // Raw: createLocalProject reads it (absent is blank, unknown is refused).
-  return { name, parentDir, template: params.template as CreateProjectInput["template"] };
+  try {
+    return { name, parentDir, template: params.template as CreateProjectInput["template"], ...projectSyncOptions(params) };
+  } catch (error) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, (error as Error).message);
+  }
 }
 
 /** What a clone says about its account add: the project, or why it is not on the account. */
@@ -1430,6 +1435,14 @@ async function createMachineProjectScaffoldService() {
   return createProjectScaffoldService({
     logger: machineProjectLogger,
     githubService: githubService as never,
+    getDaexGitTokenClient: () => createDaexGitTokenClient({
+      ...machineAccountAppGithubOptions(account.accountUserId),
+      getMachineKey: () => process.env.ADE_MACHINE_KEY?.trim() || createSyncCloudRelayStore({
+        filePath: path.join(resolveMachineAdeLayout().secretsDir, "sync-cloud-relay.json"),
+      }).getMachineIdentity().machineKey,
+      resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlug(resolveMachineAdeLayout().adeDir, account.accountUserId(), slug),
+      logger: machineProjectLogger,
+    }),
   });
 }
 
@@ -2239,7 +2252,7 @@ function machineCloneIntoFolder(
 /**
  * `machines.cloneForAgent`'s work, for this machine's own brain: a new cloud
  * computer of a server launch sets its lane's repository up at boot, with the
- * same rules (GitHub only, its canonical URL, this machine's own Git
+ * same rules (GitHub or DAEX, its canonical URL, this machine's own Git
  * sign-in, an existing checkout wins). That launch asks for a partial clone
  * (`partialClone`), which only a DAEX Cloud computer makes. `freshClone`:
  * this call ran the clone (not a checkout that was here already).

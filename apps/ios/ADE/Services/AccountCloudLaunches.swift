@@ -178,9 +178,12 @@ final class AccountCloudLaunchStore: ObservableObject {
   private static let lastModelKey = "ade.cloudChat.lastModel.v1"
 
   func entries(forOrigin origin: String, instances: [CloudServerInstance] = []) -> [Entry] {
-    let key = origin.lowercased()
+    let key = AccountProject.normalizeCloudOrigin(origin)
+    guard !key.isEmpty else { return [] }
     return entries.filter {
-      $0.origin == key && $0.record?.state != "cancelled" && !hiddenIds.contains($0.launchId)
+      AccountProject.normalizeCloudOrigin($0.origin ?? "") == key
+        && $0.record?.state != "cancelled"
+        && !hiddenIds.contains($0.launchId)
         && !isReplaced($0.launchId, instances: instances)
     }
   }

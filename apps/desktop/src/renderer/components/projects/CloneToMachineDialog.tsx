@@ -48,9 +48,23 @@ export function CloneToMachineDialog({
   }, [open, repoKey, machine.machineId]);
   const job = useCopyJobs(repoKey).find((entry) => entry.key === copyJobKey(repoKey, machine.machineId));
   const busy = job?.status === "cloning";
+  const planExpired = plan.expiresAt != null && Date.now() >= plan.expiresAt;
   const start = () => {
     if (!plan.planId || busy) return;
-    startCopyJob({ repoKey, url, name: repoName, parentDir: null, planId: plan.planId, displayName: repoName, machine }, (result) => {
+    if (planExpired) {
+      plan.refresh();
+      return;
+    }
+    startCopyJob({
+      repoKey,
+      url,
+      name: repoName,
+      parentDir: null,
+      planId: plan.planId,
+      chosenMatch: plan.chosenMatch ?? null,
+      displayName: repoName,
+      machine,
+    }, (result) => {
       if (!active.current) return;
       active.current = false;
       onReady(result);
@@ -60,8 +74,8 @@ export function CloneToMachineDialog({
     description={sendsMessage ? "Your message will be sent when the project is ready." : "This includes pushed changes. Other folders stay where they are."}
     onOpenChange={(next) => { if (!next) onCancel(); }}
     actions={[
-      { label: busy ? "Copying project..." : job?.failure ? "Retry" : confirmLabel, busy, onClick: start,
-        disabled: !plan.planId || plan.placement === "blocked" || plan.placement === "choose" },
+      { label: busy ? "Copying project..." : planExpired ? "Refresh folder" : job?.failure ? "Retry" : confirmLabel, busy, onClick: start,
+        disabled: !plan.planId || plan.placement === "blocked" || (plan.placement === "choose" && !plan.chosenMatch) },
       { label: "Cancel", onClick: onCancel },
     ]}>
     <PlannedDestination plan={plan} machineName={machine.name} targetId={machine.targetId} disabled={busy} />

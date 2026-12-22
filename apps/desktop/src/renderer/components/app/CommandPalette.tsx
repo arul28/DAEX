@@ -2225,10 +2225,18 @@ function CommandPaletteBody({
         "/work",
       );
       try {
-        if (location.kind === "remote" && result.projectId) {
-          await switchRemoteProject(location.targetId, result.projectId);
-        } else {
-          await switchProjectToPath(result.rootPath);
+        const currentBinding = useAppStore.getState().projectBinding;
+        const alreadyOpen = location.kind === "remote" && result.projectId
+          ? currentBinding?.kind === "remote"
+            && currentBinding.targetId === location.targetId
+            && currentBinding.projectId === result.projectId
+          : currentBinding?.kind === "local" && currentBinding.rootPath === result.rootPath;
+        if (!alreadyOpen) {
+          if (location.kind === "remote" && result.projectId) {
+            await switchRemoteProject(location.targetId, result.projectId);
+          } else {
+            await switchProjectToPath(result.rootPath);
+          }
         }
         navigate("/work");
         onOpenChange(false);

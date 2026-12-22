@@ -1252,9 +1252,10 @@ ${githubReaderPin.key}`;
     if (showWelcome || !projectBinding || projectBinding.kind !== "remote" || isAdeCloudBinding(projectBinding)) {
       return null;
     }
-    const isLocalOnlyRow = activeRepositoryTab?.kind === "account"
+    const isLocalOnlyRow = (activeRepositoryTab?.kind === "account"
       && activeRepositoryTab.repoKeys.length > 0
-      && activeRepositoryTab.repoKeys.every((key) => key.startsWith("local:"));
+      && activeRepositoryTab.repoKeys.every((key) => key.startsWith("local:")))
+      || (activeRepositoryTab?.kind === "this_computer_only" && !projectBinding.gitOriginUrl?.trim());
     if (!isLocalOnlyRow) return null;
     const connection = remoteSnapshotForOffline?.connections.find((entry) => entry.target.id === projectBinding.targetId);
     if (connection?.state === "connected" || connection?.state === "connecting") return null;

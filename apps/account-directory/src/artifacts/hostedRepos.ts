@@ -9,7 +9,7 @@ import { readCloudSettings } from "../cloud/settings";
 import { accountRules, loadAccount, planIdOf, reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { unverifiedLimit } from "../cloud/unverifiedBackstop";
 import { artifacts, artifactsGitHost, deleteRepository, remoteUrl } from "./binding";
-import { GRACE_MS, type HostedAction, type HostedStatus } from "./contract";
+import { GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
 import { latestMove, publishMove } from "./publishMove";
 import { readHosted } from "./reader";
 import { denied, hostedRow, mintToken } from "./tokens";
@@ -23,6 +23,8 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
   const storage = artifacts(env);
   if (!storage || !env.ARTIFACTS_NAMESPACE || !env.ARTIFACTS_ACCOUNT_ID) return unavailable();
+  const requestId = body.requestId;
+  if (requestId !== undefined && !validHostedRequestId(requestId)) return fail("bad_request", "Invalid request id.", 400);
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const branch = body.defaultBranch ?? "main";
   if ((body.initialSeed != null && typeof body.initialSeed !== "boolean") || !name || name.length > 100 || /[\p{Cc}\p{Cf}\\/]/u.test(name) || typeof branch !== "string" ||
@@ -30,6 +32,19 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     return fail("bad_request", "Choose a valid project and branch name.", 400);
   }
   if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
+  // The unique key is written in the same batch as the project. Replays do
+  // not consume quota, and a concurrent loser removes only its own random slug.
+  const replay = async () => {
+    if (!requestId) return null;
+    const row = await env.DB.prepare("select project_id, slug, state from daex_hosted_repos where user_id = ? and create_request_id = ?")
+      .bind(userId, requestId).first<{ project_id: string; slug: string; state: string }>();
+    if (!row) return null;
+    const project = await readProject(env.DB, userId, row.project_id);
+    if (row.state !== "active" || !project || project.removedAt != null || project.host !== "daex") return notFound();
+    return json({ project, remoteUrl: remoteUrl(env, row.slug), cursor: await readAccountProjectsCursor(env.DB, userId) });
+  };
+  const previous = await replay();
+  if (previous) return previous;
   let account = await loadAccount(env, userId, now);
   if (await settleFreePlanGithub(env, account, { now, waitUntil })) account = await loadAccount(env, userId, now);
   if (accountRules(account) === "free" && (account.free_refused_at != null || account.free_github_hold != null ||
@@ -71,13 +86,15 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     created = true;
     if (body.initialSeed) await seedEmptyBranch(env, slug, branch, now);
     id = await createHostedProject(env.DB, userId, { host: "daex", stableId: slug, repoKey, name, owner: "p",
-      defaultBranch: branch, canonicalRepoKey: null, repoId: null }, env.ARTIFACTS_NAMESPACE, now);
+      defaultBranch: branch, canonicalRepoKey: null, repoId: null }, env.ARTIFACTS_NAMESPACE, now, requestId ?? null);
   } catch (error) {
     // A lost D1 acknowledgement may hide a committed row. Never remove a bound repo.
     if (!await env.DB.prepare("select 1 from daex_hosted_repos where slug = ?").bind(slug).first()) {
       if (created) await deleteRepository(env, slug);
       await env.DB.prepare("update daex_hosted_usage_days set repos_created = repos_created - 1 where day = ? and user_id = ?").bind(utcDay(now), userId).run();
     }
+    const winner = await replay();
+    if (winner) return winner;
     throw error;
   }
   captureArtifactsEvent(env, waitUntil, userId, { action: "repo_created", storageKind: "daex" }, id, now);

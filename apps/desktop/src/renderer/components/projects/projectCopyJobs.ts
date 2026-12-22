@@ -46,6 +46,8 @@ export type CopyJob = {
   /** Parent folder on the machine; null lets the machine use its default. */
   parentDir: string | null;
   planId?: string;
+  /** Exact existing checkout path picked from a `choose` plan. */
+  chosenMatch?: string | null;
   displayName: string;
   machine: CopyJobMachine;
   status: CopyJobStatus;
@@ -102,10 +104,14 @@ function dropJob(key: string): void {
 
 async function cloneOnMachine(job: CopyJob): Promise<CopyOpenTarget> {
   const targetId = job.machine.targetId;
-  const plan = job.planId ? null : await window.ade.projects.planCopy({
+  const planCopy = window.ade?.projects?.planCopy;
+  if (!job.planId && !planCopy) {
+    throw new Error("Project copy is not available in this environment.");
+  }
+  const plan = job.planId ? null : await planCopy!({
     targetId, source: { explicitCloneUrl: job.url }, reason: "copy", parentOverride: job.parentDir, projectName: job.name,
   });
-  const result = await ensurePlannedCopy(job.planId ?? plan!.planId, targetId);
+  const result = await ensurePlannedCopy(job.planId ?? plan!.planId, targetId, job.chosenMatch ?? null);
   const { rootPath, projectId } = result;
   return targetId ? { kind: "remote", targetId, projectId, rootPath, displayName: job.displayName }
     : { kind: "local", rootPath, displayName: job.displayName };

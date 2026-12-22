@@ -1490,11 +1490,14 @@ struct HubInlineComposer: View {
   /// The cloud lanes of one account project, from the account's ADE Cloud
   /// computers (each holds one lane), newest name order.
   private func accountCloudLanes(accountProjectId: String) -> [RemoteRosterLane] {
-    guard let project = accountProjects.liveProjects.first(where: { $0.id == accountProjectId }) else { return [] }
-    let origin = "\(project.host)/\(project.owner)/\(project.name)".lowercased()
+    guard let project = accountProjects.liveProjects.first(where: { $0.id == accountProjectId }),
+          let origin = project.canonicalCloudOrigin else { return [] }
     var seen = Set<String>()
     return syncService.cloudServerInstances.compactMap { instance -> RemoteRosterLane? in
-      guard instance.projectOrigin == origin, let id = instance.laneId, seen.insert(id).inserted else { return nil }
+      guard let instanceOrigin = instance.projectOrigin.map(AccountProject.normalizeCloudOrigin),
+            instanceOrigin == origin,
+            let id = instance.laneId,
+            seen.insert(id).inserted else { return nil }
       return RemoteRosterLane(id: id, name: instance.laneName ?? "Lane", laneType: "worktree", branchRef: instance.laneBranch)
     }
     .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }

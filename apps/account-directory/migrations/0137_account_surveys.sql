@@ -22,3 +22,5 @@ create table account_survey_events (
   primary key (user_id,event_id)
 );
 create unique index account_survey_sending on account_survey_events(offer_id) where accepted_at is null;
+create index if not exists account_survey_events_offer_shown
+  on account_survey_events(offer_id, kind) where accepted_at is not null;

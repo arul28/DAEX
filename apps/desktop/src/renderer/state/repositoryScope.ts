@@ -25,6 +25,7 @@ import type { OpenProjectBinding } from "../../shared/types";
 import { useAppStore } from "./appStore";
 import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { THIS_MACHINE_NAME } from "../../shared/machineIdentity";
+import { arePathsEqual } from "../lib/pathUtils";
 import { originUrlForBinding, subscribeProjectOriginMemory } from "../components/lanes/laneMachines";
 import { useStableBinding } from "./laneMachineRouting";
 import { useRemoteTargetState, withMachineTimeout } from "./projectMachines";
@@ -70,6 +71,16 @@ function repositoryTabForBinding(
       host,
       repoKeys: [repoKey],
     };
+  }
+  if (!repoKey && list.state === "ready") {
+    const matched = list.projects.find((row) => {
+      if (binding.kind === "remote" && row.id === binding.projectId) return true;
+      return row.copies.some((copy) =>
+        (binding.kind === "remote" && copy.checkoutId === binding.projectId)
+        || (Boolean(binding.rootPath) && arePathsEqual(copy.rootPath, binding.rootPath)),
+      );
+    });
+    if (matched) return repositoryTabFromAccountProject(matched, { iconDataUrl });
   }
   return thisComputerOnlyTab({ rootPath: binding.rootPath, displayName: binding.displayName, iconDataUrl });
 }

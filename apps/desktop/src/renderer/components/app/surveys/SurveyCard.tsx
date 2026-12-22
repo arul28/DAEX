@@ -1,5 +1,7 @@
 import { markUnaskedShown } from "../../../onboarding/unaskedBudget";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { useAccountUserId } from "../../../lib/account";
+import { webAnalyticsAllowed } from "../../../webclient/preConnectAnalytics";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChatCircleText } from "@phosphor-icons/react";
 import {
@@ -8,6 +10,7 @@ import {
   SURVEY_REWARD_MIN_FEEDBACK_CHARS,
   type ProductSurvey,
   type ProductSurveyAnswer,
+  type ProductSurveyBridge,
   type ProductSurveyQuestion,
 } from "../../../../shared/types/productSurveys";
 import { APP_BANNER_PRIORITY, useAppBanner, useVisibleAppSuggestion, type NoticeAction } from "../../ui/notice";
@@ -16,6 +19,36 @@ import { openExternalUrl } from "../../../lib/openExternal";
 import { BRAND } from "../../../../shared/brand";
 
 const BANNER_ID = "product-survey";
+const DISMISS_RETRY_DELAYS_MS = [1_500, 5_000] as const;
+
+/**
+ * Deliver a survey dismissal in the background after the card has already closed
+ * locally. Retries only the original dismissal event and never touches `send()`.
+ */
+async function deliverSurveyDismissal(args: {
+  bridge: ProductSurveyBridge | undefined;
+  shownReceipt: Promise<boolean> | null;
+  surveyId: string;
+  partiallyCompleted: boolean;
+  shownForMs: number | undefined;
+}): Promise<void> {
+  if (!args.bridge) return;
+  const shown = await (args.shownReceipt ?? Promise.resolve(false)).catch(() => false);
+  if (!shown) return;
+  const payload = {
+    kind: "dismissed" as const,
+    surveyId: args.surveyId,
+    partiallyCompleted: args.partiallyCompleted,
+    shownForMs: args.shownForMs,
+  };
+  for (let attempt = 0; attempt <= DISMISS_RETRY_DELAYS_MS.length; attempt += 1) {
+    const result = await args.bridge.record(payload).catch(() => null);
+    if (result?.accepted) return;
+    const delayMs = DISMISS_RETRY_DELAYS_MS[attempt];
+    if (delayMs == null) return;
+    await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+  }
+}
 
 /** Layout only: the kit classes own colour and type. */
 const STACK: CSSProperties = { display: "flex", flexDirection: "column", gap: 6, marginTop: 2 };
@@ -107,21 +140,64 @@ export default function SurveyCard({
     onDone();
   }, [onDone]);
 
+  const accountUserId = useAccountUserId();
+  const initialUserIdRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (initialUserIdRef.current === undefined) {
+      initialUserIdRef.current = accountUserId;
+      return;
+    }
+    if (initialUserIdRef.current !== accountUserId && !doneRef.current) {
+      finish();
+    }
+  }, [accountUserId, finish]);
+
+  useEffect(() => {
+    const checkConsent = () => {
+      if (doneRef.current) return;
+      if (isWebClientMode() && !webAnalyticsAllowed()) {
+        finish();
+        return;
+      }
+      const getStatus = window.ade?.analytics?.getStatus;
+      if (!getStatus) return;
+      void getStatus().then((status) => {
+        if (!doneRef.current && status && status.enabled === false) {
+          finish();
+        }
+      }).catch(() => {});
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === "ade:web-product-analytics-enabled") checkConsent();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", checkConsent);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", checkConsent);
+    };
+  }, [finish]);
+
   const dismiss = useCallback(() => {
-    if (doneRef.current || sendingRef.current) return;
-    sendingRef.current = true;
+    if (doneRef.current) return;
     const partiallyCompleted = step > 0 || Object.values(filled).some(Boolean);
-    void (async () => {
-      if (!await shownReceipt.current) return;
-      const result = await bridge?.record({ kind: "dismissed", surveyId: survey.id, partiallyCompleted, shownForMs: shownForMs() }).catch(() => null);
-      sendingRef.current = false;
-      if (result?.accepted) finish();
-      else setRetry(true);
-    })();
+    const dwellMs = shownForMs();
+    finish();
+    void deliverSurveyDismissal({
+      bridge,
+      shownReceipt: shownReceipt.current,
+      surveyId: survey.id,
+      partiallyCompleted,
+      shownForMs: dwellMs,
+    });
   }, [bridge, filled, finish, step, survey.id]);
 
   const send = useCallback(async (override: Record<string, ProductSurveyAnswer> = {}) => {
     if (doneRef.current || sendingRef.current) return;
+    if (isWebClientMode() && !webAnalyticsAllowed()) {
+      finish();
+      return;
+    }
     const answers: Record<string, ProductSurveyAnswer> = {};
     for (const q of survey.questions) {
       const other = otherLabel(q);
@@ -143,11 +219,21 @@ export default function SurveyCard({
     }
     Object.assign(answers, override);
     sendingRef.current = true;
-    if (!await shownReceipt.current) return;
+    if (!await shownReceipt.current) {
+      sendingRef.current = false;
+      return;
+    }
     const result = await bridge?.record({ kind: "sent", surveyId: survey.id, answers, shownForMs: shownForMs() }).catch(() => null);
     sendingRef.current = false;
+    if (doneRef.current) return;
     // Thank the person only for an answer that left; otherwise keep the card so they can try again.
     if (!result?.accepted) {
+      const consentStillOn = !isWebClientMode() || webAnalyticsAllowed();
+      const desktopStatus = await window.ade?.analytics?.getStatus?.().catch(() => null);
+      if (!consentStillOn || desktopStatus?.enabled === false) {
+        finish();
+        return;
+      }
       setRetry(true);
       return;
     }

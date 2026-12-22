@@ -88,7 +88,7 @@ struct RemoteProjectAddSheet: View {
   @State private var outcome: ProjectAddOutcome?
   @State private var publishOwner = ""
   @State private var repositoryPrivate = true
-  @State private var createdRepository: AccountProjectIdentity?
+  @State private var createdRepository: GitHubDirectClient.CreatedProjectRepository?
   /// From GitHub reads the account's GitHub sign-in on this phone, with no
   /// computer chosen.
   @State private var gitHubDirect = false
@@ -151,6 +151,7 @@ struct RemoteProjectAddSheet: View {
                 connected: accountGitHub.state.isConnected,
                 owner: $publishOwner,
                 isPrivate: $repositoryPrivate,
+                createdRepositoryVisibility: matchingCreatedRepositoryVisibility,
                 onConnect: { Task { await accountGitHub.connect() } },
                 isSubmitting: isSubmitting,
                 onChooseParent: { screen = .parentPicker(.create) },
@@ -417,6 +418,17 @@ struct RemoteProjectAddSheet: View {
     }
   }
 
+  private var matchingCreatedRepositoryVisibility: Bool? {
+    guard let created = createdRepository else { return nil }
+    let owner = publishOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+    let name = createName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard created.identity.owner.caseInsensitiveCompare(owner) == .orderedSame,
+          created.identity.name.caseInsensitiveCompare(name) == .orderedSame else {
+      return nil
+    }
+    return created.isPrivate
+  }
+
   /// Whether the chosen computer's ADE can publish a folder for the phone.
   private func createProject() async {
     guard !isSubmitting else { return }
@@ -433,11 +445,20 @@ struct RemoteProjectAddSheet: View {
       let project: AccountProject
       if publishOnCreate {
         let owner = publishOwner.trimmingCharacters(in: .whitespacesAndNewlines)
-        if createdRepository?.owner != owner || createdRepository?.name != name {
+        if let created = createdRepository,
+           created.identity.owner.caseInsensitiveCompare(owner) == .orderedSame,
+           created.identity.name.caseInsensitiveCompare(name) == .orderedSame {
+          if created.isPrivate != repositoryPrivate {
+            let actualLabel = created.isPrivate ? "private" : "public"
+            actionError = "\(created.identity.owner)/\(created.identity.name) was already created on GitHub as \(actualLabel). Keep \(actualLabel) to finish adding it, change visibility on GitHub first, or choose a new name."
+            return
+          }
+        } else {
           createdRepository = try await GitHubDirectClient.shared.createProjectRepository(owner: owner, name: name, isPrivate: repositoryPrivate)
         }
-        guard let identity = createdRepository else { return }
-        project = try await accountProjects.add(identity).project
+        guard let created = createdRepository else { return }
+        project = try await accountProjects.add(created.identity).project
+        createdRepository = nil
       } else {
         project = try await accountProjects.createHosted(name: name)
       }

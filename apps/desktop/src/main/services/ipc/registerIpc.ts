@@ -1,5 +1,5 @@
 import { createProjectCopyService } from "../projects/projectCopyService";
-import { COPY_ACTIONS } from "../../../shared/projectCopyPlan";
+import { COPY_ACTIONS, hostedCreateInput, projectSyncOptions } from "../../../shared/projectCopyPlan";
 import { MAX_DICTATION_PREVIEW_SAMPLES } from "../../../shared/voiceCapture";
 import { checkPerson } from "../passwords/personCheck";
 import { showMacPasswordAutofillMenu } from "../passwords/macPasswordAutofill";
@@ -5226,7 +5226,7 @@ export function registerIpc({
       if (!parentDir) throw new Error("Parent directory is required.");
       const ctx = getCtx();
       try {
-        return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template });
+        return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template, ...projectSyncOptions(arg) });
       } catch (error) {
         return surfaceCodedError(error);
       }
@@ -13492,7 +13492,7 @@ export function registerIpc({
     const list = await localRuntimeConnectionPool?.callSync<unknown>("projects.accountList", {});
     return readHostedProject(input, coerceAccountProjectListResult(list), accountBridge.directoryBaseUrl(), await accountBridge.getAccessToken() ?? "");
   });
-  handle(IPC.projectsCreateHosted, (_event, input) => accountBridge.projectRequest("/account/projects/hosted", input));
+  handle(IPC.projectsCreateHosted, (_event, input) => accountBridge.projectRequest("/account/projects/hosted", hostedCreateInput(input)));
   handle(IPC.projectsNameFromPrompt, async (_event, input: { prompt: string; modelId?: string | null }) => {
     const { resolveProjectNameFromPrompt } = await import("../projects/projectNaming");
     return resolveProjectNameFromPrompt({ prompt: input.prompt, sessionModelId: input.modelId });

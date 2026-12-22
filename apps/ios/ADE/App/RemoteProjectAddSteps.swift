@@ -613,6 +613,8 @@ struct RemoteProjectCreateForm: View {
   let connected: Bool
   @Binding var owner: String
   @Binding var isPrivate: Bool
+  /// Actual visibility if this owner/name was already created on GitHub before a retry.
+  var createdRepositoryVisibility: Bool? = nil
   let onConnect: () -> Void
   let isSubmitting: Bool
   let onChooseParent: () -> Void
@@ -685,6 +687,15 @@ struct RemoteProjectCreateForm: View {
           Text("Private").tag(true)
           Text("Public").tag(false)
         }.pickerStyle(.segmented).padding(12)
+        if let createdVisibility = createdRepositoryVisibility {
+          let actualLabel = createdVisibility ? "private" : "public"
+          let message = createdVisibility == isPrivate
+            ? "Already created on GitHub as \(actualLabel). Tap Create to finish adding it."
+            : "Already created on GitHub as \(actualLabel). Switch back to \(actualLabel) to finish adding it, or pick a new name."
+          InlineProjectNotice(message: message, tone: createdVisibility == isPrivate ? .muted : .danger)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+        }
       }
     }
   }

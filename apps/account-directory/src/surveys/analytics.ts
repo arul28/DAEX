@@ -37,11 +37,23 @@ export async function catalog({ host, token }: Target, now: number) {
 export function eventProperties(input: SurveyEvent, survey: ProductSurvey, uuid: string) {
   const responses = input.kind === "sent" ? validateSurveyAnswers(survey, input.answers) : undefined;
   if (responses === null) return null;
-  return sanitizeSurveyEventProperties(`survey ${input.kind}`, {
+  const properties = sanitizeSurveyEventProperties(`survey ${input.kind}`, {
     surveyId: survey.id, surveyName: survey.name, iteration: survey.iteration, questions: survey.questions,
-    submissionId: uuid, responses, shownForMs: input.kind !== "shown" ? input.shownForMs : undefined,
+    submissionId: uuid, shownForMs: input.kind !== "shown" ? input.shownForMs : undefined,
     partiallyCompleted: input.kind === "dismissed" && input.partiallyCompleted === true,
   });
+  if (!properties || !responses) return properties;
+  for (const question of survey.questions) {
+    const answer = responses[question.id];
+    if (answer == null || !/^[A-Za-z0-9-]{1,64}$/.test(question.id)) continue;
+    const key = `$survey_response_${question.id}`;
+    if (question.type === "rating") properties[key] = Number(answer);
+    if (question.type === "single_choice" || question.type === "multiple_choice") {
+      const indices = (Array.isArray(answer) ? answer : [answer]).map((item) => question.choices.indexOf(item));
+      properties[key] = question.type === "single_choice" ? indices[0] : indices;
+    }
+  }
+  return properties;
 }
 
 export const submissionUuid = (userId: string, eventId: string) => uuidFromSeed("account-survey:" + userId + ":" + eventId);

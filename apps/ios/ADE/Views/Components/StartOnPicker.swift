@@ -343,10 +343,14 @@ extension SyncService {
     return try decode(raw, as: PhoneCopyPlan.self)
   }
 
-  func ensureProjectCopy(_ plan: PhoneCopyPlan, key: String) async throws -> MobileProjectSummary {
-    guard plan.allowed else { throw PhoneCopyFailure(plan.reason ?? "Choose a folder.") }
-    let raw = try await sendMachineCommand(action: "projects.ensureCopy",
-      args: ["planId": plan.planId, "requestId": UUID().uuidString], onMachine: key)
+  func ensureProjectCopy(_ plan: PhoneCopyPlan, key: String, chosenMatch: String? = nil) async throws -> MobileProjectSummary {
+    let validChoice = plan.placement == "choose" && !(chosenMatch?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    guard plan.allowed || validChoice else { throw PhoneCopyFailure(plan.reason ?? "Choose a folder.") }
+    var args: [String: Any] = ["planId": plan.planId, "requestId": UUID().uuidString]
+    if let chosenMatch, !chosenMatch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      args["chosenMatch"] = chosenMatch
+    }
+    let raw = try await sendMachineCommand(action: "projects.ensureCopy", args: args, onMachine: key)
     var job = try decode(raw, as: PhoneCopyJob.self)
     while ["checking", "copying", "setting_up"].contains(job.stage) {
       try await Task.sleep(for: .seconds(1))
@@ -374,8 +378,15 @@ struct PhoneCopyPlan: Decodable {
   let planId: String
   let placement: String
   let displayPath: String
+  let foundMatchPath: String?
+  let matches: [String]?
+  let expiresAt: Double?
   let reason: String?
   var allowed: Bool { ["registered", "found", "clone"].contains(placement) }
+  var isExpired: Bool {
+    guard let expiresAt else { return false }
+    return Date().timeIntervalSince1970 * 1000 >= expiresAt
+  }
 }
 
 private struct PhoneCopyJob: Decodable {
@@ -391,9 +402,11 @@ struct PhoneCopySheet: View {
   let machineKey: String
   let name: String
   let onReady: (MobileProjectSummary, String) -> Void
+  var onCancel: (() -> Void)? = nil
   @Environment(\.dismiss) private var dismiss
   @State private var key: String?
   @State private var plan: PhoneCopyPlan?
+  @State private var chosenMatch: String?
   @State private var path = "~"
   @State private var browsing = false
   @State private var working = false
@@ -414,24 +427,52 @@ struct PhoneCopySheet: View {
             Text(name).font(.headline)
             if let plan {
               ADESettingsRows {
-                ADESettingsRow(title: plan.placement == "found" ? "Found in" : "Copies to", hint: plan.displayPath) {
+                ADESettingsRow(
+                  title: plan.placement == "found" || chosenMatch != nil ? "Found in" : "Copies to",
+                  hint: chosenMatch ?? plan.displayPath
+                ) {
                   Button("Change") { browsing = true }.disabled(working)
                 }
               }
+              if plan.placement == "choose", let matches = plan.matches, !matches.isEmpty {
+                ADESettingsSection("Choose an existing folder") {
+                  ADESettingsRows {
+                    ForEach(matches, id: \.self) { match in
+                      Button {
+                        chosenMatch = match
+                      } label: {
+                        ADESettingsRow(title: match) {
+                          if chosenMatch == match {
+                            Image(systemName: "checkmark")
+                              .foregroundStyle(ADEColor.accent)
+                          }
+                        }
+                      }
+                      .buttonStyle(ADEKitRowButtonStyle())
+                      .disabled(working)
+                    }
+                  }
+                }
+              }
               if let reason = plan.reason { Text(reason).foregroundStyle(.secondary) }
-              Button(working ? "Copying project…" : plan.placement == "found" ? "Use this folder" : "Add copy") {
+              let canSubmit = (plan.allowed || (plan.placement == "choose" && chosenMatch != nil)) && !working
+              Button(working ? "Copying project..." : (plan.placement == "found" || chosenMatch != nil) ? "Use this folder" : "Add copy") {
                 guard let key else { return }
+                if plan.isExpired {
+                  Task { await preview() }
+                  return
+                }
                 working = true
                 Task {
                   defer { working = false }
                   do {
-                    let folder = try await sync.ensureProjectCopy(plan, key: key)
+                    let folder = try await sync.ensureProjectCopy(plan, key: key, chosenMatch: chosenMatch)
                     dismiss()
                     onReady(folder, key)
                   } catch { problem = error.localizedDescription }
                 }
-              }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(!plan.allowed || working)
-            } else if problem == nil { ProgressView("Checking folder…") }
+              }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(!canSubmit)
+            } else if problem == nil { ProgressView("Checking folder...") }
             if let problem {
               Text(problem).foregroundStyle(.secondary)
               Button("Check again") { Task { await preview() } }
@@ -441,7 +482,12 @@ struct PhoneCopySheet: View {
       }
       .navigationTitle(project.name)
       .navigationBarTitleDisplayMode(.inline)
-      .toolbar { Button("Cancel") { dismiss() }.disabled(working) }
+      .toolbar {
+        Button("Cancel") {
+          onCancel?()
+          dismiss()
+        }.disabled(working)
+      }
       .interactiveDismissDisabled(working)
       .task { await preview() }
     }
@@ -450,6 +496,7 @@ struct PhoneCopySheet: View {
   private func preview(parent: String? = nil) async {
     problem = nil
     plan = nil
+    chosenMatch = nil
     switch await sync.connectForStartOn(accountMachineKey: machineKey) {
     case .failure(let failure): problem = failure.message
     case .success(let connected):

@@ -143,12 +143,13 @@ export function NewProjectFields({
 
               <div className="flex flex-col gap-1">
                 <span className="text-[11.5px] font-medium text-muted-fg">Visibility</span>
-                <div className="kit-seg" data-case="sentence" role="radiogroup" aria-label="Repository visibility">
+                <div className="kit-seg flex w-full" data-case="sentence" role="radiogroup" aria-label="Repository visibility">
                   <button
                     type="button"
                     role="radio"
                     aria-checked={state.visibility === "private"}
                     disabled={state.pending}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5"
                     onClick={() => state.setVisibility("private")}
                   >
                     <LockSimple size={12} aria-hidden />
@@ -159,6 +160,7 @@ export function NewProjectFields({
                     role="radio"
                     aria-checked={state.visibility === "public"}
                     disabled={state.pending}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5"
                     onClick={() => state.setVisibility("public")}
                   >
                     <GlobeHemisphereWest size={12} aria-hidden />

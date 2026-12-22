@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import type { RecentProjectSummary, RemoteRuntimeConnectionSnapshot } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
-import { adeCloudProjectOf } from "../../state/adeCloudTabs";
+import { adeCloudProjectOf, canonicalAccountProjectOrigin } from "../../state/adeCloudTabs";
 import { useAccountProjectList, useRepositoryCopySources, useThisMachineKey } from "../../state/useRepositoryCopies";
 import { readThisComputerCatalog, useThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
 import { foreignCopyPaths } from "../app/projectTabGrouping";
@@ -87,6 +87,7 @@ export function useHomeAccountProjects(args: {
   pendingForgetKeys: ReadonlySet<string>;
 }): {
   list: HomeProjectList;
+  accountListState: "unknown" | "signed_out" | "ready";
   openNoMachineTab: (rp: RecentProjectSummary) => boolean;
 } {
   const { webMode, recentProjects, recentsLoaded, webRecents, webComputers, webComputersByKey, remoteSnapshot, pendingForgetKeys } = args;
@@ -140,20 +141,25 @@ export function useHomeAccountProjects(args: {
   // to ADE Cloud: the normal project tabs, with its cloud lanes.
   const openAdeCloudProject = useAppStore((s) => s.openAdeCloudProject);
   const openNoMachineTab = useCallback((rp: RecentProjectSummary): boolean => {
+    const projectById = rp.remote?.projectId && accountProjects
+      ? accountProjects.find((entry) => entry.id === rp.remote?.projectId) ?? null
+      : null;
     const originUrl = rp.gitOriginUrl ?? rp.remote?.gitOriginUrl ?? null;
-    const origin = cachedGitRemoteIdentity(originUrl);
+    const project = projectById ?? (accountProjects ? accountProjectForOrigin(accountProjects, originUrl) : null);
+    if (project?.storageKind === "local") return false;
+    const canonicalOrigin = project ? canonicalAccountProjectOrigin(project) : originUrl;
+    const origin = cachedGitRemoteIdentity(canonicalOrigin);
     if (!origin) return false;
-    const project = accountProjects ? accountProjectForOrigin(accountProjects, originUrl) : null;
     void openAdeCloudProject({
       accountProjectId: project?.id ?? `repo:${origin}`,
       displayName: project?.name ?? rp.displayName,
-      gitOriginUrl: project ? `https://${project.host || "github.com"}/${project.owner}/${project.name}` : originUrl,
+      gitOriginUrl: canonicalOrigin,
       iconDataUrl: rp.remote?.iconDataUrl ?? (project ? rememberedIcons.get(project.id) ?? null : null),
     }).catch(() => undefined);
     return true;
   }, [accountProjects, openAdeCloudProject]);
 
-  return { list, openNoMachineTab };
+  return { list, accountListState: accountList.state, openNoMachineTab };
 }
 
 const DESKTOP_FIRST_TAB_KEY = "ade.desktopFirstAccountTab.v1";

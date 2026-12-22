@@ -10,7 +10,11 @@ export type CopyPlanState = {
   displayPath: string | null;
   foundMatchPath: string | null;
   planId: string | null;
+  expiresAt: number | null;
   reason: string | null;
+  matches: string[];
+  chosenMatch: string | null;
+  setChosenMatch: (match: string | null) => void;
   refresh: () => void;
   setParentOverride: (dir: string | null) => void;
 };
@@ -27,7 +31,7 @@ export function useCopyPlan(args: Options): CopyPlanState {
   return useDestination(args);
 }
 
-export function useDestination({ enabled, accountProjectId, machineKey, targetId, projectName, origin }: Options & { origin?: string | null }) {
+export function useDestination({ enabled, accountProjectId, machineKey, targetId, projectName, origin }: Options & { origin?: string | null }): CopyPlanState {
   const list = useAccountProjectList();
   const ref = parseCodeHostRemote(origin);
   const project = list.projects.find((row) => accountProjectId ? row.id === accountProjectId : row.repoKey === ref?.repoKey);
@@ -36,6 +40,7 @@ export function useDestination({ enabled, accountProjectId, machineKey, targetId
   const name = project?.name || (ref?.kind === "daex" ? undefined : projectName);
   const scope = JSON.stringify([id, url, targetId, machineKey, name]);
   const [choice, setChoice] = useState<{ scope: string; dir: string | null }>();
+  const [selectedMatch, setSelectedMatch] = useState<{ planId: string; path: string } | null>(null);
   const [version, setVersion] = useState(0);
   const [answer, setAnswer] = useState<{ key: string; plan?: CopyPlan; error?: string }>();
   const dir = choice?.scope === scope ? choice.dir : null;
@@ -43,34 +48,61 @@ export function useDestination({ enabled, accountProjectId, machineKey, targetId
   const current = enabled && answer?.key === key ? answer : null;
   useEffect(() => {
     if (!enabled || (!id && !url)) return;
+    const planCopy = window.ade?.projects?.planCopy;
+    if (!planCopy) {
+      setAnswer({ key, error: "Project copy is not available in this environment." });
+      return;
+    }
     let stale = false;
     const request: CopyRequest = { machineKey, targetId, projectName: name, parentOverride: dir,
       source: id ? { accountProjectId: id } : { explicitCloneUrl: url! } };
-    void window.ade.projects.planCopy(request).then(
+    void planCopy(request).then(
       (plan) => { if (!stale) setAnswer({ key, plan }); },
       (error) => { if (!stale) setAnswer({ key, error: ipcErrorMessage(error) }); },
     );
     return () => { stale = true; };
   }, [enabled, key, id, url, machineKey, targetId, name, dir]);
   const plan = current?.plan;
+  const planId = plan?.planId ?? null;
+  const chosenMatch = planId && selectedMatch?.planId === planId ? selectedMatch.path : null;
+  const setChosenMatch = useCallback((match: string | null) => {
+    if (!planId || !match) {
+      setSelectedMatch(null);
+      return;
+    }
+    setSelectedMatch({ planId, path: match });
+  }, [planId]);
   return {
     loading: Boolean(enabled && (id || url) && !current),
     placement: plan?.placement ?? (current?.error ? "blocked" as const : null),
-    displayPath: plan?.displayPath ?? null,
+    displayPath: chosenMatch ?? plan?.displayPath ?? null,
     foundMatchPath: plan?.foundMatchPath ?? null,
-    planId: plan?.planId ?? null,
+    planId,
+    expiresAt: plan?.expiresAt ?? null,
     reason: current?.error ?? plan?.reason ?? null,
     matches: plan?.matches ?? [],
-    refresh: useCallback(() => setVersion((v) => v + 1), []),
-    setParentOverride: useCallback((next: string | null) => setChoice({ scope, dir: next }), [scope]),
+    chosenMatch,
+    setChosenMatch,
+    refresh: useCallback(() => {
+      setSelectedMatch(null);
+      setVersion((v) => v + 1);
+    }, []),
+    setParentOverride: useCallback((next: string | null) => {
+      setSelectedMatch(null);
+      setChoice({ scope, dir: next });
+    }, [scope]),
   };
 }
 
 export async function ensurePlannedCopy(planId: string, targetId: string | null, chosenMatch?: string | null) {
-  let status: CopyStatus = await window.ade.projects.ensureCopy({ planId, targetId, chosenMatch, requestId: crypto.randomUUID() });
+  const projectsApi = window.ade?.projects;
+  if (!projectsApi?.ensureCopy || !projectsApi?.copyStatus) {
+    throw new Error("Project copy is not available in this environment.");
+  }
+  let status: CopyStatus = await projectsApi.ensureCopy({ planId, targetId, chosenMatch, requestId: crypto.randomUUID() });
   while (["checking", "copying", "setting_up"].includes(status.stage)) {
     await new Promise((resolve) => setTimeout(resolve, 1000));
-    status = await window.ade.projects.copyStatus(status.jobId);
+    status = await projectsApi.copyStatus(status.jobId);
   }
   if (!status.result || status.stage !== "ready") throw new Error(status.reason || "Copy cancelled.");
   return status.result;

@@ -63,6 +63,53 @@ struct AccountProject: Codable, Equatable, Hashable, Identifiable {
     if storageKind == "daex" { return "Synced privately" }
     return host == "github.com" ? "\(owner)/\(name)" : "\(host)/\(owner)/\(name)"
   }
+
+  /// Canonical lowercased repository origin (`github.com/owner/repo` or
+  /// `git.ade-app.dev/p/<slug>`). Nil for local-only projects; never returns
+  /// `daex/p/<display-name>`.
+  var canonicalCloudOrigin: String? {
+    if storageKind == "local" || host.lowercased() == "local" || repoKey.lowercased().hasPrefix("local:") {
+      return nil
+    }
+    let normalizedKey = Self.normalizeCloudOrigin(repoKey)
+    if !normalizedKey.isEmpty,
+       !normalizedKey.hasPrefix("local:"),
+       !normalizedKey.hasPrefix("daex/"),
+       normalizedKey.contains("/") {
+      return normalizedKey
+    }
+    if storageKind == "daex" || host.lowercased() == "daex" {
+      if let slug = stableId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         slug.range(of: "^[a-z0-9]{24}$", options: .regularExpression) != nil {
+        return "git.ade-app.dev/p/\(slug)"
+      }
+      return nil
+    }
+    let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanOwner = owner.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanHost.isEmpty, !cleanOwner.isEmpty, !cleanName.isEmpty else { return nil }
+    return "\(cleanHost)/\(cleanOwner)/\(cleanName)".lowercased()
+  }
+
+  /// Normalizes a repoKey or HTTPS/Git remote URL to `host/path` (lowercased, no `.git`).
+  static func normalizeCloudOrigin(_ raw: String) -> String {
+    var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if value.lowercased().hasPrefix("repo:") {
+      value = String(value.dropFirst("repo:".count))
+    }
+    if value.lowercased().hasPrefix("https://") {
+      value = String(value.dropFirst("https://".count))
+    } else if value.lowercased().hasPrefix("http://") {
+      value = String(value.dropFirst("http://".count))
+    }
+    while value.hasSuffix("/") { value.removeLast() }
+    if value.lowercased().hasSuffix(".git") {
+      value = String(value.dropLast(4))
+    }
+    while value.hasSuffix("/") { value.removeLast() }
+    return value.lowercased()
+  }
 }
 
 extension AccountProject {

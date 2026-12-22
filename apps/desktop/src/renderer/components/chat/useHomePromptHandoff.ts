@@ -138,6 +138,7 @@ export function useHomePromptHandoff(args: {
 
     if (!applied) {
       dropCover(handoff.id);
+      handoff.onLaunchRejected?.("launch_not_applied");
       current.focusComposer();
       return;
     }
@@ -171,6 +172,7 @@ export function useHomePromptHandoff(args: {
     if (args.sendBlockedReason != null && !current.isSendBlockedExempt(pendingSubmit.handoff.text)) {
       setPendingSubmit(null);
       dropCover(pendingSubmit.handoff.id);
+      pendingSubmit.handoff.onLaunchRejected?.(args.sendBlockedReason);
       current.focusComposer();
       return undefined;
     }
@@ -197,10 +199,12 @@ export function useHomePromptHandoff(args: {
         if (!latest.launchMatches(handoff)
           || (latest.sendBlockedReason != null && !latest.isSendBlockedExempt(handoff.text))) {
           dropCover(handoff.id);
+          handoff.onLaunchRejected?.(latest.sendBlockedReason ?? "launch_mismatch");
           latest.focusComposer();
           return;
         }
         setHomeSendCoverPhase(handoff.id, "submitted");
+        handoff.onLaunchAccepted?.();
         latest.submit();
       });
     });

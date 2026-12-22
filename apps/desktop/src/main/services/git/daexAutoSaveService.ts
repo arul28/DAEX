@@ -83,6 +83,7 @@ export type DaexAutoSaveResult =
     };
 
 type LastSavedSnapshot = {
+  headOversized: boolean;
   treeSha: string;
   headSha: string | null;
   commitSha: string;
@@ -106,7 +107,7 @@ function parsePorcelainZ(stdout: string): StatusEntry[] {
     if (code[0] === "R" || code[0] === "C" || code[1] === "R" || code[1] === "C") {
       i += 1;
     }
-    entries.push({ code, path: filePath.replace(/\\/g, "/") });
+    entries.push({ code, path: filePath });
   }
   return entries;
 }
@@ -130,9 +131,9 @@ async function headRangeHasOversizedBlob(
   const range = lastSavedHeadSha && lastSavedHeadSha !== headSha
     ? `${lastSavedHeadSha}..${headSha}`
     : headSha;
-  const revList = await runGit(["rev-list", "--objects", range], { cwd, timeoutMs: 30_000 })
-    .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-  if (revList.exitCode !== 0 || !revList.stdout.trim()) return false;
+  const revList = await runGit(["rev-list", "--objects", "--no-object-names", range], { cwd, timeoutMs: 30_000 });
+  if (revList.exitCode !== 0 || revList.stdoutTruncated) return true;
+  if (!revList.stdout.trim()) return false;
 
   const oids = revList.stdout
     .split(/\r?\n/)
@@ -143,8 +144,8 @@ async function headRangeHasOversizedBlob(
   const batch = await runGit(
     ["cat-file", "--batch-check=%(objecttype) %(objectsize)"],
     { cwd, timeoutMs: 30_000, stdin: `${oids.join("\n")}\n` },
-  ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-  if (batch.exitCode !== 0) return false;
+  );
+  if (batch.exitCode !== 0 || batch.stdoutTruncated) return true;
 
   for (const line of batch.stdout.split(/\r?\n/)) {
     const [type, sizeText] = line.trim().split(" ");
@@ -262,10 +263,10 @@ export function createDaexAutoSaveService(deps: {
       }
 
       const statusRes = await runGit(
-        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
         { cwd: args.worktreePath, timeoutMs: 30_000 },
       );
-      if (statusRes.exitCode !== 0) {
+      if (statusRes.exitCode !== 0 || statusRes.stdoutTruncated) {
         throw new Error(`git status failed: ${statusRes.stderr.trim()}`);
       }
 
@@ -284,7 +285,8 @@ export function createDaexAutoSaveService(deps: {
         let stat: fs.Stats;
         try {
           stat = fs.lstatSync(absPath);
-        } catch {
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           toRemove.push(entry.path);
           continue;
         }
@@ -305,25 +307,36 @@ export function createDaexAutoSaveService(deps: {
         toAdd.push(entry.path);
       }
 
-      if (toRemove.length > 0) {
-        await runGit(["update-index", "--force-remove", "-z", "--stdin"], {
-          cwd: args.worktreePath,
-          timeoutMs: 30_000,
-          env: indexEnv,
-          stdin: `${toRemove.join("\0")}\0`,
+      const headOversized = headSha
+        ? lastSaved?.headSha === headSha ? lastSaved.headOversized
+          : await headRangeHasOversizedBlob(args.worktreePath, headSha, lastSaved?.headOversized ? null : lastSaved?.headSha ?? null)
+        : false;
+      if (headOversized && headSha) {
+        const tree = await runGit(["ls-tree", "-r", "-l", "-z", headSha], {
+          cwd: args.worktreePath, timeoutMs: 60_000, maxOutputBytes: 64 * 1024 * 1024,
         });
-      }
-      if (toAdd.length > 0) {
-        // Stage paths into the private temp index only.
-        for (let offset = 0; offset < toAdd.length; offset += 200) {
-          const chunk = toAdd.slice(offset, offset + 200);
-          await runGit(["add", "--force", "--", ...chunk], {
-            cwd: args.worktreePath,
-            timeoutMs: 60_000,
-            env: indexEnv,
-          });
+        if (tree.exitCode !== 0 || tree.stdoutTruncated) throw new Error("Cannot check the size of tracked files.");
+        const replaced = new Set([...toAdd, ...toRemove, ...skippedLargeFiles]);
+        for (const entry of tree.stdout.split("\0")) {
+          const tab = entry.indexOf("\t");
+          if (tab < 0) continue;
+          const [, type, , size] = entry.slice(0, tab).split(/\s+/);
+          if (type !== "blob" || Number(size) < MAX_ARTIFACT_FILE_BYTES) continue;
+          const file = entry.slice(tab + 1);
+          if (toRemove.includes(file)) continue;
+          toRemove.push(file);
+          if (!replaced.has(file)) skippedLargeFiles.push(file);
         }
       }
+      const stage = async (command: string[], paths: string[]) => {
+        if (!paths.length) return;
+        const result = await runGit(command, {
+          cwd: args.worktreePath, timeoutMs: 60_000, env: indexEnv, stdin: paths.join("\0") + "\0",
+        });
+        if (result.exitCode !== 0) throw new Error(`Failed to stage the snapshot: ${result.stderr.trim()}`);
+      };
+      await stage(["update-index", "--force-remove", "-z", "--stdin"], toRemove);
+      await stage(["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], toAdd);
 
       const writeTreeRes = await runGit(["write-tree"], {
         cwd: args.worktreePath,
@@ -376,9 +389,6 @@ export function createDaexAutoSaveService(deps: {
         };
       }
 
-      const headOversized = headSha
-        ? await headRangeHasOversizedBlob(args.worktreePath, headSha, lastSaved?.headSha ?? null)
-        : false;
       const parentSha = headOversized ? (lastSaved?.commitSha ?? null) : headSha;
 
       const commitArgs = [
@@ -403,7 +413,9 @@ export function createDaexAutoSaveService(deps: {
       }
       const snapshotCommitSha = commitRes.stdout.trim();
 
-      const saveRef = `${DAEX_SAVE_REF_PREFIX}${args.laneId}/${args.machineKey}`;
+      const machineKey = args.machineKey.trim().replace(/^\.+|\.+$/g, "").replace(/(?:\.lock)+$/i, "")
+        .replace(/\.{2,}/g, ".").replace(/[^A-Za-z0-9_-]/g, "-") || "machine";
+      const saveRef = `${DAEX_SAVE_REF_PREFIX}${args.laneId}/${machineKey}`;
       const pushRes = await runGitWithGithubAuthFallback(
         ["push", "--force", "--no-verify", "origin", `${snapshotCommitSha}:${saveRef}`],
         { cwd: args.worktreePath, timeoutMs: 120_000 },
@@ -449,7 +461,7 @@ export function createDaexAutoSaveService(deps: {
         };
       }
 
-      lastSavedByKey.set(stateKey, { treeSha, headSha, commitSha: snapshotCommitSha });
+      lastSavedByKey.set(stateKey, { treeSha, headSha, headOversized, commitSha: snapshotCommitSha });
 
       // Separately attempt a fast-forward-only push of real commits on a non-main lane branch.
       let branchPushed = false;

@@ -383,7 +383,7 @@ export function ProjectWelcomePage() {
   // every client; a project with no computer online opens as its repository
   // tab with no machine (0M). This computer's other folders follow.
   const { pendingForgetKeys, handleRemoveRow, handleShowAgain, handleHideGroup } = useHomeRowRemoval({ recentProjects, setRecentProjects, setRowError });
-  const { list: listedHomeRows, openNoMachineTab } = useHomeAccountProjects({
+  const { list: listedHomeRows, accountListState, openNoMachineTab } = useHomeAccountProjects({
     webMode,
     recentProjects,
     recentsLoaded,
@@ -813,6 +813,10 @@ export function ProjectWelcomePage() {
     setManualSelection(next);
   }, []);
 
+  const destinationsHydrated = webMode
+    ? accountListState !== "unknown"
+    : (recentsLoaded && (!accountStatus.signedIn || accountListState !== "unknown"));
+
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
     if (manualSelection) {
       if (manualSelection.kind === "personal") {
@@ -842,12 +846,12 @@ export function ProjectWelcomePage() {
     // Only default to New project after hydration confirms 0 live projects
     // (including hidden/offline account rows) so existing projects never get bypassed.
     const totalKnownProjects = (homeList.accountCount ?? 0) + homeRows.length + homeList.hiddenRows.length;
-    const hydrated = webMode ? (homeList.accountCount != null || recentsLoaded) : recentsLoaded;
-    if (hydrated && totalKnownProjects === 0 && !recentListError) {
+    if (destinationsHydrated && totalKnownProjects === 0 && !recentListError) {
       return DEFAULT_HOME_NEW_PROJECT_SELECTION;
     }
     return null;
   }, [
+    destinationsHydrated,
     homeList.accountCount,
     homeList.hiddenRows.length,
     homeRows.length,
@@ -855,10 +859,9 @@ export function ProjectWelcomePage() {
     pickerGroups.allProjectItems,
     preferredFirstRunRoot,
     recentListError,
-    recentsLoaded,
     showChatWithoutProject,
-    webMode,
   ]);
+  const composerDestinationsLoading = !destinationsHydrated && selectedComposerTarget == null;
 
   useEffect(() => {
     if (!preferredFirstRunRoot || !selectedComposerTarget || selectedComposerTarget.kind !== "project") return;
@@ -1217,6 +1220,9 @@ export function ProjectWelcomePage() {
                   attachments={composerAttachments}
                   onAttachmentsChange={setComposerAttachments}
                   submitting={composerSubmitting}
+                  destinationsLoading={composerDestinationsLoading}
+                  destinationsError={recentListError}
+                  onRetryDestinations={loadRecentProjects}
                   autoFocus
                 />
               </Suspense>
@@ -1368,6 +1374,9 @@ export function ProjectWelcomePage() {
                     attachments={composerAttachments}
                     onAttachmentsChange={setComposerAttachments}
                     submitting={composerSubmitting}
+                    destinationsLoading={composerDestinationsLoading}
+                    destinationsError={recentListError}
+                    onRetryDestinations={loadRecentProjects}
                   />
                 </Suspense>
               </div>

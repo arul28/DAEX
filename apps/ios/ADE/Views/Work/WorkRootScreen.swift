@@ -941,9 +941,10 @@ struct WorkRootListScreen: View, Equatable {
 
   /// The open project's ADE Cloud launches that are not hidden.
   var cloudLaunchEntries: [AccountCloudLaunchStore.Entry] {
-    guard let project = syncService.activeAccountProjectForCloud else { return [] }
+    guard let project = syncService.activeAccountProjectForCloud,
+          let origin = project.canonicalCloudOrigin else { return [] }
     return cloudLaunches.entries(
-      forOrigin: "\(project.host)/\(project.owner)/\(project.name)",
+      forOrigin: origin,
       instances: syncService.cloudServerInstances
     )
   }

@@ -506,7 +506,7 @@ function cloudCheckoutModeOf(request: CloudServerLaunchRequest): CloudBootChecko
   const launchRaw = request.launch && typeof request.launch === "object"
     ? (request.launch as Record<string, unknown>).checkoutMode
     : undefined;
-  const mode = laneRaw ?? launchRaw;
+  const mode = request.checkoutMode ?? laneRaw ?? launchRaw;
   return mode === "primary" ? "primary" : "new-lane";
 }
 
@@ -711,6 +711,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     }
     const computerStage = doneStage("computer");
     const joinStage = doneStage("join");
+    const github = request.project.origin.startsWith("github.com/");
     const repository = request.project.origin.replace(/^github\.com\//, "");
     await report({ state: "joined", stages: [computerStage, joinStage, { id: "clone", status: "running", detail: repository }] });
 
@@ -720,7 +721,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       project = await deps.setUpProject(`https://${request.project.origin}.git`);
     } catch (error) {
       const raw = errorText(error);
-      const sentence = /repository not found|authentication failed|could not read username|permission denied|access denied|returned error: 40[34]/i.test(raw)
+      const sentence = github && /repository not found|authentication failed|could not read username|permission denied|access denied|returned error: 40[34]/i.test(raw)
         ? `The new computer can't read this repository. Check that ${BRAND.CLOUD_NAME} can sign in to GitHub for it, then start again.`
         : `${BRAND.NAME} couldn't clone the repository on the new computer.`;
       logger.warn("cloud_boot_launch.clone_failed", { launchId, error: raw });

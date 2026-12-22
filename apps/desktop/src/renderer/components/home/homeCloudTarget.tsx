@@ -20,6 +20,8 @@ import { homePickKey, sameProjectRow, type HomeExecutionPick, type HomePickerSel
 
 /** Run on's DAEX Cloud row for a project that has no cloud pick yet (not on the account, or not on GitHub). */
 export const HOME_CLOUD_OPTION_ID = "home-cloud";
+/** Run on's local computer row when creating a new project on Desktop. */
+export const HOME_NEW_LOCAL_OPTION_ID = "home-new-local";
 
 /** The Run-on choice, for one project. */
 export type HomeMachineChoice = { project: string; key: string };
@@ -44,9 +46,10 @@ export function useHomeCloudTarget(args: {
   const projectOnGithub = githubRepoOf(projectOrigin) != null;
   const projectOnDaex = isDaexHostedRemote(projectOrigin);
   const isNewProject = selected?.kind === "new";
-  const newProjectRunsOnCloud = isNewProject
-    && !selected.keepLocalOnly
-    && (machine == null || machine.project !== selected.id || machine.key === HOME_CLOUD_OPTION_ID);
+  const newProjectExecutionDestination: "local" | "cloud" | null = isNewProject
+    ? (selected.keepLocalOnly || (machine?.project === selected.id && machine.key === HOME_NEW_LOCAL_OPTION_ID) ? "local" : "cloud")
+    : null;
+  const newProjectRunsOnCloud = isNewProject && newProjectExecutionDestination === "cloud";
   const syntheticCloudChosen = selected != null
     && selected.kind !== "personal"
     && !isNewProject
@@ -132,6 +135,9 @@ export function useHomeCloudTarget(args: {
     projectOnDaex,
     syntheticCloudChosen,
     pick,
+    executionDestination: isNewProject
+      ? newProjectExecutionDestination
+      : (pick?.kind === "cloud" || syntheticCloudChosen ? "cloud" : "local"),
     isCloudTarget: pick?.kind === "cloud" || syntheticCloudChosen || newProjectRunsOnCloud,
     accountAddError: accountCloudForSelection?.error ?? null,
     retryAccountAdd: () => setAddAttempt((count) => count + 1),

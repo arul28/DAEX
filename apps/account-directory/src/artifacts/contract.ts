@@ -7,7 +7,10 @@ export type HostedAction = typeof HOSTED_ACTIONS[number];
 export type GitScope = "read" | "write";
 export type GitTokenRequest = { machineKey: string; scope: GitScope };
 export type GitTokenResponse = { token: string; scope: GitScope; expiresAt: number; useForSec: number; remoteUrl: string };
-export type HostedCreateRequest = { name: string; defaultBranch?: string; initialSeed?: boolean };
+export function validHostedRequestId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_:-]{1,128}$/.test(value);
+}
+export type HostedCreateRequest = { requestId?: string; name: string; defaultBranch?: string; initialSeed?: boolean };
 export type HostedCreateResponse = { project: AccountProjectView; remoteUrl: string; cursor: number };
 export type HostedState = "active" | "frozen_for_publish" | "pending_delete" | "published_locked" | "deleted";
 export type PublishTarget = { targetOwner: string; targetName: string; targetPrivate?: boolean };

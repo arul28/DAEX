@@ -17,28 +17,66 @@ import {
   oneAdeCloudTabPerRepository,
   type AdeCloudBindingProject,
 } from "../../shared/adeCloud/binding";
+import { DAEX_SLUG_PATTERN, parseCodeHostRemote } from "../../shared/codeHost";
 import { captureError } from "../../shared/sentry/capture";
 import type { OpenProjectBinding, RemoteOpenProjectBinding } from "../../shared/types";
 import { useAppStore } from "./appStore";
 import { useActiveRepositoryCopies } from "./repositoryScope";
 import { readAccountProjectList, useAccountProjectList } from "./useRepositoryCopies";
 
-/** The GitHub address of an account project. */
-function accountProjectOrigin(project: Pick<AccountProjectView, "host" | "owner" | "name">): string {
-  return `https://${project.host || "github.com"}/${project.owner}/${project.name}`;
+/**
+ * Canonical HTTPS origin URL for an account project, derived from `repoKey` or
+ * `stableId` for DAEX-hosted repositories (`https://git.ade-app.dev/p/<slug>`).
+ * Returns null for local-only projects (never synthesizes `https://local:...` or
+ * `https://daex/p/<display-name>`).
+ */
+export function canonicalAccountProjectOrigin(
+  project: Pick<AccountProjectView, "host" | "owner" | "name">
+    & Partial<Pick<AccountProjectView, "storageKind" | "repoKey" | "stableId">>,
+): string | null {
+  if (project.storageKind === "local" || project.repoKey?.startsWith("local:") || project.host === "local") {
+    return null;
+  }
+  const rawKey = project.repoKey?.trim() ?? "";
+  if (rawKey) {
+    const stripped = rawKey.startsWith("repo:") ? rawKey.slice("repo:".length) : rawKey;
+    const parsed = parseCodeHostRemote(stripped);
+    if (parsed && parsed.kind !== "local" && parsed.baseUrl && parsed.path) {
+      return `${parsed.baseUrl.replace(/\/+$/, "")}/${parsed.path}`;
+    }
+    if (stripped && !stripped.startsWith("local:") && !stripped.startsWith("daex/") && stripped.includes("/")) {
+      return `https://${stripped}`;
+    }
+  }
+  if (project.storageKind === "daex" || project.host === "daex") {
+    const slug = project.stableId?.trim().toLowerCase();
+    if (slug && DAEX_SLUG_PATTERN.test(slug)) {
+      return `https://git.ade-app.dev/p/${slug}`;
+    }
+    return null;
+  }
+  const host = project.host?.trim() || "github.com";
+  const owner = project.owner?.trim();
+  const name = project.name?.trim();
+  if (!owner || !name) return null;
+  return `https://${host}/${owner}/${name}`;
 }
 
 /** The ADE Cloud tab of an account project. */
-export function adeCloudProjectOf(project: Pick<AccountProjectView, "id" | "host" | "owner" | "name">, displayName?: string | null): AdeCloudBindingProject {
+export function adeCloudProjectOf(
+  project: Pick<AccountProjectView, "id" | "host" | "owner" | "name">
+    & Partial<Pick<AccountProjectView, "storageKind" | "repoKey" | "stableId">>,
+  displayName?: string | null,
+): AdeCloudBindingProject {
   return {
     accountProjectId: project.id,
     displayName: displayName?.trim() || project.name,
-    gitOriginUrl: accountProjectOrigin(project),
+    gitOriginUrl: canonicalAccountProjectOrigin(project),
   };
 }
 
 /**
- * The ADE Cloud tab of a repository tab id: an account project id (`ap_…`),
+ * The ADE Cloud tab of a repository tab id: an account project id (`ap_...`),
  * or `repo:<host>/<owner>/<name>` before the account knows the repository.
  * A caller that knows the repository (`repositoryKey`, `host/owner/name`)
  * passes it, so the tab has its origin before the account list is read: a
@@ -50,36 +88,61 @@ export function adeCloudProjectForTabId(tabId: string, displayName: string, repo
   const project = list.state === "ready" ? list.projects.find((entry) => entry.id === id) : undefined;
   if (project) return adeCloudProjectOf(project, displayName);
   const address = id.startsWith("repo:") ? id.slice("repo:".length) : null;
+  if (address && !address.startsWith("local:") && !address.startsWith("daex/")) {
+    return {
+      accountProjectId: id,
+      displayName,
+      gitOriginUrl: `https://${address}`,
+    };
+  }
+  const parsedKey = repositoryKey ? parseCodeHostRemote(repositoryKey) : null;
+  if (parsedKey && parsedKey.kind !== "local" && parsedKey.baseUrl && parsedKey.path) {
+    return {
+      accountProjectId: id,
+      displayName,
+      gitOriginUrl: `${parsedKey.baseUrl.replace(/\/+$/, "")}/${parsedKey.path}`,
+    };
+  }
   const named = repositoryKey ? githubRepoIdentityFromOrigin(repositoryKey) : null;
   return {
     accountProjectId: id,
     displayName,
-    gitOriginUrl: address ? `https://${address}` : named ? accountProjectOrigin(named) : null,
+    gitOriginUrl: named ? canonicalAccountProjectOrigin(named) : null,
   };
+}
+
+function isMalformedDaexOrigin(origin: string | null | undefined): boolean {
+  const trimmed = origin?.trim().toLowerCase() ?? "";
+  return trimmed.startsWith("https://daex/") || trimmed.startsWith("daex/");
 }
 
 /**
  * A DAEX Cloud binding as a window saved it, healed: a doubled id loses its
- * extra prefix, and one saved with no origin takes it from the account list
- * when the list already names its project. Anything else comes back as it is.
+ * extra prefix, and one saved with no origin (or a legacy malformed `daex/`
+ * origin) takes its canonical origin from the account list when ready.
  */
 export function healedAdeCloudBinding(binding: RemoteOpenProjectBinding): RemoteOpenProjectBinding {
   if (!isAdeCloudBinding(binding)) return binding;
   const fromTab = adeCloudProjectForTabId(binding.projectId, binding.displayName);
+  const existingOrigin = binding.gitOriginUrl?.trim() || null;
+  const nextOrigin = (existingOrigin && !isMalformedDaexOrigin(existingOrigin))
+    ? existingOrigin
+    : fromTab.gitOriginUrl;
   const healed = adeCloudBinding({
     ...fromTab,
-    gitOriginUrl: binding.gitOriginUrl?.trim() || fromTab.gitOriginUrl,
+    gitOriginUrl: nextOrigin,
     iconDataUrl: binding.iconDataUrl ?? null,
   });
   return healed.key === binding.key && healed.gitOriginUrl === (binding.gitOriginUrl ?? null) ? binding : healed;
 }
 
-const lacksOrigin = (binding: OpenProjectBinding | null): boolean => isAdeCloudBinding(binding) && !binding.gitOriginUrl?.trim();
+const lacksOrigin = (binding: OpenProjectBinding | null): boolean =>
+  isAdeCloudBinding(binding) && (!binding.gitOriginUrl?.trim() || isMalformedDaexOrigin(binding.gitOriginUrl));
 
 /**
  * A DAEX Cloud tab built before the account list was read has no origin, so
  * it lists no saved chats. Once the list names its project, the tab takes
- * the project's origin. Nothing runs while every DAEX Cloud tab has one.
+ * the project's canonical origin. Nothing runs while every DAEX Cloud tab has one.
  */
 export function useAdeCloudTabsTakeTheirOrigin(): void {
   const list = useAccountProjectList();
@@ -89,7 +152,7 @@ export function useAdeCloudTabsTakeTheirOrigin(): void {
     const originOf = (binding: OpenProjectBinding | null): string | null => {
       if (!binding || !lacksOrigin(binding) || binding.kind !== "remote") return null;
       const project = list.projects.find((entry) => entry.id === binding.projectId);
-      return project ? accountProjectOrigin(project) : null;
+      return project ? canonicalAccountProjectOrigin(project) : null;
     };
     useAppStore.setState((prev) => {
       let changed = false;

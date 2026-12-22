@@ -1070,10 +1070,13 @@ extension SyncService {
   /// Nil when the project has no GitHub repository.
   var cloudProjectOrigin: String? {
     if let project = activeAccountProjectForCloud {
-      return "\(project.host)/\(project.owner)/\(project.name)".lowercased()
+      return project.canonicalCloudOrigin
     }
-    if let resting = nonEmptyTrimmed(activeRestingCloudProjectOrigin)?.lowercased() {
-      return resting
+    if let resting = nonEmptyTrimmed(activeRestingCloudProjectOrigin) {
+      let normalized = AccountProject.normalizeCloudOrigin(resting)
+      if !normalized.isEmpty, !normalized.hasPrefix("daex/"), !normalized.hasPrefix("local:") {
+        return normalized
+      }
     }
     guard let owner = nonEmptyTrimmed(activeProject?.repoOwner), let name = nonEmptyTrimmed(activeProject?.repoName) else { return nil }
     return "github.com/\(owner)/\(name)".lowercased()

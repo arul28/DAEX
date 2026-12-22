@@ -3,14 +3,12 @@ import { randomUUID } from "node:crypto";
 import { createGithubIssueOps } from "../../desktop/src/main/services/github/githubIssueOps";
 import { markExpectedGithubFailure } from "../../desktop/src/main/services/github/githubExpectedFailure";
 import { createRepeatedFailureGate } from "../../desktop/src/main/services/logging/repeatedFailure";
-import { gitPushError } from "../../desktop/src/main/services/git/gitPushFailure";
+import { publishProjectRefs } from "../../desktop/src/main/services/github/publishProjectRefs";
 import { githubRepoRefFromRemoteUrl } from "../../desktop/src/shared/githubRemote";
 import { STEER_NO_LONGER_QUEUED_MESSAGE } from "../../desktop/src/shared/steerOrder";
 import { appGrantAllowsCapability, diagnoseGitTransportMissingReason, diagnoseRepoCreateAccess, gateAppCandidates } from "../../desktop/src/shared/github/githubAppGrant";
-import { daexGitHostFromRef, parseCodeHostRemote } from "../../desktop/src/shared/codeHost";
+import { parseCodeHostRemote } from "../../desktop/src/shared/codeHost";
 import { containsSecretToken } from "../../desktop/src/shared/secretTokenShapes";
-import { daexGitCredentialConfigKeys } from "./services/github/gitCredentialHelper";
-import { resolveTrustedAccountDirectoryBaseUrl } from "../../desktop/src/shared/accountDirectory";
 import { withProjectMutationLock } from "../../desktop/src/main/services/lanes/laneFinishService";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { createGithubAccountAppCredential } from "../../desktop/src/main/services/github/githubAccountAppCredential";
@@ -35,7 +33,7 @@ import type { createAutomationSecretService } from "../../desktop/src/main/servi
 import type { ComputerUseArtifactBrokerService } from "../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import { resolveSmartLinkPreview } from "../../desktop/src/main/services/chat/smartLinkPreviewService";
 import { attachGitHubServiceHealth } from "../../desktop/src/main/services/github/githubStatusPage";
-import { invalidateRepoTransportCache, readGitTransportStatus, runGitWithGithubAuthFallback, setGitTransportTokenReader } from "../../desktop/src/main/services/git/gitTransportAuth";
+import { readGitTransportStatus, setGitTransportTokenReader } from "../../desktop/src/main/services/git/gitTransportAuth";
 import type { SmartLinkPreview } from "../../desktop/src/shared/smartLinks";
 import {
   getModelById,
@@ -223,6 +221,7 @@ type HeadlessAgentChatMessageArgs = {
 };
 
 export type HeadlessLinearDeps = {
+  getMachineKey?: () => string | null | undefined;
   projectRoot: string;
   adeDir: string;
   paths: AdeRuntimePaths;
@@ -2035,37 +2034,6 @@ export function createHeadlessGitHubService(
     return Array.isArray(data) ? data : [];
   };
 
-  const callAccountPublishEndpoint = async (
-    projectId: string,
-    subpath: "start" | "freeze" | "switch" | "abort" | "confirm-computer",
-    body: Record<string, unknown>,
-  ): Promise<Record<string, unknown> | null> => {
-    if (!options.getAccountAccessToken || !options.getAccountDirectoryBaseUrl) return null;
-    let baseUrl: string | null = null;
-    try {
-      baseUrl = resolveTrustedAccountDirectoryBaseUrl(options.getAccountDirectoryBaseUrl() ?? null);
-    } catch {
-      return null;
-    }
-    if (!baseUrl) return null;
-    const bearer = (await options.getAccountAccessToken().catch(() => null))?.trim() ?? "";
-    if (!bearer) return null;
-    const machineKey = options.getMachineKey?.()?.trim() || null;
-    const url = `${baseUrl.replace(/\/+$/, "")}/account/projects/${encodeURIComponent(projectId)}/publish/${subpath}`;
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${bearer}`,
-      "content-type": "application/json",
-    };
-    if (machineKey) headers["x-ade-machine-key"] = machineKey;
-    const fetchFn = options.fetchImpl ?? fetch;
-    const res = await fetchFn(url, { method: "POST", headers, body: JSON.stringify(body) });
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
-      throw new Error(`Account publish/${subpath} failed (${res.status}): ${errBody.slice(0, 200)}`);
-    }
-    return (await res.json().catch(() => null)) as Record<string, unknown> | null;
-  };
-
   const diagnoseAccountAppRepoCreateError = async (
     targetOwner: string | null,
     repoName: string,
@@ -3143,9 +3111,8 @@ export function createHeadlessGitHubService(
         }
 
         const daexSlug = parsedOrigin?.kind === "daex" ? parsedOrigin.stableId : null;
-        const accountProjectId = isDaexOrigin
-          ? ((await Promise.resolve(options.resolveAccountProjectId?.(daexSlug)).catch(() => null))?.trim() || null)
-          : null;
+        const accountProjectId = (await options.resolveAccountProjectId?.(daexSlug))?.trim() || null;
+        if (isDaexOrigin && !accountProjectId) throw new Error("Refresh the DAEX project before publishing.");
 
         if (isDaexOrigin) {
           await runDaexPublishPreflight(args.isPrivate);
@@ -3220,180 +3187,11 @@ export function createHeadlessGitHubService(
         }
         assertGithubRepositoryOwner(requestedOwner, created);
 
-        let resultState: "pushed" | "remote_added" = "remote_added";
-        if (isDaexOrigin) {
-          const tempRemote = "daex-publish-target";
-          let moveId: string | null = null;
-          let switched = false;
-          const removeTempRemote = async (): Promise<void> => {
-            await runGitHeadlessAsync(projectRoot, ["remote", "remove", tempRemote], 8_000).catch(() => undefined);
-          };
-          await removeTempRemote();
-          const addTemp = await runGitHeadlessAsync(projectRoot, ["remote", "add", tempRemote, created.cloneUrl], 8_000);
-          if (addTemp.exitCode !== 0) {
-            throw new Error(`Failed to add temporary GitHub target remote: ${addTemp.stderr.trim() || `exit ${addTemp.exitCode}`}`);
-          }
-
-          const pushBranchesAndTags = async (): Promise<void> => {
-            const localRefs = await runGitHeadlessAsync(
-              projectRoot,
-              ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags"],
-              10_000,
-            );
-            const refs = localRefs.exitCode === 0
-              ? localRefs.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-              : [];
-            if (refs.length === 0) return;
-            const pushRes = await runGitWithGithubAuthFallback(
-              ["push", tempRemote, ...refs.map((ref) => `${ref}:${ref}`)],
-              { cwd: projectRoot, timeoutMs: 5 * 60_000 },
-            );
-            if (pushRes.exitCode !== 0) {
-              throw gitPushError(pushRes.stderr.trim() || `exit ${pushRes.exitCode}`, {
-                prefix: "Failed to copy branches and tags to GitHub:",
-              });
-            }
-            resultState = "pushed";
-          };
-
-          try {
-            if (accountProjectId) {
-              const startRes = await callAccountPublishEndpoint(accountProjectId, "start", {
-                targetOwner: created.owner,
-                targetName: created.name,
-                targetPrivate: created.isPrivate,
-              });
-              moveId = typeof startRes?.moveId === "string" && startRes.moveId.trim()
-                ? startRes.moveId.trim()
-                : null;
-              if (!moveId) {
-                throw new Error("Account publish/start did not return a move id.");
-              }
-            }
-            await pushBranchesAndTags();
-            if (accountProjectId && moveId) {
-              await callAccountPublishEndpoint(accountProjectId, "freeze", { moveId });
-            }
-            await runGitWithGithubAuthFallback(
-              ["fetch", "--prune", "--tags", "origin"],
-              { cwd: projectRoot, timeoutMs: 60_000 },
-            ).catch(() => undefined);
-            await pushBranchesAndTags();
-
-            const localForVerify = await runGitHeadlessAsync(
-              projectRoot,
-              ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags"],
-              10_000,
-            );
-            const expectedRefs: Record<string, string> = {};
-            if (localForVerify.exitCode === 0) {
-              for (const line of localForVerify.stdout.split(/\r?\n/)) {
-                const [sha, refName] = line.trim().split(" ");
-                if (sha && refName) expectedRefs[refName] = sha;
-              }
-            }
-            if (Object.keys(expectedRefs).length > 0) {
-              const remoteLs = await runGitWithGithubAuthFallback(
-                ["ls-remote", "--heads", "--tags", tempRemote],
-                { cwd: projectRoot, timeoutMs: 30_000 },
-              );
-              if (remoteLs.exitCode !== 0) {
-                throw new Error(`Failed to verify copied refs on GitHub: ${remoteLs.stderr.trim() || `exit ${remoteLs.exitCode}`}`);
-              }
-              const remoteMap = new Map<string, string>();
-              for (const line of remoteLs.stdout.split(/\r?\n/)) {
-                const [sha, refName] = line.trim().split(/\s+/);
-                if (sha && refName) remoteMap.set(refName, sha);
-              }
-              for (const [refName, sha] of Object.entries(expectedRefs)) {
-                if (remoteMap.get(refName) !== sha) {
-                  throw new Error(`Verification mismatch on GitHub for ref '${refName}'. Publish aborted safely; your DAEX copy is intact.`);
-                }
-              }
-            }
-
-            if (accountProjectId && moveId) {
-              await callAccountPublishEndpoint(accountProjectId, "switch", {
-                moveId,
-                targetGithubRepoId: created.repoId,
-                owner: created.owner,
-                name: created.name,
-                repoKey: `repo:github.com/${created.owner.toLowerCase()}/${created.name.toLowerCase()}`,
-                verifiedRefs: expectedRefs,
-              });
-              switched = true;
-            }
-
-            const setUrl = await runGitHeadlessAsync(projectRoot, ["remote", "set-url", "origin", created.cloneUrl], 8_000);
-            if (setUrl.exitCode !== 0) {
-              throw new Error(`Failed to update origin URL to GitHub: ${setUrl.stderr.trim() || `exit ${setUrl.exitCode}`}`);
-            }
-            await removeTempRemote();
-
-            const gitHost = daexGitHostFromRef(parsedOrigin) ?? "git.ade-app.dev";
-            const daexKeys = daexGitCredentialConfigKeys(gitHost);
-            for (const key of [daexKeys.useHttpPathKey, daexKeys.interactiveKey, daexKeys.helperKey]) {
-              await runGitHeadlessAsync(projectRoot, ["config", "--local", "--unset-all", key], 5_000).catch(() => undefined);
-            }
-
-            await invalidateRepoTransportCache(projectRoot).catch(() => undefined);
-
-            if (accountProjectId && moveId) {
-              await callAccountPublishEndpoint(accountProjectId, "confirm-computer", {
-                moveId,
-                machineKey: options.getMachineKey?.()?.trim() || undefined,
-              }).catch((err: unknown) => {
-                logger.warn("github.publish.confirm_computer_failed", {
-                  error: err instanceof Error ? err.message : String(err),
-                });
-              });
-            }
-          } catch (err) {
-            await removeTempRemote();
-            if (moveId && !switched && accountProjectId) {
-              await callAccountPublishEndpoint(accountProjectId, "abort", { moveId }).catch(() => undefined);
-            }
-            throw err;
-          }
-        } else {
-          const cleanupLocalOrigin = async (): Promise<void> => {
-            await runGitHeadlessAsync(projectRoot, ["remote", "remove", "origin"], 8_000);
-          };
-
-          const remoteAddRes = await runGitHeadlessAsync(
-            projectRoot,
-            ["remote", "add", "origin", created.cloneUrl],
-            8_000,
-          );
-          if (remoteAddRes.exitCode !== 0) {
-            await cleanupLocalOrigin();
-            throw new Error(
-              `Failed to add origin remote: ${remoteAddRes.stderr.trim() || `exit ${remoteAddRes.exitCode}`}`,
-            );
-          }
-
-          const headRes = await runGitHeadlessAsync(
-            projectRoot,
-            ["rev-parse", "--verify", "HEAD"],
-            5_000,
-          );
-          if (headRes.exitCode === 0) {
-            const pushRes = await runGitWithGithubAuthFallback(["push", "-u", "origin", "HEAD"], {
-              cwd: projectRoot,
-              timeoutMs: 5 * 60_000,
-            });
-            if (pushRes.exitCode !== 0) {
-              await cleanupLocalOrigin();
-              throw gitPushError(pushRes.stderr.trim() || `exit ${pushRes.exitCode}`, {
-                prefix: "Failed to push to origin:",
-              });
-            }
-            resultState = "pushed";
-          } else {
-            resultState = "remote_added";
-          }
-          await invalidateRepoTransportCache(projectRoot).catch(() => undefined);
-        }
+        const resultState = await publishProjectRefs({
+          projectRoot, origin: parsedOrigin, accountProjectId, target: created, logger,
+          getAccountDirectoryBaseUrl: options.getAccountDirectoryBaseUrl, getAccountAccessToken: options.getAccountAccessToken,
+          getMachineKey: options.getMachineKey, fetchImpl: options.fetchImpl,
+        });
 
         invalidateStatusCache();
 

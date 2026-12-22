@@ -95,9 +95,11 @@ export function useDraftMachineSetup({
 
   const cloneRepository = useCallback(async (targetId: string, name: string, stillWanted: () => boolean) => {
     if (!clone) throw new Error("Publish this project from its original computer first.");
+    const planCopy = window.ade?.projects?.planCopy;
+    if (!planCopy) throw new Error("Project copy is not available in this environment.");
     setBusy({ targetId, name, phase: "cloning" });
     onNotice({ message: `Copying ${clone.repoName} to ${name}...`, kind: "status" });
-    const plan = await window.ade.projects.planCopy({ source: { explicitCloneUrl: clone.url }, targetId, reason: "run" });
+    const plan = await planCopy({ source: { explicitCloneUrl: clone.url }, targetId, reason: "run" });
     if (!stillWanted()) return;
     await ensurePlannedCopy(plan.planId, targetId);
     if (stillWanted()) setBusy({ targetId, name, phase: "selecting" });

@@ -16,7 +16,12 @@ export function DefaultProjectsFolderRow({ machineName, targetId, online }: {
     if (!online) return;
     let stale = false;
     const refresh = () => {
-      void window.ade.projects.getDefaultFolder(targetId).then((value) => {
+      const getDefaultFolder = window.ade?.projects?.getDefaultFolder;
+      if (!getDefaultFolder) {
+        if (!stale) setError(true);
+        return;
+      }
+      void getDefaultFolder(targetId).then((value) => {
         if (!stale) { setFolder(value); setError(false); }
       }, () => { if (!stale) setError(true); });
     };
@@ -25,8 +30,10 @@ export function DefaultProjectsFolderRow({ machineName, targetId, online }: {
     return () => { stale = true; window.removeEventListener("focus", refresh); };
   }, [online, targetId]);
   const save = async (dir: string | null) => {
+    const setDefaultFolder = window.ade?.projects?.setDefaultFolder;
+    if (!setDefaultFolder) { setError(true); return; }
     setBusy(true);
-    try { setFolder(await window.ade.projects.setDefaultFolder(dir, targetId)); setError(false); }
+    try { setFolder(await setDefaultFolder(dir, targetId)); setError(false); }
     catch { setError(true); }
     finally { setBusy(false); }
   };

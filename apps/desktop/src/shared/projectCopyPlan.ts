@@ -1,6 +1,25 @@
 import type { CloneProjectResult, OpenProjectBinding, ProjectBrowseInput, ProjectBrowseResult } from "./types";
-import type { HostedCreateRequest, HostedCreateResponse } from "../../../account-directory/src/artifacts/contract";
+import { GIT_ORIGIN, validHostedRequestId, type HostedCreateRequest, type HostedCreateResponse } from "../../../account-directory/src/artifacts/contract";
 import type { ResolvedProjectName } from "../main/services/projects/projectNaming";
+
+export type { HostedCreateRequest, HostedCreateResponse };
+
+export function hostedCreateInput(input: HostedCreateRequest): HostedCreateRequest {
+  if (input?.requestId !== undefined && !validHostedRequestId(input.requestId)) throw new Error("Invalid request id.");
+  return { name: input.name, defaultBranch: input.defaultBranch, initialSeed: input.initialSeed, requestId: input.requestId };
+}
+
+export function isDaexCloneUrl(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("https://") && GIT_ORIGIN.test(value.slice(8).replace(/\.git$/, ""));
+}
+
+export function projectSyncOptions(input: { daexRemoteUrl?: unknown; initialCommit?: unknown }) {
+  const { daexRemoteUrl, initialCommit } = input;
+  if (initialCommit !== undefined && typeof initialCommit !== "boolean") throw new Error("Invalid initial commit option.");
+  if (daexRemoteUrl !== undefined && !isDaexCloneUrl(daexRemoteUrl)) throw new Error("Invalid DAEX repository URL.");
+  if (daexRemoteUrl && initialCommit === false) throw new Error("Private sync requires an initial commit.");
+  return { ...(daexRemoteUrl ? { daexRemoteUrl } : {}), ...(initialCommit !== undefined ? { initialCommit } : {}) };
+}
 
 export type CopyRequest = {
   requestId?: string;

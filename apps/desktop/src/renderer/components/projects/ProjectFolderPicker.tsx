@@ -28,6 +28,7 @@ function Browser({ machineName, targetId, initialPath, childFolderName, onSelect
   const [error, setError] = useState(false);
   const [index, setIndex] = useState(0);
   const list = useRef<HTMLDivElement>(null);
+  const inputRevisionRef = useRef(0);
   const current = page?.directoryPath ?? "";
   const separator = current.includes("\\") ? "\\" : "/";
   const root = current.match(/^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\?|\/)/i)?.[0] ?? "";
@@ -35,14 +36,23 @@ function Browser({ machineName, targetId, initialPath, childFolderName, onSelect
   const selected = page?.exactDirectoryPath;
   const preview = selected && childFolderName ? selected.replace(/[\\/]+$/, "") + separator + childFolderName : selected;
   useEffect(() => {
+    const browseFolders = window.ade?.projects?.browseFolders;
+    if (!browseFolders) {
+      setPage(null);
+      setError(true);
+      return;
+    }
     let stale = false;
+    const requestRevision = inputRevisionRef.current;
     setIndex(0);
     setPage(null);
     setError(false);
-    void window.ade.projects.browseFolders({ ...query, limit: 250 }, targetId).then((answer) => {
+    void browseFolders({ ...query, limit: 250 }, targetId).then((answer) => {
       if (stale) return;
       setPage(answer);
-      if (answer.exactDirectoryPath) setPath(answer.exactDirectoryPath);
+      if (answer.exactDirectoryPath && inputRevisionRef.current === requestRevision) {
+        setPath(answer.exactDirectoryPath);
+      }
     }, () => { if (!stale) setError(true); });
     return () => { stale = true; };
   }, [query, targetId]);
@@ -50,6 +60,7 @@ function Browser({ machineName, targetId, initialPath, childFolderName, onSelect
   const go = (next: string, back = false) => {
     if (back) setHistory(history.slice(0, -1));
     else if (current && current !== next) setHistory([...history, current]);
+    inputRevisionRef.current += 1;
     setPath(next);
     setQuery({ partialPath: next, cwd: current || null });
   };
@@ -62,7 +73,10 @@ function Browser({ machineName, targetId, initialPath, childFolderName, onSelect
         <button type="button" className="kit-icon-btn" aria-label="Home" title="Home" onClick={() => go("~")}><House size={15} /></button>
         <button type="button" className="kit-icon-btn" aria-label="Parent folder" title="Parent folder" disabled={!page?.parentPath} onClick={() => go(page!.parentPath!)}><ArrowUp size={15} /></button>
         <input aria-label="Folder path" className="kit-input min-w-0 flex-1 font-mono" value={path}
-          onChange={(e) => setPath(e.target.value)} aria-invalid={error || undefined}
+          onChange={(e) => {
+            inputRevisionRef.current += 1;
+            setPath(e.target.value);
+          }} aria-invalid={error || undefined}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
             if (e.key === "Enter") { e.preventDefault(); go(path); }

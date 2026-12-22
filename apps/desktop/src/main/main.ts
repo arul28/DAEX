@@ -450,6 +450,7 @@ import {
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
 import {
   createDaexGitTokenClient,
+  localAccountProjectId,
   resolveAccountProjectIdByDaexSlugFromCache,
   setDefaultDaexGitTokenClient,
 } from "./services/codeHosts/daexGitTokenClient";
@@ -6102,6 +6103,8 @@ app.whenReady().then(async () => {
       options?: Parameters<typeof getSignedInAccountAccessToken>[1],
     ) => getSignedInAccountAccessToken(accountAuthService, options);
     const daexGitTokenClient = createDaexGitTokenClient({
+      getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
+      resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, accountAuthService.getStatus().userId, slug),
       getAccountAccessToken,
       getAccountDirectoryBaseUrl: () => {
         try {
@@ -6115,10 +6118,7 @@ app.whenReady().then(async () => {
     setDefaultDaexGitTokenClient(daexGitTokenClient);
     setDaexGitTokenAnswer(async (slug, { scope, isGuest }) => {
       if (isGuest) return null;
-      const userId = accountAuthService.getStatus().signedIn ? accountAuthService.getStatus().userId?.trim() || null : null;
-      const projectId = resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, userId, slug);
-      if (!projectId) return null;
-      const result = await daexGitTokenClient.getToken(projectId, scope, { slug });
+      const result = await daexGitTokenClient.getTokenForSlug(slug, scope);
       return result?.token ?? null;
     });
     accountAuthService.onSignedOut?.(() => {
@@ -6668,9 +6668,11 @@ app.whenReady().then(async () => {
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
       resolveAccountProjectId: (daexSlug) => {
         const uid = accountAuthService.getStatus().userId;
-        return daexSlug && uid
-          ? resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, uid, daexSlug)
-          : null;
+        if (!uid) return null;
+        if (daexSlug) return daexGitTokenClient.resolveProjectIdBySlug(daexSlug);
+        const record = new ProjectRegistry(machineAdeLayout).findByRootPath(projectRoot);
+        if (record?.accountProjectUserId === uid && record.accountProjectId) return record.accountProjectId;
+        return localAccountProjectId(machineAdeLayout.adeDir, uid, ipcBridge?.getLocalMachineIdentity().machineKey, projectRoot);
       },
       getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? null,
       // A repaired or removed App credential ends the relay's auth-pending
@@ -9331,6 +9333,13 @@ app.whenReady().then(async () => {
     const dormantProjectScaffoldService = createProjectScaffoldService({
       logger,
       githubService: dormantGithubService,
+      getDaexGitTokenClient: () => createDaexGitTokenClient({
+        getAccountAccessToken: (options) => getSignedInAccountAccessToken(dormantAccountAuthService, options),
+        getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+        getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
+        resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, dormantAccountAuthService.getStatus().userId, slug),
+        logger,
+      }),
     });
     const adeCliService = createAdeCliService({
       isPackaged: app.isPackaged,

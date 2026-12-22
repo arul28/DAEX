@@ -1,4 +1,4 @@
-import { copyOperations } from "../shared/projectCopyPlan";
+import { copyOperations, hostedCreateInput, projectSyncOptions } from "../shared/projectCopyPlan";
 import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
 import type {
@@ -7004,7 +7004,7 @@ const adeBridge = {
   },
   projects: {
     ...copyOperations((method, args, targetId) => ipcRenderer.invoke(IPC.projectsCopyOperation, { method, args, targetId })),
-    createHosted: (args) => ipcRenderer.invoke(IPC.projectsCreateHosted, args),
+    createHosted: (args) => ipcRenderer.invoke(IPC.projectsCreateHosted, hostedCreateInput(args)),
     nameFromPrompt: (args, _pin) => ipcRenderer.invoke(IPC.projectsNameFromPrompt, args),
   } satisfies import("../shared/projectCopyPlan").ProjectOperations,
   accountProjects: { list: () => ipcRenderer.invoke(IPC.projectAccountList) },
@@ -7202,7 +7202,8 @@ const adeBridge = {
       pinned: boolean,
     ): Promise<RecentProjectSummary[]> =>
       writeRecentProjects(() => ipcRenderer.invoke(IPC.projectSetRecentPinned, { key, pinned })),
-    createLocal: bindInvokeWithArg<CreateProjectInput, CreateProjectResult>(IPC.projectCreateLocal),
+    createLocal: async (input: CreateProjectInput): Promise<CreateProjectResult> =>
+      ipcRenderer.invoke(IPC.projectCreateLocal, { ...input, ...projectSyncOptions(input) }),
     clone: bindInvokeWithArg<CloneProjectInput, CloneProjectResult>(IPC.projectClone),
     getDefaultParentDir: bindInvoke<string>(IPC.projectGetDefaultParentDir),
     getSnapshot: bindScopedInvokeWithoutArgs<AdeProjectSnapshot>("ade_project", "getSnapshot", IPC.projectStateGetSnapshot),
@@ -7414,7 +7415,7 @@ const adeBridge = {
       id: string,
       input: CreateProjectInput,
     ): Promise<RemoteRuntimeProjectRecord> =>
-      ipcRenderer.invoke(IPC.remoteRuntimeCreateProject, { id, input }),
+      ipcRenderer.invoke(IPC.remoteRuntimeCreateProject, { id, input: { ...input, ...projectSyncOptions(input) } }),
     cloneProject: async (
       id: string,
       input: CloneProjectInput,

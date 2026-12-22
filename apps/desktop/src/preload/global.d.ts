@@ -1681,6 +1681,7 @@ declare global {
         restore: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
         delete: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
       };
+      /** Hosted creation accepts an optional requestId for retries on this account. */
       projects: import("../shared/projectCopyPlan").ProjectOperations;
       accountProjects: { list(): Promise<import("../shared/accountProject").AccountProjectListResult> };
       project: {
@@ -1749,6 +1750,7 @@ declare global {
           key: string,
           pinned: boolean,
         ) => Promise<RecentProjectSummary[]>;
+        /** A daexRemoteUrl requires a verified initial push before this resolves. */
         createLocal: (
           input: CreateProjectInput,
         ) => Promise<CreateProjectResult>;

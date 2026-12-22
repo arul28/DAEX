@@ -25,6 +25,7 @@ import {
 } from "./contract";
 import {
   AccountProjectLimitError,
+  HostedProjectMissingError,
   addProject,
   listProjects,
   readAccountProjectsCursor,
@@ -172,6 +173,7 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         return await handleRemove(env, userId, route.id, now);
     }
   } catch (error) {
+    if (error instanceof HostedProjectMissingError) return badRequest("Create a new project through the hosted project endpoint.");
     if (error instanceof AccountProjectLimitError) {
       logAccountProject({ event: "account_project.refused", userId, code: error.limit });
       return error.limit === "live_projects"
@@ -231,7 +233,7 @@ function parseIdentity(raw: Record<string, unknown>, env: AccountProjectEnv, mac
     if (!repoKey.startsWith(prefix) || (raw.stableId != null && raw.stableId !== stableId)) return "Invalid project address.";
     if (local) {
       if (!machine || !stableId.startsWith(machine + ":") || !CHECKOUT_ID.test(stableId.slice(machine.length + 1))) return "Invalid local project address.";
-    } else if (!machine || !/^[a-z0-9]{24}$/.test(stableId)) return "This project must already exist.";
+    } else if (!/^[a-z0-9]{24}$/.test(stableId)) return "This project must already exist.";
     return { host: raw.host, owner: local ? "local" : "p", name, repoKey, stableId,
       repoId: null, canonicalRepoKey: null, defaultBranch: boundedText(raw.defaultBranch, ACCOUNT_PROJECT_MAX_BRANCH) };
   }
@@ -286,7 +288,6 @@ async function handleAdd(request: Request, env: AccountProjectEnv, userId: strin
   const body = await readBody(request);
   if (body === "too_large") return fail("too_large", "That request is too large.", 413);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  if (body.host === "daex") return badRequest("Create a new project through the hosted project endpoint.");
   let machine: string | undefined;
   if (body.host === "local") {
     const key = parseMachineKey(body.machineKey ?? request.headers.get("x-ade-machine-key") ?? String(body.repoKey).split(":")[1]);

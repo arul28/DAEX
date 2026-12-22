@@ -1894,7 +1894,17 @@ export async function createAdeRuntime(args: {
     const getAccountAccessToken = (
       options?: Parameters<typeof getSignedInAccountAccessToken>[1],
     ) => getSignedInAccountAccessToken(accountAuthService, options);
+    const { createSyncCloudRelayStore } = await import("./services/sync/syncCloudRelayStore");
+    const { resolveDeviceDisplayName } = await import("./services/sync/deviceRegistryService");
+    const cloudRelayFilePath = path.join(
+      syncRuntimeOptions?.phonePairingStateDir ?? resolveMachineAdeLayout().secretsDir,
+      "sync-cloud-relay.json",
+    );
+    const cloudRelayStore = createSyncCloudRelayStore({ filePath: cloudRelayFilePath });
+    const getMachineKey = () => process.env.ADE_MACHINE_KEY?.trim() || cloudRelayStore.getMachineIdentity().machineKey;
     const daexGitTokenClient = createDaexGitTokenClient({
+      getMachineKey,
+      resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlug(accountStoreAdeDir, accountAuthService.getStatus().userId, slug),
       getAccountAccessToken,
       getAccountDirectoryBaseUrl: () => {
         try {
@@ -1908,10 +1918,7 @@ export async function createAdeRuntime(args: {
     setDefaultDaexGitTokenClient(daexGitTokenClient);
     setDaexGitTokenAnswer(async (slug, { scope, isGuest }) => {
       if (isGuest) return null;
-      const userId = accountAuthService.getStatus().signedIn ? accountAuthService.getStatus().userId?.trim() || null : null;
-      const projectId = resolveAccountProjectIdByDaexSlug(accountStoreAdeDir, userId, slug);
-      if (!projectId) return null;
-      const result = await daexGitTokenClient.getToken(projectId, scope, { slug });
+      const result = await daexGitTokenClient.getTokenForSlug(slug, scope);
       return result?.token ?? null;
     });
     const stopDaexSignOut = accountAuthService.onSignedOut?.(() => {
@@ -3702,6 +3709,7 @@ export async function createAdeRuntime(args: {
     // Late-bound: the PR poller is built after the PR service it watches.
     let prPollingServiceForHotRefresh: { poke: () => void } | null = null;
     const headlessLinearServices = createHeadlessLinearServices({
+      getMachineKey,
       projectRoot,
       adeDir: paths.adeDir,
       paths,
@@ -5652,13 +5660,6 @@ export async function createAdeRuntime(args: {
     // This is also the canonical account-directory identity used to route an
     // Attention click back to this exact machine, even when another machine has
     // a project at the same path.
-    const { createSyncCloudRelayStore } = await import("./services/sync/syncCloudRelayStore");
-    const { resolveDeviceDisplayName } = await import("./services/sync/deviceRegistryService");
-    const cloudRelayFilePath = path.join(
-      syncRuntimeOptions?.phonePairingStateDir ?? resolveMachineAdeLayout().secretsDir,
-      "sync-cloud-relay.json",
-    );
-    const cloudRelayStore = createSyncCloudRelayStore({ filePath: cloudRelayFilePath });
     const pushPublisherService = getSharedPushPublisherService(pushRelayFilePath, () => {
       const store = createPushRegistrationStore({ filePath: pushRelayFilePath, logger });
       return {

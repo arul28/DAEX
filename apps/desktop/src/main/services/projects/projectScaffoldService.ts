@@ -19,9 +19,13 @@ import type {
   ListMyGitHubReposResult,
   MyGitHubRepoSummary,
 } from "../../../shared/types/core";
+import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 import { codedError } from "../../../shared/codedError";
 import { daexGitHostFromRef, parseCodeHostRemote, type CodeHostRef } from "../../../shared/codeHost";
-import { codeHostCredentialGitEnv, codeHostRegistry } from "../codeHosts/codeHostRegistry";
+import { codeHostCredentialGitEnv } from "../codeHosts/codeHostRegistry";
+import { createDaexCodeHostDriver } from "../codeHosts/daexCodeHostDriver";
+import type { DaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
+import { projectSyncOptions } from "../../../shared/projectCopyPlan";
 import { readProjectStarterTemplate } from "../../../shared/projectStarterTemplate";
 import { scaffoldProjectTemplate } from "./templates/scaffoldProjectTemplate";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
@@ -264,10 +268,13 @@ function hashToken(token: string): string {
 export function createProjectScaffoldService({
   logger,
   githubService,
+  getDaexGitTokenClient,
 }: {
+  getDaexGitTokenClient?: () => DaexGitTokenClient;
   logger: Logger;
   githubService: GithubService;
 }) {
+  const daexDriver = createDaexCodeHostDriver(getDaexGitTokenClient);
   let cachedRepos: { tokenHash: string; expiresAt: number; repos: MyGitHubRepoSummary[] } | null = null;
 
   const LOCAL_DB_WARM_TIMEOUT_MS = 15_000;
@@ -310,6 +317,7 @@ export function createProjectScaffoldService({
 
   const createLocalProject = async (input: CreateProjectInput): Promise<CreateProjectResult> => {
     // Every path (IPC, RPC, phone sync) lands here, so the wire value is checked here.
+    const { daexRemoteUrl, initialCommit } = projectSyncOptions(input);
     const template = readProjectStarterTemplate(input.template);
     if (template === null) throw codedError("Unknown project starter.", "invalid_template");
     const name = validateProjectName(input.name);
@@ -357,9 +365,8 @@ export function createProjectScaffoldService({
       await scaffoldProjectTemplate({ targetDir: rootPath, projectName: name, template });
       initializeOrRepairAdeProject(rootPath, { logger, mode: "shared" });
 
-      const daexRemoteUrl = input.daexRemoteUrl?.trim() || "";
+      const daexRef = parseCodeHostRemote(daexRemoteUrl);
       if (daexRemoteUrl) {
-        const daexRef = parseCodeHostRemote(daexRemoteUrl);
         if (daexRef?.kind !== "daex") {
           throw codedError("Invalid DAEX repository URL.", "invalid_daex_url");
         }
@@ -372,8 +379,20 @@ export function createProjectScaffoldService({
         await recordDaexCredentialHelper(rootPath, gitHost, launcher);
       }
 
-      if (input.initialCommit === true || (Boolean(daexRemoteUrl) && input.initialCommit !== false)) {
-        await createInitialCommitIfEmpty(rootPath);
+      if ((initialCommit || daexRemoteUrl) && !await createInitialCommitIfEmpty(rootPath)) {
+        throw codedError("Could not create the initial commit.", "initial_commit_failed");
+      }
+      if (daexRef) {
+        const credential = await daexDriver.getGitCredential(daexRef, "write");
+        const opts = { cwd: rootPath, timeoutMs: 60_000, env: credential ? codeHostCredentialGitEnv(credential) : undefined };
+        const head = await runGit(["rev-parse", "--verify", "refs/heads/main"], opts);
+        if (head.exitCode !== 0) throw codedError("The initial main branch is missing.", "initial_commit_failed");
+        const push = await runGit(["push", "-u", "origin", "refs/heads/main"], opts);
+        const remote = await runGit(["ls-remote", "--refs", "origin", "refs/heads/main"], opts);
+        if (remote.exitCode !== 0 || remote.stdout.trim() !== head.stdout.trim() + "\trefs/heads/main") {
+          throw codedError(push.exitCode === 0 ? "Could not verify the initial push. Check private sync before retrying."
+            : "Private sync failed. Check your sign-in and retry.", "initial_push_failed");
+        }
       }
 
       await warmLocalDatabase(rootPath, "project_scaffold.local_db_warm_failed");
@@ -524,7 +543,8 @@ export function createProjectScaffoldService({
       .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
     if (headCheck.exitCode === 0) return false;
 
-    const candidateFiles = ["README.md", ".gitignore", ".ade/.gitignore"].filter((rel) => fs.existsSync(path.join(rootPath, rel)));
+    const dataIgnore = path.relative(rootPath, path.join(resolveProjectAdeDir(rootPath), ".gitignore"));
+    const candidateFiles = ["README.md", ".gitignore", dataIgnore].filter((rel) => fs.existsSync(path.join(rootPath, rel)));
     if (candidateFiles.length > 0) {
       const addRes = await runGit(["add", "--", ...candidateFiles], { cwd: rootPath, timeoutMs: 15_000 });
       if (addRes.exitCode !== 0) {
@@ -649,8 +669,7 @@ export function createProjectScaffoldService({
     let cloneEnv: NodeJS.ProcessEnv = {};
 
     if (isDaexTarget) {
-      const resolved = codeHostRegistry.resolveForUrl(url);
-      const cred = resolved ? await resolved.driver.getGitCredential(resolved.ref, "read").catch(() => null) : null;
+      const cred = await daexDriver.getGitCredential(target.codeHostRef, "read").catch(() => null);
       if (cred) cloneEnv = codeHostCredentialGitEnv(cred);
     } else {
       if (!authHeader) {

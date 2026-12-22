@@ -72,6 +72,8 @@ export type IdentityInput = {
   defaultBranch: string | null;
 };
 
+export class HostedProjectMissingError extends Error {}
+
 export class AccountProjectLimitError extends Error {
   constructor(readonly limit: "live_projects" | "project_rows") {
     super(limit);
@@ -588,6 +590,7 @@ export async function addProject(
         plan.markExplicitAdd(project);
       }
     } else {
+      if (input.host === "daex") throw new HostedProjectMissingError();
       project = plan.create(input, true);
       created = true;
     }
@@ -889,15 +892,15 @@ function requireChange(plan: Plan): D1PreparedStatement {
     select ?, 0 where changes() <> 1`).bind(plan.userId);
 }
 
-export async function createHostedProject(db: D1Database, userId: string, input: IdentityInput, namespace: string, now: number) {
+export async function createHostedProject(db: D1Database, userId: string, input: IdentityInput, namespace: string, now: number, requestId: string | null = null) {
   return withRetry(async () => {
     const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
     const row = plan.create(input, true);
     plan.statements.push(
-      db.prepare(`insert into daex_hosted_repos(project_id,user_id,slug,namespace,created_at,updated_at)
-        select ?,?,?,?,?,? where not exists (select 1 from account_erasures where user_id = ?)
+      db.prepare(`insert into daex_hosted_repos(project_id,user_id,slug,namespace,created_at,updated_at,create_request_id)
+        select ?,?,?,?,?,?,? where not exists (select 1 from account_erasures where user_id = ?)
         and not exists (select 1 from cloud_blocks where user_id = ?)`)
-        .bind(row.id, userId, row.stable_id, namespace, now, now, userId, userId),
+        .bind(row.id, userId, row.stable_id, namespace, now, now, requestId, userId, userId),
       requireChange(plan),
       db.prepare("update account_project_aliases set pinned = 1 where user_id = ? and project_id = ?").bind(userId, row.id),
     );
@@ -926,38 +929,45 @@ export async function changeHostedDeletion(db: D1Database, userId: string, id: s
 
 export async function switchHostedProjectToGithub(db: D1Database, userId: string, id: string, moveId: string,
   target: { owner: string; name: string; repoId: number; refs: string }, now: number, deadline: number) {
-  const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
-  const project = plan.snapshot.projects.get(id);
-  if (!project || !["local", "daex"].includes(project.host)) return false;
-  const key = `repo:github.com/${target.owner}/${target.name}`.toLowerCase();
-  const previous = plan.snapshot.aliases.get(project.repo_key);
-  if (!previous) return false;
-  const other = plan.snapshot.aliases.get(key);
-  if (other && other.project_id !== id) return false;
-  previous.pinned = 1;
-  plan.statements.push(
-    db.prepare(`update daex_hosted_repo_publish_moves set state = 'switched', target_github_repo_id = ?,
-      verified_refs_json = ?, switched_at = ?, updated_at = ?
-      where user_id = ? and project_id = ? and move_id = ? and state = 'frozen' and frozen_at > ?
-      and not exists (select 1 from account_erasures where user_id = ?)`)
-      .bind(target.repoId, target.refs, now, now, userId, id, moveId, now - 900_000, userId),
-    requireChange(plan),
-  );
-  if (project.host === "daex") plan.statements.push(
-    db.prepare(`update daex_hosted_repos set state = 'published_locked', published_at = ?, published_github_repo_id = ?,
-      published_github_repo_key = ?, delete_after_at = ?, updated_at = ? where user_id = ? and project_id = ?
-      and state = 'frozen_for_publish' and hard_locked_at is null`)
-      .bind(now, target.repoId, key, deadline, now, userId, id),
-    requireChange(plan),
-  );
-  plan.statements.push(
-    db.prepare("update account_project_aliases set pinned = 1 where user_id = ? and repo_key = ?").bind(userId, project.repo_key),
-    db.prepare(`update account_projects set host = 'github.com', repo_id = ?, stable_id = ?, repo_key = ?, owner = ?, name = ?,
-      storage_kind = 'github', visibility_min_client = 'legacy', updated_at = ? where user_id = ? and id = ?`)
-      .bind(target.repoId, String(target.repoId), key, target.owner, target.name, now, userId, id),
-  );
-  project.repo_key = key;
-  plan.setAlias(key, project);
-  plan.touched.add(id);
-  return plan.commit().catch((error) => { if (isUniqueViolation(error)) return false; throw error; });
+  return withRetry(async () => {
+    const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
+    const project = plan.snapshot.projects.get(id);
+    if (project?.host === "github.com" && project.repo_id === target.repoId) {
+      return !!await db.prepare(`select 1 from daex_hosted_repo_publish_moves
+        where user_id = ? and project_id = ? and move_id = ? and state = 'switched' and target_github_repo_id = ?`)
+        .bind(userId, id, moveId, target.repoId).first();
+    }
+    if (!project || !["local", "daex"].includes(project.host)) return false;
+    const key = `repo:github.com/${target.owner}/${target.name}`.toLowerCase();
+    const previous = plan.snapshot.aliases.get(project.repo_key);
+    if (!previous) return false;
+    const other = plan.snapshot.aliases.get(key);
+    if (other && other.project_id !== id) return false;
+    previous.pinned = 1;
+    plan.statements.push(
+      db.prepare(`update daex_hosted_repo_publish_moves set state = 'switched', target_github_repo_id = ?,
+        verified_refs_json = ?, switched_at = ?, updated_at = ?
+        where user_id = ? and project_id = ? and move_id = ? and state = 'frozen' and frozen_at > ?
+        and not exists (select 1 from account_erasures where user_id = ?)`)
+        .bind(target.repoId, target.refs, now, now, userId, id, moveId, now - 900_000, userId),
+      requireChange(plan),
+    );
+    if (project.host === "daex") plan.statements.push(
+      db.prepare(`update daex_hosted_repos set state = 'published_locked', published_at = ?, published_github_repo_id = ?,
+        published_github_repo_key = ?, delete_after_at = ?, updated_at = ? where user_id = ? and project_id = ?
+        and state = 'frozen_for_publish' and hard_locked_at is null`)
+        .bind(now, target.repoId, key, deadline, now, userId, id),
+      requireChange(plan),
+    );
+    plan.statements.push(
+      db.prepare("update account_project_aliases set pinned = 1 where user_id = ? and repo_key = ?").bind(userId, project.repo_key),
+      db.prepare(`update account_projects set host = 'github.com', repo_id = ?, stable_id = ?, repo_key = ?, owner = ?, name = ?,
+        storage_kind = 'github', visibility_min_client = 'legacy', updated_at = ? where user_id = ? and id = ?`)
+        .bind(target.repoId, String(target.repoId), key, target.owner, target.name, now, userId, id),
+    );
+    project.repo_key = key;
+    plan.setAlias(key, project);
+    plan.touched.add(id);
+    return plan.commit();
+  }).catch((error) => { if (isUniqueViolation(error)) return false; throw error; });
 }

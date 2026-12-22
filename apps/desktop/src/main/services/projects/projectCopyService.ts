@@ -10,7 +10,7 @@ import { isInsideTempFolder, pathKey } from "../shared/pathCompare";
 import { accountProjectOriginUrl, type AccountProjectView } from "../../../shared/accountProject";
 import { parseCodeHostRemote, canonicalCloneUrl } from "../../../shared/codeHost";
 import type { CloneProjectInput, CloneProjectResult } from "../../../shared/types";
-import type { CopyPlan, CopyRequest, CopyStatus, EnsureCopyRequest } from "../../../shared/projectCopyPlan";
+import { isDaexCloneUrl, type CopyPlan, type CopyRequest, type CopyStatus, type EnsureCopyRequest } from "../../../shared/projectCopyPlan";
 import type { ProductAnalyticsSurface, ProjectCopyOutcome } from "../../../shared/types/productAnalytics";
 import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
 
@@ -158,7 +158,10 @@ export function createProjectCopyService(
     if (id && !row) throw new Error("Refresh this computer's project list and try again.");
     if (row?.storageKind === "local") throw new Error("Publish to GitHub on the original computer first.");
     const ref = row ? parseCodeHostRemote(accountProjectOriginUrl(row)) : given;
-    if (!ref || !(ref.kind === "github" || (ref.kind === "daex" && row))) throw new Error("Choose a project on your account or a GitHub repository.");
+    // A provisioned computer can receive its first launch before its first
+    // project heartbeat. The Git token endpoint verifies account ownership.
+    const hosted = ref?.kind === "daex" && (row || (owner && isDaexCloneUrl(explicit)));
+    if (!ref || !(ref.kind === "github" || hosted)) throw new Error("Choose a project on your account or a GitHub repository.");
     const aliases = new Set([ref.repoKey, ...(row?.aliases ?? [])]);
     const key = JSON.stringify([home, owner, row?.id ?? ref.repoKey]);
     return { owner, key, aliases, url: canonicalCloneUrl(ref)!, name: validName(request.projectName?.trim() || row?.name || ref.name) };
@@ -252,19 +255,29 @@ export function createProjectCopyService(
       let result: CloneProjectResult = { rootPath: root };
       if (plan.placement === "clone") {
         await fs.mkdir(plan.parent, { recursive: true });
-        if (await fs.realpath(plan.parent) !== plan.parent || await stat(root)) throw new Error("The destination changed. Check again.");
+        if (pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent) || await stat(root)) throw new Error("The destination changed. Check again.");
         check();
         update("copying");
         const stage = await fs.mkdtemp(path.join(plan.parent, ".daex-copy-"));
         try {
           const copied = await executor({ url: plan.url, parentDir: stage, name: path.basename(root) });
           check();
-          if (!(await matches(copied.rootPath, plan.aliases)) || await stat(root) || await fs.realpath(plan.parent) !== plan.parent) {
+          if (!(await matches(copied.rootPath, plan.aliases)) || await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) {
             throw new Error("Could not verify the copy. Check the destination.");
           }
           check();
           update("setting_up");
-          await fs.rename(copied.rootPath, root);
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await fs.rename(copied.rootPath, root);
+              break;
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (process.platform !== "win32" || attempt >= 4 || !["EPERM", "EBUSY", "EACCES"].includes(code ?? "")) throw error;
+              await new Promise((resolve) => setTimeout(resolve, 60 * 2 ** attempt));
+              if (await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) throw error;
+            }
+          }
           result = { ...copied, rootPath: root };
         } finally {
           await fs.rm(stage, { recursive: true, force: true }).catch(() => undefined);

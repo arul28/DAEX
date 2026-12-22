@@ -15265,6 +15265,114 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       onChange: noop,
     },
     music: createBrowserMockMusic(),
+    projects: (() => {
+      const defaultFolders = new Map<string, string>();
+      const folderKey = (targetId?: string | null) => targetId?.trim() || "__local__";
+      const readFolder = (targetId?: string | null) => defaultFolders.get(folderKey(targetId)) ?? "/Users/mock/Projects";
+      return {
+        createHosted: async (args: { name: string; defaultBranch?: string; initialSeed?: boolean }) => {
+          const stableId = `mock${Date.now().toString(36)}`.padEnd(24, "0").slice(0, 24);
+          const name = (args?.name ?? "project").trim() || "project";
+          const remoteUrl = `https://git.ade-app.dev/p/${stableId}.git`;
+          return {
+            project: {
+              id: `ap_${"0".repeat(32)}`,
+              stableId,
+              storageKind: "daex" as const,
+              host: "git.ade-app.dev",
+              repoId: null,
+              repoKey: `repo:git.ade-app.dev/p/${stableId}`,
+              owner: "p",
+              name,
+              defaultBranch: args?.defaultBranch ?? "main",
+              addedAt: Date.now(),
+              removedAt: null,
+              mergedInto: null,
+              aliases: [`repo:git.ade-app.dev/p/${stableId}`],
+              copies: [],
+            },
+            remoteUrl,
+            cursor: 1,
+          };
+        },
+        nameFromPrompt: async (args: { prompt: string; modelId?: string | null }) => {
+          const words = (args?.prompt ?? "").toLowerCase().replace(/[^a-z0-9\s]+/g, " ").trim().split(/\s+/).filter(Boolean).slice(0, 4);
+          return { name: words.join("-") || "new-project", source: "fallback" as const, modelId: null };
+        },
+        planCopy: async (req: { projectName?: string | null; parentOverride?: string | null; exactDestination?: string | null; targetId?: string | null }) => {
+          const base = req?.parentOverride?.trim() || readFolder(req?.targetId);
+          const leaf = (req?.projectName ?? "project").trim() || "project";
+          const displayPath = req?.exactDestination?.trim() || `${base.replace(/\/+$/, "")}/${leaf}`;
+          return {
+            placement: "clone" as const,
+            planId: `mock-plan-${Date.now()}`,
+            expiresAt: Date.now() + 5 * 60_000,
+            displayPath,
+            foundMatchPath: null,
+            matches: [],
+            reason: null,
+          };
+        },
+        ensureCopy: async (req: { planId: string; chosenMatch?: string | null; targetId?: string | null }) => {
+          const displayPath = req?.chosenMatch?.trim() || `${readFolder(req?.targetId)}/project`;
+          return {
+            jobId: `mock-copy-${Date.now()}`,
+            stage: "ready" as const,
+            sequence: 1,
+            displayPath,
+            result: {
+              rootPath: displayPath,
+              projectId: "mock-project-copy",
+              displayName: displayPath.split("/").filter(Boolean).pop() ?? "project",
+              alreadyExisted: false,
+            } as any,
+          };
+        },
+        copyStatus: async (jobId: string) => ({
+          jobId,
+          stage: "ready" as const,
+          sequence: 1,
+          displayPath: readFolder(null),
+        }),
+        cancelCopy: async (jobId: string) => ({
+          jobId,
+          stage: "cancelled" as const,
+          sequence: 1,
+          displayPath: readFolder(null),
+        }),
+        getDefaultFolder: async (targetId?: string | null) => readFolder(targetId),
+        setDefaultFolder: async (dir: string | null, targetId?: string | null) => {
+          const key = folderKey(targetId);
+          if (!dir || !dir.trim()) {
+            defaultFolders.delete(key);
+            return readFolder(targetId);
+          }
+          const trimmed = dir.trim();
+          defaultFolders.set(key, trimmed);
+          return trimmed;
+        },
+        browseFolders: async (input: { inputPath?: string } = {}, targetId?: string | null) => {
+          const fallback = readFolder(targetId);
+          const raw = (input?.inputPath ?? "").trim();
+          const dir = !raw || raw === "~" ? fallback : raw;
+          const normalized = dir.replace(/\/+$/, "") || "/";
+          const slash = normalized.lastIndexOf("/");
+          const parentPath = slash > 0 ? normalized.slice(0, slash) : normalized === "/" ? null : "/";
+          return {
+            inputPath: raw || fallback,
+            resolvedPath: normalized,
+            directoryPath: normalized,
+            parentPath,
+            exactDirectoryPath: normalized,
+            openableProjectRoot: null,
+            entries: [
+              { name: "app", path: `${normalized}/app`, kind: "directory", isGitRepo: true, isAdeProject: true },
+              { name: "sandbox", path: `${normalized}/sandbox`, kind: "directory", isGitRepo: false, isAdeProject: false },
+            ] as any,
+          };
+        },
+      };
+    })(),
     // Recovery screen + hard reset scenarios (`?adeRecovery=<state>`; see
     // browserMockRecovery.ts for every recovery and brain-down preview URL).
     ...createBrowserMockRecoveryBridges(),

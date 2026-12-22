@@ -13,6 +13,7 @@ import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdent
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { projectRecordScope } from "../../../shared/projectRecord";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
+import { canonicalAccountProjectOrigin } from "../../state/adeCloudTabs";
 import { isSystemTempPath } from "../../lib/pathUtils";
 import type { RemovalCopy, RemoveProjectTarget } from "./RemoveProjectDialog";
 import { repoKeyForUrl } from "./projectCopies";
@@ -65,6 +66,10 @@ export type HomeProjectRow = {
   copies: readonly RepositoryCopy[];
   /** The project's icon from any source, kept while its computer is offline. */
   iconDataUrl: string | null;
+  /** Explicit storage kind for account projects ("local" | "daex" | "github"). */
+  storageKind?: AccountProjectView["storageKind"];
+  /** Owning machine key when this is a local-only account project. */
+  owningMachineKey?: string | null;
 };
 
 export type HomeLocalGroup = {
@@ -143,6 +148,18 @@ type RecentFacts = {
   iconDataUrl: string | null;
 };
 
+function owningMachineKeyOfLocalProject(project: AccountProjectView): string | null {
+  if (project.copies.length > 0 && project.copies[0]?.machineKey) {
+    return project.copies[0].machineKey;
+  }
+  if (project.repoKey.startsWith("local:")) {
+    const rest = project.repoKey.slice("local:".length);
+    const colon = rest.indexOf(":");
+    if (colon > 0) return rest.slice(0, colon);
+  }
+  return null;
+}
+
 function locationsOfCopies(
   project: AccountProjectView,
   copies: readonly RepositoryCopy[],
@@ -150,8 +167,7 @@ function locationsOfCopies(
   input: HomeProjectListInput,
   iconDataUrl: string | null,
 ): RecentProjectLocation[] {
-  const address = project.repoKey.startsWith("repo:") ? project.repoKey.slice("repo:".length) : project.repoKey;
-  const gitOriginUrl = `https://${address}`;
+  const gitOriginUrl = canonicalAccountProjectOrigin(project) ?? undefined;
   const connections = input.sources.connections;
   const openedAt = (rootPath: string): number => {
     const recent = facts?.recents.find((entry) => entry.kind !== "remote" && entry.rootPath === rootPath);
@@ -220,8 +236,9 @@ function locationsOfCopies(
 }
 
 function noCopyLocation(project: AccountProjectView, iconDataUrl: string | null): RecentProjectLocation {
-  const address = project.repoKey.startsWith("repo:") ? project.repoKey.slice("repo:".length) : project.repoKey;
-  const gitOriginUrl = `https://${address}`;
+  const gitOriginUrl = canonicalAccountProjectOrigin(project) ?? undefined;
+  const owningMachineKey = project.storageKind === "local" ? owningMachineKeyOfLocalProject(project) : null;
+  const targetId = owningMachineKey ? `${ACCOUNT_MACHINE_TARGET_PREFIX}${owningMachineKey}` : ACCOUNT_NO_COPY_TARGET_ID;
   return {
     summary: {
       rootPath: "",
@@ -229,19 +246,19 @@ function noCopyLocation(project: AccountProjectView, iconDataUrl: string | null)
       lastOpenedAt: iso(project.addedAt),
       exists: true,
       kind: "remote",
-      gitOriginUrl,
+      ...(gitOriginUrl ? { gitOriginUrl } : {}),
       remote: {
-        targetId: ACCOUNT_NO_COPY_TARGET_ID,
+        targetId,
         projectId: project.id,
-        runtimeName: "No computer",
+        runtimeName: owningMachineKey ? "Offline computer" : "No computer",
         hostname: "",
-        gitOriginUrl,
+        ...(gitOriginUrl ? { gitOriginUrl } : {}),
         iconDataUrl,
       },
     },
     recentKey: null,
-    machineId: ACCOUNT_NO_COPY_TARGET_ID,
-    machineName: "No computer",
+    machineId: targetId,
+    machineName: owningMachineKey ? "Offline computer" : "No computer",
     connectionState: null,
     reachable: false,
   };
@@ -425,10 +442,12 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
       kind: "account",
       group,
       rp: { ...primary.summary, pinned: group.pinned },
-      repository: `${project.owner}/${project.name}`,
+      repository: project.storageKind === "local" ? null : `${project.owner}/${project.name}`,
       computers: copyComputers(copies),
       copies,
       iconDataUrl,
+      storageKind: project.storageKind,
+      owningMachineKey: project.storageKind === "local" ? owningMachineKeyOfLocalProject(project) : null,
       sortSeen: Math.max(0, ...project.copies.map((copy) => copy.lastSeenAt)),
       hidden,
     });

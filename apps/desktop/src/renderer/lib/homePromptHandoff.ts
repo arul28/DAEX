@@ -5,6 +5,7 @@ import type { ModelPickerSelection } from "../components/shared/ModelPicker/Mode
 import type { NativeControlState } from "./draftLaunchJobs";
 import { arePathsEqual } from "./pathUtils";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
+import { accountProjectListUserId } from "../state/accountProjectListClient";
 
 /**
  * Carries a prompt submitted from the Home composer into the destination chat
@@ -36,6 +37,8 @@ export type HomePromptLaunch = ModelPickerSelection & {
   laneMode: "new-lane" | "primary" | null;
   /** Optional operation id generated per submit so retries never duplicate project/launch creation. */
   operationId?: string | null;
+  /** Explicit execution destination chosen in Home, independent of storage preference. */
+  executionDestination?: "local" | "cloud" | null;
   /** Explicit DAEX Cloud size pinned from Home (e.g. "small" on Enter #1). */
   cloudSizeId?: string | null;
   /** Explicit DAEX Cloud OS pinned from Home ("linux" or "mac"). */
@@ -64,7 +67,117 @@ export type HomePromptHandoff = {
   attachments: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
   createdAt: number;
+  /** Fired once the destination pane actually accepts and submits the launch. */
+  onLaunchAccepted?: () => void;
+  /** Fired if the destination pane rejects or cancels automatic submission. */
+  onLaunchRejected?: (reason: string | null) => void;
 };
+
+const PENDING_OP_STORAGE_PREFIX = "ade:home:pending-op:v1:";
+const PENDING_HANDOFF_STORAGE_PREFIX = "ade:home:pending-handoff:v1:";
+const PENDING_OP_TTL_MS = 5 * 60_000;
+
+function pendingOpKey(accountUserId: string | null | undefined): string {
+  return `${PENDING_OP_STORAGE_PREFIX}${accountUserId?.trim() || "anon"}`;
+}
+
+function pendingHandoffKey(): string {
+  return `${PENDING_HANDOFF_STORAGE_PREFIX}${accountProjectListUserId() || "anon"}`;
+}
+
+function persistPendingHandoff(entry: HomePromptHandoff | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = pendingHandoffKey();
+    if (!entry) {
+      window.sessionStorage.removeItem(key);
+      return;
+    }
+    const { onLaunchAccepted: _a, onLaunchRejected: _r, ...serializable } = entry;
+    window.sessionStorage.setItem(key, JSON.stringify(serializable));
+  } catch {
+    // Storage may be unavailable in restricted contexts.
+  }
+}
+
+function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const key = pendingHandoffKey();
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as HomePromptHandoff | null;
+    if (!parsed || typeof parsed.id !== "string" || typeof parsed.createdAt !== "number" || !parsed.target) {
+      window.sessionStorage.removeItem(key);
+      return null;
+    }
+    if (Date.now() - parsed.createdAt > HANDOFF_TTL_MS) {
+      window.sessionStorage.removeItem(key);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reuse or allocate a tab- and account-scoped pending operation requestId so
+ * a reload or retry after a lost response deduplicates hosted project & launch creation.
+ */
+export function beginPendingHomeOperation(accountUserId: string | null | undefined, fingerprint: string): string {
+  const key = pendingOpKey(accountUserId);
+  const now = Date.now();
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.sessionStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { requestId?: unknown; fingerprint?: unknown; createdAt?: unknown } | null;
+        if (
+          parsed
+          && typeof parsed.requestId === "string"
+          && parsed.requestId.trim()
+          && parsed.fingerprint === fingerprint
+          && typeof parsed.createdAt === "number"
+          && now - parsed.createdAt < PENDING_OP_TTL_MS
+        ) {
+          return parsed.requestId;
+        }
+      }
+    } catch {
+      // Ignore corrupt storage entries and generate a fresh id.
+    }
+  }
+  const requestId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `home-op-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  if (typeof window !== "undefined") {
+    try {
+      window.sessionStorage.setItem(key, JSON.stringify({ requestId, fingerprint, createdAt: now }));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }
+  return requestId;
+}
+
+/** Clear the persisted tab- and account-scoped pending operation id once settled. */
+export function clearPendingHomeOperation(accountUserId: string | null | undefined, requestId?: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = pendingOpKey(accountUserId);
+    if (requestId) {
+      const raw = window.sessionStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { requestId?: unknown } | null;
+        if (parsed && parsed.requestId !== requestId) return;
+      }
+    }
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // Ignore storage access errors.
+  }
+}
 
 let pendingHandoff: HomePromptHandoff | null = null;
 let handoffSeq = 0;
@@ -87,12 +200,18 @@ function expirePending(): void {
   const expired = pendingHandoff;
   if (!expired) return;
   pendingHandoff = null;
+  persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = null;
+  expired.onLaunchRejected?.("expired");
   for (const listener of expiredListeners) listener(expired);
 }
 
 function pruneExpired(): void {
+  if (!pendingHandoff) {
+    const restored = restorePendingHandoffFromStorage();
+    if (restored) pendingHandoff = restored;
+  }
   if (pendingHandoff && Date.now() - pendingHandoff.createdAt > HANDOFF_TTL_MS) expirePending();
 }
 
@@ -104,6 +223,8 @@ export function queueHomePromptHandoff(input: {
   action?: HomePromptHandoffAction;
   attachments?: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
+  onLaunchAccepted?: () => void;
+  onLaunchRejected?: (reason: string | null) => void;
 }): HomePromptHandoff {
   handoffSeq += 1;
   const entry: HomePromptHandoff = {
@@ -116,8 +237,11 @@ export function queueHomePromptHandoff(input: {
     attachments: input.attachments ? [...input.attachments] : [],
     target: input.target,
     createdAt: Date.now(),
+    ...(input.onLaunchAccepted ? { onLaunchAccepted: input.onLaunchAccepted } : {}),
+    ...(input.onLaunchRejected ? { onLaunchRejected: input.onLaunchRejected } : {}),
   };
   pendingHandoff = entry;
+  persistPendingHandoff(entry);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = setTimeout(pruneExpired, HANDOFF_TTL_MS + 50);
   if (!input.action) setHomeSendCover({ handoff: entry, phase: "waiting" });
@@ -188,15 +312,20 @@ export function peekHomePromptHandoff(): HomePromptHandoff | null {
 // A prompt queued under one account never reaches, or restores into, another's.
 registerAccountOwnedCache("homePromptHandoff", () => {
   pendingHandoff = null;
+  persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = null;
   if (sendCover) setHomeSendCover(null);
 });
 
 export function clearHomePromptHandoff(id?: string): void {
-  if (!pendingHandoff) return;
+  if (!pendingHandoff) {
+    if (!id) persistPendingHandoff(null);
+    return;
+  }
   if (id && pendingHandoff.id !== id) return;
   pendingHandoff = null;
+  persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = null;
 }
@@ -233,6 +362,7 @@ export function claimHomePromptHandoff(
   if (!predicate(pendingHandoff)) return null;
   const claimed = pendingHandoff;
   pendingHandoff = null;
+  persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = null;
   return claimed;

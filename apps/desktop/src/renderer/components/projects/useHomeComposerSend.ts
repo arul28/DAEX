@@ -82,11 +82,20 @@ export function useHomeComposerSend(args: {
     setRowError(null);
     setSubmitting(true);
     const store = useAppStore.getState();
-    const { target, text, modelId, attachments, launch, laneId } = payload;
+    const { target, text, modelId, attachments, launch, laneId, onLaunchAccepted, onLaunchRejected } = payload;
     const { pick } = launch;
     // Seed Work with the exact machine too. A null machine would first mount
     // the user's saved "Start on" copy and hydrate its draft and lane list.
-    const prompt = { text, modelId, attachments, launch, laneId, ...(payload.action ? { action: payload.action } : {}) };
+    const prompt = {
+      text,
+      modelId,
+      attachments,
+      launch,
+      laneId,
+      ...(payload.action ? { action: payload.action } : {}),
+      ...(onLaunchAccepted ? { onLaunchAccepted } : {}),
+      ...(onLaunchRejected ? { onLaunchRejected } : {}),
+    };
 
     try {
       if (target.kind === "personal") {
@@ -132,7 +141,12 @@ export function useHomeComposerSend(args: {
         try {
           const resolvedName = target.name.trim()
             || await resolveHomeProjectName({ prompt: text, modelId });
-          const runLocally = !webMode && (target.keepLocalOnly || (!launch.cloudSizeId && pick?.kind === "local"));
+          const requestId = launch.operationId?.trim() || undefined;
+          const runLocally = !webMode && (
+            target.keepLocalOnly
+            || launch.executionDestination === "local"
+            || (!launch.cloudSizeId && pick?.kind === "local")
+          );
           if (runLocally) {
             const parentDir = (await getDefaultProjectsFolder())
               ?? (await window.ade.project.getDefaultParentDir().catch(() => ""));
@@ -140,10 +154,36 @@ export function useHomeComposerSend(args: {
               setRowError("Choose a folder for this new project first.");
               return false;
             }
+            let daexRemoteUrl: string | undefined;
+            if (!target.keepLocalOnly) {
+              const hostedStartedAt = Date.now();
+              try {
+                const created = await createHostedProject({
+                  name: resolvedName,
+                  initialSeed: false,
+                  ...(requestId ? { requestId } : {}),
+                });
+                captureInstantProjectCreated({
+                  outcome: "completed",
+                  durationMs: Date.now() - hostedStartedAt,
+                });
+                noteAccountProjectChange({ added: created.project });
+                daexRemoteUrl = created.remoteUrl;
+              } catch (hostedError) {
+                const { reason } = classifyCloudCreateFailure(hostedError);
+                captureInstantProjectCreated({
+                  outcome: "failed",
+                  durationMs: Date.now() - hostedStartedAt,
+                  reason,
+                });
+                throw hostedError;
+              }
+            }
             const createdLocal = await window.ade.project.createLocal({
               name: resolvedName,
               parentDir,
               initialCommit: true,
+              ...(daexRemoteUrl ? { daexRemoteUrl } : {}),
             });
             await switchProjectToPath(createdLocal.rootPath);
             return finishLocalOpen(createdLocal.rootPath);
@@ -154,6 +194,7 @@ export function useHomeComposerSend(args: {
             created = await createHostedProject({
               name: resolvedName,
               initialSeed: true,
+              ...(requestId ? { requestId } : {}),
             });
           } catch (hostedError) {
             const { reason } = classifyCloudCreateFailure(hostedError);

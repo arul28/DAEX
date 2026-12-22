@@ -500,7 +500,12 @@ final class GitHubDirectClient {
   }
 
   /// Creation is an explicit one-shot action. Never replay a timed-out POST.
-  func createProjectRepository(owner: String, name: String, isPrivate: Bool) async throws -> AccountProjectIdentity {
+  struct CreatedProjectRepository: Equatable {
+    let identity: AccountProjectIdentity
+    let isPrivate: Bool
+  }
+
+  func createProjectRepository(owner: String, name: String, isPrivate: Bool) async throws -> CreatedProjectRepository {
     let connection = GitHubAccountConnection.shared
     let denied = AccountProjectsClient.ChangeError(status: nil, message: "Check the GitHub owner, repository name and permission to create repositories.")
     guard let scope = connection.accountUserId, let login = connection.state.login,
@@ -518,7 +523,9 @@ final class GitHubDirectClient {
           let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let actual = body["name"] as? String, let ownerInfo = body["owner"] as? [String: Any],
           let account = ownerInfo["login"] as? String else { throw denied }
-    return AccountProjectIdentity(owner: account, name: actual, defaultBranch: body["default_branch"] as? String)
+    let actualPrivate = (body["private"] as? Bool) ?? isPrivate
+    let identity = AccountProjectIdentity(owner: account, name: actual, defaultBranch: body["default_branch"] as? String)
+    return CreatedProjectRepository(identity: identity, isPrivate: actualPrivate)
   }
 
   /// Drops every stored page and diagnosis (sign-out, account switch, a new sign-in).

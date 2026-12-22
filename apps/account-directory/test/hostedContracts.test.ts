@@ -45,9 +45,16 @@ it("isolates project credentials, freezes writes and keeps the original project 
   exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,?,?,0,0)", user, machineKey, "Mac");
   expect((await call("projects/hosted", { name: "New" })).status).toBe(403);
   await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
-  const created = await call("projects/hosted", { name: "New" });
-  expect(created.status).toBe(201);
-  const { project, remoteUrl } = await created.json() as HostedCreateResponse;
+  const input = { name: "New", requestId: crypto.randomUUID() };
+  const attempts = await Promise.all([call("projects/hosted", input), call("projects/hosted", input)]);
+  expect(attempts.map((attempt) => attempt.status).sort()).toEqual([200, 201]);
+  const { project, remoteUrl } = await attempts[0].json() as HostedCreateResponse;
+  expect(await attempts[1].json()).toMatchObject({ project: { id: project.id }, remoteUrl });
+  expect(await (await call("projects/hosted", input)).json()).toMatchObject({ project: { id: project.id }, remoteUrl });
+  expect(rows("select repos_created from daex_hosted_usage_days")).toEqual([{ repos_created: 1 }]);
+  const identity = { name: project.name, host: "daex", repoKey: project.repoKey };
+  expect(await (await call("projects", identity)).json()).toMatchObject({ created: false, project: { id: project.id } });
+  expect((await call("projects", { ...identity, repoKey: "repo:git-dev.ade-app.dev/p/" + "z".repeat(24) })).status).toBe(400);
   expect(await (await call("projects")).json()).toMatchObject({ projects: [] });
   expect(await (await call("projects?hosted=1")).json()).toMatchObject({ projects: [{ id: project.id }] });
   const path = "projects/" + project.id + "/";
@@ -61,6 +68,8 @@ it("isolates project credentials, freezes writes and keeps the original project 
   const deletion = "1".repeat(40) + " " + "0".repeat(40) + " refs/heads/main\0report-status\n";
   const body = (deletion.length + 4).toString(16).padStart(4, "0") + deletion + "0000";
   expect((await gitProxy(new Request(remoteUrl + "/git-receive-pack", { method: "POST", headers, body }), env)).status).toBe(403);
+  expect((await call(path + "publish/start", { targetOwner: "Test", targetName: "Old" })).status).toBe(200);
+  await runHostedRepoCleanupCron(env, Date.now() + 16 * 60_000);
   const { moveId } = await (await call(path + "publish/start", { targetOwner: "Test", targetName: "New" })).json() as { moveId: string };
   expect((await call(path + "publish/freeze", { moveId })).status).toBe(200);
   expect((await info()).status).toBe(401);
@@ -125,6 +134,6 @@ it("serializes competing survey surfaces, redelivers one receipt and never store
   expect((await call("surveys/event", { ...send, answers: { q: "1" } }, web)).status).toBe(409);
   expect(await (await offer(!web)).json()).toBeNull();
   expect(captures).toHaveLength(2);
-  expect(captures[1]).not.toContain("alice@example.com");
+  expect(captures.join("")).not.toMatch(/Feedback|How\?|Why\?|alice@example.com/);
   expect(JSON.stringify(rows("select * from account_survey_events"))).not.toContain("Feedback");
 });

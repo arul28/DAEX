@@ -420,6 +420,7 @@ export type ChatLaunchLaneConfig = {
 };
 
 export type ChatLaunchArgs = {
+  checkoutMode?: "primary" | "new-lane";
   kind: ChatLaunchKind;
   mode: ChatLaunchMode;
   /**

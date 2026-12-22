@@ -23,7 +23,13 @@ import { arePathsEqual } from "../../lib/pathUtils";
 import { listLanesCoalesced } from "../../lib/laneReadCache";
 import type { NativeControlState } from "../../lib/draftLaunchJobs";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
-import type { HomePromptHandoffAction, HomePromptLaunch } from "../../lib/homePromptHandoff";
+import {
+  beginPendingHomeOperation,
+  clearPendingHomeOperation,
+  type HomePromptHandoffAction,
+  type HomePromptLaunch,
+} from "../../lib/homePromptHandoff";
+import { accountProjectListUserId } from "../../state/accountProjectListClient";
 import {
   defaultNativeControls,
   openCodePermissionModeForDevin,
@@ -71,7 +77,7 @@ import { SmartTooltip } from "../ui/SmartTooltip";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
-import { HOME_CLOUD_OPTION_ID, HomeCloudSlot, homeCloudGate, useHomeCloudRepoAccess, useHomeCloudTarget, type HomeMachineChoice } from "./homeCloudTarget";
+import { HOME_CLOUD_OPTION_ID, HOME_NEW_LOCAL_OPTION_ID, HomeCloudSlot, homeCloudGate, useHomeCloudRepoAccess, useHomeCloudTarget, type HomeMachineChoice } from "./homeCloudTarget";
 import {
   captureHomePromptFunnel,
   captureHomePromptSent,
@@ -100,6 +106,10 @@ export type HomeComposerSubmitPayload = {
   laneId: string | null;
   /** Opens Shell or Import in the destination Work pane instead of submitting a prompt. */
   action?: HomePromptHandoffAction;
+  /** Fired once Work actually accepts and submits the launch (for telemetry and draft clear). */
+  onLaunchAccepted?: () => void;
+  /** Fired if Work cancels or blocks automatic launch submission. */
+  onLaunchRejected?: (reason: string | null) => void;
 };
 
 const NO_ATTACHMENTS: AgentChatFileRef[] = [];
@@ -369,6 +379,9 @@ export default function HomeComposer({
   attachments: controlledAttachments,
   onAttachmentsChange,
   submitting = false,
+  destinationsLoading = false,
+  destinationsError = null,
+  onRetryDestinations,
   autoFocus = false,
   className,
 }: {
@@ -393,6 +406,9 @@ export default function HomeComposer({
   attachments?: AgentChatFileRef[];
   onAttachmentsChange?: (updater: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[])) => void;
   submitting?: boolean;
+  destinationsLoading?: boolean;
+  destinationsError?: string | null;
+  onRetryDestinations?: () => void;
   autoFocus?: boolean;
   className?: string;
 }) {
@@ -423,6 +439,7 @@ export default function HomeComposer({
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   // Send pressed with nowhere to send: one line above the box, gone once a destination is picked.
   const [sendHint, setSendHint] = useState<string | null>(null);
+  const [queuedSendWhileHydrating, setQueuedSendWhileHydrating] = useState(false);
   const [focusRequest, setFocusRequest] = useState(() => (autoFocus ? 1 : 0));
   const [aiStatusEntry, setAiStatusEntry] = useState<{ scopeKey: string; status: AiSettingsStatus } | null>(null);
   // The destination whose model status could not be read after every try.
@@ -495,8 +512,11 @@ export default function HomeComposer({
   const personal = selected?.kind === "personal";
   const newProjectLocalChosen = isNewProject
     && !webMode
-    && (selected.keepLocalOnly || (machine?.project === selected.id && machine.key === "home-new-local"));
+    && (selected.keepLocalOnly || (machine?.project === selected.id && machine.key === HOME_NEW_LOCAL_OPTION_ID));
   const effectiveIsCloudTarget = isNewProject ? !newProjectLocalChosen : isCloudTarget;
+  const executionDestination: "local" | "cloud" = isNewProject
+    ? (newProjectLocalChosen ? "local" : "cloud")
+    : (effectiveIsCloudTarget ? "cloud" : "local");
   const pickKey = pick ? homePickKey(pick) : null;
   useEffect(() => {
     if (selected) setSendHint(null);
@@ -728,6 +748,12 @@ export default function HomeComposer({
     if (sendInFlightRef.current || locked) return;
     const text = draft;
     if (!text.trim() && attachments.length === 0) return;
+    // Account projects still hydrating: queue one pending submission instead of blocking with "Pick a project first."
+    if (!selected && destinationsLoading) {
+      setQueuedSendWhileHydrating(true);
+      setSendHint("Getting your projects ready...");
+      return;
+    }
     const destination = resolvePromptDestination();
     const checkoutMode = laneMode === "primary" ? "primary" : "new_lane";
     const modelFamily = coarseHomeModelFamily(effectiveModelId, descriptor?.family ?? null);
@@ -746,7 +772,13 @@ export default function HomeComposer({
         modelFamily,
         reason: "no_destination",
       });
-      if (!selected) setSendHint(showChatWithoutProject ? `Pick a project or ${HOME_PROJECTLESS_CHAT_LABEL} first.` : "Pick a project first.");
+      if (!selected) {
+        if (destinationsError) {
+          setSendHint(destinationsError);
+        } else {
+          setSendHint(showChatWithoutProject ? `Pick a project or ${HOME_PROJECTLESS_CHAT_LABEL} first.` : "Pick a project first.");
+        }
+      }
       // DAEX Cloud says why above the box while it adds the project; a Run-on
       // choice that went away (its computer left) says nothing on its own.
       else if (!syntheticCloudChosen) setSendHint("Pick where it runs first.");
@@ -761,9 +793,44 @@ export default function HomeComposer({
       // picks its own default in Work: nothing unread is sent as a choice.
       const submittedModelId = modelChoice?.id
         ?? (aiStatus != null || cloudModels.includes(effectiveModelId) ? (effectiveModelId || null) : null);
-      const operationId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `home-op-${Date.now().toString(36)}`;
+      const accountUserId = accountProjectListUserId();
+      const opFingerprint = JSON.stringify({
+        targetId: selected.id,
+        executionDestination,
+        text: text.trim(),
+        attachments: attachments.map((item) => item.path),
+      });
+      const operationId = beginPendingHomeOperation(accountUserId, opFingerprint);
+      let settled = false;
+      const onLaunchAccepted = () => {
+        if (settled) return;
+        settled = true;
+        clearPendingHomeOperation(accountUserId, operationId);
+        captureHomePromptSent(personal ? "personal" : effectiveIsCloudTarget ? "cloud" : pick ? pick.kind : "local");
+        captureHomePromptFunnel({
+          stage: "sent",
+          destination,
+          checkoutMode,
+          modelFamily,
+        });
+        // Only a model that can run becomes a recent: an unauthenticated
+        // default must never follow the account to the next device.
+        if (submittedModelId && !modelChoice && modelRunnable(submittedModelId)) recordRecent(submittedModelId);
+        setDraft("");
+        setAttachments([]);
+      };
+      const onLaunchRejected = () => {
+        if (settled) return;
+        settled = true;
+        clearPendingHomeOperation(accountUserId, operationId);
+        captureHomePromptFunnel({
+          stage: "blocked",
+          destination,
+          checkoutMode,
+          modelFamily,
+          reason: "other",
+        });
+      };
       const ok = await onSubmit({
         text,
         modelId: submittedModelId,
@@ -774,6 +841,7 @@ export default function HomeComposer({
           pick: pick ?? null,
           laneMode,
           operationId,
+          executionDestination,
           ...(effectiveIsCloudTarget ? { cloudSizeId: cloudTierId, cloudOs } : {}),
           permissionMode: submittedModelId
             ? {
@@ -788,21 +856,11 @@ export default function HomeComposer({
           serviceTier: fastAllowed ? modelChoice?.options.serviceTier ?? (fastMode ? "fast" : null) : null,
         },
         laneId: chosenLane?.id ?? null,
+        onLaunchAccepted,
+        onLaunchRejected,
       });
-      if (ok) {
-        captureHomePromptSent(personal ? "personal" : effectiveIsCloudTarget ? "cloud" : pick ? pick.kind : "local");
-        captureHomePromptFunnel({
-          stage: "sent",
-          destination,
-          checkoutMode,
-          modelFamily,
-        });
-        // Only a model that can run becomes a recent: an unauthenticated
-        // default must never follow the account to the next device.
-        if (submittedModelId && !modelChoice && modelRunnable(submittedModelId)) recordRecent(submittedModelId);
-        setDraft("");
-        setAttachments([]);
-      } else {
+      if (!ok) {
+        clearPendingHomeOperation(accountUserId, operationId);
         captureHomePromptFunnel({
           stage: "blocked",
           destination,
@@ -815,6 +873,19 @@ export default function HomeComposer({
       sendInFlightRef.current = false;
     }
   };
+
+  const triggerSendRef = useRef(triggerSend);
+  triggerSendRef.current = triggerSend;
+  useEffect(() => {
+    if (!queuedSendWhileHydrating || destinationsLoading) return;
+    setQueuedSendWhileHydrating(false);
+    if (selected) {
+      setSendHint(null);
+      void triggerSendRef.current();
+    } else if (destinationsError) {
+      setSendHint(destinationsError);
+    }
+  }, [destinationsError, destinationsLoading, queuedSendWhileHydrating, selected]);
 
   const placeholder = selected == null
     ? `${homePickerPlaceholder({ webMode, hasOwnComputer })}, then ask anything`
@@ -832,7 +903,7 @@ export default function HomeComposer({
       const options: DraftMachineOption[] = [];
       if (!webMode) {
         options.push({
-          id: "home-new-local",
+          id: HOME_NEW_LOCAL_OPTION_ID,
           name: `This ${localComputerNoun()}`,
           kind: "machine",
           detail: "Create and run locally on this computer",
@@ -889,7 +960,7 @@ export default function HomeComposer({
   const selectedMachineOptionId = personal
     ? HOME_PERSONAL_OPTION_ID
     : isNewProject
-      ? (newProjectLocalChosen ? "home-new-local" : HOME_CLOUD_OPTION_ID)
+      ? (newProjectLocalChosen ? HOME_NEW_LOCAL_OPTION_ID : HOME_CLOUD_OPTION_ID)
       : syntheticCloudChosen
         ? HOME_CLOUD_OPTION_ID
         : pick
@@ -982,7 +1053,10 @@ export default function HomeComposer({
   );
   const onCloudTrayAction = (action: AdeCloudTrayAction) => {
     if (action === "publish") void openProjectAndPublish();
-    else if (action === "retry") retryAccountAdd();
+    else if (action === "retry") {
+      if (destinationsError && onRetryDestinations) onRetryDestinations();
+      else retryAccountAdd();
+    }
     else if (action === "github" && githubCliOnly) navigate(settingsRouteFor("integrations.github"));
     else runAdeCloudTrayAction(action, navigate, "home_composer");
   };
@@ -1075,7 +1149,11 @@ export default function HomeComposer({
             turnActive={false}
             sendOnEnter={sendOnEnter}
             busy={false}
-            inputLockMessage={submitting ? "Opening your chat…" : null}
+            inputLockMessage={submitting
+              ? "Opening your chat..."
+              : queuedSendWhileHydrating
+                ? "Getting your projects ready..."
+                : null}
             modelSelectionLocked={locked}
             effortSelectionLocked={locked}
             permissionModeLocked={locked}

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { containsSecretToken } from "../../../shared/secretTokenShapes";
 import { BRAND } from "../../../shared/brand";
 import { codedError } from "../../../shared/codedError";
 import { isIgnoredAutoSavePath, isSecretFileName } from "../git/daexAutoSaveService";
@@ -29,6 +30,7 @@ export type LaneFinishRecord = {
   targetBranch: string;
   mergeCommitSha: string;
   parentMainSha: string;
+  preReapplyMainSha?: string;
   laneSha: string;
   finishedAt: number;
   undoneAt: number | null;
@@ -120,12 +122,25 @@ function readAllFinishRecords(projectRoot: string): Record<string, LaneFinishRec
   }
 }
 
-function writeAllFinishRecords(projectRoot: string, records: Record<string, LaneFinishRecord>): void {
+async function writeAllFinishRecords(projectRoot: string, records: Record<string, LaneFinishRecord>): Promise<void> {
   const filePath = finishRecordsPath(projectRoot);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const temp = `${filePath}.${process.pid}.tmp`;
   fs.writeFileSync(temp, `${JSON.stringify(records, null, 2)}\n`, "utf8");
-  fs.renameSync(temp, filePath);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.promises.rename(temp, filePath);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform !== "win32" || attempt >= 4 || !["EPERM", "EBUSY", "EACCES"].includes(code ?? "")) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 60 * 2 ** attempt));
+      }
+    }
+  } finally {
+    await fs.promises.rm(temp, { force: true }).catch(() => undefined);
+  }
 }
 
 export function readLaneFinishRecord(projectRoot: string, laneId: string): LaneFinishRecord | null {
@@ -159,7 +174,7 @@ async function resolveCommitIdentityEnv(cwd: string): Promise<NodeJS.ProcessEnv>
  * Off-worktree `git merge-tree --write-tree` + `git commit-tree` helper.
  * Never mutates any checked-out working tree or index.
  */
-export async function mergeTreeCommit(args: {
+type MergeArgs = {
   cwd: string;
   mergeBase: string;
   branchA: string;
@@ -167,7 +182,41 @@ export async function mergeTreeCommit(args: {
   parents: readonly string[];
   message: string;
   exactMergeBase?: boolean;
-}): Promise<OffWorktreeMergeCommitResult> {
+};
+
+// Older Git has no writable merge-tree (or no explicit merge base). Use a
+// detached checkout and commit the resulting tree with the same real parents.
+async function detachedMergeTree(args: MergeArgs): Promise<OffWorktreeMergeCommitResult> {
+  const dir = path.join(os.tmpdir(), `daex-merge-${crypto.randomUUID()}`);
+  const opts = { cwd: args.cwd, timeoutMs: 60_000 };
+  const added = await runGit(["worktree", "add", "--detach", dir, args.branchA], opts);
+  if (added.exitCode !== 0) throw new Error("Could not create a temporary merge worktree.");
+  try {
+    const temp = { ...opts, cwd: dir, env: await resolveCommitIdentityEnv(dir) };
+    let command = ["merge", "--no-ff", "--no-commit", args.branchB];
+    if (args.exactMergeBase) {
+      // Apply exactly base..B to A. This also undoes a re-apply plus merge
+      // as one change, even when main has received more commits since.
+      const delta = await runGit(["commit-tree", `${args.branchB}^{tree}`, "-p", args.mergeBase, "-m", args.message], temp);
+      if (delta.exitCode !== 0) throw new Error("Could not prepare the merge changes.");
+      command = ["cherry-pick", "--no-commit", delta.stdout.trim()];
+    }
+    const merge = await runGit(command, temp);
+    if (merge.exitCode !== 0) {
+      const conflicts = await runGit(["diff", "--name-only", "--diff-filter=U", "-z"], temp);
+      const conflictingFiles = conflicts.stdout.split("\0").filter(Boolean);
+      return { ok: false, fatal: !conflictingFiles.length, conflictingFiles, stderr: merge.stderr, usedWriteTree: false };
+    }
+    const tree = await runGit(["write-tree"], temp);
+    if (tree.exitCode !== 0) throw new Error("Could not write the merged tree.");
+    return commitMergedTree(args, tree.stdout.trim(), false);
+  } finally {
+    await runGit(["worktree", "remove", "--force", dir], opts).catch(() => undefined);
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+export async function mergeTreeCommit(args: MergeArgs): Promise<OffWorktreeMergeCommitResult> {
   const result = await runGitMergeTree({
     cwd: args.cwd,
     mergeBase: args.mergeBase,
@@ -175,6 +224,7 @@ export async function mergeTreeCommit(args: {
     branchB: args.branchB,
     exactMergeBase: args.exactMergeBase,
   });
+  if (!result.usedWriteTree) return detachedMergeTree(args);
   if (result.exitCode === 128) {
     return {
       ok: false,
@@ -184,19 +234,23 @@ export async function mergeTreeCommit(args: {
       usedWriteTree: result.usedWriteTree,
     };
   }
-  if (!result.usedWriteTree || !result.treeOid || result.exitCode !== 0 || result.conflicts.length > 0) {
+  if (!result.treeOid || result.exitCode !== 0 || result.conflicts.length > 0) {
     return {
       ok: false,
-      fatal: !result.usedWriteTree && result.exitCode === 0,
+      fatal: result.exitCode !== 1 && !result.treeOid,
       conflictingFiles: result.conflicts.map((conflict) => conflict.path),
       stderr: result.stderr.trim(),
       usedWriteTree: result.usedWriteTree,
     };
   }
 
+  return commitMergedTree(args, result.treeOid, true);
+}
+
+async function commitMergedTree(args: MergeArgs, treeOid: string, usedWriteTree: boolean): Promise<OffWorktreeMergeCommitResult> {
   const identityEnv = await resolveCommitIdentityEnv(args.cwd);
   const parentArgs = args.parents.flatMap((sha) => ["-p", sha]);
-  const commitRes = await runGit(["commit-tree", result.treeOid, ...parentArgs, "-m", args.message], {
+  const commitRes = await runGit(["commit-tree", treeOid, ...parentArgs, "-m", args.message], {
     cwd: args.cwd,
     timeoutMs: 20_000,
     env: identityEnv,
@@ -207,14 +261,14 @@ export async function mergeTreeCommit(args: {
       fatal: true,
       conflictingFiles: [],
       stderr: commitRes.stderr.trim() || "git commit-tree failed",
-      usedWriteTree: true,
+      usedWriteTree,
     };
   }
   return {
     ok: true,
     commitSha: commitRes.stdout.trim(),
-    treeOid: result.treeOid,
-    usedWriteTree: true,
+    treeOid,
+    usedWriteTree,
   };
 }
 
@@ -225,7 +279,7 @@ function parseDirtyFiles(porcelainZ: string): string[] {
     const token = parts[i];
     if (!token || token.length < 4) continue;
     const code = token.slice(0, 2);
-    const file = token.slice(3).replace(/\\/g, "/");
+    const file = token.slice(3);
     if (code[0] === "R" || code[0] === "C") i += 1;
     if (file && !isIgnoredAutoSavePath(file)) files.push(file);
   }
@@ -233,9 +287,19 @@ function parseDirtyFiles(porcelainZ: string): string[] {
 }
 
 async function hasOriginRemote(cwd: string): Promise<boolean> {
-  const res = await runGit(["remote", "get-url", "origin"], { cwd, timeoutMs: 5_000 })
-    .catch(() => ({ exitCode: 1, stdout: "" }));
-  return res.exitCode === 0 && res.stdout.trim().length > 0;
+  const res = await runGit(["remote"], { cwd, timeoutMs: 5_000 });
+  if (res.exitCode !== 0 || res.stdoutTruncated) throw new Error("Cannot inspect the Git remotes.");
+  return res.stdout.split(/\r?\n/).includes("origin");
+}
+
+async function fetchTarget(cwd: string, branch: string, remote: boolean) {
+  const source = `refs/heads/${branch}`;
+  if (!remote) return source;
+  const target = `refs/remotes/origin/${branch}`;
+  const result = await runGitWithGithubAuthFallback(["fetch", "--no-tags", "origin", `+${source}:${target}`],
+    { cwd, timeoutMs: 60_000 });
+  if (result.exitCode !== 0) throw new Error(`Cannot fetch '${branch}' from origin. Check your connection and sign-in.`);
+  return target;
 }
 
 async function isPrimaryOnBranch(projectRoot: string, branch: string): Promise<boolean> {
@@ -245,7 +309,7 @@ async function isPrimaryOnBranch(projectRoot: string, branch: string): Promise<b
 }
 
 async function isWorktreeClean(cwd: string): Promise<boolean> {
-  const status = await runGit(["status", "--porcelain=v1", "-z"], { cwd, timeoutMs: 15_000 })
+  const status = await runGit(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd, timeoutMs: 15_000 })
     .catch(() => ({ exitCode: 1, stdout: "" }));
   if (status.exitCode !== 0) return false;
   return parseDirtyFiles(status.stdout).length === 0;
@@ -292,6 +356,11 @@ async function updateLocalDefaultBranchRef(
     }
     return { updated: true, primaryUpdated: true, primaryNeedsUpdate: false };
   }
+  const worktrees = await runGit(["worktree", "list", "--porcelain"], { cwd: projectRoot, timeoutMs: 10_000 });
+  if (worktrees.exitCode !== 0 || worktrees.stdoutTruncated) throw new Error("Cannot verify the checked-out branches.");
+  if (worktrees.stdout.split(/\r?\n/).includes(`branch refs/heads/${defaultBranch}`)) {
+    throw codedError(`'${defaultBranch}' is checked out in another worktree. Switch that checkout before merging.`, "branch_checked_out");
+  }
   const upd = await runGit(
     ["update-ref", `refs/heads/${defaultBranch}`, newSha, expectedOldSha],
     { cwd: projectRoot, timeoutMs: 10_000 },
@@ -330,26 +399,55 @@ export type LaneFinishServiceDeps = {
 export function createLaneFinishService(deps: LaneFinishServiceDeps) {
   const { projectRoot, logger } = deps;
 
-  const commitDirtyLaneFiles = async (worktreePath: string, files: string[], message: string): Promise<void> => {
-    const stageable = files.filter((file) => !isIgnoredAutoSavePath(file) && !isSecretFileName(file));
-    if (stageable.length === 0) {
-      throw codedError("Only ignored or secret files are modified in this lane; commit or clean them manually.", "uncommitted_secret_files");
-    }
-    for (let offset = 0; offset < stageable.length; offset += 200) {
-      const chunk = stageable.slice(offset, offset + 200);
-      const addRes = await runGit(["add", "--", ...chunk], { cwd: worktreePath, timeoutMs: 30_000 });
-      if (addRes.exitCode !== 0) {
-        throw new Error(`Failed to stage lane changes: ${addRes.stderr.trim()}`);
+  const commitDirtyLaneFiles = async (cwd: string, files: string[], message: string): Promise<void> => {
+    const approved = new Set(files.filter((file) => !isIgnoredAutoSavePath(file) && !isSecretFileName(file)));
+    if (!approved.size) throw codedError("Only ignored or secret files are modified in this lane.", "uncommitted_secret_files");
+    const opts = { cwd, timeoutMs: 30_000, maxOutputBytes: 64 * 1024 * 1024 };
+    const checked = async (args: string[], env?: NodeJS.ProcessEnv, stdin?: string) => {
+      const result = await runGit(args, { ...opts, env, stdin });
+      if (result.exitCode !== 0 || result.stdoutTruncated) throw new Error(`Could not safely run git ${args[0]} for the lane commit.`);
+      return result.stdout;
+    };
+    const head = (await checked(["rev-parse", "--verify", "HEAD"])).trim();
+    const scan = async (env?: NodeJS.ProcessEnv) => {
+      const changes = await checked(["diff", "--cached", "--no-renames", "--raw", "--no-abbrev", "-z", head, "--"], env);
+      const parts = changes.split("\0");
+      const blobs = new Set<string>();
+      for (let i = 0; i < parts.length - 1; i += 2) {
+        const file = parts[i + 1];
+        const [, mode, , sha, status] = parts[i]!.split(" ");
+        if (!file || !status || !sha || status === "U") throw new Error("Cannot inspect unmerged lane changes.");
+        if (!approved.has(file)) {
+          if (env) throw new Error("The lane commit includes an unreviewed path.");
+          continue;
+        }
+        if (status !== "D" && mode !== "160000") blobs.add(sha);
       }
-    }
-    const identityEnv = await resolveCommitIdentityEnv(worktreePath);
-    const commitRes = await runGit(["commit", "--no-verify", "-m", message], {
-      cwd: worktreePath,
-      timeoutMs: 30_000,
-      env: identityEnv,
-    });
-    if (commitRes.exitCode !== 0) {
-      throw new Error(`Failed to commit lane changes: ${commitRes.stderr.trim()}`);
+      if (!blobs.size) return;
+      const contents = await checked(["cat-file", "--batch"], env, [...blobs].join("\n") + "\n");
+      if (/^[0-9a-f]{40,64} missing$/m.test(contents) || containsSecretToken(contents)) {
+        throw codedError("Cannot safely commit these files. Check staged and unstaged changes for secret tokens.", "uncommitted_secret_files");
+      }
+    };
+
+    // Check the original staged content, then the exact blobs Git would
+    // commit after clean filters. Never commit the caller's existing index.
+    await scan();
+    const index = path.join(os.tmpdir(), `daex-finish-${crypto.randomUUID()}`);
+    const env = { GIT_INDEX_FILE: index, ...await resolveCommitIdentityEnv(cwd) };
+    const stdin = [...approved].join("\0") + "\0";
+    const pathspec = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+    try {
+      await checked(["read-tree", head], env);
+      await checked(["--literal-pathspecs", "add", "--all", ...pathspec], env, stdin);
+      await scan(env);
+      const tree = (await checked(["write-tree"], env)).trim();
+      const commit = (await checked(["commit-tree", tree, "-p", head, "-m", message], env)).trim();
+      await checked(["update-ref", "HEAD", commit, head]);
+      // Refresh only committed paths, leaving excluded staged changes intact.
+      await checked(["--literal-pathspecs", "reset", "--quiet", commit, ...pathspec], undefined, stdin);
+    } finally {
+      await fs.promises.rm(index, { force: true });
     }
   };
 
@@ -373,17 +471,21 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
     }
 
     return await withProjectMutationLock(projectRoot, async () => {
-      const statusRes = await runGit(["status", "--porcelain=v1", "-z"], {
+      const statusRes = await runGit(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], {
         cwd: lane.worktreePath,
         timeoutMs: 15_000,
       });
-      if (statusRes.exitCode !== 0) {
+      if (statusRes.exitCode !== 0 || statusRes.stdoutTruncated) {
         throw new Error(`Unable to inspect lane working tree: ${statusRes.stderr.trim()}`);
       }
       const dirtyFiles = parseDirtyFiles(statusRes.stdout);
       if (dirtyFiles.length > 0) {
         const msg = args.commitMessage?.trim();
         if (msg || args.autoCommit) {
+          // Combining both versions would discard a partially staged edit.
+          const partial = statusRes.stdout.split("\0").some((entry) =>
+            /^[^ ?][^ ?] /.test(entry) && !isSecretFileName(entry.slice(3)) && !isIgnoredAutoSavePath(entry.slice(3)));
+          if (partial) throw codedError("Review partially staged changes before merging this lane.", "partially_staged");
           await commitDirtyLaneFiles(lane.worktreePath, dirtyFiles, msg || `Save ${lane.name}`);
         } else {
           return { status: "uncommitted_changes", laneId: lane.id, files: dirtyFiles };
@@ -404,21 +506,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
       const needsUndoReversal = Boolean(previousRecord && previousRecord.undoneAt != null && previousRecord.undoCommitSha);
 
       for (let attempt = 1; attempt <= MAX_MERGE_PUSH_ATTEMPTS; attempt += 1) {
-        let targetRef = `refs/heads/${defaultBranch}`;
-        if (remoteExists) {
-          await runGitWithGithubAuthFallback(
-            ["fetch", "--no-tags", "origin", defaultBranch],
-            { cwd: lane.worktreePath, timeoutMs: 60_000 },
-          );
-          const remoteRefCheck = await runGit(
-            ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${defaultBranch}^{commit}`],
-            { cwd: lane.worktreePath, timeoutMs: 5_000 },
-          );
-          if (remoteRefCheck.exitCode === 0) {
-            targetRef = `refs/remotes/origin/${defaultBranch}`;
-          }
-        }
-
+        const targetRef = await fetchTarget(lane.worktreePath, defaultBranch, remoteExists);
         const targetShaRes = await runGit(["rev-parse", "--verify", `${targetRef}^{commit}`], {
           cwd: lane.worktreePath,
           timeoutMs: 5_000,
@@ -439,30 +527,29 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
             cwd: lane.worktreePath,
             timeoutMs: 5_000,
           });
-          if (undoParentRes.exitCode === 0 && undoParentRes.stdout.trim()) {
-            const reversed = await mergeTreeCommit({
-              cwd: lane.worktreePath,
-              mergeBase: undoSha,
-              branchA: targetSha,
-              branchB: undoParentRes.stdout.trim(),
-              parents: [targetSha],
-              message: `Re-apply lane ${lane.name} after undo\n\nDAEX-Reapply-Undo: ${undoSha}\nDAEX-Lane-Id: ${lane.id}`,
-              exactMergeBase: true,
-            });
-            if (!reversed.ok) {
-              if (!reversed.fatal && reversed.conflictingFiles.length > 0) {
-                return {
-                  status: "conflict",
-                  laneId: lane.id,
-                  targetBranch: defaultBranch,
-                  conflictingFiles: reversed.conflictingFiles,
-                };
-              }
-              throw new Error(`Could not reverse previous undo commit: ${reversed.stderr}`);
+          if (undoParentRes.exitCode !== 0 || !undoParentRes.stdout.trim()) throw new Error("Cannot locate the previous undo commit.");
+          const reversed = await mergeTreeCommit({
+            cwd: lane.worktreePath,
+            mergeBase: undoSha,
+            branchA: targetSha,
+            branchB: undoParentRes.stdout.trim(),
+            parents: [targetSha],
+            message: `Re-apply lane ${lane.name} after undo\n\nDAEX-Reapply-Undo: ${undoSha}\nDAEX-Lane-Id: ${lane.id}`,
+            exactMergeBase: true,
+          });
+          if (!reversed.ok) {
+            if (!reversed.fatal && reversed.conflictingFiles.length > 0) {
+              return {
+                status: "conflict",
+                laneId: lane.id,
+                targetBranch: defaultBranch,
+                conflictingFiles: reversed.conflictingFiles,
+              };
             }
-            effectiveBaseTargetSha = reversed.commitSha;
-            parentsForFinalMerge = [effectiveBaseTargetSha, laneSha];
+            throw new Error(`Could not reverse previous undo commit: ${reversed.stderr}`);
           }
+          effectiveBaseTargetSha = reversed.commitSha;
+          parentsForFinalMerge = [effectiveBaseTargetSha, laneSha];
         }
 
         const mergeBaseRes = await runGit(["merge-base", effectiveBaseTargetSha, laneSha], {
@@ -547,12 +634,13 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           targetBranch: defaultBranch,
           mergeCommitSha: finalCommitSha,
           parentMainSha: targetSha,
+          ...(needsUndoReversal ? { preReapplyMainSha: targetSha } : {}),
           laneSha,
           finishedAt: Date.now(),
           undoneAt: null,
           undoCommitSha: null,
         };
-        writeAllFinishRecords(projectRoot, records);
+        await writeAllFinishRecords(projectRoot, records);
 
         await Promise.resolve(deps.settleLaneChats?.(lane.id)).catch(() => undefined);
         await Promise.resolve(deps.notifyLaneMerged?.({
@@ -608,22 +696,11 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
       if (parent1Res.exitCode !== 0 || !parent1Res.stdout.trim()) {
         throw new Error(`Could not resolve first parent of merge commit ${targetMergeSha}.`);
       }
-      const parent1Sha = parent1Res.stdout.trim();
+      const preReapplyMainSha = existing?.mergeCommitSha.startsWith(targetMergeSha.toLowerCase()) ? existing.preReapplyMainSha : undefined;
+      const parent1Sha = preReapplyMainSha ?? parent1Res.stdout.trim();
 
       for (let attempt = 1; attempt <= MAX_MERGE_PUSH_ATTEMPTS; attempt += 1) {
-        let targetRef = `refs/heads/${defaultBranch}`;
-        if (remoteExists) {
-          await runGitWithGithubAuthFallback(
-            ["fetch", "--no-tags", "origin", defaultBranch],
-            { cwd: lane.worktreePath, timeoutMs: 60_000 },
-          );
-          const remoteRefCheck = await runGit(
-            ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${defaultBranch}^{commit}`],
-            { cwd: lane.worktreePath, timeoutMs: 5_000 },
-          );
-          if (remoteRefCheck.exitCode === 0) targetRef = `refs/remotes/origin/${defaultBranch}`;
-        }
-
+        const targetRef = await fetchTarget(lane.worktreePath, defaultBranch, remoteExists);
         const currentMainRes = await runGit(["rev-parse", "--verify", `${targetRef}^{commit}`], {
           cwd: lane.worktreePath,
           timeoutMs: 5_000,
@@ -647,50 +724,6 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
 
         if (mergeTreeRes.ok) {
           undoCommitSha = mergeTreeRes.commitSha;
-        } else if (!mergeTreeRes.usedWriteTree) {
-          // Fallback for Git < 2.38 lacking `--merge-base` on `merge-tree --write-tree`:
-          // run `git revert -m 1` inside a temporary detached worktree.
-          const tempWt = path.join(os.tmpdir(), `daex-undo-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
-          try {
-            const addWt = await runGit(["worktree", "add", "--detach", tempWt, currentMainSha], {
-              cwd: lane.worktreePath,
-              timeoutMs: 30_000,
-            });
-            if (addWt.exitCode !== 0) throw new Error(`Temporary worktree add failed: ${addWt.stderr.trim()}`);
-            const parentsCheck = await runGit(["rev-list", "--parents", "-n", "1", targetMergeSha], {
-              cwd: tempWt,
-              timeoutMs: 5_000,
-            });
-            const isMerge = parentsCheck.exitCode === 0 && parentsCheck.stdout.trim().split(/\s+/).length > 2;
-            const identityEnv = await resolveCommitIdentityEnv(tempWt);
-            const revertRes = await runGit(
-              isMerge
-                ? ["revert", "-m", "1", "--no-commit", targetMergeSha]
-                : ["revert", "--no-commit", targetMergeSha],
-              { cwd: tempWt, timeoutMs: 30_000, env: identityEnv },
-            );
-            if (revertRes.exitCode !== 0) {
-              return {
-                status: "conflict",
-                laneId: lane.id,
-                targetBranch: defaultBranch,
-                mergeCommitSha: targetMergeSha,
-                conflictingFiles: [],
-              };
-            }
-            const commitRes = await runGit(["commit", "--no-verify", "-m", undoMessage], {
-              cwd: tempWt,
-              timeoutMs: 20_000,
-              env: identityEnv,
-            });
-            if (commitRes.exitCode !== 0) throw new Error(`Temporary revert commit failed: ${commitRes.stderr.trim()}`);
-            const shaRes = await runGit(["rev-parse", "HEAD"], { cwd: tempWt, timeoutMs: 5_000 });
-            undoCommitSha = shaRes.stdout.trim();
-          } finally {
-            await runGit(["worktree", "remove", "--force", tempWt], { cwd: lane.worktreePath, timeoutMs: 15_000 })
-              .catch(() => undefined);
-            try { fs.rmSync(tempWt, { recursive: true, force: true }); } catch { /* best-effort */ }
-          }
         } else if (!mergeTreeRes.fatal && mergeTreeRes.conflictingFiles.length > 0) {
           return {
             status: "conflict",
@@ -741,13 +774,14 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           laneId: lane.id,
           targetBranch: defaultBranch,
           mergeCommitSha: targetMergeSha,
+          preReapplyMainSha,
           parentMainSha: existing?.parentMainSha ?? parent1Sha,
           laneSha: existing?.laneSha ?? "",
           finishedAt: existing?.finishedAt ?? Date.now(),
           undoneAt: Date.now(),
           undoCommitSha,
         };
-        writeAllFinishRecords(projectRoot, records);
+        await writeAllFinishRecords(projectRoot, records);
 
         return {
           status: "undone",

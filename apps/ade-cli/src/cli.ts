@@ -10088,7 +10088,7 @@ function buildLanePlan(args: string[]): CliPlan {
         const status = asString(result.status) ?? "unknown";
         if (status === "merged") {
           const sha = asString(result.mergeCommitSha)?.slice(0, 12) ?? "";
-          const base = asString(result.baseBranch) ?? "main";
+          const base = asString(result.targetBranch) ?? "main";
           const note = asString(result.note);
           return [`Merged lane into ${base}${sha ? ` (${sha})` : ""}.`, ...(note ? [note] : [])].join("\n");
         }
@@ -10096,7 +10096,7 @@ function buildLanePlan(args: string[]): CliPlan {
           return asString(result.note) ?? "Lane is already merged into the base branch.";
         }
         if (status === "conflict") {
-          const files = Array.isArray(result.conflictFiles) ? result.conflictFiles.map(String) : [];
+          const files = Array.isArray(result.conflictingFiles) ? result.conflictingFiles.map(String) : [];
           return [
             asString(result.message) ?? "Merge conflict detected.",
             ...(files.length > 0 ? [`Conflicting files:\n${files.map((f) => `  - ${f}`).join("\n")}`] : []),
@@ -10130,18 +10130,21 @@ function buildLanePlan(args: string[]): CliPlan {
       exitCodeFromResult: (result) => {
         if (!isRecord(result)) return 1;
         const status = asString(result.status);
-        if (status === "reverted") return 0;
+        if (status === "undone") return 0;
         if (status === "conflict") return 2;
         return 1;
       },
       formatText: (result) => {
         if (!isRecord(result)) return JSON.stringify(result);
         const status = asString(result.status) ?? "unknown";
-        if (status === "reverted") {
-          const sha = asString(result.revertCommitSha)?.slice(0, 12) ?? "";
-          const base = asString(result.baseBranch) ?? "main";
+        if (status === "undone") {
+          const sha = asString(result.undoCommitSha)?.slice(0, 12) ?? "";
+          const base = asString(result.targetBranch) ?? "main";
           const note = asString(result.note);
           return [`Reverted merge commit on ${base}${sha ? ` (${sha})` : ""}.`, ...(note ? [note] : [])].join("\n");
+        }
+        if (status === "conflict" && Array.isArray(result.conflictingFiles)) {
+          return [asString(result.message) ?? "Undo conflict detected.", ...result.conflictingFiles.map(String)].join("\n");
         }
         return asString(result.message) ?? JSON.stringify(result);
       },
@@ -52257,7 +52260,12 @@ async function main(): Promise<void> {
         },
         getAccountDirectoryBaseUrl: getAccountDirectoryBaseUrlSafe,
       });
+      const { createSyncCloudRelayStore } = await import("./services/sync/syncCloudRelayStore");
       const daexTokenClient = createDaexGitTokenClient({
+        getMachineKey: () => process.env.ADE_MACHINE_KEY?.trim() || createSyncCloudRelayStore({
+          filePath: path.join(resolveMachineAdeLayout().secretsDir, "sync-cloud-relay.json"),
+        }).getMachineIdentity().machineKey,
+        resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlug(resolveMachineAdeDir(), accountAuth.getStatus().userId, slug),
         getAccountAccessToken: (options) => getSignedInAccountAccessToken(accountAuth, options),
         getAccountDirectoryBaseUrl: getAccountDirectoryBaseUrlSafe,
         logger: quiet,
@@ -52293,10 +52301,7 @@ async function main(): Promise<void> {
           if (isGuest) return null;
           const fromShim = await askShimDaexToken(slug);
           if (fromShim) return fromShim;
-          const userId = accountAuth.getStatus().signedIn ? accountAuth.getStatus().userId?.trim() || null : null;
-          const projectId = resolveAccountProjectIdByDaexSlug(resolveMachineAdeDir(), userId, slug);
-          if (!projectId) return null;
-          const result = await daexTokenClient.getToken(projectId, "write", { slug });
+          const result = await daexTokenClient.getTokenForSlug(slug, "write");
           return result?.token ?? null;
         },
         describeFailure: ({ owner, error }) => {

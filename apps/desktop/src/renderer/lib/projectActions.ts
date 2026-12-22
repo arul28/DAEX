@@ -87,6 +87,7 @@ type AdeSeamNamespace = {
       name: string;
       defaultBranch?: string;
       initialSeed?: boolean;
+      requestId?: string;
     }) => Promise<CreateHostedProjectResult>;
     nameFromPrompt?: (
       args: { prompt: string; modelId?: string | null },
@@ -163,6 +164,7 @@ export async function createHostedProject(args: {
   name: string;
   defaultBranch?: string;
   initialSeed?: boolean;
+  requestId?: string;
 }): Promise<CreateHostedProjectResult> {
   const fn = adeSeam()?.projects?.createHosted;
   if (typeof fn !== "function") {

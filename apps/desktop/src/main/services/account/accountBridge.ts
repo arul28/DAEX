@@ -1,3 +1,4 @@
+import type { HostedCreateRequest } from "../../../shared/projectCopyPlan";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 // Main-process bridge for the machine-owned ADE account (Clerk identity, #815).
 //
@@ -573,6 +574,7 @@ export type AccountBridge = {
    * Adds a GitHub repository to the account's project list, or removes a
    * project from it (S13), with this machine's token, here in main.
    */
+  projectRequest(path: "/account/projects/hosted", body: HostedCreateRequest): Promise<unknown>;
   projectRequest(path: string, body: object): Promise<unknown>;
   addAccountProject(origin: string): Promise<AccountProjectChangeResult>;
   removeAccountProject(projectId: string): Promise<AccountProjectChangeResult>;

@@ -100,6 +100,53 @@ onAccountProjectListAccountChange(() => {
 const HIDDEN_KEY_PREFIX = "ade.cloudLaunches.hidden.v1:";
 const HIDDEN_KEEP_MS = 14 * 24 * 60 * 60 * 1000;
 const HIDDEN_MAX = 200;
+const FOREGROUND_KEY_PREFIX = "ade.cloudLaunches.foreground.v1:";
+const FOREGROUND_KEEP_MS = 30 * 60 * 1000;
+
+function foregroundKey(): string | null {
+  const userId = accountProjectListUserId();
+  return userId ? `${FOREGROUND_KEY_PREFIX}${userId}` : null;
+}
+
+function readForegroundLaunches(): Record<string, number> {
+  const key = foregroundKey();
+  if (!key || typeof window === "undefined") return {};
+  try {
+    const raw = JSON.parse(window.sessionStorage.getItem(key) ?? "{}") as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const now = Date.now();
+    return Object.fromEntries(Object.entries(raw as Record<string, unknown>).filter(
+      (pair): pair is [string, number] => typeof pair[1] === "number" && now - pair[1] < FOREGROUND_KEEP_MS,
+    ));
+  } catch {
+    return {};
+  }
+}
+
+function writeForegroundLaunches(entries: Record<string, number>): void {
+  const key = foregroundKey();
+  if (!key || typeof window === "undefined") return;
+  try {
+    if (Object.keys(entries).length === 0) window.sessionStorage.removeItem(key);
+    else window.sessionStorage.setItem(key, JSON.stringify(entries));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function rememberForegroundLaunch(launchId: string): void {
+  const entries = readForegroundLaunches();
+  entries[launchId] = Date.now();
+  writeForegroundLaunches(entries);
+}
+
+/** Clear the tab-scoped foreground auto-follow marker once chat navigation succeeds. */
+export function markCloudLaunchFollowed(launchId: string): void {
+  const entries = readForegroundLaunches();
+  if (!(launchId in entries)) return;
+  delete entries[launchId];
+  writeForegroundLaunches(entries);
+}
 
 function hiddenKey(): string | null {
   const userId = accountProjectListUserId();
@@ -326,10 +373,19 @@ async function discover(): Promise<void> {
     if (epoch !== accountEpoch) return;
     const known = new Map(snapshot.entries.map((entry) => [entry.launchId, entry]));
     const hidden = hiddenLaunchIds();
+    const foreground = readForegroundLaunches();
     const added: AccountCloudLaunchEntry[] = [];
     for (const summary of launches) {
       if (known.has(summary.launchId) || hidden.has(summary.launchId)) continue;
-      added.push({ launchId: summary.launchId, record: null, messages: [], startError: null, request: null, startedHere: false, origin: summary.projectOrigin });
+      added.push({
+        launchId: summary.launchId,
+        record: null,
+        messages: [],
+        startError: null,
+        request: null,
+        startedHere: summary.launchId in foreground,
+        origin: summary.projectOrigin,
+      });
     }
     setEntries([...snapshot.entries, ...added], true);
     // Fill each found launch's record at once; the poll keeps it current.
@@ -527,6 +583,7 @@ export async function startAccountCloudChat(input: StartAccountCloudChat): Promi
     createdAt: now,
     updatedAt: now,
   };
+  rememberForegroundLaunch(launchId);
   setEntries([{ launchId, record: null, messages: [firstMessage], startError: null, request, startedHere: true, origin: input.origin }, ...snapshot.entries]);
   captureCloudComputerCreate({ outcome: "started" });
   if (input.files?.length) unsentFiles.set(launchId, input.files);

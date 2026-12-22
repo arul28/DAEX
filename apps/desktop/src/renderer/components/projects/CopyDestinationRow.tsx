@@ -49,8 +49,18 @@ export function PlannedDestination({ plan, machineName, targetId, disabled }: {
     {plan.reason && <div role="status" className="text-xs text-[color:var(--kit-text-2)]">{plan.reason}
       <button className="kit-btn kit-btn-ghost" data-size="sm" type="button" onClick={plan.refresh}>Check again</button>
     </div>}
-    {plan.placement === "choose" && plan.matches?.map((match) =>
-      <button type="button" className="kit-btn" key={match} onClick={() => plan.setParentOverride(match.replace(/[\\/][^\\/]+$/, ""))}>{welcomeDisplayPath(match)}</button>)}
+    {plan.placement === "choose" && plan.matches?.map((match) => (
+      <button
+        type="button"
+        className="kit-btn"
+        aria-pressed={plan.chosenMatch === match}
+        key={match}
+        disabled={disabled}
+        onClick={() => plan.setChosenMatch(match)}
+      >
+        {welcomeDisplayPath(match)}
+      </button>
+    ))}
     <ProjectFolderPicker open={open} onOpenChange={setOpen} initialPath={path.slice(0, split + 1) || "~"} machineName={machineName}
       targetId={targetId} childFolderName={path.slice(split + 1)} onSelect={plan.setParentOverride} />
   </div>;

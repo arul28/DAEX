@@ -485,8 +485,6 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       (account.free_refused_at != null || (isProduction(env) && settings.free_github_gate !== "open" && account.unverified_admitted_at == null)))) {
     return refuse("free_models_locked");
   }
-  const network = await unverifiedLimit(env, request, account, "free_model_turn", now, waitUntil);
-  if (network.refusal) return network.refusal;
   const consent = await readFreeConsent(env, userId);
   if (!freeYesHolds(consent, MACHINE)) return refuse("free_models_consent");
   const chatId = shortString(request.headers.get(CLOUD_FREE_MODELS_CHAT_HEADER), 160);
@@ -506,6 +504,11 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     viewer = await readViewer();
   }
   if (!viewer?.ip || !watched(viewer, chat, now)) return refuse("free_models_not_watched");
+  // The inference caller may share a VM egress IP with unrelated accounts.
+  // Only the trusted viewer record identifies the network that opened the chat.
+  const viewerRequest = new Request(request.url, { headers: { "cf-connecting-ip": viewer.ip } });
+  const network = await unverifiedLimit(env, viewerRequest, account, "free_model_turn", now, waitUntil);
+  if (network.refusal) return network.refusal;
   // The person's country, from their device: the chat's machine may be anywhere.
   // Countries in `GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES` (UK, AU)
   // are served strictly on DAEX's own key (never Gravity Inference) when fallback is on.

@@ -100,7 +100,7 @@ export function publishToGithubAnswers(args: {
 }): Record<string, string> {
   return {
     [PROJECT_PUBLISH_QUESTION_IDS.confirm]: "publish",
-    ...(args.owner?.trim() ? { [PROJECT_PUBLISH_QUESTION_IDS.owner]: args.owner.trim() } : {}),
+    [PROJECT_PUBLISH_QUESTION_IDS.owner]: args.owner?.trim() ?? "",
     [PROJECT_PUBLISH_QUESTION_IDS.name]: args.name.trim(),
     [PROJECT_PUBLISH_QUESTION_IDS.visibility]: args.isPrivate ? "private" : "public",
   };

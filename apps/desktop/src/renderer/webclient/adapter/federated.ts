@@ -1679,6 +1679,15 @@ export function createFederatedWebAdapter({
     app: appOverrides,
     personalChats: personalChatsOverrides,
     analytics: { surveys: webSurveys(accountClient) },
+    githubDirect: {
+      createProjectRepository: (input: { owner?: string | null; name: string; isPrivate: boolean; personalLogin?: string | null }) => {
+        const direct = fallbackAdapter.ade.githubDirect as { createProjectRepository?: (arg: typeof input) => Promise<unknown> } | undefined;
+        if (typeof direct?.createProjectRepository !== "function") {
+          return Promise.reject(new Error("Creating a GitHub repository requires updating DAEX."));
+        }
+        return direct.createProjectRepository(input);
+      },
+    },
     accountProjects: { list: () => accountClient.readAccountProjects() },
     projects: {
       ...copyOperations(async <T>(method: string, args: object, id?: string | null) => {

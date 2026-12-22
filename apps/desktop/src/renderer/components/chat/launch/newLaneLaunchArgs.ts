@@ -65,7 +65,7 @@ export function buildNewLaneLaunchArgs(input: {
 export function buildAccountCloudDraftStart(input: {
   prepared: Pick<PreparedDraftLaunch, "finalText" | "finalDisplayText" | "selectedAttachments" | "modelId">;
   chat: ChatLaunchChatArgs;
-  /** `https://github.com/owner/repo`. */
+  /** `https://github.com/owner/repo` or `https://git.ade-app.dev/p/<slug>`. */
   origin: string;
   accountProjectId: string | null;
   laneName: string;
@@ -76,10 +76,12 @@ export function buildAccountCloudDraftStart(input: {
   os?: "linux" | "mac";
   /** Checkout mode ("primary" for Main checkout or "new-lane"). */
   checkoutMode?: "primary" | "new-lane";
+  /** Optional operation-scoped launch id for reload/retry deduplication. */
+  launchId?: string | null;
 }): StartAccountCloudChat {
   const { create, message } = input.chat;
   const { instanceId: _instanceId, presetId: _presetId, presetSnapshot: _presetSnapshot, credentialId: _credentialId, ...portable } = create;
-  const launchId = newCloudLaunchId();
+  const launchId = input.launchId?.trim() || newCloudLaunchId();
   const launch = cloudLaunchAppArgs(buildNewLaneLaunchArgs({
     kind: "chat",
     mode: "foreground",

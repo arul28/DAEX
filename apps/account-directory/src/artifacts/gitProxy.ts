@@ -135,7 +135,8 @@ async function confirmPush(env: CloudEnv, row: HostedRow, change: MainUpdate) {
     if (await tip(repo, row.default_branch) !== change.next) return;
     if (change.old !== ZERO) {
       const log = await repo.log({ ref: change.next, limit: 64 });
-      if (!log.some((c) => c.hash === change.old || c.parents.includes(change.old))) {
+      // A full page cannot prove divergence. Long fast-forwards are common.
+      if (log.length < 64 && !log.some((c) => c.hash === change.old || c.parents.includes(change.old))) {
         reportCloudFailure(
           "artifacts.main_non_ff_detected",
           { projectId: row.project_id, surface: "worker", component: "artifacts-proxy" },
@@ -242,8 +243,11 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
       inspecting = false;
     }
     repo = await namespace.get(slug);
-    if (change && (row.last_known_main_oid ?? await tip(repo, row.default_branch)) !== change.old) {
-      throw plain(403, "Fetch the current main branch before pushing.");
+    if (change && row.last_known_main_oid !== change.old) {
+      if (await tip(repo, row.default_branch) !== change.old) throw plain(403, "Fetch the current main branch before pushing.");
+      // A previous confirmation may have failed. Do not overwrite a concurrent confirmation.
+      await env.DB.prepare("update daex_hosted_repos set last_known_main_oid = ? where project_id = ? and last_known_main_oid is ?")
+        .bind(change.old, row.project_id, row.last_known_main_oid).run();
     }
     if (write && !get) {
       const id = crypto.randomUUID();
@@ -280,13 +284,19 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
         reportProxyUpstreamError(502, response.status >= 500 ? "upstream_5xx" : "upstream_error", response.status);
         return plain(502, "Git storage refused this request.");
       }
-      const work = Promise.all([meter(env, row, now, write && !get, received, waitUntil), change && confirmPush(env, row, change)])
+      // Hold the lease until the authoritative tip has been checked, even
+      // when the Worker has no execution context or metering fails.
+      if (change) await confirmPush(env, row, change).catch(() => reportCloudFailure(
+        "artifacts.confirm_push_failed", { projectId: row.project_id, surface: "worker", component: "artifacts-proxy" }, "artifacts",
+      ));
+      const work = meter(env, row, now, write && !get, received, waitUntil)
         .catch(() => reportCloudFailure(
           "artifacts.meter_or_tip_failed",
           { projectId: row.project_id, surface: "worker", component: "artifacts-proxy" },
           "artifacts",
         ));
       if (ctx) ctx.waitUntil(work);
+      else await work;
       const safe = new Headers({ "cache-control": "private, no-store" });
       for (const name of ["content-type", "content-encoding"]) {
         const value = response.headers.get(name);

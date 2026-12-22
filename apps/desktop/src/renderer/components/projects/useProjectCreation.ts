@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { adeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 import { checkProjectFolderName } from "../../../shared/projectFolderName";
-import type { CreateProjectInput, CreateProjectResult } from "../../../shared/types";
+import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
+import type { CreateProjectInput, CreateProjectResult, OpenProjectBinding } from "../../../shared/types";
 import { useAccountStatus } from "../../lib/account";
 import { extractError } from "../../lib/format";
 import { connectGithubForCloud } from "../../lib/githubConnect";
@@ -17,9 +18,24 @@ import {
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { noteAccountProjectChange } from "../../state/accountProjectListClient";
+import { adeCloudProjectOf } from "../../state/adeCloudTabs";
 import { useAppStore } from "../../state/appStore";
+import type { WebCreateGithubRepoInput, WebCreateGithubRepoResult } from "../../webclient/github/directAdapter";
 import { captureInstantProjectCreated } from "../home/homeAnalytics";
 import { classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
+import { addRepoToAccount } from "./useAddToAccount";
+
+type RetainedWebGithubRepo = WebCreateGithubRepoResult & {
+  requestedOwner: string;
+  requestedName: string;
+};
+
+type RetainedLocalCreation = CreateProjectResult & {
+  displayName: string;
+  projectId?: string;
+  targetId: string | null;
+  binding: OpenProjectBinding;
+};
 
 export type ProjectCreationVisibility = "private" | "public";
 
@@ -43,6 +59,7 @@ function joinParentAndName(parentDir: string, name: string): string {
 
 export function useProjectCreation({
   targetId = null,
+  machineName,
   unavailableReason = null,
   getDefaultParentDir,
   createProject,
@@ -76,9 +93,12 @@ export function useProjectCreation({
   const [parentDir, setParentDir] = useState("");
   const [parentDirLoading, setParentDirLoading] = useState(!webMode);
   const [pending, setPending] = useState(false);
+  const [pendingPhase, setPendingPhase] = useState<"idle" | "creating" | "publishing">("idle");
   const [error, setError] = useState<string | null>(null);
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [pendingConnectPublish, setPendingConnectPublish] = useState(false);
+  const createdWebRepoRef = useRef<RetainedWebGithubRepo | null>(null);
+  const createdLocalRef = useRef<RetainedLocalCreation | null>(null);
 
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
@@ -118,17 +138,21 @@ export function useProjectCreation({
     };
   }, [targetId, webMode]);
 
-  // Probe GitHub connection once per draft to set the default toggle & owner login.
+  // Probe GitHub connection once authoritative account + machine status settles
+  // to set the default toggle & owner login without flipping explicit user edits.
   const githubAppLogin = githubApp.status?.githubLogin ?? null;
+  const accountGithubSettled = !githubApp.supported || githubApp.loaded;
   useEffect(() => {
     let cancelled = false;
     const probe = async () => {
+      if (!accountGithubSettled) return;
       let connected = githubApp.connected;
       let login: string | null = githubAppLogin;
       if (typeof window.ade?.github?.getStatus === "function") {
         try {
           const status = await window.ade.github.getStatus();
-          if (status?.connected) {
+          const isUnknownStub = status?.authFailure?.message === "GitHub status is still loading.";
+          if (!isUnknownStub && status?.connected) {
             connected = true;
             login = status.writeUserLogin || status.userLogin || login;
           }
@@ -160,7 +184,7 @@ export function useProjectCreation({
       cancelled = true;
       unsub?.();
     };
-  }, [githubApp.connected, githubAppLogin, pendingConnectPublish]);
+  }, [accountGithubSettled, githubApp.connected, githubAppLogin, pendingConnectPublish]);
 
   const setPublishToGithub = useCallback((next: boolean) => {
     publishTouchedRef.current = true;
@@ -226,6 +250,7 @@ export function useProjectCreation({
   }, [keepLocalOnly, publishToGithub, visibility]);
 
   const canSubmit = !pending
+    && (githubStatusChecked || publishTouchedRef.current)
     && !unavailableReason
     && !nameError
     && !repoNameError
@@ -233,7 +258,7 @@ export function useProjectCreation({
     && (webMode || !parentDirLoading);
 
   const submitLabel = pending
-    ? "Creating..."
+    ? (pendingPhase === "publishing" ? "Publishing to GitHub..." : "Creating...")
     : publishToGithub && visibility === "public"
       ? "Create public repository"
       : "Create project";
@@ -242,10 +267,66 @@ export function useProjectCreation({
     setSubmitAttempted(true);
     if (!canSubmit) return;
     setPending(true);
+    setPendingPhase("creating");
     setError(null);
     try {
-      // Web (no local folder required): create hosted project on account directory.
+      // Web (no local folder required): either create + register GitHub repo directly,
+      // or create a private DAEX-hosted project on the account directory.
       if (webMode && !targetId) {
+        if (publishToGithub) {
+          setPendingPhase("publishing");
+          const requestedOwner = (owner.trim() || githubWriteLogin || "").trim();
+          const requestedName = (repoSlug || trimmedName).trim();
+          const wantPrivate = visibility === "private";
+          const cached = createdWebRepoRef.current;
+          let repo: RetainedWebGithubRepo | null = null;
+          if (
+            cached
+            && cached.requestedOwner.toLowerCase() === requestedOwner.toLowerCase()
+            && cached.requestedName.toLowerCase() === requestedName.toLowerCase()
+          ) {
+            if (cached.isPrivate !== wantPrivate) {
+              throw new Error(
+                `${cached.owner}/${cached.name} was already created as ${cached.isPrivate ? "private" : "public"}. Keep that visibility to finish adding it, or choose a different repository name.`,
+              );
+            }
+            repo = cached;
+          }
+          if (!repo) {
+            const directApi = window.ade?.githubDirect as {
+              createProjectRepository?: (arg: WebCreateGithubRepoInput) => Promise<WebCreateGithubRepoResult>;
+            } | undefined;
+            if (typeof directApi?.createProjectRepository !== "function") {
+              throw new Error("Creating a GitHub repository from the web requires updating DAEX.");
+            }
+            const createdRepo = await directApi.createProjectRepository({
+              owner: requestedOwner || null,
+              name: requestedName,
+              isPrivate: wantPrivate,
+              personalLogin: githubWriteLogin,
+            });
+            repo = { ...createdRepo, requestedOwner, requestedName };
+            createdWebRepoRef.current = repo;
+          }
+          const { answer, accountChanged } = await addRepoToAccount(repo.htmlUrl);
+          if (accountChanged) return;
+          if (!answer.ok) {
+            throw new Error(answer.message || "Created the GitHub repository, but couldn't add it to your account. Try again.");
+          }
+          createdWebRepoRef.current = null;
+          noteAccountProjectChange({ added: answer.project });
+          const store = useAppStore.getState();
+          const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, adeCloudProjectOf(answer.project));
+          await store.openAdeCloudProject(requested);
+          const cloudBinding = adeCloudBinding(requested);
+          await onCreated({
+            rootPath: cloudBinding.rootPath,
+            displayName: answer.project.name || trimmedName,
+            projectId: answer.project.id,
+          });
+          return;
+        }
+
         const hostedStartedAt = Date.now();
         let created: Awaited<ReturnType<typeof createHostedProject>>;
         try {
@@ -254,22 +335,18 @@ export function useProjectCreation({
             initialSeed: true,
           });
         } catch (hostedError) {
-          if (!publishToGithub) {
-            const { reason } = classifyCloudCreateFailure(hostedError);
-            captureInstantProjectCreated({
-              outcome: "failed",
-              durationMs: Date.now() - hostedStartedAt,
-              reason,
-            });
-          }
+          const { reason } = classifyCloudCreateFailure(hostedError);
+          captureInstantProjectCreated({
+            outcome: "failed",
+            durationMs: Date.now() - hostedStartedAt,
+            reason,
+          });
           throw hostedError;
         }
-        if (!publishToGithub) {
-          captureInstantProjectCreated({
-            outcome: "completed",
-            durationMs: Date.now() - hostedStartedAt,
-          });
-        }
+        captureInstantProjectCreated({
+          outcome: "completed",
+          durationMs: Date.now() - hostedStartedAt,
+        });
         noteAccountProjectChange({ added: created.project });
         const store = useAppStore.getState();
         const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, {
@@ -280,14 +357,6 @@ export function useProjectCreation({
         });
         await store.openAdeCloudProject(requested);
         const cloudBinding = adeCloudBinding(requested);
-        if (publishToGithub && typeof window.ade?.github?.publishCurrentProject === "function") {
-          const effectiveOwner = owner.trim() || githubWriteLogin || undefined;
-          await window.ade.github.publishCurrentProject({
-            name: repoSlug || trimmedName,
-            ...(effectiveOwner ? { owner: effectiveOwner } : {}),
-            isPrivate: visibility === "private",
-          }, cloudBinding);
-        }
         await onCreated({
           rootPath: cloudBinding.rootPath,
           displayName: created.project.name || trimmedName,
@@ -296,68 +365,112 @@ export function useProjectCreation({
         return;
       }
 
-      // Desktop (or remote machine target): optionally provision private synced remote first.
-      let daexRemoteUrl: string | undefined;
-      if (!publishToGithub && !keepLocalOnly && !desktopSignedOut) {
-        const hostedStartedAt = Date.now();
-        try {
-          const hosted = await createHostedProject({
-            name: trimmedName,
-            initialSeed: false,
-          });
-          noteAccountProjectChange({ added: hosted.project });
-          daexRemoteUrl = hosted.remoteUrl;
-          captureInstantProjectCreated({
-            outcome: "completed",
-            durationMs: Date.now() - hostedStartedAt,
-          });
-        } catch (hostedError) {
-          const { reason } = classifyCloudCreateFailure(hostedError);
-          captureInstantProjectCreated({
-            outcome: "failed",
-            durationMs: Date.now() - hostedStartedAt,
-            reason,
-          });
-          // Account registration retryable later; never discard the created local project.
-        }
-      }
+      // Desktop (or remote machine target): reuse an already-created folder on publish retry.
+      const reusableLocal = createdLocalRef.current
+        && createdLocalRef.current.displayName === trimmedName
+        && createdLocalRef.current.targetId === targetId
+        ? createdLocalRef.current
+        : null;
 
-      const createLocal = createProject ?? window.ade.project.createLocal;
-      const effectiveParent = parentDir.trim()
-        || (await getDefaultProjectsFolder(targetId))
-        || (await window.ade.project.getDefaultParentDir().catch(() => ""));
-      if (!effectiveParent) {
-        setError("Choose a folder for the new project.");
-        return;
+      let createdEntry = reusableLocal;
+      if (!createdEntry) {
+        let daexRemoteUrl: string | undefined;
+        if (!publishToGithub && !keepLocalOnly && !desktopSignedOut) {
+          const hostedStartedAt = Date.now();
+          try {
+            const hosted = await createHostedProject({
+              name: trimmedName,
+              initialSeed: false,
+            });
+            noteAccountProjectChange({ added: hosted.project });
+            daexRemoteUrl = hosted.remoteUrl;
+            captureInstantProjectCreated({
+              outcome: "completed",
+              durationMs: Date.now() - hostedStartedAt,
+            });
+          } catch (hostedError) {
+            const { reason } = classifyCloudCreateFailure(hostedError);
+            captureInstantProjectCreated({
+              outcome: "failed",
+              durationMs: Date.now() - hostedStartedAt,
+              reason,
+            });
+            throw hostedError;
+          }
+        }
+
+        const createLocal = createProject ?? window.ade.project.createLocal;
+        const effectiveParent = parentDir.trim()
+          || (await getDefaultProjectsFolder(targetId))
+          || (await window.ade.project.getDefaultParentDir().catch(() => ""));
+        if (!effectiveParent) {
+          setError("Choose a folder for the new project.");
+          return;
+        }
+        const createdLocal: CreateProjectResult & { projectId?: string } = await createLocal({
+          name: trimmedName,
+          parentDir: effectiveParent,
+          initialCommit: true,
+          ...(daexRemoteUrl ? { daexRemoteUrl } : {}),
+        });
+        const pinnedBinding: OpenProjectBinding = targetId && createdLocal.projectId
+          ? {
+              kind: "remote",
+              key: remoteProjectBindingKey(targetId, createdLocal.projectId),
+              targetId,
+              projectId: createdLocal.projectId,
+              rootPath: createdLocal.rootPath,
+              displayName: trimmedName,
+              runtimeName: machineName || targetId,
+              hostname: "",
+            }
+          : {
+              kind: "local",
+              key: createdLocal.rootPath,
+              rootPath: createdLocal.rootPath,
+              displayName: trimmedName,
+            };
+        createdEntry = {
+          ...createdLocal,
+          displayName: trimmedName,
+          targetId,
+          binding: pinnedBinding,
+        };
+        createdLocalRef.current = createdEntry;
       }
-      const createdLocal = await createLocal({
-        name: trimmedName,
-        parentDir: effectiveParent,
-        initialCommit: true,
-        ...(daexRemoteUrl ? { daexRemoteUrl } : {}),
-      });
-      const createdResult = { ...createdLocal, displayName: trimmedName };
 
       if (publishToGithub && typeof window.ade?.github?.publishCurrentProject === "function") {
-        // Open project so publishCurrentProject binds to the new folder, then create on GitHub.
-        await onCreated(createdResult);
-        const activeBinding = useAppStore.getState().projectBinding;
-        if (activeBinding) {
-          const effectiveOwner = owner.trim() || githubWriteLogin || undefined;
-          await window.ade.github.publishCurrentProject({
-            name: repoSlug || trimmedName,
-            ...(effectiveOwner ? { owner: effectiveOwner } : {}),
-            isPrivate: visibility === "private",
-          }, activeBinding);
+        // Keep the dialog open while publishing, and pin publish to the exact created project/machine.
+        setPendingPhase("publishing");
+        const store = useAppStore.getState();
+        if (createdEntry.binding.kind === "remote") {
+          await store.switchRemoteProject(createdEntry.binding.targetId, createdEntry.binding.projectId);
+        } else {
+          await store.switchProjectToPath(createdEntry.rootPath);
         }
-        return;
+        const effectiveOwner = owner.trim() || githubWriteLogin || undefined;
+        const published = await window.ade.github.publishCurrentProject({
+          name: repoSlug || trimmedName,
+          ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+          isPrivate: visibility === "private",
+        }, createdEntry.binding);
+        if (published && typeof published === "object" && "ok" in published && (published as { ok?: unknown }).ok === false) {
+          const message = (published as { error?: unknown }).error;
+          throw new Error(typeof message === "string" && message.trim() ? message : "Couldn't publish to GitHub.");
+        }
       }
 
-      await onCreated(createdResult);
+      createdLocalRef.current = null;
+      await onCreated({
+        rootPath: createdEntry.rootPath,
+        displayName: createdEntry.displayName,
+        ...(createdEntry.projectId ? { projectId: createdEntry.projectId } : {}),
+      });
     } catch (cause) {
       setError(extractError(cause) || `${BRAND.NAME} couldn't create the project.`);
     } finally {
       setPending(false);
+      setPendingPhase("idle");
     }
   }, [
     canSubmit,
@@ -365,6 +478,7 @@ export function useProjectCreation({
     desktopSignedOut,
     githubWriteLogin,
     keepLocalOnly,
+    machineName,
     onCreated,
     owner,
     parentDir,

@@ -22,7 +22,7 @@ export async function runHostedRepoCleanupCron(env: CloudEnv, now: number) {
   const expiry = now - 900_000;
   await env.DB.batch([
     env.DB.prepare("delete from daex_hosted_pushes where expires_at <= ?").bind(now),
-    env.DB.prepare("update daex_hosted_repo_publish_moves set state = 'aborted', updated_at = ? where state = 'frozen' and frozen_at <= ?").bind(now, expiry),
+    env.DB.prepare("update daex_hosted_repo_publish_moves set state = 'aborted', updated_at = ? where (state = 'frozen' and frozen_at <= ?) or (state = 'checking' and updated_at <= ?)").bind(now, expiry, expiry),
     env.DB.prepare("update daex_hosted_repos set state = 'active', frozen_at = null, updated_at = ? where state = 'frozen_for_publish' and frozen_at <= ?").bind(now, expiry),
   ]);
   if (new Date(now).getUTCMinutes() !== 19) return;

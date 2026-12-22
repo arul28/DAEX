@@ -1,3 +1,4 @@
+import { pathKey } from "../shared/pathCompare";
 import fs from "node:fs";
 import path from "node:path";
 import { DAEX_SLUG_PATTERN, daexSlugFromRemote } from "../../../shared/codeHost";
@@ -36,9 +37,9 @@ const DAEX_GIT_TOKEN_PATTERN = /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/;
 export type DaexGitTokenClientDeps = {
   getAccountAccessToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
   getAccountDirectoryBaseUrl: () => string | null | undefined;
-  getMachineKey?: () => string | null | undefined;
+  getMachineKey: () => string | null | undefined;
   /** Resolve a DAEX repository slug (`^[a-z0-9]{24}$`) to its `ap_...` account project id. */
-  resolveProjectIdBySlug?: (slug: string) => Promise<string | null> | string | null;
+  resolveProjectIdBySlug: (slug: string) => Promise<string | null> | string | null;
   fetchImpl?: typeof fetch;
   now?: () => number;
   logger?: {
@@ -73,7 +74,8 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     const bearer = (await deps.getAccountAccessToken().catch(() => null))?.trim() ?? "";
     if (!bearer) return null;
 
-    const machineKey = deps.getMachineKey?.()?.trim() || null;
+    const machineKey = deps.getMachineKey()?.trim();
+    if (!machineKey) return null;
     const url = `${baseUrl.replace(/\/+$/, "")}/account/projects/${encodeURIComponent(projectId)}/git-token`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -84,12 +86,12 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
         authorization: `Bearer ${bearer}`,
         "content-type": "application/json",
       };
-      if (machineKey) headers["x-ade-machine-key"] = machineKey;
+      headers["x-ade-machine-key"] = machineKey;
 
       const response = await fetchImpl(url, {
         method: "POST",
         headers,
-        body: JSON.stringify({ scope, ...(machineKey ? { machineKey } : {}) }),
+        body: JSON.stringify({ scope, machineKey }),
         signal: controller.signal,
       });
 
@@ -163,6 +165,22 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     return await promise;
   };
 
+  // A just-created hosted project may not have reached the local sync cache.
+  const resolveProjectIdBySlug = async (slug: string): Promise<string | null> => {
+    if (!DAEX_SLUG_PATTERN.test(slug)) return null;
+    const cached = await deps.resolveProjectIdBySlug(slug);
+    if (cached) return cached;
+    const base = resolveTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl() ?? null);
+    const bearer = await deps.getAccountAccessToken();
+    if (!base || !bearer) return null;
+    const response = await fetchImpl(new URL("/account/projects?hosted=1", base), {
+      headers: { authorization: `Bearer ${bearer}` }, redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    const page = await response.json() as { projects?: Array<{ id: string; host: string; stableId: string; removedAt: number | null; mergedInto: string | null }> };
+    return page.projects?.find((p) => p.host === "daex" && p.stableId === slug && p.removedAt == null && p.mergedInto == null)?.id ?? null;
+  };
+
   const getTokenForSlug = async (
     slug: string,
     scope: DaexGitTokenScope,
@@ -180,7 +198,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
       }
     }
 
-    const projectId = (await deps.resolveProjectIdBySlug?.(cleanSlug))?.trim() ?? "";
+    const projectId = (await resolveProjectIdBySlug(cleanSlug))?.trim() ?? "";
     if (!projectId) return null;
     return await getToken(projectId, scope, { slug: cleanSlug, forceRefresh: options.forceRefresh });
   };
@@ -209,6 +227,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
   return {
     getToken,
     getTokenForSlug,
+    resolveProjectIdBySlug,
     invalidate,
     invalidateSlug,
     clear,
@@ -269,6 +288,22 @@ export function resolveAccountProjectIdByDaexSlugFromCache(
       }
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+export function localAccountProjectId(adeDir: string, userId: string, machineKey: string | null | undefined, root: string): string | null {
+  if (!machineKey) return null;
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(adeDir, "account-projects.json"), "utf8")) as {
+      userId: string;
+      projects: Record<string, { id: string; host: string; removedAt: number | null; mergedInto: string | null;
+        copies: Array<{ machineKey: string; rootPath: string }> }>;
+    };
+    if (state.userId !== userId) return null;
+    return Object.values(state.projects).find((p) => p.host === "local" && p.removedAt == null && p.mergedInto == null
+      && p.copies.some((copy) => copy.machineKey === machineKey && pathKey(copy.rootPath) === pathKey(root)))?.id ?? null;
   } catch {
     return null;
   }

@@ -37,6 +37,8 @@ type MergeState =
   | { kind: "uncommitted"; files: string[] }
   | { kind: "conflict"; targetBranch: string; conflictingFiles: string[] }
   | { kind: "undoing"; targetBranch: string; mergeCommitSha: string }
+  | { kind: "undo_conflict"; targetBranch: string; mergeCommitSha: string; conflictingFiles: string[] }
+  | { kind: "undo_error"; targetBranch: string; mergeCommitSha: string; message: string }
   | { kind: "error"; message: string };
 
 /**
@@ -80,6 +82,16 @@ export function FinishLaneReview({
     handOff({ laneId, sessionId: null, prompt });
   }, [handOff, laneId, onAskAgentToFixConflict]);
 
+  const triggerUndoConflictRepair = useCallback((files: readonly string[], target: string, mergeCommitSha: string) => {
+    const fileList = files.slice(0, 12).map((file) => `- ${file}`).join("\n");
+    const prompt = [
+      `Reverting merge commit \`${mergeCommitSha}\` on \`${target}\` conflicted with newer commits.`,
+      files.length > 0 ? `Conflicting files:\n${fileList}` : null,
+      `Please create a clean revert of merge commit \`${mergeCommitSha}\` on \`${target}\` without discarding unrelated newer work, verify tests/checks, and let me know once the undo is complete.`,
+    ].filter(Boolean).join("\n\n");
+    handOff({ laneId, sessionId: null, prompt });
+  }, [handOff, laneId]);
+
   const handleUndo = useCallback(async (target: string, mergeCommitSha: string) => {
     setState({ kind: "undoing", targetBranch: target, mergeCommitSha });
     try {
@@ -99,12 +111,18 @@ export function FinishLaneReview({
         return;
       }
       setState({
-        kind: "conflict",
+        kind: "undo_conflict",
         targetBranch: result.targetBranch,
+        mergeCommitSha,
         conflictingFiles: result.conflictingFiles,
       });
     } catch (error) {
-      setState({ kind: "error", message: extractError(error) || "Couldn't undo the merge." });
+      setState({
+        kind: "undo_error",
+        targetBranch: target,
+        mergeCommitSha,
+        message: extractError(error) || "Couldn't undo the merge.",
+      });
     }
   }, [laneId, onCompleted, runtimePinKey]);
 
@@ -279,6 +297,54 @@ export function FinishLaneReview({
               { label: "Cancel", variant: "secondary", onClick: () => setState({ kind: "idle" }) },
             ],
             report: false,
+          }}
+        />
+      ) : null}
+
+      {state.kind === "undo_conflict" ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: `finish-lane-undo-conflict:${laneId}`,
+            tone: "warning",
+            icon: <Warning size={15} weight="fill" />,
+            title: "Couldn't cleanly undo the merge",
+            detail: state.conflictingFiles.length > 0
+              ? `Reverting ${state.mergeCommitSha.slice(0, 8)} on ${state.targetBranch} overlaps with newer commits in ${state.conflictingFiles.slice(0, 3).join(", ")}${state.conflictingFiles.length > 3 ? ` and ${state.conflictingFiles.length - 3} more` : ""}.`
+              : `Reverting ${state.mergeCommitSha.slice(0, 8)} overlaps with newer commits on ${state.targetBranch}.`,
+            actions: [
+              {
+                label: "Let the agent fix it",
+                variant: "primary",
+                onClick: () => {
+                  triggerUndoConflictRepair(state.conflictingFiles, state.targetBranch, state.mergeCommitSha);
+                  setState({ kind: "idle" });
+                },
+              },
+              { label: "Cancel", variant: "secondary", onClick: () => setState({ kind: "idle" }) },
+            ],
+            report: false,
+          }}
+        />
+      ) : null}
+
+      {state.kind === "undo_error" ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: `finish-lane-undo-error:${laneId}`,
+            tone: "error",
+            title: `Couldn't undo merge to ${state.targetBranch}`,
+            detail: state.message,
+            actions: [
+              {
+                label: "Try undo again",
+                variant: "secondary",
+                onClick: () => void handleUndo(state.targetBranch, state.mergeCommitSha),
+              },
+            ],
+            dismiss: { onDismiss: () => setState({ kind: "idle" }) },
+            report: { surface: "lane_finish", code: "undo_finish_failed", technicalDetail: state.message },
           }}
         />
       ) : null}

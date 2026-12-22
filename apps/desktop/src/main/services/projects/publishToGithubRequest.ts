@@ -109,15 +109,13 @@ async function askToPublish(
     {
       id: PROJECT_PUBLISH_QUESTION_IDS.owner,
       header: "GitHub owner",
-      question: suggestedOwner
-        ? `GitHub user or organization (leave blank for ${suggestedOwner})`
-        : "GitHub user or organization (leave blank for your personal account)",
+      question: "GitHub user or organization (leave blank for your personal account)",
       allowsFreeform: true,
     },
     {
       id: PROJECT_PUBLISH_QUESTION_IDS.name,
       header: "Repository name",
-      question: `Repository name on GitHub (default: ${suggestedName})`,
+      question: `Repository name on GitHub (suggestion: ${suggestedName})`,
       allowsFreeform: true,
     },
     {
@@ -146,16 +144,20 @@ async function askToPublish(
   let resolvedPrivate = defaultPrivate;
 
   const beforeAccept = async (answers: Record<string, string[]>): Promise<void> => {
-    const confirmAnswer = firstAnswer(answers, PROJECT_PUBLISH_QUESTION_IDS.confirm).trim().toLowerCase();
+    const confirmAnswer = firstAnswer(answers, PROJECT_PUBLISH_QUESTION_IDS.confirm);
     if (confirmAnswer === "decline") return;
+    if (confirmAnswer !== "publish") throw new Error("Confirm publishing to GitHub first.");
 
-    const ownerAnswer = firstAnswer(answers, PROJECT_PUBLISH_QUESTION_IDS.owner).trim() || suggestedOwner || undefined;
-    const nameAnswer = firstAnswer(answers, PROJECT_PUBLISH_QUESTION_IDS.name).trim() || suggestedName;
-    const visAnswer = firstAnswer(answers, PROJECT_PUBLISH_QUESTION_IDS.visibility).trim().toLowerCase();
-    resolvedPrivate = visAnswer === "public" ? false : visAnswer === "private" ? true : defaultPrivate;
+    const ownerAnswer = firstAnswer(answers, PROJECT_PUBLISH_QUESTION_IDS.owner).trim() || ghStatus.userLogin;
+    const nameAnswer = firstAnswer(answers, PROJECT_PUBLISH_QUESTION_IDS.name).trim();
+    const visAnswer = firstAnswer(answers, PROJECT_PUBLISH_QUESTION_IDS.visibility).trim();
+    if (!ownerAnswer || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(ownerAnswer)) throw new Error("Choose a GitHub owner.");
+    if (!/^[A-Za-z0-9_.-]{1,100}$/.test(nameAnswer) || /^\.{1,2}$/.test(nameAnswer)) throw new Error("Choose a repository name.");
+    if (visAnswer !== "private" && visAnswer !== "public") throw new Error("Choose the repository visibility.");
+    resolvedPrivate = visAnswer === "private";
 
     publishedResult = await deps.publishCurrentProject({
-      ...(ownerAnswer ? { owner: ownerAnswer } : {}),
+      owner: ownerAnswer,
       name: nameAnswer,
       isPrivate: resolvedPrivate,
     });

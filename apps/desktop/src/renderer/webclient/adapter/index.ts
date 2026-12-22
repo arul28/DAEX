@@ -210,7 +210,11 @@ export function createAdeWebAdapter(
     accountProjects: { list: () => accountClient.readAccountProjects() },
     projects: {
       ...copyOperations(async <T>(method: string, args: object) => await client.sendCommand(method, { ...args }, { projectId: null }) as T),
-      createHosted: async (args) => await accountClient.projectRequest("/account/projects/hosted", args) as Awaited<ReturnType<ProjectOperations["createHosted"]>>,
+      createHosted: async (args) => {
+        const requestId = (args as { requestId?: string }).requestId;
+        const body = requestId ? { ...args, requestId } : args;
+        return await accountClient.projectRequest("/account/projects/hosted", body) as Awaited<ReturnType<ProjectOperations["createHosted"]>>;
+      },
       async nameFromPrompt(args, pin) {
         if (pin && commands.hasAction("projects.nameFromPrompt")) {
           assertWebRuntimePinRoutable("projects.nameFromPrompt", pin, infra);

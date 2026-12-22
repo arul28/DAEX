@@ -7007,6 +7007,7 @@ function AgentChatPaneContent({
     checkoutMode?: "primary" | "new-lane";
     sizeId?: string | null;
     os?: "linux" | "mac" | null;
+    operationId?: string | null;
   } | null>(null);
   const scopedChatStreamLeaseRef = useRef<{ signature: string; release: () => void } | null>(null);
   const syncScopedChatStreamLeaseRef = useRef<() => void>(() => undefined);
@@ -17914,6 +17915,7 @@ function AgentChatPaneContent({
       os?: "linux" | "mac";
       originUrl: string | null;
       checkoutMode?: "primary" | "new-lane";
+      launchId?: string | null;
     },
     configuredLane: NewLaneDraftConfig | null,
   ): boolean => {
@@ -17968,17 +17970,21 @@ function AgentChatPaneContent({
       }));
     let start: ReturnType<typeof buildAccountCloudDraftStart>;
     try {
+      const resolvedAccountProjectId = (isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null)
+        ?? (list.state === "ready" ? accountProjectForOrigin(list.projects, cloud.originUrl) : null)?.id
+        ?? null;
       start = buildAccountCloudDraftStart({
         prepared,
         chat: { create: built.createArgs, message: buildDraftChatMessageArgs(prepared, built.provider, prepared.interactionMode) },
         origin: `https://${origin}`,
-        accountProjectId: (list.state === "ready" ? accountProjectForOrigin(list.projects, cloud.originUrl) : null)?.id ?? null,
+        accountProjectId: resolvedAccountProjectId,
         laneName,
         laneConfig: withCloudLaneColor(configuredLane ? chatLaunchLaneConfigFromDraft(configuredLane) : null, listedProjectLanesNow(lanesRef.current)),
         sizeId: cloud.sizeId,
         sizeChoice: cloud.sizeChoice,
         os: cloud.os,
         ...(cloud.checkoutMode ? { checkoutMode: cloud.checkoutMode } : {}),
+        ...(cloud.launchId ? { launchId: cloud.launchId } : {}),
       });
     } catch (startError) {
       setError({ message: errorMessage(startError), kind: "status" });
@@ -18022,6 +18028,7 @@ function AgentChatPaneContent({
       sizeChoice?: "default" | "picked";
       /** `mac`: the person picked a DAEX Cloud Mac for this start. */
       os?: "linux" | "mac";
+      checkoutMode?: "primary" | "new-lane";
       originUrl: string | null;
       launchId?: string;
       lane?: { laneId: string; laneName: string; branchRef: string };
@@ -18099,6 +18106,7 @@ function AgentChatPaneContent({
         sizeId: cloud.sizeId,
         ...(cloud.sizeChoice ? { sizeChoice: cloud.sizeChoice } : {}),
         ...(cloud.os === "mac" ? { os: "mac" as const } : {}),
+        ...(cloud.checkoutMode ? { checkoutMode: cloud.checkoutMode } : {}),
         originUrl: cloud.originUrl,
         binding: launchBinding,
         attachmentOwner: draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current,
@@ -18452,6 +18460,7 @@ function AgentChatPaneContent({
               os: homeCloudOverride?.os ?? cloudSend.os,
               originUrl: cloudSend.originUrl,
               ...(homeCloudOverride?.checkoutMode ? { checkoutMode: homeCloudOverride.checkoutMode } : {}),
+              ...(homeCloudOverride?.operationId ? { launchId: homeCloudOverride.operationId } : {}),
             },
             draftNewLaneConfig,
           );
@@ -18478,6 +18487,8 @@ function AgentChatPaneContent({
             sizeId: homeCloudOverride?.sizeId ?? cloudSend.tierId,
             sizeChoice: homeCloudOverride?.sizeId ? "picked" : cloudSend.sizeChoice,
             os: homeCloudOverride?.os ?? cloudSend.os,
+            ...(homeCloudOverride?.checkoutMode ? { checkoutMode: homeCloudOverride.checkoutMode } : {}),
+            ...(homeCloudOverride?.operationId ? { launchId: homeCloudOverride.operationId } : {}),
             originUrl: cloudSend.originUrl,
           },
           newDraftMarkAtSend,
@@ -25413,6 +25424,7 @@ function AgentChatPaneContent({
           ...(cloudPrimary ? { checkoutMode: "primary" as const } : {}),
           ...(launch.cloudSizeId ? { sizeId: launch.cloudSizeId } : {}),
           ...(launch.cloudOs ? { os: launch.cloudOs } : {}),
+          ...(launch.operationId ? { operationId: launch.operationId } : {}),
         };
       }
       const laneReady = chosenLaneId
