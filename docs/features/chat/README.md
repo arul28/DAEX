@@ -494,8 +494,11 @@ built by `apps/ade-cli/src/services/workTools/workToolsStateService.ts`:
 
 - `activeTool` / `openTools` from the desktop renderer
   (`work_tools.setActiveTool`, in memory only); unknown tool ids drop.
-- `browser` proxied from the desktop bridge (`built_in_browser.getStatus`,
-  scoped by `projectRoot`); without a desktop, `browserUnavailable` explains.
+- `browser` proxied from the desktop bridge
+  (`built_in_browser.getStatusForRuntime`, scoped by `projectRoot`); without a
+  desktop, `browserUnavailable` explains. Every open chat polls this state, and a
+  phone's later requests wait behind that poll. So the read stops after 3.5 s, and
+  a desktop that did not answer is not asked again for 15 s.
 - `appControl` read in-process.
 - Frames never travel with state; clients fetch the newest observation through
   `workTools.readObservationPreview` (only inside the observation cache roots,

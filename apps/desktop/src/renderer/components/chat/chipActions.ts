@@ -15,7 +15,7 @@ import { machineIdForBinding } from "../../../shared/machineIdentity";
 import type { LaneSummary, TerminalSessionSummary } from "../../../shared/types";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
-import { navigateToAppTarget, openAdeDeeplink, openExternalUrl, openLinkFromUi } from "../../lib/openExternal";
+import { navigateToAppTarget, openAdeDeeplink, openExternalUrl } from "../../lib/openExternal";
 import { focusWorkSession } from "../../lib/workSessionRequests";
 import { chatDraftMachineId, openStartChatDraft } from "../../lib/workDraft";
 import { laneOwnedByBranch } from "../app/InboundDeeplinkModal";
@@ -27,8 +27,8 @@ import type { ContextMenuEntry } from "../ui/ContextMenu";
 import type { ChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatMachineId, chatSettingsMachineId, openChatDeeplinkTarget } from "./chatDeeplinks";
 import type { PrLookupTarget } from "./chatPrLocator";
-import { openPullRequest } from "./chatPullRequestOpen";
-import { githubPullFromUrl, openBareNumberOfChatProject, openPrInProjectOrGitHub, openScoutTranscriptLink } from "./chatPrProjectOpen";
+import { openChatWebLink, openPullRequest } from "./chatPullRequestOpen";
+import { openBareNumberOfChatProject, openPrInProjectOrGitHub } from "./chatPrProjectOpen";
 import type { ChatWorkspacePathOpener } from "./chatWorkspacePaths";
 import type { MachineFacts } from "./useMachineFacts";
 import { BRAND } from "../../../shared/brand";
@@ -66,15 +66,12 @@ function findById<T extends { id: string }>(rows: T[] | null, id: string): T | n
   return rows?.find((row) => row.id.toLowerCase() === needle) ?? null;
 }
 
+/** The PR a DAEX link or a `@pr:` mention names. A web link's is `openChatWebLink`'s to find. */
 function pullRequestTarget(chip: Chip, prTarget: DeeplinkPrTarget | null): PrLookupTarget | null {
   const source = chip.source;
   if (source.origin === "deeplink" && source.target.kind === "pr") {
     const target = source.target;
     return { number: target.prNumber, owner: target.repoOwner ?? null, repo: target.repoName ?? null };
-  }
-  if (source.origin === "url") {
-    const pull = githubPullFromUrl(source.url);
-    if (pull) return { owner: pull.repo.owner, repo: pull.repo.repo, number: pull.number };
   }
   if (prTarget) {
     return { number: prTarget.prNumber, owner: prTarget.repoOwner ?? null, repo: prTarget.repoName ?? null };
@@ -106,11 +103,10 @@ export function openChipTarget(chip: Chip, context: ChipActionContext): void {
     if (openBareNumberOfChatProject(pr.number, scope)) return;
   }
   if (pr) {
-    // Unknown here: a link goes to GitHub, an `ade://pr` / bare `#123` keeps its
-    // own route (which also tells an issue number from a PR number).
+    // Unknown here: an `ade://pr` / bare `#123` keeps its own route (which also
+    // tells an issue number from a PR number).
     void openPullRequest(pr, context, () => {
       if (source.origin === "deeplink") openChatDeeplinkTarget(source.url, source.target, scope);
-      else if (source.origin === "url") openLinkFromUi(source.url, null, { runtimePin: scope.pin });
       else if (pr.owner && pr.repo) openExternalUrl(`https://github.com/${pr.owner}/${pr.repo}/pull/${pr.number}`);
     });
     return;
@@ -162,9 +158,13 @@ export function openChipTarget(chip: Chip, context: ChipActionContext): void {
     return;
   }
   if (source.origin === "url") {
-    const ownedByScout = context.prOpensInProject === true
-      && openScoutTranscriptLink(source.url, { onScoutsTab: context.onScoutsTab === true, runtimePin: scope.pin });
-    if (!ownedByScout) openLinkFromUi(source.url, null, { runtimePin: scope.pin });
+    openChatWebLink(source.url, null, {
+      scope,
+      lanes: context.lanes,
+      sessions: context.sessions,
+      scout: context.prOpensInProject === true,
+      onScoutsTab: context.onScoutsTab === true,
+    });
     return;
   }
   if (source.origin === "path") {

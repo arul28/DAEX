@@ -69,6 +69,8 @@ struct BotProfileSheet: View {
     .scrollBounceBehavior(.basedOnSize)
     .onAppear { if let initialTab { tab = initialTab } }
     .task(id: tab) { await load(tab) }
+    // "Open lane" in a pull request opened from here moves the app under this sheet.
+    .onReceive(workNavigationRequests(syncService)) { dismiss() }
     .sheet(item: $previewProof) { proof in
       BotProofPreviewSheet(bot: bot, home: home, proof: proof)
     }

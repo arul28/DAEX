@@ -1989,9 +1989,9 @@ struct PrDetailView: View {
   private var detailPhase: PrDuoPhase {
     if isAwaitingInitialPrDetail { return .loading }
     if isPrDetailUnavailable {
-      return .unavailable(isLive
-        ? "\(Brand.name) could not load \(unavailablePrLabel)."
-        : "Reconnect to your computer to load \(unavailablePrLabel).")
+      guard isLive else { return .unavailable("Reconnect to your computer to load \(unavailablePrLabel).") }
+      let failure = "\(Brand.name) could not load \(unavailablePrLabel)."
+      return .unavailable(errorMessage.map { "\(failure) \($0)" } ?? failure)
     }
     return .ready
   }
@@ -2644,7 +2644,8 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
             .accessibilityAddTraits(.isHeader)
         }
         HStack(spacing: 8) {
-          PrStatePill(state: model.state)
+          // A page opened by its address knows no state until the PR loads.
+          if isReady { PrStatePill(state: model.state) }
           Text(model.metaLine)
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)

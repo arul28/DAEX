@@ -21,7 +21,6 @@ import {
   type McpAppToolResult,
 } from "../../../shared/mcpApp";
 import type { AdeCardPayload } from "../../../shared/adeCard";
-import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { Banner } from "../ui/notice";
@@ -37,6 +36,7 @@ import {
 } from "./sandboxedFrame";
 import { knownSceneHeight, rememberSceneHeight } from "./sceneDocumentCache";
 import { useSceneTheme } from "./sceneTheme";
+import { useChatLinkOpener, type ChatLinkOpener } from "./useChatLinkOpener";
 import { useSceneOnScreen } from "./useSceneOnScreen";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { withChatPin } from "./chatMachinePin";
@@ -220,7 +220,7 @@ function useMcpAppGrants(
 type AppRequestContext = {
   app: McpAppDocument;
   frame: HTMLIFrameElement | null;
-  pin: RuntimePin;
+  openLink: ChatLinkOpener;
   post: (message: Record<string, unknown>) => void;
   hostContext: () => Record<string, unknown>;
   /** How a draft reaches the prompt box, or null in a view with none. */
@@ -265,7 +265,7 @@ function answerAppRequest(message: Extract<McpAppFrameMessage, { kind: "request"
         refuse("An app opens a link only in answer to a click or a key press.");
         return;
       }
-      openUrlInAdeBrowser(url, { runtimePin: ctx.pin });
+      ctx.openLink(url);
       post({ id, result: {} });
       return;
     }
@@ -359,10 +359,10 @@ function mcpAppResultPreview(result: McpAppToolResult | null): { text: string; l
  * tool's result, and offers "Reload preview", which loads the page again and
  * never runs the tool.
  */
-function McpAppResultFallback({ app, server, pin, onReload }: {
+function McpAppResultFallback({ app, server, openLink, onReload }: {
   app: McpAppDocument;
   server: string;
-  pin: RuntimePin;
+  openLink: ChatLinkOpener;
   onReload: () => void;
 }) {
   const { text, links } = useMemo(() => mcpAppResultPreview(app.toolResult), [app.toolResult]);
@@ -385,7 +385,7 @@ function McpAppResultFallback({ app, server, pin, onReload }: {
               className="min-w-0 max-w-full truncate underline"
               style={{ color: COLORS.accent }}
               title={url}
-              onClick={() => openUrlInAdeBrowser(url, { runtimePin: pin })}
+              onClick={(event) => openLink(url, event)}
             >
               {url.replace(/^https?:\/\//, "")}
             </button>
@@ -418,6 +418,7 @@ function McpAppResultFallback({ app, server, pin, onReload }: {
 export function McpAppCard({ card }: { card: AdeCardPayload }) {
   const itemId = mcpAppItemIdFromCardId(card.cardId);
   const { sessionId, pin } = useChatRuntimeScope();
+  const openLink = useChatLinkOpener();
   const cacheKey = sessionId && itemId ? `${sessionId}:${itemId}` : null;
   /** Where this app's last height is kept, apart from any scene's. */
   const heightKey = cacheKey ? `mcp-app:${cacheKey}` : null;
@@ -575,7 +576,7 @@ export function McpAppCard({ card }: { card: AdeCardPayload }) {
       answerAppRequest(message, {
         app: current,
         frame: frameRef.current,
-        pin,
+        openLink,
         post,
         hostContext,
         replyToComposer,
@@ -587,7 +588,7 @@ export function McpAppCard({ card }: { card: AdeCardPayload }) {
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [src, cacheKey, heightKey, pin, post, replyToComposer, hostContext, forward]);
+  }, [src, cacheKey, heightKey, openLink, post, replyToComposer, hostContext, forward]);
 
   // Before the frame comes down, tell the page. Best effort: nothing waits on it.
   useEffect(() => {
@@ -727,7 +728,7 @@ export function McpAppCard({ card }: { card: AdeCardPayload }) {
       ) : (
         <>
           {/* Folded: the stored app (and with it the result) may still be on its way in. */}
-          {stalled && app ? <McpAppResultFallback app={app} server={server} pin={pin} onReload={reloadPreview} /> : null}
+          {stalled && app ? <McpAppResultFallback app={app} server={server} openLink={openLink} onReload={reloadPreview} /> : null}
           <div
             className="relative min-w-0 overflow-hidden rounded-md"
             style={{ border: `1px solid ${COLORS.borderMuted}`, background: theme.bg, display: stalled ? "none" : undefined }}

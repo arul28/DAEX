@@ -210,8 +210,8 @@ func workOpenMessageLink(_ link: WorkMessageLink, skills: WorkSkillInstructionsM
   // open here.
   if ADEDeepLinkURLParsing.isADELinkScheme(link.url.scheme) {
     _ = workOpenChipURL(link.url)
-  } else if !workOpenGitHubLink(link.url) {
-    UIApplication.shared.open(link.url)
+  } else {
+    workOpenWebLink(link.url)
   }
 }
 

@@ -1,4 +1,5 @@
 import Combine
+import OSLog
 import SwiftUI
 import UIKit
 
@@ -8,6 +9,8 @@ import UIKit
 // their place in the thread. It loads by its GitHub address: it does not need a
 // row in this phone's lists. When nothing here can read it (no computer, no
 // GitHub sign-in), the tap opens GitHub.
+
+private let gitHubLinkLog = Logger(subsystem: "com.ade.ios", category: "GitHubLink")
 
 struct WorkGitHubLink: Equatable {
   enum Kind { case pullRequest, issue }
@@ -64,17 +67,33 @@ private func workGitHubLinkReader(_ link: WorkGitHubLink, sync: SyncService) asy
   return github.state.isConnected ? .account(repo) : nil
 }
 
+/// The link that opens now. A second tap on it does nothing, and a tap on
+/// another link takes its place.
+@MainActor private var workGitHubLinkOpening: URL?
+
 /// Opens a GitHub pull request or issue in the app. False for every other
 /// address: the caller opens it its usual way.
 @MainActor
 func workOpenGitHubLink(_ url: URL) -> Bool {
   guard let link = WorkGitHubLink(url), let sync = SyncService.shared else { return false }
+  guard workGitHubLinkOpening != url else { return true }
+  workGitHubLinkOpening = url
   Task { @MainActor in
-    if let reader = await workGitHubLinkReader(link, sync: sync),
-       await WorkGitHubLinkController.present(link, reader: reader, sync: sync) { return }
-    _ = await UIApplication.shared.open(url)
+    let reader = await workGitHubLinkReader(link, sync: sync)
+    guard workGitHubLinkOpening == url else { return }
+    var shown = false
+    if let reader { shown = await WorkGitHubLinkController.present(link, reader: reader, sync: sync) }
+    if !shown { _ = await UIApplication.shared.open(url) }
+    if workGitHubLinkOpening == url { workGitHubLinkOpening = nil }
   }
   return true
+}
+
+/// Opens a web link for a caller with no `openURL` of its own (a menu, a UIKit
+/// view): a GitHub pull request or issue in the app, every other page in the browser.
+@MainActor
+func workOpenWebLink(_ url: URL) {
+  if !workOpenGitHubLink(url) { UIApplication.shared.open(url) }
 }
 
 /// The sheet's own controller, presented above the front-most one: a link can
@@ -118,9 +137,9 @@ private final class WorkGitHubLinkController: UIHostingController<AnyView> {
 }
 
 /// Fires when something moves the app to another place ("Open lane" in the
-/// sheet, a notification tap): the sheet then goes, so that place shows.
+/// sheet, a notification tap): a sheet above it then goes, so that place shows.
 @MainActor
-private func workNavigationRequests(_ sync: SyncService) -> AnyPublisher<Void, Never> {
+func workNavigationRequests(_ sync: SyncService) -> AnyPublisher<Void, Never> {
   func asked<Request>(_ request: Published<Request?>.Publisher) -> AnyPublisher<Void, Never> {
     request.dropFirst().filter { $0 != nil }.map { _ in () }.eraseToAnyPublisher()
   }
@@ -181,31 +200,34 @@ private struct WorkGitHubIssueLinkScreen: View {
   let link: WorkGitHubLink
   let sync: SyncService
   let onPullRequest: () -> Void
+  private let repo: GitHubRepoRefDTO
   @StateObject private var store: GitHubIssuesPaneStore
   @State private var issue: GitHubIssueRow?
-  @State private var failed = false
+  @State private var failure: String?
 
   init(link: WorkGitHubLink, sync: SyncService, onPullRequest: @escaping () -> Void) {
     self.link = link
     self.sync = sync
     self.onPullRequest = onPullRequest
-    _store = StateObject(wrappedValue: GitHubIssuesPaneStore(sync: sync, repo: GitHubRepoRefDTO(owner: link.owner, name: link.name)))
+    let repo = GitHubRepoRefDTO(owner: link.owner, name: link.name)
+    self.repo = repo
+    _store = StateObject(wrappedValue: GitHubIssuesPaneStore(sync: sync, repo: repo))
   }
 
   var body: some View {
-    if let issue, let repo = store.repo {
+    if let issue {
       GitHubIssueDetailScreen(repo: repo, initial: issue, store: store, initialIsFresh: true)
         .task { await store.refreshWriteAccess() }
     } else {
       Group {
-        if failed {
+        if let failure {
           ADEEmptyStateView(
             symbol: "exclamationmark.triangle",
-            title: "Couldn’t load this issue",
-            message: "\(Brand.name) could not read \(link.label) from GitHub.",
+            title: "Couldn’t load \(link.label)",
+            message: failure,
             centered: true
           ) {
-            Button("Try again") { failed = false }
+            Button("Try again") { self.failure = nil }
               .buttonStyle(ADEKitButtonStyle(tone: .accent))
             Link("Open on GitHub", destination: link.url)
               .buttonStyle(ADEKitButtonStyle())
@@ -217,7 +239,7 @@ private struct WorkGitHubIssueLinkScreen: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .adeAtmosphericBackground(.sheet)
-      .navigationTitle("#\(link.number)")
+      .navigationTitle(Text(verbatim: "#\(link.number)"))
       .navigationBarTitleDisplayMode(.inline)
       .toolbar { WorkOpenOnGitHubItem(url: link.url) }
     }
@@ -225,10 +247,12 @@ private struct WorkGitHubIssueLinkScreen: View {
 
   private func load() async {
     do {
-      let row = try await sync.fetchGitHubIssue(GitHubRepoRefDTO(owner: link.owner, name: link.name), number: link.number)
+      let row = try await sync.fetchGitHubIssue(repo, number: link.number)
       if row.isPullRequest { onPullRequest() } else { issue = row }
     } catch {
-      if !Task.isCancelled { failed = true }
+      guard !Task.isCancelled else { return }
+      gitHubLinkLog.warning("GitHub issue read failed: \(error.localizedDescription, privacy: .public)")
+      failure = SyncUserFacingError.message(for: error)
     }
   }
 }

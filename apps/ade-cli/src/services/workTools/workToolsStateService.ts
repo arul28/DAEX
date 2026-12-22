@@ -23,7 +23,7 @@ import type {
   BuiltInBrowserRemoteViewport,
 } from "../../../../desktop/src/shared/types/builtInBrowser";
 import { normalizeBuiltInBrowserRemoteViewport } from "../../../../desktop/src/shared/builtInBrowserEmulation";
-import { DesktopBridgeUnavailableError } from "../builtInBrowser/desktopBridgeClient";
+import { DesktopBridgeTimeoutError, DesktopBridgeUnavailableError } from "../builtInBrowser/desktopBridgeClient";
 import {
   MAC_DESKTOP_OBSERVATION_CACHE_SEGMENTS,
   macDesktopVisibleNotParked,
@@ -151,6 +151,13 @@ export const WORK_TOOLS_STATE_EVENT_DEBOUNCE_MS = 250;
  * `display-created` and `display-destroyed` update it.
  */
 export const WORK_TOOLS_MAC_DESKTOP_STATUS_DEADLINE_MS = 2_000;
+
+/**
+ * How long lane state reads leave the desktop alone after it did not answer one
+ * in time. Every open chat polls the lane state, so without this a hung desktop
+ * would hold each poll for the whole bridge deadline.
+ */
+const BROWSER_STATUS_RETRY_AFTER_TIMEOUT_MS = 15_000;
 
 export type WorkToolsBrowserStatusReader = () => Promise<BuiltInBrowserRuntimeStatus>;
 /** Reads one lane's App Control status: sessions are per lane. */
@@ -719,6 +726,9 @@ export function createWorkToolsStateService(
     pendingEventTimers.set(laneId, timer);
   };
 
+  /** When the next lane state read may ask the desktop again, after a timeout. */
+  let browserStatusRetryAtMs = 0;
+
   const readBrowser = async (
     laneId: string,
   ): Promise<{
@@ -728,6 +738,7 @@ export function createWorkToolsStateService(
   }> => {
     const reader = args.getBrowserStatus;
     if (!reader) return { browser: null, unavailable: "desktop_not_attached", presence: [] };
+    if (Date.now() < browserStatusRetryAtMs) return { browser: null, unavailable: "error", presence: [] };
     let status: BuiltInBrowserRuntimeStatus;
     try {
       status = await reader();
@@ -745,6 +756,12 @@ export function createWorkToolsStateService(
         args.logger?.debug("work_tools.browser_status_unavailable", { err: reason });
       } else {
         args.logger?.warn("work_tools.browser_status_failed", { err: reason });
+      }
+      // The desktop is there but hangs, so "open the desktop app" would be the
+      // wrong instruction.
+      if (error instanceof DesktopBridgeTimeoutError) {
+        browserStatusRetryAtMs = Date.now() + BROWSER_STATUS_RETRY_AFTER_TIMEOUT_MS;
+        return { browser: null, unavailable: "error", presence: [] };
       }
       return { browser: null, unavailable: "desktop_not_attached", presence: [] };
     }

@@ -904,27 +904,17 @@ func prNavigationRowIsLoaded(_ target: PrNavigationTarget, pullRequests: [PullRe
 /// Where a request opens when this phone has no row for its pull request: the
 /// pull request's GitHub address. The detail page loads by it, so a pull
 /// request that never reached this phone's lists still opens. `projectRepo`
-/// completes a request that carries a number only.
+/// completes a request that carries a number only. It never completes a `prId`:
+/// that row can belong to another project, and its number then names another
+/// pull request here.
 func prNavigationGitHubRoute(
   for request: PrNavigationRequest,
   projectRepo: PrDetailRouteScope?
 ) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
   if let route = request.githubUrl.flatMap({ prGitHubCoordinates(fromUrl: $0) }) { return route }
-  let number: Int?
-  var repo = projectRepo
-  switch request.target {
-  case .detail(_, let prNumber, _):
-    number = prNumber
-  case .githubNumber(let prNumber, let owner, let name):
-    number = prNumber
-    if let named = PrDetailRouteScope(repoOwner: owner, repoName: name) { repo = named }
-  case .create:
-    return nil
-  }
-  guard let number, let repo else { return nil }
-  return prGitHubCoordinates(fromRouteId: prSyntheticGitHubId(
-    repoOwner: repo.repoOwner, repoName: repo.repoName, githubPrNumber: number
-  ))
+  guard case .githubNumber(let number, let owner, let name) = request.target,
+        let repo = PrDetailRouteScope(repoOwner: owner, repoName: name) ?? projectRepo else { return nil }
+  return prValidatedGitHubCoordinates(owner: repo.repoOwner, repo: repo.repoName, numberText: Substring(String(number)))
 }
 
 private func syntheticPrNumber(from prId: String) -> Int? {

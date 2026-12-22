@@ -2459,17 +2459,11 @@ extension WorkSessionDestinationContent {
   func openLaneOpenPr() {
     guard let tag = chatDisplayPrTag else { return }
     prDetailsPresented = false
-    if let prId = tag.prId ?? chatDisplayPr?.id, !prId.isEmpty {
-      let laneId = (chatDisplayPr?.laneId ?? headerMenuLaneId).trimmingCharacters(in: .whitespacesAndNewlines)
-      syncService.requestedPrNavigation = PrNavigationRequest(
-        prId: prId,
-        prNumber: tag.githubPrNumber,
-        laneId: laneId.isEmpty ? nil : laneId,
-        githubUrl: tag.githubUrl
-      )
-    } else {
-      syncService.requestedPrNavigation = PrNavigationRequest(prNumber: tag.githubPrNumber, githubUrl: tag.githubUrl)
-    }
+    syncService.requestedPrNavigation = PrNavigationRequest(
+      tag: tag,
+      prId: chatDisplayPr?.id,
+      laneId: chatDisplayPr?.laneId ?? headerMenuLaneId
+    )
   }
 
   func openLanePrOnGitHub() {

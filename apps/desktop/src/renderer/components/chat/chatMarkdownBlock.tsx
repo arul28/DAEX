@@ -423,7 +423,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
   // switch settles the lane one render after the rows mount, and that remounted
   // every reply it had just drawn. A link reads the pin when clicked, an inline
   // image reads the scope itself (`ScopedChatInlineMedia`).
-  // Keeps its identity, so the map below may hold it.
+  // `openChatLink` keeps its identity, so the map below may hold it.
   const openChatLink = useChatLinkOpener();
   // Right-click on a link: copy it, or send it to a browser of your choosing.
   const { onContextMenu: onLinkContextMenu, menu: linkContextMenu } = useChatLinkContextMenu(runtimePin);

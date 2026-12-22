@@ -31,7 +31,7 @@ export type PrOnMachine = {
 };
 
 /** Is `pr` the pull request the target names? A target with no repository matches by number alone. */
-export function prMatchesTarget(pr: PrSummary, target: PrLookupTarget): boolean {
+function prMatchesTarget(pr: PrSummary, target: PrLookupTarget): boolean {
   if (pr.githubPrNumber !== target.number) return false;
   if (!target.owner || !target.repo) return true;
   return sameRepo({ owner: pr.repoOwner, repo: pr.repoName }, { owner: target.owner, repo: target.repo });

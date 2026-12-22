@@ -70,16 +70,6 @@ export function remoteMachineForLoopbackLink(
   return pin?.kind === "remote" ? pin : null;
 }
 
-/**
- * The project whose tabs a chat's Browser pane shows: the chat's own copy, or
- * the window's project for a chat with no pin. The same rule as the pane's
- * `chatScope.rootPath`.
- */
-function browserProjectRootForPin(pin: OpenProjectBinding | null): string | null {
-  if (pin && pin.key !== windowRuntimeBinding?.key) return pin.rootPath;
-  return windowRuntimeBinding?.rootPath ?? null;
-}
-
 type BuiltInBrowserNavigationOptions = {
   newTab: boolean;
   projectRoot?: string | null;
@@ -236,8 +226,10 @@ export function openUrlInAdeBrowser(
   });
   const handledBySurface = !window.dispatchEvent(openEvent);
   if (handledBySurface) return;
+  // The project whose tabs the link's chat shows in its Browser pane. Read at
+  // the click: the person can open another project while the link waits.
+  const projectRoot = (runtimePin ?? windowRuntimeBinding)?.rootPath;
   const openWithoutPane = () => {
-    const projectRoot = browserProjectRootForPin(runtimePin);
     navigateUrlInAdeBrowser(
       normalized,
       { newTab: true, ...(projectRoot ? { projectRoot } : {}) },

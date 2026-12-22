@@ -36,7 +36,7 @@ import { useInRouterContext } from "react-router-dom";
 import { openLinkFromUi } from "../../lib/openExternal";
 import { TerminalPathLinkBridge, type TerminalPathLinkHandle } from "./terminalPathLinkBridge";
 import {
-  cellForOffset,
+  linkRangeOnRow,
   createTerminalPathLinkProvider,
   readLogicalLine,
   readOsc7Cwd,
@@ -410,7 +410,6 @@ function cleanTerminalLinkText(raw: string): string {
 /**
  * Web links, read over the rows a long one wraps onto: a link cut at the edge
  * would open another page (`/pull/1` for `/pull/12`).
- * `context.runtimePin`: the terminal's machine, whose `localhost` its links mean.
  */
 function createTerminalLinkProvider(term: Terminal, context: TerminalPathLinkContext): ILinkProvider {
   return {
@@ -426,19 +425,15 @@ function createTerminalLinkProvider(term: Terminal, context: TerminalPathLinkCon
       while ((match = TERMINAL_LINK_PATTERN.exec(line.text))) {
         const text = cleanTerminalLinkText(match[0]);
         if (!text.length) continue;
-        const start = cellForOffset(term, line, match.index);
-        const last = cellForOffset(term, line, match.index + text.length - 1);
+        const range = linkRangeOnRow(term, line, match.index, match.index + text.length, bufferLineNumber);
+        if (!range) continue;
         links.push({
           text,
-          range: {
-            start: { x: start.x, y: start.y },
-            end: { x: last.lastColumn, y: last.y },
-          },
+          range,
           decorations: { underline: true, pointerCursor: true },
           activate(event: MouseEvent) {
             event.preventDefault();
-            if (context.openWebLink) context.openWebLink(text, event);
-            else openLinkFromUi(text, event, { runtimePin: context.runtimePin });
+            context.openWebLink(text, event);
           },
         });
       }
@@ -3468,7 +3463,7 @@ function createRuntime(args: {
     cwd: null,
     openWorkspacePath: null,
     ensureLaneId: null,
-    openWebLink: null,
+    openWebLink: (url, event) => openLinkFromUi(url, event, { runtimePin: args.runtimePin }),
   };
   const linkProviderSub = typeof term.registerLinkProvider === "function"
     ? term.registerLinkProvider(createTerminalLinkProvider(term, pathLinks))

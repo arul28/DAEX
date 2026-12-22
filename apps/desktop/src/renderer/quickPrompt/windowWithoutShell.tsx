@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import type { OpenProjectBinding, ProjectInfo } from "../../shared/types";
+import { buildDeeplink } from "../../shared/deeplinks";
 import type { QuickPromptOpenInMain } from "../../shared/quickPrompt";
 import {
   ADE_NAVIGATE_TARGET_EVENT,
@@ -12,6 +13,12 @@ import {
   type OpenBuiltInBrowserDetail,
   type OpenDeeplinkDetail,
 } from "../lib/openExternal";
+import {
+  clearPendingIssueSheetRequest,
+  subscribeIssueSheetRequests,
+  takePendingIssueSheetRequest,
+  type IssueOpenRequest,
+} from "../lib/issueNavigation";
 import { displayZoomToLevel, getStoredZoomLevel, zoomFactorForDisplay } from "../lib/zoom";
 import { useAppStore } from "../state/appStore";
 
@@ -62,7 +69,7 @@ export function nextFrame(): Promise<void> {
 
 /**
  * Hands every route and in-app link the page asks for (Settings from the voice
- * setup or a menu's "Settings…" row, a lane, a chip) to a project window, and
+ * setup or a menu's "Settings…" row, a lane, a chip, an issue) to a project window, and
  * stays on the page's own route. The box never unmounts for it, so nothing
  * typed is lost. There is no App shell here, whose link handler this replaces.
  * `open` must keep its identity.
@@ -104,6 +111,23 @@ export function RouteForwarder({ ownPath, projectKey, open }: {
       window.removeEventListener(ADE_OPEN_DEEPLINK_EVENT, onOpenDeeplink);
       window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, onOpenBrowser);
     };
+  }, [open, projectKey]);
+  useEffect(() => {
+    // The issue sheet is part of the App shell, so a project window shows the issue.
+    const forward = ({ ref, branch }: IssueOpenRequest) => {
+      const url = ref.provider === "linear"
+        ? buildDeeplink({ kind: "linear-issue", issueIdentifier: ref.identifier, ...(branch ? { branch } : {}) })
+        : ref.provider === "github"
+          ? `https://github.com/${ref.owner}/${ref.repo}/issues/${ref.number}`
+          : `${ref.siteUrl}/browse/${ref.key}`;
+      void open({ kind: "deeplink", url, projectKey });
+    };
+    const pending = takePendingIssueSheetRequest();
+    if (pending) forward(pending);
+    return subscribeIssueSheetRequests((request) => {
+      clearPendingIssueSheetRequest(request.nonce);
+      forward(request);
+    });
   }, [open, projectKey]);
   return null;
 }

@@ -463,7 +463,7 @@ final class PrMergeMergeStateTests: XCTestCase {
     XCTAssertEqual(route(PrNavigationRequest(prNumber: 8, repoOwner: "acme", repoName: "web"), project), "gh:acme/web#8")
     XCTAssertEqual(route(PrNavigationRequest(prNumber: 9), project), "gh:arul28/ADE#9")
     XCTAssertNil(route(PrNavigationRequest(prNumber: 9), nil), "a number alone names no pull request")
-    XCTAssertNil(route(PrNavigationRequest(prId: "row"), project))
+    XCTAssertNil(route(PrNavigationRequest(prId: "row", prNumber: 9), project), "the row can belong to another project")
 
     let item = githubItem(state: "open")
     let listed = prNavigationTarget(for: PrNavigationRequest(prNumber: 849), pullRequests: [], githubItems: [item])

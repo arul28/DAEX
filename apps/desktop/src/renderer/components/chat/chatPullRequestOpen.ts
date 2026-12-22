@@ -1,14 +1,16 @@
-// Opens a pull request named in a chat, from a chip or from a plain link.
+// Opens a web link or a pull request named in a chat, from a chip or from a plain link.
 
 import type { LaneSummary, TerminalSessionSummary } from "../../../shared/types";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
-import { navigateToAppTarget } from "../../lib/openExternal";
+import { POPOUT_ROUTE_HASH } from "../../../shared/popoutRoute";
+import type { LinkOpenModifiers } from "../../lib/linkOpenTarget";
+import { navigateToAppTarget, openLinkFromUi } from "../../lib/openExternal";
 import { requestWorkTool } from "../terminals/workToolRequests";
 import type { ChatRuntimeScope } from "./ChatRuntimeScope";
 import { openPrInChatToolsPane } from "./chatPrPaneRequests";
 import { findListedPrs, findPrOnOtherMachines, githubReaderPins, readGitHubPr, type PrLookupTarget } from "./chatPrLocator";
-import { openPrInFrontProject } from "./chatPrProjectOpen";
-import { canHostVisitingPr, githubVisitingPrId, openVisitingPr } from "./chatVisitingPrs";
+import { githubPullFromUrl, openPrInFrontProject, openScoutTranscriptLink } from "./chatPrProjectOpen";
+import { canHostVisitingPr, githubVisitingPrId, openVisitingPr, visitingPrHostOnScreen } from "./chatVisitingPrs";
 
 /** The chat (or terminal session) the click is in. */
 export type PullRequestOpenScope = Pick<ChatRuntimeScope, "sessionId" | "laneId" | "pin" | "binding" | "rootPath">;
@@ -20,14 +22,55 @@ export type PullRequestOpenContext = {
   sessions: TerminalSessionSummary[] | null;
 };
 
+/** Mod+Click and Shift+Click ask for the web page, in one browser or the other. */
+function asksForWebPage(modifiers: LinkOpenModifiers | null | undefined): boolean {
+  return Boolean(modifiers?.metaKey || modifiers?.ctrlKey || modifiers?.shiftKey);
+}
+
+/** The pull request a plain click on the link names. */
+export function clickedPullRequest(url: string, modifiers: LinkOpenModifiers | null | undefined): PrLookupTarget | null {
+  const pull = asksForWebPage(modifiers) ? null : githubPullFromUrl(url);
+  return pull ? { number: pull.number, owner: pull.repo.owner, repo: pull.repo.repo } : null;
+}
+
+/**
+ * A web link in a chat. A pull request opens in DAEX's PR view and an issue in
+ * DAEX's issue viewer (`openLinkFromUi`). Every other page follows the person's
+ * link setting. Mod+Click and Shift+Click always open the web page.
+ */
+export function openChatWebLink(
+  url: string,
+  modifiers: LinkOpenModifiers | null | undefined,
+  context: PullRequestOpenContext & {
+    /** A scout's chat, which has no PR tool beside it (`openScoutTranscriptLink`). */
+    scout: boolean;
+    onScoutsTab: boolean;
+  },
+): void {
+  const runtimePin = context.scope.pin;
+  if (context.scout && !asksForWebPage(modifiers)
+    && openScoutTranscriptLink(url, { onScoutsTab: context.onScoutsTab, runtimePin })) return;
+  const openPage = () => openLinkFromUi(url, modifiers, { runtimePin });
+  const pull = clickedPullRequest(url, modifiers);
+  if (pull) void openPullRequest(pull, context, openPage);
+  else openPage();
+}
+
+/** A popped-out chat's window has no Work page: a project window opens what it asks for (`RouteForwarder`). */
+function isPoppedOutWindow(): boolean {
+  return window.location.hash.startsWith(POPOUT_ROUTE_HASH);
+}
+
 /**
  * A PR opens without taking the person out of the chat they are reading: this
  * chat's PR in its own PR tool, and another lane's PR as a visiting tab in the
  * same tool (`chatVisitingPrs`), with a button to that lane's chat. The PR may
  * live on another machine (a DAEX Cloud chat's PR) or on none: the visiting tab
- * then reads it through that machine, or straight from GitHub. A chat whose PR
- * tool is not on screen (another page, a side chat) opens the lane's most
- * recent chat with the PR; with no chat there, DAEX's PR page; else GitHub.
+ * then reads it through that machine, or straight from GitHub. Another lane's PR
+ * clicked where no PR tool is on screen (another page) opens that lane's most
+ * recent chat with the PR. DAEX's PR page opens when that lane has no chat, or
+ * when the chat itself is outside Work (a popped-out chat, an automation's run).
+ * Else GitHub.
  */
 export async function openPullRequest(
   target: PrLookupTarget,
@@ -73,10 +116,16 @@ export async function openPullRequest(
       requestWorkTool("pr");
       return;
     }
-    const session = scope.sessionId && scope.laneId === lane.id ? { id: scope.sessionId } : latestChat;
-    if (session) {
-      if (session.id !== scope.sessionId) navigateToAppTarget({ kind: "chat", sessionId: session.id, laneId: lane.id });
-      openPrInChatToolsPane({ laneId: lane.id, sessionId: session.id, prId: pr.id });
+    if (scope.sessionId && scope.laneId === lane.id) {
+      const host = visitingPrHostOnScreen();
+      if (host) {
+        // A side chat has no tools of its own: the chat of this lane beside it takes the PR.
+        openPrInChatToolsPane({ laneId: lane.id, sessionId: host === scope.sessionId ? host : null, prId: pr.id });
+        return;
+      }
+    } else if (latestChat && !isPoppedOutWindow()) {
+      navigateToAppTarget({ kind: "chat", sessionId: latestChat.id, laneId: lane.id });
+      openPrInChatToolsPane({ laneId: lane.id, sessionId: latestChat.id, prId: pr.id });
       return;
     }
   }

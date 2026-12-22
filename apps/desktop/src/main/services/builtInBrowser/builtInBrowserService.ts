@@ -3199,7 +3199,7 @@ function createBuiltInBrowserWindowService(args: {
   let lastStatusEmitAtMs = Number.NEGATIVE_INFINITY;
   let statusEmitTimer: ReturnType<typeof setTimeout> | null = null;
   // attachToWindow can emit status while profile migration is still running.
-  // Protect saved tabs from that first empty status until restore settles.
+  // Protect saved tabs from that first empty status until they are back.
   let restoringTabs = Boolean(args.restoredState?.tabs.length);
   let disposed = false;
   const tabsByWebContentsId = new Map<number, BrowserTabState>();
@@ -11088,8 +11088,8 @@ function createBuiltInBrowserWindowService(args: {
     return observation;
   };
 
-  /** Puts the saved tabs back. Resolves when they exist; their pages load after that. */
-  const restorePersistedTabs = async (): Promise<void> => {
+  /** Puts the saved tabs back. Their pages load after that. */
+  const restorePersistedTabs = (): void => {
     if (disposed) return;
     const restored = args.restoredState;
     if (!restored?.tabs.length) return;
@@ -11145,6 +11145,9 @@ function createBuiltInBrowserWindowService(args: {
     });
     tabs = restoredTabs;
     activeTabId = restoredTabs[resolvedActiveIndex]?.id ?? restoredTabs[0]?.id ?? null;
+    // From here a status names every saved tab, also one whose page has not
+    // loaded (`pendingRestoreUrl`), so a tab opened now is saved with them.
+    restoringTabs = false;
     const eagerTabs = restoredTabs
       .map((tab, index) => ({ tab, url: saved[index]?.url ?? "about:blank" }))
       .filter(({ tab }) => tab.sleeping == null);
@@ -11164,7 +11167,6 @@ function createBuiltInBrowserWindowService(args: {
       }
       return loadUrlSafely(tab.webContents, url);
     })).then((results) => {
-      restoringTabs = false;
       if (disposed) return;
       logger()?.info("built_in_browser.tabs_restore_completed", {
         collectionKey: args.collection.key,

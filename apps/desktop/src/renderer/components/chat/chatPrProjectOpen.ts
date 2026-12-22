@@ -2,7 +2,7 @@
 // page at the bottom left) opens the PR where PRs live: its project's PRs tab,
 // with that PR selected. A scout chat has no PR tool beside it, and the Scouts
 // tab is not a project tab, so the Work page's "beside the chat" routes
-// (`chipActions.openPullRequest`) have nowhere to show it; the in-app browser
+// (`chatPullRequestOpen.openPullRequest`) have nowhere to show it; the in-app browser
 // they fall back to is not on screen there either, so the click did nothing.
 //
 // The project is found by repository, not by the scout's machine: the tab in

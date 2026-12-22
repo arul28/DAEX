@@ -214,7 +214,7 @@ struct GitHubIssueListRow: View {
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
         HStack(spacing: 6) {
-          Text("#\(issue.number)")
+          Text(verbatim: "#\(issue.number)")
             .font(.caption.monospacedDigit())
             .foregroundStyle(ADEColor.textMuted)
           if let age = githubIssueRelativeAge(issue.updatedAt ?? issue.createdAt) {
@@ -318,7 +318,7 @@ struct GitHubIssueDetailScreen: View {
     }
     .scrollContentBackground(.hidden)
     .adeAtmosphericBackground(.sheet)
-    .navigationTitle("#\(issue.number)")
+    .navigationTitle(Text(verbatim: "#\(issue.number)"))
     .navigationBarTitleDisplayMode(.inline)
     .toolbar { toolbar }
     .alert("Couldn\u{2019}t save", isPresented: Binding(

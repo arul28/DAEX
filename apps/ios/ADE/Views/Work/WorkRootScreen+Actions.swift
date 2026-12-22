@@ -831,16 +831,7 @@ extension WorkRootListScreen {
       // Same menu-dismissal wait as goToLane so the cross-tab request isn't
       // published while the context menu is still animating away.
       try? await Task.sleep(for: .milliseconds(450))
-      if let prId = tag.prId, !prId.isEmpty {
-        syncService.requestedPrNavigation = PrNavigationRequest(
-          prId: prId,
-          prNumber: tag.githubPrNumber,
-          laneId: laneId.isEmpty ? nil : laneId,
-          githubUrl: tag.githubUrl
-        )
-      } else {
-        syncService.requestedPrNavigation = PrNavigationRequest(prNumber: tag.githubPrNumber, githubUrl: tag.githubUrl)
-      }
+      syncService.requestedPrNavigation = PrNavigationRequest(tag: tag, laneId: laneId)
     }
   }
 
@@ -848,18 +839,8 @@ extension WorkRootListScreen {
   /// section's primary PR in the PRs tab (no owning session row). Reuses the
   /// same `requestedPrNavigation` cross-tab handoff.
   func openLanePullRequest(tag: LanePrTag, laneId: String?) {
-    let trimmedLaneId = laneId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     Task { @MainActor in
-      if let prId = tag.prId, !prId.isEmpty {
-        syncService.requestedPrNavigation = PrNavigationRequest(
-          prId: prId,
-          prNumber: tag.githubPrNumber,
-          laneId: trimmedLaneId.isEmpty ? nil : trimmedLaneId,
-          githubUrl: tag.githubUrl
-        )
-      } else {
-        syncService.requestedPrNavigation = PrNavigationRequest(prNumber: tag.githubPrNumber, githubUrl: tag.githubUrl)
-      }
+      syncService.requestedPrNavigation = PrNavigationRequest(tag: tag, laneId: laneId)
     }
   }
 
