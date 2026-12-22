@@ -36,6 +36,8 @@ export const claudeSessionTree: SessionRecordTree = {
   isLeaf: (record) => record.isSidechain !== true && (record.type === "user" || record.type === "assistant"),
   startsBranch: (record) => record.type === "user" && record.isMeta !== true
     && !hasToolResult(isRecord(record.message) ? record.message.content : null),
+  // A compaction mark can name a record that Claude did not write to this file.
+  canLoseParent: (record) => str(record.parentUuid) === null && str(record.logicalParentUuid) !== null,
 };
 
 /** What another agent told this session: a subagent's report, or a teammate's message. */

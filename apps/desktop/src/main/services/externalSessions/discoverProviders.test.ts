@@ -477,6 +477,23 @@ describe("external session provider discovery", () => {
     expect(gap.partial).toBe("missing");
     expect(gap.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : event.type === "system_notice" ? ["notice"] : [])))
       .toEqual(["notice", "before", "notice", "after"]);
+
+    // A rewind left a branch longer than one read window, so no window holds both its start and its end.
+    const link = (uuid: string, parentUuid: string | null, padding = "") => JSON.stringify({
+      type: "user", uuid, parentUuid, sessionId, timestamp: "2026-06-01T00:00:00.000Z", message: { role: "user", content: `turn ${uuid}` }, padding,
+    });
+    const branch = (name: string) => Array.from({ length: 5 }, (_, index) => (
+      link(`${name}-${index}`, index ? `${name}-${index - 1}` : "first", "z".repeat(4 * 1024 * 1024))
+    ));
+    fs.writeFileSync(claudeLog, `${[link("first", null), ...branch("left"), ...branch("live")].join("\n")}\n`);
+    const rewound = await loadWholeExternalSessionHistory({
+      provider: "claude",
+      sessionId,
+      chatSessionId: "chat-1",
+      record: { provider: "claude", id: sessionId, cwd: root, title: null, preview: null, messages: null, createdAt: null, updatedAt: null, messageCount: null, sourcePath: claudeLog },
+    });
+    expect(rewound.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : [])))
+      .toEqual(["turn first", "turn live-0", "turn live-1", "turn live-2", "turn live-3", "turn live-4"]);
   });
 
   it("scopes Droid session directories before the recent-session cut", async () => {
@@ -568,9 +585,11 @@ describe("external session provider discovery", () => {
     const liveDbPath = path.join(root, "live-wal.db");
     const liveWriter = new DatabaseSync(liveDbPath);
     try {
-      liveWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE items(v INT); INSERT INTO items VALUES (1); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO items VALUES (2);");
+      liveWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE items(v INT); INSERT INTO items VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);");
       const liveRead = openExternalSessionDb(liveDbPath);
       try {
+        // The log was empty when the reader opened; the program still has the store open and writes on.
+        liveWriter.exec("INSERT INTO items VALUES (2)");
         expect(liveRead?.prepare("SELECT v FROM items ORDER BY v").all()).toEqual([{ v: 1 }, { v: 2 }]);
       } finally {
         closeExternalSessionDb(liveRead);

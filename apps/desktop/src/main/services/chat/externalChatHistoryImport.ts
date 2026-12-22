@@ -736,7 +736,12 @@ export function claudeJsonlToChatEvents(
   lines: readonly string[],
   options: ExternalChatHistoryImportOptions,
 ): AgentChatEventEnvelope[] {
-  const { records } = dropLeftBranches(lines.map(parseJsonObject), claudeSessionTree);
+  const { records } = dropLeftBranches(
+    lines.map(parseJsonObject),
+    claudeSessionTree,
+    undefined,
+    options.transcriptBytesTruncated === true,
+  );
   return finalizeExternalImportEvents(claudeRecordsToContentEvents(records, options), options);
 }
 

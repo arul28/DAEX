@@ -42,6 +42,8 @@ export type SessionRecordTree = {
   isLeaf?: (record: JsonRecord) => boolean;
   /** Whether a record that hangs off the live chain starts a branch the session left (default: always). */
   startsBranch?: (record: JsonRecord) => boolean;
+  /** Whether the file can lack the parent that a record names (default: never). */
+  canLoseParent?: (record: JsonRecord) => boolean;
 };
 
 /**
@@ -55,11 +57,17 @@ export type SessionRecordTree = {
  * record of this window, which only the newer window knows: pass its
  * `olderLeafId`. It is undefined when no newer window named one, so the last
  * leaf counts, and null when the live chain starts in a newer window.
+ *
+ * `olderRecords` says that the file has records before this window. When the
+ * live chain goes on into them, a branch can come from there too: a record that
+ * can start one and is not on the chain is then left, even with its parent
+ * unknown. Only the end of a turn that the window cuts stays.
  */
 export function dropLeftBranches(
   records: readonly unknown[],
   tree: SessionRecordTree,
   leafId?: string | null,
+  olderRecords = false,
 ): { records: unknown[]; olderLeafId: string | null | undefined } {
   const entries = records.flatMap((value) => {
     const record = value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : null;
@@ -73,17 +81,21 @@ export function dropLeftBranches(
     leafId === undefined ? (entry) => tree.isLeaf?.(entry.record) ?? true : (entry) => entry.id === leafId,
   );
   const live = new Set(chain.map((entry) => entry.id));
+  const first = chain[0];
+  const olderLeafId = !first ? leafId : tree.canLoseParent?.(first.record) ? undefined : first.parent;
+  const chainGoesOn = olderRecords && olderLeafId != null;
   const leftIds = new Set<string>();
   const left = new Set<unknown>();
   // Parents are written before their children, so one pass follows each branch.
   for (const { record, id, parent } of entries) {
     if (live.has(id) || !parent) continue;
-    if (!leftIds.has(parent) && !(live.has(parent) && (tree.startsBranch?.(record) ?? true))) continue;
+    const startsBranch = (chainGoesOn || live.has(parent)) && (tree.startsBranch?.(record) ?? true);
+    if (!leftIds.has(parent) && !startsBranch) continue;
     leftIds.add(id);
     left.add(record);
   }
   return {
     records: records.map((record) => (left.has(record) ? null : record)),
-    olderLeafId: chain.length ? chain[0]!.parent : leafId,
+    olderLeafId,
   };
 }

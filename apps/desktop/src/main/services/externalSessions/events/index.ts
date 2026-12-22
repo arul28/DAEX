@@ -208,7 +208,7 @@ async function readJsonlPage(source: ByteSource, args: JsonlPageArgs): Promise<R
     const window = await readJsonlWindow(source, { end, maxBytes: bytes });
     if (!window) return null;
     const { records, olderLeafId } = args.tree
-      ? dropLeftBranches(window.records, args.tree, leaf)
+      ? dropLeftBranches(window.records, args.tree, leaf, window.start > 0)
       : { records: window.records, olderLeafId: undefined };
     const events = args.convert(records, {
       options: args.options,

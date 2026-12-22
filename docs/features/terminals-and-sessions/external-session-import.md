@@ -328,7 +328,7 @@ What the CLI itself wrote in the "user" role is not a prompt:
 - An interrupt marker ends the turn as interrupted.
 - Injected context (`<system-reminder>` and the provider's own tags) is removed.
 - An attachment is named ("[Image attachment: screen.png]").
-- Turns that the person rewound or left by a branch are dropped (`dropLeftBranches`). A preview page starts at the byte cursor, so the cursor also carries the branch's record id, and an older page drops the same turns.
+- Turns that the person rewound or left by a branch are dropped (`dropLeftBranches`). A preview page starts at the byte cursor, so the cursor also carries the branch's record id, and an older page drops the same turns. A read that starts in the middle of the file also drops a left branch whose start is above it. A compaction mark has no parent record, so such a read keeps the turns that follow one.
 
 | Provider | Source |
 |---|---|

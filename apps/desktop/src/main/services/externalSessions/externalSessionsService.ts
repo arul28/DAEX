@@ -1110,7 +1110,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           ...(EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE.has(provider) ? { includeAdeOwned: true } : {}),
         });
         await fillMissingPromptCounts(rows);
-        args.logger.info?.("external_sessions.scan", scanFields(rows.length));
+        // Files that exist but give no session at all: the provider may have changed its format.
+        if (!rows.length && scanStats.unreadable > 0) args.logger.warn("external_sessions.scan", scanFields(0));
+        else args.logger.info?.("external_sessions.scan", scanFields(rows.length));
         return rows;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
