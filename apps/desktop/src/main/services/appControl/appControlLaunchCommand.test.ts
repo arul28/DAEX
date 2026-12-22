@@ -205,6 +205,8 @@ describe("appControlLaunchCommand", () => {
           wrapped: "cross-env X=1 electron .",
           own: "electron . $ADE_APP_CONTROL_DEBUG_FLAGS",
           test: "vitest run",
+          prebuilt: "tsc",
+          built: "electron .",
           pinned: "../runtime/node_modules/.bin/electron.cmd .",
         },
       }), "utf8");
@@ -229,6 +231,10 @@ describe("appControlLaunchCommand", () => {
       // Electron reads no switch after a second `--`, so the flags join the arguments that are there.
       expect(rewrite("npm run wrapped -- --flag")).toBe(`npm run wrapped -- ${F} --flag`);
       expect(rewrite("pnpm wrapped --flag")).toBe(`pnpm wrapped ${F} --flag`);
+      // A `pre` script is the package manager's to run, so the command stays its own.
+      expect(rewrite("npm run built")).toBe(`npm run built -- ${F}`);
+      expect(rewrite("pnpm built --flag")).toBe(`pnpm built ${F} --flag`);
+      expect(resolvePackageScriptElectronLaunch("npm run built", DEBUG_FLAGS, projectRoot, { platform: "win32" })).toBeNull();
       // Never null here: the caller would add its own `-- <flags>` to the command.
       expect(rewrite("npm run own -- --flag")).toBe("npm run own -- --flag");
       expect(rewrite("npm test -- electron")).toBe("npm test -- electron");

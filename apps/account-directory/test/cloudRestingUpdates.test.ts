@@ -54,8 +54,10 @@ describe("a wake update whose computer went to rest", () => {
   it("is put off with no failure and tried again on the next wake", async () => {
     await wake(NOW);
     await setStatus("sleeping", NOW + MINUTE, "user");
+    // Stopped later while asleep: the minutes between were not awake.
+    await setStatus("stopped", NOW + 12 * MINUTE, "user");
     await tick(NOW + 21 * MINUTE);
-    expect(await computer()).toMatchObject({ status: "sleeping", template_version: "ade@70", update_state: "deferred", update_error: null, update_failed_template: null });
+    expect(await computer()).toMatchObject({ status: "stopped", template_version: "ade@70", update_state: "deferred", update_error: null, update_failed_template: null });
     expect(said("cloud.update_failed")).toBe(false);
 
     // The deferred image raised the disk's level: a rollback still knows what ade@60 reads.

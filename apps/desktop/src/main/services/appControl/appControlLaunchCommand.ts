@@ -57,8 +57,8 @@ const ELECTRON_LAUNCHER = `(?:${[
 
 const DIRECT_ELECTRON = new RegExp(String.raw`(${SEGMENT_START}${ENV_PREFIX}${ELECTRON_LAUNCHER})(?=\s|$)`, "i");
 const LEADING_ELECTRON = new RegExp(String.raw`^${ELECTRON_LAUNCHER}(?=\s|$)`, "i");
-/** A script whose last command is Electron behind `cross-env`: arguments added to the script reach Electron. */
-const ENDS_IN_WRAPPED_ELECTRON = new RegExp(
+/** A script whose last command is Electron, also behind `cross-env`: arguments added to the script reach Electron. */
+const ENDS_IN_ELECTRON = new RegExp(
   String.raw`${SEGMENT_START}(?:cross-env(?:-shell)?\s+|${ENV_ASSIGNMENT})*${ELECTRON_LAUNCHER}(?:\s[^;&|]*)?$`,
   "i",
 );
@@ -91,7 +91,8 @@ function parsePackageScriptCommand(command: string): PackageScriptCommand | null
   if (prefix && !/[;&|]\s*$/.test(prefix)) return null;
   if (!run && (manager === "npm" ? !NPM_BARE_SCRIPTS.has(script) : MANAGER_COMMANDS.has(script))) return null;
   const tail = (groups.tail ?? "").trim();
-  if (!tail) return { prefix, env, script, head, scriptArgs: null };
+  const argsHead = manager === "npm" ? `${head} --` : head;
+  if (!tail) return { prefix, env, script, head: argsHead, scriptArgs: null };
   // npm keeps what comes before `--` for itself. yarn takes a `--` out too; pnpm and bun hand it to the script.
   const separated = tail.match(/^--(?:\s+|$)/);
   if (manager === "npm" && !separated) return null;
@@ -100,7 +101,7 @@ function parsePackageScriptCommand(command: string): PackageScriptCommand | null
     prefix,
     env,
     script,
-    head: manager === "npm" ? `${head} --` : head,
+    head: argsHead,
     scriptArgs: dropsSeparator ? tail.slice(separated[0].length) : tail,
   };
 }
@@ -220,8 +221,15 @@ function packageDirectory(prefix: string, fallbackCwd: string): string | null {
   return packageDir;
 }
 
-/** The script's text and folder; null when there is none, or when it takes the debug flags from DAEX itself. */
-function readPackageScript(parsed: PackageScriptCommand, fallbackCwd: string): { packageDir: string; script: string } | null {
+type PackageScript = {
+  packageDir: string;
+  script: string;
+  /** It has a `pre` or `post` script (often the build), which only the package manager runs. */
+  hasHooks: boolean;
+};
+
+/** Null when there is no such script, or when it takes the debug flags from DAEX itself. */
+function readPackageScript(parsed: PackageScriptCommand, fallbackCwd: string): PackageScript | null {
   const packageDir = packageDirectory(parsed.prefix, fallbackCwd);
   if (!packageDir) return null;
   try {
@@ -229,7 +237,9 @@ function readPackageScript(parsed: PackageScriptCommand, fallbackCwd: string): {
       scripts?: Record<string, unknown>;
     };
     const script = packageJson.scripts?.[parsed.script];
-    return typeof script === "string" && !commandForwardsAppControlDebug(script) ? { packageDir, script } : null;
+    if (typeof script !== "string" || commandForwardsAppControlDebug(script)) return null;
+    const hasHooks = ["pre", "post"].some((hook) => packageJson.scripts?.[`${hook}${parsed.script}`] != null);
+    return { packageDir, script, hasHooks };
   } catch {
     return null;
   }
@@ -243,7 +253,7 @@ export function resolvePackageScriptElectronLaunch(
 ): AppControlPackageLaunch | null {
   const parsed = parsePackageScriptCommand(command);
   const found = parsed && readPackageScript(parsed, fallbackCwd);
-  if (!found || usesShellExpansion(parsed.scriptArgs ?? "")) return null;
+  if (!found || found.hasHooks || usesShellExpansion(parsed.scriptArgs ?? "")) return null;
   const platform = options.platform ?? process.platform;
   const electron = parseElectronArgv([found.script, parsed.scriptArgs].filter(Boolean).join(" "), platform);
   if (!electron) return null;
@@ -335,15 +345,14 @@ function rewriteParsedPackageScript(
 ): string | null {
   const found = readPackageScript(parsed, fallbackCwd);
   if (!found) return null;
-  const { packageDir, script } = found;
+  const { packageDir, script, hasHooks } = found;
   const { prefix, scriptArgs } = parsed;
   const envPrefix = parsed.env.trim();
   const flaggedScript = insertDebugFlagsIntoDirectElectronCommand(script, debugFlags);
-  if (flaggedScript === script) {
-    return scriptArgs != null && ENDS_IN_WRAPPED_ELECTRON.test(script.trim())
-      ? [parsed.head, ...debugFlags.map(shellQuote), scriptArgs].join(" ").trim()
-      : null;
+  if ((hasHooks || scriptArgs != null && flaggedScript === script) && ENDS_IN_ELECTRON.test(script.trim())) {
+    return [parsed.head, ...debugFlags.map(shellQuote), scriptArgs].filter(Boolean).join(" ");
   }
+  if (flaggedScript === script) return null;
   // Added last: the script's own `&&` is rewritten below, one inside an argument is not.
   const withArgs = (line: string) => (scriptArgs ? `${line} ${scriptArgs}` : line);
   const platform = options.platform ?? process.platform;

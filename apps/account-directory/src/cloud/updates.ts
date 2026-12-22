@@ -1083,10 +1083,11 @@ async function restedAfterFailedBoot(env: CloudEnv, computer: ComputerRow): Prom
     where instance_id = ? and created_at >= ? and action in ('wake', 'start', 'sleep', 'stop')
     order by created_at desc, id desc
   `).bind(computer.instance_id, startedAt).all<{ action: string; reason: string; created_at: number }>();
-  const restIndex = results.findIndex((row) => row.action === "sleep" || row.action === "stop");
-  const rest = results[restIndex];
+  // The last stretch awake ends at the first rest after the last wake: a computer asleep and then stopped logs two.
+  const wakeIndex = results.findIndex((row) => row.action === "wake" || row.action === "start");
+  const wake = results[wakeIndex];
+  const rest = wake ? results[wakeIndex - 1] : results.at(-1);
   if (!rest) return false;
-  const wake = results.slice(restIndex + 1).find((row) => row.action === "wake" || row.action === "start");
   const awakeMs = rest.created_at - (wake?.created_at ?? startedAt);
   if (awakeMs >= UNREPORTED_AWAKE_FAILED_MS) return true;
   return UNASKED_REST_REASONS.has(rest.reason) && (wake != null || awakeMs >= IN_FLIGHT_UPDATE_LEASE_MS);
