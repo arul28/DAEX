@@ -7589,7 +7589,14 @@ app.whenReady().then(async () => {
             // Rule dispatch is awaited so the relay cursor only advances once
             // every trigger for the delivery has been handed to the engine; a
             // failing rule logs and never wedges polling.
-            await Promise.all(buildLinearAutomationDispatches(record).map((dispatch) =>
+            const dispatches = buildLinearAutomationDispatches(record);
+            for (const dispatch of dispatches) {
+              automationService.eventWaits.signal({
+                event: dispatch.triggerType, at: record.createdAt, issue: dispatch.linear?.issue.id,
+                identifier: record.issueIdentifier ?? undefined, state: dispatch.linear?.issue.state,
+              });
+            }
+            await Promise.all(dispatches.map((dispatch) =>
               automationService!.dispatchIngressTrigger(dispatch).catch((error) => {
                 logger.warn("automations.linear_relay_dispatch_failed", {
                   eventId: record.eventId,

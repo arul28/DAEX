@@ -12774,6 +12774,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         skipped: ["title", "laneName", "statusLine"],
         modelId: null,
       }),
+      listEventWaits: resolved([]),
+      createEventWait: async () => { throw new Error("Connect a runtime to wait for events."); },
+      cancelEventWait: async () => { throw new Error("Connect a runtime to manage waits."); },
       createScheduledWork: async () => {
         throw new Error("Scheduled work is unavailable in the browser preview.");
       },

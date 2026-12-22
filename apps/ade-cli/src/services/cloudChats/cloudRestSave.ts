@@ -64,6 +64,8 @@ import {
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import {
   ROUTINE_EVENT_FILTERS_PER_TOPIC,
+  ROUTINE_EVENT_NUMBERS_MAX,
+  normalizeRoutineEventFilter,
   routineEventFilterFromTrigger,
   type RoutineEventFilter,
 } from "../../../../desktop/src/shared/routineEventFilter";
@@ -205,7 +207,16 @@ type RestSaveState = {
   proofScans?: Record<string, string>;
 };
 
-const emptyState = (machineKey: string | null): RestSaveState => ({ v: 1, machineKey, sessions: {}, git: {}, capsules: {}, eventWakes: null, prWakes: null });
+const emptyState = (machineKey: string | null): RestSaveState => ({
+  v: 1,
+  machineKey,
+  sessions: {},
+  git: {},
+  capsules: {},
+  eventWakes: null,
+  eventWakesDigest: null,
+  prWakes: null,
+});
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -520,20 +531,67 @@ export function subagentCopyText(
 /** At most this many topics (`CLOUD_EVENT_WAKE_MAX_TOPICS`). */
 const MAX_EVENT_WAKE_TOPICS = 20;
 const TOPIC_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
+/** Exact GitHub `owner/name` in lower case (matches `account-directory/src/cloud/eventWakes.ts`). */
+const EXACT_GITHUB_REPO = /^[a-z0-9](?:[a-z0-9_-]{0,38})\/[a-z0-9._-]{1,100}$/;
+
+function exactGithubRepo(value: string | undefined): string | null {
+  const repo = value?.trim().toLowerCase() ?? "";
+  if (!EXACT_GITHUB_REPO.test(repo)) return null;
+  const name = repo.slice(repo.indexOf("/") + 1);
+  return name === "." || name === ".." ? null : repo;
+}
+
+type EventWaitFilterProvider = {
+  eventWaitFilters?: () => readonly RoutineEventFilter[];
+};
+
+type ParsedWaitFilter = {
+  base: RoutineEventFilter;
+  numbers: number[] | null;
+};
+
+/**
+ * Parses one chat event-wait filter without allowing unfiltered fallback:
+ * - explicit empty `numbers: []` means 0 pending items -> skip (never broaden);
+ * - invalid number entries -> skip;
+ * - large `numbers` lists are kept sorted/unique here and chunked to `ROUTINE_EVENT_NUMBERS_MAX` per emitted filter.
+ */
+function parseWaitFilter(raw: unknown): ParsedWaitFilter | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const source = raw as Record<string, unknown>;
+  let numbers: number[] | null = null;
+  if (source.numbers !== undefined) {
+    if (!Array.isArray(source.numbers) || source.numbers.length === 0) return null;
+    const seen = new Set<number>();
+    for (const entry of source.numbers) {
+      if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry <= 0) return null;
+      seen.add(entry);
+    }
+    numbers = [...seen].sort((a, b) => a - b);
+  }
+  const withoutNumbers = source.numbers !== undefined ? { ...source, numbers: undefined } : source;
+  const base = normalizeRoutineEventFilter(withoutNumbers);
+  if (!base) return null;
+  return { base, numbers };
+}
 
 /**
  * The event topics and per-topic filters this computer acts on while resting
  * (CONTRACTS 3.3; topic names in `CloudEventWakesRequest`):
- * - `linear-org:<id>` only when an enabled local (`runsHere !== false`)
- *   `linear.*` automation rule runs here, with its `RoutineEventFilter[]` so
- *   unmatched workspace noise never wakes this computer (linked lanes alone
- *   never subscribe).
+ * - `linear-org:<id>` when an enabled local (`runsHere !== false`) `linear.*`
+ *   automation rule or a one-shot chat event wait runs here, with its
+ *   `RoutineEventFilter[]` so unmatched workspace noise never wakes this
+ *   computer (linked lanes alone never subscribe).
  * - `linear-account:<user>` only when an enabled local `linear.agent_*` rule
- *   runs here (relay sends no facts on this topic because it is already routed
- *   to the delegating user).
- * - `hooks-account:<user>` only when an enabled local `webhook` rule uses a
- *   relay-registered `hook_id`, with its per-hook `RoutineEventFilter[]` so
- *   other hooks or non-matching payloads never wake this computer.
+ *   or existing Linear agent session runs here (relay sends no facts on this
+ *   topic because it is already routed to the delegating user; chat waits
+ *   never subscribe here).
+ * - `hooks-account:<user>` when an enabled local `webhook` rule or one-shot
+ *   chat event wait uses a relay-registered `hook_id`, with its per-hook
+ *   `RoutineEventFilter[]` so other hooks or non-matching payloads never wake
+ *   this computer.
+ * - `github-repo:<owner>/<name>` when a one-shot chat event wait targets that
+ *   exact repository, always with `RoutineEventFilter[]` (never unfiltered).
  */
 export function eventWakeSubscriptions(
   runtimes: readonly AdeRuntime[],
@@ -542,6 +600,7 @@ export function eventWakeSubscriptions(
 ): { topics: string[]; filters: Record<string, RoutineEventFilter[]>; rulesReadFailed?: boolean } {
   const topics = new Set<string>();
   const topicFilters = new Map<string, RoutineEventFilter[] | "unfiltered">();
+  const waitFiltersByTopic = new Map<string, ParsedWaitFilter[]>();
   const ownUser = userId && TOPIC_ID.test(userId) ? userId : null;
   let rulesReadFailed = false;
 
@@ -583,10 +642,12 @@ export function eventWakeSubscriptions(
       enabledLocalRules = [];
     }
 
+    let linearOrgId: string | null = null;
     try {
       const linear = runtime.linearIngressService;
       const organizationId = linear?.getStatus().organizationId ?? null;
       if (linear && organizationId && TOPIC_ID.test(organizationId)) {
+        linearOrgId = organizationId;
         const linearTriggers = enabledLocalRules.flatMap((rule) =>
           (rule.triggers ?? []).filter((trigger) => typeof trigger?.type === "string" && trigger.type.startsWith("linear.")),
         );
@@ -613,19 +674,23 @@ export function eventWakeSubscriptions(
       // A Linear status that can't be read asks for no wake.
     }
 
+    const registeredHooks = new Set<string>();
     if (ownUser) {
       try {
         const rows = runtime.db.all<{ hook_id: string }>(
           "select hook_id from automation_webhook_hooks where project_id = ? and relay_registered_at is not null",
           [runtime.projectId],
         );
-        const registeredHooks = new Set(rows.map((row) => row.hook_id).filter(Boolean));
+        for (const row of rows) {
+          const id = typeof row.hook_id === "string" ? row.hook_id.trim().toLowerCase() : "";
+          if (id) registeredHooks.add(id);
+        }
         if (registeredHooks.size > 0) {
           const webhookTriggers = enabledLocalRules.flatMap((rule) =>
             (rule.triggers ?? []).filter((trigger) =>
               trigger?.type === "webhook"
               && typeof trigger.webhook?.hookId === "string"
-              && registeredHooks.has(trigger.webhook.hookId),
+              && registeredHooks.has(trigger.webhook.hookId.trim().toLowerCase()),
             ),
           );
           if (webhookTriggers.length > 0) {
@@ -637,6 +702,113 @@ export function eventWakeSubscriptions(
       } catch {
         // No webhook table yet: no hook to wake for.
       }
+    }
+
+    // One-shot chat event waits: always filtered per topic, never introducing an unfiltered fallback.
+    let rawWaitFilters: readonly RoutineEventFilter[] = [];
+    try {
+      const waitProvider = runtime.agentChatService as (typeof runtime.agentChatService & EventWaitFilterProvider) | null | undefined;
+      const candidate = waitProvider?.eventWaitFilters?.();
+      rawWaitFilters = Array.isArray(candidate) ? candidate : [];
+    } catch (error) {
+      rulesReadFailed = true;
+      logger?.warn("cloud.rest_save_event_waits_read_failed", {
+        projectId: runtime.projectId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      rawWaitFilters = [];
+    }
+
+    for (const rawWait of rawWaitFilters) {
+      const parsed = parseWaitFilter(rawWait);
+      if (!parsed) {
+        logger?.warn("cloud.rest_save_event_wait_skipped", { projectId: runtime.projectId, reason: "invalid_filter" });
+        continue;
+      }
+      const { base, numbers } = parsed;
+      let targetTopic: string | null = null;
+      if (base.type.startsWith("github.") || base.type === "github-webhook") {
+        const repo = exactGithubRepo(base.repo);
+        if (!repo) {
+          logger?.warn("cloud.rest_save_event_wait_skipped", { projectId: runtime.projectId, reason: "invalid_github_repo", type: base.type });
+          continue;
+        }
+        base.repo = repo;
+        targetTopic = `github-repo:${repo}`;
+      } else if (base.type.startsWith("linear.") && !base.type.startsWith("linear.agent_")) {
+        if (!linearOrgId) continue;
+        targetTopic = `linear-org:${linearOrgId}`;
+      } else if (base.type === "webhook") {
+        if (!ownUser || !base.webhook?.hookId || !registeredHooks.has(base.webhook.hookId)) continue;
+        targetTopic = `hooks-account:${ownUser}`;
+      } else {
+        continue;
+      }
+      const bucket = waitFiltersByTopic.get(targetTopic) ?? [];
+      bucket.push({ base, numbers });
+      waitFiltersByTopic.set(targetTopic, bucket);
+    }
+  }
+
+  // Merge wait filters per topic: coalesce `numbers` across identical bases, chunk to
+  // `ROUTINE_EVENT_NUMBERS_MAX`, and cap at `ROUTINE_EVENT_FILTERS_PER_TOPIC` without ever
+  // degrading to `"unfiltered"`.
+  for (const [topic, entries] of waitFiltersByTopic) {
+    const existing = topicFilters.get(topic);
+    if (existing === "unfiltered") continue;
+    const list: RoutineEventFilter[] = existing ? [...existing] : [];
+    const seen = new Set(list.map((entry) => JSON.stringify(entry)));
+    const alreadyCoveringBase = new Set(list.filter((entry) => !entry.numbers?.length).map((entry) => JSON.stringify(entry)));
+
+    const byBase = new Map<string, { base: RoutineEventFilter; anyNumber: boolean; numbers: Set<number> }>();
+    for (const entry of entries) {
+      const baseKey = JSON.stringify(entry.base);
+      if (alreadyCoveringBase.has(baseKey)) continue;
+      let group = byBase.get(baseKey);
+      if (!group) {
+        group = { base: entry.base, anyNumber: false, numbers: new Set<number>() };
+        byBase.set(baseKey, group);
+      }
+      if (entry.numbers === null) {
+        group.anyNumber = true;
+      } else if (!group.anyNumber) {
+        for (const num of entry.numbers) group.numbers.add(num);
+      }
+    }
+
+    const emitted: RoutineEventFilter[] = [];
+    for (const baseKey of [...byBase.keys()].sort()) {
+      const group = byBase.get(baseKey)!;
+      if (group.anyNumber) {
+        emitted.push(group.base);
+      } else {
+        const sortedNumbers = [...group.numbers].sort((a, b) => a - b);
+        for (let offset = 0; offset < sortedNumbers.length; offset += ROUTINE_EVENT_NUMBERS_MAX) {
+          emitted.push({ ...group.base, numbers: sortedNumbers.slice(offset, offset + ROUTINE_EVENT_NUMBERS_MAX) });
+        }
+      }
+    }
+
+    let capped = false;
+    for (const filter of emitted) {
+      const key = JSON.stringify(filter);
+      if (seen.has(key)) continue;
+      if (list.length >= ROUTINE_EVENT_FILTERS_PER_TOPIC) {
+        capped = true;
+        break;
+      }
+      seen.add(key);
+      list.push(filter);
+    }
+    if (capped) {
+      logger?.warn("cloud.rest_save_event_wait_filters_capped", {
+        topicKind: topic.slice(0, topic.indexOf(":")),
+        limit: ROUTINE_EVENT_FILTERS_PER_TOPIC,
+      });
+    }
+    if (list.length > 0) {
+      topics.add(topic);
+      topicFilters.set(topic, list);
     }
   }
 
@@ -691,6 +863,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           git: parsed.git ?? {},
           capsules: parsed.capsules ?? {},
           eventWakes: Array.isArray(parsed.eventWakes) ? parsed.eventWakes : null,
+          eventWakesDigest: typeof parsed.eventWakesDigest === "string" ? parsed.eventWakesDigest : null,
           prWakes: typeof parsed.prWakes === "number" ? parsed.prWakes : null,
           subagents: parsed.subagents ?? {},
           subagentScans: parsed.subagentScans ?? {},

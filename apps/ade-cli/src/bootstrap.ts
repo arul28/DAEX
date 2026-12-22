@@ -3757,6 +3757,7 @@ export async function createAdeRuntime(args: {
       void linearOAuthService.dispose().catch(() => {});
     });
 
+    let automationPlannerRef: ReturnType<typeof createAutomationPlannerService> | null = null;
     let automationServiceRef: ReturnType<typeof createAutomationService> | null = null;
     // Built after the chat service; smart balance and the usage-limit account
     // switch read it through this late binding.
@@ -4098,6 +4099,7 @@ export async function createAdeRuntime(args: {
           }
         },
         ptyService,
+        getAutomationPlannerService: () => automationPlannerRef,
         getAutomationService: () => automationServiceRef,
         getGitService: () => gitService,
         getAccountUsage: () => usageTrackingServiceRef,
@@ -5293,7 +5295,14 @@ export async function createAdeRuntime(args: {
           // Rule dispatch is awaited so the relay cursor only advances once
           // every trigger for the delivery has been handed to the engine; a
           // failing rule logs and never wedges polling.
-          await Promise.all(buildLinearAutomationDispatches(record).map((dispatch) =>
+          const dispatches = buildLinearAutomationDispatches(record);
+          for (const dispatch of dispatches) {
+            automationService.eventWaits.signal({
+              event: dispatch.triggerType, at: record.createdAt, issue: dispatch.linear?.issue.id,
+              identifier: record.issueIdentifier ?? undefined, state: dispatch.linear?.issue.state,
+            });
+          }
+          await Promise.all(dispatches.map((dispatch) =>
             automationService!.dispatchIngressTrigger(dispatch).catch((error) => {
               logger.warn("automations.linear_relay_dispatch_failed", {
                 eventId: record.eventId,
@@ -5428,7 +5437,7 @@ export async function createAdeRuntime(args: {
         error: error instanceof Error ? error.message : String(error),
       });
     });
-    const automationPlannerService = automationFeatureEnabled && automationService
+    const automationPlannerService = automationPlannerRef = automationFeatureEnabled && automationService
       ? createAutomationPlannerService({
         logger,
         projectRoot,

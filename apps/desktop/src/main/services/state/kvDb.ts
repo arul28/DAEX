@@ -1565,6 +1565,7 @@ const LOCAL_ONLY_CRR_EXCLUDED_TABLES = new Set([
   // second machine's brain wake its own copy of the chat too, so the watch and
   // the ids of comments ADE posted (which never wake it) stay local.
   "pull_request_ade_comments",
+  "chat_event_waits",
   "pull_request_chat_watches",
   // Config snapshots rebuilt from ade.yaml are local-derived state. Remote
   // clients read effective config through RPC, never from a synced replica,
@@ -4482,6 +4483,17 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   db.run("create index if not exists idx_pull_request_lane_chat_origins_pr on pull_request_lane_chat_origins(project_id, pr_id)");
   db.run("create index if not exists idx_pull_request_lane_chat_origins_pending_page on pull_request_lane_chat_origins(project_id, merge_followup_pending, created_at, lane_id)");
   db.run("create index if not exists idx_pull_request_lane_chat_origins_pending_session on pull_request_lane_chat_origins(project_id, claimed_session_id, merge_followup_pending)");
+
+  // A wait has one delivering machine, like PR Watch. Never replicate
+  // delivery claims, private prompts or webhook bindings through CRR.
+  db.run(`
+    create table if not exists chat_event_waits (
+      id text primary key, project_id text not null, session_id text not null,
+      event text not null, status text not null, expires_at text not null,
+      updated_at integer not null, payload text not null
+    )
+  `);
+  db.run("create index if not exists idx_chat_event_waits_active on chat_event_waits(project_id, status, event, expires_at)");
 
   // PR Watch / Ship (`prChatWatchStore.ts`). Machine-local: see
   // LOCAL_ONLY_CRR_EXCLUDED_TABLES.

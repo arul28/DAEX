@@ -6049,6 +6049,18 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("chat.getSummary", { viewerAllowed: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId));
+  register("chat.createEventWait", { viewerAllowed: false, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.createEventWait(payload as unknown as Parameters<typeof chat.createEventWait>[0]);
+  });
+  register("chat.listEventWaits", { viewerAllowed: false, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.listEventWaits(payload as unknown as Parameters<typeof chat.listEventWaits>[0]);
+  });
+  register("chat.cancelEventWait", { viewerAllowed: false, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.cancelEventWait(payload as unknown as Parameters<typeof chat.cancelEventWait>[0]);
+  });
   register("chat.createScheduledWork", { viewerAllowed: false, queueable: false }, async (payload) => {
     const recurring = asOptionalBoolean(payload.recurring);
     const reason = asTrimmedString(payload.reason);

@@ -226,6 +226,7 @@ describe("isAllowedAdeAction", () => {
       // src/preload/preload.ts
       "approveToolUse", "archiveSession", "cancelDispatchedSteer", "cancelScheduledWork",
       "cancelSteer", "clearCodexGoal", "clearGoal", "copyTempAttachment", "createDraft",
+      "createEventWait", "listEventWaits", "cancelEventWait",
       "createScheduledWork", "createSession", "deleteDraft", "deleteSession",
       "dispatchSteer", "editSteer", "ensureCtoSession", "fileSearch",
       "generateAutoLaneIdentity", "getAvailableModels", "getChatEventHistory",

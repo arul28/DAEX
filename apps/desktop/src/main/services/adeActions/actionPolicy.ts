@@ -774,7 +774,7 @@ export const BOTS_CALL_READ_METHODS = [
   // The caller passes its own cursor and gets only this scout's chat events: what `chat.getEventHistory` already reads.
   "chat.streamEvents",
   // Reads of the scout's own chat for its page (W2's router serves them; nothing changes).
-  "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren", "chat.getImageDataUrl", "chat.getContextUsage",
+  "chat.listScheduledWork", "chat.listEventWaits", "chat.getFallbackChain", "chat.listChildren", "chat.getImageDataUrl", "chat.getContextUsage",
   // The Activity tab's PRs and proof: what the scout's chat and the chats it started produced.
   "chat.listOutputs",
   // The pictures and videos its replies show.
@@ -1246,6 +1246,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "controlSubagent",
     "restartSession",
     "waitFor",
+    "createEventWait", "listEventWaits", "cancelEventWait",
     "armWait",
     "listWaits",
     "cancelWait",

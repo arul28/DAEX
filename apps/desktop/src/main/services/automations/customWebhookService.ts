@@ -125,6 +125,8 @@ export type CustomWebhookServiceDeps = {
   db: Pick<AdeDb, "get" | "all" | "run" | "getJson" | "setJson">;
   projectId: string;
   logger: Logger;
+  /** Private one-use callback. Never consume, replay or bypass a saved rule. */
+  receiveWait?: (hookId: string, receivedAt: string) => boolean;
   listRules: () => AutomationRule[];
   /** Reads a project secret by name; null when it does not exist. */
   readSecret: (name: string) => string | null;
@@ -797,6 +799,11 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     }
 
     if (!match) {
+      if (!isTest && !options.skipDedupe && deps.receiveWait?.(hookId, receivedAt)) {
+        // Only the fact of arrival reaches the waiting chat. Do not retain a
+        // copy of an arbitrary callback body on behalf of a transient wait.
+        return { status: 202, outcome: "ran", deliveryId: null };
+      }
       record("no_rule", OUTCOME_DETAIL.no_rule);
       return { status: 202, outcome: "no_rule", deliveryId };
     }

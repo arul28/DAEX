@@ -257,6 +257,8 @@ export function isInternalEventWakeRequest(path: string): boolean {
 
 /** A string fact as sent, `undefined` (left out: passes) for anything else. */
 const factText = (value: unknown): string | null | undefined => (value === null ? null : typeof value === "string" ? value : undefined);
+const factPositiveInt = (value: unknown): number | null | undefined =>
+  value === null ? null : typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 const factList = (value: unknown): string[] | null | undefined =>
   value === null ? null : Array.isArray(value) && value.every((entry) => typeof entry === "string") ? value as string[] : undefined;
 const stringRecord = (value: unknown): Record<string, string> | undefined => {
@@ -283,6 +285,8 @@ function factsOf(raw: unknown): RoutineEventFacts | null {
     const value = factList(source[key]);
     if (value !== undefined) facts[key] = value;
   }
+  const number = factPositiveInt(source.number);
+  if (number !== undefined) facts.number = number;
   if (source.bodyClipped === true) facts.bodyClipped = true;
   if (source.draftState === "draft" || source.draftState === "ready" || source.draftState === null) facts.draftState = source.draftState;
   if (source.webhook === null) facts.webhook = null;

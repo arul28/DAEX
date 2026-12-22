@@ -99,7 +99,9 @@ export function RuleHistory({
     // The event feed is the tab machine's own; another machine's runs refresh
     // on the Refresh button instead, so no new event pump starts for them.
     if (!pin || !isActiveBinding) return undefined;
-    const unsubscribe = window.ade.automations.onEvent(() => {
+    const unsubscribe = window.ade.automations.onEvent((event) => {
+      // A chat's one-time wait is not a run of any rule.
+      if (event.type === "event-waits-updated") return;
       void load();
       if (selectedRunId) void loadDetail(selectedRunId);
     }, pin);

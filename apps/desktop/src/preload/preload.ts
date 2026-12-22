@@ -4302,6 +4302,7 @@ const remoteAutomationsEventFanout = createRemoteRuntimeFanout<AutomationsEventP
     "runs-updated",
     "webhook-status-updated",
     "ingress-updated",
+    "event-waits-updated",
     "webhook-deliveries-updated",
   ],
   extract: (payload) => toAutomationsRuntimeEvent(payload),
@@ -6104,6 +6105,7 @@ function toAutomationsRuntimeEvent(
     payload.type !== "runs-updated" &&
     payload.type !== "webhook-status-updated" &&
     payload.type !== "ingress-updated" &&
+    payload.type !== "event-waits-updated" &&
     payload.type !== "webhook-deliveries-updated"
   ) {
     return null;
@@ -10806,6 +10808,12 @@ const adeBridge = {
           ),
       );
     },
+    createEventWait: async (args: Parameters<import("../shared/chatEventWait").EventWaitApi["createEventWait"]>[0], pin?: OpenProjectBinding | null): Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["createEventWait"]>>> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "createEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCreateEventWait, args)),
+    listEventWaits: async (args: Parameters<import("../shared/chatEventWait").EventWaitApi["listEventWaits"]>[0], pin?: OpenProjectBinding | null): Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["listEventWaits"]>>> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "listEventWaits", { args }, () => ipcRenderer.invoke(IPC.agentChatListEventWaits, args)),
+    cancelEventWait: async (args: Parameters<import("../shared/chatEventWait").EventWaitApi["cancelEventWait"]>[0], pin?: OpenProjectBinding | null): Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["cancelEventWait"]>>> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "cancelEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCancelEventWait, args)),
     createScheduledWork: async (
       args: AgentChatCreateScheduledWorkArgs,
       pin?: OpenProjectBinding | null,

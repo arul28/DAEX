@@ -598,6 +598,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         db: args.webhooks.db,
         projectId: args.webhooks.projectId,
         logger: args.logger,
+        receiveWait: (hookId, at) => automationServiceForWebhooks.eventWaits?.signal({ event: "webhook", hookId, at }) ?? false,
         listRules: args.listRules,
         readSecret: args.webhooks.readSecret,
         getAccountAccessToken: args.getAccountAccessToken,
@@ -621,6 +622,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         onDeliveriesChanged: (hookId) => automationServiceForWebhooks.notifyWebhookDeliveries(hookId),
       })
     : null;
+  automationServiceForWebhooks?.eventWaits?.start(webhooks);
   if (webhooks) automationServiceForWebhooks?.onRuleDeleted((rule) => {
     void webhooks.retireForDeletedRule(rule).catch((error: unknown) => {
       args.logger.warn("automations.webhook_retire_failed", {
@@ -1407,6 +1409,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         return response;
       };
       const hasEnabledGithubAutomationRules = (): boolean =>
+        args.automationService?.eventWaits?.has("github") ||
         args.listRules().some((rule) =>
           rule.enabled
           && rule.triggers.some((trigger) => {
@@ -1636,10 +1639,19 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           // the raw one. Where no poller emits them, the relay must, or those
           // rules never run. Same mapping as the local-webhook path. Its own
           // try: a failed raw dispatch must not drop the typed one.
-          const mapped = args.relayDispatchesTypedGithubEvents && isRecord(rawPayload)
+          const waits = args.automationService?.eventWaits;
+          const mapped = (args.relayDispatchesTypedGithubEvents || waits?.has("github")) && isRecord(rawPayload)
             ? withTrackedPrBranches(mapGithubWebhookToTrigger(githubEvent, rawPayload), args.prService)
             : null;
-          if (mapped) {
+          if (mapped && waits) {
+            waits.signal({
+              event: mapped.triggerType, at: lastDeliveryAt,
+              repo: mapped.pr?.repo ?? mapped.issue?.repo ?? readRepoName(rawPayload) ?? undefined,
+              number: mapped.pr?.number ?? mapped.issue?.number,
+              targetBranch: mapped.targetBranch ?? undefined,
+            });
+          }
+          if (mapped && args.relayDispatchesTypedGithubEvents) {
             try {
               await run.wait(Promise.resolve(args.automationService?.dispatchIngressTrigger({
                 source: "github-relay",

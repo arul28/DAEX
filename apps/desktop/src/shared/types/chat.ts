@@ -826,7 +826,9 @@ export type AgentChatHostContinuationMetadata = {
      * An automation step's message for a chat that moved to another machine,
      * passed on to it there by the copy it left (`passMessageToMovedChat`).
      */
+    | "event_wait"
     | "automation_message";
+  eventWaitId?: string;
   /**
    * The ADE row's one line for `reason` (`HOST_CONTINUATION_REASON_LABEL`),
    * stamped by the host so clients need no table of their own. Older hosts
@@ -865,6 +867,7 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_child_report: "A chat it started reported back",
   cto_review: "Reviewed a correction",
   card_answer: "Told the agent the answer to its request",
+  event_wait: "An event it was waiting for arrived",
   automation_message: "An automation sent this",
 };
 
@@ -3161,6 +3164,7 @@ export type AgentChatEvent =
        */
       historyGeneration?: number;
       /** A PR watch on this chat started or stopped, so its row must re-read. Not chat activity. */
+      eventWaitsChanged?: true;
       prWatchChanged?: true;
       /**
        * The chat's model, preset or effort changed (a person, an agent, the

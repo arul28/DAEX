@@ -912,6 +912,10 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         refuseUserOnlyConsentCard(chat, sessionId, args, caller);
         await chat.dismissPendingInput({ sessionId, itemId: requiredArg(args, "itemId", name) });
         return { ok: true };
+      case "listEventWaits":
+        return chat.listEventWaits({ sessionId });
+      case "cancelEventWait":
+        return chat.cancelEventWait({ sessionId, id: requiredArg(args, "id", name) });
       case "listScheduledWork":
         return await chat.listScheduledWork({ sessionId, includeTerminal: args.includeTerminal === true });
       case "setScheduledWorkItemPaused":

@@ -128,6 +128,10 @@ const readText = (source: Record<string, unknown> | null | undefined, key: strin
   const value = source?.[key];
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 };
+const readPositiveInt = (source: Record<string, unknown> | null | undefined, key: string): number | undefined => {
+  const value = source?.[key];
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+};
 const readUserLogin = (source: Record<string, unknown> | null): string | undefined => readText(readNested(source, "user"), "login");
 const readLogin = (source: Record<string, unknown> | null): string | undefined => readText(source, "login") ?? readUserLogin(source);
 /** The desktop's `normalizeLabels`: names of strings or `{ name }`. */
@@ -151,9 +155,30 @@ export function githubRepoTopic(fullName: string | null | undefined): string | n
  * the branch is left out where the computer reads another (a comment's
  * tracked PR, an issue's lane).
  */
+function rawGithubNumber(githubEvent: string, payload: Record<string, unknown>): number | null | undefined {
+  const prNumber = readPositiveInt(readNested(payload, "pull_request"), "number");
+  if (prNumber !== undefined) return prNumber;
+  const issueNumber = readPositiveInt(readNested(payload, "issue"), "number");
+  if (issueNumber !== undefined) return issueNumber;
+  // Check/workflow payloads can carry zero (e.g. forked PRs) or several PRs; leave number unset so matching is never stricter than the computer.
+  if (githubEvent === "check_run" || githubEvent === "check_suite" || githubEvent === "workflow_run") {
+    const container = readNested(payload, githubEvent);
+    const prs = Array.isArray(container?.pull_requests) ? container.pull_requests : [];
+    if (prs.length === 1 && isRecordValue(prs[0])) return readPositiveInt(prs[0], "number");
+    return undefined;
+  }
+  return null;
+}
+
 export function githubEventFacts(githubEvent: string, payload: Record<string, unknown>): RoutineEventFacts[] {
   const repo = readText(readNested(payload, "repository"), "full_name");
-  const raw: RoutineEventFacts = { type: "github-webhook", eventName: githubEvent, ...(repo ? { repo } : {}) };
+  const rawNumber = rawGithubNumber(githubEvent, payload);
+  const raw: RoutineEventFacts = {
+    type: "github-webhook",
+    eventName: githubEvent,
+    ...(repo ? { repo } : {}),
+    ...(rawNumber !== undefined ? { number: rawNumber } : {}),
+  };
   const typed = typedGithubFacts(githubEvent, payload, repo);
   return typed ? [raw, typed] : [raw];
 }
@@ -161,16 +186,20 @@ export function githubEventFacts(githubEvent: string, payload: Record<string, un
 function typedGithubFacts(githubEvent: string, payload: Record<string, unknown>, repo: string | undefined): RoutineEventFacts | null {
   const action = readText(payload, "action") ?? "";
   const sender = readLogin(readNested(payload, "sender"));
-  const base = (type: string, item: Record<string, unknown> | null, body: string | undefined, labels: string[], author: string | undefined): RoutineEventFacts => ({
-    type,
-    eventName: githubEvent,
-    ...(repo ? { repo } : {}),
-    ...(author ? { author } : {}),
-    labels,
-    ...(readText(item, "title") ? { title: readText(item, "title")! } : {}),
-    body: body ?? "",
-  });
-  const numbered = (item: Record<string, unknown> | null) => typeof item?.number === "number" && Boolean(readText(item, "title"));
+  const base = (type: string, item: Record<string, unknown> | null, body: string | undefined, labels: string[], author: string | undefined): RoutineEventFacts => {
+    const number = readPositiveInt(item, "number");
+    return {
+      type,
+      eventName: githubEvent,
+      ...(repo ? { repo } : {}),
+      ...(number !== undefined ? { number } : {}),
+      ...(author ? { author } : {}),
+      labels,
+      ...(readText(item, "title") ? { title: readText(item, "title")! } : {}),
+      body: body ?? "",
+    };
+  };
+  const numbered = (item: Record<string, unknown> | null) => readPositiveInt(item, "number") !== undefined && Boolean(readText(item, "title"));
   if (githubEvent === "issues") {
     const issue = readNested(payload, "issue");
     if (!numbered(issue)) return null;

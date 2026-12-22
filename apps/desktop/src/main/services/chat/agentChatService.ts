@@ -1803,6 +1803,9 @@ import { ctoStepWords, ctoToolBaseName } from "../../../renderer/components/chat
 import { ctoChildReportDelivered } from "../cto/ctoChildReports";
 import { createChatWebhookRegistry, type ChatWebhookRegistry } from "./chatWebhookRegistry";
 import { createAgentCliTyping } from "./agentCliTyping";
+import type { ChatEventWait, EventWaitApi } from "../../../shared/chatEventWait";
+import type { AutomationIngressStatus } from "../../../shared/types/automations";
+import type { ChatEventWaitRegistry } from "./chatEventWaitRegistry";
 import { createAgentCliWakes } from "./agentCliWakes";
 import { createAgentCliSessionActions } from "./agentCliSessionActions";
 import {
@@ -14563,6 +14566,8 @@ export type AgentChatTurnSettledEvent = Readonly<{
 }>;
 
 type AgentChatAutomationService = {
+  eventWaits?: ChatEventWaitRegistry;
+  getIngressStatus?: () => AutomationIngressStatus;
   list: () => any[];
   triggerManually: (args: any) => Promise<any>;
   listRuns: (args?: any) => any[];
@@ -19835,6 +19840,7 @@ export function createAgentChatService(args: {
         followChats: ctoFollowToolDeps(sessionId),
         listChats: listSessions,
         getChatStatus: getSessionSummary,
+        eventWaitService: eventWaitApi,
         armChatWait: (args) => chatWaitRegistry.arm(args),
         getChatTranscript,
         getChatTranscriptPage,
@@ -86898,6 +86904,11 @@ export function createAgentChatService(args: {
         metadata,
       });
     }
+    // A match remains durable until we can start a fresh turn, even for
+    // Scouts whose normal live-message path may interrupt a cloud run.
+    if (metadata?.hostContinuation?.reason === "event_wait" && (activeTarget || awaitingInputBefore || managed.turnAcceptedAt || hasTurnStartInFlight(sessionId))) {
+      throw new ChatWakeDeferredError(sessionId);
+    }
     const wakeNeedsQueue = normalizedKind === "wake"
       && !isSpawnCompletion
       && !ctoIdentityTarget
@@ -92059,6 +92070,74 @@ export function createAgentChatService(args: {
     ownedElsewhere: chatOwnedByAnotherBrain(sessionId) ? true : null,
     crossMachineHandoff: readCrossMachineMove(sessionId)?.record,
   });
+  const eventWaitApi: EventWaitApi = {
+    async createEventWait(input) {
+      const row = sessionService.get(input.sessionId);
+      if (!row || row.archivedAt || !isSchedulableAgentSession(row)) throw new Error("Choose an active chat or tracked agent CLI.");
+      assertChatNotMovedAway(input.sessionId, "chat_wait");
+      assertChatNotMovingAway(input.sessionId, "chat_wait");
+      const automation = getAutomationService?.();
+      if (!automation?.eventWaits) throw new Error("This runtime cannot receive relay events.");
+      const delivery = automation.getIngressStatus?.().delivery;
+      if (input.event.startsWith("linear.") && !delivery?.linear.ready) throw new Error("Connect Linear events in Automations settings.");
+      const github = input.event.startsWith("github.");
+      if (github && delivery?.github.via !== "github-relay") throw new Error("Connect the GitHub relay for this project before waiting.");
+      const repo = github ? await githubService?.detectRepo?.() : null;
+      return automation.eventWaits.arm(input, {
+        title: row.title ?? undefined,
+        repo: repo ? `${repo.owner}/${repo.name}` : undefined,
+        readPr: repo && githubService?.apiRequest ? async (number) => {
+          const { data } = await githubService.apiRequest!<{ merged: boolean; state: string; base: { ref: string } }>({
+            method: "GET", path: `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/pulls/${number}`, repo,
+          });
+          return { merged: data.merged, closed: data.state === "closed", targetBranch: data.base.ref };
+        } : undefined,
+      });
+    },
+    listEventWaits: (input) => getAutomationService?.()?.eventWaits?.list(input) ?? [],
+    cancelEventWait(input) {
+      const registry = getAutomationService?.()?.eventWaits;
+      if (!registry) throw new Error("Event waits are unavailable here.");
+      return registry.cancel(input);
+    },
+  };
+
+  const deliverEventWait = async (wait: ChatEventWait, recovering: boolean): Promise<"delivered" | "deferred" | "cancelled"> => {
+    const { sessionId } = wait;
+    const row = sessionService.get(sessionId);
+    if (!row || row.archivedAt || !isSchedulableAgentSession(row)) return "cancelled";
+    const cli = isTrackedAgentCliSession(sessionId);
+    if (recovering) {
+      // A CLI has no durable acknowledgement. Never type twice after an
+      // uncertain crash. Ordinary chat messages have a transcript receipt.
+      if (cli) throw new Error("Interrupted during terminal delivery. Check the terminal before retrying.");
+      const log = await readTranscriptEnvelopesForSessionIdAsync(sessionId);
+      if (log.envelopes.some(({ event }) => event.type === "user_message"
+        && event.metadata?.hostContinuation?.eventWaitId === wait.id)) return "delivered";
+      if (log.truncated) throw new Error("Could not confirm delivery in the available history.");
+    }
+    const managed = managedSessions.get(sessionId);
+    if (serviceDisposed || chatMoveSending(sessionId) || chatOwnedByAnotherBrain(sessionId)
+      || scheduledWorkScheduler?.isSessionPaused(sessionId)
+      || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true
+      || diskPressureMonitor?.canPerform("chat_turn").allowed === false
+      || (managed && (managed.session.status === "active" || managed.turnAcceptedAt || childNoteBlocked(managed)))
+      || hasTurnStartInFlight(sessionId) || scoutWakeChain.paused(sessionId)) return "deferred";
+    if (getCrossMachineMoveLock(sessionId, "chat_wait")) throw new Error("Chat moved. Recreate this event wait on its new machine.");
+    const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");
+    const text = `Event wait satisfied: ${facts}. ${wait.prompt ?? wait.title}`;
+    try {
+      return await deliverWakeToSession({
+        sessionId, text, kind: "wake", clientSendId: wait.id,
+        metadata: { hostContinuation: { reason: "event_wait", eventWaitId: wait.id } },
+      });
+    } catch (error) {
+      if (error instanceof ChatWakeDeferredError || error instanceof ChatRuntimeOwnedElsewhereError
+        || error instanceof ScoutWakeChainPausedError || isHeldForChatMove(error)) return "deferred";
+      throw error;
+    }
+  };
+
   const chatWaitRegistry = createChatWaitRegistry({
     logger,
     db: db ?? null,
@@ -99728,6 +99807,7 @@ export function createAgentChatService(args: {
       try {
         // Its per-chat webhook posts `chat.deleted` once and ends (`chatWebhookRegistry.ts`).
         if (!deleteOptions.localOnly) chatWebhooks?.chatDeleted(trimmedSessionId);
+        getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
         if (!deleteOptions.localOnly && deletedCliChat) onChatDeleted?.(trimmedSessionId, deletedCliChat, { surface: "cli" });
       } catch (error) {
         logger.warn("agent_chat.on_deleted_failed", { sessionId: trimmedSessionId, error: getErrorMessage(error) });
@@ -100006,6 +100086,7 @@ export function createAgentChatService(args: {
       if (!deleteOptions.localOnly) {
         // Its per-chat webhook posts `chat.deleted` once and ends (`chatWebhookRegistry.ts`).
         chatWebhooks?.chatDeleted(trimmedSessionId);
+        getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
         onChatDeleted?.(trimmedSessionId, deletedChat);
       }
     } catch (error) {
@@ -100087,6 +100168,7 @@ export function createAgentChatService(args: {
       teardownRuntime(archivedManaged, "idle_ttl");
     }
     sessionService.archiveSession(trimmedSessionId);
+    getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
     notifyChatSessionEnded(trimmedSessionId);
     releaseRemoteWorkOfEndedChat(trimmedSessionId, "archived");
   };
@@ -109431,6 +109513,10 @@ ${schedule.prompt}`
     countTurnsOfProvider,
     mcpRegistryChatStatus,
     waitFor: chatWaitRegistry.waitFor,
+    ...eventWaitApi,
+    notifyEventWaitChange: (sessionId: string) => emitTransientChatEnvelope(sessionId, { type: "session_meta_updated", eventWaitsChanged: true }),
+    deliverEventWait,
+    eventWaitFilters: () => getAutomationService?.()?.eventWaits?.filters() ?? [],
     armWait: chatWaitRegistry.arm,
     listWaits: chatWaitRegistry.list,
     cancelWait: chatWaitRegistry.cancel,

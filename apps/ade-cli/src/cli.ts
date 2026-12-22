@@ -340,6 +340,7 @@ import type {
   ProofUploadPlan,
 } from "./proofPublish";
 import { prBriefHints } from "../../desktop/src/shared/prBrief";
+import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import { PR_THREAD_CLOSEOUT_RULE } from "../../desktop/src/shared/prWatch";
 import { prBodyHasUploadedProof, prBodyProofIds } from "../../desktop/src/shared/prBodyProof";
 import { effectiveCursorModeId } from "../../desktop/src/shared/cursorModes";
@@ -3321,6 +3322,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs stacks unstack --stack 8             Remove eligible pull requests from a GitHub stack
     $ daex prs link-chat --pr <ade-pr-id> --session <id>   Link a pull request to a chat
     $ daex prs unlink-chat --pr <ade-pr-id> --session <id>  Unlink a pull request from a chat (does not revive as fallback)
+    $ daex prs watch 12,13 --on merge [--base main] [--any] [--prompt "..."]
+                                             Wake once after both PRs merge. --on close means closed without merging.
     $ daex prs watch <pr> [--chat <id>]    Wake the chat on each PR change (failed check, checks passed, comments, conflict, merge)
     $ daex prs ship <pr> [--chat <id>]     Watch + standing instructions to take the PR to merged; waits for CI and review bots
     $ daex prs unwatch <pr> [--chat <id>]  Stop watching. <pr> is a ${BRAND.NAME} PR id, a PR number, or a PR URL
@@ -3735,6 +3738,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
+    $ daex chat wait-event <event> [--numbers 12,13] [--any] [--base main] [--issue ENG-1] [--state Done]
+                                   [--prompt "..."] [--title "..."] [--timeout 6h] [--session <id>]
+                                                    Wake once via relay. webhook returns a private, single-use URL.
+    $ daex chat events-list                         Supported one-time events
+    $ daex chat event-waits [--history | --cancel <id>]   Inspect or cancel this chat's waits
     $ daex chat scheduled-work create --in 12m --prompt "<text>"
                                                     Wake a chat later; also list, cancel, status, pause, resume
                                                     (daex chat scheduled-work --help)
@@ -12270,6 +12278,22 @@ function assertPrReviewThreadId(raw: string | null | undefined): string | null |
   return trimmed;
 }
 
+function eventWaitStep(args: string[], sessionId: string, event: string, targets?: string): CliPlan {
+  const input: JsonObject = { sessionId, event, match: readFlag(args, ["--any"]) ? "any" : "all" };
+  const numbers = targets ?? readValue(args, ["--numbers"]);
+  if (numbers != null) {
+    if (!/^#?[1-9]\d*(,#?[1-9]\d*)*$/.test(numbers)) throw new CliUsageError("Use PR or issue numbers, e.g. 12,13.");
+    input.numbers = numbers.split(",").map(n => Number(n.replace("#", "")));
+  }
+  for (const [flag, key] of [["--base", "targetBranch"], ["--issue", "issue"], ["--state", "state"], ["--prompt", "prompt"], ["--title", "title"]] as const) {
+    const value = readValue(args, [flag]);
+    if (value != null) input[key] = value;
+  }
+  const timeout = readValue(args, ["--timeout"]);
+  if (timeout != null) input.timeoutSeconds = parseScheduledWorkDelaySeconds(timeout);
+  return { kind: "execute", label: "Wait for event", steps: [actionStep("result", "chat", "createEventWait", input)] };
+}
+
 function buildPrPlan(args: string[], explicitProjectRoot: string | null = null): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "actions")
@@ -12579,6 +12603,12 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     // A tracked agent shell watches for its own chat by default.
     const explicitSessionId = readValue(args, ["--session", "--session-id", "--chat"]);
     const sessionId = explicitSessionId ?? asString(process.env.ADE_CHAT_SESSION_ID);
+    const on = readValue(args, ["--on"]);
+    if (on != null) {
+      if (sub !== "watch" || !["merge", "close"].includes(on)) throw new CliUsageError("Use prs watch --on merge or --on close.");
+      return eventWaitStep(args, requireValue(sessionId, "chat"), on === "merge" ? "github.pr_merged" : "github.pr_closed",
+        requireValue(prId ?? firstPositional(args), "PR numbers"));
+    }
     if (sub === "watch-status") {
       const input: JsonObject = {};
       maybePut(input, "sessionId", sessionId ?? undefined);
@@ -14698,6 +14728,15 @@ function buildChatPlan(args: string[]): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (readFlag(args, ["--personal"])) {
     return buildPersonalChatPlan(sub, args);
+  }
+  if (sub === "events-list") return { kind: "static", value: CHAT_WAIT_EVENTS };
+  if (sub === "wait-event" || sub === "event-waits") {
+    const sessionId = requireValue(readValue(args, ["--session", "--chat"]) ?? asString(process.env.ADE_CHAT_SESSION_ID), "session (--session or run in a tracked agent shell)");
+    if (sub === "wait-event") return eventWaitStep(args, sessionId, requireValue(firstPositional(args), "event"));
+    const id = readValue(args, ["--cancel"]);
+    return { kind: "execute", label: "Event waits", steps: [id
+      ? actionStep("result", "chat", "cancelEventWait", { sessionId, id })
+      : actionStep("result", "chat", "listEventWaits", { sessionId, includeHistory: readFlag(args, ["--history"]) })] };
   }
   // ADE sets ADE_CHAT_SCOPE=personal in a personal chat's agent environment.
   // Its own `ade chat note|ask|activity` then reaches its row through the

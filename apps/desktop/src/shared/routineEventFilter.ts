@@ -113,6 +113,8 @@ export type RoutineEventFilter = {
   stateTransition?: string;
   /** Linear: any one of these fields changed. */
   changedFields?: string[];
+  /** GitHub: PR or issue numbers; any one matches. */
+  numbers?: number[];
   /** Custom webhooks: the hook, and its "only run when" conditions (`AutomationWebhookFilter`). */
   webhook?: { hookId: string; filters?: AutomationWebhookFilter[] };
 };
@@ -127,6 +129,8 @@ export type RoutineEventFacts = {
   type: string;
   eventName?: string | null;
   repo?: string | null;
+  /** GitHub: PR or issue number. */
+  number?: number | null;
   branch?: string | null;
   targetBranch?: string | null;
   author?: string | null;
@@ -157,6 +161,8 @@ export type RoutineEventFacts = {
 export const ROUTINE_EVENT_FACTS_MAX_CHARS = 16_000;
 /** Filters one topic of one computer may hold. */
 export const ROUTINE_EVENT_FILTERS_PER_TOPIC = 20;
+/** PR/issue numbers one filter may hold (`RoutineEventFilter.numbers`). */
+export const ROUTINE_EVENT_NUMBERS_MAX = 100;
 
 const LIST_MAX = 20;
 const TEXT_MAX = 500;
@@ -207,8 +213,9 @@ export function routineEventMatches(filter: RoutineEventFilter, facts: RoutineEv
   if (type === "github.pr_merged") {
     const expected = (filter.targetBranch ?? filter.branch ?? "").trim();
     if (!globPasses(expected, facts.targetBranch)) return false;
-  } else if (!globPasses(filter.branch, facts.branch)) {
-    return false;
+  } else {
+    if (!globPasses(filter.branch, facts.branch)) return false;
+    if (!globPasses(filter.targetBranch, facts.targetBranch)) return false;
   }
 
   if (filter.event?.trim() && facts.eventName !== undefined && filter.event.trim() !== (facts.eventName ?? "").trim()) return false;
@@ -239,6 +246,9 @@ export function routineEventMatches(filter: RoutineEventFilter, facts: RoutineEv
   if (!regexPasses(filter.titleRegex, facts.title, false)) return false;
   if (!regexPasses(filter.bodyRegex, facts.body, facts.bodyClipped === true)) return false;
   if (!globPasses(filter.repo, facts.repo)) return false;
+  if (filter.numbers?.length && facts.number !== undefined) {
+    if (typeof facts.number !== "number" || !filter.numbers.includes(facts.number)) return false;
+  }
 
   if (filter.draftState && filter.draftState !== "any" && facts.draftState && filter.draftState !== facts.draftState) return false;
 
@@ -296,6 +306,19 @@ function textList(value: unknown): string[] | undefined {
   return list.length ? list : undefined;
 }
 
+/** Sorted unique positive safe integers, at most `ROUTINE_EVENT_NUMBERS_MAX`; null when malformed or over cap. */
+function positiveIntList(value: unknown): number[] | null {
+  if (!Array.isArray(value) || value.length > ROUTINE_EVENT_NUMBERS_MAX * 2) return null;
+  if (value.length === 0) return [];
+  const seen = new Set<number>();
+  for (const entry of value) {
+    if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry <= 0) return null;
+    seen.add(entry);
+    if (seen.size > ROUTINE_EVENT_NUMBERS_MAX) return null;
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
 /**
  * A filter from untrusted JSON (a computer's subscription, a stored
  * `filter_json`): known fields only, short strings, short lists. Null when
@@ -319,6 +342,11 @@ export function normalizeRoutineEventFilter(raw: unknown): RoutineEventFilter | 
     if (value) filter[key] = value;
   }
   if (source.draftState === "draft" || source.draftState === "ready" || source.draftState === "any") filter.draftState = source.draftState;
+  if (source.numbers !== undefined) {
+    const numbers = positiveIntList(source.numbers);
+    if (numbers === null) return null;
+    if (numbers.length) filter.numbers = numbers;
+  }
   if (source.webhook && typeof source.webhook === "object" && !Array.isArray(source.webhook)) {
     const hook = source.webhook as Record<string, unknown>;
     const hookId = text(hook.hookId)?.toLowerCase();
@@ -357,7 +385,10 @@ export function normalizeRoutineEventFilters(raw: unknown): RoutineEventFilter[]
  */
 export function routineEventFilterFromTrigger(trigger: AutomationTrigger): RoutineEventFilter | null {
   if (trigger.activeHours || trigger.sessionId?.trim() || trigger.providers?.length || trigger.namePattern?.trim() || trigger.paths?.length) return null;
-  return normalizeRoutineEventFilter(trigger);
+  const filter = normalizeRoutineEventFilter(trigger);
+  // Desktop `triggerMatches` reads `targetBranch` only on `github.pr_merged`, so drop it on other automation triggers.
+  if (filter && filter.type !== "github.pr_merged") delete filter.targetBranch;
+  return filter;
 }
 
 /* ── Facts ── */

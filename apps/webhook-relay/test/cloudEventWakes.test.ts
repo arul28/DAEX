@@ -1,0 +1,101 @@
+import { describe, expect, it } from "vitest";
+import { githubEventFacts } from "../src/cloudEventWakes";
+import {
+  ROUTINE_EVENT_NUMBERS_MAX,
+  clipRoutineEventFacts,
+  normalizeRoutineEventFilter,
+  routineEventFiltersMatch,
+  type RoutineEventFilter,
+} from "../../desktop/src/shared/routineEventFilter";
+
+describe("githubEventFacts + routineEventFiltersMatch number/targetBranch precision", () => {
+  const prPayload = (overrides: Record<string, unknown> = {}) => ({
+    action: "closed",
+    repository: { full_name: "Acme/Widgets" },
+    sender: { login: "alice" },
+    pull_request: {
+      number: 42,
+      title: "Ship wait filters",
+      body: "Details",
+      merged: true,
+      draft: false,
+      user: { login: "alice" },
+      head: { ref: "feat/waits" },
+      base: { ref: "main" },
+      labels: [],
+      ...overrides,
+    },
+  });
+
+  it("emits PR/issue numbers on typed and raw GitHub facts and matches only targeted waits", () => {
+    const wait: RoutineEventFilter = {
+      type: "github.pr_merged",
+      repo: "acme/widgets",
+      targetBranch: "main",
+      numbers: [42, 43],
+    };
+
+    const matchFacts = githubEventFacts("pull_request", prPayload());
+    expect(matchFacts).toEqual([
+      expect.objectContaining({ type: "github-webhook", eventName: "pull_request", repo: "Acme/Widgets", number: 42 }),
+      expect.objectContaining({ type: "github.pr_merged", repo: "Acme/Widgets", targetBranch: "main", number: 42 }),
+    ]);
+    expect(matchFacts.some((fact) => routineEventFiltersMatch([wait], clipRoutineEventFacts(fact)))).toBe(true);
+
+    // Unrelated PR number never matches.
+    const wrongNumber = githubEventFacts("pull_request", prPayload({ number: 99 }));
+    expect(wrongNumber.some((fact) => routineEventFiltersMatch([wait], fact))).toBe(false);
+
+    // Wrong target branch never matches.
+    const wrongBase = githubEventFacts("pull_request", prPayload({ base: { ref: "develop" } }));
+    expect(wrongBase.some((fact) => routineEventFiltersMatch([wait], fact))).toBe(false);
+
+    // Closed without merge never matches pr_merged.
+    const closedUnmerged = githubEventFacts("pull_request", prPayload({ merged: false }));
+    expect(closedUnmerged.some((fact) => routineEventFiltersMatch([wait], fact))).toBe(false);
+
+    // Non-PR push carries number: null and never wakes a numbered webhook wait.
+    const pushFacts = githubEventFacts("push", { repository: { full_name: "Acme/Widgets" } });
+    expect(pushFacts).toEqual([{ type: "github-webhook", eventName: "push", repo: "Acme/Widgets", number: null }]);
+    expect(pushFacts.some((fact) => routineEventFiltersMatch([{ type: "github-webhook", repo: "acme/widgets", numbers: [42] }], fact))).toBe(false);
+  });
+
+  it("matches targetBranch on non-merge PR events and PR/issue numbers on comments and issues", () => {
+    const openWait: RoutineEventFilter = { type: "github.pr_opened", repo: "acme/widgets", targetBranch: "main" };
+    const openedMain = githubEventFacts("pull_request", { ...prPayload({ merged: false }), action: "opened" });
+    const openedDev = githubEventFacts("pull_request", { ...prPayload({ merged: false, base: { ref: "dev" } }), action: "opened" });
+    expect(openedMain.some((fact) => routineEventFiltersMatch([openWait], fact))).toBe(true);
+    expect(openedDev.some((fact) => routineEventFiltersMatch([openWait], fact))).toBe(false);
+
+    const prComment = githubEventFacts("issue_comment", {
+      action: "created",
+      repository: { full_name: "Acme/Widgets" },
+      issue: { number: 42, title: "PR", pull_request: { url: "https://api.github.com/repos/Acme/Widgets/pulls/42" }, labels: [] },
+      comment: { body: "LGTM", user: { login: "bob" } },
+    });
+    expect(prComment.some((fact) => routineEventFiltersMatch([{ type: "github.pr_commented", repo: "acme/widgets", numbers: [42] }], fact))).toBe(true);
+    expect(prComment.some((fact) => routineEventFiltersMatch([{ type: "github.pr_commented", repo: "acme/widgets", numbers: [99] }], fact))).toBe(false);
+
+    const issueClosed = githubEventFacts("issues", {
+      action: "closed",
+      repository: { full_name: "Acme/Widgets" },
+      issue: { number: 7, title: "Bug", labels: [] },
+    });
+    expect(issueClosed.some((fact) => routineEventFiltersMatch([{ type: "github.issue_closed", repo: "acme/widgets", numbers: [7] }], fact))).toBe(true);
+    expect(issueClosed.some((fact) => routineEventFiltersMatch([{ type: "github.issue_closed", repo: "acme/widgets", numbers: [8] }], fact))).toBe(false);
+  });
+
+  it("normalizes numbers deterministically and rejects malformed or over-cap number lists", () => {
+    expect(normalizeRoutineEventFilter({ type: "github.pr_merged", repo: "acme/widgets", numbers: [9, 2, 9] }))
+      .toEqual({ type: "github.pr_merged", repo: "acme/widgets", numbers: [2, 9] });
+    expect(normalizeRoutineEventFilter({ type: "github.pr_merged", repo: "acme/widgets", numbers: [0] })).toBeNull();
+    expect(normalizeRoutineEventFilter({ type: "github.pr_merged", repo: "acme/widgets", numbers: [-3] })).toBeNull();
+    expect(normalizeRoutineEventFilter({ type: "github.pr_merged", repo: "acme/widgets", numbers: [1.5] })).toBeNull();
+    expect(normalizeRoutineEventFilter({ type: "github.pr_merged", repo: "acme/widgets", numbers: "42" })).toBeNull();
+    expect(normalizeRoutineEventFilter({
+      type: "github.pr_merged",
+      repo: "acme/widgets",
+      numbers: Array.from({ length: ROUTINE_EVENT_NUMBERS_MAX + 1 }, (_, index) => index + 1),
+    })).toBeNull();
+  });
+});

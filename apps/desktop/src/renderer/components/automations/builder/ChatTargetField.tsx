@@ -6,6 +6,48 @@ import { selectCls } from "../designTokens";
 import { choiceCls, eyebrowCls, toneTextCls } from "../webhookSurface";
 
 /**
+ * The latest chats on the machine `runtimePin` names, newest first, for a chat
+ * picker. Null until they arrive. Read once per machine, and only while `enabled`.
+ */
+export function useRecentChats(
+  runtimePin: OpenProjectBinding | null,
+  enabled = true,
+): { chats: AgentChatSessionSummary[] | null; failed: boolean } {
+  const [chats, setChats] = useState<AgentChatSessionSummary[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!enabled) return;
+    setFailed(false);
+    if (!runtimePin) {
+      // No machine to list chats on yet.
+      setChats([]);
+      return;
+    }
+    // Another machine's chats are never offered for this one.
+    setChats(null);
+    let cancelled = false;
+    void window.ade?.agentChat
+      ?.list({}, runtimePin)
+      .then((list) => {
+        if (cancelled) return;
+        const sorted = [...list].sort((a, b) => Date.parse(b.lastActivityAt ?? "") - Date.parse(a.lastActivityAt ?? ""));
+        setChats(sorted.slice(0, 40));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setChats([]);
+        setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Keyed on the pin's key, not the object.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, runtimePin?.key]);
+  return { chats, failed };
+}
+
+/**
  * "Where each run goes": a fresh chat per run (the default), or one chat that
  * receives every run as a new message. One chat keeps a running conversation,
  * e.g. a triage thread that hears about every webhook delivery and remembers
@@ -23,36 +65,11 @@ export function ChatTargetField({
   runtimePin?: OpenProjectBinding | null;
   onChange: (chatSessionId: string | null) => void;
 }) {
-  const [chats, setChats] = useState<AgentChatSessionSummary[] | null>(null);
   // Local, so "Keep it in one chat" can be chosen before a chat is picked
   // without a placeholder id ever reaching the rule.
   const [mode, setMode] = useState<"new" | "one">(chatSessionId ? "one" : "new");
   const oneChat = mode === "one";
-
-  useEffect(() => {
-    if (!oneChat) return;
-    if (!runtimePin) {
-      // No machine to list chats on yet.
-      setChats([]);
-      return;
-    }
-    let cancelled = false;
-    void window.ade?.agentChat
-      ?.list({}, runtimePin)
-      .then((list) => {
-        if (cancelled) return;
-        const sorted = [...list].sort((a, b) => Date.parse(b.lastActivityAt ?? "") - Date.parse(a.lastActivityAt ?? ""));
-        setChats(sorted.slice(0, 40));
-      })
-      .catch(() => {
-        if (!cancelled) setChats([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // Keyed on the pin's key, not the object.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [oneChat, runtimePin?.key]);
+  const { chats } = useRecentChats(runtimePin, oneChat);
 
   const options: Array<{ value: "new" | "one"; label: string; hint: string; icon: typeof ChatCircleText }> = [
     { value: "new", label: "A new chat each time", hint: "Each run starts fresh in its own chat.", icon: ChatCircleText },

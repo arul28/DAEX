@@ -42,6 +42,7 @@ import {
   type CtoProofBroker,
 } from "../../cto/ctoProofShare";
 import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
+import { CHAT_WAIT_EVENTS, type EventWaitApi } from "../../../../shared/chatEventWait";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
 import { z, type ZodType } from "zod";
 import { getModelById, resolveModelDescriptor, resolveChatProviderForDescriptor } from "../../../../shared/modelRegistry";
@@ -274,6 +275,7 @@ export interface CtoOperatorToolDeps {
   listChats: (laneId?: string, options?: { includeIdentity?: boolean; includeAutomation?: boolean; includeArchived?: boolean }) => Promise<AgentChatSessionSummary[]>;
   getChatStatus: (sessionId: string) => Promise<AgentChatSessionSummary | null>;
   /** Durable wait: wake this thread when other chats reach a state. */
+  eventWaitService?: EventWaitApi;
   armChatWait?: (args: ArmChatWaitArgs) => Promise<ChatWaiter>;
   getChatTranscript: (args: {
     sessionId: string;
@@ -2396,9 +2398,45 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     },
   }));
 
+  defineLazyTool(tools, "waitForEvent", () => core({
+    description: "Wake this chat once on a connected GitHub or Linear event or a new private webhook URL. "
+      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. Returns immediately. "
+      + "End the turn. No cron, repeated checks or saved automation needed. A webhook URL is private and accepts one unsigned callback.",
+    inputSchema: z.object({
+      event: z.enum(CHAT_WAIT_EVENTS as [string, ...string[]]),
+      numbers: z.array(z.number().int().positive()).min(1).max(10).optional().describe("GitHub PR or issue numbers in this project."),
+      match: z.enum(["any", "all"]).optional().describe("Default all."),
+      issue: z.string().optional().describe("Linear issue ID or identifier."),
+      state: z.string().optional().describe("New Linear status."),
+      targetBranch: z.string().optional(),
+      title: z.string().optional(),
+      prompt: z.string().optional().describe("What to do on waking."),
+      timeoutSeconds: z.number().int().min(1).max(604800).optional(),
+    }),
+    execute: async (args) => deps.eventWaitService
+      ? attempt(() => deps.eventWaitService!.createEventWait({ ...args, sessionId: deps.currentSessionId }))
+      : unavailable("Event waits"),
+  }));
+
+  defineLazyTool(tools, "listEventWaits", () => core({
+    description: "Inspect this chat's active one-time event waits and partial matches.",
+    inputSchema: z.object({}),
+    execute: async () => deps.eventWaitService
+      ? attempt(() => deps.eventWaitService!.listEventWaits({ sessionId: deps.currentSessionId }))
+      : unavailable("Event waits"),
+  }));
+
+  defineLazyTool(tools, "cancelEventWait", () => core({
+    description: "Cancel this chat's one-time event wait by id. Existing schedules and saved rules are unaffected.",
+    inputSchema: z.object({ id: z.string().min(1) }),
+    execute: async ({ id }) => deps.eventWaitService
+      ? attempt(() => deps.eventWaitService!.cancelEventWait({ sessionId: deps.currentSessionId, id }))
+      : unavailable("Event waits"),
+  }));
+
   defineLazyTool(tools, "watchPullRequest", () => core({
     description:
-      "Have DAEX wake a chat whenever its pull request changes: a check fails, the checks pass, someone comments "
+      "For merge-only waits use waitForEvent with github.pr_merged. Have DAEX wake a chat whenever its pull request changes: a check fails, the checks pass, someone comments "
       + "or reviews, the branch starts conflicting, or the PR merges or closes. 'ship' adds standing instructions to "
       + "take the PR all the way to merged (fix CI and review findings in one push, rebase only on a real conflict, "
       + "merge when green) and waits until CI and the review bots have finished before waking. 'off' stops it. "
@@ -5248,7 +5286,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "scheduleWork", () => scheduling({
     description:
-      "Schedule durable work on a chat: a one-shot wakeup (delaySeconds or runAt) or a recurring five-field cron in the "
+      "For GitHub, Linear or webhook events use waitForEvent. Schedule durable work on a chat: a one-shot wakeup (delaySeconds or runAt) or a recurring five-field cron in the "
       + "person's time zone (the one in your context). Survives restarts. Pass exactly one of cron, runAt, or delaySeconds. "
       + "A cron can take a check: a shell command DAEX runs in the project folder before each fire. The chat wakes only "
       + "when the check's stdout differs from its last run, or the first time it fails (non-zero exit); a failing check "

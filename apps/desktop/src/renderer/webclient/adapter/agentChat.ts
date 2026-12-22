@@ -187,7 +187,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   function callRequired<T>(
     action: string,
     args: unknown,
-    capability: "Scheduled work" | "Chat history" | "Chat" | "Usage limit" | "Usage",
+    capability: "Event waits" | "Scheduled work" | "Chat history" | "Chat" | "Usage limit" | "Usage",
     idempotent: boolean,
   ): Promise<T> {
     if (!idempotent) return commands.call<T>(action, asRecord(args), mutation);
@@ -706,6 +706,18 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         "chat.regenerateSessionMetadata",
         args,
       );
+    },
+    createEventWait: async (args: unknown, pin?: RuntimePinArg) => {
+      guardPin("createEventWait", pin);
+      return await callRequired<Awaited<ReturnType<import("../../../shared/chatEventWait").EventWaitApi["createEventWait"]>>>("chat.createEventWait", args, "Event waits", false);
+    },
+    listEventWaits: async (args: unknown, pin?: RuntimePinArg) => {
+      guardPin("listEventWaits", pin);
+      return await callRequired<Awaited<ReturnType<import("../../../shared/chatEventWait").EventWaitApi["listEventWaits"]>>>("chat.listEventWaits", args, "Event waits", false);
+    },
+    cancelEventWait: async (args: unknown, pin?: RuntimePinArg) => {
+      guardPin("cancelEventWait", pin);
+      return await callRequired<Awaited<ReturnType<import("../../../shared/chatEventWait").EventWaitApi["cancelEventWait"]>>>("chat.cancelEventWait", args, "Event waits", false);
     },
     createScheduledWork: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("createScheduledWork", pin);

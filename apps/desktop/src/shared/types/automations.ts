@@ -292,6 +292,7 @@ export type AutomationsEventPayload = {
     | "runs-updated"
     | "webhook-status-updated"
     | "ingress-updated"
+    | "event-waits-updated"
     | "webhook-deliveries-updated";
   automationId?: string;
   /** Set on `webhook-deliveries-updated`: the webhook URL whose log changed. */

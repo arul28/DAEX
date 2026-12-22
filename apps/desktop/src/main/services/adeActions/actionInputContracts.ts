@@ -902,6 +902,21 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { sessionId: string }",
       example: "daex chat ask --clear",
     },
+    createEventWait: {
+      description: "Wake this chat once on a connected GitHub, Linear or private webhook event. Returns immediately. Use for merge-only waits without cron or saved rules.",
+      input: "object { sessionId?: string, event: string, numbers?: number[], match?: all | any, targetBranch?: string, issue?: string, state?: string, prompt?: string, timeoutSeconds?: number }",
+      example: "daex prs watch 12,13 --on merge --base main",
+    },
+    listEventWaits: {
+      description: "Inspect active one-time event waits and partial matches.",
+      input: "object { sessionId?: string, includeHistory?: boolean }",
+      example: "daex chat event-waits",
+    },
+    cancelEventWait: {
+      description: "Cancel a pending event wait by id.",
+      input: "object { sessionId?: string, id: string }",
+      example: "daex chat event-waits --cancel <id>",
+    },
     createScheduledWork: {
       description: "Create durable scheduled work for an eligible chat or tracked provider CLI session. Use delaySeconds or runAt for one-shot wakeups; five-field cron uses the DAEX brain machine's local timezone.",
       input: "object { sessionId?: string, prompt: string, exactly one of cron?: string | runAt?: ISO 8601 string with offset/Z | delaySeconds?: positive integer, recurring?: boolean, reason?: string }",

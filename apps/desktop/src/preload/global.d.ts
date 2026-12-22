@@ -3433,6 +3433,9 @@ declare global {
           args: AgentChatRegenerateSessionMetadataArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatRegenerateSessionMetadataResult>;
+        createEventWait: (args: Parameters<import("../shared/chatEventWait").EventWaitApi["createEventWait"]>[0], pin: OpenProjectBinding) => Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["createEventWait"]>>>;
+        listEventWaits: (args: Parameters<import("../shared/chatEventWait").EventWaitApi["listEventWaits"]>[0], pin: OpenProjectBinding) => Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["listEventWaits"]>>>;
+        cancelEventWait: (args: Parameters<import("../shared/chatEventWait").EventWaitApi["cancelEventWait"]>[0], pin: OpenProjectBinding) => Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["cancelEventWait"]>>>;
         createScheduledWork: (
           args: AgentChatCreateScheduledWorkArgs,
           pin: OpenProjectBinding,

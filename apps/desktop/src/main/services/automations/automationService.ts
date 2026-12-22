@@ -103,6 +103,7 @@ import type { createProjectConfigService } from "../config/projectConfigService"
 import type { createConflictService } from "../conflicts/conflictService";
 import { watchTree, type TreeWatcher } from "../shared/treeWatcher";
 import type { createTestService } from "../tests/testService";
+import { createChatEventWaitRegistry } from "../chat/chatEventWaitRegistry";
 import type { createAgentChatService } from "../chat/agentChatService";
 import type { createBudgetCapService } from "../usage/budgetCapService";
 import type { BudgetCapProvider } from "../../../shared/types/usage";
@@ -2488,6 +2489,18 @@ export function createAutomationService({
       },
     };
   };
+
+  const eventWaits = createChatEventWaitRegistry({
+    db, projectId, logger,
+    changed: (sessionId) => {
+      emit({ type: "event-waits-updated" });
+      agentChatServiceRef?.notifyEventWaitChange?.(sessionId);
+    },
+    deliver: (wait, recovering) => {
+      if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
+      return agentChatServiceRef.deliverEventWait(wait, recovering);
+    },
+  });
 
   const getIngressSetupError = (rule: Pick<AutomationRule, "name" | "triggers" | "trigger">): string | null => {
     const delivery = computeDeliveryStatuses();
@@ -6555,6 +6568,7 @@ export function createAutomationService({
   let laneCreatedPausedUntil = 0;
 
   return {
+    eventWaits,
     syncFromConfig,
 
     bindRuntime(args: {
@@ -6654,7 +6668,7 @@ export function createAutomationService({
     },
 
     hasEnabledLinearRules(): boolean {
-      return enabledTriggerFamilies().linear;
+      return enabledTriggerFamilies().linear || eventWaits.has("linear");
     },
 
     hasEnabledCursorCloudRules(): boolean {
@@ -7472,6 +7486,7 @@ export function createAutomationService({
 
     dispose() {
       disposed = true;
+      eventWaits.dispose();
       if (startupRetentionPruneTimer) {
         clearTimeout(startupRetentionPruneTimer);
         startupRetentionPruneTimer = null;
