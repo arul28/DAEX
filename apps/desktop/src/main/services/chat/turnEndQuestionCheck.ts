@@ -18,6 +18,7 @@ import {
   TURN_END_ASK_SYSTEM_PROMPT,
   turnEndQuestionText,
 } from "./turnEndAsk";
+import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 
 /** How long the cheap model gets to break a tie before ADE gives up quietly. */
 const TIEBREAK_TIMEOUT_MS = 8_000;
@@ -207,7 +208,7 @@ export function createTurnEndQuestionCheck(deps: TurnEndQuestionCheckDeps): Turn
     try {
       // A fresh scratch directory: the classifier must see no repo, no
       // CLAUDE.md or AGENTS.md, no hooks.
-      cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ade-turn-end-ask-"));
+      cwd = fs.mkdtempSync(path.join(os.tmpdir(), HELPER_RUN_FOLDERS.turnEndAsk));
       const result = await deps.runPrompt({
         sessionId,
         cwd,

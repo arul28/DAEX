@@ -514,9 +514,14 @@ clean` deletes old ones and `compact` shrinks idle ones.
 
 The importer lists conversations as "Antigravity" by recorded workspace (none →
 only in an unscoped import). It skips subagents and conversations a DAEX chat
-opened (DAEX system prompt, or a live chat's `acpSessionId`). CLI continue runs
+opened (DAEX system prompt, or a live chat's `acpSessionId`). agy writes its
+index late, so the importer orders by each conversation file's own time and does
+not trust the index's step count. CLI continue runs
 `agy --conversation <id>`; agy has no fork, so no CLI copy. Chat copy replays
-into a new DAEX chat; chat continue is off, as for other ACP providers.
+into a new DAEX chat. Chat continue opens the same conversation with ACP
+`session/resume` (checked with a conversation from agy 1.6.2 in the 1.5.32 pin).
+The model and thinking level come from the last `gen_metadata` row: field 3.28
+is the full id, such as `gemini-4-neon-high`.
 
 ## Terminals
 

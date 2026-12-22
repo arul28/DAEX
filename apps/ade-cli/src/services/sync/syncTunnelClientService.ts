@@ -219,7 +219,7 @@ type SyncTunnelClientArgs = {
   reconnectBackoffMs?: (attempt: number) => number;
   createWebSocket?: (
     url: string,
-    options?: { headers?: Record<string, string>; maxPayload?: number },
+    options?: { headers?: Record<string, string>; maxPayload?: number; perMessageDeflate?: boolean },
   ) => WebSocket;
   /** Wake signals: the control socket is checked at once when this machine resumes. */
   powerSource?: Pick<MachinePowerSource, "subscribe">;
@@ -906,7 +906,8 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
 
   const relayHttpUrl = (): string => args.configStore.getRelayUrl() || defaultRelayUrl();
   const createWebSocket = args.createWebSocket
-    ?? ((url: string, options?: { headers?: Record<string, string>; maxPayload?: number }) => new WebSocket(url, options));
+    ?? ((url: string, options?: { headers?: Record<string, string>; maxPayload?: number; perMessageDeflate?: boolean }) =>
+      new WebSocket(url, options));
   // The owner's setting for this computer, read from the identity store's
   // sibling file. Off closes the control socket and every tunnel within a
   // second (on the setting's event, or else within one lease poll), and keeps
@@ -2205,9 +2206,13 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
      * Dial the relay pipe both legs start from. Null means the open was
      * rejected here.
      */
-    const dialPipe = (options?: { maxPayload: number }): WebSocket | null => {
+    const isAppleStreamPipe = relayPipeLocalPath(message).startsWith("/apple/stream/");
+    const dialPipe = (options?: { maxPayload?: number; perMessageDeflate?: boolean }): WebSocket | null => {
       try {
-        return createWebSocket(relayPipeUrl(id, connectionId, epoch), options);
+        const merged = isAppleStreamPipe
+          ? { ...options, perMessageDeflate: false }
+          : options;
+        return createWebSocket(relayPipeUrl(id, connectionId, epoch), merged);
       } catch (error) {
         recordBridgeOpenFailure(
           error instanceof Error ? error.message : String(error),

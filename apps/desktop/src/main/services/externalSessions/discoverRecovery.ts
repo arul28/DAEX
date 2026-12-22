@@ -3,26 +3,24 @@ import path from "node:path";
 import type { ExternalSessionProvider } from "../../../shared/types/externalSessions";
 import {
   claudeProjectHomes,
-  claudeScanRecords,
   isClaudeSdkOriginTranscript,
   latestClaudeModel,
 } from "./discoverClaude";
 import { EXTERNAL_SESSION_DISCOVERERS } from "./discoverers";
 import {
   asEpochMs,
-  asRecord,
   asString,
   claudeProjectSlugForCwd,
   cleanSessionTitle,
-  countJsonlUserMessagesCheap,
+  countExternalSessionUserMessages,
   cwdIsInScope,
   firstUserTextFromRecords,
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
-  readFileWindow,
+  readBoundedJsonlFile,
+  readSmallJson,
   recentExternalSessionMessagesFromRecords,
   recordWithFile,
-  safeParseJson,
   safeReadDir,
   sessionFileCandidate,
   slugMatchesScopeRoots,
@@ -69,7 +67,7 @@ function claudeChildDirs(projectDir: string, parentSessionId: string): string[] 
 /** The name Claude Code (or the lead agent) gave a subagent, from the small file beside its transcript. */
 function claudeChildTitle(transcriptPath: string): string | null {
   const metaPath = transcriptPath.replace(/\.jsonl$/u, ".meta.json");
-  const meta = asRecord(safeParseJson(readFileWindow(metaPath, 0, CLAUDE_CHILD_META_MAX_BYTES) ?? ""));
+  const meta = readSmallJson(metaPath, CLAUDE_CHILD_META_MAX_BYTES);
   return cleanSessionTitle(asString(meta?.name)) ?? cleanSessionTitle(asString(meta?.description));
 }
 
@@ -107,31 +105,32 @@ function discoverClaudeChildren(
   for (const candidate of sortFileCandidatesByMtime(candidates, candidates.length)) {
     if (records.size >= limit) break;
     if (records.has(candidate.agentId)) continue;
-    const scan = claudeScanRecords(candidate.filePath);
-    const rows = scan.combined.map(asRecord).filter((row) => row != null);
+    const scan = readBoundedJsonlFile(candidate.filePath, candidate.size, (rows) => firstUserTextFromRecords(rows) != null);
+    if (!scan) continue;
+    const rows = scan.all ?? [...scan.head, ...scan.tail];
     const sessionIds = new Set(rows.map((row) => asString(row.sessionId)).filter(Boolean));
     if (sessionIds.size !== 1 || !sessionIds.has(parentSessionId)) continue;
     // Where the child started: a later `cd` does not change the lane it worked for.
     const cwd = rows.map((row) => normalizeProviderCwd(asString(row.cwd))).find(Boolean) ?? null;
     if (!cwdIsInScope(cwd, args.scopeRoots)) continue;
-    const model = latestClaudeModel(scan.suffix) ?? latestClaudeModel(scan.prefix);
+    const model = latestClaudeModel(scan.tail) ?? latestClaudeModel(scan.head);
     const record = recordWithFile({
       provider: "claude",
       id: claudeChildSessionId(parentSessionId, candidate.agentId),
       cwd,
       title: claudeChildTitle(candidate.filePath),
-      preview: firstUserTextFromRecords(scan.prefix),
-      messages: recentExternalSessionMessagesFromRecords(scan.suffix),
+      preview: firstUserTextFromRecords(scan.head),
+      messages: recentExternalSessionMessagesFromRecords(scan.tail),
       createdAt: rows.map((row) => asEpochMs(row.timestamp)).find((at) => at != null) ?? null,
-      messageCount: countJsonlUserMessagesCheap(candidate.filePath, "claude"),
+      messageCount: scan.all ? countExternalSessionUserMessages(scan.all, "claude") : null,
       launch: model ? { model } : null,
       filePath: candidate.filePath,
       sourceMtimeMs: candidate.mtimeMs,
+      sizeBytes: candidate.size,
+      configHome: candidate.configHome,
     });
-    record.sizeBytes = candidate.size;
-    record.configHome = candidate.configHome;
     record.recoveryOrigin = {
-      startedBy: isClaudeSdkOriginTranscript(scan.prefix) ? "sdk" : "unknown",
+      startedBy: isClaudeSdkOriginTranscript(scan.head) ? "sdk" : "unknown",
       parentSessionId,
     };
     records.set(candidate.agentId, record);

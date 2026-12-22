@@ -38,6 +38,7 @@ import type {
   SessionActivityValue,
   LaneType,
 } from "../../../shared/types";
+import { isAgentChatDroidPermissionMode } from "../../../shared/types/chat";
 import { normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
   createSessionWorkGroupId,
@@ -344,6 +345,9 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
       ...(codexApprovalPolicy ? { codexApprovalPolicy: codexApprovalPolicy as TerminalResumeMetadata["launch"]["codexApprovalPolicy"] } : {}),
       ...(codexSandbox ? { codexSandbox: codexSandbox as TerminalResumeMetadata["launch"]["codexSandbox"] } : {}),
       ...(codexConfigSource ? { codexConfigSource: codexConfigSource as TerminalResumeMetadata["launch"]["codexConfigSource"] } : {}),
+      ...(isAgentChatDroidPermissionMode(launchRecord.droidPermissionCeiling)
+        ? { droidPermissionCeiling: launchRecord.droidPermissionCeiling }
+        : {}),
       ...(instanceId ? { instanceId } : {}),
       ...(presetId ? { presetId } : {}),
       ...(credentialId ? { credentialId } : {}),

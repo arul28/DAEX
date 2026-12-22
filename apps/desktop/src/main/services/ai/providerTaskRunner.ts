@@ -21,6 +21,7 @@ import { resolveCopilotSdkRuntime } from "./acpExecutables";
 import { getApiKey } from "./apiKeyStore";
 import { parseStructuredOutput } from "./utils";
 import { runOpenCodeTextPrompt } from "../opencode/openCodeSession";
+import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { assertCursorSdkSupportedOnThisPlatform } from "./cursorSdkLoader";
@@ -315,7 +316,7 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
 let backgroundUtilityDirPath: string | null = null;
 function backgroundUtilityDir(): string {
   if (backgroundUtilityDirPath && fs.existsSync(backgroundUtilityDirPath)) return backgroundUtilityDirPath;
-  backgroundUtilityDirPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-helper-"));
+  backgroundUtilityDirPath = fs.mkdtempSync(path.join(os.tmpdir(), HELPER_RUN_FOLDERS.codexHelper));
   return backgroundUtilityDirPath;
 }
 

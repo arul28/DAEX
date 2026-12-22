@@ -46,6 +46,8 @@ const HEAVY_READ_ACTIONS: ReadonlySet<string> = new Set([
   "projects.listMyGitHubRepos",
   "ai.getStatus",
   "work_tools.scanListeningProcesses",
+  "external-sessions.list",
+  "external-sessions.getDetail",
 ]);
 
 /** Classifies a runtime action read into `light` (8 s / 15 s slow) or `heavy` (25 s). */

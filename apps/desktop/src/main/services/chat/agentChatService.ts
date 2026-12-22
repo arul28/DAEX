@@ -101,6 +101,7 @@ import {
   isExternalSessionProvider,
   type ExternalSessionHistoryLoss,
 } from "../../../shared/types/externalSessions";
+import { PROVIDER_IMPORT_RULES } from "../../../shared/externalSessionPolicy";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -1469,6 +1470,7 @@ import {
   getLocalProviderDefaultEndpoint,
   isLocalProviderFamily,
   createDynamicAcpModelDescriptor,
+  acpRegistryIdFor,
   listAcpModelDescriptorsForProvider,
   hasLiveAcpModelCatalog,
   listModelDescriptorsForProvider,
@@ -68172,14 +68174,8 @@ export function createAgentChatService(args: {
         ...(context.model ? { sourceModel: context.model } : {}),
       }, undefined, { forceReplay: cliTargetLaneChanged, differentLane: cliTargetLaneChanged, preserveSourceTimestamps: false });
       if (row.workGroup) sessionService.setWorkGroup(imported.chatSessionId, row.workGroup);
-      // The import creates the chat with the project's defaults. An agent may
-      // not start a chat with more access than its own, so cap it before
-      // anything (the handoff note) runs in it, as chat creation does.
-      const ceiling = resolvePermissionCeiling({ actor: args.runtimeActor ?? null });
-      if (ceiling) {
-        const clamp = permissionCeilingClamp(ensureManagedSession(imported.chatSessionId).session, ceiling);
-        if (clamp) await updateSession({ sessionId: imported.chatSessionId, ...clamp.patch });
-      }
+      // Before anything (the handoff note) runs in it.
+      await capImportedChatAccess(imported.chatSessionId, resolvePermissionCeiling({ actor: args.runtimeActor ?? null }));
       if (handoffNote) {
         await sendMessage({ sessionId: imported.chatSessionId, text: handoffNote, displayText: handoffNote }, { awaitDispatch: true });
       }
@@ -72885,25 +72881,25 @@ export function createAgentChatService(args: {
     EXTERNAL_SESSION_PROVIDER_LABELS[provider] ?? provider;
 
   /**
-   * Providers whose own session an ADE chat continues in place, by seeding the
-   * provider pointer the chat already restores from after a restart. Each one
-   * is here because its runtime opens that pointer from the store the CLI
-   * writes: Droid's SDK `resumeSession` (`droid.load_session`, same binary and
+   * Whether an ADE chat continues this provider's own session in place, by
+   * seeding the provider pointer the chat already restores from after a
+   * restart. The rule table says so where the chat's runtime opens that pointer
+   * from the store the CLI writes: Droid's SDK `resumeSession` (`droid.load_session`, same binary and
    * `~/.factory/sessions`), OpenCode's `session.get` on the user-env server
    * (same data dir as the CLI), Pi's `SessionManager.list(cwd)` over the one
    * store chat and CLI share. Copilot's SDK `resumeSession` opens a
    * CLI-created session from the same `~/.copilot/session-state` (verified
    * live on runtime 1.0.98, 2026-10-18); the events it returns are not
-   * replayed, since ADE already holds the transcript. Qwen, Kimi and Grok are
-   * left out until the same is shown for them.
+   * replayed, since ADE already holds the transcript. Qwen, Kimi, Grok and
+   * Antigravity open a CLI session with ACP `session/resume` under the same id
+   * and with its history (checked 2026-12-22 on DAEX's pinned copies: a session
+   * from qwen 0.22.3 in 0.29.10, kimi 2.5.3 in 2.10.0, agy 1.6.2 in 1.5.32, and
+   * grok 1.0.116; Grok and agy also from their full-screen mode). Cursor is
+   * out: the SDK's agent store holds no `cursor-agent` chat.
    */
-  const NATIVE_CHAT_CONTINUE_PROVIDERS: ReadonlySet<AgentChatImportProvider> = new Set<AgentChatImportProvider>([
-    "droid",
-    "opencode",
-    "pi",
-    "muse",
-    "copilot",
-  ]);
+  const continuesNativeSession = (provider: AgentChatImportProvider): boolean =>
+    // Claude and Codex have import paths of their own; nothing here seeds their pointer.
+    provider !== "claude" && provider !== "codex" && PROVIDER_IMPORT_RULES[provider].chatContinue !== "none";
 
   const importedChatTitle = (
     envelopes: AgentChatEventEnvelope[],
@@ -72936,10 +72932,6 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * A model of `provider`'s own family named by `value` (a catalog id, an
-   * alias, or the provider's native model string), or null.
-   */
-  /**
    * The source session's thinking level, when the chat keeps the source's own
    * model and that model accepts the level. A continue of a low-effort session
    * otherwise resumed on the default (medium).
@@ -72961,6 +72953,22 @@ export function createAgentChatService(args: {
     return tiers.length === 0 || tiers.includes(effort) ? effort : null;
   };
 
+  /** The launch settings an imported chat keeps from the session it comes from. */
+  const importedLaunchSettings = (
+    args: AgentChatImportExternalSessionArgs,
+    targetDescriptor: ReturnType<typeof getModelById> | null | undefined,
+  ): Pick<AgentChatCreateArgs, "reasoningEffort" | "permissionMode"> => {
+    const reasoningEffort = importedReasoningEffort(args, targetDescriptor);
+    return {
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(args.sourcePermissionMode ? { permissionMode: args.sourcePermissionMode } : {}),
+    };
+  };
+
+  /**
+   * A model of `provider`'s own family named by `value` (a catalog id, an
+   * alias, or the provider's native model string), or null.
+   */
   const resolveImportFamilyModel = (
     provider: AgentChatImportProvider,
     value: string | null | undefined,
@@ -72976,6 +72984,29 @@ export function createAgentChatService(args: {
     }
     // A name another provider also registers (Pi's `openai/gpt-5.2`).
     return findProviderModelByRecordedName(provider, trimmed) ?? null;
+  };
+
+  /**
+   * The model a continued session ran on. The provider recorded the name, so
+   * a list that misses it can be old: read the list again before giving up on
+   * the model. With no list at all, the recorded name is still what to run.
+   */
+  const resolveContinuedSessionModel = async (
+    provider: AgentChatImportProvider,
+    sourceModel: string | null | undefined,
+  ): Promise<ReturnType<typeof resolveImportFamilyModel>> => {
+    const recorded = sourceModel?.trim();
+    if (!recorded || !isAcpChatProvider(provider)) return resolveImportFamilyModel(provider, recorded);
+    const plainId = acpDialectFor(provider).modelIdFromAgent;
+    const listed = () => resolveImportFamilyModel(provider, recorded)
+      // Qwen lists `gpt-5.5(openai)` and records `gpt-5.5`.
+      ?? (plainId ? listAcpModelDescriptorsForProvider(provider).find((row) => plainId(row.providerModelId) === recorded) : undefined)
+      ?? null;
+    const row = listed();
+    if (row) return row;
+    await refreshAcpModelCatalog(provider, { logger, force: true });
+    return listed()
+      ?? (hasLiveAcpModelCatalog(provider) ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
   };
 
   /**
@@ -73231,7 +73262,7 @@ export function createAgentChatService(args: {
           : defaultClaudeModel(),
         ...(targetDescriptor ? { modelId: targetDescriptor.id } : {}),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-        ...(importedReasoningEffort(args, targetDescriptor) ? { reasoningEffort: importedReasoningEffort(args, targetDescriptor) } : {}),
+        ...importedLaunchSettings(args, targetDescriptor),
         ...(accountId ? { instanceId: accountId } : {}),
         ...importedCreateTimestampFields(importedTimestamps),
       });
@@ -73401,7 +73432,7 @@ export function createAgentChatService(args: {
           : defaultCodexModel(),
         ...(targetDescriptor ? { modelId: targetDescriptor.id } : {}),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-        ...(importedReasoningEffort(args, targetDescriptor) ? { reasoningEffort: importedReasoningEffort(args, targetDescriptor) } : {}),
+        ...importedLaunchSettings(args, targetDescriptor),
         ...(accountId ? { instanceId: accountId } : {}),
         ...importedCreateTimestampFields(preliminaryTimestamps),
       });
@@ -73850,8 +73881,8 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Continue a Droid, OpenCode, Pi, Muse or Copilot session as an ADE chat: a
-   * chat in the session's own lane whose provider pointer is the external session id, so
+   * Continue a session of a provider `continuesNativeSession` accepts as an ADE
+   * chat: a chat in the session's own lane whose provider pointer is the external session id, so
    * the first turn opens that session the same way a restart reopens one of
    * ADE's own chats. The history is written for display only — the provider
    * already holds it, so nothing is replayed into the prompt.
@@ -73867,7 +73898,7 @@ export function createAgentChatService(args: {
     const provider = args.provider;
     const label = importProviderLabel(provider);
     const externalSessionId = args.externalSessionId;
-    if (!NATIVE_CHAT_CONTINUE_PROVIDERS.has(provider)) {
+    if (!continuesNativeSession(provider)) {
       throw externalChatImportError(
         "EXTERNAL_CHAT_SESSION_INVALID_ARGS",
         `${label} sessions can't be continued as a ${BRAND.NAME} chat. Open a copy instead.`,
@@ -73892,7 +73923,7 @@ export function createAgentChatService(args: {
       );
     }
     const descriptor = requestedDescriptor
-      ?? resolveImportFamilyModel(provider, args.sourceModel)
+      ?? await resolveContinuedSessionModel(provider, args.sourceModel)
       ?? getDefaultModelDescriptor(provider)
       ?? null;
     if (!descriptor) {
@@ -73920,7 +73951,7 @@ export function createAgentChatService(args: {
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
         ...(provider === "pi" ? { piSessionId: externalSessionId } : {}),
-        ...(importedReasoningEffort(args, descriptor) ? { reasoningEffort: importedReasoningEffort(args, descriptor) } : {}),
+        ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
         ...importedCreateTimestampFields(importedTimestamps),
       });
@@ -73936,6 +73967,8 @@ export function createAgentChatService(args: {
         seedForkedProviderPointer(managed, { museSessionId: externalSessionId });
       } else if (provider === "copilot") {
         seedForkedProviderPointer(managed, { copilotSdkSessionId: externalSessionId });
+      } else if (isAcpChatProvider(provider)) {
+        seedForkedProviderPointer(managed, { acpSessionId: externalSessionId });
       }
       const events = loaded.events.map((envelope) => ({ ...envelope, sessionId: created.id }));
       applyImportedChatMetadata(managed, args, events, importedAt, "continue");
@@ -74006,7 +74039,7 @@ export function createAgentChatService(args: {
         provider: "opencode",
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
-        ...(importedReasoningEffort(args, descriptor) ? { reasoningEffort: importedReasoningEffort(args, descriptor) } : {}),
+        ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
       });
       createdSessionId = created.id;
@@ -74044,6 +74077,36 @@ export function createAgentChatService(args: {
       await dropCreated();
       throw error;
     }
+  };
+
+  /**
+   * An import opens the chat with the access of its source or the project. An
+   * agent may not start a chat with more access than its own, so this caps it,
+   * as chat creation does. The mark keeps it capped: a cloud computer gives
+   * full access to each Codex chat that a person started. True when it changed
+   * the access. A chat that cannot be capped is not left behind.
+   */
+  const capImportedChatAccess = async (sessionId: string, ceiling: PermissionLevel | null): Promise<boolean> => {
+    if (!ceiling || ceiling === "full-auto") return false;
+    const managed = ensureManagedSession(sessionId);
+    managed.session.agentLaunched = true;
+    const clamp = permissionCeilingClamp(managed.session, ceiling);
+    if (!clamp) {
+      persistChatState(managed);
+      return false;
+    }
+    try {
+      await updateSession({ sessionId, ...clamp.patch });
+      if (permissionCeilingClamp(ensureManagedSession(sessionId).session, ceiling)) {
+        throw new Error(`The imported chat could not be held to "${permissionLevelLabel(ceiling)}" access.`);
+      }
+    } catch (error) {
+      await deleteSession({ sessionId }).catch((cleanupError) => {
+        logger.warn("agent_chat.external_import_cleanup_failed", { sessionId, error: getErrorMessage(cleanupError) });
+      });
+      throw error;
+    }
+    return true;
   };
 
   /**
@@ -74108,6 +74171,7 @@ export function createAgentChatService(args: {
       sourceReasoningEffort: typeof args.sourceReasoningEffort === "string" && args.sourceReasoningEffort.trim()
         ? args.sourceReasoningEffort.trim()
         : null,
+      ...(args.sourcePermissionMode ? { sourcePermissionMode: args.sourcePermissionMode } : {}),
     };
     const importedAt = Date.now();
     const recovered = internalOptions?.recovery;
@@ -74317,6 +74381,7 @@ export function createAgentChatService(args: {
     const result = await importExternalChatSessionWithOptions(args, undefined, {
       recovery: { envelopes: withRecoveredHistoryEnd(history.events), replay: source.replay },
     });
+    await capImportedChatAccess(result.chatSessionId, args.permissionCeiling ?? null);
     if (parentSessionId) {
       try {
         // The link is made after the old turns are written, so none of them is
@@ -74343,10 +74408,14 @@ export function createAgentChatService(args: {
     };
   };
 
-  const importExternalChatSession = (
+  const importExternalChatSession = async (
     args: AgentChatImportExternalSessionArgs,
     reopen?: ImportReopenSource,
-  ): Promise<AgentChatImportExternalSessionResult> => importExternalChatSessionWithOptions(args, reopen);
+  ): Promise<AgentChatImportExternalSessionResult> => {
+    const result = await importExternalChatSessionWithOptions(args, reopen);
+    const capped = await capImportedChatAccess(result.chatSessionId, args.permissionCeiling ?? null);
+    return capped ? { ...result, chatSummary: await getSessionSummary(result.chatSessionId) ?? result.chatSummary } : result;
+  };
 
   const materializePastedTextPrompt = async <T extends {
     sessionId: string;

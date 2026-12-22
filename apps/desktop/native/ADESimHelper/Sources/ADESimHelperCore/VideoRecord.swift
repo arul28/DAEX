@@ -13,8 +13,9 @@ import Foundation
 ///
 ///     0..3   magic  0xADE1F00D
 ///     4      type   1 = config, 2 = access unit
-///     5      flags  bit 0 = keyframe
-///     6..7   reserved, zero
+///     5      flags  bit 0 = keyframe, bit 1 = in-band frame metadata present
+///     6      rotation quarter-turns clockwise (0..3) when bit 1 set, else 0
+///     7      screen / display id (0 = unknown, 1 = cover, 3 = inner) when bit 1 set, else 0
 ///     8..11  payload length
 public enum VideoRecord {
     public static let magic: UInt32 = 0xADE1_F00D
@@ -22,14 +23,24 @@ public enum VideoRecord {
     public static let typeConfig: UInt8 = 1
     public static let typeAccessUnit: UInt8 = 2
     public static let flagKeyframe: UInt8 = 1
+    public static let flagHasFrameMeta: UInt8 = 1 << 1
 
-    public static func encode(type: UInt8, payload: Data, keyframe: Bool = false) -> Data {
+    public static func encode(
+        type: UInt8,
+        payload: Data,
+        keyframe: Bool = false,
+        rotationQuarterTurns: UInt8? = nil,
+        screenID: UInt8? = nil
+    ) -> Data {
         var out = Data(capacity: headerBytes + payload.count)
         withUnsafeBytes(of: magic.bigEndian) { out.append(contentsOf: $0) }
         out.append(type)
-        out.append(keyframe ? flagKeyframe : 0)
-        out.append(0)
-        out.append(0)
+        let hasMeta = rotationQuarterTurns != nil || screenID != nil
+        var flags: UInt8 = keyframe ? flagKeyframe : 0
+        if hasMeta { flags |= flagHasFrameMeta }
+        out.append(flags)
+        out.append(hasMeta ? ((rotationQuarterTurns ?? 0) & 0x03) : 0)
+        out.append(hasMeta ? (screenID ?? 0) : 0)
         withUnsafeBytes(of: UInt32(payload.count).bigEndian) { out.append(contentsOf: $0) }
         out.append(payload)
         return out

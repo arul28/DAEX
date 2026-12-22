@@ -1,14 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
+import { hasColumn } from "../projects/readOnlySqlite";
 import {
   asEpochMs,
   asRecord,
   asString,
+  canonicalCodexRecords,
   cleanSessionTitle,
   clipExternalSessionText,
   closeExternalSessionDb,
-  countJsonlUserMessagesCheap,
+  countExternalSessionUserMessages,
+  createBatchYielder,
+  createFileRecordCache,
   cwdIsInScope,
   EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER,
   firstUserTextFromRecords,
@@ -16,10 +21,9 @@ import {
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
   openExternalSessionDb,
+  parseJsonlTextRecords,
+  readBoundedJsonlFile,
   readFileSuffix,
-  readJsonlRecords,
-  readJsonlRecordsFromSuffix,
-  canonicalCodexRecords,
   recentExternalSessionMessagesFromRecords,
   recordWithFile,
   resolveHomeDir,
@@ -27,14 +31,15 @@ import {
   safeReadDir,
   safeStat,
   sessionFileCandidate,
-  sortFileCandidatesByMtime,
   sortDiscoveryRecords,
+  sortFileCandidatesByMtime,
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
-  type ExternalSessionFileCandidate,
   type ExternalSessionDiscoveryRecord,
+  type ExternalSessionFileCandidate,
 } from "./discoveryUtils";
 import { providerConfigHomeDirs } from "./adeConfigHomes";
+import { scanJsonlBackward } from "./events/paging";
 import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexSandbox,
@@ -42,20 +47,18 @@ import type {
   TerminalResumeLaunchConfig,
 } from "../../../shared/types";
 
-const CODEX_LAUNCH_BACKWARD_SCAN_CHUNK_BYTES = 256 * 1024;
-const CODEX_LAUNCH_BACKWARD_SCAN_MAX_BYTES = 64 * 1024 * 1024;
-const CODEX_LAUNCH_BACKWARD_SCAN_MAX_LINE_BYTES = 1024 * 1024;
-const CODEX_RECENT_MESSAGES_BROWSE_BYTE_LIMIT = 64 * 1024;
-const CODEX_RECENT_MESSAGES_EXACT_BYTE_LIMIT = 128 * 1024;
-const CODEX_SESSION_META_MAX_BYTES = 64 * 1024;
+const CODEX_ZST_MAX_OUT_BYTES = 128 * 1024;
+const CODEX_ZST_MAX_IN_BYTES = 256 * 1024;
+/** Second, larger read of a compressed rollout whose first window ends before the person's first prompt. */
+const CODEX_ZST_FIRST_PROMPT_BYTES = 1024 * 1024;
 const CODEX_RECENT_SCAN_FLOOR = 1000;
 
 /** Codex's own thread store. Present since the multi-agent rewrite; absent on older installs. */
 export const CODEX_STATE_DB_BASENAME = "state_5.sqlite";
 /** Upper bound on rows pulled from `threads` in one discovery pass. */
 const CODEX_STATE_DB_ROW_CEILING = 20_000;
-/** DB text columns only ever feed a clipped preview, so read a bounded prefix of each. */
-const CODEX_STATE_DB_TEXT_MAX_CHARS = 1024;
+/** DB text columns only feed a clipped preview, but DAEX's own guidance (up to ~8 KB) can come before the prompt. */
+const CODEX_STATE_DB_TEXT_MAX_CHARS = 32 * 1024;
 
 type CodexIndexEntry = {
   id: string;
@@ -76,6 +79,18 @@ type CodexSessionMeta = {
   forkedFromId: string | null;
 };
 
+type CodexParsedRollout = {
+  meta: CodexSessionMeta | null;
+  preview: string | null;
+  createdAt: number | null;
+  title: string | null;
+  messageCount: number | null;
+  launch: TerminalResumeLaunchConfig | null;
+  messages: ReturnType<typeof recentExternalSessionMessagesFromRecords> | null;
+};
+
+const codexRolloutCache = createFileRecordCache<CodexParsedRollout>(4_000);
+
 type CodexSessionCandidate = ExternalSessionFileCandidate;
 
 /**
@@ -90,8 +105,10 @@ type CodexRecordSeed = {
   title: string | null;
   createdAt: number | null;
   updatedAt: number | null;
-  mtimeMs: number | null;
-  /** Used only when the rollout file cannot be read (compressed or dangling). */
+  mtimeMs: number;
+  size: number;
+  parsed: CodexParsedRollout | null;
+  /** Used only when the rollout file cannot be decompressed/parsed. */
   fallbackPreview: string | null;
   /** Parent threads collapsed into this fork; see `isCodexForkContinuation`. */
   lineageIds?: string[];
@@ -104,12 +121,21 @@ type CodexRecordSeed = {
  */
 type CodexClassifyContext = {
   logger: ExternalSessionDiscoveryArgs["logger"];
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"];
   warnedSources: Set<string>;
   /** ADE's own threads count too (Recently deleted reads one back by id). */
   includeAdeOwned?: boolean;
 };
 
+const codexIndexCache = createFileRecordCache<Map<string, CodexIndexEntry>>(16);
+
 function readCodexIndex(indexPath: string): Map<string, CodexIndexEntry> {
+  const stat = safeStat(indexPath);
+  if (!stat?.isFile()) return new Map();
+  const mtimeMs = Math.floor(stat.mtimeMs);
+  const hit = codexIndexCache.get(indexPath, stat.size, mtimeMs);
+  if (hit) return hit;
+
   const map = new Map<string, CodexIndexEntry>();
   const text = readFileSuffix(indexPath, 2 * 1024 * 1024);
   if (!text) return map;
@@ -127,6 +153,7 @@ function readCodexIndex(indexPath: string): Map<string, CodexIndexEntry> {
       updatedAt: asEpochMs(record.updated_at) ?? asEpochMs(record.updatedAt) ?? null,
     });
   }
+  codexIndexCache.set(indexPath, stat.size, mtimeMs, map);
   return map;
 }
 
@@ -138,55 +165,154 @@ function titleFromCodexPayload(payload: Record<string, unknown>, indexed: CodexI
     ?? null;
 }
 
-function readCodexSessionMeta(
-  filePath: string,
-  scratch = Buffer.allocUnsafe(CODEX_SESSION_META_MAX_BYTES),
-): CodexSessionMeta | null {
-  let fd: number | null = null;
-  let bytesRead = 0;
-  try {
-    fd = fs.openSync(filePath, "r");
-    bytesRead = fs.readSync(fd, scratch, 0, scratch.length, 0);
-  } catch {
-    return null;
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // best effort close
-      }
-    }
-  }
-  if (bytesRead <= 0) return null;
-  let lineStart = 0;
-  while (lineStart < bytesRead && (scratch[lineStart] === 0x0a || scratch[lineStart] === 0x0d)) {
-    lineStart += 1;
-  }
-  if (lineStart >= bytesRead) return null;
-  const newline = scratch.subarray(lineStart, bytesRead).indexOf(0x0a);
-  const lineEnd = newline >= 0 ? lineStart + newline : bytesRead;
-  // Only line 1 is trusted: a fork replays the parent transcript verbatim, so a
-  // forked rollout carries the parent's `session_meta` again further down.
-  const first = asRecord(safeParseJson(scratch.subarray(lineStart, lineEnd).toString("utf8")));
-  const payload = asRecord(first?.payload);
-  const type = asString(first?.type);
-  if (type !== "session_meta" || !payload || !first) return null;
+function parseCodexSessionMetaFromRecord(first: unknown): CodexSessionMeta | null {
+  const record = asRecord(first);
+  const payload = asRecord(record?.payload);
+  const type = asString(record?.type);
+  if (type !== "session_meta" || !payload || !record) return null;
   const id = asString(payload.id) ?? asString(payload.session_id) ?? asString(payload.sessionId);
   if (!id) return null;
   return {
     id,
-    // The rollout's own `session_meta.cwd` is normally the clean spelling, but
-    // it comes from the same CLI that writes `\\?\` into the state DB — strip
-    // on both paths so the fallback file scan cannot reintroduce the prefix.
     cwd: normalizeProviderCwd(asString(payload.cwd)),
-    createdAt: asEpochMs(payload.timestamp) ?? asEpochMs(first.timestamp),
+    createdAt: asEpochMs(payload.timestamp) ?? asEpochMs(record.timestamp),
     title: titleFromCodexPayload(payload, undefined),
     source: payload.source,
     originator: asString(payload.originator),
     agentRole: asString(payload.agent_role) ?? asString(payload.agentRole),
     forkedFromId: asString(payload.forked_from_id) ?? asString(payload.forkedFromId),
   };
+}
+
+/**
+ * Bounded streaming prefix decompression for `.jsonl.zst` rollouts.
+ * Stops as soon as `maxOutBytes` are produced so a 50 MB compressed rollout
+ * yields its `session_meta`, first prompt, and initial `turn_context` in <1 ms
+ * without decompressing the entire archive or blocking the event loop.
+ */
+function readZstdPrefix(
+  filePath: string,
+  fileSize: number,
+  maxOutBytes = CODEX_ZST_MAX_OUT_BYTES,
+  maxInBytes = CODEX_ZST_MAX_IN_BYTES,
+): Promise<{ text: string; coveredWholeFile: boolean } | null> {
+  if (typeof zlib.createZstdDecompress !== "function") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let outLen = 0;
+    let truncated = false;
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      if (!ok && outLen === 0) {
+        resolve(null);
+        return;
+      }
+      const combined = outLen > 0 ? Buffer.concat(chunks, outLen) : Buffer.alloc(0);
+      const sliced = combined.length > maxOutBytes ? combined.subarray(0, maxOutBytes) : combined;
+      resolve({
+        text: sliced.toString("utf8"),
+        coveredWholeFile: ok && !truncated && fileSize <= maxInBytes,
+      });
+    };
+    const dec = zlib.createZstdDecompress();
+    const rs = fs.createReadStream(filePath, {
+      start: 0,
+      end: Math.max(0, Math.min(fileSize, maxInBytes) - 1),
+      highWaterMark: 16 * 1024,
+    });
+    dec.on("data", (chunk: Buffer) => {
+      if (done) return;
+      chunks.push(chunk);
+      outLen += chunk.length;
+      if (outLen >= maxOutBytes) {
+        truncated = true;
+        rs.destroy();
+        dec.destroy();
+        finish(true);
+      }
+    });
+    dec.on("end", () => finish(true));
+    dec.on("error", () => {
+      rs.destroy();
+      finish(false);
+    });
+    rs.on("error", () => {
+      dec.destroy();
+      finish(false);
+    });
+    rs.pipe(dec);
+  });
+}
+
+function buildParsedRollout(
+  head: unknown[],
+  tail: unknown[],
+  all: unknown[] | null,
+  includeTailMessages: boolean,
+): CodexParsedRollout {
+  // Only line 1 is trusted: a fork replays the parent transcript verbatim, so a
+  // forked rollout carries the parent's `session_meta` again further down.
+  const meta = parseCodexSessionMetaFromRecord(head[0]);
+  const first = asRecord(head[0]);
+  const payload = asRecord(first?.payload);
+  return {
+    meta,
+    preview: firstCodexUserText(head),
+    createdAt: meta?.createdAt ?? asEpochMs(payload?.timestamp) ?? asEpochMs(first?.timestamp),
+    title: meta?.title ?? titleFromCodexPayload(payload ?? {}, undefined),
+    messageCount: all ? countExternalSessionUserMessages(all, "codex") : null,
+    launch: codexLaunchFromRecords(head),
+    messages: includeTailMessages
+      ? recentExternalSessionMessagesFromRecords(canonicalCodexRecords(tail))
+      : null,
+  };
+}
+
+/**
+ * Reads and caches a Codex rollout (`.jsonl` or `.jsonl.zst`) with bounded I/O.
+ * Plain files <= 128 KiB are read whole once; larger files read 64 KiB head +
+ * 64 KiB tail; `.jsonl.zst` files stream at most 128 KiB decompressed.
+ */
+async function readCodexRolloutCached(
+  filePath: string,
+  size: number,
+  mtimeMs: number,
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): Promise<CodexParsedRollout | null> {
+  const hit = codexRolloutCache.get(filePath, size, mtimeMs);
+  if (hit) return hit;
+
+  if (scanStats) scanStats.filesRead += 1;
+  let parsed: CodexParsedRollout | null = null;
+  if (filePath.endsWith(".jsonl.zst")) {
+    const read = async (maxOutBytes?: number, maxInBytes?: number) => {
+      const decompressed = await readZstdPrefix(filePath, size, maxOutBytes, maxInBytes);
+      if (!decompressed) return null;
+      const records = parseJsonlTextRecords(decompressed.text);
+      const whole = decompressed.coveredWholeFile;
+      return { whole, rollout: buildParsedRollout(records, records, whole ? records : null, whole) };
+    };
+    let result = await read();
+    if (!result) {
+      if (scanStats) scanStats.unreadable += 1;
+      return null;
+    }
+    if (!result.rollout.preview && !result.whole) {
+      result = await read(CODEX_ZST_FIRST_PROMPT_BYTES, CODEX_ZST_FIRST_PROMPT_BYTES) ?? result;
+    }
+    parsed = result.rollout;
+  } else {
+    const bounded = readBoundedJsonlFile(filePath, size, (rows) => firstCodexUserText(rows) != null);
+    if (!bounded) {
+      if (scanStats) scanStats.unreadable += 1;
+      return null;
+    }
+    parsed = buildParsedRollout(bounded.head, bounded.tail, bounded.all, true);
+  }
+  codexRolloutCache.set(filePath, size, mtimeMs, parsed);
+  return parsed;
 }
 
 function sortedChildDirs(dir: string, pattern: RegExp): string[] {
@@ -278,11 +404,6 @@ export function codexHomeDir(args: Pick<ExternalSessionDiscoveryArgs, "homeDir" 
 /**
  * Every Codex config directory ADE can be holding rollouts in, with the launch
  * identity that writes to each. See `providerConfigHomeDirs`.
- *
- * Same reasoning as Claude: ADE runs its own codex under a per-account home
- * (`CODEX_HOME` pointing at `<adeHome>/provider-homes/codex/<instance>`), and a
- * preset or stored API key gets its own home. A session started in an ADE
- * terminal lives there, not under `~/.codex`.
  */
 export function codexConfigHomeDirs(args: ExternalSessionDiscoveryArgs = {}): ExternalSessionConfigHome[] {
   return providerConfigHomeDirs("codex", codexHomeDir(args), args);
@@ -291,8 +412,7 @@ export function codexConfigHomeDirs(args: ExternalSessionDiscoveryArgs = {}): Ex
 /**
  * The homes worth scanning for rollouts. A home with neither a rollout tree nor
  * its own thread store never wrote one (this keeps a Claude preset home, which
- * has `projects/` instead, out of the scan). The store alone counts: its rows
- * can be listed from DB text when the rollout file is gone.
+ * has `projects/` instead, out of the scan).
  */
 function codexTranscriptHomes(args: ExternalSessionDiscoveryArgs): ExternalSessionConfigHome[] {
   return codexConfigHomeDirs(args).filter((home) => (
@@ -314,6 +434,28 @@ function structuredCodexSource(rawSource: unknown): boolean {
 }
 
 /**
+ * What an import list leaves out: runs without a person at a terminal, and the
+ * threads DAEX's own chats and helpers start. The state DB filters on the same
+ * lists in SQL, so its row ceiling counts sessions that can be listed.
+ */
+const CODEX_HIDDEN_SOURCES = ["exec", "vscode"];
+const CODEX_HIDDEN_ORIGINATORS = ["ade", "ade_desktop", "codex desktop", "codex_exec"];
+const CODEX_HIDDEN_ORIGINATOR_PREFIXES = ["codex_sdk", "ade-title"];
+
+const sqlList = (values: readonly string[]): string => values.map((value) => `'${value}'`).join(", ");
+
+const CODEX_IMPORTABLE_SOURCE_SQL = `COALESCE(t.agent_role, '') = ''
+       AND (t.source IS NULL
+            OR (lower(t.source) NOT IN (${sqlList(CODEX_HIDDEN_SOURCES)})
+                AND substr(t.source, 1, 1) NOT IN ('{', '[')))`;
+
+const CODEX_IMPORTABLE_ORIGINATOR_SQL = `(t.originator IS NULL
+            OR (lower(t.originator) NOT IN (${sqlList(CODEX_HIDDEN_ORIGINATORS)})
+                ${CODEX_HIDDEN_ORIGINATOR_PREFIXES
+                  .map((prefix) => `AND substr(lower(t.originator), 1, ${prefix.length}) <> '${prefix}'`)
+                  .join(" ")}))`;
+
+/**
  * External import is for interactive CLI/user-shell rollouts. Known
  * non-interactive entrypoints are dropped; an unrecognized *string* source is
  * listed anyway, because a new Codex entrypoint silently disappearing from the
@@ -324,7 +466,7 @@ function isImportableCodexSource(rawSource: unknown, ctx: CodexClassifyContext):
   if (structuredCodexSource(rawSource)) return false;
   const source = asString(rawSource)?.toLowerCase();
   if (!source) return true;
-  if (source === "exec" || source === "vscode") return false;
+  if (CODEX_HIDDEN_SOURCES.includes(source)) return false;
   if (source === "cli" || source === "user_shell") return true;
   if (!ctx.warnedSources.has(source)) {
     ctx.warnedSources.add(source);
@@ -336,14 +478,8 @@ function isImportableCodexSource(rawSource: unknown, ctx: CodexClassifyContext):
 function isImportableCodexOriginator(originator: string | null): boolean {
   if (!originator) return true;
   const value = originator.toLowerCase();
-  return !(
-    value === "ade"
-    || value === "ade_desktop"
-    || value === "codex desktop"
-    || value === "codex_exec"
-    || value.startsWith("codex_sdk")
-    || value.startsWith("ade-title")
-  );
+  return !CODEX_HIDDEN_ORIGINATORS.includes(value)
+    && !CODEX_HIDDEN_ORIGINATOR_PREFIXES.some((prefix) => value.startsWith(prefix));
 }
 
 function isImportableCodexSession(meta: CodexSessionMeta, ctx: CodexClassifyContext): boolean {
@@ -357,15 +493,6 @@ function firstCodexUserText(records: unknown[]): string | null {
   return canonical.length
     ? firstUserTextFromRecords(canonical)
     : firstUserTextFromRecords(records);
-}
-
-function recentCodexRecords(filePath: string, exactLookup: boolean): unknown[] {
-  return readJsonlRecordsFromSuffix(
-    filePath,
-    exactLookup
-      ? CODEX_RECENT_MESSAGES_EXACT_BYTE_LIMIT
-      : CODEX_RECENT_MESSAGES_BROWSE_BYTE_LIMIT,
-  );
 }
 
 function codexApprovalPolicy(payload: Record<string, unknown>): AgentChatCodexApprovalPolicy | null {
@@ -442,87 +569,36 @@ async function latestCodexLaunchFromFile(
   filePath: string,
   logger: ExternalSessionDiscoveryArgs["logger"],
 ): Promise<TerminalResumeLaunchConfig | null> {
-  let handle: fs.promises.FileHandle | null = null;
   let launch: TerminalResumeLaunchConfig | null = null;
-  try {
-    handle = await fs.promises.open(filePath, "r");
-    const stat = await handle.stat();
-    let position = stat.size;
-    let bytesScanned = 0;
-    let partialLeadingLine = Buffer.alloc(0);
-    while (position > 0 && bytesScanned < CODEX_LAUNCH_BACKWARD_SCAN_MAX_BYTES) {
-      const bytesToRead = Math.min(
-        CODEX_LAUNCH_BACKWARD_SCAN_CHUNK_BYTES,
-        position,
-        CODEX_LAUNCH_BACKWARD_SCAN_MAX_BYTES - bytesScanned,
+  const scan = await scanJsonlBackward(filePath, {
+    markers: ["turn_context"],
+    visit: (record) => {
+      const older = codexLaunchFromRecords([record]);
+      if (older) launch = { ...older, ...(launch ?? {}) };
+      return Boolean(
+        launch?.model?.trim()
+        && launch.reasoningEffort?.trim()
+        && launch.codexApprovalPolicy
+        && launch.codexSandbox,
       );
-      const start = position - bytesToRead;
-      const chunk = Buffer.allocUnsafe(bytesToRead);
-      const { bytesRead } = await handle.read(chunk, 0, bytesToRead, start);
-      if (bytesRead <= 0) break;
-      const combined = Buffer.concat([chunk.subarray(0, bytesRead), partialLeadingLine]);
-      let completeStart = 0;
-      if (start > 0) {
-        const firstNewline = combined.indexOf(0x0a);
-        if (firstNewline < 0) {
-          // turn_context rows are tiny. Do not repeatedly concatenate an
-          // unbounded tool-output row while walking backwards through a large
-          // rollout; once its fragment exceeds this cap, discard that row and
-          // keep searching for the preceding newline/context.
-          partialLeadingLine = combined.length <= CODEX_LAUNCH_BACKWARD_SCAN_MAX_LINE_BYTES
-            ? combined
-            : Buffer.alloc(0);
-          position = start;
-          bytesScanned += bytesRead;
-          continue;
-        }
-        partialLeadingLine = Buffer.from(combined.subarray(0, firstNewline));
-        completeStart = firstNewline + 1;
-      } else {
-        partialLeadingLine = Buffer.alloc(0);
-      }
-      const lines = combined.subarray(completeStart).toString("utf8").split(/\r?\n/u);
-      for (let index = lines.length - 1; index >= 0; index -= 1) {
-        const line = lines[index];
-        if (!line?.includes("turn_context")) continue;
-        const record = safeParseJson(line);
-        const olderLaunch = record ? codexLaunchFromRecords([record]) : null;
-        if (!olderLaunch) continue;
-        // Records are visited newest-first. Fill fields omitted by a partial
-        // newest context from the prior context without overwriting newer data.
-        launch = { ...olderLaunch, ...(launch ?? {}) };
-        if (
-          launch.model?.trim()
-          && launch.reasoningEffort?.trim()
-          && launch.codexApprovalPolicy
-          && launch.codexSandbox
-        ) return launch;
-      }
-      position = start;
-      bytesScanned += bytesRead;
-    }
-    if (position > 0) {
-      logger?.warn?.("external_sessions.codex_launch_scan_truncated", {
-        filePath,
-        bytesScanned,
-        fileSize: stat.size,
-      });
-    }
-    return launch;
-  } catch {
-    return launch;
-  } finally {
-    await handle?.close().catch(() => {});
+    },
+  });
+  if (scan?.truncated) {
+    logger?.warn?.("external_sessions.codex_launch_scan_truncated", {
+      filePath,
+      bytesScanned: scan.bytesScanned,
+      fileSize: scan.size,
+    });
   }
+  return launch;
 }
 
-async function codexLaunchForFile(
+async function codexLaunchForSeed(
   filePath: string,
-  prefixRecords: unknown[],
+  prefixLaunch: TerminalResumeLaunchConfig | null,
   exactLookup: boolean,
   logger: ExternalSessionDiscoveryArgs["logger"],
 ): Promise<TerminalResumeLaunchConfig | null> {
-  const prefixLaunch = codexLaunchFromRecords(prefixRecords);
   if (!exactLookup) return prefixLaunch;
   const latestLaunch = await latestCodexLaunchFromFile(filePath, logger);
   if (latestLaunch) return latestLaunch;
@@ -544,11 +620,8 @@ function idFromCodexFilename(filePath: string): string | null {
 
 /**
  * Resolve a Codex rollout file path by session/thread id with NO originator
- * filtering. `discoverCodexSessions` is the external-import surface and
- * deliberately excludes ADE-originated rollouts, which makes it wrong for flows
- * that need ADE's own sessions — e.g. packaging a cross-machine fork of an
- * ADE-created Codex chat. Mirrors codex's own filename-suffix lookup; returns
- * the newest match or null.
+ * filtering. Mirrors codex's own filename-suffix lookup; returns the newest
+ * match or null.
  */
 export function findCodexRolloutPathBySessionId(
   sessionId: string,
@@ -563,10 +636,7 @@ export function findCodexRolloutPathBySessionId(
 }
 
 /**
- * Asynchronous, bounded counterpart for hot brain paths. Codex's normal
- * sessions layout is sessions/YYYY/MM/DD/<rollout>-<thread-id>.jsonl; scan
- * only that hierarchy and stop after 10,000 directory entries so a damaged or
- * unexpected tree cannot turn a child-exit callback into an unbounded walk.
+ * Asynchronous, bounded counterpart for hot brain paths.
  */
 export async function findCodexRolloutPathBySessionIdAsync(
   sessionId: string,
@@ -575,7 +645,7 @@ export async function findCodexRolloutPathBySessionIdAsync(
   const lookupId = sessionId.trim();
   if (!lookupId) return null;
   const sessionsDir = path.join(codexHomeDir(args), "sessions");
-  const readDir = async (directory: string): Promise<import("node:fs").Dirent[]> => {
+  const readDir = async (directory: string): Promise<fs.Dirent[]> => {
     try {
       return await fs.promises.readdir(directory, { withFileTypes: true });
     } catch {
@@ -634,6 +704,7 @@ type CodexThreadRow = {
   rolloutPath: string;
   cwd: string | null;
   source: unknown;
+  originator: string | null;
   agentRole: string | null;
   name: string | null;
   createdAt: number | null;
@@ -648,13 +719,9 @@ function codexThreadRow(value: unknown): CodexThreadRow | null {
   return {
     id,
     rolloutPath,
-    // Codex opens the workspace through an extended-length path and stores the
-    // string it was handed: 116 of the 117 cwd-bearing rows in a real
-    // `state_5.sqlite` read `\\?\C:\...`. Node's path parser mistakes that for a
-    // UNC root, so scope containment answers "outside" for every one of them
-    // unless the prefix comes off here, at the read boundary.
     cwd: normalizeProviderCwd(asString(record.cwd)),
     source: record.source,
+    originator: asString(record.originator),
     agentRole: asString(record.agentRole),
     name: asString(record.name),
     createdAt: asDbEpochMs(record.createdAtMs),
@@ -668,42 +735,30 @@ function codexThreadRow(value: unknown): CodexThreadRow | null {
  * parent id at all. `archived` rollouts move out of `sessions/`, so excluding
  * them here matches what the file scan can see.
  */
-export const CODEX_TOP_LEVEL_THREAD_WHERE = `t.archived = 0
+const CODEX_TOP_LEVEL_THREAD_WHERE = `t.archived = 0
        AND NOT EXISTS (
              SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id = t.id
            )`;
 
-/**
- * The row-level checks `codexSeedsFromStateDb` runs in JS (`agentRole`,
- * `isImportableCodexSource`), as SQL over `threads t`, for callers that only
- * aggregate rows (first-run discovery's per-folder counts). Keep the two in
- * step: no agent role, and a source that is absent or a string other than
- * `exec`/`vscode` (case-insensitive), never a JSON object or array.
- */
 export const CODEX_IMPORTABLE_THREAD_WHERE = `${CODEX_TOP_LEVEL_THREAD_WHERE}
-       AND COALESCE(t.agent_role, '') = ''
-       AND (t.source IS NULL
-            OR (lower(t.source) NOT IN ('exec', 'vscode')
-                AND substr(t.source, 1, 1) NOT IN ('{', '[')))`;
+       AND ${CODEX_IMPORTABLE_SOURCE_SQL}`;
 
-/**
- * `*_ms` columns arrived in a later migration and backfill to 0 for rows the
- * triggers never touched, hence the COALESCE onto the second-resolution ones.
- */
 export const CODEX_THREAD_UPDATED_AT_MS_SQL = "COALESCE(NULLIF(t.updated_at_ms, 0), t.updated_at * 1000)";
 
-function codexThreadRowsSql(exactLookup: boolean): string {
+function codexThreadRowsSql(exactLookup: boolean, hasOriginatorCol: boolean, includeAdeOwned: boolean): string {
   return `
     SELECT t.id AS id,
            t.rollout_path AS rolloutPath,
            t.cwd AS cwd,
            t.source AS source,
+           ${hasOriginatorCol ? "t.originator AS originator," : "NULL AS originator,"}
            t.agent_role AS agentRole,
            t.name AS name,
            COALESCE(NULLIF(t.created_at_ms, 0), t.created_at * 1000) AS createdAtMs,
            ${CODEX_THREAD_UPDATED_AT_MS_SQL} AS updatedAtMs
       FROM threads t
-     WHERE ${CODEX_TOP_LEVEL_THREAD_WHERE}
+     WHERE ${includeAdeOwned ? CODEX_TOP_LEVEL_THREAD_WHERE : CODEX_IMPORTABLE_THREAD_WHERE}
+       ${!includeAdeOwned && hasOriginatorCol ? `AND ${CODEX_IMPORTABLE_ORIGINATOR_SQL}` : ""}
        ${exactLookup ? "AND t.id = ?" : ""}
      ORDER BY updatedAtMs DESC, t.id DESC
      LIMIT ?
@@ -718,11 +773,6 @@ const CODEX_THREAD_TEXT_SQL = `
    WHERE t.id = ?
 `;
 
-/**
- * Whether the store holds any threads at all, asked only when a query came back
- * empty. A freshly-migrated or truncated `state_5.sqlite` is not an authority on
- * what exists, and must not shadow the rollout tree that still is.
- */
 function codexStateDbHasThreads(db: DatabaseSyncType): boolean {
   try {
     return db.prepare("SELECT 1 AS present FROM threads LIMIT 1").get() != null;
@@ -739,80 +789,91 @@ function codexThreadTextPreview(db: DatabaseSyncType, id: string): string | null
       CODEX_STATE_DB_TEXT_MAX_CHARS,
       id,
     ));
-    return clipExternalSessionText(
-      asString(row?.preview) ?? asString(row?.firstUserMessage) ?? asString(row?.title),
-    );
+    // Clean each candidate individually so a guidance-only `preview` falls
+    // through to `firstUserMessage` / `title` instead of hiding them.
+    return clipExternalSessionText(asString(row?.preview))
+      ?? clipExternalSessionText(asString(row?.firstUserMessage))
+      ?? clipExternalSessionText(asString(row?.title));
   } catch {
     return null;
   }
 }
 
 /**
- * Hide a parent thread when a fork of it exists and the parent recorded no
- * activity after the fork point: that pair is one conversation the user
- * continued elsewhere. A parent that kept going after being forked is a
- * genuinely separate conversation and stays in the list alongside its fork.
- *
- * Only forks that are themselves listable count. ADE's own chats fork Codex
- * threads too, and collapsing a real terminal session into a fork this surface
- * refuses to show would drop the conversation entirely.
+ * Resolves a DB-recorded rollout path to the actual file on disk, including
+ * `.jsonl.zst` when Codex compressed a `.jsonl` rollout in place. Returns null
+ * when no rollout file exists on disk.
  */
+function resolveCodexRolloutOnDisk(
+  codexDir: string,
+  rolloutPath: string,
+  allowArchived = false,
+): { filePath: string; mtimeMs: number; size: number } | null {
+  const candidates: string[] = [rolloutPath];
+  if (rolloutPath.endsWith(".jsonl")) candidates.push(`${rolloutPath}.zst`);
+  if (allowArchived) {
+    const archived = path.join(codexDir, "archived_sessions", path.basename(rolloutPath));
+    candidates.push(archived);
+    if (archived.endsWith(".jsonl")) candidates.push(`${archived}.zst`);
+  }
+  for (const candidate of candidates) {
+    const stat = safeStat(candidate);
+    if (stat?.isFile()) {
+      return { filePath: candidate, mtimeMs: Math.floor(stat.mtimeMs), size: stat.size };
+    }
+  }
+  return null;
+}
+
 function isCodexForkContinuation(row: CodexThreadRow, forkedAtById: Map<string, number>): boolean {
   const forkedAt = forkedAtById.get(row.id);
   return forkedAt != null && (row.updatedAt ?? 0) <= forkedAt;
 }
 
-function codexSeedsFromStateDb(
+async function codexSeedsFromStateDb(
   args: ExternalSessionDiscoveryArgs,
   codexDir: string,
   limit: number,
   lookupId: string | null,
   ctx: CodexClassifyContext,
-): CodexRecordSeed[] | null {
+  yielder: ReturnType<typeof createBatchYielder>,
+): Promise<CodexRecordSeed[] | null> {
   const db = openExternalSessionDb(path.join(codexDir, CODEX_STATE_DB_BASENAME), args.logger);
   if (!db) return null;
+  if (ctx.scanStats) ctx.scanStats.filesRead += 1;
   try {
-    let rows: CodexThreadRow[];
-    try {
-      const statement = db.prepare(codexThreadRowsSql(lookupId != null));
-      const raw = lookupId != null
-        ? statement.all(lookupId, CODEX_STATE_DB_ROW_CEILING)
-        : statement.all(CODEX_STATE_DB_ROW_CEILING);
-      rows = raw.map(codexThreadRow).filter((row): row is CodexThreadRow => row != null);
-    } catch (error) {
-      args.logger?.warn?.("external_sessions.codex_state_db_query_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return null;
-    }
-    // An empty *result* with threads present is a real answer — everything was
-    // archived, spawned, or out of scope — and must not fall back to the file
-    // scan, which cannot tell a subagent rollout from a session.
-    if (!rows.length && !codexStateDbHasThreads(db)) return null;
+    const hasOriginatorCol = hasColumn(db, "threads", "originator");
+    const statement = db.prepare(codexThreadRowsSql(lookupId != null, hasOriginatorCol, ctx.includeAdeOwned === true));
+    const rowIter = (lookupId != null
+      ? statement.iterate(lookupId, CODEX_STATE_DB_ROW_CEILING)
+      : statement.iterate(CODEX_STATE_DB_ROW_CEILING)) as IterableIterator<Record<string, unknown>>;
 
-    const scratch = Buffer.allocUnsafe(CODEX_SESSION_META_MAX_BYTES);
     const forkedAtById = new Map<string, number>();
     const forkSeedsByParent = new Map<string, CodexRecordSeed[]>();
     const seeds: CodexRecordSeed[] = [];
-    for (const row of rows) {
+    let sawAnyRow = false;
+    for (const rawRow of rowIter) {
+      sawAnyRow = true;
       if (seeds.length >= limit) break;
+      const y = yielder.maybeYield();
+      if (y) await y;
+      const row = codexThreadRow(rawRow);
+      if (!row) continue;
       if (row.agentRole) continue;
       if (!isImportableCodexSource(row.source, ctx)) continue;
+      if (!ctx.includeAdeOwned && row.originator && !isImportableCodexOriginator(row.originator)) continue;
       if (!cwdIsInScope(row.cwd, args.scopeRoots)) continue;
 
-      const compressed = row.rolloutPath.endsWith(".jsonl.zst");
-      const meta = compressed ? null : readCodexSessionMeta(row.rolloutPath, scratch);
-      // A dangling `rollout_path` (upstream openai/codex#21196) leaves only the
-      // DB's own classification, which already passed above.
+      // Threads with no rollout file on disk (neither .jsonl nor .jsonl.zst) must not be offered.
+      const onDisk = resolveCodexRolloutOnDisk(codexDir, row.rolloutPath);
+      if (!onDisk) continue;
+
+      const parsed = await readCodexRolloutCached(onDisk.filePath, onDisk.size, onDisk.mtimeMs, ctx.scanStats);
+      const meta = parsed?.meta ?? null;
       if (meta && !isImportableCodexSession(meta, ctx)) continue;
 
-      // Registered only once this row is known to be listable. A fork this
-      // surface refuses to show — an ADE chat's own fork — contributes no seed,
-      // so letting it hide its parent would drop the conversation entirely.
       const forkedFromId = meta?.forkedFromId ?? null;
       if (forkedFromId) {
-        // Rows arrive newest-first, and a parent worth collapsing stopped at or
-        // before the fork point, so such a parent is always seen after its fork.
         const forkedAt = row.createdAt ?? meta?.createdAt;
         if (forkedAt != null) {
           forkedAtById.set(forkedFromId, Math.max(forkedAtById.get(forkedFromId) ?? 0, forkedAt));
@@ -820,15 +881,10 @@ function codexSeedsFromStateDb(
       }
 
       if (isCodexForkContinuation(row, forkedAtById)) {
-        // The fork that hid this parent now speaks for it, including for an
-        // import the user made against the parent id before forking.
         const absorbing = forkSeedsByParent.get(row.id) ?? [];
         for (const forkSeed of absorbing) {
           forkSeed.lineageIds = [...new Set([...(forkSeed.lineageIds ?? []), row.id])];
         }
-        // This row is itself a fork of something older, and is no longer here to
-        // speak for it. Hand its parent claim to whatever absorbed it, so a
-        // P←F1←F2 chain leaves F2 holding both P and F1.
         if (forkedFromId && absorbing.length) {
           forkSeedsByParent.set(forkedFromId, [
             ...(forkSeedsByParent.get(forkedFromId) ?? []),
@@ -838,18 +894,17 @@ function codexSeedsFromStateDb(
         continue;
       }
 
-      const stat = safeStat(row.rolloutPath);
       const seed: CodexRecordSeed = {
         id: row.id,
-        rolloutPath: row.rolloutPath,
+        rolloutPath: onDisk.filePath,
         cwd: row.cwd ?? meta?.cwd ?? null,
         title: row.name ?? meta?.title ?? null,
-        createdAt: row.createdAt ?? meta?.createdAt ?? null,
+        createdAt: row.createdAt ?? parsed?.createdAt ?? null,
         updatedAt: row.updatedAt,
-        mtimeMs: stat?.isFile() ? Math.floor(stat.mtimeMs) : null,
-        fallbackPreview: stat?.isFile() && !compressed && meta
-          ? null
-          : codexThreadTextPreview(db, row.id),
+        mtimeMs: onDisk.mtimeMs,
+        size: onDisk.size,
+        parsed,
+        fallbackPreview: parsed?.preview ? null : codexThreadTextPreview(db, row.id),
       };
       seeds.push(seed);
       if (forkedFromId) {
@@ -858,7 +913,14 @@ function codexSeedsFromStateDb(
         forkSeedsByParent.set(forkedFromId, siblings);
       }
     }
+    if (!sawAnyRow && !codexStateDbHasThreads(db)) return null;
     return seeds;
+  } catch (error) {
+    // A damaged page fails in the middle of the rows. The rollout files still hold every session.
+    args.logger?.warn?.("external_sessions.codex_state_db_query_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
   } finally {
     closeExternalSessionDb(db);
   }
@@ -874,29 +936,22 @@ function codexSourceParentThreadId(rawSource: unknown): string | null {
   return asString(asRecord(asRecord(source?.subagent)?.thread_spawn)?.parent_thread_id);
 }
 
-/** Codex archives a thread by moving its rollout to `archived_sessions/`; the store can still name the old place. */
-function codexRolloutOnDisk(codexDir: string, rolloutPath: string): string {
-  if (safeStat(rolloutPath)?.isFile()) return rolloutPath;
-  const archived = path.join(codexDir, "archived_sessions", path.basename(rolloutPath));
-  return safeStat(archived)?.isFile() ? archived : rolloutPath;
-}
-
 /**
- * The threads DAEX's own chats ran, for a recovery. Codex's thread store is
- * the authority: it holds archived threads (DAEX archives a thread when its
- * chat closes) and the parent of each spawned one. A thread counts only when
- * its rollout names DAEX as the originator, so a rollout that is missing or
- * compressed is left out and counted in the log.
+ * The threads DAEX's own chats ran, for a recovery. Supports both plain `.jsonl`
+ * and compressed `.jsonl.zst` rollouts (archived included).
  */
-function codexRecoverySeeds(
+async function codexRecoverySeeds(
   args: ExternalSessionDiscoveryArgs,
   codexDir: string,
   limit: number,
   lookupId: string | null,
-): CodexRecordSeed[] {
+  yielder: ReturnType<typeof createBatchYielder>,
+): Promise<CodexRecordSeed[]> {
   const db = openExternalSessionDb(path.join(codexDir, CODEX_STATE_DB_BASENAME), args.logger);
   if (!db) return [];
+  if (args.scanStats) args.scanStats.filesRead += 1;
   try {
+    const hasOriginatorCol = hasColumn(db, "threads", "originator");
     const parentId = args.recovery?.parentSessionId ?? null;
     const [where, params] = lookupId
       ? ["t.id = ?", [lookupId]]
@@ -905,6 +960,7 @@ function codexRecoverySeeds(
         : ["e.child_thread_id IS NULL AND COALESCE(t.agent_role, '') = ''", []];
     const rows = db.prepare(`
       SELECT t.id AS id, t.rollout_path AS rolloutPath, t.cwd AS cwd, t.source AS source,
+             ${hasOriginatorCol ? "t.originator AS originator," : "NULL AS originator,"}
              t.agent_role AS agentRole, t.name AS name,
              COALESCE(NULLIF(t.created_at_ms, 0), t.created_at * 1000) AS createdAtMs,
              ${CODEX_THREAD_UPDATED_AT_MS_SQL} AS updatedAtMs,
@@ -915,15 +971,22 @@ function codexRecoverySeeds(
        ORDER BY updatedAtMs DESC, t.id DESC
        LIMIT ?
     `).all(...params, CODEX_STATE_DB_ROW_CEILING);
-    const scratch = Buffer.allocUnsafe(CODEX_SESSION_META_MAX_BYTES);
     const seeds: CodexRecordSeed[] = [];
     let unproven = 0;
     for (const raw of rows) {
       if (seeds.length >= limit) break;
+      const y = yielder.maybeYield();
+      if (y) await y;
       const row = codexThreadRow(raw);
       if (!row || !cwdIsInScope(row.cwd, args.scopeRoots) || args.recovery?.isHeld?.(row.id)) continue;
-      const rolloutPath = codexRolloutOnDisk(codexDir, row.rolloutPath);
-      const meta = rolloutPath.endsWith(".jsonl.zst") ? null : readCodexSessionMeta(rolloutPath, scratch);
+      if (row.originator && !DAEX_CHAT_ORIGINATORS.has(row.originator.toLowerCase())) continue;
+      const onDisk = resolveCodexRolloutOnDisk(codexDir, row.rolloutPath, true);
+      if (!onDisk) {
+        unproven += 1;
+        continue;
+      }
+      const parsed = await readCodexRolloutCached(onDisk.filePath, onDisk.size, onDisk.mtimeMs, args.scanStats);
+      const meta = parsed?.meta ?? null;
       if (!meta || meta.id !== row.id) {
         unproven += 1;
         continue;
@@ -931,21 +994,20 @@ function codexRecoverySeeds(
       if (!DAEX_CHAT_ORIGINATORS.has(meta.originator?.toLowerCase() ?? "")) continue;
       const storeParent = asString(asRecord(raw)?.parentThreadId);
       const ownParent = codexSourceParentThreadId(meta.source) ?? codexSourceParentThreadId(row.source);
-      // Two records that disagree prove no parent.
       if (storeParent && ownParent && storeParent !== ownParent) continue;
       const parentSessionId = storeParent ?? ownParent;
-      // A subagent whose parent Codex did not record cannot be linked, and is no top-level session either.
       if (!parentSessionId && (row.agentRole || meta.agentRole || structuredCodexSource(meta.source))) continue;
       if (!lookupId && !parentId && parentSessionId) continue;
-      const stat = safeStat(rolloutPath);
       seeds.push({
         id: row.id,
-        rolloutPath,
+        rolloutPath: onDisk.filePath,
         cwd: row.cwd ?? meta.cwd,
         title: row.name ?? meta.title,
-        createdAt: row.createdAt ?? meta.createdAt,
+        createdAt: row.createdAt ?? parsed?.createdAt ?? null,
         updatedAt: row.updatedAt,
-        mtimeMs: stat ? Math.floor(stat.mtimeMs) : null,
+        mtimeMs: onDisk.mtimeMs,
+        size: onDisk.size,
+        parsed,
         fallbackPreview: null,
         recoveryOrigin: { startedBy: "daex", parentSessionId },
       });
@@ -967,25 +1029,28 @@ function codexRecoverySeeds(
  * from its `session_meta` prefix. Only reachable when the state DB is missing,
  * unreadable, or shaped differently than this build expects.
  */
-function codexSeedsFromFiles(
+async function codexSeedsFromFiles(
   sessionsDir: string,
   limit: number,
   lookupId: string | null,
   scopeRoots: string[] | null | undefined,
   ctx: CodexClassifyContext,
-): CodexRecordSeed[] {
+  yielder: ReturnType<typeof createBatchYielder>,
+): Promise<CodexRecordSeed[]> {
   if (!fs.existsSync(sessionsDir)) return [];
   const scoped = Boolean(scopeRoots?.length);
   const scanLimit = Math.max(CODEX_RECENT_SCAN_FLOOR, limit * 20);
   const candidates = scoped
     ? collectCodexSessionCandidates(sessionsDir, lookupId)
     : collectRecentCodexSessionCandidates(sessionsDir, scanLimit, lookupId);
-  const scratch = Buffer.allocUnsafe(CODEX_SESSION_META_MAX_BYTES);
-  const seedsById = new Map<string, CodexRecordSeed & { mtimeMs: number }>();
+  const seedsById = new Map<string, CodexRecordSeed>();
 
   for (const candidate of candidates) {
+    const y = yielder.maybeYield();
+    if (y) await y;
+    const parsed = await readCodexRolloutCached(candidate.filePath, candidate.size, candidate.mtimeMs, ctx.scanStats);
+    const meta = parsed?.meta ?? null;
     const compressed = candidate.filePath.endsWith(".jsonl.zst");
-    const meta = compressed ? null : readCodexSessionMeta(candidate.filePath, scratch);
     if (!compressed && !meta) continue;
     if (meta && !isImportableCodexSession(meta, ctx)) continue;
     const id = meta?.id ?? idFromCodexFilename(candidate.filePath);
@@ -998,16 +1063,15 @@ function codexSeedsFromFiles(
       rolloutPath: candidate.filePath,
       cwd: meta?.cwd ?? null,
       title: meta?.title ?? null,
-      createdAt: meta?.createdAt ?? null,
+      createdAt: parsed?.createdAt ?? null,
       updatedAt: null,
       mtimeMs: candidate.mtimeMs,
+      size: candidate.size,
+      parsed,
       fallbackPreview: null,
     });
   }
 
-  // `scanLimit` bounds how many candidates are cheaply inspected; every seed
-  // that survives is then read in full (512KiB prefix plus a message count), so
-  // the returned list gets the same read budget the state-DB path enforces.
   const seedLimit = scoped ? limit : Math.max(limit * EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER, limit);
   return Array.from(seedsById.values())
     .sort((left, right) => right.mtimeMs - left.mtimeMs || left.id.localeCompare(right.id))
@@ -1020,31 +1084,26 @@ async function codexRecordFromSeed(
   exactLookup: boolean,
   logger: ExternalSessionDiscoveryArgs["logger"],
 ): Promise<ExternalSessionDiscoveryRecord> {
-  const stat = safeStat(seed.rolloutPath);
-  const exists = stat?.isFile() === true;
-  const readable = exists && !seed.rolloutPath.endsWith(".jsonl.zst");
-  const jsonl = readable ? readJsonlRecords(seed.rolloutPath) : [];
-  const first = asRecord(jsonl[0]);
-  const payload = asRecord(first?.payload);
-  const updatedAt = Math.max(seed.updatedAt ?? 0, indexed?.updatedAt ?? 0, seed.mtimeMs ?? 0);
+  const parsed = seed.parsed;
+  const updatedAt = Math.max(seed.updatedAt ?? 0, indexed?.updatedAt ?? 0, seed.mtimeMs);
+  const launch = await codexLaunchForSeed(seed.rolloutPath, parsed?.launch ?? null, exactLookup, logger);
   const record = recordWithFile({
     provider: "codex",
     id: seed.id,
     cwd: seed.cwd,
-    title: cleanSessionTitle(seed.title) ?? titleFromCodexPayload(payload ?? {}, indexed),
-    // A readable rollout is the only source that survives ADE-guidance and
-    // transport stripping intact; DB text only stands in when there is no file.
-    preview: readable ? firstCodexUserText(jsonl) : seed.fallbackPreview,
-    createdAt: seed.createdAt ?? asEpochMs(payload?.timestamp) ?? asEpochMs(first?.timestamp),
+    title: cleanSessionTitle(seed.title) ?? parsed?.title ?? indexed?.title ?? null,
+    preview: parsed?.preview ?? seed.fallbackPreview,
+    ...(parsed?.messages ? { messages: parsed.messages } : {}),
+    createdAt: seed.createdAt ?? parsed?.createdAt ?? null,
     updatedAt: updatedAt || null,
-    messageCount: readable ? countJsonlUserMessagesCheap(seed.rolloutPath, "codex") : null,
-    launch: readable ? await codexLaunchForFile(seed.rolloutPath, jsonl, exactLookup, logger) : null,
-    filePath: exists ? seed.rolloutPath : null,
+    messageCount: parsed?.messageCount ?? null,
+    launch,
+    filePath: seed.rolloutPath,
     sourceMtimeMs: seed.mtimeMs,
+    sizeBytes: seed.size,
   });
   if (seed.lineageIds?.length) record.lineageIds = seed.lineageIds;
   if (seed.recoveryOrigin) record.recoveryOrigin = seed.recoveryOrigin;
-  record.sizeBytes = exists && stat ? stat.size : null;
   return record;
 }
 
@@ -1055,56 +1114,46 @@ export async function discoverCodexSessions(
   const lookupId = args.sessionId?.trim() || null;
   const ctx: CodexClassifyContext = {
     logger: args.logger,
+    scanStats: args.scanStats,
     warnedSources: new Set(),
     includeAdeOwned: args.includeAdeOwned === true,
   };
-
-  // Every config home ADE can have run codex under, not just `~/.codex`:
-  // account, preset and API-key homes all hold their own rollouts.
-  type HomeSeed = {
-    seed: CodexRecordSeed;
-    configHome: ExternalSessionConfigHome;
-    index: Map<string, CodexIndexEntry>;
-    /** Newest of the provider's own update time and the file's mtime. */
-    stamp: number;
-  };
-  const byId = new Map<string, HomeSeed>();
-  for (const configHome of codexTranscriptHomes(args)) {
-    const index = readCodexIndex(path.join(configHome.dir, "session_index.jsonl"));
-    const seeds = args.recovery
-      ? codexRecoverySeeds(args, configHome.dir, limit, lookupId)
-      : codexSeedsFromStateDb(args, configHome.dir, limit, lookupId, ctx)
-        ?? codexSeedsFromFiles(path.join(configHome.dir, "sessions"), limit, lookupId, args.scopeRoots, ctx);
-    for (const seed of seeds) {
-      // Transcript activity only. `session_index.jsonl` also moves when a thread
-      // is renamed, so letting it pick the copy could keep an older transcript
-      // whose name changed after another account added turns.
-      const stamp = Math.max(seed.updatedAt ?? 0, seed.mtimeMs ?? 0);
-      const existing = byId.get(seed.id);
-      // One id can sit in two homes (an account move leaves the source copy):
-      // the more recently written copy is the one to list.
-      if (existing && existing.stamp >= stamp) continue;
-      byId.set(seed.id, { seed, configHome, index, stamp });
+  const yielder = createBatchYielder(args.scanStats);
+  try {
+    type HomeSeed = {
+      seed: CodexRecordSeed;
+      configHome: ExternalSessionConfigHome;
+      index: Map<string, CodexIndexEntry>;
+      stamp: number;
+    };
+    const byId = new Map<string, HomeSeed>();
+    for (const configHome of codexTranscriptHomes(args)) {
+      const y = yielder.maybeYield();
+      if (y) await y;
+      const index = readCodexIndex(path.join(configHome.dir, "session_index.jsonl"));
+      const seeds = args.recovery
+        ? await codexRecoverySeeds(args, configHome.dir, limit, lookupId, yielder)
+        : (await codexSeedsFromStateDb(args, configHome.dir, limit, lookupId, ctx, yielder))
+          ?? (await codexSeedsFromFiles(path.join(configHome.dir, "sessions"), limit, lookupId, args.scopeRoots, ctx, yielder));
+      for (const seed of seeds) {
+        const stamp = Math.max(seed.updatedAt ?? 0, seed.mtimeMs);
+        const existing = byId.get(seed.id);
+        if (existing && existing.stamp >= stamp) continue;
+        byId.set(seed.id, { seed, configHome, index, stamp });
+      }
     }
-  }
 
-  const records: ExternalSessionDiscoveryRecord[] = [];
-  for (const { seed, configHome, index } of byId.values()) {
-    const record = await codexRecordFromSeed(seed, index.get(seed.id), lookupId != null, args.logger);
-    // The home the rollout was found in, so an import launches the resume
-    // under the same account instead of the provider's default one.
-    record.configHome = configHome;
-    records.push(record);
-  }
+    const records: ExternalSessionDiscoveryRecord[] = [];
+    for (const { seed, configHome, index } of byId.values()) {
+      const y = yielder.maybeYield();
+      if (y) await y;
+      const record = await codexRecordFromSeed(seed, index.get(seed.id), lookupId != null, args.logger);
+      record.configHome = configHome;
+      records.push(record);
+    }
 
-  return sortDiscoveryRecords(records, limit)
-    .map((record) => {
-      if (!record.sourcePath || record.sourcePath.endsWith(".jsonl.zst")) return record;
-      return {
-        ...record,
-        messages: recentExternalSessionMessagesFromRecords(
-          canonicalCodexRecords(recentCodexRecords(record.sourcePath, lookupId != null)),
-        ),
-      };
-    });
+    return sortDiscoveryRecords(records, limit);
+  } finally {
+    yielder.finish();
+  }
 }

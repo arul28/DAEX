@@ -57,6 +57,7 @@ const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").t
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
 const HarnessArtifactPreviewModal = React.lazy(() => import("../chat/HarnessArtifactPreviewModal").then((module) => ({ default: module.HarnessArtifactPreviewModal })));
@@ -2158,11 +2159,15 @@ function AppNavigationBridge() {
           if (handled) return true;
         }
       }
+      if (target.startVoiceCall && target.sessionId) {
+        requestPendingVoiceCall({ kind: "session", sessionId: target.sessionId });
+      }
       const params = new URLSearchParams();
       if (target.sessionId) params.set("sessionId", target.sessionId);
       if (target.laneId) params.set("laneId", target.laneId);
       if (target.event != null) params.set("event", String(target.event));
       if (target.offset != null) params.set("offset", String(target.offset));
+      if (target.startVoiceCall) params.set("call", "1");
       navigate(`/work${params.toString() ? `?${params.toString()}` : ""}`);
       return true;
     }

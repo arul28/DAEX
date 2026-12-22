@@ -2715,12 +2715,13 @@ function parseListExternalSessionsArgs(value: Record<string, unknown>): SyncList
     if (typeof value.limit !== "number" || !Number.isFinite(value.limit)) {
       throw new Error("work.listExternalSessions limit must be a finite number.");
     }
-    result.limit = Math.max(1, Math.min(100, Math.floor(value.limit)));
+    result.limit = Math.max(1, Math.min(200, Math.floor(value.limit)));
   }
   if (value.sessionId != null) {
     if (typeof value.sessionId !== "string") throw new Error("work.listExternalSessions sessionId must be a string.");
     result.sessionId = value.sessionId.trim();
   }
+  if (value.ranInTerminal === true) result.ranInTerminal = true;
   return result;
 }
 
@@ -2747,6 +2748,7 @@ function parseImportExternalSessionArgs(value: Record<string, unknown>): SyncImp
     ...(asTrimmedString(value.reasoningEffort) ? { reasoningEffort: asTrimmedString(value.reasoningEffort)! } : {}),
     ...(typeof value.fastMode === "boolean" ? { fastMode: value.fastMode } : {}),
     ...(asTrimmedString(value.permissionMode) ? { permissionMode: asTrimmedString(value.permissionMode)! } : {}),
+    ...(asTrimmedString(value.accountId) ? { accountId: asTrimmedString(value.accountId)! } : {}),
   };
 }
 
@@ -8109,7 +8111,10 @@ function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrati
       : undefined,
   });
   for (const entry of entries) {
-    register(entry.action, entry.policy, async (payload) => entry.handler(payload));
+    // The peer from the connection, never from the payload: it ties a stream
+    // ticket and the control grant for it to one device.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
 }
 

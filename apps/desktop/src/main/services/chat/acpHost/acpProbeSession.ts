@@ -28,6 +28,7 @@ import path from "node:path";
 
 import { getMachineMainLogger } from "../../logging/machineLogger";
 import { resolveAdeCacheFile } from "../../shared/adeCacheFile";
+import { HELPER_RUN_FOLDERS } from "../../shared/helperRunFolders";
 import { getErrorMessage } from "../../shared/utils";
 import { withDeadline } from "../../shared/withTimeout";
 import { writeFileAtomicAsync } from "../../state/durableFile";
@@ -49,7 +50,7 @@ const MIN_OPEN_MS = 1_000;
 
 /** The folder of a probe's session: it belongs to no project, whichever one asked. */
 export async function ensureAcpProbeCwd(): Promise<string> {
-  const cwd = path.join(os.tmpdir(), "ade-acp-model-probe");
+  const cwd = path.join(os.tmpdir(), HELPER_RUN_FOLDERS.acpModelProbe);
   await fs.promises.mkdir(cwd, { recursive: true });
   return cwd;
 }

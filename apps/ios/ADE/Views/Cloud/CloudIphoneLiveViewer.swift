@@ -616,113 +616,117 @@ struct CloudIphoneLiveViewer: View {
     .padding(.horizontal, 28)
   }
 
-  // MARK: - Floating Pill Menu
+  // MARK: - Unified Floating Orb Menu
+
+  private var orbStatusTone: LiveStageOrbStatusTone {
+    if status?.isReady == true {
+      return liveStore.isPersonDriving ? .controlling : .live
+    }
+    return .neutral
+  }
+
+  private var orbHero: LiveStageOrbHero {
+    guard status?.isReady == true, !model.viaAccount,
+          syncService.supportsCloudIphoneKeepAlive(sessionId: sessionId) else {
+      return .none
+    }
+    return .primary(
+      title: keepingAlive ? "Keeping on…" : "Keep on (+\(cloudIphoneIdleMinutes(status?.phone))m idle)",
+      symbol: "bolt.heart.fill",
+      tint: ADEColor.warning,
+      busy: keepingAlive,
+      disabled: model.stopping,
+      identifier: "CloudIphone.KeepOn",
+      action: keepOn
+    )
+  }
+
+  private var orbTiles: [LiveStageOrbTile] {
+    guard status?.isReady == true, !model.viaAccount else {
+      return [
+        LiveStageOrbTile(
+          id: "status",
+          title: "Status",
+          systemImage: "cloud.fill",
+          identifier: "CloudIphone.OpenInspector"
+        ) {
+          cloudInspectorPresented = true
+        },
+      ]
+    }
+    return [
+      LiveStageOrbTile(
+        id: "screenshot",
+        title: model.screenshotting ? "Saving…" : "Screenshot",
+        systemImage: "camera",
+        busy: model.screenshotting,
+        dimmed: model.stopping
+      ) {
+        Task { await model.screenshot() }
+      },
+      LiveStageOrbTile(
+        id: "turn",
+        title: turned ? "Upright" : "Turn",
+        systemImage: turned ? "rotate.left" : "rotate.right",
+        dismissesMenu: false
+      ) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+          turns.toggle(turnKey)
+        }
+      },
+      LiveStageOrbTile(
+        id: "status",
+        title: "Status",
+        systemImage: "cloud.fill",
+        identifier: "CloudIphone.OpenInspector"
+      ) {
+        cloudInspectorPresented = true
+      },
+    ]
+  }
 
   private var menuPanel: some View {
-    LiveStageMenuPanel {
-      LiveStageMenuHeader(
-        title: cloudIphoneDeviceName(status?.phone?.device),
-        detail: headerDetail
-      )
-
+    let canStop = status?.isReady == true || status?.isStarting == true
+    return LiveStageOrbMenu(
+      title: cloudIphoneDeviceName(status?.phone?.device),
+      subtitle: headerDetail,
+      statusTone: orbStatusTone,
+      hero: orbHero,
+      statusHint: hint,
+      placementContext: stageContext,
+      tiles: orbTiles,
+      showsMore: canStop,
+      closeID: "CloudIphone.Close",
+      onDismiss: { menuOpen = false },
+      onClose: { stageClose?() }
+    ) {
       LiveStageSourceSwitcherRow(
         kind: .ios,
         sessionId: sessionId,
         laneId: laneId,
         currentLabel: "\(Brand.cloudName) iPhone",
         isAgentActive: isAgentDrivingPhone,
+        orbStyle: true,
         onMenuDismiss: { menuOpen = false }
       )
-
       LiveStageHoldMenuRow(
         holdKind: "ios",
         sessionId: sessionId,
         laneId: laneId,
         onActionDone: { menuOpen = false }
       )
-
-      if status?.isReady == true, !model.viaAccount {
-        if syncService.supportsCloudIphoneKeepAlive(sessionId: sessionId) {
-          LiveStageMenuRow(
-            title: keepingAlive ? "Keeping on…" : "Keep on",
-            systemImage: "bolt.heart.fill",
-            detail: "\(cloudIphoneIdleMinutes(status?.phone))m idle",
-            tint: ADEColor.warning,
-            disabled: keepingAlive || model.stopping
-          ) {
-            keepOn()
-            menuOpen = false
-          }
-          .accessibilityIdentifier("CloudIphone.KeepOn")
-        }
-
-        HStack(spacing: 6) {
-          LiveStageMenuTile(
-            title: model.screenshotting ? "Saving…" : "Screenshot",
-            systemImage: "camera",
-            disabled: model.screenshotting || model.stopping
-          ) {
-            menuOpen = false
-            Task { await model.screenshot() }
-          }
-          LiveStageMenuTile(
-            title: turned ? "Upright" : "Turn",
-            systemImage: turned ? "rotate.left" : "rotate.right"
-          ) {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-              turns.toggle(turnKey)
-            }
-          }
-          LiveStageMenuTile(
-            title: "Status",
-            systemImage: "cloud.fill"
-          ) {
-            menuOpen = false
-            cloudInspectorPresented = true
-          }
-          .accessibilityIdentifier("CloudIphone.OpenInspector")
-        }
-        .padding(.vertical, 2)
-      } else {
-        LiveStageMenuRow(
-          title: "\(Brand.cloudName) status",
-          systemImage: "cloud.fill"
-        ) {
-          menuOpen = false
-          cloudInspectorPresented = true
-        }
-        .accessibilityIdentifier("CloudIphone.OpenInspector")
-      }
-
-      if stageClose != nil, stageContext.choices.count > 1 {
-        LiveStagePlacementMenu(context: stageContext) { menuOpen = false }
-      }
-
-      if status?.isReady == true || status?.isStarting == true {
-        LiveStageMenuRow(
-          title: model.stopping ? "Stopping…" : "Stop phone",
-          systemImage: "stop.fill",
-          tint: ADEColor.danger,
-          disabled: model.stopping
-        ) {
+    } more: {
+      if canStop {
+        Button(model.stopping ? "Stopping…" : "Stop \(Brand.cloudName) iPhone", systemImage: "stop.fill", role: .destructive) {
           menuOpen = false
           Task {
             await model.stop()
             pollGeneration += 1
           }
         }
+        .disabled(model.stopping)
         .accessibilityIdentifier("CloudIphone.Stop")
       }
-
-      Divider()
-        .overlay(Color.white.opacity(0.1))
-        .padding(.vertical, 2)
-
-      LiveStageMenuRow(title: "Close", systemImage: "xmark") {
-        menuOpen = false
-        stageClose?()
-      }
-      .accessibilityIdentifier("CloudIphone.Close")
     }
   }
 

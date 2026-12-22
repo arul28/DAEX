@@ -206,6 +206,54 @@ describe("simHelperClient protocol", () => {
     }
   });
 
+  it("answers waitUntilReady only once the capabilities are read, also across a restart, and gives up in time", async () => {
+    // The first stream after a restart asked for the capabilities before the
+    // `ready` line, read none, and started the wrong encoder.
+    const children = [fakeHelperProcess(), fakeHelperProcess()];
+    let spawned = 0;
+    const client = createSimHelperClient({
+      binaryPath: __filename,
+      logger: noopLogger,
+      platform: "darwin",
+      restartDelayMs: 1,
+      spawnHelper: () => children[spawned++]!,
+    });
+    try {
+      expect(await client.waitUntilReady(5)).toBe(false);
+      const waited = client.waitUntilReady().then((isReady) => [isReady, client.hasCapability?.("streamProfiles")]);
+      children[0]!.emit("exit", 1, null);
+      await vi.waitFor(() => expect(spawned).toBe(2));
+      children[1]!.writeLine({ type: "ready", protocol: 1, pid: 5151, capabilities: ["streamProfiles"] });
+      expect(await waited).toEqual([true, true]);
+    } finally {
+      client.dispose();
+    }
+    expect(await client.waitUntilReady()).toBe(false);
+  });
+
+  it("posts live input at once, in the middle of a gesture, with no request id", async () => {
+    const child = fakeHelperProcess();
+    const client = createSimHelperClient({
+      binaryPath: __filename,
+      logger: noopLogger,
+      platform: "darwin",
+      spawnHelper: () => child,
+    });
+    try {
+      // It never starts a helper: there is nothing live to send input to.
+      expect(client.post({ type: "touch-live", udid: "device-1" })).toBe(false);
+      const gesture = client.sendGesture((send) => send({ type: "touch", udid: "device-1", phase: "begin" }));
+      void gesture.catch(() => {});
+      await vi.waitFor(() => expect(child.lines()).toHaveLength(1));
+      expect(client.post({ type: "touch-live", udid: "device-1", g: 1 })).toBe(true);
+      await vi.waitFor(() => expect(child.lines()).toHaveLength(2));
+      expect(JSON.parse(child.lines()[1]!)).toEqual({ type: "touch-live", udid: "device-1", g: 1 });
+    } finally {
+      client.dispose();
+    }
+    expect(client.post({ type: "touch-live", udid: "device-1" })).toBe(false);
+  });
+
   it("stops a helper that speaks another protocol and does not restart it", async () => {
     // A standalone brain may find an ADE.app helper from another release. A
     // helper on another protocol would mis-parse every command; it is stopped
