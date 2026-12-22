@@ -644,6 +644,8 @@ export type ApplePlanCardMetadata = {
    * one line at the smallest heading size. Wide cards use `question` as is.
    */
   questionNarrow?: string;
+  /** The app the agent chose, when the repository can hold more than one: a message the card sends names it. */
+  appName?: string;
   /** Optional warm 1-line note, e.g. "Mac Studio is offline". */
   notice?: string | null;
   /** One plain sentence on what this is ("TestFlight is Apple's app for testing…"). */
@@ -728,6 +730,7 @@ export function readApplePlanCard(
   const intent = isMobilePlanIntent(entry.intent) ? entry.intent : null;
   const question = typeof entry.question === "string" ? entry.question.trim() : "";
   const questionNarrow = typeof entry.questionNarrow === "string" ? entry.questionNarrow.trim() : "";
+  const appName = typeof entry.appName === "string" ? entry.appName.trim() : "";
   if (!planId || !intent || !question) return null;
 
   const rawOptions = Array.isArray(entry.options) ? entry.options : [];
@@ -798,6 +801,7 @@ export function readApplePlanCard(
     intent,
     question,
     ...(questionNarrow ? { questionNarrow } : {}),
+    ...(appName ? { appName } : {}),
     ...(notice ? { notice } : {}),
     ...(explainer ? { explainer } : {}),
     ...(checklist.length ? { checklist } : {}),

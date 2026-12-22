@@ -82,7 +82,7 @@
 .ade-apple-plan-question {
   margin: 0;
   font-size: 17px;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-weight: 650;
   line-height: 1.25;
   letter-spacing: -0.015em;
@@ -91,8 +91,6 @@
 
 /* Steps down from 17px to fit one line, never under 14px (the captions are 13px). */
 .ade-apple-plan-question > span { font-size: max(14px, min(17px, calc(100cqw / (var(--q-len, 30) * 0.56)))); }
-/* A long app name can pass the longest fixed question: wrap it, never cut it. */
-.ade-apple-plan-question-full[data-long] { white-space: normal; overflow-wrap: anywhere; }
 .ade-apple-plan-question-narrow { display: none; }
 .ade-apple-plan-narrow-only { display: none; }
 

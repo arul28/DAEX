@@ -2245,7 +2245,10 @@ function cardOption(opt: MobilePlanOption): ApplePlanCardMetadata["options"][num
 }
 
 export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetadata {
-  const question = plan.appName ? NAMED_QUESTION_BY_INTENT[plan.intent](plan.appName) : QUESTION_TITLE_BY_INTENT[plan.intent];
+  const { appName } = plan;
+  const question = appName ? NAMED_QUESTION_BY_INTENT[plan.intent](appName) : QUESTION_TITLE_BY_INTENT[plan.intent];
+  const questionNarrow = appName
+    ? question.replace(`the ${appName} app`, () => appName) : QUESTION_NARROW_BY_INTENT[plan.intent];
   const simulatorModel = cardSimulatorModel(plan);
   // No note under the question: a reason (a Mac offline, a changed price)
   // lives on its own row, as that row's status and setup steps.
@@ -2254,8 +2257,8 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
     planId: plan.planId,
     intent: plan.intent,
     question,
-    ...(question === QUESTION_TITLE_BY_INTENT[plan.intent] && QUESTION_NARROW_BY_INTENT[plan.intent]
-      ? { questionNarrow: QUESTION_NARROW_BY_INTENT[plan.intent] } : {}),
+    ...(questionNarrow ? { questionNarrow } : {}),
+    ...(appName ? { appName } : {}),
     ...(plan.explainer ? { explainer: plan.explainer } : {}),
     ...(plan.checklist?.length
       ? {

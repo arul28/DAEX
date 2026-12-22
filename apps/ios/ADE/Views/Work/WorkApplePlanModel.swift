@@ -71,6 +71,8 @@ struct WorkApplePlanCardModel: Hashable {
   var explainer: String? = nil
   /// The brain's shorter question for a narrow phone (`questionNarrow`).
   var questionNarrow: String? = nil
+  /// The app the agent chose, when the repository can hold more than one.
+  var appName: String? = nil
   /// What must be true first; the main button stays off while a line is not ok.
   var checklist: [WorkApplePlanCheck] = []
   var options: [WorkApplePlanOption]
@@ -224,6 +226,7 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
     question: question,
     explainer: planText(raw["explainer"]),
     questionNarrow: planText(raw["questionNarrow"]),
+    appName: planText(raw["appName"]),
     checklist: checklist,
     options: options,
     canRemember: planTrue(raw["canRemember"]),
@@ -412,6 +415,13 @@ enum WorkApplePlanWords {
     // An older brain's simulator question, in the person's words.
     if card.question == "Where should I run the iPhone Simulator?" { return "Where should I open your app?" }
     return friendly(card.question, fallback: "Which option would you like to use?")
+  }
+
+  /// The message that asks the chat for fresh choices. It names the app when
+  /// the repository can hold several. Desktop twin: `optionsOf` in `ApplePlanCard.tsx`.
+  static func refreshRequest(_ card: WorkApplePlanCardModel) -> String {
+    let subject = card.appName.map { "the \($0) app" } ?? "this request"
+    return "Please refresh the Apple \(card.intent) options for \(subject). Show me the choices before continuing."
   }
 
   /// A question's shorter words, for when the full one doesn't fit one line.

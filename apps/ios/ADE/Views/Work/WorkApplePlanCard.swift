@@ -161,7 +161,7 @@ struct WorkApplePlanCard: View {
   var answerError: String? = nil
   /// Closes this card, then asks the chat for fresh options. Nil when this
   /// screen cannot send.
-  var onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil
+  var onRefresh: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil
   /// Where this card's pick is kept: the request and its plan.
   private let pickKey: String
 
@@ -197,7 +197,7 @@ struct WorkApplePlanCard: View {
     onAnswer: @escaping @MainActor ([String: AgentChatInputAnswerValue]) async -> Bool,
     onDecline: @escaping @MainActor () async -> Bool,
     answerError: String? = nil,
-    onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil,
+    onRefresh: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil,
     requestId: String? = nil,
     macName: String? = nil
   ) {
@@ -367,7 +367,7 @@ struct WorkApplePlanCard: View {
           Button {
             ADEHaptics.light()
             refreshState = .asking
-            Task { refreshState = await onRefresh(card.intent) ? .sent : .failed }
+            Task { refreshState = await onRefresh(card) ? .sent : .failed }
           } label: {
             Text(refreshState == .sent ? "Refresh requested" : refreshState == .asking ? "Requesting…" : "Refresh options")
               .lineLimit(1)
@@ -442,11 +442,11 @@ struct WorkApplePlanCard: View {
           .oneLine()
       }
       // One line at the heading's size; a long question has shorter words for a
-      // narrow phone, and the heading never shrinks below the captions.
+      // narrow phone. Only a long app name takes a second line.
       ViewThatFits(in: .horizontal) {
         heading(question).fixedSize()
         if let short = narrowQuestion { heading(short).fixedSize() }
-        heading(narrowQuestion ?? question).lineLimit(1).minimumScaleFactor(0.8)
+        heading(narrowQuestion ?? question).lineLimit(card.appName == nil ? 1 : 2).minimumScaleFactor(0.8)
       }
       .accessibilityElement(children: .ignore)
       .accessibilityLabel(question)
