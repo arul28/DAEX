@@ -113,8 +113,19 @@ public actor SimHelperRuntime {
 
     private nonisolated func player(for udid: String) -> LiveTouchPlayer {
         live.player(for: udid) {
-            LiveTouchPlayer { [weak self] screenID in await self?.liveTouchTarget(udid: udid, screenID: screenID) }
+            LiveTouchPlayer { [weak self] screenID in
+                guard let self else { return nil }
+                if let fast = self.live.session(for: udid)?.fastLiveTouchTarget(screenID: screenID) {
+                    Task { await self.clearCachedTree(udid: udid) }
+                    return fast
+                }
+                return await self.liveTouchTarget(udid: udid, screenID: screenID)
+            }
         }
+    }
+
+    private func clearCachedTree(udid: String) {
+        trees[udid] = nil
     }
 
     /// The servo saw the panels change while it moved the hinge.
@@ -278,6 +289,7 @@ public actor SimHelperRuntime {
         }
         let session = DeviceSession(udid: udid, metrics: metrics, livePlayer: player(for: udid))
         sessions[udid] = session
+        live.registerSession(session, for: udid)
         return session
     }
 

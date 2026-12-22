@@ -15,6 +15,9 @@ import CoreDeviceShim
 /// the orientation the captured framebuffer is in, so a point normalized
 /// against the streamed frame needs no rotation.
 actor FoldableInput {
+    private let queue = DispatchSerialQueue(label: "com.ade.sim-helper.foldable-hid", qos: .userInteractive)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
     enum InputError: Error, LocalizedError {
         case unavailable(String)
         var errorDescription: String? {

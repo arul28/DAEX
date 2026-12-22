@@ -283,6 +283,8 @@ actor H264Encoder {
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue!),
             (kVTCompressionPropertyKey_ProfileLevel, profileLevel),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse!),
+            (kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0)),
+            (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue!),
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps)),
         ]
         if periodicKeyframes {

@@ -351,12 +351,24 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     }
   };
 
+  // Short-TTL read-through cache for `readOne` so 60-120 Hz live touch/hinge
+  // ownership checks stay in memory instead of running a synchronous SQLite
+  // SELECT per input packet. Every local write/rebind/forget updates or
+  // invalidates immediately.
+  const oneCache = new Map<string, { value: AppleLaneDevice | null; atMs: number }>();
+  const ONE_CACHE_TTL_MS = 500;
+
   const readOne = (laneId: string): AppleLaneDevice | null => {
     const trimmed = laneId.trim();
     if (!trimmed) return null;
     if (!deps.store) return memory.get(trimmed) ?? null;
+    const nowMs = now().getTime();
+    const cached = oneCache.get(trimmed);
+    if (cached && nowMs - cached.atMs < ONE_CACHE_TTL_MS) return cached.value;
     try {
-      return readLaneAppleDevice(deps.store, trimmed);
+      const value = readLaneAppleDevice(deps.store, trimmed);
+      oneCache.set(trimmed, { value, atMs: nowMs });
+      return value;
     } catch (error) {
       deps.logger.debug("apple.lane_device_read_failed", {
         laneId: trimmed,
@@ -409,6 +421,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         device.createdAt,
       ],
     );
+    oneCache.set(device.laneId, { value: device, atMs: now().getTime() });
     notifyDevicesChanged();
   };
 
@@ -446,6 +459,8 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         previous.udid,
       ],
     );
+    oneCache.delete(previous.laneId);
+    oneCache.set(device.laneId, { value: device, atMs: now().getTime() });
     notifyDevicesChanged();
   };
 
@@ -456,6 +471,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       return;
     }
     deps.store.run(`delete from ${LANE_APPLE_DEVICES_TABLE} where lane_id = ?`, [laneId]);
+    oneCache.set(laneId, { value: null, atMs: now().getTime() });
     notifyDevicesChanged();
   };
 

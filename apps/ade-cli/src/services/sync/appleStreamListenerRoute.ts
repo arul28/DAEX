@@ -121,13 +121,22 @@ export function tryRouteAppleStreamSocket(
     send(data: Uint8Array, options?: { compress?: boolean }): void;
     close(code?: number, reason?: string): void;
     readonly bufferedAmount?: number;
+    readonly _socket?: { setNoDelay?: (noDelay?: boolean) => void };
     on(event: string, listener: (...args: never[]) => void): void;
   },
-  request: { url?: string | null; headers?: Record<string, unknown> },
+  request: {
+    url?: string | null;
+    headers?: Record<string, unknown>;
+    socket?: { setNoDelay?: (noDelay?: boolean) => void };
+  },
   router: AppleStreamSocketRouter | null = getActiveAppleStreamRouter(),
 ): boolean {
   const ticket = router?.ticketFromUrl(request.url ?? null) ?? null;
   if (!router || !ticket) return false;
+  // Disable Nagle on the interactive stream socket so small delta frames and
+  // live touch/hinge packets leave the kernel immediately without delayed-ACK stalls.
+  request.socket?.setNoDelay?.(true);
+  ws._socket?.setNoDelay?.(true);
   const token = appleStreamTokenFromRequest(request);
   // H.264 access units are already compressed; running them through
   // permessage-deflate burns CPU on both ends for a fraction of a percent.

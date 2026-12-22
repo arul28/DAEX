@@ -43,10 +43,11 @@ const MAX_PENDING_SAMPLES = 128;
 /** At most 60 folds a second reach the device; the newest wins. */
 const HINGE_MIN_INTERVAL_MS = 17;
 /**
- * Moves closer together than this go out as one batch. Begin and end never
- * wait. Well under one frame of a 120 Hz screen, so a steady finger never waits.
+ * Moves arriving in the same millisecond slab go out as one batch. Begin and
+ * end never wait. Kept at 1 ms so 120 Hz ProMotion frames (~8.3 ms) never wait
+ * on a timer while same-packet bursts still coalesce into one helper write.
  */
-const TOUCH_MOVE_MIN_INTERVAL_MS = 4;
+const TOUCH_MOVE_MIN_INTERVAL_MS = 1;
 
 export type AppleLiveTouchPhase = "begin" | "move" | "end" | "cancel";
 

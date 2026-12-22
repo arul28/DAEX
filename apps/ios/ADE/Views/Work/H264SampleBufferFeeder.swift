@@ -25,6 +25,41 @@ enum LiveVideoCodec: Equatable {
 /// `CMVideoFormatDescription`. Everything here is synchronous and testable
 /// without a decoder or a socket.
 enum H264AnnexB {
+  /// Byte ranges of every non-empty NAL unit in an Annex-B buffer without
+  /// copying the payload. Handles both 3- and 4-byte start codes and skips
+  /// non-zero bytes in 3-byte steps.
+  static func nalRanges(in data: Data) -> [Range<Int>] {
+    data.withUnsafeBytes { raw in
+      let count = raw.count
+      guard count >= 3, let base = raw.bindMemory(to: UInt8.self).baseAddress else { return [] }
+      var ranges: [Range<Int>] = []
+      ranges.reserveCapacity(4)
+      var unitStart: Int?
+      var index = 0
+      while index + 2 < count {
+        if base[index] == 0 && base[index + 1] == 0 && base[index + 2] == 1 {
+          var codeStart = index
+          if codeStart > 0 && base[codeStart - 1] == 0 {
+            codeStart -= 1
+          }
+          if let start = unitStart, start < codeStart {
+            ranges.append(start..<codeStart)
+          }
+          unitStart = index + 3
+          index += 3
+        } else if base[index + 2] > 1 {
+          index += 3
+        } else {
+          index += 1
+        }
+      }
+      if let start = unitStart, start < count {
+        ranges.append(start..<count)
+      }
+      return ranges
+    }
+  }
+
   /// Splits an Annex-B byte stream into NAL units, accepting both 3- and
   /// 4-byte start codes.
   ///
@@ -32,29 +67,14 @@ enum H264AnnexB {
   /// it, so it is trimmed; leaving it on an SPS or PPS is the kind of stray
   /// byte a hardware decoder can reject outright.
   static func nalUnits(in data: Data) -> [[UInt8]] {
-    let bytes = [UInt8](data)
-    var units: [[UInt8]] = []
-    var unitStart: Int?
-    var index = 0
-    while index + 2 < bytes.count {
-      guard bytes[index] == 0, bytes[index + 1] == 0, bytes[index + 2] == 1 else {
-        index += 1
-        continue
+    let ranges = nalRanges(in: data)
+    guard !ranges.isEmpty else { return [] }
+    return data.withUnsafeBytes { raw in
+      guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return [] }
+      return ranges.map { range in
+        Array(UnsafeBufferPointer(start: base.advanced(by: range.lowerBound), count: range.count))
       }
-      var codeStart = index
-      if codeStart > 0, bytes[codeStart - 1] == 0 {
-        codeStart -= 1
-      }
-      if let start = unitStart, start <= codeStart {
-        units.append(Array(bytes[start..<codeStart]))
-      }
-      unitStart = index + 3
-      index += 3
     }
-    if let start = unitStart, start < bytes.count {
-      units.append(Array(bytes[start...]))
-    }
-    return units.filter { !$0.isEmpty }
   }
 
   /// The `nal_unit_type` from a NAL unit's first byte.
@@ -172,6 +192,91 @@ enum H264AnnexB {
       output.append(contentsOf: unit)
     }
     return output
+  }
+
+  /// Single-pass Annex-B -> AVCC/HVCC length-prefixed framing directly from
+  /// scanned byte ranges, avoiding per-NAL `[UInt8]` heap copies on every frame.
+  static func lengthPrefixedAccessUnit(
+    from data: Data,
+    ranges: [Range<Int>],
+    codec: LiveVideoCodec,
+    excludingParameterSets: Bool = true
+  ) -> Data {
+    guard !ranges.isEmpty else { return Data() }
+    return data.withUnsafeBytes { raw in
+      guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return Data() }
+      var totalLength = 0
+      for range in ranges {
+        if excludingParameterSets, shouldSkipInAccessUnit(firstByte: base[range.lowerBound], codec: codec) {
+          continue
+        }
+        totalLength += 4 + range.count
+      }
+      guard totalLength > 0 else { return Data() }
+      var output = Data(capacity: totalLength)
+      for range in ranges {
+        if excludingParameterSets, shouldSkipInAccessUnit(firstByte: base[range.lowerBound], codec: codec) {
+          continue
+        }
+        var length = UInt32(range.count).bigEndian
+        withUnsafeBytes(of: &length) { output.append(contentsOf: $0) }
+        output.append(base.advanced(by: range.lowerBound), count: range.count)
+      }
+      return output
+    }
+  }
+
+  private static func shouldSkipInAccessUnit(firstByte: UInt8, codec: LiveVideoCodec) -> Bool {
+    switch codec {
+    case .h264:
+      let type = firstByte & 0x1F
+      return type == nalTypeSps || type == nalTypePps || type == nalTypeAccessUnitDelimiter || type == nalTypeFiller
+    case .hevc:
+      let type = (firstByte >> 1) & 0x3F
+      return type == hevcNalTypeVps || type == hevcNalTypeSps || type == hevcNalTypePps
+        || type == hevcNalTypeAud || type == hevcNalTypeFiller
+    }
+  }
+
+  /// First SPS/PPS slices found in `ranges` without allocating on P-frames.
+  static func parameterSets(in data: Data, ranges: [Range<Int>]) -> (sps: [UInt8], pps: [UInt8])? {
+    data.withUnsafeBytes { raw in
+      guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+      var spsRange: Range<Int>?
+      var ppsRange: Range<Int>?
+      for range in ranges {
+        let type = base[range.lowerBound] & 0x1F
+        if type == nalTypeSps, spsRange == nil { spsRange = range }
+        else if type == nalTypePps, ppsRange == nil { ppsRange = range }
+        if spsRange != nil && ppsRange != nil { break }
+      }
+      guard let spsRange, let ppsRange else { return nil }
+      let sps = Array(UnsafeBufferPointer(start: base.advanced(by: spsRange.lowerBound), count: spsRange.count))
+      let pps = Array(UnsafeBufferPointer(start: base.advanced(by: ppsRange.lowerBound), count: ppsRange.count))
+      return (sps, pps)
+    }
+  }
+
+  /// First VPS/SPS/PPS slices found in `ranges` without allocating on P-frames.
+  static func hevcParameterSets(in data: Data, ranges: [Range<Int>]) -> (vps: [UInt8], sps: [UInt8], pps: [UInt8])? {
+    data.withUnsafeBytes { raw in
+      guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+      var vpsRange: Range<Int>?
+      var spsRange: Range<Int>?
+      var ppsRange: Range<Int>?
+      for range in ranges {
+        let type = (base[range.lowerBound] >> 1) & 0x3F
+        if type == hevcNalTypeVps, vpsRange == nil { vpsRange = range }
+        else if type == hevcNalTypeSps, spsRange == nil { spsRange = range }
+        else if type == hevcNalTypePps, ppsRange == nil { ppsRange = range }
+        if vpsRange != nil && spsRange != nil && ppsRange != nil { break }
+      }
+      guard let vpsRange, let spsRange, let ppsRange else { return nil }
+      let vps = Array(UnsafeBufferPointer(start: base.advanced(by: vpsRange.lowerBound), count: vpsRange.count))
+      let sps = Array(UnsafeBufferPointer(start: base.advanced(by: spsRange.lowerBound), count: spsRange.count))
+      let pps = Array(UnsafeBufferPointer(start: base.advanced(by: ppsRange.lowerBound), count: ppsRange.count))
+      return (vps, sps, pps)
+    }
   }
 
   /// Builds the HEVC format description VideoToolbox decodes against.
@@ -313,10 +418,11 @@ final class H264SampleBufferFeeder: @unchecked Sendable {
     case recovering
   }
 
-  /// One access unit, split into NAL units. Reading it changes nothing, so the
-  /// owner can look at the picture size before the frame is shown.
+  /// One access unit, scanned into NAL byte ranges. Reading it changes nothing,
+  /// so the owner can look at the picture size before the frame is shown.
   struct Unit {
-    fileprivate let nals: [[UInt8]]
+    fileprivate let annexB: Data
+    fileprivate let ranges: [Range<Int>]
     let keyframe: Bool
     fileprivate let seq: Int?
     fileprivate let format: ParameterSets?
@@ -391,8 +497,8 @@ final class H264SampleBufferFeeder: @unchecked Sendable {
   /// Splits one access unit and reads the format it carries, if any. The
   /// decoder does not see it until `feed(_:)`.
   func read(annexB: Data, keyframe: Bool, seq: Int? = nil) -> Unit {
-    let nals = H264AnnexB.nalUnits(in: annexB)
-    return Unit(nals: nals, keyframe: keyframe, seq: seq, format: readFormat(in: nals))
+    let ranges = H264AnnexB.nalRanges(in: annexB)
+    return Unit(annexB: annexB, ranges: ranges, keyframe: keyframe, seq: seq, format: readFormat(in: annexB, ranges: ranges))
   }
 
   /// Whether `unit` could be shown now: false for a P-frame that the gate holds.
@@ -402,7 +508,7 @@ final class H264SampleBufferFeeder: @unchecked Sendable {
 
   @discardableResult
   func feed(_ unit: Unit) -> Outcome {
-    guard !unit.nals.isEmpty else { return .held }
+    guard !unit.ranges.isEmpty else { return .held }
     if let next = unit.format, next.sets != format?.sets { use(next) }
     guard let renderer = layer?.sampleBufferRenderer else { return .held }
 
@@ -425,9 +531,7 @@ final class H264SampleBufferFeeder: @unchecked Sendable {
     }
     // Before the gate: parameter sets alone must not count as the keyframe
     // that reopens it.
-    let accessUnit = codec == .hevc
-      ? H264AnnexB.hvccAccessUnit(from: unit.nals)
-      : H264AnnexB.avccAccessUnit(from: unit.nals)
+    let accessUnit = H264AnnexB.lengthPrefixedAccessUnit(from: unit.annexB, ranges: unit.ranges, codec: codec)
     guard !accessUnit.isEmpty else {
       if recovering { onNeedsKeyframe?() }
       return recovering ? .recovering : .held
@@ -449,16 +553,16 @@ final class H264SampleBufferFeeder: @unchecked Sendable {
 
   /// The parameter sets in a unit, with their format. The current one comes
   /// back when the bytes did not change, so a repeated set costs no rebuild.
-  private func readFormat(in nals: [[UInt8]]) -> ParameterSets? {
+  private func readFormat(in data: Data, ranges: [Range<Int>]) -> ParameterSets? {
     switch codec {
     case .h264:
-      guard let found = H264AnnexB.parameterSets(in: nals) else { return nil }
+      guard let found = H264AnnexB.parameterSets(in: data, ranges: ranges) else { return nil }
       let sets = [found.sps, found.pps]
       if let format, format.sets == sets { return format }
       return H264AnnexB.formatDescription(sps: found.sps, pps: found.pps)
         .map { ParameterSets(sets: sets, description: $0) }
     case .hevc:
-      guard let found = H264AnnexB.hevcParameterSets(in: nals) else { return nil }
+      guard let found = H264AnnexB.hevcParameterSets(in: data, ranges: ranges) else { return nil }
       let sets = [found.vps, found.sps, found.pps]
       if let format, format.sets == sets { return format }
       return H264AnnexB.hevcFormatDescription(vps: found.vps, sps: found.sps, pps: found.pps)

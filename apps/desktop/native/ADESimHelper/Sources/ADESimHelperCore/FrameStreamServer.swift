@@ -27,7 +27,7 @@ public final class FrameStreamServer {
     public let path: String
 
     private let listener: NWListener
-    private let queue = DispatchQueue(label: "com.ade.sim-helper.stream")
+    private let queue = DispatchQueue(label: "com.ade.sim-helper.stream", qos: .userInteractive)
     private var clients: [ObjectIdentifier: Client] = [:]
     private var configRecord: Data?
     private var started = false
@@ -57,7 +57,7 @@ public final class FrameStreamServer {
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         // Frames are latency-sensitive and already coalesced into whole access
         // units; Nagle would hold a small P-frame back waiting for company.
-        if let tcp = parameters.defaultProtocolStack.internetProtocol as? NWProtocolTCP.Options {
+        if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
         }
         listener = try NWListener(using: parameters)

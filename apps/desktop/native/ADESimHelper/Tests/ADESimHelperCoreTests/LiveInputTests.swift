@@ -201,7 +201,7 @@ final class LiveTouchPlayerTests: XCTestCase {
         XCTAssertEqual(all.map(\.phase), [.begin, .move, .move, .move, .end])
         XCTAssertEqual(Set(all.map(\.edge)), [.bottom])
         XCTAssertEqual(all.map(\.timestamp), [0, 8, 16, 24, 30].map {
-            MachTime.ticks(fromNs: start + LiveTouchPlayer.cushionNs + $0 * 1_000_000)
+            MachTime.ticks(fromNs: start + $0 * 1_000_000)
         })
     }
 

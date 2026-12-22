@@ -58,10 +58,69 @@ public actor DeviceSession {
     /// A `touch` or `multi-touch` that began and has not ended.
     private var scriptedFingerDown = false
 
+    /// Lock-backed snapshot for zero-actor-hop live touch resolution so a finger
+    /// touching down never waits behind 60 fps `handleEncoded` or posture reads.
+    private struct FastTouchSnapshot: Sendable {
+        var foldable: FoldableInput?
+        var activeScreenID: UInt32?
+        var panelMetrics: [UInt32: DeviceMetrics] = [:]
+        var metrics: DeviceMetrics
+    }
+    private nonisolated let fastTouchLock = NSLock()
+    private nonisolated(unsafe) var fastTouchSnapshot: FastTouchSnapshot
+
     init(udid: String, metrics: DeviceMetrics, livePlayer: LiveTouchPlayer?) {
         self.udid = udid
         self.metrics = metrics
         self.livePlayer = livePlayer
+        self.fastTouchSnapshot = FastTouchSnapshot(metrics: metrics)
+    }
+
+    private func syncFastTouch() {
+        let snapshot = FastTouchSnapshot(
+            foldable: foldable,
+            activeScreenID: activeScreenID,
+            panelMetrics: panelMetrics,
+            metrics: metrics
+        )
+        fastTouchLock.withLock { fastTouchSnapshot = snapshot }
+    }
+
+    private static func makeFoldableLiveTouchTarget(
+        foldable: FoldableInput,
+        screenID: UInt32,
+        panel: DeviceMetrics
+    ) -> LiveTouchTarget {
+        LiveTouchTarget(
+            pointWidth: panel.pointWidth,
+            pointHeight: panel.pointHeight
+        ) { phase, points, lifted, edge, timestamp in
+            do {
+                try await foldable.touch(
+                    phase: phase,
+                    screenID: screenID,
+                    points: points,
+                    edge: edge.rawValue,
+                    timestamp: timestamp,
+                    liftedPoints: lifted
+                )
+            } catch {
+                fputs("[hid] Live touch \(phase.rawValue) failed: \(error)\n", stderr)
+            }
+        }
+    }
+
+    /// Synchronous, lock-only live touch target when foldable input & panel
+    /// geometry are already warm. Returns nil on first touch or non-foldables.
+    nonisolated func fastLiveTouchTarget(screenID requested: UInt32?) -> LiveTouchTarget? {
+        let snap = fastTouchLock.withLock { fastTouchSnapshot }
+        guard let foldable = snap.foldable else { return nil }
+        let known = [DuoScreen.cover, DuoScreen.inner]
+        let screenID = requested.flatMap { known.contains($0) || snap.panelMetrics[$0] != nil ? $0 : nil }
+            ?? snap.activeScreenID
+        guard let screenID else { return nil }
+        let panel = snap.panelMetrics[screenID] ?? snap.metrics
+        return Self.makeFoldableLiveTouchTarget(foldable: foldable, screenID: screenID, panel: panel)
     }
 
     public init(udid: String, metrics: DeviceMetrics) {
@@ -152,6 +211,16 @@ public actor DeviceSession {
             self.engine = newEngine
             activeScreenID = nil
             activeEngine = newEngine
+            // Pre-warm CoreDevice foldable HID capability and authoritative
+            // active panel so the very first touch pays zero XPC/setup cost
+            // and never targets a dark inactive panel.
+            Task { [weak self] in
+                guard let self, let foldable = await self.foldableInput() else { return }
+                try? await foldable.setup()
+                if await self.activeScreenID == nil {
+                    await self.followLivePanel()
+                }
+            }
         }
 
         let path = profile == .remote ? "/ios-simulator-video-remote" : "/ios-simulator-video"
@@ -482,6 +551,7 @@ public actor DeviceSession {
         foldableCheckedAt = now
         if await CoreDeviceBridge.shared.supportsHingeAngle(udid: udid) {
             foldable = FoldableInput(udid: udid)
+            syncFastTouch()
         }
         return foldable
     }
@@ -551,6 +621,7 @@ public actor DeviceSession {
     private func measure(_ screenID: UInt32, as size: Dimensions) -> DeviceMetrics? {
         let measured = DeviceMetrics.fromPixels(width: size.width, height: size.height, assumedScale: metrics.scale)
         panelMetrics[screenID] = measured
+        defer { syncFastTouch() }
         guard screenID == activeScreenID, measured != metrics else { return nil }
         metrics = measured
         return measured
@@ -561,6 +632,7 @@ public actor DeviceSession {
     public func applyActiveScreen(_ screenID: UInt32?) async -> DeviceMetrics? {
         guard let screenID, screenID != activeScreenID else { return nil }
         activeScreenID = screenID
+        defer { syncFastTouch() }
         guard let engine else {
             if let known = panelMetrics[screenID] { metrics = known }
             return nil
@@ -743,23 +815,8 @@ public actor DeviceSession {
             let screenID = requested.flatMap { known.contains($0) || panelMetrics[$0] != nil ? $0 : nil }
                 ?? activeScreenID ?? DuoScreen.cover
             let panel = panelMetrics[screenID] ?? metrics
-            return LiveTouchTarget(
-                pointWidth: panel.pointWidth,
-                pointHeight: panel.pointHeight
-            ) { phase, points, lifted, edge, timestamp in
-                do {
-                    try await foldable.touch(
-                        phase: phase,
-                        screenID: screenID,
-                        points: points,
-                        edge: edge.rawValue,
-                        timestamp: timestamp,
-                        liftedPoints: lifted
-                    )
-                } catch {
-                    fputs("[hid] Live touch \(phase.rawValue) failed: \(error)\n", stderr)
-                }
-            }
+            syncFastTouch()
+            return Self.makeFoldableLiveTouchTarget(foldable: foldable, screenID: screenID, panel: panel)
         }
         try await ensureHID()
         let (hid, metrics) = (hid, metrics)

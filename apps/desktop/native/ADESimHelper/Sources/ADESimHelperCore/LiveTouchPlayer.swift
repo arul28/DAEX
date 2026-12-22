@@ -102,11 +102,16 @@ enum MachTime {
 /// that time into the report, so a scroll follows smoothly and a flick lifts at
 /// the speed it was made.
 actor LiveTouchPlayer {
-    /// How long a sample is held to absorb uneven arrival.
-    static let cushionNs: UInt64 = 8_000_000
+    private let serialQueue = DispatchSerialQueue(label: "com.ade.sim-helper.live-touch", qos: .userInteractive)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { serialQueue.asUnownedSerialExecutor() }
+
+    /// How long an early-arriving sample may be held to absorb uneven arrival.
+    /// `begin` never waits for this cushion; steady-state samples already past
+    /// their relative sender time fire immediately with exact Mach timestamps.
+    static let cushionNs: UInt64 = 2_000_000
     /// A gesture whose begin was slow to arrive would lag for its whole length.
     /// Once a later batch shows more slack than this, the gesture moves up.
-    static let slackNs: UInt64 = 4_000_000
+    static let slackNs: UInt64 = 2_000_000
     /// A gesture that waited longer than this for a scripted one is dropped
     /// whole: replaying it later would touch something else.
     private static let maxHoldNs: UInt64 = 1_000_000_000
@@ -234,8 +239,9 @@ actor LiveTouchPlayer {
             // The last gesture's lift never came.
             if let incoming { append(.end, [], incoming.gesture, nil, dueNs: arrivedNs) }
             gestures += 1
-            let due = arrivedNs + Self.cushionNs
-            let origin = due - min(due, Self.ns(newest.atMs))
+            // Begin lands immediately — there is no prior sample to space against,
+            // and holding touch-down adds pure latency to every tap and scroll start.
+            let origin = arrivedNs - min(arrivedNs, Self.ns(newest.atMs))
             incoming = Incoming(gesture: gestures, senderID: batch.gesture, originNs: origin, lastDueNs: 0)
             for (index, sample) in batch.samples.enumerated() {
                 append(index == 0 ? .begin : .move, sample, screenID: batch.screenID)

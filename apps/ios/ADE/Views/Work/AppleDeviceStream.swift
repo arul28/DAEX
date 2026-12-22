@@ -1197,6 +1197,11 @@ final class AppleStreamSocket: NSObject, @unchecked Sendable {
   static let hingeInterval: TimeInterval = 1.0 / 60
 
   let queue = DispatchQueue(label: "com.ade.ios.apple-stream", qos: .userInteractive)
+  /// Dedicated send lane for live touch & hinge packets so outgoing finger
+  /// input never queues behind incoming 60 fps video parsing and decode.
+  private let inputQueue = DispatchQueue(label: "com.ade.ios.apple-stream-input", qos: .userInteractive)
+  private let taskLock = NSLock()
+  private var activeTask: URLSessionWebSocketTask?
 
   @MainActor var onOpen: (() -> Void)?
   @MainActor var onError: ((AppleStreamSocketFailure) -> Void)?
@@ -1283,10 +1288,45 @@ final class AppleStreamSocket: NSObject, @unchecked Sendable {
   /// Part of one gesture: `[dtMs, x, y]` or `[dtMs, x, y, x2, y2]` rows, with
   /// the points as fractions of the raw frame. Fire and forget, in order, and
   /// never replaced: the times are what makes a flick a flick.
+  ///
+  /// Dispatched on `inputQueue` directly to the live WebSocket task so touch
+  /// uplink never sits behind video frame parsing/decoding on `queue`.
   func sendLiveTouch(gestureId: Int, phase: String, screenId: Int?, samples: [[Double]]) {
-    var message: [String: Any] = ["t": "touch", "g": gestureId, "p": phase, "s": samples]
-    if let screenId { message["scr"] = screenId }
-    queue.async { [message] in self.send(message) }
+    let text = Self.encodeLiveTouchJSON(gestureId: gestureId, phase: phase, screenId: screenId, samples: samples)
+    inputQueue.async { [weak self] in
+      guard let task = self?.currentTask() else { return }
+      task.send(.string(text)) { _ in }
+    }
+  }
+
+  private func currentTask() -> URLSessionWebSocketTask? {
+    taskLock.withLock { activeTask }
+  }
+
+  /// Direct JSON builder for the 120 Hz touch hot path — avoids Objective-C
+  /// `NSNumber`/`NSArray` bridging inside `JSONSerialization` on every sample.
+  private static func encodeLiveTouchJSON(
+    gestureId: Int,
+    phase: String,
+    screenId: Int?,
+    samples: [[Double]]
+  ) -> String {
+    var out = "{\"t\":\"touch\",\"g\":\(gestureId),\"p\":\"\(phase)\""
+    if let screenId {
+      out += ",\"scr\":\(screenId)"
+    }
+    out += ",\"s\":["
+    for (rowIndex, row) in samples.enumerated() {
+      if rowIndex > 0 { out.append(",") }
+      out.append("[")
+      for (colIndex, value) in row.enumerated() {
+        if colIndex > 0 { out.append(",") }
+        out += String(value)
+      }
+      out.append("]")
+    }
+    out += "]}"
+    return out
   }
 
   /// Asks the host for a keyframe now, instead of at its next interval.
@@ -1315,7 +1355,9 @@ final class AppleStreamSocket: NSObject, @unchecked Sendable {
     received = 0
     // The host starts every viewer at a keyframe; ask only when it did not.
     lastKeyframeRequest = Date()
-    let configuration = URLSessionConfiguration.default
+    let configuration = URLSessionConfiguration.ephemeral
+    // Interactive low-latency AV Wi-Fi QoS (WMM AC_VI) and no disk cache I/O.
+    configuration.networkServiceType = .responsiveAV
     // A viewer that cannot reach the Mac should say so, not sit on a spinner
     // until the system's default minute is up.
     configuration.timeoutIntervalForRequest = 15
@@ -1325,13 +1367,16 @@ final class AppleStreamSocket: NSObject, @unchecked Sendable {
     callbacks.underlyingQueue = queue
     let session = URLSession(configuration: configuration, delegate: self, delegateQueue: callbacks)
     let task = session.webSocketTask(with: request)
+    task.priority = URLSessionTask.highPriority
     self.session = session
     self.task = task
+    taskLock.withLock { self.activeTask = task }
     task.resume()
     receive(from: task)
   }
 
   private func tearDown() {
+    taskLock.withLock { self.activeTask = nil }
     task?.cancel(with: .goingAway, reason: nil)
     task = nil
     session?.invalidateAndCancel()
