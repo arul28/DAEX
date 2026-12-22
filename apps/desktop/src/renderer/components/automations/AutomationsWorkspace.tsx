@@ -1172,7 +1172,7 @@ export function AutomationsWorkspace({
     [eventWaits.entries, view],
   );
   // The picked wait stays open when it ends, so what it came to can be read.
-  const selectedWait = eventWaits.entries.find((entry) => entry.key === selectedWaitKey) ?? visibleWaits[0] ?? null;
+  const selectedWait = visibleWaits.find((entry) => entry.key === selectedWaitKey) ?? visibleWaits[0] ?? null;
   const openWaitForm = () => setWaitForm((current) => ({ draft: current?.draft ?? blankEventWaitDraft(machines), open: true }));
   const cancelWait = async (entry: EventWaitEntry) => {
     const ok = await confirmDialog({

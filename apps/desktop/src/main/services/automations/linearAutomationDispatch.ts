@@ -286,3 +286,24 @@ export function buildLinearAutomationDispatches(event: LinearIngressEventRecord)
 
   return dispatches;
 }
+
+/** Match a wait against the sparse change set. Saved rules retain their existing
+ * dispatch precedence when an update changes both state and assignment. */
+export function linearWaitFacts(dispatches: readonly LinearAutomationDispatch[]) {
+  const types = new Set(dispatches.map(d => d.triggerType));
+  const first = dispatches[0];
+  const data = readNested(first?.rawPayload, "data");
+  const comment = first?.triggerType === "linear.comment_created";
+  const issue = comment ? readNested(data, "issue") : data;
+  const state = readString(readNested(issue, "state"), "name") ?? readString(issue, "stateName");
+  const prev = readNested(first?.rawPayload, "updatedFrom");
+  if (first?.triggerType.startsWith("linear.issue_") && first.eventName === "update" && prev) {
+    if (!("assigneeId" in prev || "assignee" in prev)) types.delete("linear.issue_assigned");
+    if ("stateId" in prev || "state" in prev || "stateName" in prev) types.add("linear.issue_status_changed");
+    if (!types.size) types.add("linear.issue_updated");
+  }
+  return [...types].map(event => ({
+    event, state, issue: first?.linear?.issue.id,
+    identifier: readString(issue, "identifier") ?? readString(data, "issueIdentifier"),
+  }));
+}

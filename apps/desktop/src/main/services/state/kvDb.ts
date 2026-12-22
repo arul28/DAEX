@@ -4495,6 +4495,8 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   `);
   db.run("create index if not exists idx_chat_event_waits_active on chat_event_waits(project_id, status, event, expires_at)");
 
+  db.run("create index if not exists idx_chat_event_waits_session on chat_event_waits(project_id, session_id, updated_at)");
+
   // PR Watch / Ship (`prChatWatchStore.ts`). Machine-local: see
   // LOCAL_ONLY_CRR_EXCLUDED_TABLES.
   db.run(`

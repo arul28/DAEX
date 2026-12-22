@@ -6844,10 +6844,10 @@ function readIgnoreOwnershipArg(args: string[]): { ignoreOwnership: true } | Rec
   return readFlag(args, ["--ignore-ownership", "--ignore-owner"]) ? { ignoreOwnership: true } : {};
 }
 
-function parseScheduledWorkDelaySeconds(value: string): number {
+function parseScheduledWorkDelaySeconds(value: string, flag = "--in"): number {
   const match = /^(\d+)(s|m|h|d|w)$/i.exec(value.trim());
   if (!match) {
-    throw new CliUsageError("--in must be a positive duration such as 30s, 12m, 2h, 3d, or 1w.");
+    throw new CliUsageError(flag + " must be a positive duration such as 30s, 12m, 2h, 3d, or 1w.");
   }
   const amount = Number(match[1]);
   const unitSeconds: Record<string, number> = {
@@ -6859,7 +6859,7 @@ function parseScheduledWorkDelaySeconds(value: string): number {
   };
   const seconds = amount * unitSeconds[match[2]!.toLowerCase()]!;
   if (!Number.isSafeInteger(seconds) || seconds < 1) {
-    throw new CliUsageError("--in must resolve to a positive, safely representable number of seconds.");
+    throw new CliUsageError(flag + " must resolve to a positive, safely representable number of seconds.");
   }
   return seconds;
 }
@@ -12290,7 +12290,7 @@ function eventWaitStep(args: string[], sessionId: string, event: string, targets
     if (value != null) input[key] = value;
   }
   const timeout = readValue(args, ["--timeout"]);
-  if (timeout != null) input.timeoutSeconds = parseScheduledWorkDelaySeconds(timeout);
+  if (timeout != null) input.timeoutSeconds = parseScheduledWorkDelaySeconds(timeout, "--timeout");
   return { kind: "execute", label: "Wait for event", steps: [actionStep("result", "chat", "createEventWait", input)] };
 }
 
@@ -37836,6 +37836,10 @@ async function runServe(
   botsSyncHost = scouts?.syncHost ?? null;
   botsChatRoot = scouts ? { projectId: scouts.projectId, rootPath: scouts.botsStateRoot } : null;
   let cloudBootLaunchId: string | null = null;
+  const sweepGithubHeader = createSavedGithubHeaderSweep({ logger: headlessProjectLogger });
+  const cloudWaits = cloudInstanceId && !embedded && isAdeCloudComputer()
+    ? await import("./services/cloudChats/cloudRestSave")
+    : null;
   scopeRegistry = new ProjectScopeRegistry(projectRegistry, {
     runtimeSocketPath: socketPath,
     ...(scouts ? { scouts: scouts.link } : {}),
@@ -37848,7 +37852,18 @@ async function runServe(
     cloudBootLaunchId: () => cloudBootLaunchId,
     // Older clones saved the GitHub sign-in header in .git/config: take it out
     // once per project, off the open path (one file read when there is none).
-    onProjectOpened: createSavedGithubHeaderSweep({ logger: headlessProjectLogger }),
+    onProjectOpened: (root, runtime) => {
+      if (cloudWaits) {
+        runtime.automationService?.eventWaits.setAdmissionCheck(() => {
+          const runtimes = scopeRegistry.listReady().map(scope => scope.runtime);
+          const registration = cloudWaits.eventWakeSubscriptions(runtimes, brainAccountAuthService.getStatus().userId ?? null);
+          if (registration.rulesReadFailed || registration.waitsUncovered) {
+            throw new Error("This Cloud computer cannot register another event wake. Check integrations or cancel unused waits first.");
+          }
+        });
+      }
+      sweepGithubHeader(root);
+    },
     // A project removed during a repair's teardown: that teardown already
     // handed its emulators off, and nothing will re-adopt them.
     onUnregisterAfterHandOff: async (projectRoot) => {

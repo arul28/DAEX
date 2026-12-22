@@ -1479,7 +1479,8 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         return headCursor;
       };
       let startCursor = getIngressCursor("github-relay");
-      if (!startCursor && !relayHistorySkipChecked && repo && !useLegacyProjectRoute) {
+      if (!startCursor && !relayHistorySkipChecked && repo && !useLegacyProjectRoute
+        && !args.automationService?.eventWaits?.has("github")) {
         startCursor = await commitSkippedRelayHistory(repo, await fetchRelayHeadCursor(), "initial");
       }
 
@@ -1684,6 +1685,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           : null;
         if (responseCursor) pageLastCursor = responseCursor;
         if (payload.cursorExpired === true && repo) {
+          await run.wait(Promise.resolve(args.automationService?.eventWaits?.reconcile(`${repo.owner}/${repo.name}`)));
           await run.wait(Promise.resolve(args.prService?.reconcileGithubStacks(repo)));
         }
         // Commit only after every event and any cursor-expiry repair in this

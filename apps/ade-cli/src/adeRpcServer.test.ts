@@ -512,6 +512,9 @@ function createRuntime() {
         hasAsk: false,
         queued: 0,
       })),
+      createEventWait: vi.fn(async (args: unknown) => args),
+      listEventWaits: vi.fn(() => []),
+      cancelEventWait: vi.fn((args: unknown) => args),
       createScheduledWork: vi.fn(async ({ sessionId, cron, runAt, prompt, recurring = true }: {
         sessionId: string;
         cron?: string;
@@ -2624,10 +2627,7 @@ describe("adeRpcServer", () => {
       events: [],
       sessionFound: true,
     }));
-    const getChatEventHistoryPage = vi.fn(async (
-      sessionId: string,
-      options: { beforeOffset: number },
-    ) => ({
+    const getChatEventHistoryPage = vi.fn(async (sessionId: string, options: { beforeOffset: number }) => ({
       sessionId,
       events: [],
       startOffset: options.beforeOffset,
@@ -2959,6 +2959,18 @@ describe("adeRpcServer", () => {
     expect(
       vi.mocked(fixture.runtime.sessionService.requestAttention).mock.calls.some((call: unknown[]) => call[0] === "chat-2"),
     ).toBe(false);
+
+    const merge = { event: "github.pr_merged", numbers: [3608, 3610], targetBranch: "main" };
+    expect((await callTool(handler, "waitForEvent", merge)).isError).toBeUndefined();
+    const chat = fixture.runtime.agentChatService;
+    expect(chat.createEventWait).toHaveBeenCalledWith({ sessionId: "chat-1", ...merge });
+    for (const action of ["createEventWait", "listEventWaits", "cancelEventWait"]) {
+      const args = { sessionId: "chat-2" };
+      expect((await callTool(handler, "run_ade_action", { domain: "chat", action, args })).isError).toBe(true);
+    }
+    expect(chat.createEventWait).toHaveBeenCalledTimes(1);
+    expect(chat.cancelEventWait).not.toHaveBeenCalled();
+    expect(chat.listEventWaits).not.toHaveBeenCalled();
 
     const ownScheduledWorkCreate = await callTool(handler, "run_ade_action", {
       domain: "chat",

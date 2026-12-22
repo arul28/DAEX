@@ -671,6 +671,7 @@ describe("createCloudRestSave PR wakes", () => {
     } as unknown as AdeRuntime;
 
     const result = eventWakeSubscriptions([runtime], "user-1");
+    expect(result.waitsUncovered).toBe(true);
     expect(result.topics).toEqual(["github-repo:acme/chunked", "github-repo:acme/overflow"]);
     // Overflow stays capped at ROUTINE_EVENT_FILTERS_PER_TOPIC, never omitted (unfiltered).
     expect(result.filters["github-repo:acme/overflow"]).toHaveLength(ROUTINE_EVENT_FILTERS_PER_TOPIC);

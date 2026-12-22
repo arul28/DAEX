@@ -1,3 +1,4 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../../../shared/chatEventWait";
 import { browserAttachmentUploader, supportsChunkedUploads } from "./attachmentUpload";
 import type { DeletedChatListResult, DeletedChatRemoveResult, DeletedChatReopenResult } from "../../../shared/types/deletedChats";
 import type { AgentCliTypeArgs, AgentCliTypeResult, ExternalSessionDetail, ResolveLaneBranchVarsResult } from "../../../shared/types";
@@ -187,7 +188,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   function callRequired<T>(
     action: string,
     args: unknown,
-    capability: "Event waits" | "Scheduled work" | "Chat history" | "Chat" | "Usage limit" | "Usage",
+    capability: "Scheduled work" | "Chat history" | "Chat" | "Usage limit" | "Usage",
     idempotent: boolean,
   ): Promise<T> {
     if (!idempotent) return commands.call<T>(action, asRecord(args), mutation);
@@ -707,17 +708,17 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         args,
       );
     },
-    createEventWait: async (args: unknown, pin?: RuntimePinArg) => {
+    createEventWait: async (args: CreateEventWaitArgs, pin?: RuntimePinArg) => {
       guardPin("createEventWait", pin);
-      return await callRequired<Awaited<ReturnType<import("../../../shared/chatEventWait").EventWaitApi["createEventWait"]>>>("chat.createEventWait", args, "Event waits", false);
+      return await callRequiredMutation<CreatedEventWait>("chat.createEventWait", args);
     },
-    listEventWaits: async (args: unknown, pin?: RuntimePinArg) => {
+    listEventWaits: async (args: ListEventWaitsArgs | undefined, pin?: RuntimePinArg) => {
       guardPin("listEventWaits", pin);
-      return await callRequired<Awaited<ReturnType<import("../../../shared/chatEventWait").EventWaitApi["listEventWaits"]>>>("chat.listEventWaits", args, "Event waits", false);
+      return await callRequired<ChatEventWait[]>("chat.listEventWaits", args, "Chat", true);
     },
-    cancelEventWait: async (args: unknown, pin?: RuntimePinArg) => {
+    cancelEventWait: async (args: CancelEventWaitArgs, pin?: RuntimePinArg) => {
       guardPin("cancelEventWait", pin);
-      return await callRequired<Awaited<ReturnType<import("../../../shared/chatEventWait").EventWaitApi["cancelEventWait"]>>>("chat.cancelEventWait", args, "Event waits", false);
+      return await callRequiredMutation<ChatEventWait>("chat.cancelEventWait", args);
     },
     createScheduledWork: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("createScheduledWork", pin);

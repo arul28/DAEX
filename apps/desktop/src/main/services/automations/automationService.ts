@@ -2496,6 +2496,10 @@ export function createAutomationService({
       emit({ type: "event-waits-updated" });
       agentChatServiceRef?.notifyEventWaitChange?.(sessionId);
     },
+    recoverPr: (repo, number) => {
+      if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
+      return agentChatServiceRef.readEventWaitPr(repo, number);
+    },
     deliver: (wait, recovering) => {
       if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
       return agentChatServiceRef.deliverEventWait(wait, recovering);

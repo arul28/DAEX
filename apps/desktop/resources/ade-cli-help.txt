@@ -563,6 +563,8 @@ Pull requests
     $ daex prs stacks unstack --stack 8             Remove eligible pull requests from a GitHub stack
     $ daex prs link-chat --pr <ade-pr-id> --session <id>   Link a pull request to a chat
     $ daex prs unlink-chat --pr <ade-pr-id> --session <id>  Unlink a pull request from a chat (does not revive as fallback)
+    $ daex prs watch 12,13 --on merge [--base main] [--any] [--prompt "..."]
+                                             Wake once after both PRs merge. --on close means closed without merging.
     $ daex prs watch <pr> [--chat <id>]    Wake the chat on each PR change (failed check, checks passed, comments, conflict, merge)
     $ daex prs ship <pr> [--chat <id>]     Watch + standing instructions to take the PR to merged; waits for CI and review bots
     $ daex prs unwatch <pr> [--chat <id>]  Stop watching. <pr> is a DAEX PR id, a PR number, or a PR URL
@@ -911,6 +913,11 @@ Work chats
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
+    $ daex chat wait-event <event> [--numbers 12,13] [--any] [--base main] [--issue ENG-1] [--state Done]
+                                   [--prompt "..."] [--title "..."] [--timeout 6h] [--session <id>]
+                                                    Wake once via relay. webhook returns a private, single-use URL.
+    $ daex chat events-list                         Supported one-time events
+    $ daex chat event-waits [--history | --cancel <id>]   Inspect or cancel this chat's waits
     $ daex chat scheduled-work create --in 12m --prompt "<text>"
                                                     Wake a chat later; also list, cancel, status, pause, resume
                                                     (daex chat scheduled-work --help)

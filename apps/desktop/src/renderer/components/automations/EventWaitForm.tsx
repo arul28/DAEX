@@ -133,7 +133,7 @@ export function EventWaitForm({
   const machine = machines.find((candidate) => candidate.machineId === draft.machineId)
     ?? (machines.length === 1 ? machines[0]! : null);
   const machineBlocked = machine ? machineBlockedReason(machine) : null;
-  const { chats, failed: chatsFailed } = useRecentChats(machineBlocked ? null : machine?.pin ?? null);
+  const { chats, failed: chatsFailed } = useRecentChats(machine?.pin ?? null, !machineBlocked, true);
   const chat = chats?.find((candidate) => candidate.sessionId === draft.sessionId) ?? null;
   const conditions = eventWaitConditions(draft.event);
   const source = sourceForTriggerType(draft.event);

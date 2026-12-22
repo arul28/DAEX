@@ -263,10 +263,12 @@ describe("automationIngressService", () => {
       nextCursor: "seq:2",
     }), { headers: { "content-type": "application/json" } }));
 
+    const waitSignal = vi.fn();
     service = createAutomationIngressService({
       logger: makeLogger() as never,
       automationService: {
         updateIngressStatus: (patch: Record<string, unknown>) => updates.push(patch),
+        eventWaits: { has: () => true, start() {}, signal: waitSignal },
         dispatchIngressTrigger,
         getIngressCursor: (source: string) => cursors.get(source) ?? null,
         setIngressCursor: ({ source, cursor }: { source: string; cursor: string | null }) => {
@@ -294,6 +296,9 @@ describe("automationIngressService", () => {
 
     await service.pollNow();
 
+    expect(waitSignal).toHaveBeenCalledWith(expect.objectContaining({
+      event: "github.pr_review_submitted", number: 42, repo: "arul28/ADE", targetBranch: "main", at: receivedAt,
+    }));
     // `github.pr_*` rules match only the typed event. Sending it where a poller
     // also does would start one rule twice for one PR.
     const typedCalls = dispatchIngressTrigger.mock.calls.filter(([args]) => args.triggerType !== "github-webhook");

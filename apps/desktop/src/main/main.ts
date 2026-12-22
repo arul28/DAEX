@@ -7590,12 +7590,7 @@ app.whenReady().then(async () => {
             // every trigger for the delivery has been handed to the engine; a
             // failing rule logs and never wedges polling.
             const dispatches = buildLinearAutomationDispatches(record);
-            for (const dispatch of dispatches) {
-              automationService.eventWaits.signal({
-                event: dispatch.triggerType, at: record.createdAt, issue: dispatch.linear?.issue.id,
-                identifier: record.issueIdentifier ?? undefined, state: dispatch.linear?.issue.state,
-              });
-            }
+            automationService.eventWaits.signalLinear(dispatches, record.createdAt);
             await Promise.all(dispatches.map((dispatch) =>
               automationService!.dispatchIngressTrigger(dispatch).catch((error) => {
                 logger.warn("automations.linear_relay_dispatch_failed", {

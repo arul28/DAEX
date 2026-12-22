@@ -385,7 +385,8 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
     accountOtherMachines: 0,
     // Filled in below, and only when it decides the exit.
     laneShares: 0,
-    automations: perRuntime("automations", (runtime) => (runtime.automationService?.list() ?? [])
+    automations: perRuntime("automations", (runtime) => Number(runtime.automationService?.eventWaits?.hasActive() ?? false)
+      + (runtime.automationService?.list() ?? [])
       .filter((rule) => rule.enabled !== false && rule.runsHere !== false).length),
     linearIngress: linear == null ? null : linear > 0,
     scouts: readOrNull("scouts", sources.scouts),

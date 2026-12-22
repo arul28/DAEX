@@ -597,12 +597,13 @@ export function eventWakeSubscriptions(
   runtimes: readonly AdeRuntime[],
   userId: string | null,
   logger?: { warn(event: string, meta?: Record<string, unknown>): void } | null,
-): { topics: string[]; filters: Record<string, RoutineEventFilter[]>; rulesReadFailed?: boolean } {
+): { topics: string[]; filters: Record<string, RoutineEventFilter[]>; rulesReadFailed?: boolean; waitsUncovered?: boolean } {
   const topics = new Set<string>();
   const topicFilters = new Map<string, RoutineEventFilter[] | "unfiltered">();
   const waitFiltersByTopic = new Map<string, ParsedWaitFilter[]>();
   const ownUser = userId && TOPIC_ID.test(userId) ? userId : null;
   let rulesReadFailed = false;
+  let waitsUncovered = false;
 
   const recordFilters = (topic: string, triggers: ReadonlyArray<Parameters<typeof routineEventFilterFromTrigger>[0]>) => {
     const existing = topicFilters.get(topic);
@@ -736,10 +737,13 @@ export function eventWakeSubscriptions(
         base.repo = repo;
         targetTopic = `github-repo:${repo}`;
       } else if (base.type.startsWith("linear.") && !base.type.startsWith("linear.agent_")) {
-        if (!linearOrgId) continue;
+        if (!linearOrgId) { waitsUncovered = true; continue; }
         targetTopic = `linear-org:${linearOrgId}`;
       } else if (base.type === "webhook") {
-        if (!ownUser || !base.webhook?.hookId || !registeredHooks.has(base.webhook.hookId)) continue;
+        if (!ownUser || !base.webhook?.hookId || !registeredHooks.has(base.webhook.hookId)) {
+          waitsUncovered = true;
+          continue;
+        }
         targetTopic = `hooks-account:${ownUser}`;
       } else {
         continue;
@@ -750,6 +754,7 @@ export function eventWakeSubscriptions(
     }
   }
 
+  const savedTopics = new Set(topics);
   // Merge wait filters per topic: coalesce `numbers` across identical bases, chunk to
   // `ROUTINE_EVENT_NUMBERS_MAX`, and cap at `ROUTINE_EVENT_FILTERS_PER_TOPIC` without ever
   // degrading to `"unfiltered"`.
@@ -801,6 +806,7 @@ export function eventWakeSubscriptions(
       list.push(filter);
     }
     if (capped) {
+      waitsUncovered = true;
       logger?.warn("cloud.rest_save_event_wait_filters_capped", {
         topicKind: topic.slice(0, topic.indexOf(":")),
         limit: ROUTINE_EVENT_FILTERS_PER_TOPIC,
@@ -812,7 +818,8 @@ export function eventWakeSubscriptions(
     }
   }
 
-  const sortedTopics = [...topics].sort().slice(0, MAX_EVENT_WAKE_TOPICS);
+  const sortedTopics = [...[...savedTopics].sort(), ...[...topics].filter(topic => !savedTopics.has(topic)).sort()]
+    .slice(0, MAX_EVENT_WAKE_TOPICS).sort();
   const filters: Record<string, RoutineEventFilter[]> = {};
   for (const topic of sortedTopics) {
     const entry = topicFilters.get(topic);
@@ -820,7 +827,12 @@ export function eventWakeSubscriptions(
       filters[topic] = entry;
     }
   }
-  return { topics: sortedTopics, filters, ...(rulesReadFailed ? { rulesReadFailed: true } : {}) };
+  if ([...waitFiltersByTopic.keys()].some(topic => !sortedTopics.includes(topic))) waitsUncovered = true;
+  return {
+    topics: sortedTopics, filters,
+    ...(rulesReadFailed ? { rulesReadFailed: true } : {}),
+    ...(waitsUncovered ? { waitsUncovered: true } : {}),
+  };
 }
 
 /** Sorted topic names only, kept for callers and tests that inspect the topic list. */
@@ -1315,7 +1327,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     if (proof.counts.sent > 0) report.proofs = proof.counts.sent;
     // 5. The events that wake this computer at rest: a Linear workspace or webhook a rule here acts on.
     if (idle()) {
-      const { topics, filters, rulesReadFailed } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger);
+      const { topics, filters, rulesReadFailed, waitsUncovered } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger);
+      if (waitsUncovered) logger.warn("cloud.rest_save_wait_capacity_changed", { topicCount: topics.length });
       const digest = JSON.stringify({ topics, filters });
       const same = state.eventWakesDigest === digest;
       // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.

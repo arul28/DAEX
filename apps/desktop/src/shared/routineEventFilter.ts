@@ -113,6 +113,10 @@ export type RoutineEventFilter = {
   stateTransition?: string;
   /** Linear: any one of these fields changed. */
   changedFields?: string[];
+  /** A transient wait must never wake a resting computer after expiry. */
+  waitUntil?: string;
+  linearIssue?: string;
+  linearState?: string;
   /** GitHub: PR or issue numbers; any one matches. */
   numbers?: number[];
   /** Custom webhooks: the hook, and its "only run when" conditions (`AutomationWebhookFilter`). */
@@ -129,6 +133,9 @@ export type RoutineEventFacts = {
   type: string;
   eventName?: string | null;
   repo?: string | null;
+  linearIssueId?: string;
+  linearIdentifier?: string;
+  linearState?: string;
   /** GitHub: PR or issue number. */
   number?: number | null;
   branch?: string | null;
@@ -209,6 +216,14 @@ function regexPasses(pattern: string | undefined, text: string | null | undefine
 export function routineEventMatches(filter: RoutineEventFilter, facts: RoutineEventFacts): boolean {
   const type = routineEventType(filter.type);
   if (!type || type !== routineEventType(facts.type)) return false;
+
+  if (filter.waitUntil && Date.parse(filter.waitUntil) <= Date.now()) return false;
+  if (filter.linearIssue) {
+    const issue = filter.linearIssue.toLowerCase();
+    const value = issue.includes("-") && !/^[0-9a-f]{8}-/.test(issue) ? facts.linearIdentifier : facts.linearIssueId;
+    if (value && value.toLowerCase() !== issue) return false;
+  }
+  if (filter.linearState && facts.linearState && filter.linearState.toLowerCase() !== facts.linearState.toLowerCase()) return false;
 
   if (type === "github.pr_merged") {
     const expected = (filter.targetBranch ?? filter.branch ?? "").trim();
@@ -330,7 +345,7 @@ export function normalizeRoutineEventFilter(raw: unknown): RoutineEventFilter | 
   const type = routineEventType(typeof source.type === "string" ? source.type : null);
   if (!type) return null;
   const filter: RoutineEventFilter = { type };
-  for (const key of ["branch", "targetBranch", "event", "titleRegex", "bodyRegex", "repo", "project", "team", "assignee", "stateTransition"] as const) {
+  for (const key of ["linearIssue", "linearState", "waitUntil", "branch", "targetBranch", "event", "titleRegex", "bodyRegex", "repo", "project", "team", "assignee", "stateTransition"] as const) {
     const value = text(source[key]);
     if (value) filter[key] = value;
   }
@@ -405,7 +420,7 @@ export function clipRoutineEventFacts(facts: RoutineEventFacts, maxChars = ROUTI
   const short = (value: string | null | undefined) => (typeof value === "string" ? value.slice(0, TEXT_MAX) : value);
   const list = (value: string[] | null | undefined) => (Array.isArray(value) ? value.slice(0, 50).map((entry) => String(entry).slice(0, TEXT_MAX)) : value);
   const out: RoutineEventFacts = { ...facts };
-  for (const key of ["eventName", "repo", "branch", "targetBranch", "author", "title", "draftState", "project", "team", "assignee", "stateTransition"] as const) {
+  for (const key of ["linearIssueId", "linearIdentifier", "linearState", "eventName", "repo", "branch", "targetBranch", "author", "title", "draftState", "project", "team", "assignee", "stateTransition"] as const) {
     if (key in out) (out as Record<string, unknown>)[key] = short(out[key] as string | null | undefined);
   }
   for (const key of ["labels", "keywords", "changedFields"] as const) {

@@ -485,7 +485,10 @@ function waitWords(args: Record<string, unknown>): string | null {
 
 /** The keys of a `waitForEvent` call: what it watches, by its event or by its title. */
 function waitObjectives(args: Record<string, unknown>): string[] {
-  const subject = [waitNumbers(args).join(","), str(args.issue) ?? "", str(args.targetBranch) ?? ""].join("|");
+  const subject = [
+    waitNumbers(args).join(","), str(args.issue), str(args.targetBranch), str(args.state), str(args.match) ?? "all",
+    args.event === "webhook" ? objectiveText(args.title) ?? objectiveText(args.prompt) : null,
+  ].join("|");
   const title = objectiveText(args.title);
   return objectiveKeys(`waitForEvent:${subject}`, objectiveText(args.event), title ? `title ${title}` : null);
 }

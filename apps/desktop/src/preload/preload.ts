@@ -1,3 +1,4 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
 import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
 import type {
@@ -10808,11 +10809,11 @@ const adeBridge = {
           ),
       );
     },
-    createEventWait: async (args: Parameters<import("../shared/chatEventWait").EventWaitApi["createEventWait"]>[0], pin?: OpenProjectBinding | null): Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["createEventWait"]>>> =>
+    createEventWait: async (args: CreateEventWaitArgs, pin?: OpenProjectBinding | null): Promise<CreatedEventWait> =>
       callPinnedOrBoundRuntimeActionOr(pin, "chat", "createEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCreateEventWait, args)),
-    listEventWaits: async (args: Parameters<import("../shared/chatEventWait").EventWaitApi["listEventWaits"]>[0], pin?: OpenProjectBinding | null): Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["listEventWaits"]>>> =>
+    listEventWaits: async (args: ListEventWaitsArgs | undefined, pin?: OpenProjectBinding | null): Promise<ChatEventWait[]> =>
       callPinnedOrBoundRuntimeActionOr(pin, "chat", "listEventWaits", { args }, () => ipcRenderer.invoke(IPC.agentChatListEventWaits, args)),
-    cancelEventWait: async (args: Parameters<import("../shared/chatEventWait").EventWaitApi["cancelEventWait"]>[0], pin?: OpenProjectBinding | null): Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["cancelEventWait"]>>> =>
+    cancelEventWait: async (args: CancelEventWaitArgs, pin?: OpenProjectBinding | null): Promise<ChatEventWait> =>
       callPinnedOrBoundRuntimeActionOr(pin, "chat", "cancelEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCancelEventWait, args)),
     createScheduledWork: async (
       args: AgentChatCreateScheduledWorkArgs,

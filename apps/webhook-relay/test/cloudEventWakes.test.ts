@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { githubEventFacts } from "../src/cloudEventWakes";
+import { githubEventFacts, linearEventFacts } from "../src/cloudEventWakes";
 import {
   ROUTINE_EVENT_NUMBERS_MAX,
   clipRoutineEventFacts,
@@ -7,6 +7,19 @@ import {
   routineEventFiltersMatch,
   type RoutineEventFilter,
 } from "../../desktop/src/shared/routineEventFilter";
+
+it("narrows sparse Linear updates and nested comments before waking a paid computer", () => {
+  const data = { id: "uuid", identifier: "ENG-8", assigneeId: "person", state: { name: "Done" } };
+  const facts = linearEventFacts("Issue", "update", { data, updatedFrom: { stateId: "old" } }, "changed");
+  const filter = { type: "linear.issue_status_changed" as const, linearIssue: "eng-8", linearState: "Done" };
+  const matches = (condition: RoutineEventFilter) => facts.some(fact => routineEventFiltersMatch([condition], fact));
+  expect(matches(filter)).toBe(true);
+  expect(matches({ ...filter, linearIssue: "ENG-9" })).toBe(false);
+  expect(matches({ ...filter, linearState: "Open" })).toBe(false);
+  expect(matches({ ...filter, waitUntil: "2020-01-01T00:00:00Z" })).toBe(false);
+  const comment = linearEventFacts("Comment", "create", { data: { user: { name: "person" }, issue: data } }, "comment");
+  expect(comment[0]).toMatchObject({ type: "linear.comment_created", linearIdentifier: "ENG-8" });
+});
 
 describe("githubEventFacts + routineEventFiltersMatch number/targetBranch precision", () => {
   const prPayload = (overrides: Record<string, unknown> = {}) => ({

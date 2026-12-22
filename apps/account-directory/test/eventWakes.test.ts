@@ -28,7 +28,7 @@ function setupGithubRepoWake(filters: unknown) {
     body: JSON.stringify({ topics: [topic], ...(filters === undefined ? {} : { filters: { [topic]: filters } }) }),
   }), env, OWNER, INSTANCE, NOW);
   const wokenIds: string[] = [];
-  const deliver = async (facts: unknown) => {
+  const deliver = async (facts: unknown, now = NOW) => {
     const response = await handleInternalEventWake(new Request("https://directory.test/cloud/internal/event-wake", {
       method: "POST",
       headers: { "content-type": "application/json", [CLOUD_EVENT_WAKE_HEADER]: SECRET },
@@ -36,13 +36,27 @@ function setupGithubRepoWake(filters: unknown) {
     }), env, async (computer) => {
       wokenIds.push(computer.instance_id);
       return "woken";
-    }, NOW);
+    }, now);
     return await response.json();
   };
   return { db, put, deliver, wokenIds };
 }
 
 describe("account-directory event wakes number/targetBranch filtering", () => {
+  it("respects cooldown within one sleep, then wakes for a second PR after a new sleep", async () => {
+    const { db, put, deliver, wokenIds } = setupGithubRepoWake([
+      { type: "github.pr_merged", numbers: [42, 43], waitUntil: "2099-01-01T00:00:00Z" },
+    ]);
+    await put();
+    const event = { type: "github.pr_merged", number: 42 };
+    await deliver([event]);
+    await deliver([event], NOW + 1000);
+    expect(wokenIds).toEqual([INSTANCE]);
+    db.exec("update cloud_computers set status_changed_at = ? where instance_id = ?", NOW + 5000, INSTANCE);
+    await deliver([{ ...event, number: 43 }], NOW + 7000);
+    expect(wokenIds).toEqual([INSTANCE, INSTANCE]);
+  });
+
   it("keeps resting computers asleep for unrelated PR numbers/branches and wakes on matching facts", async () => {
     const { put, deliver, wokenIds } = setupGithubRepoWake([
       { type: "github.pr_merged", repo: "acme/widgets", targetBranch: "main", numbers: [43, 42] },

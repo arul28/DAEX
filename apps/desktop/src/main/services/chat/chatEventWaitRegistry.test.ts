@@ -56,7 +56,7 @@ describe("one-shot chat event delivery", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(registry.list()[0].status).toBe("ready");
     registry.signal(merge(3608));
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(120_000);
     expect(deliver).toHaveBeenCalledTimes(2);
     expect(registry.list()).toEqual([]);
     expect(registry.list({ includeHistory: true })[0].status).toBe("delivered");
@@ -72,6 +72,21 @@ describe("one-shot chat event delivery", () => {
     expect(wait.matched).toEqual([3608, 3610]);
     await vi.advanceTimersByTimeAsync(0);
     expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it("repairs a cursor gap without dropping a matched closure while its chat is busy", async () => {
+    registry.dispose();
+    const recoverPr = vi.fn(async () => ({ closed: true, merged: false, targetBranch: "main" }));
+    registry = createChatEventWaitRegistry({ db, projectId: "project", logger, changed() {}, deliver, recoverPr });
+    registry.start(null);
+    const close = { ...input, numbers: [1], event: "github.pr_closed", timeoutSeconds: 1 };
+    await registry.arm(close, { repo });
+    deliver.mockResolvedValueOnce("deferred");
+    await registry.reconcile(repo);
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(registry.list({ includeHistory: true })[0].status).toBe("delivered");
+    await expect(registry.arm(close, { repo, readPr: recoverPr })).rejects.toThrow();
+    expect(recoverPr).toHaveBeenCalledTimes(1);
   });
 
   it("isolates private callbacks, removes expired endpoints and refuses cancellation by another chat", async () => {

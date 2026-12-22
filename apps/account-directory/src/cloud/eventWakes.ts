@@ -277,9 +277,11 @@ function factsOf(raw: unknown): RoutineEventFacts | null {
   const source = raw as Record<string, unknown>;
   if (typeof source.type !== "string" || !source.type) return null;
   const facts: RoutineEventFacts = { type: source.type };
-  for (const key of ["eventName", "repo", "branch", "targetBranch", "author", "title", "body", "summary", "project", "team", "assignee", "stateTransition"] as const) {
+  for (const key of ["linearIssueId", "linearIdentifier", "linearState", "eventName", "repo", "branch", "targetBranch", "author", "title", "body", "summary", "project", "team", "assignee", "stateTransition"] as const) {
     const value = factText(source[key]);
-    if (value !== undefined) facts[key] = value;
+    if (value !== undefined && (value !== null || !key.startsWith("linear"))) {
+      Object.assign(facts, { [key]: value });
+    }
   }
   for (const key of ["labels", "keywords", "changedFields"] as const) {
     const value = factList(source[key]);
@@ -413,11 +415,17 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
     tried += 1;
     // One wake per computer per cooldown, even when two deliveries race: the
     // row's own `where` takes the slot.
+    // A *new* sleep after a successful wake is a fresh delivery opportunity
+    // for a pending one-shot wait. Keep cooldown for failures and replays
+    // during the same sleep, including concurrent delivery claims.
+    const newSleep = computer.status === "sleeping" && filters?.some(filter => filter.waitUntil
+      && facts?.some(fact => routineEventFiltersMatch([filter], fact))) ? computer.status_changed_at : 0;
     const claimed = await env.DB.prepare(`
       insert into cloud_event_wake_state (instance_id, user_id, last_woken_at, last_status) values (?, ?, ?, 'waking')
       on conflict (instance_id) do update set last_woken_at = excluded.last_woken_at, last_status = 'waking'
       where cloud_event_wake_state.last_woken_at <= ?
-    `).bind(computer.instance_id, computer.user_id, now, now - CLOUD_EVENT_WAKE_COOLDOWN_MS).run();
+         or (cloud_event_wake_state.last_status = 'woken' and cloud_event_wake_state.last_woken_at < ?)
+    `).bind(computer.instance_id, computer.user_id, now, now - CLOUD_EVENT_WAKE_COOLDOWN_MS, newSleep).run();
     if ((claimed.meta?.changes ?? 0) === 0) continue;
     let outcome: EventWakeOutcome;
     try {

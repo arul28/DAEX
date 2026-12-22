@@ -1,26 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { z } from "zod";
-import { CHAT_WAIT_EVENTS, type ChatEventWait, type CreateEventWaitArgs } from "../../../shared/chatEventWait";
+import { createEventWaitSchema } from "./eventWaitInput";
+import type { ChatEventWait, CreateEventWaitArgs } from "../../../shared/chatEventWait";
 import { routineEventType, type RoutineEventFilter } from "../../../shared/routineEventFilter";
 import type { AutomationWebhookEndpoint } from "../../../shared/types/automations";
+import { linearWaitFacts, type LinearAutomationDispatch } from "../automations/linearAutomationDispatch";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 
 const day = 86_400_000;
 const active = "('waiting','ready','delivering')";
-const schema = z.object({
-  sessionId: z.string().trim().min(1),
-  event: z.string().refine((value) => CHAT_WAIT_EVENTS.some((type) => type === value), "Unknown event. Run daex chat events-list."),
-  numbers: z.array(z.number().int().positive().max(2147483647)).min(1).max(10).optional(),
-  match: z.enum(["any", "all"]).default("all"),
-  targetBranch: z.string().trim().min(1).max(255).optional(),
-  issue: z.string().trim().min(1).max(128).optional(),
-  state: z.string().trim().min(1).max(128).optional(),
-  prompt: z.string().trim().min(1).max(4000).optional(),
-  title: z.string().trim().min(1).max(160).optional(),
-  timeoutSeconds: z.number().int().min(1).max(604800).default(604800),
-}).strict();
-
 export type WaitSignal = {
   event: string;
   at: string;
@@ -35,6 +23,7 @@ export type WaitSignal = {
 
 type EndpointService = {
   createEndpoint: (args: { label: string }) => Promise<AutomationWebhookEndpoint>;
+  getEndpoint?: (hookId: string) => Promise<AutomationWebhookEndpoint>;
   retireEndpoint: (hookId: string) => Promise<boolean>;
 };
 
@@ -58,15 +47,19 @@ export function createChatEventWaitRegistry(deps: {
   db: Pick<AdeDb, "get" | "all" | "run" | "runChanged">;
   projectId: string;
   logger: Logger;
+  recoverPr?: (repo: string, number: number) => ReturnType<NonNullable<WaitOwner["readPr"]>>;
   changed: (sessionId: string) => void;
   deliver: (wait: ChatEventWait, recovering: boolean) => Promise<"delivered" | "deferred" | "cancelled">;
 }) {
   const { db, projectId } = deps;
+  let checkAdmission: (() => void) | null = null;
   let endpoints: EndpointService | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   let draining = false;
   let retryMs = 0;
+  let failures = 0;
+  const creatingHooks = new Map<string, string>();
   const pending = new Map<string, Promise<ChatEventWait & { webhookUrl?: string }>>();
   const read = (id: string) => {
     const row = db.get<Row>("select payload from chat_event_waits where project_id=? and id=?", [projectId, id]);
@@ -84,9 +77,10 @@ export function createChatEventWaitRegistry(deps: {
       sessionId ? [sessionId] : []);
   const filters = (): RoutineEventFilter[] => rows("status='waiting'").flatMap((wait) => {
     const type = routineEventType(wait.event);
-    if (!type) return [];
+    if (!type || Date.parse(wait.expiresAt) <= Date.now()) return [];
     return [{
       type, repo: wait.repo, targetBranch: wait.targetBranch,
+      waitUntil: wait.expiresAt, linearIssue: wait.issue, linearState: wait.state,
       numbers: wait.numbers?.filter((n) => !wait.matched.includes(n)),
       ...(wait.hookId ? { webhook: { hookId: wait.hookId } } : {}),
     }];
@@ -99,10 +93,14 @@ export function createChatEventWaitRegistry(deps: {
 
   // Comparing the entire previous payload also protects partial progress if
   // a sibling local runtime observes a second delivery at the same time.
+  // The event deadline is fixed. Once matched, allow a busy chat a day
+  // to accept delivery, independent of how little of the wait was left.
+  const deadline = (wait: ChatEventWait) =>
+    new Date(Date.parse(wait.expiresAt) + (wait.status === "waiting" ? 0 : day)).toISOString();
   const change = (old: ChatEventWait, next: ChatEventWait) => {
     if (!db.runChanged(
-      "update chat_event_waits set status=?, payload=?, updated_at=? where project_id=? and id=? and payload=?",
-      [next.status, JSON.stringify(next), Date.now(), projectId, old.id, JSON.stringify(old)],
+      "update chat_event_waits set status=?, payload=?, expires_at=?, updated_at=? where project_id=? and id=? and payload=?",
+      [next.status, JSON.stringify(next), deadline(next), Date.now(), projectId, old.id, JSON.stringify(old)],
     )) return false;
     if (old.status === "waiting" && old.hookId && next.status !== "waiting") retire(old.hookId);
     if (next.status !== "delivering" && !(old.status === "delivering" && next.status === "ready")) deps.changed(next.sessionId);
@@ -125,8 +123,10 @@ export function createChatEventWaitRegistry(deps: {
     const delay = Math.min(Date.parse(wake.expiry) - Date.now(),
       wake.ready ? (immediate ? 0 : retryMs) : Infinity,
       wake.recovery == null ? Infinity : wake.recovery + 120_000 - Date.now());
-    timer = setTimeout(() => void drain().catch((error) =>
-      deps.logger.warn("chat.event_wait_drain_failed", { error: String(error) })), Math.max(0, delay));
+    const backoff = failures ? Math.min(300_000, 5000 * 2 ** failures) : 0;
+    timer = setTimeout(() => void drain().catch((error) => {
+      deps.logger.warn("chat.event_wait_drain_failed", { error: String(error) });
+    }), Math.max(backoff, Number.isFinite(delay) ? delay : 300_000));
     timer.unref?.();
   };
 
@@ -142,12 +142,22 @@ export function createChatEventWaitRegistry(deps: {
       let retry = false;
       for (const wait of batch) {
         if (stopped) return;
-        if (Date.parse(wait.expiresAt) <= Date.now()) {
+        if (Date.parse(deadline(wait)) <= Date.now()) {
           change(wait, { ...wait, status: "expired" });
           continue;
         }
         if (busy.has(wait.sessionId)) { retry = true; continue; }
         busy.add(wait.sessionId);
+        // Normal chats and tracked CLIs need a fuse too. A turn can re-arm
+        // itself with a different title or slightly different PR set.
+        const wakes = db.get<{ total: number }>(
+          "select count(*) total from chat_event_waits where project_id=? and session_id=? and status='delivered' and updated_at>=?",
+          [projectId, wait.sessionId, now - 3_600_000],
+        );
+        if (wakes && wakes.total >= 20) {
+          change(wait, { ...wait, status: "failed", error: "Too many event wakes in one hour. Review this chat before continuing." });
+          continue;
+        }
         const claimed = { ...wait, status: "delivering" as const, claim: randomUUID() };
         if (!change(wait, claimed)) continue;
         try {
@@ -161,6 +171,10 @@ export function createChatEventWaitRegistry(deps: {
         }
       }
       retryMs = retry ? Math.min(300_000, Math.max(5000, retryMs * 2)) : 0;
+      failures = 0;
+    } catch (error) {
+      failures = Math.min(6, failures + 1);
+      throw error;
     } finally {
       draining = false;
       schedule();
@@ -191,15 +205,20 @@ export function createChatEventWaitRegistry(deps: {
   const signal = (event: WaitSignal) => {
     if (stopped || !Number.isFinite(Date.parse(event.at))) return false;
     let changed = false;
-    for (const wait of rows("status='waiting' and event=?", [event.event])) {
-      if (apply(wait, event)) changed = true;
+    try {
+      for (const wait of rows("status='waiting' and event=?", [event.event])) {
+        if (apply(wait, event)) changed = true;
+      }
+      if (changed) schedule(true);
+    } catch (error) {
+      // An inbox fault must not suppress existing saved rules on this relay.
+      deps.logger.warn("chat.event_wait_signal_failed", { event: event.event, error: String(error) });
     }
-    if (changed) schedule(true);
     return changed;
   };
 
   const arm = async (input: CreateEventWaitArgs, owner: WaitOwner) => {
-    const args = schema.parse(input);
+    const args = createEventWaitSchema.parse(input);
     const github = args.event.startsWith("github.");
     const pr = args.event.startsWith("github.pr_");
     const webhook = args.event === "webhook";
@@ -220,21 +239,34 @@ export function createChatEventWaitRegistry(deps: {
     const create = async (): Promise<ChatEventWait & { webhookUrl?: string }> => {
       const existing = list({ sessionId: args.sessionId });
       const duplicate = existing.find(w => JSON.stringify([w.sessionId, w.event, w.repo, w.numbers, w.match, w.issue, w.state, w.targetBranch, w.prompt, w.title]) === key);
-      if (duplicate) return duplicate;
-      if (existing.length + pending.size >= 20 || list().length + pending.size >= 200) throw new Error("Event wait limit reached. Cancel unused waits first.");
+      if (duplicate) {
+        if (duplicate.hookId && duplicate.status === "waiting") {
+          const endpoint = await endpoints?.getEndpoint?.(duplicate.hookId);
+          if (!endpoint?.url || endpoint.route === "local") throw new Error("This wait has no public URL. Check Automations.");
+          return { ...duplicate, webhookUrl: endpoint.url };
+        }
+        return duplicate;
+      }
+      const reserved = [...creatingHooks.values()].filter(id => id === args.sessionId).length;
+      if (existing.length + reserved >= 20 || list().length + creatingHooks.size >= 200) throw new Error("Event wait limit reached. Cancel unused waits first.");
       const now = Date.now();
       // A completed PR is still merged on every subsequent read. Refuse
       // re-arming the same condition from its own continuation, even if the
       // model changed the prompt. Also bound churn from failed/cancelled waits.
       const recent = rows("session_id=? and updated_at>=?", [args.sessionId, String(now - 60_000)]);
-      if (numbers && args.event === "github.pr_merged" && recent.some(w =>
-        w.status === "delivered" && w.event === args.event && same(w.repo, repo)
-        && w.targetBranch === args.targetBranch && w.numbers?.join() === numbers.join() && w.match === args.match)) {
-        throw new Error("This PR merge already woke this chat. Do not re-arm it.");
+      if (numbers && (args.event === "github.pr_merged" || args.event === "github.pr_closed")) {
+        const prior = rows("session_id=? and event=? and status='delivered' and updated_at>=?",
+          [args.sessionId, args.event, String(now - 7 * day)]);
+        if (prior.some(w => same(w.repo, repo) && w.numbers?.join() === numbers.join()
+          && w.match === args.match && w.targetBranch === args.targetBranch)) {
+          throw new Error("This PR condition already woke this chat. Do not re-arm it.");
+        }
       }
       if (recent.length >= 20) throw new Error("Too many waits in one minute. Do not retry automatically.");
+      if (webhook) creatingHooks.set(key, args.sessionId);
       const endpoint = webhook ? await endpoints!.createEndpoint({ label: title }) : undefined;
-      if (endpoint && (stopped || !endpoint.url)) {
+      creatingHooks.delete(key);
+      if (endpoint && (stopped || !endpoint.url || endpoint.route === "local")) {
         retire(endpoint.hookId);
         throw new Error(endpoint.setupError ?? "Connect a webhook relay first.");
       }
@@ -246,6 +278,14 @@ export function createChatEventWaitRegistry(deps: {
       db.run(`delete from chat_event_waits where project_id=? and status not in ${active} and updated_at<?`, [projectId, now - 7 * day]);
       db.run("insert into chat_event_waits(id, project_id, session_id, event, status, expires_at, updated_at, payload) values(?,?,?,?,?,?,?,?)",
         [wait.id, projectId, wait.sessionId, wait.event, wait.status, wait.expiresAt, now, JSON.stringify(wait)]);
+      // Evaluate the exact same per-topic filter budget as Cloud rest,
+      // synchronously before this chat is told it has a working subscription.
+      try {
+        checkAdmission?.();
+      } catch (error) {
+        change(wait, { ...wait, status: "failed", error: String(error) });
+        throw error;
+      }
       deps.changed(wait.sessionId);
       schedule();
       if (numbers && owner.readPr && (args.event === "github.pr_merged" || args.event === "github.pr_closed")) {
@@ -285,7 +325,7 @@ export function createChatEventWaitRegistry(deps: {
     };
     const task = create();
     pending.set(key, task);
-    try { return await task; } finally { pending.delete(key); }
+    try { return await task; } finally { pending.delete(key); creatingHooks.delete(key); }
   };
 
   const cancel = ({ sessionId, id }: { sessionId: string; id: string }) => {
@@ -300,6 +340,35 @@ export function createChatEventWaitRegistry(deps: {
 
   return {
     arm, cancel, signal, list, filters, has,
+    setAdmissionCheck(check: () => void) { checkAdmission = check; },
+    hasActive: () => Boolean(db.get(`select 1 from chat_event_waits where project_id=? and status in ${active} limit 1`, [projectId])),
+    // Only on a relay retention gap. Share one snapshot per distinct PR.
+    async reconcile(repo: string) {
+      if (!deps.recoverPr || stopped) return;
+      const pending = rows("status='waiting' and event in ('github.pr_merged','github.pr_closed')")
+        .filter(wait => same(wait.repo, repo));
+      const numbers = new Set(pending.flatMap(wait => wait.numbers?.filter(n => !wait.matched.includes(n)) ?? []));
+      for (const number of numbers) {
+        if (stopped) return;
+        try {
+          const snapshot = await deps.recoverPr(repo, number);
+          if (!snapshot.closed && !snapshot.merged) continue;
+          const event = snapshot.merged ? "github.pr_merged" : "github.pr_closed";
+          for (const wait of pending) {
+            if (!wait.numbers?.includes(number)) continue;
+            const current = read(wait.id);
+            if (current) apply(current, { event, number, repo, targetBranch: snapshot.targetBranch, at: current.createdAt });
+          }
+        } catch (error) {
+          deps.logger.warn("chat.event_wait_reconcile_failed", { number, error: String(error) });
+          break;
+        }
+      }
+      if (numbers.size) schedule(true);
+    },
+    signalLinear(dispatches: readonly LinearAutomationDispatch[], at: string) {
+      for (const fact of linearWaitFacts(dispatches)) signal({ ...fact, at });
+    },
     start(service: EndpointService | null) {
       endpoints = service;
       schedule();

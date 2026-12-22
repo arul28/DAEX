@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { ChatEventWait } from "../../../shared/chatEventWait";
+import { showToast } from "../app/toast/toastStore";
 import { EventWaitRows } from "../automations/EventWaitRows";
 import { useCtoHomeBridge } from "../cto/ctoHomeBridge";
 
@@ -11,7 +12,6 @@ export function useChatEventWaitRows(sessionId: string | null | undefined, pin: 
   ref.current = bridge;
   const key = sessionId && bridge ? JSON.stringify([sessionId, bridge.key]) : null;
   const [snapshot, setSnapshot] = useState<{ key: string; rows: ChatEventWait[] }>();
-  const [failure, setFailure] = useState<string>();
   useEffect(() => {
     const home = ref.current;
     if (!key || !sessionId || !home) return;
@@ -22,8 +22,10 @@ export function useChatEventWaitRows(sessionId: string | null | undefined, pin: 
       try {
         const rows = await home.listEventWaits({ sessionId });
         if (!disposed && request === generation) setSnapshot({ key, rows });
-      } catch {
-        // Older hosts have no wait API. Never retry in a loop.
+      } catch (error) {
+        if (disposed || request !== generation) return;
+        console.warn("chat.event_wait_load_failed", error);
+        setSnapshot(undefined);
       }
     };
     const stop = home.onEvent(({ sessionId: id, event }) => {
@@ -38,15 +40,15 @@ export function useChatEventWaitRows(sessionId: string | null | undefined, pin: 
     try {
       await bridge.cancelEventWait({ sessionId, id: wait.id });
       setSnapshot(current => current?.key === key ? { key, rows: current.rows.filter(row => row.id !== wait.id) } : current);
-    } catch {
-      setFailure(wait.id);
+    } catch (error) {
+      console.warn("chat.event_wait_cancel_failed", error);
+      showToast({ tone: "error", title: "Couldn’t cancel the wait. Check Automations for its latest status." });
     }
   };
   return (
     <section className="my-3">
       <div className="kit-eyebrow mb-2">Waiting for events</div>
       <EventWaitRows waits={snapshot.rows} onCancel={cancel} />
-      {snapshot.rows.some(row => row.id === failure) ? <p role="alert">Couldn’t cancel the wait. Check Automations for its latest status.</p> : null}
     </section>
   );
 }

@@ -12,6 +12,7 @@ import { choiceCls, eyebrowCls, toneTextCls } from "../webhookSurface";
 export function useRecentChats(
   runtimePin: OpenProjectBinding | null,
   enabled = true,
+  includeIdentity = false,
 ): { chats: AgentChatSessionSummary[] | null; failed: boolean } {
   const [chats, setChats] = useState<AgentChatSessionSummary[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -27,7 +28,7 @@ export function useRecentChats(
     setChats(null);
     let cancelled = false;
     void window.ade?.agentChat
-      ?.list({}, runtimePin)
+      ?.list({ includeIdentity }, runtimePin)
       .then((list) => {
         if (cancelled) return;
         const sorted = [...list].sort((a, b) => Date.parse(b.lastActivityAt ?? "") - Date.parse(a.lastActivityAt ?? ""));
@@ -43,7 +44,7 @@ export function useRecentChats(
     };
     // Keyed on the pin's key, not the object.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, runtimePin?.key]);
+  }, [enabled, includeIdentity, runtimePin?.key]);
   return { chats, failed };
 }
 

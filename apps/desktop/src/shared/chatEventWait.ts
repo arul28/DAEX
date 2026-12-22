@@ -32,8 +32,12 @@ export type ChatEventWait = CreateEventWaitArgs & {
   error?: string;
 };
 
+export type CreatedEventWait = ChatEventWait & { webhookUrl?: string };
+export type ListEventWaitsArgs = { sessionId?: string; includeHistory?: boolean };
+export type CancelEventWaitArgs = { sessionId: string; id: string };
+
 export type EventWaitApi = {
-  createEventWait(args: CreateEventWaitArgs): Promise<ChatEventWait & { webhookUrl?: string }>;
-  listEventWaits(args?: { sessionId?: string; includeHistory?: boolean }): ChatEventWait[];
-  cancelEventWait(args: { sessionId: string; id: string }): ChatEventWait;
+  createEventWait(args: CreateEventWaitArgs): Promise<CreatedEventWait>;
+  listEventWaits(args?: ListEventWaitsArgs): ChatEventWait[];
+  cancelEventWait(args: CancelEventWaitArgs): ChatEventWait;
 };

@@ -1,3 +1,4 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
 import type { DictationPreview, VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
 import type { CtoHomeMachineRecord } from "../shared/ctoHomeMachine";
@@ -3433,9 +3434,9 @@ declare global {
           args: AgentChatRegenerateSessionMetadataArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatRegenerateSessionMetadataResult>;
-        createEventWait: (args: Parameters<import("../shared/chatEventWait").EventWaitApi["createEventWait"]>[0], pin: OpenProjectBinding) => Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["createEventWait"]>>>;
-        listEventWaits: (args: Parameters<import("../shared/chatEventWait").EventWaitApi["listEventWaits"]>[0], pin: OpenProjectBinding) => Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["listEventWaits"]>>>;
-        cancelEventWait: (args: Parameters<import("../shared/chatEventWait").EventWaitApi["cancelEventWait"]>[0], pin: OpenProjectBinding) => Promise<Awaited<ReturnType<import("../shared/chatEventWait").EventWaitApi["cancelEventWait"]>>>;
+        createEventWait: (args: CreateEventWaitArgs, pin: OpenProjectBinding) => Promise<CreatedEventWait>;
+        listEventWaits: (args: ListEventWaitsArgs | undefined, pin: OpenProjectBinding) => Promise<ChatEventWait[]>;
+        cancelEventWait: (args: CancelEventWaitArgs, pin: OpenProjectBinding) => Promise<ChatEventWait>;
         createScheduledWork: (
           args: AgentChatCreateScheduledWorkArgs,
           pin: OpenProjectBinding,

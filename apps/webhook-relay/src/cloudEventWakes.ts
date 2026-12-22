@@ -1,6 +1,6 @@
 import type { RelayEnv } from "./shared";
 import { clipRoutineEventFacts, type RoutineEventFacts } from "../../desktop/src/shared/routineEventFilter";
-import { buildLinearAutomationDispatches } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
+import { buildLinearAutomationDispatches, linearWaitFacts } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
 
 /**
  * Wakes resting ADE Cloud computers for a delivery this relay just stored.
@@ -273,8 +273,12 @@ export function linearEventFacts(eventType: string, action: string, payload: Rec
     createdAt: new Date().toISOString(),
   });
   if (!dispatches.length) return [{ type: "linear.unmatched", eventName: recordAction }];
-  return dispatches.map((dispatch) => ({
+  const waitFacts = linearWaitFacts(dispatches);
+  const facts: RoutineEventFacts[] = dispatches.map((dispatch) => ({
     type: dispatch.triggerType,
+    linearIssueId: dispatch.linear?.issue.id,
+    linearIdentifier: waitFacts[0]?.identifier,
+    linearState: waitFacts[0]?.state,
     ...(dispatch.eventName ? { eventName: dispatch.eventName } : {}),
     ...(dispatch.author ? { author: dispatch.author } : {}),
     ...(dispatch.labels ? { labels: dispatch.labels } : {}),
@@ -284,6 +288,12 @@ export function linearEventFacts(eventType: string, action: string, payload: Rec
     ...(dispatch.stateTransition !== undefined ? { stateTransition: dispatch.stateTransition ?? null } : {}),
     ...(dispatch.changedFields ? { changedFields: dispatch.changedFields } : {}),
   }));
+  for (const fact of waitFacts) {
+    if (!facts.some(entry => entry.type === fact.event)) {
+      facts.push({ type: fact.event, linearIssueId: fact.issue, linearIdentifier: fact.identifier, linearState: fact.state });
+    }
+  }
+  return facts;
 }
 
 /** The desktop's `queryRecord`: the last value of a repeated key wins. */

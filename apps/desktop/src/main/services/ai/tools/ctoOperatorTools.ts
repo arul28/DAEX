@@ -2418,7 +2418,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       : unavailable("Event waits"),
   }));
 
-  defineLazyTool(tools, "listEventWaits", () => core({
+  defineLazyTool(tools, "listEventWaits", () => scheduling({
     description: "Inspect this chat's active one-time event waits and partial matches.",
     inputSchema: z.object({}),
     execute: async () => deps.eventWaitService
@@ -2426,7 +2426,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       : unavailable("Event waits"),
   }));
 
-  defineLazyTool(tools, "cancelEventWait", () => core({
+  defineLazyTool(tools, "cancelEventWait", () => scheduling({
     description: "Cancel this chat's one-time event wait by id. Existing schedules and saved rules are unaffected.",
     inputSchema: z.object({ id: z.string().min(1) }),
     execute: async ({ id }) => deps.eventWaitService
@@ -5005,13 +5005,14 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     description: string;
     note?: string;
     detail?: Record<string, unknown>;
-  }): Promise<{ success: false; error: string } | null> => {
+  }): Promise<{ success: false; error: string; declined?: true } | null> => {
     if (!deps.requestApproval) return null;
     try {
       const verdict = await deps.requestApproval(args);
       if (verdict.approved) return null;
       return {
         success: false,
+        declined: true,
         error: verdict.reason?.trim()
           ? `Declined by the user: ${verdict.reason.trim()}`
           : "Declined by the user.",
