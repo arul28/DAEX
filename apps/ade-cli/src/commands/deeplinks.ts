@@ -26,6 +26,7 @@ import {
   withNewLinkScheme,
 } from "../../../desktop/src/shared/deeplinks";
 import { WEB_CLIENT_BASE_URL, buildWebClientUrl } from "../../../desktop/src/shared/webClientUrl";
+import { isBotId } from "../../../desktop/src/shared/types/bots";
 import { copyToClipboard } from "../lib/clipboard";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { guiAppLaunchEnv } from "../../../desktop/src/main/services/shared/hostRuntimeEnv";
@@ -419,6 +420,9 @@ function buildLinkPlan(args: string[]): LinkPlan {
     const subkind = positional[1]?.toLowerCase();
     const targetId = positional[2];
     if (subkind === "bot" && targetId) {
+      if (!isBotId(targetId)) {
+        throw new CliDeeplinkUsageError(`daex link call bot: invalid scout id "${targetId}"`);
+      }
       return plan({ kind: "call", targetKind: "bot", botId: targetId });
     }
     if (subkind === "session" && targetId) {

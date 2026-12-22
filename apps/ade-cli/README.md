@@ -703,6 +703,8 @@ ade link branch owner/repo my-branch --pr 42
 ade link pr owner/repo 42 --ade
 ade link lane <lane-uuid> --web                     # hosted web-client URL form (app.ade-app.dev/open), mutually exclusive with --ade
 ade link linear-issue ADE-123 --branch arul/ade-123-fix
+ade link call bot <scout-id>
+ade link call session <session-id> --lane <lane-uuid>
 ade linear install
 ade skill list --text                               # project, personal and ADE skills, each labelled with its source
 ade skill show ade-browser --text

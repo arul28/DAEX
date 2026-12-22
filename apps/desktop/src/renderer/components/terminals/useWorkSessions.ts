@@ -102,6 +102,7 @@ import {
 } from "./cliLaunch";
 import { sortLanesForTabs } from "../lanes/laneUtils";
 import { setPendingSessionAnchor } from "./pendingSessionAnchors";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useWorkSendStarts } from "./useWorkSendStarts";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
 import {
@@ -1957,7 +1958,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const stripUrlFilterParams = useCallback(() => {
     if (!isWorkRoute) return;
     const nextParams = new URLSearchParams(searchParams);
-    for (const key of ["laneId", "lane", "status", "sessionId", "event", "offset", LAUNCH_URL_OPEN_PARAM]) {
+    for (const key of ["laneId", "lane", "status", "sessionId", "event", "offset", "call", LAUNCH_URL_OPEN_PARAM]) {
       nextParams.delete(key);
     }
     // Use URLSearchParams.toString() as the stable comparison anchor: if stripping
@@ -2944,6 +2945,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       event: /^\d+$/.test(eventRaw) ? Number(eventRaw) : undefined,
       offset: /^\d+$/.test(offsetRaw) ? Number(offsetRaw) : undefined,
     });
+    if (searchParams.get("call") === "1") {
+      requestPendingVoiceCall({ kind: "session", sessionId: session.id });
+    }
     selectLaneForActiveTab(session.id);
     focusSession(session.id);
     setProjectViewState((prev) => {

@@ -1,0 +1,272 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { captureError } from "../../../shared/sentry/capture";
+import { plainErrorText } from "../../lib/plainError";
+import { withChatPin } from "./chatMachinePin";
+import { playVoiceCue } from "./voiceCues";
+import type { VoiceBarActivity, VoiceConnection } from "./voiceCallConnection";
+
+const LIVE_WATCH_INTERVAL_MS = 1_000;
+const LIVE_WATCH_MAX_DURATION_MS = 5 * 60_000;
+const LIVE_WATCH_MAX_CONSECUTIVE_ERRORS = 3;
+
+/**
+ * Fast strided sample across the entire base64 JPEG payload so frames of
+ * identical byte length with matching headers/trailers never false-dedupe.
+ */
+function frameFingerprint(dataBase64: string): string {
+  const len = dataBase64.length;
+  if (len <= 256) return `${len}:${dataBase64}`;
+  const samples = 16;
+  const chunk = 16;
+  const step = Math.max(chunk, Math.floor((len - chunk) / (samples - 1)));
+  let fp = `${len}`;
+  for (let i = 0; i < samples; i += 1) {
+    const start = Math.min(len - chunk, i * step);
+    fp += `:${dataBase64.slice(start, start + chunk)}`;
+  }
+  return fp;
+}
+
+function cleanWatchError(error: unknown): string {
+  return plainErrorText(error, "surface watch unavailable.");
+}
+
+/**
+ * Toggleable 1 FPS live surface watcher for DAEX Voice (Gemini Live 1).
+ *
+ * Captures frames from the active lane preview (Browser, App Control, iOS
+ * Simulator, Android Emulator), deduplicates unchanged frames, pauses while
+ * the document is hidden, caps at 5 minutes, and auto-stops after 3
+ * consecutive capture failures or call teardown.
+ */
+export function useLiveSurfaceWatch({
+  connectionRef,
+  mutedRef,
+  onActivity,
+}: {
+  connectionRef: React.MutableRefObject<VoiceConnection | null>;
+  mutedRef: React.MutableRefObject<boolean>;
+  onActivity: (activity: VoiceBarActivity | null) => void;
+}) {
+  const [lookingAtSurface, setLookingAtSurface] = useState(false);
+  const [watchingSurface, setWatchingSurface] = useState(false);
+
+  const watchRef = useRef<{
+    active: boolean;
+    timer: number | null;
+    startedAt: number;
+    lastFrameKey: string | null;
+    consecutiveFailures: number;
+    seq: number;
+  }>({
+    active: false,
+    timer: null,
+    startedAt: 0,
+    lastFrameKey: null,
+    consecutiveFailures: 0,
+    seq: 0,
+  });
+
+  const stopLiveWatch = useCallback((notifyModel = false) => {
+    const watch = watchRef.current;
+    const wasActive = watch.active;
+    watch.active = false;
+    watch.seq += 1;
+    watch.lastFrameKey = null;
+    watch.consecutiveFailures = 0;
+    if (watch.timer != null) {
+      window.clearTimeout(watch.timer);
+      watch.timer = null;
+    }
+    setWatchingSurface(false);
+    if (wasActive && notifyModel) {
+      const conn = connectionRef.current;
+      if (conn && !conn.closed && conn.media?.kind === "daex") {
+        void conn.media.handle.sendInput("silent", "[DAEX] Live watch paused.").catch((err: unknown) => {
+          console.warn("[voice] live watch pause notice failed", err);
+        });
+      }
+    }
+  }, [connectionRef]);
+
+  const toggleWatchSurface = useCallback(async () => {
+    const watch = watchRef.current;
+    if (watch.active) {
+      stopLiveWatch(true);
+      const conn = connectionRef.current;
+      if (conn && !conn.closed) {
+        const paused: VoiceBarActivity = {
+          kind: "surface",
+          label: "Live watch paused",
+          running: false,
+          ok: true,
+          updatedAt: Date.now(),
+        };
+        conn.activity = paused;
+        onActivity(paused);
+      }
+      return;
+    }
+
+    const connection = connectionRef.current;
+    const geminiTool = connection?.api.codex.geminiTool;
+    const activeToken = connection?.token;
+    if (!connection || connection.engine !== "daex" || !activeToken || connection.media?.kind !== "daex" || !geminiTool) return;
+    if (lookingAtSurface) return;
+
+    const seq = watch.seq + 1;
+    watch.seq = seq;
+    watch.active = true;
+    watch.startedAt = Date.now();
+    watch.lastFrameKey = null;
+    watch.consecutiveFailures = 0;
+    setWatchingSurface(true);
+    setLookingAtSurface(true);
+    connection.lastActivityAt = Date.now();
+    const pending: VoiceBarActivity = { kind: "surface", label: "Starting live watch…", running: true, updatedAt: Date.now() };
+    connection.activity = pending;
+    onActivity(pending);
+    playVoiceCue("lookup", { enabled: connection.soundCues, muted: mutedRef.current });
+
+    const captureAndStream = async (firstTick: boolean): Promise<boolean> => {
+      if (!watch.active || watch.seq !== seq) return false;
+      const activeConn = connectionRef.current;
+      if (!activeConn || activeConn.closed || activeConn !== connection || !activeConn.token || activeConn.media?.kind !== "daex") {
+        stopLiveWatch(false);
+        return false;
+      }
+      if (!firstTick && Date.now() - watch.startedAt >= LIVE_WATCH_MAX_DURATION_MS) {
+        stopLiveWatch(true);
+        const capped: VoiceBarActivity = {
+          kind: "surface",
+          label: "Live watch paused (5m cap)",
+          running: false,
+          ok: true,
+          updatedAt: Date.now(),
+        };
+        activeConn.activity = capped;
+        onActivity(capped);
+        return false;
+      }
+      if (!firstTick && document.visibilityState === "hidden") {
+        return true;
+      }
+      try {
+        const res = await withChatPin(activeConn.pin, (chatPin) => geminiTool({
+          sessionId: activeConn.sessionId,
+          token: activeConn.token!,
+          callId: firstTick ? `eye_${Date.now()}` : `eye_tick_${Date.now()}`,
+          name: "look_at_surface",
+          arguments: firstTick ? { surface: "auto" } : { surface: "auto", liveWatchTick: true },
+        }, chatPin));
+        if (!watch.active || watch.seq !== seq || activeConn.closed || connectionRef.current !== activeConn) {
+          return false;
+        }
+        if (res.videoFrame && activeConn.media?.kind === "daex") {
+          watch.consecutiveFailures = 0;
+          const key = frameFingerprint(res.videoFrame.dataBase64);
+          if (firstTick || key !== watch.lastFrameKey) {
+            watch.lastFrameKey = key;
+            await activeConn.media.handle.sendVideoFrame({
+              mimeType: res.videoFrame.mimeType,
+              dataBase64: res.videoFrame.dataBase64,
+            });
+            if (!watch.active || watch.seq !== seq || activeConn.closed || connectionRef.current !== activeConn) {
+              return false;
+            }
+            if (firstTick) {
+              activeConn.lookupCount += 1;
+              activeConn.lastActivityAt = Date.now();
+              await activeConn.media.handle.sendInput(
+                "silent",
+                `[DAEX] Live watch started on ${res.videoFrame.surfaceLabel}. Fresh frames will stream once per second when the screen changes.`,
+              );
+            }
+          }
+          if (firstTick) {
+            const liveBanner: VoiceBarActivity = {
+              kind: "surface",
+              label: `Watching ${res.videoFrame.surfaceLabel}`,
+              detail: "1 fps · click eye to stop",
+              running: false,
+              ok: true,
+              updatedAt: Date.now(),
+            };
+            activeConn.activity = liveBanner;
+            onActivity(liveBanner);
+          }
+          return true;
+        }
+        watch.consecutiveFailures += 1;
+        if (firstTick || watch.consecutiveFailures >= LIVE_WATCH_MAX_CONSECUTIVE_ERRORS) {
+          stopLiveWatch(false);
+          const failed: VoiceBarActivity = {
+            kind: "surface",
+            label: res.lookup.label,
+            detail: res.lookup.detail,
+            running: false,
+            ok: false,
+            updatedAt: Date.now(),
+          };
+          activeConn.activity = failed;
+          onActivity(failed);
+          return false;
+        }
+        return true;
+      } catch (error) {
+        if (!watch.active || watch.seq !== seq || activeConn.closed || connectionRef.current !== activeConn) {
+          return false;
+        }
+        watch.consecutiveFailures += 1;
+        if (firstTick || watch.consecutiveFailures >= LIVE_WATCH_MAX_CONSECUTIVE_ERRORS) {
+          captureError(error, {
+            fingerprint: ["daex_voice", "live_watch_failed"],
+            tags: { area: "daex_voice", op: "live_watch" },
+            handled: true,
+          });
+          stopLiveWatch(false);
+          const failed: VoiceBarActivity = {
+            kind: "surface",
+            label: "Surface watch failed",
+            detail: cleanWatchError(error).slice(0, 48),
+            running: false,
+            ok: false,
+            updatedAt: Date.now(),
+          };
+          activeConn.activity = failed;
+          onActivity(failed);
+          return false;
+        }
+        return true;
+      }
+    };
+
+    const scheduleNext = () => {
+      if (!watch.active || watch.seq !== seq) return;
+      watch.timer = window.setTimeout(() => {
+        watch.timer = null;
+        void captureAndStream(false).then((keepGoing) => {
+          if (keepGoing && watch.active && watch.seq === seq) scheduleNext();
+        });
+      }, LIVE_WATCH_INTERVAL_MS);
+    };
+
+    try {
+      const ok = await captureAndStream(true);
+      if (ok && watch.active && watch.seq === seq) {
+        scheduleNext();
+      }
+    } finally {
+      setLookingAtSurface(false);
+    }
+  }, [connectionRef, lookingAtSurface, mutedRef, onActivity, stopLiveWatch]);
+
+  useEffect(() => () => stopLiveWatch(false), [stopLiveWatch]);
+
+  return {
+    lookingAtSurface,
+    watchingSurface,
+    toggleWatchSurface,
+    stopLiveWatch,
+  };
+}
