@@ -132,6 +132,7 @@ enum WorkSettingsCatalog {
     "general.update-other-machines": Setting(path: "General › Updates on every machine", locked: true),
     "general.ade-cli": Setting(path: "Advanced › DAEX command line", locked: true),
     "general.diagnostics-sharing": Setting(path: "Advanced › Send a report to DAEX", locked: true),
+    "advanced.import-apps": Setting(path: "Advanced › Import from another app", locked: false),
     "advanced.database-copies": Setting(path: "Advanced › Database copies", locked: false),
     "general.reset": Setting(path: "Advanced › Reset or uninstall DAEX", locked: true),
     "machines.list": Setting(path: "Your computers › Machines", locked: false),

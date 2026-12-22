@@ -75,6 +75,7 @@ const BrowserSettingsSection = React.lazy(() => import("./BrowserSettingsSection
 const DiagnosticsSharingSection = React.lazy(() => import("./DiagnosticsSharingSection").then((m) => ({ default: m.DiagnosticsSharingSection })));
 const ResetAdeSection = React.lazy(() => import("./ResetAdeSection").then((m) => ({ default: m.ResetAdeSection })));
 const DatabaseCopiesSection = React.lazy(() => import("./DatabaseCopiesSection").then((m) => ({ default: m.DatabaseCopiesSection })));
+const ImportAppsSection = React.lazy(() => import("./ImportAppsSection").then((m) => ({ default: m.ImportAppsSection })));
 const ProvidersSection = React.lazy(() => import("./ProvidersSection").then((m) => ({ default: m.ProvidersSection })));
 const AccountCloudProvidersPanel = React.lazy(() => import("./providers/cloud/AccountCloudProvidersPanel").then((m) => ({ default: m.AccountCloudProvidersPanel })));
 const WebMcpServersCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebMcpServersCard })));
@@ -565,7 +566,7 @@ const TAB_GROUPS = {
   },
   data: {
     title: "Your data",
-    description: `The copies ${BRAND.NAME} keeps before an update changes your databases.`,
+    description: `Bring work in from another app, and the copies ${BRAND.NAME} keeps before an update.`,
     icon: <Database size={15} weight="duotone" />,
     tone: "amber",
   },
@@ -682,6 +683,14 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
       machine: "local",
       title: `Send a report to ${BRAND.NAME}`,
       group: "privacy",
+    },
+    // Reads the other app's files on this computer: plain IPC, no pin, so `local`.
+    {
+      entryIds: ["advanced.import-apps"],
+      render: () => <ImportAppsSection />,
+      machine: "local",
+      title: "Import from another app",
+      group: "data",
     },
     // Files beside this computer's databases: plain IPC, no pin, so `local`.
     {

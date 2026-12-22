@@ -162,6 +162,8 @@ import {
 import { isChatMentionTokenBody } from "../../../shared/chatMentions";
 import { rememberMentionSuggestionLabels } from "./mentionChipLabels";
 import { searchComposerPullRequests } from "./composerPrSearch";
+import { T3HistoryPane } from "./T3HistoryPane";
+import { isT3History } from "../../../shared/t3Import";
 import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript, STALE_TURN_CODE } from "../../../shared/chatTranscript";
 import {
   captureAgentChatHistoryArrivalWatermark,
@@ -5316,6 +5318,22 @@ function draftTextLeftAfterSend(current: string, submitted: string, edit?: Submi
  * keeps working. Opening another chat resets it.
  */
 function AgentChatPaneUnmemoized(props: React.ComponentProps<typeof AgentChatPaneContent>) {
+  const id = props.lockSessionId ?? props.initialSessionId;
+  const project = useAppStore(state => isT3History(id) ? state.projectBinding : null);
+  const pin = props.runtimePin ?? project;
+  if (isT3History(id)) {
+    return pin ? (
+      <ChatPaneRenderBoundary sessionId={id}>
+        <T3HistoryPane
+          key={pin.key + id}
+          onCreated={props.onSessionCreated ? (session) => props.onSessionCreated?.(session, { runtimePin: pin, source: "handoff" }) : undefined}
+          sessionId={id}
+          title={props.sessionTitleById?.get(id)}
+          pin={pin}
+        />
+      </ChatPaneRenderBoundary>
+    ) : null;
+  }
   return (
     <ChatPaneRenderBoundary sessionId={props.lockSessionId ?? props.initialSessionId ?? null}>
       <AgentChatPaneContent {...props} />

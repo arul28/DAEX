@@ -1585,6 +1585,13 @@ struct WorkSessionDestinationContent: View {
     return cloudSendBlockedReason(fleetKey: sessionCloudMachineKey, sync: syncService, store: accountCloud)
   }
 
+  /// A chat copied from T3 Code is history only. DAEX on its computer
+  /// continues it in a new chat (`T3HistoryPane.tsx`), so nothing sends here.
+  private var importedCopyBlockedReason: String? {
+    guard (session ?? initialSession)?.toolType == "t3-chat" else { return nil }
+    return "This chat is a copy from T3 Code. Open it in \(Brand.name) on its computer to continue it in a new chat."
+  }
+
   private var sessionCloudLaneState: CloudLaneState? {
     guard !personalChat else { return nil }
     return cloudLaneState(fleetKey: sessionCloudMachineKey, sync: syncService, store: accountCloud)
@@ -1610,7 +1617,7 @@ struct WorkSessionDestinationContent: View {
   }
 
   var canSendChatMessages: Bool {
-    if cloudNewComputerBlockedReason != nil { return false }
+    if cloudNewComputerBlockedReason != nil || importedCopyBlockedReason != nil { return false }
     // A chat on a sleeping ADE Cloud computer: the account holds the send and
     // wakes the computer, so there is no live link to require.
     if !personalChat, syncService.chatSendsThroughCloudAccount(sessionId: sessionId) { return true }
@@ -4401,7 +4408,7 @@ struct WorkSessionDestinationContent: View {
     chatView.sponsoredHoldsPhone = sponsoredHeldPhoneId != nil || CloudSponsoredStore.shared.recentPhoneId(chatId: sessionId) != nil
     chatView.sponsoredChatTitle = composerChatSummary?.title ?? session.title
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
-    chatView.sendBlockedReason = cloudNewComputerBlockedReason
+    chatView.sendBlockedReason = cloudNewComputerBlockedReason ?? importedCopyBlockedReason
     chatView.cloudLaneState = sessionCloudLaneState
     chatView.cloudComputerWords = sessionCloudComputerWords
     chatView.isStartingReplacementCloudComputer = sessionCloudReplacementInstance != nil

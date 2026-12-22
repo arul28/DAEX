@@ -14,6 +14,212 @@ import { claudeAgentReports, isClaudeInterruptMarker, rewoundClaudeRecords } fro
 
 const DEFAULT_MAX_IMPORTED_EVENTS = 2000;
 export const MAX_IMPORT_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+/** Reject epoch-0 / pre-era bogus values; no external agent chat predates 2000-01-01. */
+const MIN_VALID_IMPORT_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+/**
+ * Small clock skew above `importedAt` clamps to `importedAt`; timestamps far in
+ * the future are treated as corrupt so fallback sources can still supply real times.
+ */
+const MAX_IMPORT_FUTURE_SKEW_MS = 5 * 60_000;
+
+export type ExternalImportTimestampRange = {
+  earliestMs: number | null;
+  latestMs: number | null;
+};
+
+export type ResolvedExternalImportTimestamps = {
+  startedAt: string;
+  lastActivityAt: string;
+  /** True when `lastActivityAt` is strictly earlier than `importedAt`. */
+  preservedActivity: boolean;
+};
+
+function rawExternalTimestampMs(value: unknown): number | null {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    return Math.floor(value > 10_000_000_000 ? value : value * 1000);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? Math.floor(parsed) : null;
+  }
+  return null;
+}
+
+/**
+ * Parse a candidate source timestamp for an external chat import.
+ * Rejects missing, non-finite, pre-2000, and wildly future timestamps; clamps
+ * small positive clock skew to `importedAtMs` so an imported chat never pins
+ * above future Work.
+ */
+export function parseValidExternalImportTimestampMs(
+  value: unknown,
+  importedAtMs: number,
+): number | null {
+  const rawMs = rawExternalTimestampMs(value);
+  if (rawMs == null) return null;
+  if (rawMs < MIN_VALID_IMPORT_TIMESTAMP_MS) return null;
+  if (rawMs > importedAtMs + MAX_IMPORT_FUTURE_SKEW_MS) return null;
+  return Math.min(rawMs, importedAtMs);
+}
+
+function noteRangeTimestamp(range: ExternalImportTimestampRange, ms: number | null): void {
+  if (ms == null) return;
+  if (range.earliestMs == null || ms < range.earliestMs) range.earliestMs = ms;
+  if (range.latestMs == null || ms > range.latestMs) range.latestMs = ms;
+}
+
+function parseClaudeLineTimestampMs(line: string, importedAtMs: number): number | null {
+  const record = parseJsonObject(line);
+  if (!record || isClaudeRequestLogRecord(record)) return null;
+  const message = isRecord(record.message) ? record.message : null;
+  const raw = record.timestamp ?? record.createdAt ?? record.created_at ?? message?.timestamp;
+  return parseValidExternalImportTimestampMs(raw, importedAtMs);
+}
+
+/**
+ * Scan only from the front and back of a Claude JSONL transcript so huge files
+ * (up to 32 MB) pay O(1) JSON parses instead of reparsing every middle line.
+ */
+export function extractExternalImportTimestampRangeFromClaudeLines(
+  lines: readonly string[],
+  importedAtMs: number,
+): ExternalImportTimestampRange {
+  let firstMs: number | null = null;
+  let firstIndex = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const ms = parseClaudeLineTimestampMs(lines[i]!, importedAtMs);
+    if (ms != null) {
+      firstMs = ms;
+      firstIndex = i;
+      break;
+    }
+  }
+  if (firstMs == null) return { earliestMs: null, latestMs: null };
+
+  let lastMs = firstMs;
+  for (let i = lines.length - 1; i > firstIndex; i -= 1) {
+    const ms = parseClaudeLineTimestampMs(lines[i]!, importedAtMs);
+    if (ms != null) {
+      lastMs = ms;
+      break;
+    }
+  }
+  return {
+    earliestMs: Math.min(firstMs, lastMs),
+    latestMs: Math.max(firstMs, lastMs),
+  };
+}
+
+/** True when both source timestamps are already valid and ordered, avoiding extra content scans. */
+function hasCompleteSourceTimestamps(
+  sourceCreatedAt: unknown,
+  sourceLastActivityAt: unknown,
+  importedAtMs: number,
+): boolean {
+  const created = parseValidExternalImportTimestampMs(sourceCreatedAt, importedAtMs);
+  const last = parseValidExternalImportTimestampMs(sourceLastActivityAt, importedAtMs);
+  return created != null && last != null && created <= last;
+}
+
+export function extractExternalImportTimestampRangeFromCodexTurns(
+  turns: readonly unknown[],
+  importedAtMs: number,
+): ExternalImportTimestampRange {
+  const range: ExternalImportTimestampRange = { earliestMs: null, latestMs: null };
+  for (const turn of turns) {
+    if (!isRecord(turn)) continue;
+    for (const candidate of [
+      turn.startedAt,
+      turn.createdAt,
+      turn.created_at,
+      turn.updatedAt,
+      turn.updated_at,
+      turn.completedAt,
+      turn.completed_at,
+    ]) {
+      noteRangeTimestamp(range, parseValidExternalImportTimestampMs(candidate, importedAtMs));
+    }
+    const items = Array.isArray(turn.items)
+      ? turn.items
+      : Array.isArray(turn.events)
+        ? turn.events
+        : Array.isArray(turn.messages)
+          ? turn.messages
+          : [];
+    for (const item of items) {
+      if (!isRecord(item)) continue;
+      for (const candidate of [
+        item.timestamp,
+        item.createdAt,
+        item.created_at,
+        item.updatedAt,
+        item.updated_at,
+        item.completedAt,
+        item.completed_at,
+      ]) {
+        noteRangeTimestamp(range, parseValidExternalImportTimestampMs(candidate, importedAtMs));
+      }
+    }
+  }
+  return range;
+}
+
+/**
+ * Extract genuine historical timestamps from converted import envelopes.
+ * Skips `system_notice` rows and timestamps `>= importedAtMs` (which converters
+ * synthesize as `importedAt + index` when source records carry no timestamps).
+ */
+export function extractExternalImportTimestampRangeFromEnvelopes(
+  envelopes: readonly AgentChatEventEnvelope[],
+  importedAtMs: number,
+): ExternalImportTimestampRange {
+  const range: ExternalImportTimestampRange = { earliestMs: null, latestMs: null };
+  for (const envelope of envelopes) {
+    if (envelope.event.type === "system_notice") continue;
+    const rawMs = rawExternalTimestampMs(envelope.timestamp);
+    if (rawMs == null || rawMs < MIN_VALID_IMPORT_TIMESTAMP_MS || rawMs >= importedAtMs) continue;
+    noteRangeTimestamp(range, rawMs);
+  }
+  return range;
+}
+
+/**
+ * Resolve safe `(startedAt, lastActivityAt)` for an external chat import so
+ * historical imports keep their original activity ordering without crowding out
+ * recent Work. Guarantees `startedAt <= lastActivityAt <= importedAt`.
+ */
+export function resolveExternalImportTimestamps(input: {
+  importedAtMs: number;
+  sourceCreatedAt?: unknown;
+  sourceLastActivityAt?: unknown;
+  /** Reads the dates inside the history. Runs only when the source's own dates do not settle both ends. */
+  readContentRange?: () => ExternalImportTimestampRange;
+}): ResolvedExternalImportTimestamps {
+  const importedAtMs = Number.isFinite(input.importedAtMs) ? Math.floor(input.importedAtMs) : Date.now();
+  const range = hasCompleteSourceTimestamps(input.sourceCreatedAt, input.sourceLastActivityAt, importedAtMs)
+    ? undefined
+    : input.readContentRange?.();
+  const sourceCreated = parseValidExternalImportTimestampMs(input.sourceCreatedAt, importedAtMs);
+  const sourceLast = parseValidExternalImportTimestampMs(input.sourceLastActivityAt, importedAtMs);
+  const contentEarliest = parseValidExternalImportTimestampMs(range?.earliestMs, importedAtMs);
+  const contentLatest = parseValidExternalImportTimestampMs(range?.latestMs, importedAtMs);
+
+  const resolvedLastMs = sourceLast ?? contentLatest ?? sourceCreated ?? importedAtMs;
+  const resolvedStartMs = sourceCreated != null && sourceCreated <= resolvedLastMs
+    ? sourceCreated
+    : contentEarliest != null && contentEarliest <= resolvedLastMs
+      ? contentEarliest
+      : resolvedLastMs;
+
+  return {
+    startedAt: new Date(resolvedStartMs).toISOString(),
+    lastActivityAt: new Date(resolvedLastMs).toISOString(),
+    preservedActivity: resolvedLastMs < importedAtMs,
+  };
+}
 
 export type ExternalChatHistoryImportOptions = {
   sessionId: string;

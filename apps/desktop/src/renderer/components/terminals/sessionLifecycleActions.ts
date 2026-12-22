@@ -140,7 +140,8 @@ export async function renameSession(
     throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
   }
   const input = { sessionId: session.id, title, manuallyNamed: true };
-  if (isChatToolType(session.toolType)) {
+  // A T3 Code copy has no live chat behind it: its row holds the name.
+  if (isChatToolType(session.toolType) && session.toolType !== "t3-chat") {
     await withChatPin(pin, (target) => window.ade.agentChat.updateSession(input, target));
     return;
   }

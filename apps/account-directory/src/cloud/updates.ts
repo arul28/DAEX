@@ -64,6 +64,15 @@ const AUTOMATIC_REASONS = new Set<CloudUpdateReason>(["idle", "asleep", "wake", 
 
 const ROLLED_BACK = "It didn't start on the new version, so DAEX put it back on the version before.";
 const ROLLBACK_FAILED = "It didn't start on the new version, and going back to the version before didn't work either.";
+/**
+ * `update_state` of a computer that went to rest on a new image before it could
+ * report. `template_version` stays the image it has, and `previous_template`
+ * the last one that reported. Its next boot report settles it; its next update
+ * check updates it again, watched. Clients see no update state (`updateStateOf`).
+ */
+const DEFERRED = "deferred";
+
+const STOPPED_BEFORE_REPORT = "It didn't start on the new version: it stopped before it was ready.";
 const NO_EARLIER_VERSION = "It didn't start on the new version, and there was no earlier version to go back to.";
 export const ROLLBACK_BLOCKED_DB_COMPAT = "It didn't start cleanly on the new version, and rolling back to the earlier image was skipped because the disk's database schema is newer than that image supports.";
 
@@ -429,7 +438,7 @@ export function automaticUpdateTarget(
     target == null
     || computer.update_state === "updating"
     || (computer.update_started_at != null && now - computer.update_started_at < AUTO_RETRY_AFTER_MS)
-    || computer.template_version === target
+    || (computer.template_version === target && computer.update_state !== DEFERRED)
     || computer.update_failed_template === target
   ) return null;
   return target;
@@ -617,8 +626,12 @@ export async function startCloudUpdate(
   const { reason, target, now } = args;
   const expects = args.expectsReport ? 1 : 0;
   const beforeMeta = await readComputerUpdateMeta(env, computer.instance_id);
+  // The image a deferred update left never reported, so a rollback still goes to the one before it, at that image's disk level.
+  const deferred = computer.update_state === DEFERRED;
+  const previousDbCompat = deferred ? beforeMeta?.previous_db_compat_level ?? null : null;
   const claimed = await env.DB.prepare(`
-    update cloud_computers set previous_template = template_version, template_version = ?, update_state = 'updating',
+    update cloud_computers set previous_template = case when update_state = '${DEFERRED}' then previous_template else template_version end,
+      template_version = ?, update_state = 'updating',
       update_started_at = ?, update_reason = ?, update_error = null, update_expects_report = ?
     where instance_id = ? and deleted_at is null and (update_state is null or update_state <> 'updating')
   `).bind(target, now, reason, expects, computer.instance_id).run();
@@ -648,13 +661,13 @@ export async function startCloudUpdate(
       )
       values (?, ?, ?, null, null, null, ?, ?)
       on conflict(instance_id) do update set
-        previous_db_compat_level = coalesce(cloud_computer_update_meta.db_compat_level, ?),
+        previous_db_compat_level = coalesce(?, cloud_computer_update_meta.db_compat_level, ?),
         last_boot_db_healthy = null,
         last_boot_health_error = null,
         last_boot_update_started_at = null,
         in_flight_started_at = excluded.in_flight_started_at,
         updated_at = excluded.updated_at
-    `).bind(computer.instance_id, LEGACY_DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL, now, now, LEGACY_DB_COMPAT_LEVEL).run();
+    `).bind(computer.instance_id, LEGACY_DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL, now, now, previousDbCompat, LEGACY_DB_COMPAT_LEVEL).run();
     metaWritten = true;
     if (early) {
       await env.DB.batch([
@@ -728,7 +741,7 @@ export async function startCloudUpdate(
       throw error;
     }
   }
-  computer.previous_template = computer.template_version;
+  if (!deferred) computer.previous_template = computer.template_version;
   computer.template_version = target;
   computer.update_state = "updating";
   computer.update_started_at = now;
@@ -913,6 +926,15 @@ export async function recordBootReport(
   dbHealthy: boolean;
   rollbackOutcome: CloudRollbackOutcome;
 }> {
+  if (computer.update_state === DEFERRED && options?.health?.dbHealthy === false && options.provider) {
+    // A start that skips updates booted the deferred image and its database won't open: the update is on again, so it rolls back below.
+    const resumed = await env.DB.prepare("update cloud_computers set update_state = 'updating', update_started_at = ? where instance_id = ? and update_state = ?")
+      .bind(now, computer.instance_id, DEFERRED).run();
+    if (resumed.meta.changes === 1) {
+      computer.update_state = "updating";
+      computer.update_started_at = now;
+    }
+  }
   await recordBootHealthMeta(env, computer.instance_id, computer.update_started_at, options?.health, now);
   const updating = computer.update_state === "updating";
   const rollingBack = computer.update_state === "failed" && computer.update_reason === "rollback" && computer.update_started_at != null;
@@ -982,6 +1004,15 @@ export async function recordBootReport(
     return { sleepWhenIdle: false, closedFreeWindow: false, dbHealthy: false, rollbackOutcome: "none" };
   }
 
+  if (computer.update_state === DEFERRED) {
+    // A start that skips updates (a resize, a command) booted the deferred image, and it works.
+    await env.DB.prepare(`
+      update cloud_computers set update_state = null, update_failed_template = null, updated_at = ?
+      where instance_id = ? and update_state = ?
+    `).bind(now, computer.instance_id, DEFERRED).run();
+    computer.update_state = null;
+    computer.update_failed_template = null;
+  }
   if (!updating && !rollingBack) {
     return { sleepWhenIdle: false, closedFreeWindow: false, dbHealthy: true, rollbackOutcome: "none" };
   }
@@ -1031,6 +1062,59 @@ function expectsBootReport(computer: ComputerRow, targets: CloudUpdateTargets): 
 }
 
 /**
+ * A rest nobody asked for: the tick only saw it, or the brain never checked in.
+ * A client's read (`seen`) is not one: it can log a person's Sleep before the Sleep does.
+ */
+const UNASKED_REST_REASONS = new Set(["seen_by_tick", "no_check_in"]);
+/** Awake this long with no report, an image has failed whoever ended it (the cron calls a computer with no check-in dead after as long). */
+const UNREPORTED_AWAKE_FAILED_MS = 10 * 60_000;
+/** This many wake updates in a row with no report have failed, however each one ended. */
+const UNREPORTED_WAKE_UPDATES_MAX = 3;
+
+/**
+ * Whether a resting computer had its chance on the new image: it was awake long
+ * enough to report, or it came up and stopped with nobody asking. One put to
+ * sleep sooner, or never started, says nothing about the image. The update's
+ * own boot (`updating` to `running`) logs no wake, so a stop later than the
+ * provider's update can take also means it had come up. Tries in a row are
+ * limited, so an image that never reports can't be put off forever.
+ */
+async function restedAfterFailedBoot(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
+  const startedAt = computer.update_started_at!;
+  const tries = await env.DB.prepare(`
+    select count(*) as count from cloud_power_log
+    where instance_id = ?1 and action = 'update' and reason = 'update_wake' and created_at > ?2
+      and id > coalesce((select max(id) from cloud_power_log where instance_id = ?1 and action = 'update' and reason = 'update_rollback'), 0)
+  `).bind(computer.instance_id, computer.updated_at ?? 0).first<{ count: number }>();
+  if ((tries?.count ?? 0) >= UNREPORTED_WAKE_UPDATES_MAX) return true;
+  const { results = [] } = await env.DB.prepare(`
+    select action, reason, created_at from cloud_power_log
+    where instance_id = ? and created_at >= ? and action in ('wake', 'start', 'sleep', 'stop')
+    order by created_at desc, id desc
+  `).bind(computer.instance_id, startedAt).all<{ action: string; reason: string; created_at: number }>();
+  // The last stretch awake ends at the first rest after the last wake: a computer asleep and then stopped logs two.
+  const wakeIndex = results.findIndex((row) => row.action === "wake" || row.action === "start");
+  const wake = results[wakeIndex];
+  const rest = wake ? results[wakeIndex - 1] : results.at(-1);
+  if (!rest) return false;
+  const awakeMs = rest.created_at - (wake?.created_at ?? startedAt);
+  if (awakeMs >= UNREPORTED_AWAKE_FAILED_MS) return true;
+  return UNASKED_REST_REASONS.has(rest.reason) && (wake != null || awakeMs >= IN_FLIGHT_UPDATE_LEASE_MS);
+}
+
+/** Puts off an update whose computer went to rest before it could report (`DEFERRED`). */
+async function deferRestingUpdate(env: CloudEnv, computer: ComputerRow): Promise<void> {
+  const deferred = await env.DB.prepare(`
+    update cloud_computers set update_state = ?, update_started_at = null
+    where instance_id = ? and update_state = 'updating' and update_started_at = ? and status = ?
+  `).bind(DEFERRED, computer.instance_id, computer.update_started_at, computer.status).run();
+  if (deferred.meta.changes !== 1) return;
+  computer.update_state = DEFERRED;
+  computer.update_started_at = null;
+  logCloud("cloud.update_deferred_while_resting", { instanceId: computer.instance_id, template: computer.template_version, status: computer.status });
+}
+
+/**
  * No boot report (or an explicit `dbHealthy: false` boot report): roll back
  * once to the image before, ONLY when the earlier image is compatible with the
  * persistent disk's recorded `DB_COMPAT_LEVEL`. An image no passed check let
@@ -1055,6 +1139,11 @@ async function failUpdate(
     logCloud("cloud.update_settled_unreported", { instanceId: computer.instance_id, template: failed });
     return "settled_unreported";
   }
+  const resting = !isMeteredStatus(computer.status) && options?.forceRollbackAttempt !== true;
+  if (resting && !await restedAfterFailedBoot(env, computer)) {
+    await deferRestingUpdate(env, computer);
+    return "none";
+  }
   const previous = computer.previous_template;
   if (!previous || previous === failed) {
     await env.DB.prepare(`
@@ -1065,15 +1154,15 @@ async function failUpdate(
     return "no_earlier_version";
   }
   // Never wake a sleeping or stopped computer just to roll back an update: mark it failed in place.
-  if (!isMeteredStatus(computer.status) && options?.forceRollbackAttempt !== true) {
+  if (resting) {
     await env.DB.prepare(`
       update cloud_computers set update_state = 'failed', update_started_at = null, update_failed_template = ?, update_error = ?
       where instance_id = ? and update_state = 'updating' and update_started_at = ?
-    `).bind(failed, ROLLBACK_FAILED, computer.instance_id, startedAt).run();
+    `).bind(failed, STOPPED_BEFORE_REPORT, computer.instance_id, startedAt).run();
     computer.update_state = "failed";
     computer.update_started_at = null;
     computer.update_failed_template = failed;
-    computer.update_error = ROLLBACK_FAILED;
+    computer.update_error = STOPPED_BEFORE_REPORT;
     reportCloudFailure("cloud.update_failed_while_resting", { instanceId: computer.instance_id, template: failed, status: computer.status });
     return "rollback_failed";
   }
@@ -1200,8 +1289,9 @@ export async function runCloudAutoUpdates(
     && (computer.update_state === "updating" || (computer.update_state === "failed" && computer.update_reason === "rollback")));
   const targets = await readUpdateTargets(env);
 
-  // Asleep or stopped: non-wake updates report when they next boot; wake-updates
-  // left asleep past the free window fail/roll back rather than staying stuck.
+  // Asleep or stopped: non-wake updates report when they next boot; a wake-update
+  // left asleep past the free window is put off to the next wake, or fails when
+  // the computer had its chance to report (`restedAfterFailedBoot`).
   const timedOut = waiting.filter((computer) =>
     (isMeteredStatus(computer.status) && now - reportClockStart(computer) >= UPDATE_BOOT_REPORT_MS)
     || (computer.update_state === "updating" && computer.update_reason === "wake"

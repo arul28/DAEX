@@ -311,6 +311,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // A GitHub clone from the Add project form or onboarding (feature
   // "projects"): how often it works. completed | failed, with `failure_kind`.
   "project_clone",
+  // Import from T3 Code (feature "projects"): completed | cancelled (Stop) |
+  // failed, with how many chats it copied as `count_bucket`.
+  "t3_import",
   // Settings → Background service → "Stop and quit ADE": whether people turn
   // the always-on service off at all. completed | rejected (a guard refused) | failed.
   "background_service_stop",

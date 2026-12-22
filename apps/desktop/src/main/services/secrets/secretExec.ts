@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { augmentProcessPathWithShellAndKnownCliDirs, setPathEnvValue } from "../ai/cliExecutableResolver";
+import { augmentProcessPathWithShellAndKnownCliDirsAsync, setPathEnvValue } from "../ai/cliExecutableResolver";
 import { findWindowsGitBash } from "../ai/windowsGitBash";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { resolveWindowsCmdInvocation, shouldUseWindowsCmdWrapper } from "../shared/processExecution";
@@ -73,11 +73,11 @@ export function maskSecretValues(text: string, values: readonly string[]): strin
  * PATH, without the shell's version managers (where `npx` lives), and carries
  * the host's own keys, which would turn a Node CLI into Electron.
  */
-function userCommandEnv(): NodeJS.ProcessEnv {
+async function userCommandEnv(): Promise<NodeJS.ProcessEnv> {
   const env = userProcessEnv(process.env);
   // The terminal's order: interactive rc entries (version managers), then
   // login, then the host's, so a host `node` never shadows the person's.
-  setPathEnvValue(env, augmentProcessPathWithShellAndKnownCliDirs({
+  setPathEnvValue(env, await augmentProcessPathWithShellAndKnownCliDirsAsync({
     env: process.env,
     includeInteractiveShell: true,
     preferShellOrder: true,
@@ -155,7 +155,7 @@ export async function runWithSecrets(input: {
   const timeoutMs = Math.min(Math.max(input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS, 1_000), MAX_EXEC_TIMEOUT_MS);
   const names = Object.keys(input.secrets).sort();
   const values = names.map((name) => input.secrets[name]!).filter(Boolean);
-  const env: NodeJS.ProcessEnv = { ...(input.baseEnv ?? userCommandEnv()), ...input.secrets };
+  const env: NodeJS.ProcessEnv = { ...(input.baseEnv ?? await userCommandEnv()), ...input.secrets };
   const file = windowsPosixShell(requestedFile, env);
   const invocation = shouldUseWindowsCmdWrapper(file)
     ? resolveWindowsCmdInvocation(file, args, env)

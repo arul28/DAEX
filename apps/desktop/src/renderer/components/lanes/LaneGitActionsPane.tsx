@@ -979,17 +979,13 @@ function LaneGitActionsPaneOnMachine({
   // Work's tools pane there is no page gate: the pane's own `active` decides.
   useGatedReadEffect(() => {
     if (!laneId) return;
-    const syncPin = pin;
-    const syncPinRef = { current: syncPin };
-    const syncPinKey = pin?.key ?? null;
-    void syncPinKey;
     setChangesFreshForActivation(false);
     setBranchFreshForActivation(false);
     setBranchReadNonce((value) => value + 1);
     Promise.all([refreshChanges(laneId), refreshGitMeta(laneId)]).catch((err) => {
       patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
         notice: null,
-        error: formatLaneGitError(err, syncPinRef.current),
+        error: formatLaneGitError(err, pin),
       });
     });
     // `refreshChanges` and `refreshGitMeta` are rebuilt each render and read the lane they are given.
@@ -1076,16 +1072,24 @@ function LaneGitActionsPaneOnMachine({
     if (!laneId) return;
     invalidateLaneGitCaches(projectStateKey, laneId);
     try {
-      if (isStaged) {
-        await window.ade.git.unstageFile({ laneId, path }, pin);
-      } else {
-        await window.ade.git.stageFile({ laneId, path }, pin);
+      try {
+        if (isStaged) {
+          await window.ade.git.unstageFile({ laneId, path }, pin);
+        } else {
+          await window.ade.git.stageFile({ laneId, path }, pin);
+        }
+      } finally {
+        // A read that started while the mutation ran may have seen the pre-mutation index.
+        invalidateLaneGitCaches(projectStateKey, laneId);
       }
-    } finally {
-      // A read that started while the mutation ran may have seen the pre-mutation index.
-      invalidateLaneGitCaches(projectStateKey, laneId);
+      await refreshChanges();
+      patchLaneGitActionRuntimeState(laneGitActionScopeKey, { error: null });
+    } catch (err) {
+      patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
+        notice: null,
+        error: formatLaneGitError(err, pin),
+      });
     }
-    await refreshChanges();
   };
 
   const discardFile = async (path: string) => {
@@ -2165,7 +2169,16 @@ function LaneGitActionsPaneOnMachine({
           label="Refresh"
           onClick={() => {
             setShowAdvanced(false);
-            refreshAll({ fetchRemote: true }).catch(() => {});
+            refreshAll({ fetchRemote: true })
+              .then(() => {
+                patchLaneGitActionRuntimeState(laneGitActionScopeKey, { error: null });
+              })
+              .catch((err) => {
+                patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
+                  notice: null,
+                  error: formatLaneGitError(err, pin),
+                });
+              });
           }}
           testId="git-pane-refresh"
         >

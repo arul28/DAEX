@@ -656,6 +656,8 @@ export type RuntimeBridgeRegistration = {
    * budget.
    */
   isTargetConnected(targetId: string): boolean;
+  /** The local project folder this window may reach at `rootPath`, as its runtime calls are checked. */
+  authorizedLocalRoot(windowId: number | null, rootPath: string): string | null;
   /** Display name for the paired machine, for user-facing failure copy. */
   resolveTargetNameForMachineKey(machineKey: string): string | null;
   /**
@@ -1061,6 +1063,8 @@ export function registerRuntimeBridge({
     resolveTargetIdForMachineKey: (machineKey) =>
       targetForMachineKey(machineKey)?.id ?? null,
     isTargetConnected: (targetId) => remoteConnectionService.isConnected(targetId),
+    authorizedLocalRoot: (windowId, rootPath) =>
+      resolveAuthorizedLocalRuntimeRootPath(getWindowSession?.(windowId), rootPath, authorizeLocalRuntimeRoot),
     resolveTargetNameForMachineKey: (machineKey) => {
       const target = targetForMachineKey(machineKey);
       return target?.name?.trim() || target?.hostname?.trim() || null;

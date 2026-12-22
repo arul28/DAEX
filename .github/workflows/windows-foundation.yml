@@ -203,6 +203,16 @@ jobs:
         if: matrix.group == 'desktop-platform'
         run: cd apps/desktop && npx vitest run src/main/services/chat/agentChatServiceInteractionMode.test.ts -t "activity guidance"
 
+      # The import opens another app's SQLite file, compares real Windows paths
+      # and replaces a half-written copy in place.
+      - name: Test Windows T3 Code import reader and writer
+        if: matrix.group == 'desktop-platform'
+        run: >-
+          cd apps/desktop && npx vitest run
+          src/main/services/chat/externalChatHistoryImport.test.ts
+          src/main/services/chat/agentChatServiceCreate.test.ts
+          -t "T3"
+
       # The co-pilot's brake, gate and drawings are C++ that no other runner can
       # build. `--live` installs the real hooks, posts real input and captures
       # the real screen, which is safe only on a machine nobody uses.

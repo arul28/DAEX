@@ -793,7 +793,11 @@ picker, `daex chat update --model`, a fallback chain move):
 ### Replay budget and the handoff notice
 
 `crossProviderReplayFork.ts`: 3 chars per token, hold back max(32k tokens, 15%
-of window), cap at 60%. Dropped turns produce a notice; the first user message
+of window), cap at 60%. Providers with their own input limit get less
+(`replayMaxCharsForProvider`): Codex 1,000,000 characters, Antigravity 120,000
+UTF-8 bytes, because agy keeps the first 192,000 bytes of a prompt and silently
+drops the end, where the new message is. A newest turn over that limit by
+itself keeps its message (or the start of one that is too long) and its last lines. Dropped turns produce a notice; the first user message
 always stays ahead of the newest turns. A streamed answer replays as one entry,
 a command as its settled row, and tool calls (a call's last row before its
 result), file changes and attachments as one line each. Every replay DAEX

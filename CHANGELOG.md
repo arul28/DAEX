@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.151] - 2026-12-22
+
+T3 Code project and chat import, Claude Opus 5.6 and Sonnet 5.6 support, remote and DAEX Cloud diagnostics, major brain freeze and chat continuity fixes, and iPhone dialog and pagination improvements.
+
+### Desktop and web
+
+- Import, models and diagnostics: T3 Code project and chat history import, Claude Opus 5.6 and Sonnet 5.6 via Claude Agent SDK 0.3.354, remote and DAEX Cloud diagnostics with authenticated uploads, and external CLI session recovery (#3454, #3625, #3635, #3637).
+- Brain performance and Sentry hygiene: eliminated synchronous main-thread brain freezes across project root lookup, lane settings, atomic JSON heartbeats and executable probing; improved transport and expected-error handling and fast early checks on DAEX Cloud lane backups (#3613, #3642).
+- Chat continuity, privacy and Work UX: preserved inline review comments across handoffs and replays, kept newest user messages intact on long Antigravity replays, preserved workstream groups across forks and handoffs, cascade-deleted subagents with main chats, paged past full chat lists, kept failed and streamed messages intact, and redacted keys and private text from diagnostics, voice history and analytics (#3615, #3621, #3622, #3626, #3627, #3628, #3629, #3630, #3632, #3634, #3641).
+- Apple, App Control, Windows and cloud reliability: fixed Apple release export compliance, app-only `--bundle-id`, fresh Team ID lookup, safe `.pbxproj` parsing, `daex apple share --dry-run`, covered simulator taps at any screen height, App Control Electron launch flags, Windows shell/secrets/CRLF tools, provider background polling, Codex account switching, Scout memory resets and sleeping Cloud computer update deferral (#3615, #3616, #3620, #3623, #3624, #3633, #3640, #3641).
+
+### iOS
+
+- Keep chats following live activity, stop removed computers from sending alerts, improve confirmation dialogs with a dedicated Sign out and wipe sheet, and page past full chat lists (#3618, #3631, #3632).
+
 ## [1.2.150] - 2026-12-21
 
 Global Cmd K search across projects and windows, Streamer mode for demos, a unified Providers page across computers, a native Windows daex.exe launcher, broad performance improvements, and iPhone crash fixes.
@@ -3192,7 +3207,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.149...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.151...HEAD
+[1.2.151]: https://github.com/arul28/DAEX/compare/v1.2.150...v1.2.151
 [1.2.150]: https://github.com/arul28/DAEX/compare/v1.2.149...v1.2.150
 [1.2.149]: https://github.com/arul28/DAEX/compare/v1.2.148...v1.2.149
 [1.2.148]: https://github.com/arul28/DAEX/compare/v1.2.147...v1.2.148

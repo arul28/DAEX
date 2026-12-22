@@ -9,6 +9,67 @@ Publish pill shows until `origin` exists.
 The first-run flow on a computer (welcome, sign-in, agents, project import,
 tour) is in the [README](./README.md#first-run-on-a-computer).
 
+## Import from T3 Code
+
+On the desktop, open **Settings → Advanced → Import from another app** and
+choose **Review import** beside T3 Code. When DAEX detects local T3 Code
+data, **Import from T3 Code** also appears in **Choose your projects** during
+setup, at the end of the row with **Add a folder** and **Open from GitHub**.
+The review shows what you can bring over.
+Nothing changes until you choose **Import**.
+
+- DAEX adds the local Git projects in place. Linked worktrees resolve to their
+  project. A workspace covering multiple repositories offers the repositories
+  individually and leaves shared history out.
+- Check a project to add just its folder. **Select all projects** leaves your
+  chat choices unchanged. To include conversations, choose **Copy chats**
+  beside the project. The button shows how many chats are available. It
+  also selects the folder if needed. You can copy chats into projects already
+  in DAEX. **Copy all chats** includes all listed projects with chats.
+- Open a project and choose **Work** to find its chats in the sidebar.
+  DAEX copies user and assistant text into the project's primary lane,
+  including older conversations beyond the ordinary recent-chat picker.
+  Copies use the original timestamps, pins, settled state and future
+  snoozes. The viewer reads a page at a time and renders plain text. Opening
+  a copy starts no agent. Project sync can share this data with other devices.
+  Chat text itself may contain sensitive information.
+- On the local desktop, **Send** starts a new Work conversation in the same
+  lane. The original copy stays intact. DAEX suggests an exact Codex or Claude
+  model and supported effort for recognized default T3 instances. Otherwise,
+  choose the model before sending. The new chat uses DAEX sign-in and default
+  permissions. It sends the imported text as context with the first prompt.
+  If only recent turns fit, review the count and confirm before sending.
+  T3 provider sessions, tools, commands and attachments never resume.
+- The reader excludes archived and deleted items, side chats, subagents,
+  shared and unmapped threads. It skips unreadable or changing conversations,
+  streaming messages, empty histories and oversized chats. A chat may have
+  at most 10,000 text messages and 4 MiB of text, each message small enough to
+  fit one transcript page. Tool events and attachments stay in T3 Code.
+- Terminal font sizes from 10 through 18 and built-in search engines can be
+  applied independently. **Add to account favorites** adds matching models
+  without removing existing stars. Favorites can sync to your other devices.
+  Custom search URLs, credentials, provider endpoints, permissions and scripts
+  stay behind.
+- Under **Preferences from another computer**, choose **Save file** to export
+  the compatible terminal size, search engine and favorite models from local
+  T3 settings. Move this JSON file to the destination computer and choose
+  **Open file** in its review. Select the changes you want. The file contains
+  no projects or chat text. No access to the other computer is required.
+- Stop after a batch to keep completed copies. A new review can add missing
+  chats. Repeating the import leaves existing copies unchanged, including
+  when T3 Code has since added more messages to the original.
+
+The desktop checks `$T3CODE_HOME/userdata` or `~/.t3/userdata`. The discovery
+worker reads `client-settings.json` and `settings.json`, then opens `statev2.sqlite` read-only,
+falling back to `state.sqlite` only when v2 is absent. It checks for the
+required columns and never combines versions. Preview returns counts and
+paths. Confirmation is bound to the reviewing window for 15 minutes. The
+worker rechecks the source, the project and each thread per batch (a chat
+deleted, archived or moved since the review is skipped), and sends the
+selected text and safe model hints to the local project runtime. The runtime writes
+complete transcript files before publishing the rows. The T3 reader is
+unavailable to remote actions and agent tools.
+
 ## Source file map
 
 - `apps/desktop/src/main/services/projects/projectScaffoldService.ts`: create
@@ -21,6 +82,15 @@ tour) is in the [README](./README.md#first-run-on-a-computer).
 - `apps/desktop/src/main/services/onboarding/onboardingService.ts`: status
   (`getStatus`, `complete`, `setDismissed`) and `detectDefaults`.
 - `onboardingSuggestedConfig.ts`: `buildSuggestedConfig`, pure.
+- `apps/desktop/src/main/services/onboarding/t3Source.ts`: reads T3 Code's
+  settings and database, only in the discovery worker. `t3Import.ts` holds the
+  review and runs the import; `t3History.ts` writes the copies and makes the
+  chat that continues one (`createT3Fork`), in the project's runtime.
+- `apps/desktop/src/shared/t3Import.ts`, `t3Model.ts`: the window's requests
+  and answers, and the exact model matches.
+- `apps/desktop/src/renderer/components/onboarding/T3ImportEntry.tsx`,
+  `T3ImportDialog.tsx`, `components/chat/T3HistoryPane.tsx`: the button, the
+  review and the read-only chat.
 - `apps/desktop/src/renderer/components/projects/CreateProjectForm.tsx`: name
   and location; Create opens Work.
 

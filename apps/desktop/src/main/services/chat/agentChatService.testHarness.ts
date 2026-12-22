@@ -1700,6 +1700,7 @@ function createMockLaneService() {
     },
   ];
   return {
+    getPrimaryLane: () => ({ laneId: "lane-1", worktreePath: tmpRoot, branchRef: "main" }),
     getLaneBaseAndBranch: vi.fn((laneId: string) => {
       const lane = lanes.find((entry) => entry.id === laneId);
       if (lane) {
@@ -1787,6 +1788,7 @@ function createMockSessionService() {
         toolType: args.toolType ?? "opencode-chat",
         status: "running",
         startedAt: args.startedAt ?? new Date().toISOString(),
+        lastActivityAt: args.lastActivityAt ?? null,
         endedAt: null,
         archivedAt: null,
         transcriptPath: args.transcriptPath ?? "",
@@ -1891,7 +1893,29 @@ function createMockSessionService() {
     getStatusNoteUpdatedAt: vi.fn(() => null),
     setHeadShaStart: vi.fn(),
     setHeadShaEnd: vi.fn(),
-    setLastOutputPreview: vi.fn(),
+    setImportedTimestamps: vi.fn((sessionId: string, timestamps: {
+      startedAt?: string | null;
+      lastActivityAt?: string | null;
+      lastOutputPreview?: string | null;
+    }) => {
+      const row = sessions.get(sessionId);
+      if (!row) return;
+      if (timestamps.startedAt) row.startedAt = timestamps.startedAt;
+      if (timestamps.lastActivityAt) row.lastActivityAt = timestamps.lastActivityAt;
+      if (timestamps.lastOutputPreview !== undefined) row.lastOutputPreview = timestamps.lastOutputPreview;
+    }),
+    touchSessionActivity: vi.fn((sessionId: string, at: string = new Date().toISOString()) => {
+      const row = sessions.get(sessionId);
+      if (row) row.lastActivityAt = at;
+    }),
+    notifyChanged: vi.fn(),
+    setLastOutputPreview: vi.fn((sessionId: string, preview: string) => {
+      const row = sessions.get(sessionId);
+      if (row) {
+        row.lastOutputPreview = preview;
+        row.lastActivityAt = new Date().toISOString();
+      }
+    }),
     clearAttentionRequest: vi.fn((sessionId: string, expectedSource?: string, notAfter?: string) => {
       const row = sessions.get(sessionId);
       if (!row) return false;

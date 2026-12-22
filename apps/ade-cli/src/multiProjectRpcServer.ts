@@ -6558,6 +6558,12 @@ export function createMultiProjectRpcRequestHandler(
         `Method ${method} requires params.projectId.`,
       );
     }
+    // Check the transport before opening a project. A paired client cannot
+    // become this desktop by sending its name in the initialize request.
+    if ((method === "desktop.importT3History" || method === "desktop.forkT3History") && (options.peerDeviceId || callerClientName() !== DESKTOP_CLIENT_NAMES.local
+        || callerIdentityIsAgent(callerIdentity()) || callerIdentity()?.remoteMcpConnectionId)) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "Chat import requires the local desktop.");
+    }
     if (projectId === MACHINE_SCOPE_PROJECT_ID) return await routeMachineScopeCall(request, params);
     if (projectId === BOTS_SCOPE_PROJECT_ID) return await routeBotsScopeCall(request, params);
     // A call that names the repository it means runs only in a checkout this

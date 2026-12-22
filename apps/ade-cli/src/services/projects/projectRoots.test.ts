@@ -91,4 +91,21 @@ describe("linked lane project roots", () => {
     expect(findLinkedLaneWorktreeRoot(fixture.nested)).toBeNull();
     expect(isRegisteredLinkedLanePath(fixture.nested)).toBe(false);
   });
+
+  it("sees newly registered lanes immediately when ade.db changes within the same tick", () => {
+    const fixture = makeLinkedWorktree({ ownDatabase: true, registered: false, absolutePointers: true });
+    expect(isRegisteredLinkedLanePath(fixture.nested)).toBe(false);
+    expect(findLinkedLaneWorktreeRoot(fixture.nested)).toBeNull();
+
+    const db = new DatabaseSync(path.join(fixture.parent, ".ade", "ade.db"));
+    db.prepare("insert into lanes (worktree_path, attached_root_path, archived_at) values (?, null, null)")
+      .run(fixture.worktree);
+    db.close();
+
+    expect(isRegisteredLinkedLanePath(fixture.nested)).toBe(true);
+    expect(findLinkedLaneWorktreeRoot(fixture.nested)).toEqual({
+      projectRoot: fs.realpathSync.native(fixture.parent),
+      workspaceRoot: fs.realpathSync.native(fixture.worktree),
+    });
+  });
 });

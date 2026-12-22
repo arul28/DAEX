@@ -71,6 +71,10 @@ export type ExternalSessionEventsPage = {
   skippedRecord?: true;
   /** A message or tool result of this page shows only its start. */
   shortened?: true;
+  /** Source session start timestamp (epoch ms) from discovery, when available. */
+  sourceCreatedAt?: number | null;
+  /** Source session last-activity timestamp (epoch ms) from discovery, when available. */
+  sourceLastActivityAt?: number | null;
 };
 
 /** Content events per preview page. */
@@ -344,13 +348,20 @@ export async function loadExternalSessionEvents(
     ...(raw?.skippedRecord ? { skippedRecord: true as const } : {}),
     ...(raw?.shortened ? { shortened: true as const } : {}),
   };
+  const sourceMetadata = {
+    ...(record?.createdAt != null ? { sourceCreatedAt: record.createdAt } : {}),
+    ...((record?.updatedAt ?? record?.sourceMtimeMs) != null
+      ? { sourceLastActivityAt: record?.updatedAt ?? record?.sourceMtimeMs ?? null }
+      : {}),
+  };
+
   // Nothing convertible: the sampled messages, on the first page only.
   // A preview whose first page found only bookkeeping keeps its older cursor,
   // so the person can still page back to the conversation.
   const emptyFirstPage = Boolean(raw) && !cursor && raw!.page.length === 0 && raw!.earlier.length === 0
     && (isImport || raw!.olderCursor === null);
   if (!raw || emptyFirstPage) {
-    if (cursor) return { events: [], hasOlder: false, olderCursor: null, truncated: false, ...losses, ...(raw ? {} : { unreadable: true }) };
+    if (cursor) return { events: [], hasOlder: false, olderCursor: null, truncated: false, ...losses, ...sourceMetadata, ...(raw ? {} : { unreadable: true }) };
     const sampled = sampledContentEvents(record, options);
     // A source read that left history unread says so here too.
     const sourceTruncated = raw?.bytesTruncated === true;
@@ -363,6 +374,7 @@ export async function loadExternalSessionEvents(
       truncated: sampled.length > maxEvents || sourceTruncated,
       ...losses,
       ...(raw ? {} : { unreadable: true }),
+      ...sourceMetadata,
     };
   }
 
@@ -381,6 +393,7 @@ export async function loadExternalSessionEvents(
     olderCursor: raw.olderCursor,
     truncated: hasOlder,
     ...losses,
+    ...sourceMetadata,
   };
 }
 

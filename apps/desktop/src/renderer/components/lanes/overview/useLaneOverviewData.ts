@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { captureError } from "../../../../shared/sentry/capture";
 import type {
   AgentChatSessionSummary,
   GitCommitSummary,
@@ -681,18 +682,22 @@ export function useLanePrDetail(
     let cancelled = false;
     const account = accountReadStamp();
     // `key` already carries the pin, so the ref is current for this key.
-    void readPrDetail(current, cached, pinRef.current, readerPinRef.current).then((detail) => {
-      // Read through another machine's copy before an account change: not this
-      // account's; the drop re-runs this read (`readEpoch`).
-      if (!isReadStillOwned(readPinKey, account)) return;
-      rememberPrDetail(key, { ...detail, token, at: Date.now() });
-      if (!cancelled) setState({ key, detail, loaded: true });
-    });
+    void readPrDetail(current, cached, pinRef.current, readerPinRef.current)
+      .then((detail) => {
+        // Read through another machine's copy before an account change: not this
+        // account's; the drop re-runs this read (`readEpoch`).
+        if (!isReadStillOwned(readPinKey, account)) return;
+        rememberPrDetail(key, { ...detail, token, at: Date.now() });
+        if (!cancelled) setState({ key, detail, loaded: true });
+      })
+      .catch((error) => {
+        captureError(error, { fingerprint: ["lanes", "pr-detail-read"] });
+      });
     return () => {
       cancelled = true;
     };
     // `readerPinKey` re-reads a GitHub-only PR once a reader copy is online.
-  }, [active, key, token, readerPinKey, readEpoch]);
+  }, [active, key, token, readPinKey, readerPinKey, readEpoch]);
 
   if (state.key !== key) {
     const cached = key ? prDetailCache.get(key) ?? null : null;

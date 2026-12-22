@@ -20,6 +20,7 @@ import type { HarnessPreset } from "../harnessPresets";
 import type { CodexVoicePreferences } from "../codexVoice";
 import type { ModelManifest } from "../modelManifest";
 import type { OpenCodeFastRoutes } from "../modelRegistry";
+import type { T3Model } from "../t3Model";
 import type { AdeCardPayload } from "../adeCard";
 import type { ChatErrorPresentation } from "../chatErrorPresentation";
 import type { ChatThreadComment, ChatThreadCommentSelection } from "../threadComments";
@@ -3340,6 +3341,8 @@ export type AgentChatEventEnvelope = {
     role?: "user" | "orchestrator" | "worker" | "agent" | null;
     targetKind?: string | null;
     sourceSessionId?: string | null;
+    /** T3 Code import, first row only: the thread's catalog-matched model and effort. */
+    t3Model?: T3Model;
     /** Source-side sequence and handoff id make imported transcript appends retry-safe. */
     sourceSequence?: number;
     crossMachineHandoffId?: string;
@@ -5489,6 +5492,10 @@ export type AgentChatImportExternalSessionArgs = {
    * instead of being looked up under `~/.claude` / `~/.codex`.
    */
   configHome?: string | null;
+  /** Original start timestamp (epoch ms or ISO string) of the external session, when known. */
+  sourceCreatedAt?: number | string | null;
+  /** Last activity timestamp (epoch ms or ISO string) of the external session, when known. */
+  sourceLastActivityAt?: number | string | null;
 };
 
 export type AgentChatImportExternalSessionResult = {

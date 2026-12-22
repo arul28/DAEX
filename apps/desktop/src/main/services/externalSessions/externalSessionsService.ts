@@ -1898,6 +1898,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           ? { instanceId: requestedAccount?.id ?? sourceConfigHome?.instanceId }
           : {}),
         ...(sourceConfigHome?.dir ? { configHome: sourceConfigHome.dir } : {}),
+        ...(summary.createdAt != null ? { sourceCreatedAt: summary.createdAt } : {}),
+        // For Claude this is only when the file last changed, which a copy or a
+        // title written later moves: the importer reads the dates inside.
+        ...(summary.updatedAt != null && provider !== "claude" ? { sourceLastActivityAt: summary.updatedAt } : {}),
       });
       // A fork import binds the chat to a provider id that did not exist when
       // the user picked the row; both ids have to be marked, or the fork lists
