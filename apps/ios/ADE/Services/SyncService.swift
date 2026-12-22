@@ -11745,11 +11745,16 @@ final class SyncService: ObservableObject {
   /// same device-bound paired secret used by QR/PIN/SSH. Later direct reconnects
   /// use only that secret + DPoP key; relay reconnects also attach a fresh,
   /// in-memory account token so the host can re-check same-account access.
+  /// Set when `pairWithAccountMachine` exited solely because a newer connect
+  /// attempt superseded it (so callers do not open a PIN fallback sheet over it).
+  private(set) var lastAccountPairingWasSuperseded = false
+
   @discardableResult
   func pairWithAccountMachine(
     _ machine: AccountMachine,
     authorization: AccountPairingAuthorization
   ) async -> Bool {
+    lastAccountPairingWasSuperseded = false
     // A pairing binds to the device id: never make one with a provisional id.
     guard recheckProvisionalDeviceId() else {
       lastError = syncProvisionalDeviceIdMessage
@@ -12035,6 +12040,7 @@ final class SyncService: ObservableObject {
     } catch {
       if error is AccountPairingConnectionSupersededError
           || pairingGeneration.map({ !isCurrentConnectAttempt($0) }) == true {
+        lastAccountPairingWasSuperseded = true
         return false
       }
       let wasWakingMachine = connectAttemptIsWakingMachine

@@ -74,7 +74,7 @@ private actor RecordingHinge: HingeDriver {
         return true
     }
 
-    func releaseTableMode() async { log.append("table off") }
+    func releaseTableMode() async -> Bool { log.append("table off"); return true }
     func held() async -> (orientation: String?, tableMode: Bool?) { (nil, nil) }
     func standUp() async { log.append("stand up") }
     func displays() async -> [DevicePosture.Display] { [] }

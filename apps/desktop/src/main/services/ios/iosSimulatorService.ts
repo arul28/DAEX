@@ -10291,8 +10291,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   const isBusyHere = (udid: string, options: { onlyWatchedStreams?: boolean } = {}): boolean => {
     if (activeTestUdids.has(udid)) return true;
+    const activeHelperPid = helperClient?.pid() ?? null;
     for (const runtime of runtimes.values()) {
-      if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid) {
+      const localStreaming = runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid;
+      const remoteStreaming = Boolean(
+        runtime.remoteStream
+        && runtime.remoteStream.deviceUdid === udid
+        && activeHelperPid != null
+        && runtime.remoteStream.helperPid === activeHelperPid,
+      );
+      if (localStreaming || remoteStreaming) {
         if (!options.onlyWatchedStreams || laneIsWatched(runtime)) return true;
       }
       const laneUdid = runtime.key ? laneDevices.get(runtime.key)?.udid ?? null : null;

@@ -63,6 +63,9 @@ final class MacDesktopLiveSession: ObservableObject {
   /// Bumped by every stop so a subscribe still in flight cannot land its reply
   /// on a session that was torn down while it waited.
   private var generation = 0
+  /// Bumped on resets and terminal stream endings so in-flight decode outcomes
+  /// from `decodeQueue` cannot overwrite `.ended`/`.failed`/`.idle` with `.live`.
+  private var decodeGeneration: UInt64 = 0
   private weak var service: SyncService?
   private var retryPolicy = AppleStreamRetryPolicy()
   private var firstFrameTask: Task<Void, Never>?
@@ -249,6 +252,7 @@ final class MacDesktopLiveSession: ObservableObject {
   /// machine's live connection, so a retry never wakes a sleeping computer.
   private func retryOrFail(_ message: String) {
     guard let delay = retryPolicy.nextDelay(transient: true, started: true, visible: true) else {
+      decodeGeneration &+= 1
       phase = .failed(message)
       return
     }
@@ -276,6 +280,7 @@ final class MacDesktopLiveSession: ObservableObject {
 
   private func resetStream(using service: SyncService, phase: Phase) {
     generation += 1
+    decodeGeneration &+= 1
     isStarting = false
     firstFrameMissed = false
     firstFrameTask?.cancel()
@@ -345,6 +350,7 @@ final class MacDesktopLiveSession: ObservableObject {
     switch ended.reason {
     case "unsubscribed":
       if !isStarting {
+        decodeGeneration &+= 1
         firstFrameTask?.cancel()
         firstFrameTask = nil
         retryTask?.cancel()
@@ -359,6 +365,7 @@ final class MacDesktopLiveSession: ObservableObject {
       firstFrameTask = nil
       retryOrFail(ended.message ?? "The desktop connection closed.")
     case "stopped", "display_destroyed", "target_lost", "revoked":
+      decodeGeneration &+= 1
       firstFrameTask?.cancel()
       firstFrameTask = nil
       retryTask?.cancel()
@@ -384,14 +391,15 @@ final class MacDesktopLiveSession: ObservableObject {
 
   private func noteFrame(_ record: MacDesktopStreamRecord) {
     let id = subscriptionId
+    let decodeGen = decodeGeneration
     decodeQueue.async { [weak self, feeder, reports] in
       let outcome = feeder.feed(annexB: record.data, keyframe: record.keyframe, seq: record.seq)
       guard reports.isNews(outcome, at: Date()) else { return }
       DispatchQueue.main.async {
         MainActor.assumeIsolated {
-          // A reset gives the session a new id: an outcome of the stream
-          // before it says nothing about this one.
-          guard let self, self.subscriptionId == id else { return }
+          // A reset or terminal end advances `decodeGeneration`: an in-flight
+          // outcome from before it must not overwrite a stopped or failed phase.
+          guard let self, self.subscriptionId == id, self.decodeGeneration == decodeGen else { return }
           self.noteOutcome(outcome)
         }
       }

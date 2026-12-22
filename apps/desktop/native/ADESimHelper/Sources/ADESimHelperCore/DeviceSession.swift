@@ -37,6 +37,7 @@ public actor DeviceSession {
     /// when no live video stream is running (avoids re-wiring IO ports every 16ms).
     private var stillCapture: FrameCapture?
     private struct StreamEndpoint {
+        let generation: UInt64
         let server: FrameStreamServer
         var handle: CaptureEngine.VideoConsumerHandle
         var codec: H264Encoder.VideoCodec
@@ -46,6 +47,7 @@ public actor DeviceSession {
         var parameterSetsAnnexB: Data?
         var codecString: String?
     }
+    private var nextStreamGeneration: UInt64 = 0
     private var streams: [StreamProfile: StreamEndpoint] = [:]
     private var recording: RecordingSession?
     /// True when capture exists only because a recording asked for it, so
@@ -167,23 +169,42 @@ public actor DeviceSession {
                 let nextBitrate = bitrateKbps.map(Self.streamCap) ?? existing.bitrateKbps
                 let nextCodec = requestedCodecName != nil ? desiredCodec : existing.codec
                 let nextMaxEdge = maxLongEdge ?? existing.maxLongEdge
-                await existing.handle.stop()
-                existing.codec = nextCodec
-                existing.scale = scale
-                existing.maxLongEdge = nextMaxEdge
-                existing.bitrateKbps = nextBitrate
-                existing.parameterSetsAnnexB = nil
-                existing.codecString = nil
-                existing.handle = await makeConsumer(
+                let oldHandle = existing.handle
+                nextStreamGeneration &+= 1
+                let generation = nextStreamGeneration
+                // Install the new generation BEFORE awaiting `oldHandle.stop()` so
+                // any in-flight encoded frame from the retiring consumer is ignored.
+                streams[profile] = StreamEndpoint(
+                    generation: generation,
+                    server: existing.server,
+                    handle: oldHandle,
+                    codec: nextCodec,
+                    scale: scale,
+                    maxLongEdge: nextMaxEdge,
+                    bitrateKbps: nextBitrate,
+                    parameterSetsAnnexB: nil,
+                    codecString: nil
+                )
+                await oldHandle.stop()
+                guard streams[profile]?.generation == generation else {
+                    return StartedCapture(url: existing.server.url, token: existing.server.token, metrics: metrics)
+                }
+                let nextHandle = await makeConsumer(
                     engine: engine,
                     profile: profile,
+                    generation: generation,
                     codec: nextCodec,
                     fps: fps,
                     scale: scale,
                     maxLongEdge: nextMaxEdge,
                     bitrateKbps: nextBitrate
                 )
-                streams[profile] = existing
+                if var current = streams[profile], current.generation == generation {
+                    current.handle = nextHandle
+                    streams[profile] = current
+                } else {
+                    await nextHandle.stop()
+                }
             } else if let bitrateKbps {
                 let cap = Self.streamCap(bitrateKbps)
                 if cap != existing.bitrateKbps {
@@ -229,9 +250,12 @@ public actor DeviceSession {
             guard let self else { return }
             Task { _ = await self.forceKeyframe(profile: profile) }
         }
+        nextStreamGeneration &+= 1
+        let generation = nextStreamGeneration
         let handle = await makeConsumer(
             engine: activeEngine,
             profile: profile,
+            generation: generation,
             codec: desiredCodec,
             fps: fps,
             scale: scale,
@@ -239,6 +263,7 @@ public actor DeviceSession {
             bitrateKbps: initialCap
         )
         streams[profile] = StreamEndpoint(
+            generation: generation,
             server: server,
             handle: handle,
             codec: desiredCodec,
@@ -288,6 +313,7 @@ public actor DeviceSession {
     private func makeConsumer(
         engine: CaptureEngine,
         profile: StreamProfile,
+        generation: UInt64,
         codec: H264Encoder.VideoCodec,
         fps: Int,
         scale: Double,
@@ -307,6 +333,7 @@ public actor DeviceSession {
             onFrame: { [weak self] dimensions, encoded, frameScreenID in
                 await self?.handleEncoded(
                     profile: profile,
+                    generation: generation,
                     dimensions: dimensions,
                     encoded: encoded,
                     frameScreenID: frameScreenID
@@ -317,11 +344,12 @@ public actor DeviceSession {
 
     private func handleEncoded(
         profile: StreamProfile,
+        generation: UInt64,
         dimensions: Dimensions,
         encoded: H264Encoder.Encoded,
         frameScreenID: UInt32?
     ) {
-        guard var endpoint = streams[profile] else { return }
+        guard var endpoint = streams[profile], endpoint.generation == generation else { return }
         // The live panel measures itself if the switch to it could not.
         if let frameScreenID, frameScreenID == activeScreenID, foldable != nil, panelMetrics[frameScreenID] == nil {
             _ = measure(frameScreenID, as: dimensions)
@@ -333,13 +361,23 @@ public actor DeviceSession {
             streams[profile] = endpoint
             // Report authoritative framebuffer metrics (not downscaled encode size)
             // so touch point mapping (`configPixels * ticketPoints / ticketPixels`)
-            // stays exact at any encode scale. Fall back to the frame's actual
-            // IOSurface dimensions (never the previous panel's `metrics`) when a
-            // panel switch lands before `applyActiveScreen` populates `panelMetrics`.
-            let panelSize = frameScreenID.flatMap { panelMetrics[$0] }
-                ?? (dimensions.width > 0 && dimensions.height > 0
-                    ? DeviceMetrics.fromPixels(width: dimensions.width, height: dimensions.height, assumedScale: metrics.scale)
-                    : metrics)
+            // stays exact at any encode scale. Only fall back to IOSurface
+            // dimensions on foldables (whose panel framebuffers stay panel-native
+            // and can switch before `applyActiveScreen` populates `panelMetrics`);
+            // rigid iPhones rotate their IOSurface in landscape while keeping
+            // fixed portrait touch coordinates in `metrics`.
+            let panelSize: DeviceMetrics
+            if let frameScreenID, let measured = panelMetrics[frameScreenID] {
+                panelSize = measured
+            } else if foldable != nil, dimensions.width > 0, dimensions.height > 0 {
+                panelSize = DeviceMetrics.fromPixels(
+                    width: dimensions.width,
+                    height: dimensions.height,
+                    assumedScale: metrics.scale
+                )
+            } else {
+                panelSize = metrics
+            }
             endpoint.server.setConfiguration(
                 codec: codecStr,
                 width: panelSize.pixelWidth,

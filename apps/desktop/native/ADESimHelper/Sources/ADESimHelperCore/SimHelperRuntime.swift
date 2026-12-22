@@ -177,12 +177,20 @@ public actor SimHelperRuntime {
         // The watcher and the servo both read the panels. A slow read that began
         // before the fold must not put the old panel back; its angle still counts.
         var state = state
+        let effectivePanelReadAt: ContinuousClock.Instant
         if let newest = newestPanels[udid], state.readAt < newest.readAt {
             state.displays = newest.displays
+            effectivePanelReadAt = newest.readAt
         } else {
             newestPanels[udid] = (state.displays, state.readAt)
+            effectivePanelReadAt = state.readAt
+        }
+        let isSuperseded: () -> Bool = {
+            guard let newest = self.newestPanels[udid] else { return true }
+            return newest.readAt > effectivePanelReadAt
         }
         await live.existingServo(for: udid)?.note(state)
+        guard !isSuperseded() else { return }
         displayContexts[udid] = CachedDisplayContext(
             isFoldable: state.supported,
             displays: state.displays,
@@ -191,12 +199,16 @@ public actor SimHelperRuntime {
         trees[udid] = nil
         var payload = state.payload
         if let session = sessions[udid] {
-            await session.updateDisplayPosture(displays: state.displays, readAt: state.readAt)
+            await session.updateDisplayPosture(displays: state.displays, readAt: effectivePanelReadAt)
+            guard !isSuperseded(), sessions[udid] === session else { return }
             _ = await session.applyActiveScreen(state.activeScreenID)
+            guard !isSuperseded(), sessions[udid] === session else { return }
             // After the panel, the turn: a recording follows both, and a
             // device turned without folding changes only the second.
             await session.refreshRecordingScreenTurns()
+            guard !isSuperseded(), sessions[udid] === session else { return }
             let metrics = await session.metrics
+            guard !isSuperseded(), sessions[udid] === session else { return }
             payload["pointWidth"] = metrics.pointWidth
             payload["pointHeight"] = metrics.pointHeight
             payload["pixelWidth"] = metrics.pixelWidth

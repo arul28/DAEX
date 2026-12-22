@@ -341,6 +341,12 @@ struct AppleDeviceViewer: View {
         updateIdleTimer()
         menuOpen = false
         gravityOrientation.update(active: next.isFullScreen, isInnerDisplay: duo.hasFold)
+        if !next.isFullScreen {
+          foldDebounceTask?.cancel()
+          foldDebounceTask = nil
+        } else if controlling, let target = foldTarget {
+          dispatchFoldTarget(target, immediate: true)
+        }
       }
       .onChange(of: duo.hasFold) { _, inner in
         gravityOrientation.update(active: presentation.isFullScreen, isInnerDisplay: inner)
@@ -465,7 +471,7 @@ struct AppleDeviceViewer: View {
     }
     foldDebounceTask = Task { @MainActor in
       try? await Task.sleep(for: .milliseconds(320))
-      guard !Task.isCancelled, model.liveInput == .unavailable else { return }
+      guard !Task.isCancelled, presentation.isFullScreen, controlling, model.liveInput == .unavailable else { return }
       model.mirrorFold(target)
     }
   }
@@ -489,7 +495,7 @@ struct AppleDeviceViewer: View {
     #if DEBUG
     if preview != nil { return true }
     #endif
-    return model.health.sawFrame && !model.deviceOff
+    return model.hasRenderedPicture
   }
 
   /// The whole view takes the finger (a tap beside the picture counts as one

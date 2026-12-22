@@ -47,6 +47,9 @@ final class AppleDeviceViewerModel: ObservableObject {
     didSet { followPhone() }
   }
   private var leaseTask: Task<Void, Never>?
+  /// Fires at the host lease's hard deadline so a hung renewal RPC cannot leave
+  /// `liveInput == .active` after the host has already expired the grant.
+  private var leaseExpiryTask: Task<Void, Never>?
   /// Whose lease `leaseTask` asks for. The host names each socket anew.
   private var leaseViewerId: String?
   private let agentHold = DeviceAgentHold()
@@ -120,6 +123,9 @@ final class AppleDeviceViewerModel: ObservableObject {
   private var lastAskedOrientation: String?
 
   var health: AppleStreamHealth { stream.health }
+  /// True when at least one decoded frame is live or intentionally retained
+  /// across a transient recovery reconnect (and the simulator is powered on).
+  var hasRenderedPicture: Bool { (stream.health.sawFrame || stream.retainedPicture) && !deviceOff }
   var speedStore: AppleStreamSpeedStore { stream.speedStore }
   /// The decoded picture's pixel size, published only when it changes: a
   /// rotation on the Mac or a Duo fold resizes the stage once, not per frame.
@@ -132,7 +138,7 @@ final class AppleDeviceViewerModel: ObservableObject {
 
   private func bindStreamCallbacks() {
     stream.onWillChange = { [weak self] in self?.objectWillChange.send() }
-    stream.dial = { [weak self] in await self?.connect() }
+    stream.dial = { [weak self] keepPicture in await self?.connect(keepPicture: keepPicture) }
     // The host knows this socket by a new id, which holds no lease yet.
     stream.onSocketOpen = { [weak self] in self?.startLease() }
   }
@@ -181,16 +187,21 @@ final class AppleDeviceViewerModel: ObservableObject {
       if appleMessageIsDeviceOff(failure.message) {
         self.endControl()
         self.deviceOff = true
+        self.stream.retainedPicture = false
         self.stream.health.reset()
         return
       }
       self.suspendLease()
       // A transient drop while streaming keeps the last picture and Control mode
       // alive through the soft recovery grace window instead of kicking the user out.
-      if self.stream.scheduleAutoRetry(transient: failure.transient, keepPicture: self.stream.health.sawFrame) {
+      if self.stream.scheduleAutoRetry(
+        transient: failure.transient,
+        keepPicture: self.stream.health.sawFrame || self.stream.retainedPicture
+      ) {
         return
       }
       self.endControl()
+      self.stream.retainedPicture = false
       self.stream.health.fail(appleSanitizedErrorMessage(failure.message))
     }
   }
@@ -315,7 +326,10 @@ final class AppleDeviceViewerModel: ObservableObject {
     // quiet past the watchdog: redial quietly keeping the last frame visible,
     // unless the Mac already reported a capture error.
     if stream.tickHealth(now: now), (status?.stream?.lastError ?? "").isEmpty {
-      _ = stream.scheduleAutoRetry(transient: true, keepPicture: stream.health.sawFrame)
+      _ = stream.scheduleAutoRetry(
+        transient: true,
+        keepPicture: stream.health.sawFrame || stream.retainedPicture
+      )
     }
     if mode == .controlling,
        let notice = stream.controlEndNotice(now: now, lastControlActivity: lastControlActivity, idleTimeout: Self.controlIdleTimeout) {
@@ -435,6 +449,8 @@ final class AppleDeviceViewerModel: ObservableObject {
   private func startLease() {
     leaseTask?.cancel()
     leaseTask = nil
+    leaseExpiryTask?.cancel()
+    leaseExpiryTask = nil
     guard mode == .controlling, let syncService, let ticket = stream.ticket,
           ticket.liveInput == true, let viewerId = ticket.viewerId, !viewerId.isEmpty
     else {
@@ -453,7 +469,9 @@ final class AppleDeviceViewerModel: ObservableObject {
         let granted = await self?.askLease(viewerId, using: syncService) ?? false
         guard !Task.isCancelled, let self else { return }
         if granted {
-          ends = asked + Self.leaseLength
+          let deadline = asked + Self.leaseLength
+          ends = deadline
+          self.armLeaseExpiry(at: deadline, clock: clock)
           if liveInput != .active { liveInput = .active }
         } else if ends.map({ clock.now + Self.leaseRetry >= $0 }) ?? true {
           ends = nil
@@ -464,10 +482,21 @@ final class AppleDeviceViewerModel: ObservableObject {
     }
   }
 
+  private func armLeaseExpiry(at deadline: ContinuousClock.Instant, clock: ContinuousClock) {
+    leaseExpiryTask?.cancel()
+    leaseExpiryTask = Task { [weak self] in
+      try? await clock.sleep(until: deadline)
+      guard !Task.isCancelled, let self else { return }
+      if self.liveInput == .active { self.dropLiveInput(to: .unavailable) }
+    }
+  }
+
   /// The socket is gone, and the lease with it. The next one asks again.
   private func suspendLease() {
     leaseTask?.cancel()
     leaseTask = nil
+    leaseExpiryTask?.cancel()
+    leaseExpiryTask = nil
     if liveInput == .active { dropLiveInput(to: .asking) }
   }
 
@@ -475,6 +504,8 @@ final class AppleDeviceViewerModel: ObservableObject {
   private func endLease() {
     leaseTask?.cancel()
     leaseTask = nil
+    leaseExpiryTask?.cancel()
+    leaseExpiryTask = nil
     dropLiveInput(to: .unavailable)
     guard let viewerId = leaseViewerId, let syncService else { return }
     leaseViewerId = nil
@@ -492,6 +523,10 @@ final class AppleDeviceViewerModel: ObservableObject {
   }
 
   private func dropLiveInput(to next: AppleLiveInput) {
+    if next != .active {
+      leaseExpiryTask?.cancel()
+      leaseExpiryTask = nil
+    }
     liveGesture.cancel()
     // Also stops the hinge.
     if liveInput != next { liveInput = next }
@@ -604,7 +639,10 @@ final class AppleDeviceViewerModel: ObservableObject {
 
   /// The same finger as an `apple.input` command, in device points.
   private func command(_ phase: AppleTouchPhase, _ sample: AppleLiveTouchSample) {
-    guard let metrics = pointMetrics else { return }
+    guard let metrics = pointMetrics else {
+      if phase == .end { liveTouch.liftIfHeld() }
+      return
+    }
     touch(
       phase,
       at: AppleDeviceTouchMapping.devicePoint(frameFraction: sample.first, metrics: metrics),
@@ -673,15 +711,14 @@ final class AppleDeviceViewerModel: ObservableObject {
     } else if orientationAppliedAtomically {
       lastAskedOrientation = next.askedOrientation
     } else if let asked = next.askedOrientation, asked != lastAskedOrientation {
-      let alreadyThere = activeScreenName == next.expectedScreen && posture?.pictureIsWide == next.wantsWidePicture
-      if !alreadyThere {
-        do {
-          try await syncService.rotateAppleDevice(laneId: laneId, chatSessionId: inputChatSessionId, orientation: asked)
-        } catch {
-          appleViewerLog.error("fold mirror rotate failed: \((error as NSError).localizedDescription, privacy: .public)")
-          inputFailed(error)
-          return false
-        }
+      // Do not skip rotation on a 2-way `pictureIsWide` check, which aliases
+      // 180° flips (portrait <-> upside-down, landscape-left <-> right).
+      do {
+        try await syncService.rotateAppleDevice(laneId: laneId, chatSessionId: inputChatSessionId, orientation: asked)
+      } catch {
+        appleViewerLog.error("fold mirror rotate failed: \((error as NSError).localizedDescription, privacy: .public)")
+        inputFailed(error)
+        return false
       }
       lastAskedOrientation = asked
     }
@@ -735,15 +772,16 @@ final class AppleDeviceViewerModel: ObservableObject {
     return nil
   }
 
-  private func connect() async {
+  private func connect(keepPicture requestedKeepPicture: Bool = false) async {
     guard stream.started else { return }
     guard let syncService else { return }
     suspendLease()
     guard syncService.supportsAppleDeviceStream(laneId: laneId) else {
+      stream.retainedPicture = false
       stream.health.markUnsupported()
       return
     }
-    let keepPicture = stream.health.sawFrame
+    let keepPicture = requestedKeepPicture || stream.health.sawFrame || stream.retainedPicture
     if !keepPicture { stream.health.requestTicket() }
     let ticket: AppleStreamTicket
     do {
@@ -757,6 +795,7 @@ final class AppleDeviceViewerModel: ObservableObject {
       )
     } catch {
       guard stream.started else { return }
+      stream.retainedPicture = false
       if appleErrorIsDeviceOff(error) {
         // Watching never boots the simulator: show the clean Start placeholder.
         deviceOff = true

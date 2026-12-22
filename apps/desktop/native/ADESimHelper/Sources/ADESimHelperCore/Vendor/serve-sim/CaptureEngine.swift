@@ -89,6 +89,8 @@ actor CaptureEngine {
     private static let catchUpDelay: Duration = .milliseconds(20)
     private var framesSeen: UInt64 = 0
     private var catchUp: Task<Void, Never>?
+    private var catchUpDue: ContinuousClock.Instant?
+    private var catchUpFramesSeen: UInt64 = 0
 
     init(deviceUDID: String) {
         self.deviceUDID = deviceUDID
@@ -159,17 +161,25 @@ actor CaptureEngine {
     /// Send the current screen once more, shortly after the last drop. Each drop
     /// restarts the wait, and a frame that arrives meanwhile makes it moot, so
     /// this adds nothing while the screen keeps moving.
-    private func scheduleCatchUp() {
+    private func scheduleCatchUp(after delay: Duration = CaptureEngine.catchUpDelay) {
         guard phase == .running else { return }
+        let due = ContinuousClock.now + delay
+        if let existing = catchUpDue, catchUpFramesSeen == framesSeen, existing <= due {
+            return
+        }
         catchUp?.cancel()
+        catchUpDue = due
+        catchUpFramesSeen = framesSeen
         let seen = framesSeen
         catchUp = Task { [weak self] in
-            guard (try? await Task.sleep(for: Self.catchUpDelay)) != nil else { return }
+            guard (try? await Task.sleep(for: delay)) != nil else { return }
             await self?.emitCatchUp(ifStillAt: seen)
         }
     }
 
     private func emitCatchUp(ifStillAt seen: UInt64) async {
+        catchUpDue = nil
+        catchUp = nil
         guard phase == .running, framesSeen == seen else { return }
         await frameCapture.emitCurrentFrameNow()
     }
@@ -208,10 +218,15 @@ actor CaptureEngine {
             bitrateKbps: bitrateKbps,
             periodicKeyframes: periodicKeyframes
         )
+        let fpsCapDelay = max(
+            Self.catchUpDelay,
+            Duration.nanoseconds(Int64(1_000_000_000.0 / Double(max(1, fps))))
+        )
         let stop = addConsumer(encoder: encoder) { [weak self] packet in
             guard let packet else {
-                // Over the stream's frame rate: a drop like any other.
-                await self?.scheduleCatchUp()
+                // Over the consumer's FPS cap: wait one frame interval for this
+                // consumer instead of spinning at `catchUpDelay`.
+                await self?.scheduleCatchUp(after: fpsCapDelay)
                 return
             }
             await onFrame(packet.dimensions, packet.encoded, packet.screenID)

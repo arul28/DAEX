@@ -84,11 +84,12 @@ bool SSCoreDeviceDigitizerAvailable(void) {
 bool SSCoreDeviceSendTouches(void *capability, uint32_t serviceID,
                              const struct SSCoreDeviceTouch *contacts,
                              uint8_t count, bool touching, uint32_t edge) {
-    return SSCoreDeviceSendTouchesAt(capability, serviceID, contacts, count, touching ? 0xFF : 0, edge, 0);
+    return SSCoreDeviceSendTouchesAt(capability, serviceID, contacts, NULL, count, touching ? 0xFF : 0, edge, 0);
 }
 
 bool SSCoreDeviceSendTouchesAt(void *capability, uint32_t serviceID,
                                const struct SSCoreDeviceTouch *contacts,
+                               const uint8_t *identities,
                                uint8_t count, uint8_t touchingMask, uint32_t edge,
                                uint64_t timestamp) {
     if (!capability || !contacts || count < 1 || count > 2 || edge > 4 ||
@@ -107,15 +108,16 @@ bool SSCoreDeviceSendTouchesAt(void *capability, uint32_t serviceID,
     setCount(count, &report);
     for (uint8_t i = 0; i < count; i++) {
         bool touching = (touchingMask >> i) & 1;
+        uint8_t contactID = (identities && identities[i] > 0) ? identities[i] : (uint8_t)(i + 1);
         struct DataWords contact = initContact();
-        setIndex(i + 1, &contact);
+        setIndex(contactID, &contact);
         setX(fmin(1, fmax(0, contacts[i].x)), &contact);
         setY(fmin(1, fmax(0, contacts[i].y)), &contact);
         setTouch(touching, &contact);
         setRange(touching, &contact);
         setContact(contact.first, contact.second, i, &report);
         SSCoreDeviceDestroyValue(&contact, contactMetadata);
-        setIdentity(i + 1, i, &report);
+        setIdentity(contactID, i, &report);
         if (edge) {
             // Device Hub combines the inward direction with swipeLocked.
             // Direction alone remains an ordinary app drag. Keep both flags

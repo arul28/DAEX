@@ -122,14 +122,23 @@ final class LiveStagePlacements: ObservableObject {
 
   init() {
     var picks: [String: LiveStageArrangement] = [:]
+    var legacyWide: [String: LiveStageArrangement] = [:]
     if let stored = UserDefaults.standard.dictionary(forKey: Self.defaultsKey) as? [String: String] {
       for (key, arrangement) in stored {
-        let context = LiveStageContext(rawValue: String(key.split(separator: ".").first ?? ""))
+        let base = String(key.split(separator: ".").first ?? "")
+        let context = LiveStageContext(rawValue: base)
         if let context, let arrangement = LiveStageArrangement(rawValue: arrangement),
            context.choices.contains(arrangement) {
-          picks[key] = arrangement
+          if key == "\(base).wide" {
+            legacyWide[base] = arrangement
+          } else {
+            picks[key] = arrangement
+          }
         }
       }
+    }
+    for (base, arrangement) in legacyWide where picks[base] == nil {
+      picks[base] = arrangement
     }
     self.picks = picks
   }

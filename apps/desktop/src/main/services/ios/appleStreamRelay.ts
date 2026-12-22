@@ -4,6 +4,7 @@ import {
   type AppleDevicePosture,
 } from "../../../shared/types/iosSimulator";
 import {
+  VIDEO_RECORD_HEADER_BYTES,
   VIDEO_RECORD_TYPE_ACCESS_UNIT,
   VIDEO_RECORD_TYPE_CONFIG,
 } from "../../../shared/types/videoRecords";
@@ -293,6 +294,10 @@ type LaneStream = {
   source: AppleStreamSource | null;
   /** Codec the currently open upstream encoder is producing. */
   activeCodec: "h264" | "hevc" | null;
+  /** Codec declared by `configRecord`'s JSON payload, when present. */
+  configCodec: "h264" | "hevc" | null;
+  /** True while switching an HEVC upstream down to H.264 until an H.264 config lands. */
+  downgradingToH264: boolean;
   /** Whole framed records, kept so a late joiner can decode immediately. */
   configRecord: AppleStreamRecord | null;
   keyframeRecord: AppleStreamRecord | null;
@@ -306,6 +311,27 @@ type LaneStream = {
   keyframeProbe: AppleStreamUpstream | null;
   bitrate: AppleStreamBitrateAdapter;
 };
+
+function configRecordCodec(record: AppleStreamRecord): "h264" | "hevc" | null {
+  if (record.type !== VIDEO_RECORD_TYPE_CONFIG || record.bytes.byteLength <= VIDEO_RECORD_HEADER_BYTES) {
+    return null;
+  }
+  try {
+    const text = Buffer.from(
+      record.bytes.buffer,
+      record.bytes.byteOffset + VIDEO_RECORD_HEADER_BYTES,
+      record.bytes.byteLength - VIDEO_RECORD_HEADER_BYTES,
+    ).toString("utf8");
+    const parsed = JSON.parse(text) as { codec?: unknown };
+    if (typeof parsed.codec !== "string") return null;
+    const lower = parsed.codec.trim().toLowerCase();
+    if (lower.startsWith("hvc1") || lower.startsWith("hev1") || lower === "hevc" || lower === "h265") return "hevc";
+    if (lower.startsWith("avc1") || lower.startsWith("avc3") || lower === "h264") return "h264";
+  } catch {
+    // Non-JSON or unrecognized config payload: treat as unknown.
+  }
+  return null;
+}
 
 function constantTimeEquals(a: string, b: string): boolean {
   const left = Buffer.from(a, "utf8");
@@ -437,6 +463,8 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       opening: null,
       source: null,
       activeCodec: null,
+      configCodec: null,
+      downgradingToH264: false,
       configRecord: null,
       keyframeRecord: null,
       keyframeSeq: 0,
@@ -764,8 +792,22 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     viewer.backlogTimer.unref?.();
   };
 
+  /**
+   * H.264-only viewers (web or legacy iOS) must never receive HEVC config or
+   * access-unit records, including in-flight HEVC records while a downgrade to
+   * H.264 is pending.
+   */
+  const viewerCanDecodeStream = (stream: LaneStream, viewer: Viewer): boolean => {
+    if (viewer.preferredCodec === "hevc") return true;
+    if (stream.downgradingToH264) return false;
+    if (stream.configCodec === "hevc") return false;
+    if (stream.configCodec === null && stream.activeCodec === "hevc") return false;
+    return true;
+  };
+
   const sendTo = (stream: LaneStream, viewer: Viewer, record: AppleStreamRecord): void => {
     if (viewer.closed || !viewer.visible) return;
+    if (!viewerCanDecodeStream(stream, viewer)) return;
     if (record.type === VIDEO_RECORD_TYPE_ACCESS_UNIT) {
       if (viewer.awaitingKeyframe) {
         if (!record.keyframe) {
@@ -837,11 +879,18 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     stream.buffer = split.rest;
     for (const record of split.records) {
       if (record.type === VIDEO_RECORD_TYPE_CONFIG) {
+        const parsedCodec = configRecordCodec(record);
         stream.configRecord = record;
+        stream.configCodec = parsedCodec;
+        if (stream.downgradingToH264 && parsedCodec !== "hevc") {
+          stream.downgradingToH264 = false;
+        }
       } else if (record.type === VIDEO_RECORD_TYPE_ACCESS_UNIT && record.keyframe) {
-        stream.keyframeRecord = record;
-        stream.keyframeSeq += 1;
-        clearKeyframeRecovery(stream);
+        if (!stream.downgradingToH264) {
+          stream.keyframeRecord = record;
+          stream.keyframeSeq += 1;
+          clearKeyframeRecovery(stream);
+        }
       }
       for (const viewer of [...stream.viewers]) sendTo(stream, viewer, record);
     }
@@ -853,6 +902,8 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     stream.upstream = null;
     stream.keyframeProbe = null;
     stream.activeCodec = null;
+    stream.configCodec = null;
+    stream.downgradingToH264 = false;
     clearKeyframeRecovery(stream);
     stream.buffer = new Uint8Array(0);
     // The next upstream is a new capture, opened on its own keyframe: the old
@@ -888,13 +939,16 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
 
   /**
    * Downgrade an active HEVC remote upstream to H.264 in place when an H.264-only
-   * viewer (Web or legacy iOS) joins the lane. Drops any cached HEVC keyframe
-   * so the new viewer never decodes an HEVC access unit, and requests a fresh
-   * H.264 IDR if `openSource` reused an already-switched helper endpoint.
+   * viewer (Web or legacy iOS) joins the lane. Drops cached HEVC config and
+   * keyframe records, withholds in-flight HEVC records from H.264 viewers until
+   * an H.264 config arrives, and disconnects H.264 viewers if downgrade fails.
    */
   const downgradeToH264IfNeeded = async (stream: LaneStream): Promise<void> => {
     if (disposed || !stream.upstream || stream.activeCodec !== "hevc" || desiredCodec(stream) === "hevc") return;
     stream.activeCodec = "h264";
+    stream.downgradingToH264 = true;
+    stream.configRecord = null;
+    stream.configCodec = null;
     stream.keyframeRecord = null;
     for (const candidate of stream.viewers) {
       if (!candidate.closed) candidate.awaitingKeyframe = true;
@@ -911,10 +965,16 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       }
     } catch (error: unknown) {
       if (stream.upstream && stream.activeCodec === "h264") stream.activeCodec = "hevc";
+      stream.downgradingToH264 = false;
       warn("apple.stream_codec_downgrade_failed", {
         laneId: stream.laneId,
         error: error instanceof Error ? error.message : String(error),
       });
+      for (const candidate of [...stream.viewers]) {
+        if (!candidate.closed && candidate.preferredCodec !== "hevc") {
+          dropViewer(candidate, 1012, "codec downgrade failed");
+        }
+      }
     }
   };
 
@@ -958,6 +1018,8 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
         if (stream.upstream !== upstream) return;
         stream.upstream = null;
         stream.activeCodec = null;
+        stream.configCodec = null;
+        stream.downgradingToH264 = false;
         stream.buffer = new Uint8Array(0);
         stream.configRecord = null;
         stream.keyframeRecord = null;
@@ -1210,7 +1272,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       socket.on("error", onGone);
 
       await ensureUpstream(stream);
-      primeViewer(stream, viewer);
+      if (!viewer.closed) primeViewer(stream, viewer);
       return true;
     },
 

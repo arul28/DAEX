@@ -83,7 +83,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
 
   init() {
     stream.onWillChange = { [weak self] in self?.objectWillChange.send() }
-    stream.dial = { [weak self] in await self?.connect() }
+    stream.dial = { [weak self] _ in await self?.connect() }
   }
 
   #if DEBUG

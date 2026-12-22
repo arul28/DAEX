@@ -1066,35 +1066,57 @@ describe("createAppleStreamRelay forwarding", () => {
     expect(relay.viewerCount("lane-a")).toBe(3);
   });
 
-  it("never stomps an H.264 viewer with HEVC and downgrades an active HEVC stream cleanly when H.264 joins", async () => {
+  it("never stomps an H.264 viewer with HEVC and disconnects on downgrade failure", async () => {
+    const hevcConfigRecord = record(
+      VIDEO_RECORD_TYPE_CONFIG,
+      new TextEncoder().encode(JSON.stringify({ codec: "hvc1.1.6.L93.B0", width: 1600, height: 1124, annexB: true })),
+    );
     const requestKeyframe = vi.fn(() => true);
     const { relay, upstream, openSource } = harness({ requestKeyframe });
 
-    // First viewer requests HEVC -> lane opens on HEVC.
-    expect(relay.resolveRemoteCodec("lane-a", "hevc")).toBe("hevc");
     const hevcTicket = relay.issue({ laneId: "lane-a", preferredCodec: "hevc" });
-    const hevcSocket = fakeSocket();
-    await relay.attach(hevcSocket, { ticket: hevcTicket.ticket, token: hevcTicket.token });
-    expect(openSource).toHaveBeenCalledWith({ laneId: "lane-a", preferredCodec: "hevc" });
-    upstream.push(configRecord);
+    await relay.attach(fakeSocket(), { ticket: hevcTicket.ticket, token: hevcTicket.token });
+    upstream.push(hevcConfigRecord);
     upstream.push(keyframeRecord);
-    hevcSocket.sent.length = 0;
 
-    // Legacy / web H.264 viewer requests a ticket -> resolveRemoteCodec picks H.264,
-    // attaching downgrades upstream in place, clears the cached HEVC keyframe so the
-    // H.264 viewer never decodes it, and requests a fresh H.264 IDR.
+    // H.264 viewer joining downgrades in place and withholds HEVC config/keyframe until H.264 config lands.
     expect(relay.resolveRemoteCodec("lane-a", "h264")).toBe("h264");
     const h264Ticket = relay.issue({ laneId: "lane-a", preferredCodec: "h264" });
     const h264Socket = fakeSocket();
     await relay.attach(h264Socket, { ticket: h264Ticket.ticket, token: h264Ticket.token });
     expect(openSource).toHaveBeenLastCalledWith({ laneId: "lane-a", preferredCodec: "h264" });
     expect(requestKeyframe).toHaveBeenCalledWith({ laneId: "lane-a" });
-    // Config record is codec-independent, cached HEVC keyframe was dropped.
-    expect(h264Socket.sent).toEqual([configRecord]);
-
-    // While the H.264 viewer is attached, another HEVC viewer must stay on H.264.
+    upstream.push(hevcConfigRecord);
+    upstream.push(keyframeRecord);
+    expect(h264Socket.sent).toEqual([]);
+    upstream.push(configRecord);
+    upstream.push(keyframeRecord);
+    expect(h264Socket.sent).toEqual([configRecord, keyframeRecord]);
     expect(relay.resolveRemoteCodec("lane-a", "hevc")).toBe("h264");
     relay.dispose();
+
+    // If downgrade fails, incompatible H.264 viewers are closed cleanly while HEVC viewers stay up.
+    const failUpstream = fakeUpstream();
+    const failRelay = createAppleStreamRelay({
+      openSource: vi.fn(async (args: { preferredCodec?: "h264" | "hevc" | null }) => {
+        if (args.preferredCodec === "h264") throw new Error("helper downgrade failed");
+        return { url: "http://127.0.0.1:4100/ios-simulator-video-remote", token: "tok" };
+      }),
+      closeSource: vi.fn(async () => undefined),
+      connect: () => failUpstream,
+      logger: { debug: vi.fn(), warn: vi.fn() },
+    });
+    const t1 = failRelay.issue({ laneId: "lane-b", preferredCodec: "hevc" });
+    const s1 = fakeSocket();
+    await failRelay.attach(s1, { ticket: t1.ticket, token: t1.token });
+    failUpstream.push(hevcConfigRecord);
+    const t2 = failRelay.issue({ laneId: "lane-b", preferredCodec: "h264" });
+    const s2 = fakeSocket();
+    await failRelay.attach(s2, { ticket: t2.ticket, token: t2.token });
+    expect(s2.sent).toEqual([]);
+    expect(s2.closeCode).toBe(1012);
+    expect(s1.closeCode).toBeNull();
+    failRelay.dispose();
   });
 
   it("stops forwarding on hidden and resumes on visible", async () => {

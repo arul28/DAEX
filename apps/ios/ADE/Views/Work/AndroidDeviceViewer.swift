@@ -275,9 +275,12 @@ struct AndroidDeviceViewer: View {
       .onChange(of: model.deviceFolds) { _, folds in
         if folds, presentation.isFullScreen, let angle = foldAngle { model.mirrorFold(angle: angle) }
       }
-      .onChange(of: presentation) { _, _ in
+      .onChange(of: presentation) { _, next in
         updateIdleTimer()
         menuOpen = false
+        if next.isFullScreen, controlling, let angle = foldAngle {
+          model.mirrorFold(angle: angle)
+        }
       }
       .onChange(of: model.notice) { _, notice in
         if let notice { stageTouch.flashHint(notice, haptic: .warning) }

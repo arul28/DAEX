@@ -8,7 +8,7 @@ protocol HingeDriver: Sendable {
     func setAngle(_ angle: Double, barrier: Bool) async -> Bool
     func setPose(_ pose: String) async -> Bool
     func setOrientation(_ value: Int) async -> Bool
-    func releaseTableMode() async
+    func releaseTableMode() async -> Bool
     /// How the phone is held as far as this process knows, without a read-back.
     func held() async -> (orientation: String?, tableMode: Bool?)
     func standUp() async
@@ -38,7 +38,7 @@ struct CoreDeviceHingeDriver: HingeDriver {
         await bridge.setOrientation(udid: udid, deviceOrientation: UInt32(value))
     }
 
-    func releaseTableMode() async { _ = await bridge.setTableMode(udid: udid, enabled: false) }
+    func releaseTableMode() async -> Bool { await bridge.setTableMode(udid: udid, enabled: false) }
 
     func held() async -> (orientation: String?, tableMode: Bool?) {
         let sent = await bridge.hingeControlEligibility(udid: udid)
@@ -192,8 +192,11 @@ actor HingeServo {
     /// Turn the phone without moving the hinge. Table Mode is released first:
     /// a helper that did not set it cannot tell it is on.
     func turn(orientationValue: Int) async -> Bool {
-        await driver.releaseTableMode()
-        tableModeReleased = true
+        guard !stopped else { return false }
+        if await driver.releaseTableMode() {
+            tableModeReleased = true
+        }
+        guard !stopped else { return false }
         appliedPose = nil
         goal?.orientation = nil
         return await sendOrientation(orientationValue).value
@@ -217,10 +220,13 @@ actor HingeServo {
         stopped = true
         inbox.finish()
         goal = nil
+        orientationSend?.cancel()
         poseSend?.cancel()
         displayPoll?.cancel()
         resumeWaiters(upTo: .max, with: (false, false))
     }
+
+    private var isStopped: Bool { stopped }
 
     private func replaceGoal(angle: Double, orientationValue: Int?, pose: String?, force: Bool) -> UInt64 {
         revision += 1
@@ -288,12 +294,15 @@ actor HingeServo {
                 continue
             }
             if goal.pose != "tent", !tableModeReleased {
-                await driver.releaseTableMode()
+                let released = await driver.releaseTableMode()
+                guard !stopped else { return }
+                guard released else { return fail() }
                 tableModeReleased = true
                 appliedPose = nil
                 // Tent leaves the phone face down, where the cover stays the
                 // live panel at any angle.
                 if goal.pose == nil, goal.orientation == nil, await driver.held().orientation == "facedown" {
+                    guard !stopped else { return }
                     await driver.standUp()
                 }
                 continue
@@ -322,8 +331,10 @@ actor HingeServo {
             // packet on CoreDevice's synchronous HID barrier. Only one-shot
             // `apply()` flushes a barrier on its final target step.
             var sent = await driver.setAngle(next, barrier: isOneShotFinish)
+            guard !stopped else { return }
             // A refused send drops the stale handle, so the second looks it up anew.
             if !sent { sent = await driver.setAngle(next, barrier: isOneShotFinish) }
+            guard !stopped else { return }
             guard sent else { return fail() }
             currentAngle = next
             appliedPose = nil
@@ -374,10 +385,12 @@ actor HingeServo {
 
     /// Orientation sends go out in order, one at a time.
     private func sendOrientation(_ value: Int) -> Task<Bool, Never> {
+        guard !stopped else { return Task { false } }
         appliedOrientation = value
         let previous = orientationSend
-        let send = Task { [driver] in
+        let send = Task { [weak self, driver] in
             _ = await previous?.value
+            guard !Task.isCancelled, let self, await !self.isStopped else { return false }
             return await driver.setOrientation(value)
         }
         orientationSend = send

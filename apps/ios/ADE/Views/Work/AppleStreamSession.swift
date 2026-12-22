@@ -34,9 +34,21 @@ final class AppleStreamSession {
   /// Sends the owning model's `objectWillChange`.
   var onWillChange: (() -> Void)?
   /// The owning model's connect: asks for a fresh ticket and opens it.
-  var dial: (() async -> Void)?
+  /// `keepPicture` stays true across automatic recovery redials so the last
+  /// decoded frame remains on glass instead of flashing black.
+  var dial: ((Bool) async -> Void)?
   /// The video socket opened: a new viewer, as the host sees it.
   var onSocketOpen: (() -> Void)?
+
+  /// True while the display layer still holds a decoded picture across a soft
+  /// recovery reconnect (cleared on stop, explicit reconnect, device-off, or failure).
+  var retainedPicture = false {
+    willSet {
+      if newValue != retainedPicture {
+        onWillChange?()
+      }
+    }
+  }
 
   var health = AppleStreamHealth() {
     willSet {
@@ -140,6 +152,7 @@ final class AppleStreamSession {
     cancelAutoRetry()
     retryPolicy.reset()
     interruptedSince = nil
+    retainedPicture = false
     frameRotation = nil
     frameScreenID = nil
     socket.setVisible(false)
@@ -160,14 +173,15 @@ final class AppleStreamSession {
   /// a broken computer.
   private func redial(keepPicture: Bool = false) async {
     socket.close()
-    decoder.reset(removingDisplayedImage: !keepPicture)
+    retainedPicture = keepPicture && (retainedPicture || health.sawFrame)
+    decoder.reset(removingDisplayedImage: !retainedPicture)
     ticket = nil
     configPixels = nil
-    if !keepPicture {
+    if !retainedPicture {
       frameRotation = nil
       frameScreenID = nil
     }
-    await dial?()
+    await dial?(retainedPicture)
   }
 
   /// Whether anyone is looking. False when nothing changed. Going away
@@ -200,11 +214,14 @@ final class AppleStreamSession {
         fallbackPort: endpoint.fallbackPort
       )
     else {
+      retainedPicture = false
       health.fail(unreachableMessage)
       return
     }
+    let retain = keepPicture && (retainedPicture || health.sawFrame)
+    retainedPicture = retain
     health.connecting()
-    decoder.reset(removingDisplayedImage: !keepPicture)
+    decoder.reset(removingDisplayedImage: !retain)
     socket.connect(url: url, token: ticket.token)
     socket.setVisible(visible)
   }
@@ -252,8 +269,10 @@ final class AppleStreamSession {
       return false
     }
     if interruptedSince == nil { interruptedSince = Date() }
+    let retain = keepPicture && (retainedPicture || health.sawFrame)
+    retainedPicture = retain
     socket.close()
-    decoder.reset(removingDisplayedImage: !keepPicture)
+    decoder.reset(removingDisplayedImage: !retain)
     health.reconnecting()
     log.notice("stream redial \(self.retryPolicy.attempts, privacy: .public) in \(delay, privacy: .public)s")
     retryTask = Task { [weak self] in
@@ -261,7 +280,7 @@ final class AppleStreamSession {
       guard let self, !Task.isCancelled else { return }
       self.retryTask = nil
       guard self.started, self.visible else { return }
-      await self.redial(keepPicture: keepPicture)
+      await self.redial(keepPicture: retain)
     }
     return true
   }
@@ -277,6 +296,7 @@ final class AppleStreamSession {
       guard annexB else {
         // The decoder is built from inline SPS/PPS (or VPS/SPS/PPS), so a stream
         // that is not Annex-B would configure cleanly and then show nothing.
+        retainedPicture = false
         health.fail(undecodableMessage)
         socket.close()
         return
@@ -290,6 +310,7 @@ final class AppleStreamSession {
       if let size = geometry.pixelSize, size != contentPixelSize { contentPixelSize = size }
     case .frame(let now, let tapToFrameMs):
       interruptedSince = nil
+      retainedPicture = true
       health.frameDecoded(at: now)
       retryPolicy.frameDecoded(at: now)
       if let ms = tapToFrameMs, logsTapToFrame {

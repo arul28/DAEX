@@ -571,6 +571,7 @@ private struct SettingsPairingSheetHost: ViewModifier {
   @State private var ownPinPreset: PinPreset?
   @State private var pinSetupRoute: PinSetupRoute?
   @State private var pendingPairingConfirmation: PendingPairingQrConfirmation?
+  @State private var qrRoutingGeneration: UInt64 = 0
 
   private var pinPreset: Binding<PinPreset?> {
     externalPinPreset ?? $ownPinPreset
@@ -612,7 +613,13 @@ private struct SettingsPairingSheetHost: ViewModifier {
       ) { pending in
         Button(pending.confirmLabel) {
           pendingPairingConfirmation = nil
-          routePairingQr(pending.payload, isFromDeepLink: pending.isFromDeepLink, userConfirmed: true)
+          routePairingQr(
+            pending.payload,
+            isFromDeepLink: pending.isFromDeepLink,
+            userConfirmed: true,
+            confirmedAccountMachine: pending.accountMachine,
+            confirmedAccountOwnerId: pending.accountOwnerId
+          )
         }
         Button("Cancel", role: .cancel) {
           pendingPairingConfirmation = nil
@@ -662,7 +669,9 @@ private struct SettingsPairingSheetHost: ViewModifier {
   private func routePairingQr(
     _ payload: PairingQrPayload,
     isFromDeepLink: Bool,
-    userConfirmed: Bool = false
+    userConfirmed: Bool = false,
+    confirmedAccountMachine: AccountMachine? = nil,
+    confirmedAccountOwnerId: String? = nil
   ) {
     let trustedRelayCandidates = payload.relayCandidateHosts.filter(syncIsTrustedRelayRoute)
     let untrustedRelayHosts: [String] = payload.relayCandidateHosts
@@ -679,19 +688,23 @@ private struct SettingsPairingSheetHost: ViewModifier {
           && machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wantedDeviceId
       }
     }
-    let hasAccountAuth = AccountService.shared.currentPairingAuthorization != nil
-    let isAccountMachine = hasAccountAuth && findOnlineAccountMachine() != nil
+    let currentAuth = AccountService.shared.currentPairingAuthorization
+    let matchedAccountMachine = currentAuth != nil ? findOnlineAccountMachine() : nil
+    let isAccountMachine = matchedAccountMachine != nil
     if !userConfirmed && (!untrustedRelayHosts.isEmpty || (isFromDeepLink && (isKnownMachine || isAccountMachine))) {
       pendingPairingConfirmation = PendingPairingQrConfirmation(
         payload: payload,
         isFromDeepLink: isFromDeepLink,
         isKnownMachine: isKnownMachine,
-        isAccountMachine: isAccountMachine,
+        accountMachine: matchedAccountMachine,
+        accountOwnerId: matchedAccountMachine != nil ? currentAuth?.ownerId : nil,
         untrustedRelayHosts: Array(Set(untrustedRelayHosts)).sorted()
       )
       return
     }
     let directCandidates = payload.directCandidateHosts
+    qrRoutingGeneration &+= 1
+    let routingGeneration = qrRoutingGeneration
     Task { @MainActor in
       let reconnected = await syncService.reconnectUsingPairingQr(
         hostIdentity: payload.hostIdentity.deviceId,
@@ -699,6 +712,7 @@ private struct SettingsPairingSheetHost: ViewModifier {
         directCandidates: directCandidates,
         relayCandidates: trustedRelayCandidates
       )
+      guard qrRoutingGeneration == routingGeneration else { return }
       if reconnected {
         ADEHaptics.medium()
         return
@@ -706,20 +720,33 @@ private struct SettingsPairingSheetHost: ViewModifier {
       // If the scanned computer is already online on the signed-in DAEX account,
       // adopt it directly (which supports Relay) instead of falling into the
       // LAN/Tailscale-only PIN sheet. Unconfirmed external deep links must
-      // confirm before switching the connected Mac.
+      // confirm the directory-verified machine before switching the connected Mac.
       if let authorization = AccountService.shared.currentPairingAuthorization, !wantedDeviceId.isEmpty {
-        var matchingMachine = findOnlineAccountMachine()
-        if matchingMachine == nil && (directCandidates.isEmpty || AccountService.shared.machines.isEmpty) {
-          await AccountService.shared.loadMachines(debounced: true)
-          matchingMachine = findOnlineAccountMachine()
+        let matchingMachine: AccountMachine?
+        if let confirmedAccountMachine {
+          // Only adopt the exact confirmed directory machine under the same signed-in account.
+          let sameAccount = confirmedAccountOwnerId == nil || authorization.ownerId == confirmedAccountOwnerId
+          let sameDevice = confirmedAccountMachine.deviceId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == wantedDeviceId
+          matchingMachine = (sameAccount && sameDevice) ? confirmedAccountMachine : nil
+        } else {
+          var found = findOnlineAccountMachine()
+          if found == nil && (directCandidates.isEmpty || AccountService.shared.machines.isEmpty) {
+            await AccountService.shared.loadMachines(debounced: true)
+            guard qrRoutingGeneration == routingGeneration else { return }
+            found = findOnlineAccountMachine()
+          }
+          matchingMachine = found
         }
         if let matchingMachine {
-          if isFromDeepLink && !userConfirmed {
+          if isFromDeepLink && confirmedAccountMachine == nil {
             pendingPairingConfirmation = PendingPairingQrConfirmation(
               payload: payload,
               isFromDeepLink: true,
               isKnownMachine: isKnownMachine,
-              isAccountMachine: true,
+              accountMachine: matchingMachine,
+              accountOwnerId: authorization.ownerId,
               untrustedRelayHosts: Array(Set(untrustedRelayHosts)).sorted()
             )
             return
@@ -728,8 +755,12 @@ private struct SettingsPairingSheetHost: ViewModifier {
             ADEHaptics.medium()
             return
           }
+          if syncService.lastAccountPairingWasSuperseded || qrRoutingGeneration != routingGeneration {
+            return
+          }
         }
       }
+      guard qrRoutingGeneration == routingGeneration else { return }
       pinPreset.wrappedValue = .qr(payload)
     }
   }
@@ -755,17 +786,25 @@ private struct PendingPairingQrConfirmation {
   let payload: PairingQrPayload
   let isFromDeepLink: Bool
   let isKnownMachine: Bool
-  let isAccountMachine: Bool
+  let accountMachine: AccountMachine?
+  let accountOwnerId: String?
   let untrustedRelayHosts: [String]
+
+  private var isAccountMachine: Bool { accountMachine != nil }
+
+  /// Prefer the directory-verified machine name over the untrusted QR/link label.
+  private var displayMachineName: String {
+    accountMachine?.displayName ?? payload.hostIdentity.name
+  }
 
   var title: String {
     if !untrustedRelayHosts.isEmpty {
       return "Unverified relay in pairing code"
     }
     if isKnownMachine {
-      return "Reconnect to \(payload.hostIdentity.name)?"
+      return "Reconnect to \(displayMachineName)?"
     }
-    return "Connect to \(payload.hostIdentity.name)?"
+    return "Connect to \(displayMachineName)?"
   }
 
   var confirmLabel: String {
@@ -777,12 +816,12 @@ private struct PendingPairingQrConfirmation {
   var message: String {
     if !untrustedRelayHosts.isEmpty {
       let hosts = untrustedRelayHosts.joined(separator: ", ")
-      return "This pairing code for \(payload.hostIdentity.name) includes a custom relay (\(hosts)) that is not an official \(Brand.name) relay. \(Brand.name) will not send your account token to it."
+      return "This pairing code for \(displayMachineName) includes a custom relay (\(hosts)) that is not an official \(Brand.name) relay. \(Brand.name) will not send your account token to it."
     }
     if isKnownMachine {
-      return "An external link asked to update connection addresses for your paired computer \(payload.hostIdentity.name)."
+      return "An external link asked to update connection addresses for your paired computer \(displayMachineName)."
     }
-    return "An external link asked to switch this device to \(payload.hostIdentity.name)."
+    return "An external link asked to switch this device to \(displayMachineName)."
   }
 }
 

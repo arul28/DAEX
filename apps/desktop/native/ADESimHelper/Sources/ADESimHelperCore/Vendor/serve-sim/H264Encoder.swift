@@ -178,15 +178,21 @@ actor H264Encoder {
     ) -> (Int32, Int32) {
         guard sourceWidth > 0, sourceHeight > 0 else { return (Int32(sourceWidth), Int32(sourceHeight)) }
         var ratio = min(1.0, max(0.1, scale))
-        if let maxLongEdge, maxLongEdge > 0 {
-            let longEdge = max(sourceWidth, sourceHeight)
-            if longEdge > maxLongEdge {
-                ratio = min(ratio, Double(maxLongEdge) / Double(longEdge))
-            }
+        let cappedLongEdge = maxLongEdge.flatMap { $0 > 0 ? $0 : nil }
+        let longEdge = max(sourceWidth, sourceHeight)
+        var needsScale = ratio < 1.0
+        if let cap = cappedLongEdge, longEdge > cap {
+            ratio = min(ratio, Double(cap) / Double(longEdge))
+            needsScale = true
         }
-        guard ratio < 0.999 else { return (Int32(sourceWidth), Int32(sourceHeight)) }
-        let dstW = max(2, Int((Double(sourceWidth) * ratio).rounded()) & ~1)
-        let dstH = max(2, Int((Double(sourceHeight) * ratio).rounded()) & ~1)
+        guard needsScale else { return (Int32(sourceWidth), Int32(sourceHeight)) }
+        var dstW = max(2, Int((Double(sourceWidth) * ratio).rounded()) & ~1)
+        var dstH = max(2, Int((Double(sourceHeight) * ratio).rounded()) & ~1)
+        if let cap = cappedLongEdge {
+            let evenCap = max(2, cap & ~1)
+            if dstW > evenCap { dstW = evenCap }
+            if dstH > evenCap { dstH = evenCap }
+        }
         return (Int32(dstW), Int32(dstH))
     }
 

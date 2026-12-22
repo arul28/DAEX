@@ -358,13 +358,15 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
   const oneCache = new Map<string, { value: AppleLaneDevice | null; atMs: number }>();
   const ONE_CACHE_TTL_MS = 500;
 
-  const readOne = (laneId: string): AppleLaneDevice | null => {
+  const readOne = (laneId: string, options?: { fresh?: boolean }): AppleLaneDevice | null => {
     const trimmed = laneId.trim();
     if (!trimmed) return null;
     if (!deps.store) return memory.get(trimmed) ?? null;
     const nowMs = now().getTime();
-    const cached = oneCache.get(trimmed);
-    if (cached && nowMs - cached.atMs < ONE_CACHE_TTL_MS) return cached.value;
+    if (!options?.fresh) {
+      const cached = oneCache.get(trimmed);
+      if (cached && nowMs - cached.atMs < ONE_CACHE_TTL_MS) return cached.value;
+    }
     try {
       const value = readLaneAppleDevice(deps.store, trimmed);
       oneCache.set(trimmed, { value, atMs: nowMs });
@@ -719,7 +721,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         );
       }
     } else {
-      const existing = readOne(laneId);
+      const existing = readOne(laneId, { fresh: true });
       if (existing) throw new AppleDeviceExistsError(existing);
     }
     const [runtimes, installed] = await Promise.all([
@@ -794,7 +796,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     const laneId = requireLaneId(args.laneId);
     const wanted = args.simulator?.trim();
     if (!wanted) throw new Error("device-attach needs a simulator udid or name.");
-    const existing = readOne(laneId);
+    const existing = readOne(laneId, { fresh: true });
     if (existing) {
       // Already ours. An attach of the device this lane holds is the state the
       // caller asked for, so it is answered, not refused and not moved —
@@ -962,7 +964,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
 
   const remove = async (args: { laneId: string; udid?: string | null }): Promise<void> => {
     const laneId = requireLaneId(args.laneId);
-    const device = readOne(laneId);
+    const device = readOne(laneId, { fresh: true });
     if (!device) return;
     if (args.udid && device.udid !== args.udid) {
       deps.logger.info("apple.lane_device_delete_skipped_changed", { laneId, expected: args.udid, actual: device.udid });
@@ -1213,7 +1215,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         }
         continue;
       }
-      if (ours && !marker.detachedAt && !marker.extra && isLaneLive(marker.laneId) && !readOne(marker.laneId)) {
+      if (ours && !marker.detachedAt && !marker.extra && isLaneLive(marker.laneId) && !readOne(marker.laneId, { fresh: true })) {
         // The lane is still here and lost only its row. Give the device back.
         try {
           write({
@@ -1301,7 +1303,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       // A lane that went keeps no "gave up its device", whether or not it
       // holds one now: a lane made later with the same id starts fresh.
       if (args.laneGone === true) releasedByLane.delete(laneId);
-      const device = readOne(laneId);
+      const device = readOne(laneId, { fresh: true });
       if (!device) return null;
       const installedByAde = !isAdeOwnedLaneDevice(device.origin) && deps.store
         ? readLaneAppleDeviceRecord(deps.store, laneId)?.adeInstalledBundleIds ?? []
@@ -1363,7 +1365,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       if (!id) return null;
       const release = releasedByLane.get(id) ?? null;
       // A device the lane got back some other way (another process wrote the row).
-      if (release && readOne(id)) return null;
+      if (release && readOne(id, { fresh: true })) return null;
       return release;
     },
     extras: (laneId: string) => {
@@ -1393,7 +1395,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       const laneId = requireLaneId(args.laneId);
       const extra = readExtras(laneId).find((device) => device.udid === args.udid?.trim());
       if (!extra) return null;
-      const previous = readOne(laneId);
+      const previous = readOne(laneId, { fresh: true });
       if (previous && !isAdeOwnedLaneDevice(previous.origin)) {
         throw new AdeExpectedError(
           `${previous.name} is an attached simulator; detach it before promoting ${extra.name}.`,
@@ -1423,7 +1425,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     list: readAllHeld,
     async ensure(args: { laneId: string }) {
       const laneId = requireLaneId(args.laneId);
-      const existing = readOne(laneId);
+      const existing = readOne(laneId, { fresh: true });
       if (existing) return existing;
       // A chat on another machine borrows a free simulator here before ADE
       // makes a new one: nothing to install, and less disk on this machine.

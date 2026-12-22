@@ -404,15 +404,21 @@ export function createAppleStreamLiveInput(deps: AppleStreamLiveInputDeps & {
         );
       }
       if (viewer.grant) clearTimeout(viewer.grant.timer);
-      // A renewal keeps the finger down, unless the lane has another device now.
-      if (viewer.grant && viewer.grant.deviceUdid !== args.deviceUdid) dropPending(viewer);
+      const nextChatSessionId = args.chatSessionId ?? null;
+      // A renewal keeps the finger down only when targeting the same device and chat session.
+      if (
+        viewer.grant
+        && (viewer.grant.deviceUdid !== args.deviceUdid || viewer.grant.chatSessionId !== nextChatSessionId)
+      ) {
+        dropPending(viewer);
+      }
       const timer = setTimeout(() => {
         if (viewer.grant?.timer === timer) endGrant(viewer);
       }, APPLE_STREAM_CONTROL_GRANT_TTL_MS);
       timer.unref?.();
       viewer.grant = {
         deviceUdid: args.deviceUdid,
-        chatSessionId: args.chatSessionId ?? null,
+        chatSessionId: nextChatSessionId,
         expiresAtMs: deps.now() + APPLE_STREAM_CONTROL_GRANT_TTL_MS,
         timer,
       };

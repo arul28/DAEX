@@ -384,17 +384,18 @@ actor CoreDeviceBridge {
                 metadataSymbol: "$s10CoreDevice26VendorDefinedHIDCapabilityVN",
                 witnessSymbol: "$s10CoreDevice26VendorDefinedHIDCapabilityVAA0B10CapabilityAAWP"
             )
-            let sentAt = hingeClock()
             let queue = hidSendQueue
-            let sent: Bool = await withCheckedContinuation { continuation in
+            let clock = hingeClock
+            let (sent, sentAt): (Bool, Double) = await withCheckedContinuation { continuation in
                 queue.async {
+                    let timestamp = clock()
                     let words = unsafeBitCast(data, to: (UInt64, UInt64).self)
                     let ok = withExtendedLifetime(data) {
                         withExtendedLifetime(capability) {
                             SSCoreDeviceSendControlWithBarrier(capability.storage, words.0, words.1, barrier)
                         }
                     }
-                    continuation.resume(returning: ok)
+                    continuation.resume(returning: (ok, timestamp))
                 }
             }
             if sent { onSent(sentAt) }
