@@ -3341,6 +3341,9 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
         "https://fresh.test/page",
       ]);
       expect(restoredService.getStatus(restoredBrowserWin).tabs[1]?.sleeping).toBe(false);
+      // A change made while a restored page still loads is saved too.
+      await restoredService.flushStorage();
+      expect(fs.readFileSync(stateFilePath, "utf8")).toContain("https://fresh.test/page");
       restoredService.dispose();
     } finally {
       fakes.onWebContentsCreated.mockReset();
