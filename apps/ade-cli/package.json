@@ -57,7 +57,7 @@
   "devDependencies": {
     "@muse-code/sdk": "1.4.28",
     "@opencode/client": "2.5.1",
-    "@sentry/node": "11.25.0",
+    "@sentry/node": "11.28.0",
     "@types/node": "^24.19.2",
     "@types/pngjs": "^6.0.5",
     "@types/ws": "^8.18.2",
