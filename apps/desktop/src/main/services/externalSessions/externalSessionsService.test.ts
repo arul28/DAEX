@@ -15,7 +15,9 @@ import { transplantClaudeSession } from "./claudeSessionTransplant";
 import type * as ProviderSessionHandlesModule from "./providerSessionHandles";
 import { resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { claudeProjectSlugForCwd } from "./discoveryUtils";
+import { droidProjectSlugForCwd } from "./discoverDroid";
 import { qwenProjectSlugForCwd } from "./discoverQwen";
+import type { PermissionLevel } from "../../../shared/permissionLadder";
 
 const computerUseMocks = vi.hoisted(() => ({
   resolveCodexComputerUseMcpConfig: vi.fn(async () => null),
@@ -628,6 +630,53 @@ describe("externalSessionsService ACP provider imports", () => {
       expect(create).not.toHaveBeenCalled();
     });
 
+    it("starts a Droid or Pi session that an agent opens with no more access than the agent has", async () => {
+      const id = "88888888-8888-4888-8888-888888888888";
+      const prompt = { type: "message", timestamp: "2026-07-01T10:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "Fix the queue" }] } };
+      writeJsonl(path.join(homeDir, ".factory", "sessions", droidProjectSlugForCwd(laneCwd), `${id}.jsonl`), [
+        { type: "session_start", id, title: "Queue", cwd: laneCwd }, prompt,
+      ]);
+      writeJsonl(path.join(homeDir, ".pi", "agent", "sessions", "lane", `${id}.jsonl`), [
+        { type: "session", id, timestamp: "2026-07-01T09:00:00.000Z", cwd: laneCwd }, prompt,
+      ]);
+      const create = vi.fn(async (_args: PtyCreateArgs) => ({ sessionId: "terminal-1", ptyId: "pty-1" }));
+      const service = createExternalSessionsService({
+        projectRoot: path.join(root, "repo"),
+        homeDir,
+        env: { PI_CODING_AGENT_DIR: path.join(homeDir, ".pi", "agent") },
+        laneService: {
+          getLaneWorktreePath: () => laneCwd,
+          list: () => [{ id: "lane-1", name: "Lane one", branchRef: "refs/heads/one", color: null, laneType: "worktree", worktreePath: laneCwd }],
+        },
+        sessionService: { list: () => [], listClaudeSessionPointers: () => [] },
+        ptyService: { create: create as never },
+        droidForkSupported: true,
+        logger: { warn: vi.fn(), info: vi.fn() },
+        inspectLiveSessions: () => ({ availability: { available: true, method: "lsof" }, byKey: new Map() }),
+      });
+      const open = async (provider: "droid" | "pi", mode: "resume" | "fork", permissionCeiling: PermissionLevel | null) => {
+        create.mockClear();
+        await service.importExternalSession({
+          provider, sessionId: id, laneId: "lane-1", target: "cli", mode, permissionCeiling,
+          ...(permissionCeiling ? { permissionMode: "full-auto" } : {}),
+        });
+        return create.mock.calls[0]![0];
+      };
+
+      for (const [mode, flag] of [["resume", "--resume"], ["fork", "--fork"]] as const) {
+        // Droid opens a saved session in its saved mode; only this key holds it lower.
+        const capped = await open("droid", mode, "ask");
+        expect(capped.droidSettings).toMatchObject({ maxAutonomyLevel: "low" });
+        expect(capped.startupCommand).toContain(`${flag} ${id}`);
+        expect(capped.args?.join(" ")).toContain("maxAutonomyLevel");
+        expect((await open("droid", mode, null)).startupCommand).toBe(`droid ${flag} ${id}`);
+        await expect(open("droid", mode, "plan")).rejects.toThrow(/plan-only access/);
+      }
+      expect((await open("pi", "fork", "plan")).startupCommand).toMatch(new RegExp(`--tools .*--fork ${id}`));
+      // A person's own session keeps the tools of their Pi settings.
+      expect((await open("pi", "fork", null)).startupCommand).not.toContain("--tools");
+      expect((await open("pi", "resume", null)).startupCommand).not.toContain("--tools");
+    });
   });
 });
 

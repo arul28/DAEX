@@ -79,6 +79,8 @@ export type ExternalSessionDiscoveryStats = {
   filesRead: number;
   /** Sessions this scan left out because their file could not be read. They are not cached, so the next scan tries again. */
   unreadable: number;
+  /** Session files whose content this scan knows, from this read or a cached one. */
+  readable: number;
   longestBlockMs: number;
 };
 

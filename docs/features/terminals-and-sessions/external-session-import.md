@@ -57,12 +57,15 @@ Shared and other:
 
 `list` runs one discoverer per provider (each failure caught), filters to the
 project unless `scope: "all"`, and returns rows newest first. A session a live
-tracked DAEX PTY owns is not listed.
+tracked DAEX PTY owns is not listed. When a provider has session files and DAEX
+can read none of them, its scan fails. The clients ask for one provider at a
+time, so they get an error and not an empty list: the desktop dialog tries one
+more time, then names the provider.
 
 A scan runs on the brain's thread, so it stays short:
 
 - A file is read once, 64 KB from each end, and more only when a needed field is missing. The result is cached by path, size and modified time (and those of the small files beside it). A file that cannot be read is not cached; the next scan tries it again.
-- Filters run before the row limit, so rejected rows never push out real ones.
+- Filters run before the row limit, so rejected rows never push out real ones. A row with no preview and no known prompt count can still prove empty, so it takes no place in the limit.
 - Loops give the thread back every ~8 ms. Each provider logs `external_sessions.scan` with its time and longest block.
 - `promptCounts.ts` counts prompts in files larger than those windows, for up to 500 ms a scan; the next scan continues from the cache. A file that takes longer than 500 ms by itself keeps no count until it changes.
 - Another tool's SQLite store opens through `readOnlyDatabaseTarget` (`projects/readOnlySqlite.ts`), so a read leaves no `-wal` or `-shm` files beside it. A store that already has a `-shm` file opens normally: the tool can have it open, and an `immutable` read misses what the tool writes next.
@@ -152,7 +155,7 @@ shell, not the session. When the shell has ended, its page shows the saved
 output and one row for each session that ran in it, with "Continue as chat".
 The request is `external-sessions.list` with `ranInTerminal: true` and the
 shell's id as `sessionId`. An older host looks for a provider session with that
-id and returns nothing.
+id and returns nothing. An agent can ask only about a shell of its own lane.
 
 `shellSessionEvidence` decides, and each row says how in `ranInTerminal`:
 
@@ -193,7 +196,7 @@ the renderer, the host guard and the iOS port all use it.
 
 - **Chat continue**: Claude binds the session, Codex the thread; the others seed the provider pointer. Qwen, Kimi, Grok and Antigravity seed `acpSessionId`, and the first turn opens the CLI's session with ACP `session/resume`. It is `none` for Cursor: the Cursor SDK keeps its agents in its own store, which holds no `cursor-agent` session. To enable a provider, prove with a live run that its chat path opens a CLI-created session, seed its pointer in `importNativeContinueExternalChatSession` (`agentChatService.ts`), and change both policy tables; the importer reads the shared table.
 - **Chat copy**: a native fork for Claude and Codex with a same-family model, else a full replay into the chosen model.
-- **CLI copy**: Claude `--fork-session` or a transplant, Codex `fork`, Droid/OpenCode/Pi `--fork`, Qwen and Grok `--fork-session`.
+- **CLI copy**: Claude `--fork-session` or a transplant, Codex `fork`, Droid/OpenCode/Pi `--fork`, Qwen and Grok `--fork-session`. A Droid or Pi copy starts with the same settings as a resume. With no picked mode, Pi uses the person's own Pi settings.
 
 ### Capabilities only narrow the table
 
@@ -303,7 +306,13 @@ A chat keeps the session's model, thinking level and permission mode
 list misses: `resolveContinuedSessionModel` reads the provider's list again, and
 with no list at all it uses the recorded name. An agent's import keeps no more access than the agent has:
 the runtime sends `permissionCeiling` (a value from the caller is replaced), and
-the chat or CLI is lowered to it.
+the chat or CLI is lowered to it. The chat also gets the `agentLaunched` mark, so
+a cloud computer does not raise its access later.
+
+Droid opens a saved session in the mode that the session saved, and the mode in
+`--settings` does not change that. `maxAutonomyLevel` in `--settings` does, so an
+agent's Droid launch carries it. It has no plan level: an agent with plan-only
+access cannot open a Droid session in a terminal, and imports it as a chat.
 
 History: Claude and Codex through `externalChatHistoryImport.ts` (last 32 MB,
 newest 2,000 events, provenance notices); others through

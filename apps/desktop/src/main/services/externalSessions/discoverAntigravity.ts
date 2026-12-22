@@ -203,14 +203,24 @@ function readConversationLog(
   args: AntigravityReadArgs,
   wantsDetails: (meta: AntigravityConversationMeta) => boolean = () => false,
 ): CachedAntigravityLog | null {
+  const stats = args.scanStats;
   const hit = logCache.get(candidate.file, candidate.size, candidate.mtimeMs);
-  if (hit && (hit.details || !wantsDetails(hit.meta))) return hit;
+  if (hit && (hit.details || !wantsDetails(hit.meta))) {
+    if (stats) stats.readable += 1;
+    return hit;
+  }
   const db = openExternalSessionDb(candidate.file, args.logger);
-  if (!db) return null;
-  if (args.scanStats) args.scanStats.filesRead += 1;
+  if (!db) {
+    if (stats) stats.unreadable += 1;
+    return null;
+  }
+  if (stats) stats.filesRead += 1;
   try {
     db.exec("PRAGMA busy_timeout = 50");
-    if (!hasTable(db, "steps")) return null;
+    if (!hasTable(db, "steps")) {
+      if (stats) stats.readable += 1;
+      return null;
+    }
     const meta = hit?.meta ?? antigravityMetaFromDb(db);
     const entry: CachedAntigravityLog = { meta };
     if (wantsDetails(meta)) {
@@ -222,9 +232,10 @@ function readConversationLog(
       };
     }
     logCache.set(candidate.file, candidate.size, candidate.mtimeMs, entry);
+    if (stats) stats.readable += 1;
     return entry;
   } catch {
-    if (args.scanStats) args.scanStats.unreadable += 1;
+    if (stats) stats.unreadable += 1;
     return null;
   } finally {
     closeExternalSessionDb(db);

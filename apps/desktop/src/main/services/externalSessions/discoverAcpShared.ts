@@ -204,7 +204,9 @@ export function createSessionReader<T extends SessionHistoryFile>(spec: {
  *
  * Filters run before capping: these stores can have hundreds of rejects
  * (ADE's own chats, subagents, headless/empty runs, out-of-scope folders)
- * ahead of real sessions, so cutting before filtering hides real work.
+ * ahead of real sessions, so cutting before filtering hides real work. A row
+ * that can still prove empty (no prompt seen, not counted) is returned above
+ * the limit for the same reason: the caller counts it, then cuts the list.
  * Yields cooperatively so large stores never block the event loop.
  */
 export async function collectNewestSessions<T extends { mtimeMs: number }>(args: {
@@ -217,6 +219,7 @@ export async function collectNewestSessions<T extends { mtimeMs: number }>(args:
 }): Promise<ExternalSessionDiscoveryRecord[]> {
   const ordered = args.candidates.slice().sort(args.compare ?? ((left, right) => right.mtimeMs - left.mtimeMs));
   const recordsById = new Map<string, ExternalSessionDiscoveryRecord>();
+  let withPrompt = 0;
   const yielder = createBatchYielder(args.scanStats);
   try {
     for (const candidate of ordered) {
@@ -229,15 +232,17 @@ export async function collectNewestSessions<T extends { mtimeMs: number }>(args:
         if (args.scanStats) args.scanStats.unreadable += 1;
         continue;
       }
+      if (args.scanStats) args.scanStats.readable += 1;
       if (!record || recordsById.has(record.id)) continue;
       if (args.lookupId ? record.id !== args.lookupId : isAdeProbeSession(record)) continue;
       recordsById.set(record.id, record);
-      if (args.lookupId || recordsById.size >= args.limit) break;
+      if (record.preview || record.messageCount != null) withPrompt += 1;
+      if (args.lookupId || withPrompt >= args.limit) break;
     }
   } finally {
     yielder.finish();
   }
-  return sortDiscoveryRecords(Array.from(recordsById.values()), args.limit);
+  return sortDiscoveryRecords(Array.from(recordsById.values()), recordsById.size);
 }
 
 /** Rejects ids that would escape the directory they are joined onto. */

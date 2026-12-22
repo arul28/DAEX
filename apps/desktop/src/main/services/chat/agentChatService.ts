@@ -74050,14 +74050,24 @@ export function createAgentChatService(args: {
   /**
    * An import opens the chat with the access of its source or the project. An
    * agent may not start a chat with more access than its own, so this caps it,
-   * as chat creation does. True when it changed the chat. A chat that cannot be
-   * capped is not left behind.
+   * as chat creation does. The mark keeps it capped: a cloud computer gives
+   * full access to each Codex chat that a person started. True when it changed
+   * the access. A chat that cannot be capped is not left behind.
    */
   const capImportedChatAccess = async (sessionId: string, ceiling: PermissionLevel | null): Promise<boolean> => {
-    const clamp = ceiling ? permissionCeilingClamp(ensureManagedSession(sessionId).session, ceiling) : null;
-    if (!clamp) return false;
+    if (!ceiling || ceiling === "full-auto") return false;
+    const managed = ensureManagedSession(sessionId);
+    managed.session.agentLaunched = true;
+    const clamp = permissionCeilingClamp(managed.session, ceiling);
+    if (!clamp) {
+      persistChatState(managed);
+      return false;
+    }
     try {
       await updateSession({ sessionId, ...clamp.patch });
+      if (permissionCeilingClamp(ensureManagedSession(sessionId).session, ceiling)) {
+        throw new Error(`The imported chat could not be held to "${permissionLevelLabel(ceiling)}" access.`);
+      }
     } catch (error) {
       await deleteSession({ sessionId }).catch((cleanupError) => {
         logger.warn("agent_chat.external_import_cleanup_failed", { sessionId, error: getErrorMessage(cleanupError) });

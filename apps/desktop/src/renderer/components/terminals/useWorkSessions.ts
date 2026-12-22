@@ -3927,8 +3927,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   /**
    * Focus an already-imported session (chat or CLI) that lives in the Work
    * surface, without re-importing. Mirrors the focus path of
-   * {@link adoptImportedSession}; the session already exists in the list, so we
-   * only select/open its tab. Lane selection is resolved from the session id by
+   * {@link adoptImportedSession}; the session already exists, so we only load,
+   * select and open its tab. Lane selection is resolved from the session id by
    * {@link openSessionTab}.
    */
   const openExistingImportedSession = useCallback(
@@ -3940,11 +3940,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         { sessionId: ref.sessionId },
         source?.binding ?? null,
       );
+      // Before the focus: an old session outside the list page is not a row
+      // yet, and the tab cleanup closes a tab that has no row and no load.
+      void ensureSessionLoaded(ref.sessionId, source?.binding ?? null);
       focusSession(ref.sessionId);
       openSessionTab(ref.sessionId);
       if (ref.kind === "chat") setSelectedSessionId(ref.sessionId);
     },
-    [focusSession, machineRouter, openSessionTab, setSelectedSessionId],
+    [ensureSessionLoaded, focusSession, machineRouter, openSessionTab, setSelectedSessionId],
   );
 
   const loadMoreSettled = useCallback(async () => {

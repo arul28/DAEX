@@ -2826,10 +2826,18 @@ function permissionModeToCursorFlags(permissionMode: AgentChatPermissionMode | n
   return [];
 }
 
+/** Droid's highest autonomy level under each mode; none for the modes with every level. */
+const DROID_MAX_AUTONOMY: Partial<Record<AgentChatDroidPermissionMode, "off" | "low" | "medium">> = {
+  "read-only": "off",
+  "auto-low": "low",
+  "auto-medium": "medium",
+};
+
 /** The `--settings` overlay of a Droid launch: its mode, model and effort. */
 function droidLaunchSettings(args: {
   permissionMode: AgentChatPermissionMode | null | undefined;
   droidPermissionMode?: AgentChatDroidPermissionMode | null;
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   model?: string | null;
   reasoningEffort?: string | null;
 }): Record<string, unknown> {
@@ -2853,7 +2861,9 @@ function droidLaunchSettings(args: {
   })();
   const model = normalizeDroidCliModel(args.model);
   const reasoningEffort = normalizeCliFlagValue(args.reasoningEffort);
+  const maxAutonomyLevel = args.droidPermissionCeiling ? DROID_MAX_AUTONOMY[args.droidPermissionCeiling] : undefined;
   const settings: Record<string, unknown> = {
+    ...(maxAutonomyLevel ? { maxAutonomyLevel } : {}),
     ...(sessionDefaultSettings ? { sessionDefaultSettings } : {}),
   };
   if (model) settings.model = model;
@@ -2909,17 +2919,20 @@ export function quotePowerShellArg(value: string): string {
 function droidPowerShellCommand(args: {
   permissionMode: AgentChatPermissionMode | null | undefined;
   droidPermissionMode?: AgentChatDroidPermissionMode | null;
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   model?: string | null;
   reasoningEffort?: string | null;
   prompt?: string;
   resumeTarget?: string | null;
+  /** Start a copy of `resumeTarget`, not the session itself. */
+  fork?: boolean;
   /** DAEX's guidance for Droid's system prompt; written to a temp file the line removes after. */
   guidance?: string;
 }): string {
   const droidArgs = ["--settings", "$env:ADE_DROID_SETTINGS"];
   if (args.guidance) droidArgs.push("--append-system-prompt-file", "$env:ADE_DROID_GUIDANCE");
   if (args.resumeTarget !== undefined) {
-    droidArgs.push("--resume");
+    droidArgs.push(args.fork ? "--fork" : "--resume");
     if (args.resumeTarget) droidArgs.push(args.resumeTarget);
   }
   if (args.prompt) droidArgs.push(args.prompt);
@@ -2956,17 +2969,20 @@ function utf8Base64(text: string): string {
 function buildDroidCommandLine(args: {
   permissionMode: AgentChatPermissionMode | null | undefined;
   droidPermissionMode?: AgentChatDroidPermissionMode | null;
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   model?: string | null;
   reasoningEffort?: string | null;
   prompt?: string;
   resumeTarget?: string | null;
+  /** Start a copy of `resumeTarget`, not the session itself. */
+  fork?: boolean;
   /** DAEX's guidance for Droid's system prompt; written to a temp file the line removes after. */
   guidance?: string;
 }): string {
   const droidArgs = ["droid", "--settings", "$ADE_DROID_SETTINGS"];
   if (args.guidance) droidArgs.push("--append-system-prompt-file", "$ADE_DROID_GUIDANCE");
   if (args.resumeTarget !== undefined) {
-    droidArgs.push("--resume");
+    droidArgs.push(args.fork ? "--fork" : "--resume");
     if (args.resumeTarget) droidArgs.push(args.resumeTarget);
   }
   if (args.prompt) droidArgs.push(args.prompt);
@@ -3140,6 +3156,11 @@ export type TrackedCliResumeOverrides = {
   codexApprovalPolicy?: AgentChatCodexApprovalPolicy | null;
   codexSandbox?: AgentChatCodexSandbox | null;
   codexConfigSource?: AgentChatCodexConfigSource | null;
+  /**
+   * Droid only: the highest mode the session may run in. Droid opens a saved
+   * session in the mode saved with it, so `permissionMode` does not lower it.
+   */
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   prompt?: string | null;
   codexComputerUse?: CodexComputerUseCliConfig | null;
   /** The user's own MCP servers for a Claude or Codex resume, resolved in main. */
@@ -3215,10 +3236,16 @@ export function trackedCliResumeRouteHomeId(
   return isRouteHomeId(value) ? value : null;
 }
 
+type ResumeLaunchOptions = {
+  platform?: NodeJS.Platform;
+  /** Droid and Pi only: start a copy of the session (`--fork <id>`) with the settings a resume has. */
+  fork?: boolean;
+};
+
 export function buildTrackedCliResumeLaunchCommand(
   metadata: TerminalResumeMetadata,
   overrides: TrackedCliResumeOverrides = {},
-  options: { platform?: NodeJS.Platform } = {},
+  options: ResumeLaunchOptions = {},
 ): TrackedCliLaunchCommand {
   const launch = buildProviderResumeLaunchCommand(metadata, overrides, options);
   // Preset last, for the same reason as a fresh launch: a preset that owns its
@@ -3278,7 +3305,7 @@ export function buildClaudeForkLaunchCommand(
 function buildProviderResumeLaunchCommand(
   metadata: TerminalResumeMetadata,
   overrides: TrackedCliResumeOverrides,
-  options: { platform?: NodeJS.Platform },
+  options: ResumeLaunchOptions,
 ): TrackedCliLaunchCommand {
   const permissionMode = clampLaunchProfilePermissionMode(
     metadata.provider,
@@ -3401,10 +3428,10 @@ function buildProviderResumeLaunchCommand(
   }
 
   if (metadata.provider === "droid") {
-    if (permissionMode == null && droidPermissionMode == null && !normalizeCliFlagValue(model) && !normalizeCliFlagValue(reasoningEffort)) {
-      const parts = ["droid"];
-      if (targetId) parts.push("--resume", targetId);
-      else parts.push("--resume");
+    const { droidPermissionCeiling } = overrides;
+    if (permissionMode == null && droidPermissionMode == null && !droidPermissionCeiling && !normalizeCliFlagValue(model) && !normalizeCliFlagValue(reasoningEffort)) {
+      const parts = ["droid", options.fork ? "--fork" : "--resume"];
+      if (targetId) parts.push(targetId);
       if (prompt) parts.push(prompt);
       return {
         command: parts[0]!,
@@ -3415,10 +3442,12 @@ function buildProviderResumeLaunchCommand(
     const droidArgs = {
       permissionMode,
       droidPermissionMode,
+      droidPermissionCeiling,
       model: modelForLaunch,
       reasoningEffort,
       ...(prompt ? { prompt } : {}),
       resumeTarget: targetId || null,
+      fork: options.fork,
     };
     if ((options.platform ?? process.platform) === "win32") {
       // Same PowerShell transport as a fresh Windows launch, and the same
@@ -3458,7 +3487,7 @@ function buildProviderResumeLaunchCommand(
     // most recent session for this directory", which since chat and CLI share
     // one native store can be another terminal's session or an ADE chat's.
     // Terminals were silently reopening days-old transcripts that way.
-    if (metadata.targetKind === "session" && targetId) parts.push("--session", targetId);
+    if (metadata.targetKind === "session" && targetId) parts.push(options.fork ? "--fork" : "--session", targetId);
     // A bare `pi` command resolves to an npm `.cmd` shim on some Windows
     // installs. `cmd.exe` rewrites multiline prompts, expands `%NAME%`, and
     // imposes a command-line length limit, so deliver the resume prompt over

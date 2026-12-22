@@ -81,8 +81,9 @@ export function parseFlatYaml(text: string): Record<string, string> {
     if (!match) continue;
     const key = match[1]!;
     const written = (match[2] ?? "").trim();
-    // In quotes, "#" is text: a name such as "Fix issue #12".
-    const rawValue = /^["']/u.test(written) ? written : written.replace(/\s+#.*$/u, "").trim();
+    // In quotes, "#" is text: a name such as "Fix issue #12". A comment starts after them.
+    const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?:\s+#.*)?$/u.exec(written);
+    const rawValue = quoted?.[1] ?? written.replace(/\s+#.*$/u, "").trim();
     const block = /^([|>])([+-]?)$/u.exec(rawValue);
     if (block) {
       const body: string[] = [];

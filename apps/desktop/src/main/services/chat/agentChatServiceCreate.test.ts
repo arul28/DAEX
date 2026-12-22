@@ -636,6 +636,8 @@ describe("createAgentChatService", () => {
       expect((await service.getSessionSummary(result.chatSessionId))?.permissionMode).toBe("default");
 
       const persisted = readPersistedChatState(result.chatSessionId);
+      // The mark that stops a cloud computer from raising a Codex chat to full access.
+      expect(persisted.agentLaunched).toBe(true);
       expect(result.chatSummary).toMatchObject({
         sessionId: result.chatSessionId,
         laneId: "lane-1",

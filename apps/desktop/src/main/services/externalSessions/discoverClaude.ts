@@ -743,6 +743,7 @@ export async function discoverClaudeSessions(
       }
 
       const inspected = inspectClaudeCandidate(candidate, wantSdk, args.scanStats);
+      if (inspected && args.scanStats) args.scanStats.readable += 1;
       // A cached file can carry details from a scan that wanted the other origin.
       if (!inspected?.details || (wantSdk !== null && inspected.isSdk !== wantSdk)) continue;
       const details = inspected.details;

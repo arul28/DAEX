@@ -6691,6 +6691,12 @@ function scopeExternalSessionsListArgs(
 ): { scopedArgs: Record<string, unknown>; laneId: string } {
   const method = "run_ade_action:external-sessions.list";
   const { laneId, laneCwd } = resolveAuthorizedExternalSessionsLane(runtime, session, method, listArgs);
+  // The answer shows what the shell printed, so the shell must be this lane's too.
+  if (listArgs.ranInTerminal === true) {
+    const shellId = asOptionalTrimmedString(listArgs.sessionId);
+    const shell = shellId ? runtime.sessionService.get(shellId) : null;
+    if (shell?.laneId !== laneId) externalSessionsAccessDenied(method);
+  }
   return {
     scopedArgs: {
       ...listArgs,

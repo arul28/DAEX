@@ -147,15 +147,18 @@ export function neutralKimiRecord(record: Record<string, unknown>): NeutralSessi
   return null;
 }
 
+/** A prompt in the newer of the two forms that a wire log can carry it in. */
+export function isAppendedKimiPrompt(record: Record<string, unknown>): boolean {
+  return record.type === "context.append_message" && asString(asRecord(record.message)?.role) === "user";
+}
+
 /**
  * A wire log can carry both `turn_begin` and `context.append_message` for the
  * same prompt. Keep `turn_begin` only when the log has no user messages of the
  * newer form, so one prompt is never counted twice.
  */
 function neutralKimiRecords(records: Record<string, unknown>[]): NeutralSessionRecord[] {
-  const hasAppendUser = records.some((record) => (
-    record.type === "context.append_message" && asString(asRecord(record.message)?.role) === "user"
-  ));
+  const hasAppendUser = records.some(isAppendedKimiPrompt);
   return compact(records
     .filter((record) => !(hasAppendUser && record.type === "turn_begin"))
     .map(neutralKimiRecord));

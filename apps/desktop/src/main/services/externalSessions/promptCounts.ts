@@ -3,7 +3,7 @@ import { performance } from "node:perf_hooks";
 import type { ExternalSessionProvider } from "../../../shared/types/externalSessions";
 import { neutralCopilotRecord } from "./discoverCopilot";
 import { neutralGrokRecord } from "./discoverGrok";
-import { neutralKimiRecord } from "./discoverKimi";
+import { isAppendedKimiPrompt, neutralKimiRecord } from "./discoverKimi";
 import { museMessagesFromLogLines } from "./discoverMuse";
 import { neutralQwenRecord } from "./discoverQwen";
 import {
@@ -43,7 +43,7 @@ const PROMPT_READERS: Partial<Record<ExternalSessionProvider, PromptReader>> = {
   codex: { ...asStored, isPreferred: isCanonicalCodexUserRecord },
   copilot: { marker: '"user', read: neutralCopilotRecord },
   grok: { marker: '"user', read: neutralGrokRecord },
-  kimi: { marker: '"user', read: neutralKimiRecord, isPreferred: (record) => record.type === "context.append_message" },
+  kimi: { marker: '"user', read: neutralKimiRecord, isPreferred: isAppendedKimiPrompt },
   qwen: { marker: '"user', read: neutralQwenRecord },
   muse: {
     marker: "runtime.user_intent.accepted",

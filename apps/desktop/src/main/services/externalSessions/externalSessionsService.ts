@@ -14,6 +14,7 @@ import {
   type TrackedCliUserMcp,
 } from "../../../shared/cliLaunch";
 import type {
+  AgentChatDroidPermissionMode,
   AgentChatSessionSummary,
   AgentChatImportExternalSessionArgs,
   AgentChatImportExternalSessionResult,
@@ -53,7 +54,7 @@ import {
   type ShellSessionEvidence,
 } from "./shellAgentSessions";
 import { importRejectionReason } from "../../../shared/externalSessionPolicy";
-import { clampGenericPermissionMode, type PermissionLevel } from "../../../shared/permissionLadder";
+import { clampCliNativePermissionModes, clampGenericPermissionMode, type PermissionLevel } from "../../../shared/permissionLadder";
 import { PROVIDER_INSTANCE_ENV_KEY } from "../../../shared/types/providerInstances";
 import {
   EXTERNAL_SESSION_PROVIDER_CAPABILITIES,
@@ -77,6 +78,7 @@ import { isRoutePresetId } from "../../../shared/harnessRoutes";
 import { getMachineProviderInstanceStore, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { createImportedSessionStore, type ImportedSessionStore } from "./importedSessionStore";
 import {
+  createBatchYielder,
   commandArrayToLine,
   cwdIsInScope,
   directShellLaunchForCommandLine,
@@ -470,6 +472,7 @@ type LaunchOverrides = {
   codexApprovalPolicy: TerminalResumeMetadata["launch"]["codexApprovalPolicy"];
   codexSandbox: TerminalResumeMetadata["launch"]["codexSandbox"];
   codexConfigSource: TerminalResumeMetadata["launch"]["codexConfigSource"];
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   /** The user's own MCP servers for this launch; never stored in the metadata. */
   userMcp?: TrackedCliUserMcp | null;
 };
@@ -557,16 +560,14 @@ async function forkCommandFor(args: {
     return withCodexNoAltScreen(resume.replace(/\bresume\b/u, "fork"));
   }
 
-  if (args.provider === "droid") {
-    return commandArrayToLine(["droid", "--fork", validateExternalSessionId("droid", args.targetId)]);
+  // Droid and Pi copy with `--fork` in place of their resume flag, so the copy
+  // starts with the same mode, model and effort as a resume.
+  if (args.provider === "droid" || args.provider === "pi") {
+    return buildTrackedCliResumeLaunchCommand(forkMetadata, args.overrides, { platform: "linux", fork: true }).startupCommand;
   }
 
   if (args.provider === "opencode") {
     return `${buildTrackedCliResumeCommand(forkMetadata, args.overrides)} --fork`;
-  }
-
-  if (args.provider === "pi") {
-    return commandArrayToLine(["pi", "--fork", validateExternalSessionId("pi", args.targetId)]);
   }
 
   // Qwen and Grok both copy with `--fork-session` on top of their resume
@@ -1091,7 +1092,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     const scanScope = projectScoped ? "project" : "all";
     const settled = await Promise.all(providers.map(async (provider) => {
       const startedAt = performance.now();
-      const scanStats: ExternalSessionDiscoveryStats = { filesRead: 0, unreadable: 0, longestBlockMs: 0 };
+      const scanStats: ExternalSessionDiscoveryStats = { filesRead: 0, unreadable: 0, readable: 0, longestBlockMs: 0 };
       const scanFields = (rows: number) => ({
         provider,
         scope: scanScope,
@@ -1110,6 +1111,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           ...(EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE.has(provider) ? { includeAdeOwned: true } : {}),
         });
         await fillMissingPromptCounts(rows);
+        // No answer is not "no sessions": the dialog tries again and names the agent.
+        if (!rows.length && scanStats.unreadable > 0 && scanStats.readable === 0) {
+          throw new Error("None of the session files could be read.");
+        }
         // Files that exist but give no session at all: the provider may have changed its format.
         if (!rows.length && scanStats.unreadable > 0) args.logger.warn("external_sessions.scan", scanFields(0));
         else args.logger.info?.("external_sessions.scan", scanFields(rows.length));
@@ -1128,7 +1133,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       : null;
     const cwdExistenceCache = new Map<string, boolean>();
     const homeOf = await sharedHomeResolver();
-    const discovered = sortDiscoveryRecords(settled.flat(), discoveryLimit * providers.length);
+    // Not cut here: some rows are empty, and only the filters below know which.
+    const discovered = sortDiscoveryRecords(settled.flat(), Number.POSITIVE_INFINITY);
     // `scopeRoots` is non-empty whenever `projectScoped`, so the util's
     // empty-roots-means-everything behaviour is never reached here.
     const inScope = projectScoped
@@ -1158,19 +1164,25 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // An exact lookup names the session the caller wants and must resolve even
     // when that session is ADE-tracked or empty.
     const ranInShell = new Map<ExternalSessionDiscoveryRecord, ShellSessionEvidence>();
-    const candidates = !shell ? inScope : inScope.filter((session) => {
-      const evidence = shellSessionEvidence(session, {
-        run: shell.run,
-        output: shell.output,
-        // By the lane that owns the folder: the main checkout also holds every lane's worktree.
-        inShellLane: homeOf(session.cwd)?.laneId === shell.laneId,
-      });
-      // A session DAEX holds stays on its shell's list, and its row opens it.
-      // One DAEX started itself beside the shell only shares its time and folder.
-      if (!evidence || (evidence === "time" && isLiveAdeTracked(session))) return false;
-      ranInShell.set(session, evidence);
-      return true;
-    });
+    if (shell) {
+      // Each session is searched for in up to 16 MB of output.
+      const yielder = createBatchYielder();
+      for (const session of inScope) {
+        const y = yielder.maybeYield();
+        if (y) await y;
+        const evidence = shellSessionEvidence(session, {
+          run: shell.run,
+          output: shell.output,
+          // By the lane that owns the folder: the main checkout also holds every lane's worktree.
+          inShellLane: homeOf(session.cwd)?.laneId === shell.laneId,
+        });
+        // A session DAEX holds stays on its shell's list, and its row opens it.
+        // One DAEX started itself beside the shell only shares its time and folder.
+        if (!evidence || (evidence === "time" && isLiveAdeTracked(session))) continue;
+        ranInShell.set(session, evidence);
+      }
+    }
+    const candidates = shell ? [...ranInShell.keys()] : inScope;
     const scoped = requestedSessionId
       ? candidates
       : candidates.filter((session) => (
@@ -2033,6 +2045,12 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     const requestedPermissionMode = ceiling && ceiling !== "full-auto"
       ? clampGenericPermissionMode(askedPermissionMode ?? summary.launch?.permissionMode?.trim() ?? "full-auto", ceiling)
       : askedPermissionMode;
+    const droidPermissionCeiling = provider === "droid" && ceiling
+      ? clampCliNativePermissionModes({ droidPermissionMode: "auto-high" }, ceiling).droidPermissionMode ?? null
+      : null;
+    if (droidPermissionCeiling === "read-only") {
+      throw new Error("Droid opens a saved session in its own mode, so an agent with plan-only access can't open it in a terminal. Import it as a chat.");
+    }
     const preserveDiscoveredCodexPermissions = provider === "codex" && requestedPermissionMode == null;
     const overrides: LaunchOverrides = {
       model: importArgs.model?.trim() || summary.launch?.model?.trim() || null,
@@ -2042,9 +2060,11 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       fastMode: typeof importArgs.fastMode === "boolean"
         ? importArgs.fastMode
         : summary.launch?.fastMode ?? summary.launch?.codexFastMode ?? null,
+      // Pi records no mode, and its launch reads "none" as read-only. The
+      // person's own Pi settings are what the session ran with.
       permissionMode: (requestedPermissionMode
         || summary.launch?.permissionMode?.trim()
-        || null) as TerminalResumeMetadata["launch"]["permissionMode"],
+        || (provider === "pi" ? "config-toml" : null)) as TerminalResumeMetadata["launch"]["permissionMode"],
       codexApprovalPolicy: preserveDiscoveredCodexPermissions
         ? summary.launch?.codexApprovalPolicy ?? null
         : null,
@@ -2054,6 +2074,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       codexConfigSource: preserveDiscoveredCodexPermissions
         ? summary.launch?.codexConfigSource ?? null
         : null,
+      ...(droidPermissionCeiling ? { droidPermissionCeiling } : {}),
     };
     const metadata = metadataForImport({
       provider,
@@ -2100,14 +2121,20 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // shape that is genuinely a shell script rather than a command, so take the
     // platform-aware structured launch when one exists and recover argv from the
     // canonical line otherwise.
-    const structuredResumeLaunch = resumeOverrides
+    const structuredLaunch = resumeOverrides
       ? buildTrackedCliResumeLaunchCommand(metadata, resumeOverrides, { platform: process.platform })
-      : null;
-    const launchFields = structuredResumeLaunch?.command
+      : provider === "droid"
+        ? buildTrackedCliResumeLaunchCommand(
+            { ...metadata, targetId: launchTargetId },
+            overrides,
+            { platform: process.platform, fork: true },
+          )
+        : null;
+    const launchFields = structuredLaunch?.command
       ? {
-          command: structuredResumeLaunch.command,
-          args: structuredResumeLaunch.args,
-          ...(structuredResumeLaunch.env ? { env: structuredResumeLaunch.env } : {}),
+          command: structuredLaunch.command,
+          args: structuredLaunch.args,
+          ...(structuredLaunch.env ? { env: structuredLaunch.env } : {}),
         }
       : directShellLaunchForCommandLine(startupCommand);
     // A preset or API-key home is only usable with the environment that goes
@@ -2151,9 +2178,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       resumeMetadata: metadata,
       ...launchFields,
       ...(Object.keys(launchEnv).length ? { env: launchEnv } : {}),
-      // A resumed Droid's settings, as data: the PTY host adds DAEX's MCP
-      // servers to them. A copy (`droid --fork`) writes none.
-      ...(structuredResumeLaunch?.droidSettings ? { droidSettings: structuredResumeLaunch.droidSettings } : {}),
+      // Droid's settings, as data: the PTY host adds DAEX's MCP servers to them.
+      ...(structuredLaunch?.droidSettings ? { droidSettings: structuredLaunch.droidSettings } : {}),
     };
 
     const created = await args.ptyService.create(ptyArgs);
