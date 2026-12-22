@@ -774,6 +774,8 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
       setWorkViewState(projectRoot, { workSidebarOpen: true });
       requestWorkTool("browser");
       if (!isWorkRoute || isCtoRoute) navigate("/work");
+      // The web client's pane only shows what the desktop's browser does.
+      if (detail && !isWebClientMode()) detail.workPaneOpening = true;
     };
     const handleBrowserEvent = (event: unknown) => {
       if (

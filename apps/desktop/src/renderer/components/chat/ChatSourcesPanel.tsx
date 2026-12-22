@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Copy } from "@phosphor-icons/react";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
-import { openLinkFromUi } from "../../lib/openExternal";
+import { useChatLinkOpener } from "./useChatLinkOpener";
 import {
   chatSourceGroup,
   chatSourceInitial,
@@ -88,6 +88,7 @@ function CopyLinkButton({ link }: { link: string }) {
  * separate domain, so a page is never printed twice.
  */
 function SourceRow({ source }: { source: ChatSource }) {
+  const openChatLink = useChatLinkOpener();
   const subtitle = chatSourceSubtitle(source);
   const inline = Boolean(source.domain);
   const link = source.url ?? source.path ?? null;
@@ -121,7 +122,7 @@ function SourceRow({ source }: { source: ChatSource }) {
           type="button"
           className={bodyClass}
           title={tooltip || undefined}
-          onClick={(event) => openLinkFromUi(source.url, event)}
+          onClick={(event) => openChatLink(source.url, event)}
         >
           {body}
         </button>

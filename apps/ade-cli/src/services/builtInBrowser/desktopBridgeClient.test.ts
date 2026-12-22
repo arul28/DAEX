@@ -327,6 +327,8 @@ describe("createBuiltInBrowserDesktopBridgeClient", () => {
   it("times out status probes at the short deadline without tearing down the shared bridge socket", async () => {
     expect(bridgeCallTimeoutMs("getStatus", {})).toBeLessThanOrEqual(4_000);
     expect(bridgeCallTimeoutMs("listTabsForAgent", {})).toBeLessThanOrEqual(4_000);
+    // Every open chat polls this one, and a phone's later requests wait behind it.
+    expect(bridgeCallTimeoutMs("getStatusForRuntime", {})).toBeLessThanOrEqual(4_000);
     expect(bridgeCallTimeoutMs("navigate", {})).toBe(30_000);
 
     const releaseHungStatus: Array<() => void> = [];

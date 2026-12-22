@@ -16,7 +16,6 @@ import {
   parseProofCompareBlock,
   PROOF_COMPARE_FENCE_LANGUAGE,
 } from "../../../shared/proofCitation";
-import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { cn } from "../ui/cn";
 import { useChatChromeTint } from "./chatAppearance";
 import { ChatExternalLink, RTL_FOLLOWS_FIRST_BLOCK_CLASS, RTL_TABLE_FOLLOWS_FIRST_CELL_CLASS, chatMarkdownUrlTransform } from "./chatMarkdown";
@@ -41,7 +40,7 @@ import { TranscriptChip } from "./ChipText";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatLinkContextMenu } from "./useChatLinkContextMenu";
 import { WorkspacePathLink } from "./WorkspacePathLink";
-import { openScoutTranscriptLink, useScoutTranscriptLinks } from "./chatPrProjectOpen";
+import { useChatLinkOpener } from "./useChatLinkOpener";
 import { chipFromDeeplinkTarget, isKnownDeeplinkTarget } from "../../../shared/chips";
 import { parseDeeplink } from "../../../shared/deeplinks";
 import {
@@ -424,13 +423,8 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
   // switch settles the lane one render after the rows mount, and that remounted
   // every reply it had just drawn. A link reads the pin when clicked, an inline
   // image reads the scope itself (`ScopedChatInlineMedia`).
-  const runtimePinRef = useRef(runtimePin);
-  runtimePinRef.current = runtimePin;
-  // A scout's transcript: a PR link opens its project's PRs tab, and on the
-  // Scouts tab (no browser pane there) a page opens in the system browser.
-  const scoutLinks = useScoutTranscriptLinks();
-  const scoutLinksRef = useRef(scoutLinks);
-  scoutLinksRef.current = scoutLinks;
+  // `openChatLink` keeps its identity, so the map below may hold it.
+  const openChatLink = useChatLinkOpener();
   // Right-click on a link: copy it, or send it to a browser of your choosing.
   const { onContextMenu: onLinkContextMenu, menu: linkContextMenu } = useChatLinkContextMenu(runtimePin);
   // Lanes, chats, models and the rest that this reply names. The lookup only
@@ -700,12 +694,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
           rel="noreferrer"
           onClick={(event) => {
             event.preventDefault();
-            if (
-              scoutLinksRef.current.scout
-              && typeof href === "string"
-              && openScoutTranscriptLink(href, { onScoutsTab: scoutLinksRef.current.onScoutsTab, runtimePin: runtimePinRef.current })
-            ) return;
-            openUrlInAdeBrowser(href, { runtimePin: runtimePinRef.current });
+            openChatLink(href, event);
           }}
           onContextMenu={(event) => onLinkContextMenu(event, href)}
           className={
@@ -718,7 +707,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         </ChatExternalLink>
       );
     },
-  }), [sceneScopeKey, sceneAnswer, neu, openWorkspacePath, sceneLive, sceneStreaming, settledHasStreamingMermaid, bubble, thought, onLinkContextMenu, runnableCode, previewMarkdownFences, onOpenWorkspacePath]);
+  }), [sceneScopeKey, sceneAnswer, neu, openWorkspacePath, sceneLive, sceneStreaming, settledHasStreamingMermaid, bubble, thought, onLinkContextMenu, runnableCode, previewMarkdownFences, onOpenWorkspacePath, openChatLink]);
 
   return (
     <div

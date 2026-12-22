@@ -2465,7 +2465,7 @@ struct WorkSessionDestinationContent: View {
             set: { selectChatPr($0) }
           )) {
             ForEach(laneChatPrs) { pr in
-              Text("#\(pr.githubPrNumber) \(pr.title)").tag(pr.id)
+              Text(verbatim: "#\(pr.githubPrNumber) \(pr.title)").tag(pr.id)
             }
           }
         }

@@ -271,7 +271,7 @@ unacknowledged failures ranked ahead of `Done`). It is the normal Work grid
 with these differences:
 
 - `SessionListPane` reports the members (`onFocusQueueChange`), so grid and list agree. Other machines' chats come with their row's binding, not the remembered pin.
-- No Tools pane; each header offers **Open in full view**.
+- No Tools pane; each header offers **Open in full view**. A web or file link clicked in a chat opens that chat in full view with the page or file beside it. An issue opens as a dialog above the grid.
 - A send in this window counts as Working while the machine wakes or starts the turn. Focus follows the send even after its tile closes. A failed or cancelled send, a sign-in request, or a fresh session update returns control to the session status.
 - A picked chat keeps its split and editor mounted while the queue changes. Other chats fill the remaining slots in urgency order. A vacant slot can wait for the next arrival. Changing pages, resizing the grid or sending the picked chat back to Working lets the grid reflow.
 - Pages: capacity from the measured grid box, one to `MAX_WORK_GRID_TILES`; **Chats per page** (`interfacePreferences.focusGridMaxChats`) can only lower it. Only the page on screen is mounted.

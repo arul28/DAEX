@@ -93,6 +93,9 @@ struct WorkInlineMarkdownText: View {
       .tint(foregroundOverride ?? ADEColor.accentText)
       .frame(maxWidth: .infinity, alignment: .leading)
       .textSelection(.enabled)
+      // Selectable text also takes touches about 15 points above itself. A tap
+      // on the last line of the list item over it then missed that line's link.
+      .contentShape(Rectangle())
       .background {
         if rendered.mayContainEntity {
           WorkThreadEntityObserver(

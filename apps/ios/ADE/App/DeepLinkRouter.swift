@@ -1345,6 +1345,8 @@ final class DeepLinkRouter {
         kind: "pr",
         identifier: prId,
         prNumber: prNumberValue(from: userInfo["prNumber"]),
+        repoOwner: stringValue(from: userInfo["repoOwner"]),
+        repoName: stringValue(from: userInfo["repoName"]),
         detailTab: prDetailTab(from: stringValue(from: userInfo["detailTab"])),
         accountMachineKey: stringValue(from: userInfo["accountMachineKey"]),
         attentionItemId: attentionItemId,

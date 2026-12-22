@@ -269,7 +269,7 @@ struct SendToMacTarget: Equatable, Identifiable {
           prNumber > 0 else {
       return nil
     }
-    return URL(string: "https://github.com/\(owner)/\(repo)/pull/\(prNumber)")
+    return prGitHubUrl(repoOwner: owner, repoName: repo, githubPrNumber: prNumber)
   }
 
   var envelopeLinearURL: URL? {

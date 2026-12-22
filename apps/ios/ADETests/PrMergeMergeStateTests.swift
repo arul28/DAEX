@@ -445,6 +445,44 @@ final class PrMergeMergeStateTests: XCTestCase {
     XCTAssertEqual(validUrl?.githubPrNumber, 3412)
   }
 
+  /// A tap on a PR that never reached this phone's lists ended in "not
+  /// available on this phone". It now opens by its GitHub address.
+  func testRequestForAnUnlistedPullRequestOpensByItsGitHubAddress() {
+    let project = PrDetailRouteScope(repoOwner: "arul28", repoName: "ADE")
+    func route(_ request: PrNavigationRequest, _ repo: PrDetailRouteScope?) -> String? {
+      let target = prNavigationTarget(for: request, pullRequests: [], githubItems: [])
+      guard !prNavigationRowIsLoaded(target, pullRequests: []) else { return "loaded" }
+      return prNavigationGitHubRoute(for: request, projectRepo: repo).map {
+        prSyntheticGitHubId(repoOwner: $0.repoOwner, repoName: $0.repoName, githubPrNumber: $0.githubPrNumber)
+      }
+    }
+
+    // A row on another computer: the sender's address wins over the project's repository.
+    let elsewhere = PrNavigationRequest(prId: "row-on-another-mac", prNumber: 7, githubUrl: "https://github.com/acme/web/pull/7")
+    XCTAssertEqual(route(elsewhere, project), "gh:acme/web#7")
+    XCTAssertEqual(route(PrNavigationRequest(prNumber: 8, repoOwner: "acme", repoName: "web"), project), "gh:acme/web#8")
+    XCTAssertEqual(route(PrNavigationRequest(prNumber: 9), project), "gh:arul28/ADE#9")
+    XCTAssertNil(route(PrNavigationRequest(prNumber: 9), nil), "a number alone names no pull request")
+    XCTAssertNil(route(PrNavigationRequest(prId: "row", prNumber: 9), project), "the row can belong to another project")
+
+    let item = githubItem(state: "open")
+    let listed = prNavigationTarget(for: PrNavigationRequest(prNumber: 849), pullRequests: [], githubItems: [item])
+    XCTAssertTrue(prNavigationRowIsLoaded(listed, pullRequests: []))
+  }
+
+  func testGitHubLinksNameThePageTheyOpen() throws {
+    func link(_ address: String) throws -> WorkGitHubLink? { WorkGitHubLink(try XCTUnwrap(URL(string: address))) }
+    let files = try XCTUnwrap(link("https://github.com/arul28/ADE/pull/12/files#diff-1"))
+    XCTAssertEqual(files.kind, .pullRequest)
+    XCTAssertEqual(files.label, "arul28/ADE #12")
+    XCTAssertEqual(files.pullRequestTab, .files)
+    XCTAssertEqual(try link("https://github.com/arul28/ADE/issues/3014#issuecomment-1")?.kind, .issue)
+    for page in ["/pulls", "/issues", "/issues/new", "/pull/12.diff", "/commit/abc", ""] {
+      XCTAssertNil(try link("https://github.com/arul28/ADE\(page)"), page)
+    }
+    XCTAssertNil(try link("https://example.com/arul28/ADE/pull/12"))
+  }
+
   func testSyntheticGitHubRouteRejectsMalformedSegments() {
     XCTAssertNil(prGitHubCoordinates(fromRouteId: "gh:/repo#1"), "empty owner")
     XCTAssertNil(prGitHubCoordinates(fromRouteId: "gh:owner/#1"), "empty repo")
