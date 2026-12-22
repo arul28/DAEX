@@ -1506,9 +1506,18 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           }
           readTwice = true;
           await pause(AUTO_SCROLL_SETTLE_MS);
-          const next = await findAgain(args, match);
+          let next = await findAgain(args, match);
+          // A list glides on after the scroll, and a tap would go where the
+          // target was: wait until two looks find it in one place.
+          for (let look = 0, still = !nudge; !still && next.match && look < 6; look += 1) {
+            const seenAt = next.match.element.frame.y;
+            await pause(AUTO_SCROLL_SETTLE_MS);
+            next = await findAgain(args, next.match);
+            still = next.match !== null && Math.abs(next.match.element.frame.y - seenAt) < 2;
+          }
           if (!next.match) {
-            return notTapped(null, next.reason ?? `${describeElement(match.element)} disappeared while another element covered it.`);
+            return notTapped(null, `${describeElement(match.element)} was not tapped: ${coveredBy ? describeElement(coveredBy) : "another element"} covered it, `
+              + `and it is not on the screen ${nudge ? "after scrolling to clear it. Scroll it back into view" : "now. Look at the screen"}, then run the command again.`);
           }
           const nextPoint = aim(next.match.element, next.snapshot.screen);
           if (!nextPoint) {
