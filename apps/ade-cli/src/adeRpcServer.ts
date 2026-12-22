@@ -8137,6 +8137,12 @@ async function runTool(args: {
     const rawObjectArgs = domain === "chat" && agentCaller && THREAD_COMMENT_SEND_ACTIONS.has(action)
       ? withoutIncludeThreadComments(baseObjectArgs)
       : baseObjectArgs;
+    if (domain === "external-sessions" && action === "import" && !isUnboundAdeCliCaller(session)) {
+      const first = firstDispatchedAdeActionArg({ argsList, hasScalarArg, scalarArg: toolArgs.arg, objectArgs: rawObjectArgs });
+      if (isRecord(first) && "repairClippedMessages" in first) {
+        externalSessionsAccessDenied("run_ade_action:external-sessions.import");
+      }
+    }
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     let scopedObjectArgs = rawObjectArgs;
     // `localCaller` (may name an Apple folder outside its lane) is set only by

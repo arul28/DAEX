@@ -74,6 +74,7 @@ import {
 } from "../externalSessions/claudeSessionTransplant";
 import { findCodexRolloutPathBySessionId, findCodexRolloutPathBySessionIdAsync } from "../externalSessions/discoverCodex";
 import { loadExternalSessionEvents, loadWholeExternalSessionHistory } from "../externalSessions/events";
+import { repairImportedMessages, type ImportedMessageRepair } from "./repairImportedMessages";
 import type { ExternalChatRecoverySource } from "../externalSessions/externalSessionsService";
 import { loadExternalSessionDetail } from "../externalSessions/externalSessionDetail";
 import {
@@ -61276,20 +61277,23 @@ export function createAgentChatService(args: {
    * reload. Returns the new generation.
    */
   const invalidateSessionHistory = (managed: ManagedChatSession): number => {
-    const sessionId = managed.session.id;
     // A kept thread heard turns this rewrite took out of the chat.
     dropParkedProviderThreads(managed, "history_rewritten");
+    const historyGeneration = bumpHistoryGeneration(managed);
+    announceHistoryRewrite(managed.session.id, historyGeneration);
+    return historyGeneration;
+  };
+
+  const announceHistoryRewrite = (sessionId: string, historyGeneration: number): void => {
     eventHistoryBySession.delete(sessionId);
     childHistoryBySession.delete(sessionId);
     transcriptHistoryCacheBySession.delete(sessionId);
     resolvedTranscriptPathBySession.delete(sessionId);
-    const historyGeneration = bumpHistoryGeneration(managed);
     emitTransientChatEnvelope(sessionId, {
       type: "session_meta_updated",
       historyInvalidated: true,
       historyGeneration,
     });
-    return historyGeneration;
   };
 
   const repairClaudeEnvelopeSplicesBeforeResume = async (
@@ -73792,6 +73796,68 @@ export function createAgentChatService(args: {
    * sessions service found it and proved its parent). Not a chat action: the
    * source names a file, so only that service may call it.
    */
+  const repairRecoveredMessages = async (request: ImportedMessageRepair) => {
+    const { chatSessionId: id, laneId } = request;
+    // Preview must not hydrate a closed chat, re-arm work or claim its runtime.
+    const preview = request.digest === undefined;
+    const live = managedSessions.get(id);
+    const managed = live ?? ensureManagedSession(id, { handoffSnapshot: true });
+    const file = path.join(chatTranscriptsDir, `${id}.jsonl`);
+    const token = Symbol("repairRecoveredMessages");
+    const assertIdle = () => {
+      assertChatRuntimeOwnedHere(id, "repair the history of");
+      const row = sessionService.get(id);
+      const normalized = normalizeTranscriptWritePath(file);
+      if (!row || row.archivedAt || row.laneId !== laneId || managed.deleted || managedSessions.get(id) !== live
+        || (!live && (pendingCoalescedPersists.has(id) || managed.awaitingInputAtLoad))
+        || managed.session.botId || managed.session.identityKey === "cto"
+        || pendingTranscriptWrites.has(normalized) || failedTranscriptAppends.has(normalized)
+        || fs.existsSync(file + ".gz") || sessionTranscriptPaths(managed).some((p) =>
+          p !== file && (fs.existsSync(p) || fs.existsSync(p + ".gz")))) {
+        throw new AdeExpectedError("Repair needs one current, unarchived transcript in this lane.", "user");
+      }
+      if ((managed.rerunToken && managed.rerunToken !== token) || managed.session.status === "active"
+        || runtimeMidTurn(managed) || hasLivePendingInput(managed)) {
+        throw turnInFlightError("Wait for this chat to finish before repairing its history.");
+      }
+    };
+    assertIdle();
+    if (preview) return repairImportedMessages(file, request, assertIdle);
+    managed.rerunToken = token;
+    try {
+      return await runWithTranscriptFileLock(file, async () => {
+        assertIdle();
+        // Reserve a generation immediately before the swap, without opening
+        // a closed chat or replacing its persisted state with a partial snapshot.
+        let generation = 0;
+        const beforeReplace = () => {
+          if (live) {
+            generation = bumpHistoryGeneration(live);
+            return;
+          }
+          const metadata = metadataPathFor(id);
+          const current = readJsonWithRecovery(metadata, isPersistedChatStateShape);
+          if (current.source !== "primary" || current.value?.sessionId !== id) {
+            throw new AdeExpectedError("Repair needs the original chat metadata.", "user");
+          }
+          generation = normalizeHistoryGeneration(current.value.historyGeneration) + 1;
+          writePersistedStateFile(metadata, { ...current.value, historyGeneration: generation }, {
+            validate: isPersistedChatStateShape, fsync: true,
+          });
+          forgetPersistedStateCaches(metadata);
+        };
+        const result = await repairImportedMessages(file, request, assertIdle, beforeReplace);
+        if (result.applied) {
+          if (live) live.transcriptBytesWritten = dedicatedTranscriptBytesOrZero(id);
+          announceHistoryRewrite(id, generation);
+        }
+        return result;
+      });
+    } finally {
+      managed.rerunToken = null;
+    }
+  };
+
   const recoverExternalChatSession = async (
     args: AgentChatImportExternalSessionArgs,
     source: ExternalChatRecoverySource,
@@ -90647,12 +90713,13 @@ export function createAgentChatService(args: {
   const summarizeSessionRow = async (
     row: ReturnType<ReturnType<typeof createSessionService>["list"]>[number],
     scope: SummaryCallScope = createSummaryCallScope(),
+    readOnly = false,
   ): Promise<AgentChatSessionSummary> => {
     const persisted = readPersistedStateReadOnly(row.id, scope);
     const liveManagedInitial = managedSessions.get(row.id) ?? null;
-    if (liveManagedInitial) {
+    if (!readOnly && liveManagedInitial) {
       reconcileOrphanedSubagent(liveManagedInitial);
-    } else {
+    } else if (!readOnly) {
       const persistedParent = persisted?.orchestrationParentSessionId?.trim() || "";
       if (
         persisted?.spawnKind === "subagent"
@@ -90673,7 +90740,7 @@ export function createAgentChatService(args: {
     const foreignRuntimeOwner = liveForeignChatRuntimeOwner(row.id, persisted, scope);
     const persistedProvider = liveSession?.provider ?? persisted?.provider ?? null;
     const provider = persistedProvider ?? providerFromToolType(row.toolType);
-    if (persistedProvider && isChatToolType(row.toolType)) {
+    if (!readOnly && persistedProvider && isChatToolType(row.toolType)) {
       const canonicalToolType = toolTypeFromProvider(persistedProvider);
       if (canonicalToolType !== row.toolType) {
         row = sessionService.updateMeta({
@@ -91895,13 +91962,13 @@ export function createAgentChatService(args: {
     });
   }
 
-  const getSessionSummary = async (sessionId: string): Promise<AgentChatSessionSummary | null> => {
+  const getSessionSummary = async (sessionId: string, options?: { readOnly?: boolean }): Promise<AgentChatSessionSummary | null> => {
     await scheduledWorkReady;
     const trimmed = sessionId.trim();
     if (!trimmed.length) return null;
     const row = sessionService.get(trimmed);
     if (!row || !isChatToolType(row.toolType)) return null;
-    return await summarizeSessionRow(row);
+    return await summarizeSessionRow(row, undefined, options?.readOnly);
   };
 
   /**
@@ -108554,6 +108621,7 @@ ${schedule.prompt}`
     dismissPendingInput,
     importExternalChatSession,
     recoverExternalChatSession,
+    repairRecoveredMessages,
     launchHeadless,
     /** The account a new CLI session starts on when none is named; see `pickNewSessionAccount`. */
     pickNewCliSessionAccount: (provider: string, modelId?: string | null) =>

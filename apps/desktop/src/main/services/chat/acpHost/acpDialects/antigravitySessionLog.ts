@@ -442,6 +442,19 @@ function withLog<T>(file: string, read: (db: DatabaseSyncType) => T): T | undefi
   }
 }
 
+/** Only for explicit recovery. Read one complete prompt or answer, never tool
+ * arguments, reasoning or arbitrary caller-supplied text. Keep live reads capped. */
+export function readOriginalAntigravityMessage(file: string, idx: number, role: "user_message" | "text"): string | null {
+  return withLog(file, (db) => {
+    const row = db.prepare(
+      "SELECT step_payload AS payload FROM steps WHERE idx = ? AND step_type = ? AND length(step_payload) <= 1048576",
+    ).get<StepRow>(idx, role === "user_message" ? 14 : 15);
+    if (!(row?.payload instanceof Uint8Array)) return null;
+    const value = role === "user_message" ? sub(row.payload, 19, 2) : sub(row.payload, 20, 1);
+    return value && value.length <= MAX_PAYLOAD_BYTES ? new TextDecoder("utf-8", { fatal: true }).decode(value) : null;
+  }) ?? null;
+}
+
 /** The log's last step index, -1 for an empty log, `undefined` when unreadable. */
 export function antigravityLastStepIndex(file: string): number | undefined {
   return withLog(file, (db) => {
