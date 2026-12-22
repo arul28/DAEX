@@ -103,12 +103,19 @@
 /* The card's place in Choose your projects: above the list, one primary, the finish and waiting rows. */
 /* Single horizontal row: icon · tightly spaced text stack · Connect button on the right. */
 .ade-fr-projects .ade-fr-github {
-  margin-top: 18px;
-  padding: 12px 14px;
-  border-radius: 14px;
-  border: 1px solid var(--gate-rule);
-  background: color-mix(in srgb, var(--color-bg) 14%, transparent);
-  transition: border-color 220ms ease, box-shadow 220ms ease;
+  margin: 22px calc(-1 * var(--choose-pad)) 0;
+  padding: 14px var(--choose-pad);
+  gap: 14px;
+  border-top: 1px solid var(--gate-rule);
+  transition: background-color 220ms ease;
+}
+
+.ade-fr-projects .ade-fr-github .ade-fr-device-glyph {
+  width: 20px;
+  height: 20px;
+  border-radius: 0;
+  background: none;
+  color: var(--color-fg);
 }
 
 .ade-fr-projects .ade-fr-github .ade-fr-device-text {
@@ -125,10 +132,6 @@
   padding-left: 0;
 }
 
-.ade-fr-projects .ade-fr-github + .ade-fr-list {
-  margin-top: 12px;
-}
-
 /* The description wraps; the title stays one line. */
 .ade-fr-github .ade-fr-device-sub.ade-fr-github-sub {
   white-space: normal;
@@ -136,15 +139,14 @@
 }
 
 .ade-fr-projects .ade-fr-github.ade-fr-github--loading {
-  min-height: 72px;
-  background: color-mix(in srgb, var(--color-bg) 8%, transparent);
+  min-height: 64px;
 }
 
 /* Connected: one quiet line, no nag. */
 .ade-fr-projects .ade-fr-github.ade-fr-github--done {
-  gap: 7px;
-  padding: 8px 12px;
-  font-size: 12px;
+  gap: 9px;
+  padding-block: 11px;
+  font-size: 12.5px;
   color: var(--gate-text-2);
 }
 
@@ -160,8 +162,7 @@
 
 /* "Open from GitHub" before GitHub is connected draws the eye here once. */
 .ade-fr-projects .ade-fr-github[data-cue="true"] {
-  border-color: color-mix(in srgb, var(--gate-accent-text) 70%, transparent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--gate-violet) 22%, transparent);
+  background-color: color-mix(in srgb, var(--gate-violet) 16%, transparent);
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -171,8 +172,7 @@
 }
 
 @keyframes ade-fr-github-cue {
-  0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--gate-violet) 22%, transparent); }
-  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--gate-violet) 10%, transparent); }
+  50% { background-color: color-mix(in srgb, var(--gate-violet) 34%, transparent); }
 }
 
 /* The quiet Connect (another button on the card is the primary). */
@@ -217,14 +217,13 @@
 }
 
 .ade-fr-github-cue {
-  align-self: center;
-  margin-left: auto;
-  padding: 0 14px;
+  order: 1;
+  flex: 1 0 100%;
+  padding: 0 10px 5px;
   font-size: 11.5px;
   color: var(--gate-accent-text);
 }
 
 @media (max-width: 560px) {
   .ade-fr-github-waiting { align-items: flex-start; }
-  .ade-fr-github-cue { margin-left: 0; padding: 0 10px 8px; }
 }

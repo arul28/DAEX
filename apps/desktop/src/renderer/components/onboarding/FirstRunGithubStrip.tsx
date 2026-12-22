@@ -228,12 +228,12 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
   const installing = account.phase.kind === "waiting" && account.phase.connectMode === "install_and_auth";
   const pickReposOnly = !appOnly && github.signedUpWithGithub;
   const title = appOnly
-    ? `Unlock free ${BRAND.CLOUD_NAME} & mobile access`
+    ? `${BRAND.CLOUD_NAME} and iPhone access`
     : pickReposOnly
       ? "Pick your repositories"
       : "Connect GitHub";
   const sub = appOnly
-    ? "Your local GitHub is ready. Connect once for free cloud computers, free models, and iPhone access."
+    ? "Connect once for free cloud computers and free models."
     : pickReposOnly
       ? `Signed in with GitHub. Choose which repos ${BRAND.NAME} can access.`
       : `Access your repos and free ${BRAND.CLOUD_NAME} computers.`;

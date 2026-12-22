@@ -324,6 +324,15 @@ const useFavoritesStore = create<FavoritesState>((set, get) => {
   };
 });
 
+/** Recheck at apply time. An import may add stars, never toggle existing ones off. */
+export function addModelFavorites(ids: string[]): void {
+  const next = [...new Set(ids)].filter(id => !useFavoritesStore.getState().favorites.includes(id));
+  if (next.length + useFavoritesStore.getState().favorites.length > ACCOUNT_MODEL_FAVORITES_MAX) {
+    throw new Error("Too many favorite models.");
+  }
+  for (const id of next) useFavoritesStore.getState().toggleFavorite(id);
+}
+
 export function useModelFavorites(): {
   favorites: string[];
   toggleFavorite: (modelId: string) => void;

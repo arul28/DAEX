@@ -831,25 +831,18 @@ html[data-motion="reduced"] .ade-gate *::after {
   .ade-glass-invite + .ade-glass-legal { margin-top: 6px; padding-top: 12px; }
 }
 
-/* ── Choose your projects: account pill and the GitHub row on top ── */
+/* ── Choose your projects: the account and the GitHub row on top ── */
 
 /* Who is signed in, at the header's right. */
 .ade-fr-account {
-  margin-left: auto;
   flex: 0 0 auto;
   min-width: 0;
-  max-width: 280px;
+  max-width: 220px;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: 30px;
-  padding: 0 9px 0 4px;
-  border-radius: 999px;
-  border: 1px solid var(--gate-glass-edge);
-  background: var(--gate-chip-fill);
-  font-size: 12px;
-  color: var(--color-fg);
-  align-self: flex-start;
+  gap: 9px;
+  font-size: 12.5px;
+  color: var(--gate-text-2);
 }
 
 .ade-fr-account-avatar {
@@ -857,11 +850,11 @@ html[data-motion="reduced"] .ade-gate *::after {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   border-radius: 50%;
   overflow: hidden;
-  background: color-mix(in srgb, var(--gate-violet) 30%, transparent);
+  background: var(--gate-chip-hover);
   color: var(--color-fg);
   font-size: 10px;
   font-weight: 600;
@@ -878,11 +871,6 @@ html[data-motion="reduced"] .ade-gate *::after {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-
-.ade-fr-account-check {
-  flex: 0 0 auto;
-  color: var(--color-success, #22c55e);
 }
 
 @media (max-width: 560px) {

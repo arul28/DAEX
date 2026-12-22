@@ -1732,6 +1732,42 @@ describe("calls from another machine's agents", () => {
     desktop.handler.dispose();
   });
 
+  it("routes history writes only from this desktop, even if a paired client claims its name", async () => {
+    for (const [peerDeviceId, chatSessionId] of [[null, null], ["device-a", null], [null, "agent-1"]] as const) {
+      const target = makeTarget({
+        peerDeviceId,
+        initialize: { clientName: DESKTOP_CLIENT_NAMES.local, identity: { role: "cto", chatSessionId } },
+      });
+      const save = vi.fn(async () => ({ copied: 0, existing: 0 }));
+      target.runtime.agentChatService.importT3History = save;
+      const fork = vi.fn(async () => ({ kind: "shortened", kept: 1, total: 2 }));
+      target.runtime.agentChatService.forkT3History = fork;
+      try {
+        await target.init;
+        const attempt = target.handler({
+          jsonrpc: "2.0", id: 1, method: "desktop.importT3History",
+          params: { projectId: target.project.projectId, histories: [] },
+        });
+        if (peerDeviceId || chatSessionId) {
+          await expect(attempt).rejects.toThrow(/local desktop/);
+          expect(save).not.toHaveBeenCalled();
+        } else {
+          await expect(attempt).resolves.toEqual({ copied: 0, existing: 0 });
+        }
+        const continuing = target.handler({
+          jsonrpc: "2.0", id: 2, method: "desktop.forkT3History",
+          params: { projectId: target.project.projectId, fork: { sourceId: "test" } },
+        });
+        if (peerDeviceId || chatSessionId) {
+          await expect(continuing).rejects.toThrow(/local desktop/);
+          expect(fork).not.toHaveBeenCalled();
+        } else {
+          await expect(continuing).resolves.toEqual({ kind: "shortened", kept: 1, total: 2 });
+        }
+      } finally { target.handler.dispose(); }
+    }
+  });
+
   it("maps only the paired caller's own wait to its remote chat identity", async () => {
     const remote = makeTarget({ peerDeviceId: "device-a" });
     const armWait = vi.fn(async (args: Record<string, unknown>) => ({ id: "wait", ...args }));

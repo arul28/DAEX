@@ -6740,6 +6740,7 @@ const adeBridge = {
       reason: "completed" | "dismissed",
     ): Promise<AppWelcomeVideoState> =>
       ipcRenderer.invoke(IPC.appMarkWelcomeVideoSeen, { reason }),
+    t3Import: (request: import("../shared/t3Import").T3Request) => ipcRenderer.invoke(IPC.appT3Import, request),
     discoverOnboardingProjects: bindInvoke<OnboardingProjectDiscovery>(IPC.appDiscoverOnboardingProjects),
     addOnboardingProjects: async (rootPaths: string[]): Promise<RecentProjectSummary[]> =>
       ipcRenderer.invoke(IPC.appAddOnboardingProjects, { rootPaths }),

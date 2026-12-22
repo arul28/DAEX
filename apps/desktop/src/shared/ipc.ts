@@ -51,6 +51,7 @@ export const IPC = {
   appStartupStep: "ade.app.startupStep",
   appGetWelcomeVideoState: "ade.app.getWelcomeVideoState",
   appMarkWelcomeVideoSeen: "ade.app.markWelcomeVideoSeen",
+  appT3Import: "ade.app.t3Import",
   appDiscoverOnboardingProjects: "ade.app.discoverOnboardingProjects",
   appAddOnboardingProjects: "ade.app.addOnboardingProjects",
   appListOnboardingProjectChats: "ade.app.listOnboardingProjectChats",

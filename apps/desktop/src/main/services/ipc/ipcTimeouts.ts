@@ -639,6 +639,13 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return 75_000;
     case IPC.appListOnboardingProjectChats:
       return 40_000;
+    // The database read is bounded at 30 s and a new chat's copy at 60 s. The
+    // preferences file waits on a native dialog, like the choosers below.
+    case IPC.appT3Import: {
+      const action = (args[0] as { action?: unknown } | undefined)?.action;
+      if (action === "savePreferences" || action === "pickPreferences") return 10 * 60_000;
+      return action === "fork" ? 75_000 : 40_000;
+    }
     case IPC.archiveRestore:
       return localRuntimeActionIpcTimeoutMs("archive", "restore");
     case IPC.archiveDelete:

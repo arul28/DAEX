@@ -128,9 +128,13 @@ describe("externalSessionsService", () => {
     const insideCodexId = "33333333-3333-4333-8333-333333333333";
     const outsideCodexId = "44444444-4444-4444-8444-444444444444";
     const missingCodexId = "55555555-5555-4555-8555-555555555555";
-    writeJsonl(path.join(homeDir, ".claude", "projects", claudeProjectSlugForCwd(laneCwd), `${insideClaudeId}.jsonl`), [
-      { type: "message", sessionId: insideClaudeId, cwd: laneCwd, message: { role: "user", content: "inside" } },
+    const insideClaudePath = path.join(homeDir, ".claude", "projects", claudeProjectSlugForCwd(laneCwd), `${insideClaudeId}.jsonl`);
+    writeJsonl(insideClaudePath, [
+      { type: "message", sessionId: insideClaudeId, cwd: laneCwd, timestamp: "2025-11-01T09:00:00.000Z", message: { role: "user", content: "inside" } },
+      { type: "message", sessionId: insideClaudeId, cwd: laneCwd, timestamp: "2025-11-01T10:30:00.000Z", message: { role: "assistant", content: "done" } },
     ]);
+    const historicalMtime = new Date("2025-11-01T10:30:00.000Z");
+    fs.utimesSync(insideClaudePath, historicalMtime, historicalMtime);
     writeJsonl(path.join(homeDir, ".claude", "projects", claudeProjectSlugForCwd(outsideCwd), `${outsideClaudeId}.jsonl`), [
       { type: "message", sessionId: outsideClaudeId, cwd: outsideCwd, message: { role: "user", content: "outside" } },
     ]);
@@ -238,6 +242,8 @@ describe("externalSessionsService", () => {
       laneId: "lane-1",
       cwd: laneCwd,
       fork: false,
+      sourceCreatedAt: Date.parse("2025-11-01T09:00:00.000Z"),
+      sourceLastActivityAt: Date.parse("2025-11-01T10:30:00.000Z"),
     }));
   });
 

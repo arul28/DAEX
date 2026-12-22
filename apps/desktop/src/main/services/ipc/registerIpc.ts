@@ -1156,7 +1156,9 @@ import {
 } from "../builtInBrowser/loginImport";
 import { ipcHandlerTimeoutMs, PROJECT_ACCOUNT_LIST_TIMEOUT_MS, readRuntimeActionRequest } from "./ipcTimeouts";
 import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, reorderRecentProjects, setRecentProjectPinned, recentProjectKey, addRecentProjectsWithoutEviction } from "../state/globalState";
-import { discoverOnboardingProjects, listOnboardingProjectChats } from "../onboarding/onboardingDiscoveryClient";
+import { createT3Import } from "../onboarding/t3Import";
+import type { T3Request, T3ForkResult } from "../../../shared/t3Import";
+import { discoverOnboardingProjects, listOnboardingProjectChats, readT3InChild } from "../onboarding/onboardingDiscoveryClient";
 import { resolveOnboardingFolder } from "../onboarding/onboardingProjectDiscovery";
 import type { RecentProject } from "../state/globalState";
 import type { createKeybindingsService } from "../keybindings/keybindingsService";
@@ -5062,9 +5064,7 @@ export function registerIpc({
     },
   );
 
-  handle(
-    IPC.appAddOnboardingProjects,
-    async (_event, arg: { rootPaths?: unknown } = {}): Promise<RecentProjectSummary[]> => {
+  const addOnboardingProjects = async (arg: { rootPaths?: unknown } = {}): Promise<RecentProjectSummary[]> => {
       const roots = (Array.isArray(arg?.rootPaths) ? arg.rootPaths : [])
         .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
         .map((value) => path.resolve(value.trim()))
@@ -5088,8 +5088,51 @@ export function registerIpc({
         clearRecentProjectSummaryCache();
       }
       return listRecentProjectSummaries({ force: true });
+  };
+  handle(IPC.appAddOnboardingProjects, (_event, arg) => addOnboardingProjects(arg));
+  const t3Import = createT3Import({
+    warn: (event, details) => getCtx().logger.warn(event, details),
+    knownRoots: localRecentRoots,
+    read: readT3InChild,
+    add: async (roots) => {
+      for (let i = 0; i < roots.length; i += 40) await addOnboardingProjects({ rootPaths: roots.slice(i, i + 40) });
     },
-  );
+    save: async (root, histories) => {
+      if (localRuntimeConnectionPool) {
+        return localRuntimeConnectionPool.callSyncForRoot<{ copied: number; existing: number }>(
+          root, "desktop.importT3History", { histories }, { timeoutMs: 60_000 },
+        );
+      }
+      const chat = getProjectContext?.(root)?.agentChatService;
+      if (!chat) throw new Error("Project unavailable");
+      return chat.importT3History(histories);
+    },
+  });
+  handle(IPC.appT3Import, async (event, request: T3Request) => {
+    if (request.action !== "fork") return t3Import(event.sender.id, request, async save => {
+      const parent = BrowserWindow.fromWebContents(event.sender);
+      if (!parent) throw new Error("Window unavailable.");
+      const filters = [{ name: "T3 Code preferences", extensions: ["json"] }];
+      if (save) {
+        const result = await dialog.showSaveDialog(parent, { filters, defaultPath: "t3-preferences.json" });
+        return result.canceled ? undefined : result.filePath;
+      }
+      const result = await dialog.showOpenDialog(parent, { filters, properties: ["openFile"] });
+      return result.canceled ? undefined : result.filePaths[0];
+    });
+    // Pin the new chat to the local project that displayed the copy, even
+    // when the foreground project changed while the person was composing.
+    const { root, fork } = request;
+    if (!localRecentRoots().includes(root)) throw new Error("Reopen the local project to continue.");
+    if (localRuntimeConnectionPool) {
+      return localRuntimeConnectionPool.callSyncForRoot<T3ForkResult>(
+        root, "desktop.forkT3History", { fork }, { timeoutMs: 60_000 },
+      );
+    }
+    const chat = getProjectContext?.(root)?.agentChatService;
+    if (!chat) throw new Error("Project unavailable");
+    return chat.forkT3History(fork);
+  });
 
   handle(
     IPC.projectFindForRepo,
