@@ -1089,7 +1089,7 @@ answered. Details: [command budgets](remote-commands.md#command-budgets).
 
 `work.listExternalSessions`, `work.getExternalSessionDetail` (120-event pages)
 and `work.importExternalSession` (queueable; `target: "cli"` or `"chat"`) are
-viewer-allowed. The runtime does discovery, validation and resume on the host;
+viewer-allowed; the phone and DAEX Web use them. The runtime does discovery, validation and resume on the host;
 the controller never reads provider files. The phone reaches only the one sync
 host on the shared port, so mobile testing needs the feature on that host. See
 [External Session Import](../terminals-and-sessions/external-session-import.md).

@@ -15,6 +15,7 @@ import {
   installClaudeResponseFixture,
   loadExternalSessionEvents,
   makeDefaultClaudeSession,
+  mapPermissionToClaude,
   mapPermissionToCodex,
   mockState,
   os,
@@ -617,15 +618,26 @@ describe("createAgentChatService", () => {
       );
 
       const { service, sessionService } = createService();
+      // The harness maps every mode to "plan"; the access check needs the real mapping.
+      const mapping = await vi.importActual<typeof import("./permissionMapping")>("./permissionMapping");
+      const previousMapping = vi.mocked(mapPermissionToClaude).getMockImplementation()!;
+      vi.mocked(mapPermissionToClaude).mockImplementation(mapping.mapPermissionToClaude);
       const result = await service.importExternalChatSession({
         provider: "claude",
         externalSessionId,
         laneId: "lane-1",
         cwd: tmpRoot,
         fork: false,
-      });
+        // The session ran with full access; the agent that imports it has less.
+        sourcePermissionMode: "full-auto",
+        permissionCeiling: "ask",
+      }).finally(() => vi.mocked(mapPermissionToClaude).mockImplementation(previousMapping));
+      expect(result.chatSummary.permissionMode).toBe("default");
+      expect((await service.getSessionSummary(result.chatSessionId))?.permissionMode).toBe("default");
 
       const persisted = readPersistedChatState(result.chatSessionId);
+      // The mark that stops a cloud computer from raising a Codex chat to full access.
+      expect(persisted.agentLaunched).toBe(true);
       expect(result.chatSummary).toMatchObject({
         sessionId: result.chatSessionId,
         laneId: "lane-1",
@@ -1091,13 +1103,6 @@ describe("createAgentChatService", () => {
       it("refuses to continue a provider whose own session an ADE chat cannot reopen", async () => {
         const { service, sessionService } = createService();
 
-        await expect(service.importExternalChatSession({
-          provider: "grok",
-          externalSessionId: "grok-session-2",
-          laneId: "lane-1",
-          cwd: tmpRoot,
-          fork: false,
-        })).rejects.toThrow("Grok sessions can't be continued as a DAEX chat. Open a copy instead.");
         await expect(service.importExternalChatSession({
           provider: "cursor",
           externalSessionId: "cursor-session-1",

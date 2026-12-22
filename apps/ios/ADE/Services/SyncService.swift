@@ -18926,13 +18926,24 @@ final class SyncService: ObservableObject {
     return try await sendDecodableCommand(action: "work.resumeCliSession", args: args, as: StartCliSessionResult.self)
   }
 
+  #if DEBUG
+  private var previewExternalSessions: [ExternalSessionSummary]?
+
+  /// Fixture screens: the sessions of a connected host, with no machine behind it.
+  func seedPreviewExternalSessions(_ sessions: [ExternalSessionSummary]) {
+    previewExternalSessions = sessions
+    connectionState = .connected
+  }
+  #endif
+
   func listExternalSessions(
     providers: [String]? = nil,
     laneId: String? = nil,
     cwd: String? = nil,
     scope: String = "project",
     limit: Int? = nil,
-    sessionId: String? = nil
+    sessionId: String? = nil,
+    ranInTerminal: Bool = false
   ) async throws -> [ExternalSessionSummary] {
     var args: [String: Any] = ["scope": scope]
     if let providers, !providers.isEmpty {
@@ -18950,9 +18961,18 @@ final class SyncService: ObservableObject {
     if let sessionId, !sessionId.isEmpty {
       args["sessionId"] = sessionId
     }
+    if ranInTerminal { args["ranInTerminal"] = true }
+    #if DEBUG
+    if let previewExternalSessions {
+      return previewExternalSessions.filter { row in
+        (providers?.contains(row.provider) ?? true) && (!ranInTerminal || row.ranInTerminal != nil)
+      }
+    }
+    #endif
     let result = try await sendDecodableCommand(
       action: "work.listExternalSessions",
       args: args,
+      queueWhenOffline: false,
       as: ExternalSessionListResult.self
     )
     return result.sessions
@@ -18983,6 +19003,7 @@ final class SyncService: ObservableObject {
     return try await sendDecodableCommand(
       action: "work.getExternalSessionDetail",
       args: args,
+      queueWhenOffline: false,
       as: ExternalSessionDetail.self
     )
   }

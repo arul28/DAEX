@@ -12,7 +12,8 @@ import { discoverClaudeSessions } from "./discoverClaude";
 import { discoverCodexSessions } from "./discoverCodex";
 import { loadWholeExternalSessionHistory } from "./events";
 import { discoverDroidSessions, droidProjectSlugForCwd } from "./discoverDroid";
-import { claudeProjectSlugForCwd } from "./discoveryUtils";
+import { discoverOpenCodeSessions } from "./discoverOpenCode";
+import { claudeProjectSlugForCwd, closeExternalSessionDb, openExternalSessionDb } from "./discoveryUtils";
 
 type DatabaseSyncConstructor = new (dbPath: string) => DatabaseSyncType;
 const require = createRequire(import.meta.url);
@@ -476,6 +477,23 @@ describe("external session provider discovery", () => {
     expect(gap.partial).toBe("missing");
     expect(gap.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : event.type === "system_notice" ? ["notice"] : [])))
       .toEqual(["notice", "before", "notice", "after"]);
+
+    // A rewind left a branch longer than one read window, so no window holds both its start and its end.
+    const link = (uuid: string, parentUuid: string | null, padding = "") => JSON.stringify({
+      type: "user", uuid, parentUuid, sessionId, timestamp: "2026-06-01T00:00:00.000Z", message: { role: "user", content: `turn ${uuid}` }, padding,
+    });
+    const branch = (name: string) => Array.from({ length: 5 }, (_, index) => (
+      link(`${name}-${index}`, index ? `${name}-${index - 1}` : "first", "z".repeat(4 * 1024 * 1024))
+    ));
+    fs.writeFileSync(claudeLog, `${[link("first", null), ...branch("left"), ...branch("live")].join("\n")}\n`);
+    const rewound = await loadWholeExternalSessionHistory({
+      provider: "claude",
+      sessionId,
+      chatSessionId: "chat-1",
+      record: { provider: "claude", id: sessionId, cwd: root, title: null, preview: null, messages: null, createdAt: null, updatedAt: null, messageCount: null, sourcePath: claudeLog },
+    });
+    expect(rewound.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : [])))
+      .toEqual(["turn first", "turn live-0", "turn live-1", "turn live-2", "turn live-3", "turn live-4"]);
   });
 
   it("scopes Droid session directories before the recent-session cut", async () => {
@@ -506,6 +524,113 @@ describe("external session provider discovery", () => {
     const sessions = await discoverDroidSessions({ homeDir, scopeRoots: [cwd], limit: 1 });
 
     expect(sessions.map((session) => session.id)).toEqual([inProjectId]);
+  });
+
+  it("hides Claude SDK chats whose first record holds a large image and fills CLI launch effort and permissionMode", async () => {
+    const homeDir = path.join(root, "home");
+    const cwd = path.join(root, "claude-sdk-image-repo");
+    fs.mkdirSync(cwd, { recursive: true });
+    const projectDir = path.join(homeDir, ".claude", "projects", claudeProjectSlugForCwd(cwd));
+    const sdkId = "aaaa1111-1111-4111-8111-111111111111";
+    const cliId = "bbbb2222-2222-4222-8222-222222222222";
+    // Record 1 > 600 KiB pushes `"entrypoint":"sdk-ts"` past the initial window.
+    writeJsonl(path.join(projectDir, `${sdkId}.jsonl`), [
+      {
+        type: "user",
+        sessionId: sdkId,
+        cwd,
+        timestamp: "2026-07-06T10:00:00.000Z",
+        message: { role: "user", content: [{ type: "image", data: "A".repeat(650 * 1024) }, { type: "text", text: "sdk image prompt" }] },
+        entrypoint: "sdk-ts",
+      },
+      { type: "assistant", sessionId: sdkId, cwd, entrypoint: "sdk-ts", message: { role: "assistant", model: "claude-sonnet-4-6", content: "ok" } },
+    ]);
+    writeJsonl(path.join(projectDir, `${cliId}.jsonl`), [
+      { type: "permission-mode", sessionId: cliId, permissionMode: "acceptEdits" },
+      { type: "user", sessionId: cliId, cwd, entrypoint: "cli", timestamp: "2026-07-06T10:05:00.000Z", message: { role: "user", content: "real cli prompt" } },
+      { type: "assistant", sessionId: cliId, cwd, entrypoint: "cli", effort: "high", message: { role: "assistant", model: "claude-opus-4-6", content: "done" } },
+      { type: "assistant", sessionId: cliId, cwd, entrypoint: "cli", isSidechain: true, effort: "low", message: { role: "assistant", model: "claude-haiku-4-5", content: "sidechain" } },
+      { type: "permission-mode", sessionId: cliId, permissionMode: "auto" },
+      { type: "permission-mode", sessionId: cliId, isMeta: true, permissionMode: "plan" },
+    ]);
+
+    const sessions = await discoverClaudeSessions({ homeDir, scopeRoots: [cwd], limit: 10 });
+
+    expect(sessions.map((session) => session.id)).toEqual([cliId]);
+    expect(sessions[0]?.launch).toEqual({
+      model: "claude-opus-4-6",
+      reasoningEffort: "high",
+      permissionMode: "auto",
+    });
+  });
+
+  it("opens WAL SQLite DBs without creating sidecars and merges OpenCode v1+v2 while hiding DAEX chats", async () => {
+    // 1) WAL DB with no sidecars stays sidecar-free; live non-empty WAL still shows newest rows.
+    const cleanDbPath = path.join(root, "clean-wal.db");
+    {
+      const writer = new DatabaseSync(cleanDbPath);
+      writer.exec("PRAGMA journal_mode = WAL; CREATE TABLE items(v INT); INSERT INTO items VALUES (1);");
+      writer.close();
+    }
+    for (const suffix of ["-wal", "-shm"]) fs.rmSync(`${cleanDbPath}${suffix}`, { force: true });
+    const cleanRead = openExternalSessionDb(cleanDbPath);
+    try {
+      expect(cleanRead?.prepare("SELECT v FROM items").all()).toEqual([{ v: 1 }]);
+    } finally {
+      closeExternalSessionDb(cleanRead);
+    }
+    expect(fs.existsSync(`${cleanDbPath}-wal`)).toBe(false);
+    expect(fs.existsSync(`${cleanDbPath}-shm`)).toBe(false);
+
+    const liveDbPath = path.join(root, "live-wal.db");
+    const liveWriter = new DatabaseSync(liveDbPath);
+    try {
+      liveWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE items(v INT); INSERT INTO items VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);");
+      const liveRead = openExternalSessionDb(liveDbPath);
+      try {
+        // The log was empty when the reader opened; the program still has the store open and writes on.
+        liveWriter.exec("INSERT INTO items VALUES (2)");
+        expect(liveRead?.prepare("SELECT v FROM items ORDER BY v").all()).toEqual([{ v: 1 }, { v: 2 }]);
+      } finally {
+        closeExternalSessionDb(liveRead);
+      }
+    } finally {
+      liveWriter.close();
+    }
+
+    // 2) OpenCode dual-schema store merges v1 + v2 (newer copy wins), hides adeSurface="chat" from browse, and fills preview.
+    const homeDir = path.join(root, "oc-home");
+    const cwd = path.join(root, "oc-repo");
+    fs.mkdirSync(cwd, { recursive: true });
+    const ocDbPath = path.join(homeDir, ".local", "share", "opencode", "opencode.db");
+    fs.mkdirSync(path.dirname(ocDbPath), { recursive: true });
+    const ocDb = new DatabaseSync(ocDbPath);
+    try {
+      ocDb.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, metadata TEXT, time_created INT, time_updated INT, time_archived INT);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INT, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, metadata TEXT, time_created INT, time_updated INT, time_archived INT);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INT, time_created INT, data TEXT);
+        INSERT INTO session_v2 VALUES ('ses_chat', NULL, '${cwd.replace(/'/g, "''")}', 'DAEX chat', '{"adeSurface":"chat"}', 1000, 9000, NULL);
+        INSERT INTO session_message VALUES ('m_c1', 'ses_chat', 'user', 1, 1000, '{"text":"daex chat prompt"}');
+        INSERT INTO session_v2 VALUES ('ses_v2', NULL, '${cwd.replace(/'/g, "''")}', 'V2 title', NULL, 1000, 3000, NULL);
+        INSERT INTO session_message VALUES ('m_2', 'ses_v2', 'user', 1, 1000, '{"text":"hello from v2"}');
+        INSERT INTO session VALUES ('ses_v1_only', NULL, '${cwd.replace(/'/g, "''")}', 'V1 only title', NULL, 2000, 5000, NULL);
+        INSERT INTO message VALUES ('m_1', 'ses_v1_only', 2000, '{"role":"user"}');
+        INSERT INTO part VALUES ('p_1', 'm_1', 'ses_v1_only', '{"type":"text","text":"hello from v1"}');
+      `);
+    } finally {
+      ocDb.close();
+    }
+
+    const browse = await discoverOpenCodeSessions({ homeDir, env: { HOME: homeDir }, scopeRoots: [cwd], limit: 10 });
+    expect(browse.map((row) => ({ id: row.id, preview: row.preview, count: row.messageCount }))).toEqual([
+      { id: "ses_v1_only", preview: "hello from v1", count: 1 },
+      { id: "ses_v2", preview: "hello from v2", count: 1 },
+    ]);
+    const exact = await discoverOpenCodeSessions({ homeDir, env: { HOME: homeDir }, sessionId: "ses_chat", includeAdeOwned: true, limit: 1 });
+    expect(exact.map((row) => row.id)).toEqual(["ses_chat"]);
   });
 
 });

@@ -2191,8 +2191,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description:
         "List provider-native CLI sessions found outside DAEX. With `recover: true`, list instead the Claude, Codex and "
         + "Antigravity sessions DAEX started in this project that no chat holds any more; with `parentSessionId` and one "
-        + "provider, list the subagents of that session. Reads only, so it is also the dry run of a recovery import.",
-      input: "object { providers?, laneId?, cwd?, scope?: \"project\" | \"all\", limit?, sessionId?, recover?: boolean, parentSessionId? }",
+        + "provider, list the subagents of that session. Reads only, so it is also the dry run of a recovery import. "
+        + "With `ranInTerminal: true`, `sessionId` names a plain DAEX shell and the list has only the sessions a person ran in it by hand.",
+      input: "object { providers?, laneId?, cwd?, scope?: \"project\" | \"all\", limit?, sessionId?, recover?: boolean, parentSessionId?, ranInTerminal?: boolean }",
       example: "daex actions run external-sessions.list --input-json '{\"scope\":\"project\",\"limit\":20}' --text",
     },
     import: {
