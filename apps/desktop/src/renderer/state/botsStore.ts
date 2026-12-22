@@ -275,6 +275,14 @@ export function botsSnapshot(): Snapshot {
   return snapshot;
 }
 
+/** The scout behind each scout's own chat, by chat id: read first when the scouts have not been. */
+export async function scoutsByChatId(): Promise<ReadonlyMap<string, BotId>> {
+  if (snapshot.load === "idle" || snapshot.load === "loading") await refreshBots();
+  return new Map([...snapshot.byId.values()].flatMap((bot) => (
+    bot.status?.sessionId ? [[bot.status.sessionId, bot.id] as const] : []
+  )));
+}
+
 function formatScoutsLivingOnDeviceWarning(state: Snapshot, deviceId: string | null | undefined): string | null {
   const id = deviceId?.trim();
   if (!id) return null;

@@ -51,7 +51,7 @@ import { isSavedTerminalSession, savedTerminalSession } from "./cloudSavedTermin
 import { subscribeAccountStatus } from "../lib/account";
 import { BRAND } from "../../shared/brand";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
-import { botsSnapshot, refreshBots } from "./botsStore";
+import { scoutsByChatId } from "./botsStore";
 
 /** Computers a reach found off the account (contract C2 `not_in_account`): gone, whatever the lists say. */
 const goneMachineKeys = new Set<string>();
@@ -431,11 +431,8 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // A CTO or scout whose home is a DAEX Cloud computer has its chat saved with
     // the others, and a saved row does not say whose it is; its scout does. It
     // is read on the scout's own page, so it lists nowhere here.
-    if (list.chats.length && (botsSnapshot().load === "idle" || botsSnapshot().load === "loading")) {
-      await refreshBots();
-      if (!context.isActive()) return;
-    }
-    const scoutChatIds = new Set([...botsSnapshot().byId.values()].map((bot) => bot.status?.sessionId ?? null));
+    const scoutChats = list.chats.length || hydratedSavedChatRows.size ? await scoutsByChatId() : new Map<string, string>();
+    if (!context.isActive()) return;
     const store = rootAppStoreApi.getState();
     // Live here: connected, and its rows not dimmed. A connection can stay up
     // after its computer stopped answering (ADE Web's relay holds it), and the
@@ -452,7 +449,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       (context.projectKey
         ? (!row.projectKey || sameRepositoryNow(row.projectKey, context.projectKey))
         : (context.projectId != null && row.projectId === context.projectId))
-      && !scoutChatIds.has(row.chatId)
+      && !scoutChats.has(row.chatId)
       && !deletedAfter(startTick, row.laneId, row.chatId),
     );
     for (const row of routeSavedChatsToLaneComputers(projectChats)) {
@@ -844,7 +841,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       });
     }
     for (const [hydratedKey, entry] of hydratedSavedChatRows) {
-      if (entry.accountGeneration !== hydratedAccountGeneration || deletedAfter(startTick, entry.row.laneId, entry.row.chatId)) {
+      if (entry.accountGeneration !== hydratedAccountGeneration || scoutChats.has(entry.row.chatId) || deletedAfter(startTick, entry.row.laneId, entry.row.chatId)) {
         hydratedSavedChatRows.delete(hydratedKey);
         continue;
       }
