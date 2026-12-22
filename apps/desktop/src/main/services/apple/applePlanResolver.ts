@@ -554,6 +554,22 @@ function appDisplayName(app: MobilePlanFacts["app"]): string {
   return base && base !== "." ? base : "your app";
 }
 
+const SHARED_FOLDER_NAME = /^(?:ios|iphone|apple|app|apps|client|mobile|native|packages|projects|src|xcode)$/i;
+
+/**
+ * The app a card's title names: its folder, with its parents while that name
+ * could be another app's too (`customer/ios`, not `ios`), up to the lane's root
+ * (null for a folder outside the lane).
+ */
+function appTitleName(appRoot: string, laneRoot: string | null): string | undefined {
+  const parts: string[] = [];
+  for (let dir = appRoot; dir !== laneRoot && dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    parts.unshift(path.basename(dir));
+    if (!SHARED_FOLDER_NAME.test(parts[0]!)) break;
+  }
+  return parts.join("/") || undefined;
+}
+
 function pathFlags(appPath: string | null | undefined): string[] {
   return appPath && appPath.trim() ? ["--path", appPath.trim()] : [];
 }
@@ -3340,13 +3356,14 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       now: now(),
     });
     // The agent chose this app (a --path, a --project-root or its shell's folder), not the repository's one app.
-    const agentChoseApp = Boolean(appFact.root) && (outside.root !== null
-      || (appFact.root !== effectiveRoot && Boolean(requestArgs.path || requestArgs.projectRoot || (cwd && cwd !== effectiveRoot))));
+    const agentChoseApp = appFact.stack !== "monorepo-multi-target" && (outside.root !== null
+      || Boolean(requestArgs.path || requestArgs.projectRoot || (cwd && cwd !== effectiveRoot)));
+    const appName = agentChoseApp && appFact.root ? appTitleName(appFact.root, outside.root ? null : effectiveRoot) : undefined;
 
     let resolved: TargetedMobilePlan = {
       ...(outside.root ? withOutsidePlanRoot(planResult, outside.root) : planResult),
       ...(outside.note ? { why: `${outside.note} ${planResult.why}`.trim() } : {}),
-      ...(agentChoseApp && appFact.stack !== "monorepo-multi-target" ? { appName: appDisplayName(appFact) } : {}),
+      ...(appName ? { appName } : {}),
       target: { machine: facts.host.machineName || os.hostname(), laneId, projectRoot: base, appRoot: appFact.root },
     };
 

@@ -516,7 +516,7 @@ struct WorkApplePlanCard: View {
 
   /// The brain's narrow question, else the phone's own shorter words.
   private var narrowQuestion: String? {
-    card.questionNarrow.map { WorkApplePlanWords.friendly($0) }.flatMap { $0.isEmpty ? nil : $0 }
+    card.questionNarrow.map { card.appName == nil ? WorkApplePlanWords.friendly($0) : $0 }.flatMap { $0.isEmpty ? nil : $0 }
       ?? WorkApplePlanWords.shortQuestion(question)
   }
 

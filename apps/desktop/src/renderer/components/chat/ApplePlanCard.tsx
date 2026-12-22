@@ -169,6 +169,8 @@ function optionsOf(card: ApplePlanCardMetadata, unnamed = "") {
 }
 
 function questionFor(card: ApplePlanCardMetadata) {
+  // An app's own name can hold a filtered word ("slot-machine"): never hide it.
+  if (card.appName) return card.question;
   // An older brain's simulator question, in the person's words.
   return card.question === "Where should I run the iPhone Simulator?"
     ? "Where should I open your app so you can try it?"

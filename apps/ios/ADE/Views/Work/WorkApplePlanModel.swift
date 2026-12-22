@@ -412,6 +412,8 @@ enum WorkApplePlanWords {
   }
 
   static func question(_ card: WorkApplePlanCardModel) -> String {
+    // An app's own name can hold a filtered word ("slot-machine"): never hide it.
+    if card.appName != nil { return card.question }
     // An older brain's simulator question, in the person's words.
     if card.question == "Where should I run the iPhone Simulator?" { return "Where should I open your app?" }
     return friendly(card.question, fallback: "Which option would you like to use?")
@@ -537,6 +539,12 @@ enum WorkApplePlanCardFixtures {
         opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "Runs on your MacBook.", "eta": "2–4 min"]),
         cloudIphone.merging(["id": "cloud-mac:test", "label": "\(Brand.cloudName) Mac", "subtitle": "Runs on a Mac in the cloud.", "eta": "3–5 min"]) { _, new in new },
       ]]
+    // A repository with several apps: the title names the one the agent chose.
+    case "named", "named-long":
+      let app = variant == "named" ? "admin-ios" : "customer-companion-ios-enterprise"
+      return Self.card("test").merging([
+        "appName": app, "question": "Where should I test the \(app) app?", "questionNarrow": "Where should I test \(app)?",
+      ]) { _, new in new }
     case "my-iphone":
       card = ["planId": "ap_mock_phone", "intent": "my-iphone", "question": "How do you want to test the app on your phone?", "options": [
         // The brain's own phone words (`onPhone`); the other rows are derived on the phone.

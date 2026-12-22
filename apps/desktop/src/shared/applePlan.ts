@@ -475,7 +475,7 @@ export type MobilePlan = {
   explainer?: string | null;
   /** The card's "Simulator: <model> · Change" line (see ApplePlanSimulatorModel). */
   simulatorModel?: ApplePlanSimulatorModel;
-  /** The app's folder name when the agent chose the app: the card says it, so the person sees which app they approve. */
+  /** The app's folder (`admin-ios`, `customer/ios`) when the agent chose the app: the card says it, so the person sees which app they approve. */
   appName?: string;
   /**
    * A ship plan's release readiness, line by line. While any line is not ok,

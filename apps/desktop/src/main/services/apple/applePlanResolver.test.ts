@@ -586,9 +586,11 @@ describe("applePlanResolver topologies & safety contracts", () => {
 
   it("gives a repository's several apps to the agent, never to the person, and the card names the app it chose", async () => {
     const root = makeTempDir("apple-plan-two-apps-");
-    for (const name of ["admin-ios", "ios"]) {
-      fs.mkdirSync(path.join(root, "apps", name), { recursive: true });
-      fs.writeFileSync(path.join(root, "apps", name, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+    // The same folder name twice: "ios" alone would not say which app the person approves.
+    const apps = ["apps/ios", "packages/ios"];
+    for (const app of apps) {
+      fs.mkdirSync(path.join(root, app), { recursive: true });
+      fs.writeFileSync(path.join(root, app, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
     }
     const db = await openFreshKvDb(path.join(root, "ade.db"), { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as Parameters<typeof openFreshKvDb>[1]);
     try {
@@ -609,13 +611,13 @@ describe("applePlanResolver topologies & safety contracts", () => {
       for (const intent of ["preview", "test", "my-iphone", "share", "ship"] as const) {
         const plan = await resolver.plan({ ...request, intent });
         expect(plan).toMatchObject({ mode: "block", chosen: null, block: { code: "several_apps" } });
-        expect(plan.options.map((option) => option.steps[0]?.argv)).toEqual(["apps/admin-ios", "apps/ios"].map((app) =>
+        expect(plan.options.map((option) => option.steps[0]?.argv)).toEqual(apps.map((app) =>
           ["daex", "apple", "plan", intent, "--lane", "lane", "--path", app, "--ask", "--text"]));
       }
       expect(asked).toEqual([]);
-      await resolver.plan({ ...request, intent: "preview", path: "apps/admin-ios" });
+      await resolver.plan({ ...request, intent: "preview", path: "packages/ios" });
       expect(asked).toHaveLength(1);
-      expect(asked[0]).toContain("admin-ios");
+      expect(asked[0]).toContain("packages/ios");
     } finally {
       db.close();
     }
