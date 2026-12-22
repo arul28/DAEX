@@ -18,7 +18,7 @@ actor FrameCapture {
     nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
     private var photocopier = Photocopier()
-    private var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
+    private var onFrame: ((CVPixelBuffer, CMTime, UInt32?) -> Void)?
     private var frameCount: UInt64 = 0
     private(set) var capturedWidth: Int = 0
     // ADE patch (foldables): the screen CoreDevice reports active. Nil keeps
@@ -64,12 +64,19 @@ actor FrameCapture {
     private var callbackUUIDs: [ObjectIdentifier: UUID] = [:]
     private var ioClient: NSObject?
 
-    func start(deviceUDID: String, onFrame: @escaping @Sendable (CVPixelBuffer, CMTime) -> Void) throws {
+    func start(deviceUDID: String, onFrame: @escaping @Sendable (CVPixelBuffer, CMTime, UInt32?) -> Void) throws {
         self.onFrame = onFrame
         let io = try deviceIO(deviceUDID)
         self.ioClient = io
         try wireUpFramebuffer()
         startIdleTimer()
+    }
+
+    /// Re-emit the live framebuffer immediately so a newly attached reader or
+    /// keyframe recovery does not wait up to `idleInterval` (200 ms) on a static screen.
+    func emitCurrentFrameNow() {
+        guard onFrame != nil else { return }
+        captureFrame(force: true)
     }
 
     private func deviceIO(_ deviceUDID: String) throws -> NSObject {
@@ -348,10 +355,23 @@ actor FrameCapture {
     /// ADE patch (foldables): follow the active panel. The Duo keeps both
     /// panels' surfaces alive, so the largest one is the inner display even
     /// while the phone is closed and the cover is the one showing.
+    /// Always emits: a screenshot may have pointed the capture here already.
     func setPreferredScreen(_ screenID: UInt32?) {
-        guard preferredScreenID != screenID else { return }
         preferredScreenID = screenID
         captureFrame(force: true)
+    }
+
+    /// ADE patch (foldables): one panel's framebuffer size, read without copying
+    /// a frame. Nil while that panel has no live surface.
+    func panelSize(screenID: UInt32) -> Dimensions? {
+        let surfSel = NSSelectorFromString("framebufferSurface")
+        for desc in descriptors where Self.screenID(of: desc) == screenID {
+            guard let surfObj = desc.perform(surfSel)?.takeUnretainedValue() else { continue }
+            let surf = unsafeBitCast(surfObj, to: IOSurface.self)
+            let size = Dimensions(width: IOSurfaceGetWidth(surf), height: IOSurfaceGetHeight(surf))
+            if size.width > 0, size.height > 0 { return size }
+        }
+        return nil
     }
 
     /// ADE patch (foldables): the SimScreen id behind a framebuffer descriptor,
@@ -485,8 +505,9 @@ actor FrameCapture {
         lastCaptureTime = .now
         frameCount += 1
         let timestamp = CMTime(value: CMTimeValue(frameCount), timescale: 60)
+        let frameScreenID = Self.screenID(of: desc)
         guard let copy = photocopier.copy(pb) else { return }
-        onFrame?(copy, timestamp)
+        onFrame?(copy, timestamp, frameScreenID)
     }
 
     func getScreenSize() -> (width: Int, height: Int)? {
