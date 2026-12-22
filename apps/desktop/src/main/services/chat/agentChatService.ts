@@ -73813,7 +73813,7 @@ export function createAgentChatService(args: {
         || managed.session.botId || managed.session.identityKey === "cto"
         || pendingTranscriptWrites.has(normalized) || failedTranscriptAppends.has(normalized)
         || fs.existsSync(file + ".gz") || sessionTranscriptPaths(managed).some((p) =>
-          p !== file && (fs.existsSync(p) || fs.existsSync(p + ".gz")))) {
+          !pathsEqual(p, file) && (fs.existsSync(p) || fs.existsSync(p + ".gz")))) {
         throw new AdeExpectedError("Repair needs one current, unarchived transcript in this lane.", "user");
       }
       if ((managed.rerunToken && managed.rerunToken !== token) || managed.session.status === "active"
@@ -73832,7 +73832,17 @@ export function createAgentChatService(args: {
         let generation = 0;
         const beforeReplace = () => {
           if (live) {
-            generation = bumpHistoryGeneration(live);
+            const previous = live.historyGeneration;
+            generation = normalizeHistoryGeneration(previous) + 1;
+            live.historyGeneration = generation;
+            try {
+              if (!persistChatState(live, { fsync: true })) {
+                throw new AdeExpectedError("Could not save the new history generation. Repair stopped.", "user");
+              }
+            } catch (error) {
+              live.historyGeneration = previous;
+              throw error;
+            }
             return;
           }
           const metadata = metadataPathFor(id);

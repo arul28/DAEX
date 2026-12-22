@@ -1,8 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AgentChatEventEnvelope } from "../../../shared/types";
-import { ANTIGRAVITY_TEXT_LIMIT, readOriginalAntigravityMessage } from "./acpHost/acpDialects/antigravitySessionLog";
+import { isAdeContinuityPrompt } from "../externalSessions/discoveryUtils";
+import { COMPACT_REPLAY_HEADER, CROSS_PROVIDER_REPLAY_HEADER, MISSED_TURNS_REPLAY_HEADER } from "./crossProviderReplayFork";
+import { importedUserText } from "../externalSessions/events/common";
+import { readOriginalAntigravityMessage } from "./acpHost/acpDialects/antigravitySessionLog";
 
 export type ImportedMessageRepair = {
   chatSessionId: string;
@@ -26,6 +30,23 @@ function parseEnvelope(line: string): AgentChatEventEnvelope {
 }
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+// A replay or continuity prompt can start with the entire prior conversation.
+// Cleaning across its launch directive would discard that conversation. Only
+// extend a visible replay, and clean its two parts independently.
+function restoredUserText(raw: string, imported: string): string {
+  if (isAdeContinuityPrompt(raw) || [COMPACT_REPLAY_HEADER, CROSS_PROVIDER_REPLAY_HEADER, MISSED_TURNS_REPLAY_HEADER]
+    .some((header) => raw.startsWith(header))) {
+    const boundary = raw.search(new RegExp(`\\n\\n\\[${PRODUCT_NAME_PATTERN} launch directive\\]`, "iu"));
+    if (boundary > 0) {
+      const replay = importedUserText(raw.slice(0, boundary));
+      if (replay.startsWith(imported)) {
+        return [replay, importedUserText(raw.slice(boundary))].filter(Boolean).join("\n\n");
+      }
+    }
+  }
+  return importedUserText(raw);
+}
 
 /**
  * Caller holds the transcript write lock. Preview and apply both derive the
@@ -52,38 +73,60 @@ export async function repairImportedMessages(
   const belongs = (row: AgentChatEventEnvelope) =>
     row.sessionId === chatSessionId && row.provenance?.targetKind === "external_import"
     && row.provenance.sourceSessionId === sourceSessionId && row.provenance.laneId === laneId;
+  // A reply can emit reasoning, text and several tool calls before its notice.
+  // Index only supported messages, scoped to this import, and flag duplicate steps.
+  const messages = new Map<number, number | null>();
+  const notices: number[] = [];
+  for (const [i, line] of lines.entries()) {
+    if (!line.includes('"agy:')) continue;
+    const row = parseEnvelope(line);
+    if (!belongs(row)) continue;
+    const key = row.provenance?.messageId ?? "";
+    if (key.endsWith(":clipped")) notices.push(i);
+    const match = /^agy:(\d+)(:text)?$/.exec(key);
+    if (!match || row.event.type !== (match[2] ? "text" : "user_message")) continue;
+    const idx = Number(match[1]);
+    messages.set(idx, messages.has(idx) ? null : i);
+  }
   let added = 0;
-  for (let i = 1; i < lines.length; i++) {
-    if (!lines[i]!.includes(":clipped")) continue;
+  for (const i of notices) {
     const notice = parseEnvelope(lines[i]!);
     const match = /^agy:(\d+):clipped$/.exec(notice.provenance?.messageId ?? "");
     if (!match || !belongs(notice) || notice.event.type !== "system_notice"
       || !notice.event.message.endsWith("the copy shows its start.")) continue;
     const idx = Number(match[1]);
-    const row = parseEnvelope(lines[i - 1]!);
-    const event = row.event;
-    if (!Number.isSafeInteger(idx) || seen.has(idx) || seen.size >= 64 || !belongs(row)
-      || typeof row.sequence !== "number" || notice.sequence !== row.sequence + 1
-      || (event.type !== "user_message" && event.type !== "text")
-      || row.provenance?.messageId !== `agy:${idx}${event.type === "text" ? ":text" : ""}`) {
+    const index = messages.get(idx);
+    // Reasoning-only steps, tool calls and subagent reports have no prompt or answer.
+    if (index === undefined) continue;
+    if (index === null || index >= i || !Number.isSafeInteger(idx) || seen.has(idx) || seen.size >= 64) {
       refuse("A clipped message could not be matched uniquely to its original.");
+    }
+    const row = parseEnvelope(lines[index]!);
+    const event = row.event;
+    if (typeof row.sequence !== "number" || typeof notice.sequence !== "number" || notice.sequence <= row.sequence
+      || (event.type !== "user_message" && event.type !== "text")) {
+      refuse("The clipped message has an unexpected role or sequence.");
     }
     seen.add(idx);
     await new Promise<void>((resolve) => setImmediate(resolve));
-    const original = readOriginalAntigravityMessage(sourcePath, idx, event.type);
-    // A large step can trigger a warning even when the visible text is whole.
+    const source = readOriginalAntigravityMessage(sourcePath, idx, event.type);
+    if (source === "oversize") continue;
+    if (!source) refuse("The complete original message could not be verified.");
+    // Clean both versions independently. The cut may be inside a wrapper or whitespace.
+    const expected = event.type === "user_message" ? importedUserText(source.imported) : source.imported;
+    const original = event.type === "user_message" ? restoredUserText(source.full, expected) : source.full;
     if (original === event.text) continue;
-    if (!original || !original.startsWith(event.text)
-      || event.text.length < ANTIGRAVITY_TEXT_LIMIT - 32 || event.text.length > ANTIGRAVITY_TEXT_LIMIT) {
-      refuse("The original does not match the imported message at the text limit.");
+    if (!expected.trim() || expected !== event.text) {
+      refuse("The original does not match the imported message.");
     }
+    if (source.full === source.imported || !original.startsWith(expected) || original.length <= expected.length) continue;
     added += Buffer.byteLength(original);
     if (added > 4 * 1024 * 1024) refuse("Too much message text for one repair.");
     pairs.push([idx, sha(event.text), sha(original)]);
     event.text = original;
     // Preserve every sequence number and all unrelated lines, including later turns.
     notice.event.message = "Full message restored from the original Antigravity log.";
-    lines[i - 1] = JSON.stringify(row);
+    lines[index] = JSON.stringify(row);
     lines[i] = JSON.stringify(notice);
   }
 

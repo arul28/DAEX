@@ -54,8 +54,7 @@ import { isAgentConversationId } from "../../../../../shared/types/teamBoard";
 /** One step's payload is read up to this many bytes. */
 const MAX_PAYLOAD_BYTES = 256 * 1024;
 /** The longest text read from one field; a longer one is cut here. */
-export const ANTIGRAVITY_TEXT_LIMIT = 32_000;
-const TEXT_LIMIT = ANTIGRAVITY_TEXT_LIMIT;
+const TEXT_LIMIT = 32_000;
 
 export type AntigravityToolCall = { id: string; name: string; args: string };
 
@@ -223,14 +222,14 @@ type Field = readonly [number, Uint8Array | number];
  * field: that field keeps the bytes that are there, and the fields before it
  * are kept, so a long message is shortened rather than lost.
  */
-function fields(bytes: Uint8Array): Field[] {
+function fields(bytes: Uint8Array, strict = false): Field[] {
   const out: Field[] = [];
   let offset = 0;
   const varint = (): number => {
     let value = 0;
     for (let shift = 0; shift < 64; shift += 7) {
       const byte = bytes[offset++];
-      if (byte === undefined) throw new Error("truncated");
+      if (byte === undefined || (strict && shift === 63 && byte > 1)) throw new Error("invalid varint");
       value += (byte & 0x7f) * 2 ** shift;
       if (byte < 0x80) return value;
     }
@@ -241,6 +240,7 @@ function fields(bytes: Uint8Array): Field[] {
       const key = varint();
       const wire = key % 8;
       const field = Math.floor(key / 8);
+      if (strict && (!field || field > 0x1fffffff)) throw new Error("invalid field");
       if (wire === 0) out.push([field, varint()]);
       else if (wire === 1) offset += 8;
       else if (wire === 5) offset += 4;
@@ -249,8 +249,10 @@ function fields(bytes: Uint8Array): Field[] {
         out.push([field, bytes.subarray(offset, Math.min(bytes.length, offset + length))]);
         offset += length;
       } else throw new Error("wire");
+      if (strict && offset > bytes.length) throw new Error("truncated field");
     }
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     // Cut or unreadable from here on: keep what came before.
   }
   return out;
@@ -444,14 +446,26 @@ function withLog<T>(file: string, read: (db: DatabaseSyncType) => T): T | undefi
 
 /** Only for explicit recovery. Read one complete prompt or answer, never tool
  * arguments, reasoning or arbitrary caller-supplied text. Keep live reads capped. */
-export function readOriginalAntigravityMessage(file: string, idx: number, role: "user_message" | "text"): string | null {
+export function readOriginalAntigravityMessage(
+  file: string, idx: number, role: "user_message" | "text",
+): { imported: string; full: string } | "oversize" | null {
   return withLog(file, (db) => {
     const row = db.prepare(
-      "SELECT step_payload AS payload FROM steps WHERE idx = ? AND step_type = ? AND length(step_payload) <= 1048576",
-    ).get<StepRow>(idx, role === "user_message" ? 14 : 15);
+      "SELECT length(step_payload) AS size, CASE WHEN length(step_payload) <= 1048576 THEN step_payload END AS payload FROM steps WHERE idx = ? AND step_type = ?",
+    ).get<{ size: number; payload: unknown }>(idx, role === "user_message" ? 14 : 15);
+    if (row && row.size > 1048576) return "oversize" as const;
     if (!(row?.payload instanceof Uint8Array)) return null;
-    const value = role === "user_message" ? sub(row.payload, 19, 2) : sub(row.payload, 20, 1);
-    return value && value.length <= MAX_PAYLOAD_BYTES ? new TextDecoder("utf-8", { fatal: true }).decode(value) : null;
+    const path = role === "user_message" ? [19, 2] : [20, 1];
+    // Reproduce the capped import, but never treat a partial protobuf as the original.
+    const imported = text(row.payload.subarray(0, MAX_PAYLOAD_BYTES), ...path);
+    let value: Uint8Array = row.payload;
+    for (const number of path) {
+      const matches = fields(value, true).filter(([field]) => field === number);
+      const next = matches[0]?.[1];
+      if (matches.length !== 1 || !(next instanceof Uint8Array)) return null;
+      value = next;
+    }
+    return { imported, full: new TextDecoder("utf-8", { fatal: true }).decode(value) };
   }) ?? null;
 }
 

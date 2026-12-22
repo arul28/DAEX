@@ -222,17 +222,19 @@ Rules:
 
 ### Restore a clipped Antigravity message
 
-From a project terminal, use the original `external-sessions.import` recovery request
+From a local project terminal connected to the machine brain over its socket or named pipe, use the original `external-sessions.import` recovery request
 (`provider: "antigravity"`, `target: "chat"`, `mode: "fork"`, `recover: true`) and add
 `"repairClippedMessages": {"chatSessionId": "<existing DAEX chat id>"}`.
 The preview returns `recovery.repair.count` and `recovery.repair.digest`. To apply,
 repeat the request with that `digest` inside `repairClippedMessages`.
 
 DAEX requires an idle, unarchived chat with a single plain transcript and a
-matching original log. It checks the source, lane, message role, step and text
-prefix, saves a private `.repair.bak` alongside the transcript, then replaces
+matching original log. It reproduces the imported text from the same source, lane, role and step, including prompt cleanup. It saves a private `.repair.bak` alongside the transcript, then replaces
 the file under its write lock. It preserves event numbers and later turns.
-The repair covers prompts and answers clipped at the 32,000-character limit.
+DAEX only extends verified prompts and answers. It preserves visible replay history
+and skips subagent reports, reasoning-only notices and steps larger than 1 MiB.
+Skipped notices remain visible and do not count as repairs. A damaged original
+or an ambiguous match stops the repair before the transcript changes.
 It leaves tool output, model context, queued replay and provider logs alone.
 It never sends a turn or creates a chat. If the source or target changed, stop
 and review the current history before another preview.

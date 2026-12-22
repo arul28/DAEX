@@ -407,6 +407,7 @@ type SessionIdentity = {
 };
 
 type SessionState = {
+  readonly localProjectSocket?: boolean;
   initialized: boolean;
   protocolVersion: string;
   clientName: string;
@@ -8137,7 +8138,9 @@ async function runTool(args: {
     const rawObjectArgs = domain === "chat" && agentCaller && THREAD_COMMENT_SEND_ACTIONS.has(action)
       ? withoutIncludeThreadComments(baseObjectArgs)
       : baseObjectArgs;
-    if (domain === "external-sessions" && action === "import" && !isUnboundAdeCliCaller(session)) {
+    if (domain === "external-sessions" && action === "import"
+      && (!session.localProjectSocket || isRemoteBrainCallerClientName(session.clientName) || session.identity.remoteMcpConnectionId
+        || !isUnboundAdeCliCaller(session))) {
       const first = firstDispatchedAdeActionArg({ argsList, hasScalarArg, scalarArg: toolArgs.arg, objectArgs: rawObjectArgs });
       if (isRecord(first) && "repairClippedMessages" in first) {
         externalSessionsAccessDenied("run_ade_action:external-sessions.import");
@@ -11943,12 +11946,15 @@ const APP_NAVIGATE_SUPPORTED_KINDS = new Set([
 ]);
 
 export function createAdeRpcRequestHandler(args: {
+  /** Set by the listener only. Never inferred from ade/initialize. */
+  localProjectSocket?: boolean;
   runtime: AdeRuntime;
   serverVersion: string;
 }): JsonRpcHandler & { dispose: () => void } {
   const { runtime, serverVersion } = args;
 
   const session: SessionState = {
+    localProjectSocket: args.localProjectSocket,
     initialized: false,
     protocolVersion: DEFAULT_PROTOCOL_VERSION,
     clientName: "unknown",
