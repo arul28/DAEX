@@ -1087,7 +1087,6 @@ export function checkApplePlanWriterPublicKeys(root = DEFAULT_ROOT) {
   return errors;
 }
 
-<<<<<<< HEAD
 const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEWidgets"];
 
 /**
@@ -1143,7 +1142,11 @@ export function checkMachineWipeListsMirror(root = DEFAULT_ROOT) {
     const actual = strings(swiftBody);
     if (JSON.stringify(expected) !== JSON.stringify(actual)) {
       errors.push(`${MACHINE_WIPE_IOS_REL}: SettingsMachineWipeSheet.${swiftName} must match ${tsName} in ${MACHINE_WIPE_DESKTOP_REL} line for line.`);
-=======
+    }
+  }
+  return errors;
+}
+
 const SECRET_REDACTION_TOKEN_FILES = [
   "apps/desktop/src/shared/secretTokenShapes.ts",
   "apps/account-directory/src/sentryScrub.ts",
@@ -1171,7 +1174,6 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
     }
     if (!/daex_git_v/.test(src)) {
       errors.push(`${rel}: must redact DAEX hosted-git tokens (daex_git_v).`);
->>>>>>> 24b2d01fc (feat(cloud,git,cli): add Artifacts git proxy, /day backstop, codeHost, safe merge, and account surveys)
     }
   }
   return errors;
@@ -1196,12 +1198,9 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkDeviceKeyRefusalText(root),
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
-<<<<<<< HEAD
     ...checkIosNoConfirmationDialogs(root),
     ...checkMachineWipeListsMirror(root),
-=======
     ...checkDaexSecretTokenRedaction(root),
->>>>>>> 24b2d01fc (feat(cloud,git,cli): add Artifacts git proxy, /day backstop, codeHost, safe merge, and account surveys)
   ];
 }
 

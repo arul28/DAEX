@@ -9492,11 +9492,9 @@ describe("ADE Cloud iPhone", () => {
 
     // Paid accounts bypass the monthly free-use cap.
     harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active' where user_id = ?", OWNER);
-    expect((await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true })).status).toBe(200);
-    expect((await buildCall("build.unsigned_ipa", {
-      source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`,
-      cache_key: "proj-1",
-    })).status).toBe(200);
+    const paidUpload = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
+    const paidBuild = await buildCall("build.unsigned_ipa", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1" });
+    expect([paidUpload.status, paidBuild.status]).toEqual([200, 200]);
   });
 
   it("one build at a time per account, freed by its end, and its runner time counts in the plan's Revyl limit", async () => {
