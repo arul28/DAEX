@@ -254,13 +254,18 @@ export async function collectRemoteDiagnostics(
     );
   })();
 
-  const primaryKnownAsleep = primary != null
-    && (primary.cloudResting === true || isCloudStatusAsleep(cachedPrimaryCloud?.status));
+  // When the live connection is already open (`state === "connected"`) and not
+  // marked resting or going away, trust the live link over a potentially stale
+  // cached cloud status (which can still say `sleeping` right after a wake).
+  const primaryConnectedAndAwake = primary != null
+    && primary.state === "connected"
+    && primary.cloudResting !== true
+    && primary.hostGoingAway == null;
   const liveRpcPromise = (async (): Promise<
     | { status: DiagnosticRemoteLiveStatus; value: unknown }
     | null
   > => {
-    if (!primary || primaryKnownAsleep || primary.state !== "connected") return null;
+    if (!primary || !primaryConnectedAndAwake) return null;
     const rpcParams: Record<string, unknown> = {
       surface: hint.surface,
       maxBytes: REMOTE_REPORT_DEFAULT_MAX_BYTES,
@@ -355,11 +360,10 @@ export async function collectRemoteDiagnostics(
   let liveReport: DiagnosticRemoteLiveReport | null = null;
 
   if (primary && primaryHash) {
-    const primaryAsleep = primary.cloudResting === true || isCloudStatusAsleep(primaryCloud?.status);
-    if (primaryAsleep) {
+    if (primary.cloudResting === true || primary.hostGoingAway != null) {
       liveStatus = "asleep";
     } else if (primary.state !== "connected") {
-      liveStatus = "not_connected";
+      liveStatus = isCloudStatusAsleep(primaryCloud?.status) ? "asleep" : "not_connected";
     } else if (liveRpcOutcome) {
       if (liveRpcOutcome.status === "collected") {
         const parsed = parseLiveReport(primaryHash, liveRpcOutcome.value);

@@ -335,7 +335,7 @@ describe("collectDiagnosticReport", () => {
                 connectedAt: 1_700_002_000_000,
               }],
             }),
-            getCachedCloudInstances: () => [cloudInstance],
+            getCachedCloudInstances: () => [{ ...cloudInstance, status: "sleeping" }],
             callConnectedMachine,
           },
           hint,
@@ -347,7 +347,7 @@ describe("collectDiagnosticReport", () => {
     expect(callConnectedMachine).toHaveBeenCalledTimes(1);
     expect(awake.report).toContain("## Remote machine context");
     expect(awake.report).toContain("Live remote logs: collected");
-    expect(awake.report).toContain("cloudStatus=running; cloudType=vm; region=us-east; resources=4cpu/16GB/8GB-disk");
+    expect(awake.report).toContain("cloudStatus=sleeping; cloudType=vm; region=us-east; resources=4cpu/16GB/8GB-disk");
     expect(awake.report).toContain("## Remote machine report (machine#");
     expect(awake.report).toContain("remote.disk_pressure_exhausted");
     expect(awake.report).not.toMatch(/Secret Versic Cloud Box|target-cloud-secret|mk-secret-cloud-1|a37cloudbox1|secret-cloud\.example/);

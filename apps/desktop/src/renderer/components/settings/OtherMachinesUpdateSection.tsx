@@ -267,7 +267,7 @@ function OtherMachinesUpdates({ group, anchor, compact = false }: UpdatesProps) 
                     id: `machine-update-error-${machine.id}`,
                     tone: "error",
                     title: status.message,
-                    report: { surface: "machine_update" },
+                    report: { surface: "machine_update", remoteTargetId: machine.id },
                   }}
                 />
               ) : null}
@@ -306,7 +306,7 @@ function CloudUpdateRow({ box, cloud }: { box: CloudMachine; cloud: ReturnType<t
             tone: error.blocker ? "warning" : "error",
             title: error.message,
             dismiss: { onDismiss: () => cloud.dismissError(box.instanceId) },
-            ...(error.blocker ? { report: false as const } : { report: { surface: "cloud_machine_action" } }),
+            ...(error.blocker ? { report: false as const } : { report: { surface: "cloud_machine_action", remoteMachineKey: box.machineKey } }),
           }}
         />
       ) : null}

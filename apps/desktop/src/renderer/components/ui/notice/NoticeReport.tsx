@@ -129,9 +129,12 @@ export function useNoticeFailure(notice: {
       : { projectRoot: storeState.project?.rootPath ?? null, remoteTargetId: null, remoteProjectId: null };
   });
   const explicitRemoteMachineKey = report?.remoteMachineKey ?? null;
-  const remoteTargetId = report?.remoteTargetId ?? (explicitRemoteMachineKey ? null : shownInScope.remoteTargetId);
-  const remoteProjectId = report?.remoteProjectId
-    ?? (!explicitRemoteMachineKey && remoteTargetId === shownInScope.remoteTargetId
+  const remoteTargetId = report?.remoteTargetId !== undefined
+    ? report.remoteTargetId
+    : (explicitRemoteMachineKey ? null : shownInScope.remoteTargetId);
+  const remoteProjectId = report?.remoteProjectId !== undefined
+    ? report.remoteProjectId
+    : (!explicitRemoteMachineKey && remoteTargetId === shownInScope.remoteTargetId
       ? shownInScope.remoteProjectId
       : null);
   const state = useIssueReport({

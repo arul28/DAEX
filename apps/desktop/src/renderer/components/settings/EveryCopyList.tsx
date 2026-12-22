@@ -96,7 +96,13 @@ export function CopyReadErrors({
             title: title(machine.machineName),
             detail: machine.error,
             actions: [{ label: "Try again", onClick: () => reload(machine.pin.key) }],
-            report: { surface, technicalDetail: machine.error },
+            report: {
+              surface,
+              technicalDetail: machine.error,
+              ...(machine.pin.kind === "remote"
+                ? { projectRoot: null, remoteTargetId: machine.pin.targetId, remoteProjectId: machine.pin.projectId }
+                : { projectRoot: machine.pin.rootPath, remoteTargetId: null, remoteProjectId: null }),
+            },
           }}
         />
       ) : null))}

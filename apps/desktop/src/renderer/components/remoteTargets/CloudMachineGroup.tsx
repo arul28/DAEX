@@ -322,7 +322,7 @@ export function CloudBoxStrip({
               title: error.message,
               actions: errorActions(error, onOpenSettings),
               dismiss: { onDismiss: onDismissError },
-              ...(error.blocker ? { report: false as const } : { report: { surface: "cloud_machine_action" } }),
+              ...(error.blocker ? { report: false as const } : { report: { surface: "cloud_machine_action", remoteMachineKey: box.machineKey } }),
             }}
           />
         </div>
